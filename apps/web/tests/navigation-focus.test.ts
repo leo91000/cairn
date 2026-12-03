@@ -15,9 +15,12 @@ import {
   focusNavigationDestination,
   focusResponsiveControl,
   focusResponsiveNav,
+  menuTrigger,
   plainLinkActivation,
   responsiveNavKey,
   restoreUnclaimedFocus,
+  revealClippedFocus,
+  trackLayoutFocus,
   useEditorSectionReturn,
 } from '../src/navigation-focus'
 import { settingsKeyboardDestination } from '../src/settings-paths'
@@ -75,6 +78,85 @@ it.each(['workspace-search', 'fil-row:chat:1:open', 'fil-section:unread:toggle',
   expect(querySelectorAll).toHaveBeenCalledWith(`[data-responsive-nav="${openerKey}"]`)
   expect(desktop.focus).not.toHaveBeenCalled()
   expect(phone.focus).toHaveBeenCalledOnce()
+})
+
+it('keeps the owning Account trigger key when the popup closes during resize', () => {
+  vi.stubGlobal('CSS', { escape: (value: string) => value })
+  const menuItem = focusTarget()
+  const desktop = focusTarget()
+  const phone = focusTarget()
+  const body = focusTarget()
+  const popup = focusTarget()
+  vi.mocked(menuItem.element.closest).mockReturnValue(popup.element)
+  vi.mocked(popup.element.getAttribute).mockReturnValue('desktop-account')
+  vi.mocked(desktop.element.getAttribute).mockReturnValue('account-menu')
+  const document = Object.assign(new EventTarget(), {
+    body: body.element,
+    activeElement: menuItem.element,
+    getElementById: vi.fn(() => desktop.element),
+    querySelectorAll: vi.fn(() => [desktop.element, phone.element]),
+  })
+  Object.assign(menuItem.element, { ownerDocument: document })
+
+  const focus = trackLayoutFocus(document as unknown as Document)
+  try {
+    expect(menuTrigger(menuItem.element)).toBe(desktop.element)
+    const key = responsiveNavKey(focus.current())
+    expect(key).toBe('account-menu')
+    desktop.getClientRects.mockReturnValue([])
+    const blur = new Event('focusout')
+    Object.defineProperty(blur, 'target', { value: menuItem.element })
+    document.activeElement = body.element
+    document.dispatchEvent(blur)
+    expect(focus.current()).toBe(menuItem.element)
+
+    vi.mocked(menuItem.element.closest).mockReturnValue(null)
+    menuItem.getClientRects.mockReturnValue([])
+    const fallback = vi.fn()
+    focusResponsiveNav(document as unknown as Document, menuItem.element, fallback, key)
+    expect(phone.focus).toHaveBeenCalledOnce()
+    expect(fallback).not.toHaveBeenCalled()
+  }
+  finally {
+    focus.stop()
+  }
+})
+
+it('scrolls retained editor focus into the visible scrollport and viewport', () => {
+  const target = focusTarget()
+  const documentElement = { clientWidth: 641, clientHeight: 720 }
+  const scrollport = {
+    parentElement: documentElement,
+    clientTop: 1,
+    clientLeft: 1,
+    clientWidth: 380,
+    clientHeight: 630,
+    getBoundingClientRect: () => ({ top: 20, left: 260 }),
+  }
+  const bounds = {
+    top: 50,
+    bottom: 100,
+    left: 270,
+    right: 620,
+  }
+  Object.assign(target.element, {
+    ownerDocument: {
+      documentElement,
+      defaultView: { getComputedStyle: () => ({ overflowX: 'auto', overflowY: 'auto' }) },
+    },
+    parentElement: scrollport,
+    getBoundingClientRect: () => bounds,
+  })
+
+  revealClippedFocus(target.element)
+  expect(target.scrollIntoView).not.toHaveBeenCalled()
+  Object.assign(bounds, { top: 625, bottom: 670 })
+  revealClippedFocus(target.element)
+  expect(target.scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'nearest' })
+  Object.assign(bounds, { top: 976, bottom: 1026 })
+  revealClippedFocus(target.element)
+  expect(target.scrollIntoView).toHaveBeenCalledTimes(2)
+  expect(target.focus).not.toHaveBeenCalled()
 })
 
 it('restores the opener after a cancelled navigation only if focus was lost', () => {
@@ -256,7 +338,7 @@ it('moves focus from any hidden Settings panel control to its section link or th
   const panel = focusTarget(false)
   const link = focusTarget()
   const { element: body } = focusTarget()
-  vi.mocked(control.element.closest).mockReturnValue(panel.element)
+  vi.mocked(control.element.closest).mockImplementation(selector => selector === '[data-responsive-nav-fallback]' ? panel.element : null)
   vi.mocked(panel.element.getAttribute).mockReturnValue('/settings/account')
   const querySelectorAll = vi.fn(() => [link.element])
   const document = { body, activeElement: body, querySelectorAll } as unknown as Document
@@ -339,9 +421,11 @@ it('focuses the editor heading when a layout change hides an Overview navigation
   const scope = effectScope()
   const { sectionList, editorHeading } = scope.run(() => useEditorSectionReturn(ref()))!
   try {
+    const ownerDocument = Object.assign(new EventTarget(), { activeElement: control.element, defaultView: null })
+    Object.assign(control.element, { ownerDocument })
     sectionList.value = {
       contains: (element: HTMLElement) => element === control.element,
-      ownerDocument: Object.assign(new EventTarget(), { activeElement: control.element }),
+      ownerDocument,
       querySelector: (selector: string) => selector === '[data-editor-section="overview"]' ? overview.element : null,
     } as unknown as HTMLElement
     editorHeading.value = heading.element

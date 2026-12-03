@@ -251,6 +251,25 @@ test('MCP section navigation keeps keyboard focus when resizing', async ({ page,
   await expectUncovered(url)
 })
 
+test('MCP Overview reveals Network when its focused control moves below the viewport', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 844 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Network focus MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  await page.goto(workspacePath(`/mcps/${connection.id}`))
+  await authenticateWorkspace(page)
+
+  const control = page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Network/ })
+  await control.focus()
+  await expect(control).toBeInViewport({ ratio: 1 })
+  await page.setViewportSize({ width: 641, height: 720 })
+  await expect(control).toBeFocused()
+  await expect(control).toBeInViewport({ ratio: 1 })
+})
+
 type OAuthDepartureProbe = { kind: 'background' } | { kind: 'authorization-abort' } | { kind: 'offer', closed: boolean }
 
 declare global {

@@ -169,6 +169,7 @@ const section = computed<Section | undefined>(() => {
   return value in titles ? value : undefined
 })
 const {
+  editorRoot,
   sectionList,
   editorHeading,
   sectionHeading: heading,
@@ -806,7 +807,7 @@ const accountState = computed(() => {
       </RouterLink>
     </div>
 
-    <div v-else-if="connection" class="@container min-w-0 flex-1">
+    <div v-else-if="connection" ref="editorRoot" class="@container min-w-0 flex-1">
       <fieldset
         aria-label="Connection settings"
         :disabled="!!busy"

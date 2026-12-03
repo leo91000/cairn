@@ -33,7 +33,29 @@ export function canNavigateFilRows(fil: HTMLElement, target: HTMLElement, path: 
   return fil.contains(target) || (path === '/' && (target === body || target === documentElement))
 }
 
+export function filRowShortcut(key: string, fil: HTMLElement, target: HTMLElement, path: string) {
+  if (!canNavigateFilRows(fil, target, path))
+    return
+
+  if (key === 'j' || key === 'k')
+    return key
+  if (key === 'Enter' && !target.closest('a, button, input, textarea, select, summary, [tabindex]'))
+    return key
+}
+
 type VerticalBounds = Pick<DOMRect, 'top' | 'bottom'>
+
+type PreviewBounds = VerticalBounds & Pick<DOMRect, 'left' | 'right'>
+
+export function filPreviewFocusBounds(trigger: HTMLElement, width: number, height: number) {
+  const { activeElement, body, documentElement } = trigger.ownerDocument
+  if (!activeElement || activeElement === trigger || activeElement === body || activeElement === documentElement)
+    return
+
+  const bounds = activeElement.getBoundingClientRect()
+  if (bounds.width > 0 && bounds.height > 0 && bounds.right > 0 && bounds.bottom > 0 && bounds.left < width && bounds.top < height)
+    return bounds
+}
 
 function previewSpace(top: number, bottom: number, anchor: 'top' | 'bottom', obstacle?: VerticalBounds) {
   if (!obstacle || obstacle.bottom <= top || obstacle.top >= bottom)
@@ -50,7 +72,7 @@ export function filPreviewPlacement(
   row: VerticalBounds & Pick<DOMRect, 'right'>,
   width: number,
   height: number,
-  focused?: VerticalBounds & Pick<DOMRect, 'left' | 'right'>,
+  focused?: PreviewBounds,
 ) {
   const margin = 8
   const gap = 4
@@ -60,24 +82,36 @@ export function filPreviewPlacement(
   const cardWidth = Math.min(320, width - 2 * margin)
   const beside = row.right + 12 + cardWidth <= width - margin
   const left = beside ? row.right + 12 : Math.max(margin, Math.min(row.right, width - margin) - cardWidth)
-  const obstacle = focused && focused.left < left + cardWidth && focused.right > left
+  const obstacle = focused && focused.left < left + cardWidth + gap && focused.right + gap > left
     ? { top: focused.top - gap, bottom: focused.bottom + gap }
     : undefined
-  const above = previewSpace(margin, row.top - gap, 'bottom', obstacle)
-  const below = previewSpace(row.bottom + gap, height - margin, 'top', obstacle)
-  const aboveHeight = above.bottom - above.top
-  const belowHeight = below.bottom - below.top
-  const maxHeight = Math.max(aboveHeight, belowHeight)
-  if (maxHeight < 120)
-    return undefined
 
-  const vertical = aboveHeight > belowHeight ? { bottom: height - above.bottom } : { top: below.top }
-  return {
-    left,
-    width: cardWidth,
-    maxHeight,
-    ...vertical,
+  function placeInColumn(left: number, exclusion?: VerticalBounds) {
+    const above = previewSpace(margin, row.top - gap, 'bottom', exclusion)
+    const below = previewSpace(row.bottom + gap, height - margin, 'top', exclusion)
+    const aboveHeight = above.bottom - above.top
+    const belowHeight = below.bottom - below.top
+    const maxHeight = Math.max(aboveHeight, belowHeight)
+    if (maxHeight < 120)
+      return
+
+    const vertical = aboveHeight > belowHeight ? { bottom: height - above.bottom } : { top: below.top }
+    return {
+      left,
+      width: cardWidth,
+      maxHeight,
+      ...vertical,
+    }
   }
+
+  const placement = placeInColumn(left, obstacle)
+  if (placement || !focused || !obstacle)
+    return placement
+
+  // Keep the full card width if it fits beside the focused control.
+  const alternate = [focused.right + gap, focused.left - gap - cardWidth]
+    .find(edge => edge >= margin && edge + cardWidth <= width - margin)
+  return alternate === undefined ? undefined : placeInColumn(alternate)
 }
 
 export function filPreviewFocusVisible(target: HTMLElement, scroller: HTMLElement) {
@@ -95,6 +129,19 @@ export function filPreviewOwnsFocus(trigger: HTMLElement, target: EventTarget | 
 
 export function filPreviewContainsPoint(bounds: DOMRect | undefined, x: number, y: number) {
   return !!bounds && x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom
+}
+
+export function keepFilPreviewOnScroll(target: HTMLElement, scroller: HTMLElement, pointer?: { x: number, y: number }, card?: DOMRect) {
+  if (scroller.ownerDocument.activeElement === target)
+    return filPreviewFocusVisible(target, scroller)
+  if (!pointer)
+    return false
+
+  const { x, y } = pointer
+  return filPreviewContainsPoint(card, x, y) || (
+    filPreviewContainsPoint(scroller.getBoundingClientRect(), x, y)
+    && filPreviewContainsPoint(target.getBoundingClientRect(), x, y)
+  )
 }
 
 export function revealFocusedFilControl(fil: HTMLElement, list: HTMLElement, scroller: HTMLElement, host: HTMLElement | null) {

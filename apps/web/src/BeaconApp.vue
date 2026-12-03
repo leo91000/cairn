@@ -18,6 +18,8 @@ import {
 } from './api'
 import App from './App.vue'
 import {
+  accountKeyboardFocusParam,
+  accountSettingsLocation,
   accountSettingsUrl,
   beaconOrigin,
   centralAccount,
@@ -180,7 +182,8 @@ watch(session, (value) => {
   }
 
   if (installationHost && accountPage) {
-    redirect(accountSettingsUrl(installationHost, false, state.accountId, state.installationId))
+    const keyboard = accountUrlParams.get(accountKeyboardFocusParam) === '1'
+    redirect(accountSettingsUrl(installationHost, false, state.accountId, state.installationId, keyboard))
     return
   }
 
@@ -370,6 +373,10 @@ function openMethods() {
     void router.push('/settings/account')
   else
     showMethods.value = true
+}
+
+function openAccountSettings(keyboard: boolean) {
+  void router.push(accountSettingsLocation(keyboard))
 }
 
 function openIdentityConfirmation(title: string) {
@@ -736,7 +743,7 @@ provide(installationKey, {
     : null),
   select: selectInstallation,
   add: addInstallation,
-  accountSettings: () => void router.push('/settings/account'),
+  accountSettings: openAccountSettings,
   returnToWorkspace: (destination: string, keyboard: boolean) => {
     if (installation.value)
       void navigateInstallation(installation.value, destination, keyboard)
@@ -852,7 +859,7 @@ onMounted(async () => {
       <AccountMenu
         :email="session.account?.email || ''"
         :disabled="busy || methodBusy || state.redirecting"
-        @settings="router.push('/settings/account')"
+        @settings="openAccountSettings"
         @sign-out="signOut"
       />
     </header>

@@ -297,9 +297,12 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
     // Account settings also open directly from the account menu on the canonical origin,
     // and moving from there to an installation Settings section preserves Back to Cairn.
-    await page.getByRole('button', { name: /^Account: subdomain-owner@example\.test$/ }).click()
-    await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+    await page.getByRole('button', { name: /^Account: subdomain-owner@example\.test$/ }).press('Enter')
+    await expect(page.getByRole('menuitem', { name: 'Account settings', exact: true })).toBeFocused()
+    await page.keyboard.press('Enter')
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeFocused()
+    await expect(page).toHaveURL(url => !url.searchParams.has('cairn_account_focus'))
     expect(new URL(page.url()).origin).toBe(origin)
     await page.addInitScript((workspaceOrigin) => {
       if (location.origin !== workspaceOrigin || !['/agents', '/projects'].includes(location.pathname))

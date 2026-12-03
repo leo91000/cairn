@@ -14,6 +14,37 @@ export function focusAndReveal(target: HTMLElement | null | undefined) {
   return true
 }
 
+export function revealClippedFocus(target: Element) {
+  const { defaultView: view, documentElement } = target.ownerDocument
+  if (!view)
+    return
+
+  const bounds = target.getBoundingClientRect()
+  let left = 0
+  let top = 0
+  let right = documentElement.clientWidth
+  let bottom = documentElement.clientHeight
+  for (let parent = target.parentElement; parent && parent !== documentElement; parent = parent.parentElement) {
+    const { overflowX, overflowY } = view.getComputedStyle(parent)
+    if (overflowX === 'visible' && overflowY === 'visible')
+      continue
+
+    const clip = parent.getBoundingClientRect()
+    if (overflowX !== 'visible') {
+      left = Math.max(left, clip.left + parent.clientLeft)
+      right = Math.min(right, clip.left + parent.clientLeft + parent.clientWidth)
+    }
+
+    if (overflowY !== 'visible') {
+      top = Math.max(top, clip.top + parent.clientTop)
+      bottom = Math.min(bottom, clip.top + parent.clientTop + parent.clientHeight)
+    }
+  }
+
+  if (bounds.left < left || bounds.right > right || bounds.top < top || bounds.bottom > bottom)
+    target.scrollIntoView({ block: 'nearest' })
+}
+
 export function focusIsUnclaimed(document: Document) {
   const active = document.activeElement
   return !active || active === document.body || active === document.documentElement
@@ -53,12 +84,14 @@ export function focusNavigationDestination(main: HTMLElement | undefined, path: 
 // Keep the last focused element when layout hides it before the resize callback.
 export function trackLayoutFocus(document: Document) {
   let focused = document.activeElement
+  let trigger = menuTrigger(focused)
   const rememberFocus = (event: FocusEvent) => {
     focused = event.target as Element
+    trigger = menuTrigger(focused)
   }
 
   const clearFocus = (event: FocusEvent) => {
-    if (event.target === focused && focused?.getClientRects().length)
+    if (event.target === focused && focused?.getClientRects().length && (!trigger || trigger.getClientRects().length))
       focused = null
   }
 
@@ -73,8 +106,14 @@ export function trackLayoutFocus(document: Document) {
   }
 }
 
+export function menuTrigger(source: Element | null) {
+  const id = source?.closest('[data-menu-trigger]')?.getAttribute('data-menu-trigger')
+  return id ? source?.ownerDocument.getElementById(id) : undefined
+}
+
 export function responsiveNavKey(source: Element | null) {
   return source?.getAttribute('data-responsive-nav')
+    ?? menuTrigger(source)?.getAttribute('data-responsive-nav')
     ?? source?.closest('[data-responsive-nav-fallback]')?.getAttribute('data-responsive-nav-fallback')
 }
 
@@ -83,14 +122,14 @@ export function focusResponsiveControl(document: Document, key: string) {
   return Array.from(matches).some(focusAndReveal)
 }
 
-export function focusResponsiveNav(document: Document, source: Element, fallback: () => void) {
-  if (source.getClientRects().length)
+export function focusResponsiveNav(document: Document, source: Element, fallback: () => void, key = responsiveNavKey(source)) {
+  const trigger = menuTrigger(source)
+  if (source.getClientRects().length && (!trigger || trigger.getClientRects().length))
     return
 
   if (document.activeElement !== source && !focusIsUnclaimed(document))
     return
 
-  const key = responsiveNavKey(source)
   if (!key)
     return
 
@@ -99,6 +138,7 @@ export function focusResponsiveNav(document: Document, source: Element, fallback
 }
 
 export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>>) {
+  const editorRoot = ref<HTMLElement>()
   const sectionList = ref<HTMLElement>()
   const overviewPanel = ref<HTMLElement>()
   const editorHeading = ref<HTMLElement>()
@@ -117,15 +157,22 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
 
     const back = compactReturn.value
     const overview = overviewPanel.value
+    const editor = editorRoot.value ?? list
     const id = section.value
     const focus = trackLayoutFocus(document)
 
-    const observer = new ResizeObserver(() => {
+    const onResize = () => {
       const focused = focus.current()
-      if (!focused || focused.getClientRects().length)
+      if (!focused)
         return
       if (document.activeElement !== focused && !focusIsUnclaimed(document))
         return
+
+      if (focused.getClientRects().length) {
+        if (document.activeElement === focused && editor.contains(focused))
+          revealClippedFocus(focused)
+        return
+      }
 
       if (focused === back && id) {
         focusAndReveal(sectionControl(list, id)) || focusAndReveal(editorHeading.value)
@@ -141,13 +188,17 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
           return
         focusAndReveal(editorHeading.value)
       }
-    })
+    }
+
+    const observer = new ResizeObserver(onResize)
     observer.observe(list)
     if (overview)
       observer.observe(overview)
     if (back)
       observer.observe(back)
+    document.defaultView?.addEventListener('resize', onResize)
     onCleanup(() => {
+      document.defaultView?.removeEventListener('resize', onResize)
       observer.disconnect()
       focus.stop()
     })
@@ -165,6 +216,7 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
   }
 
   return {
+    editorRoot,
     sectionList,
     overviewPanel,
     editorHeading,

@@ -132,6 +132,7 @@ const section = computed<SectionId | undefined>(() => {
 })
 
 const {
+  editorRoot,
   sectionList,
   overviewPanel,
   editorHeading,
@@ -1118,7 +1119,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
       </RouterLink>
     </div>
 
-    <div v-else-if="loaded && !loadError" class="@container min-w-0 flex-1">
+    <div v-else-if="loaded && !loadError" ref="editorRoot" class="@container min-w-0 flex-1">
       <div class="grid min-w-0 grid-cols-[232px_minmax(0,1fr)] items-start gap-8 @max-[660px]:grid-cols-1 @max-[660px]:gap-0">
         <nav
           ref="sectionList"

@@ -16,7 +16,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { filList, showWholeFil } from './navigation'
+import { filList, showWholeFil, sidebar } from './navigation'
 import { startConversation } from './schedule-fixture'
 
 test('fixture reads a run while another process holds the SQLite writer', async ({ workspace }) => {
@@ -226,11 +226,92 @@ test('closing Search restores the focused Fil control across the phone breakpoin
   }
 })
 
+test('Enter in the sidebar footer leaves Rules open after a Fil keyboard selection', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 844 })
+  await signIn(page)
+  await page.keyboard.press('j')
+  await expect(filList(page).locator('[data-fil-control="open"]:focus')).toHaveCount(1)
+
+  await sidebar(page).getByRole('link', { name: 'Rules', exact: true }).click()
+  await expect(page).toHaveURL(/\/rules$/)
+  await sidebar(page).locator('footer').click({ position: { x: 2, y: 2 } })
+  await expect(page.locator('body')).toBeFocused()
+
+  const consumed = await page.evaluateHandle(() => {
+    const result = { defaultPrevented: null as boolean | null }
+    window.addEventListener('keydown', event => result.defaultPrevented = event.defaultPrevented, { once: true })
+    return result
+  })
+  await page.keyboard.press('Enter')
+  expect(await consumed.jsonValue()).toEqual({ defaultPrevented: false })
+  await expect(page).toHaveURL(/\/rules$/)
+})
+
+test('an open Account menu returns focus to the visible Account trigger across the phone breakpoint', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await signIn(page)
+  const desktop = sidebar(page).getByRole('button', { name: /^Account:/ })
+  const phone = page.getByRole('button', { name: 'Account', exact: true })
+  const settings = page.getByRole('menuitem', { name: 'Account settings', exact: true })
+
+  await desktop.press('Enter')
+  await expect(settings).toBeFocused()
+  await page.setViewportSize({ width: 640, height: 844 })
+  await expect(settings).toBeHidden()
+  await expect(phone).toBeFocused()
+
+  await phone.press('Enter')
+  await expect(settings).toBeFocused()
+  await page.setViewportSize({ width: 641, height: 844 })
+  await expect(settings).toBeHidden()
+  await expect(desktop).toBeFocused()
+})
+
+test('dismissing workspace search opened from Account settings returns focus to Account', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await signIn(page)
+  const account = sidebar(page).getByRole('button', { name: /^Account:/ })
+  const settings = page.getByRole('menuitem', { name: 'Account settings', exact: true })
+  const search = page.getByRole('dialog', { name: 'Search and commands' })
+
+  await account.press('Enter')
+  await expect(settings).toBeFocused()
+  await page.keyboard.press('Control+k')
+  await expect(search.getByRole('combobox')).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(search).toBeHidden()
+  await expect(settings).toBeHidden()
+  await expect(account).toBeFocused()
+
+  await account.press('Enter')
+  await expect(settings).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeFocused()
+  await expect(page).toHaveURL(/\/settings\/account$/)
+})
+
+test('dismissing workspace search opened from a Fil menu returns focus to its trigger', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await signIn(page)
+  const trigger = filList(page).getByRole('button', { name: /^More actions for/ }).first()
+  await trigger.press('Enter')
+  const item = page.getByRole('menuitem').first()
+  await expect(item).toBeFocused()
+
+  await page.keyboard.press('Control+k')
+  const search = page.getByRole('dialog', { name: 'Search and commands' })
+  await expect(search.getByRole('combobox')).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(search).toBeHidden()
+  await expect(item).toBeHidden()
+  await expect(trigger).toBeFocused()
+})
+
 test.describe('hover previews', () => {
   test.use({ hasTouch: false })
 
-  async function seedUnreadPreviews(page: Page, workspace: Workspace, withPreview: (index: number) => boolean) {
-    await page.setViewportSize({ width: 320, height: 600 })
+  async function seedUnreadPreviews(page: Page, workspace: Workspace, withPreview: (index: number) => boolean, viewport = { width: 320, height: 600 }) {
+    await page.setViewportSize(viewport)
     await page.emulateMedia({ reducedMotion: 'reduce' })
     await useRelayForHttpMocks(page)
     const seed = await workspace.api('/api/chats', 'POST', {})
@@ -304,6 +385,55 @@ test.describe('hover previews', () => {
     const row = (await focused.locator('xpath=..').boundingBox())!
     const tip = (await preview.boundingBox())!
     expect(tip.y + tip.height <= row.y || tip.y >= row.y + row.height).toBe(true)
+  })
+
+  test('a hovered Fil result leaves the focused Rules filter uncovered', async ({ page, workspace }) => {
+    await seedUnreadPreviews(page, workspace, index => index === 8, { width: 720, height: 320 })
+    await sidebar(page).getByRole('link', { name: 'Rules', exact: true }).click()
+    const filter = page.getByRole('group', { name: 'Filter rules' }).getByRole('button', { name: /^All/ })
+    await filter.focus()
+    const trigger = filList(page).getByRole('button', { name: 'Open “Preview result 8”', exact: true })
+    await trigger.evaluate((button) => {
+      const scroller = button.closest('[data-fil-scroller]')!
+      scroller.scrollTop += button.closest('[data-fil-key]')!.getBoundingClientRect().top - 220
+    })
+    const row = trigger.locator('xpath=..')
+    await expect.poll(async () => Math.abs((await row.boundingBox())!.y - 220)).toBeLessThan(3)
+    await trigger.hover()
+    await expect(filter).toBeFocused()
+    const preview = page.getByRole('tooltip')
+    await expect(preview).toContainText('Result 8, line 1')
+    const tip = (await preview.boundingBox())!
+    for (const control of [filter, row]) {
+      const bounds = (await control.boundingBox())!
+      expect(tip.x + tip.width <= bounds.x || tip.x >= bounds.x + bounds.width
+        || tip.y + tip.height <= bounds.y || tip.y >= bounds.y + bounds.height).toBe(true)
+    }
+  })
+
+  test('ArrowDown repositions a preview while its Fil result remains focused and visible', async ({ page, workspace }) => {
+    await seedUnreadPreviews(page, workspace, index => index === 4)
+    const list = filList(page)
+    const trigger = list.getByRole('button', { name: 'Open “Preview result 4”', exact: true })
+    await trigger.focus()
+    const preview = page.getByRole('tooltip')
+    await expect(preview).toContainText('Result 4, line 1')
+    const initialScroll = await list.evaluate(element => element.scrollTop)
+    const initialTip = (await preview.boundingBox())!
+
+    await page.keyboard.press('ArrowDown')
+    await expect.poll(() => list.evaluate(element => element.scrollTop)).toBeGreaterThan(initialScroll)
+    await expect(trigger).toBeFocused()
+    await expect(trigger).toBeInViewport({ ratio: 1 })
+    await expect(preview).toBeVisible()
+    await expect.poll(async () => (await preview.boundingBox())?.y).not.toBe(initialTip.y)
+    const tip = (await preview.boundingBox())!
+    const row = (await trigger.locator('xpath=..').boundingBox())!
+    expect(tip.y + tip.height <= row.y || tip.y >= row.y + row.height).toBe(true)
+
+    await list.evaluate(element => element.scrollTop = element.scrollHeight)
+    await expect(preview).toBeHidden()
+    await expect(trigger).toBeFocused()
   })
 
   test('a narrow Fil preview leaves the focused row clear of pointer hits', async ({ page, workspace }) => {

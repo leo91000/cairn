@@ -63,7 +63,13 @@ function items() {
 }
 
 function dismiss() {
-  hide(false)
+  const restore = !!menu.value?.contains(document.activeElement) && !!trigger.value?.getClientRects().length
+  hide(restore)
+}
+
+function dismissForPalette(event: FocusEvent) {
+  if (event.target instanceof Element && event.target.closest('[data-command-palette]'))
+    hide(false)
 }
 
 async function show(focus: 'first' | 'last' = 'first') {
@@ -107,6 +113,7 @@ async function show(focus: 'first' | 'last' = 'first') {
   }
 
   document.addEventListener('pointerdown', outside, true)
+  document.addEventListener('focusin', dismissForPalette)
   window.addEventListener('resize', dismiss)
   window.addEventListener('scroll', scrolled, true)
 }
@@ -118,6 +125,7 @@ function hide(restore = true) {
   contents?.disconnect()
   contents = undefined
   document.removeEventListener('pointerdown', outside, true)
+  document.removeEventListener('focusin', dismissForPalette)
   window.removeEventListener('resize', dismiss)
   window.removeEventListener('scroll', scrolled, true)
   cancelAnimationFrame(frame)
@@ -165,6 +173,9 @@ function triggerKeydown(event: KeyboardEvent) {
 }
 
 function menuKeydown(event: KeyboardEvent) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k')
+    return
+
   // Keep arrows and Escape from reaching a surrounding viewer or dialog.
   event.stopPropagation()
   if (event.key === 'Escape') {
@@ -201,6 +212,7 @@ defineExpose({ show, hide, trigger })
 
 <template>
   <button
+    :id="`${id}-trigger`"
     ref="trigger"
     type="button"
     :class="triggerClass"
@@ -221,6 +233,7 @@ defineExpose({ show, hide, trigger })
     <div
       ref="menu"
       popover="manual"
+      :data-menu-trigger="`${id}-trigger`"
       tabindex="-1"
       :style="{ width: `${width}px`, ...position }"
       class="fixed inset-auto m-0 overflow-y-auto overscroll-contain rounded-xl border border-line bg-raised p-1.5 text-ink shadow-[0_9px_25px_#0003] outline-none"

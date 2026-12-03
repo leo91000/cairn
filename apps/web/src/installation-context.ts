@@ -20,7 +20,7 @@ export interface InstallationControls {
   current: ComputedRef<CurrentInstallation | null>
   select: (id: string) => void
   add: () => void
-  accountSettings: () => void
+  accountSettings: (keyboard: boolean) => void
   returnToWorkspace?: (destination: string, keyboard: boolean) => void
   signOut: () => void
 }

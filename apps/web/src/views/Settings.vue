@@ -89,7 +89,7 @@ watch([section, navigationDisabled, () => route.query[accountKeyboardFocusParam]
     return
 
   if (accountArrival && route.query[accountKeyboardFocusParam] === '1') {
-    if (focusIsUnclaimed(document))
+    if (focusIsUnclaimed(document) || document.activeElement?.matches('[data-account-menu-trigger]'))
       focusAndReveal(accountHeading.value)
 
     const query = { ...route.query }

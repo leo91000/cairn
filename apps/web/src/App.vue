@@ -77,6 +77,7 @@ import {
   focusPageHeading,
   focusResponsiveNav,
   plainLinkActivation,
+  responsiveNavKey,
   restoreUnclaimedFocus,
   trackLayoutFocus,
 } from './navigation-focus'
@@ -362,6 +363,7 @@ function closePalette() {
 async function onPhone() {
   const focused = layoutFocus.current()
   const source = focused?.isConnected ? focused : undefined
+  const responsiveKey = responsiveNavKey(source ?? null)
   const filOwnedFocus = Boolean(source?.closest('.fil'))
   const isPhone = phoneQuery.matches
   phone.value = isPhone
@@ -391,7 +393,7 @@ async function onPhone() {
 
     if (!focusPageHeading(mainScroller.value))
       focusMain()
-  })
+  }, responsiveKey)
 }
 
 const places: Array<{
@@ -967,7 +969,7 @@ function submitSnooze() {
           responsive-nav
           labelled
           shortcuts
-          @settings="installation.accountSettings()"
+          @settings="installation.accountSettings"
           @sign-out="installation.signOut()"
           @shortcuts="shortcutsOpen = true"
         />

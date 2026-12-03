@@ -124,7 +124,7 @@ function select(next: string) {
       responsive-nav
       :email="current.email"
       :disabled="current.disabled"
-      @settings="installation?.accountSettings()"
+      @settings="installation?.accountSettings($event)"
       @sign-out="installation?.signOut()"
     />
   </div>

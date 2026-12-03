@@ -115,22 +115,89 @@ describe('fil-view', () => {
     expect(canNavigateFilRows(fil, root, '/')).toBe(true)
   })
 
-  it('keeps a pending preview on scroll while its focused button remains fully visible', async () => {
-    const { filPreviewFocusVisible } = await import('../src/fil-view')
-    const bounds = { top: 120, bottom: 174 }
-    const target = { getBoundingClientRect: () => bounds } as HTMLElement
-    const scroller = {
-      getBoundingClientRect: () => ({ top: 90 }),
-      clientTop: 1,
-      clientHeight: 400,
-      ownerDocument: { activeElement: target },
+  it.each(['j', 'k', 'Enter'])('applies the same Fil and route scope to %s', async (key) => {
+    const { filRowShortcut } = await import('../src/fil-view')
+    const body = { closest: () => null } as unknown as HTMLElement
+    const blankFil = { closest: () => null } as unknown as HTMLElement
+    const button = { closest: () => button } as unknown as HTMLElement
+    const fil = {
+      contains: (target: HTMLElement) => target === blankFil || target === button,
+      ownerDocument: { body },
     } as unknown as HTMLElement
 
-    expect(filPreviewFocusVisible(target, scroller)).toBe(true)
+    for (const route of ['/rules', '/runs', '/settings'])
+      expect(filRowShortcut(key, fil, body, route)).toBeUndefined()
+    expect(filRowShortcut(key, fil, body, '/')).toBe(key)
+    expect(filRowShortcut(key, fil, blankFil, '/rules')).toBe(key)
+    expect(filRowShortcut(key, fil, button, '/rules')).toBe(key === 'Enter' ? undefined : key)
+  })
+
+  it('uses the focused main control as an obstacle for a narrow desktop preview', async () => {
+    const { filPreviewFocusBounds, filPreviewPlacement } = await import('../src/fil-view')
+    const filterBounds = {
+      left: 290,
+      right: 365,
+      top: 100,
+      bottom: 136,
+      width: 75,
+      height: 36,
+    }
+    const filter = { getBoundingClientRect: () => filterBounds }
+    const ownerDocument = { activeElement: filter, body: {} }
+    const trigger = { ownerDocument } as unknown as HTMLElement
+    const row = { right: 250, top: 220, bottom: 273 }
+
+    const focused = filPreviewFocusBounds(trigger, 720, 320)
+    expect(focused).toBe(filterBounds)
+    expect(filPreviewPlacement(row, 720, 320, focused)).toEqual({
+      left: 369,
+      width: 320,
+      maxHeight: 208,
+      bottom: 104,
+    })
+    expect(filPreviewPlacement(row, 640, 320, focused)).toBeUndefined()
+    expect(filPreviewFocusBounds(trigger, 720, 100)).toBeUndefined()
+    Object.assign(ownerDocument, { activeElement: trigger })
+    expect(filPreviewFocusBounds(trigger, 720, 320)).toBeUndefined()
+  })
+
+  it('keeps a pending preview on scroll while its focused button remains fully visible', async () => {
+    const { keepFilPreviewOnScroll } = await import('../src/fil-view')
+    const bounds = {
+      top: 120,
+      bottom: 174,
+      left: 10,
+      right: 250,
+    }
+    const target = { getBoundingClientRect: () => bounds } as HTMLElement
+    const ownerDocument = { activeElement: target }
+    const scroller = {
+      getBoundingClientRect: () => ({
+        top: 90,
+        bottom: 491,
+        left: 0,
+        right: 270,
+      }),
+      clientTop: 1,
+      clientHeight: 400,
+      ownerDocument,
+    } as unknown as HTMLElement
+
+    expect(keepFilPreviewOnScroll(target, scroller)).toBe(true)
     bounds.top = 89
-    expect(filPreviewFocusVisible(target, scroller)).toBe(false)
+    expect(keepFilPreviewOnScroll(target, scroller, { x: 100, y: 120 })).toBe(false)
     bounds.top = 120
-    expect(filPreviewFocusVisible({ ...target }, scroller)).toBe(false)
+    expect(keepFilPreviewOnScroll({ ...target }, scroller)).toBe(false)
+    const hovered = { ...target }
+    expect(keepFilPreviewOnScroll(hovered, scroller, { x: 100, y: 140 })).toBe(true)
+    expect(keepFilPreviewOnScroll(hovered, scroller, { x: 100, y: 190 })).toBe(false)
+    const card = {
+      top: 180,
+      bottom: 300,
+      left: 260,
+      right: 580,
+    } as DOMRect
+    expect(keepFilPreviewOnScroll(hovered, scroller, { x: 300, y: 190 }, card)).toBe(true)
   })
 
   it('keeps a preview for actions in its own row or pointer coordinates on the card', async () => {

@@ -36,6 +36,13 @@ export const accountKeyboardFocusParam = 'cairn_account_focus'
 const workspaceReturnStoragePrefix = 'cairn-workspace-return:'
 let lastWorkspacePath = '/'
 
+export function accountSettingsLocation(keyboard: boolean) {
+  return {
+    path: '/settings/account',
+    query: keyboard ? { [accountKeyboardFocusParam]: '1' } : {},
+  }
+}
+
 export function markWorkspaceKeyboardReturn(destination: URL) {
   destination.searchParams.set(workspaceKeyboardReturnParam, '1')
 }

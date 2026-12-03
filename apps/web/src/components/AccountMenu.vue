@@ -19,7 +19,7 @@ const props = withDefaults(defineProps<{
   shortcuts?: boolean
   responsiveNav?: boolean
 }>(), { labelled: false, shortcuts: false })
-const emit = defineEmits<{ settings: [], signOut: [], shortcuts: [] }>()
+const emit = defineEmits<{ settings: [keyboard: boolean], signOut: [], shortcuts: [] }>()
 const id = useId()
 const root = ref<HTMLElement>()
 const trigger = ref<HTMLButtonElement>()
@@ -56,6 +56,11 @@ function close(restoreFocus = true) {
   open.value = false
   if (restoreFocus)
     trigger.value?.focus({ preventScroll: true })
+}
+
+function settings(event: MouseEvent) {
+  close()
+  emit('settings', event.detail === 0)
 }
 
 async function show(last = false) {
@@ -115,6 +120,7 @@ onBeforeUnmount(() => {
 <template>
   <div ref="root" :class="labelled ? 'min-w-0 flex-1' : 'shrink-0'">
     <button
+      :id="`${id}-trigger`"
       ref="trigger"
       type="button"
       :aria-label="labelled && email ? `Account: ${email}` : 'Account'"
@@ -123,6 +129,7 @@ onBeforeUnmount(() => {
       :aria-expanded="open"
       :aria-controls="`${id}-menu`"
       :disabled="disabled"
+      data-account-menu-trigger
       :data-responsive-nav="responsiveNav ? 'account-menu' : undefined"
       class="focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-accent disabled:opacity-50"
       :class="labelled ? 'flex w-full min-w-0 items-center gap-2.5 rounded-lg p-1 text-left hover:bg-hover' : 'grid size-11 place-items-center rounded-full border border-line bg-soft text-sm font-semibold text-accent hover:bg-hover'"
@@ -144,6 +151,7 @@ onBeforeUnmount(() => {
       popover="manual"
       role="menu"
       aria-label="Account"
+      :data-menu-trigger="`${id}-trigger`"
       :style="position"
       class="fixed inset-auto m-0 w-58 rounded-xl border border-line bg-raised p-1.5 text-ink shadow-lift"
       @keydown="navigate"
@@ -153,7 +161,7 @@ onBeforeUnmount(() => {
         role="menuitem"
         tabindex="-1"
         class="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-sm hover:bg-hover focus-visible:bg-soft focus-visible:outline-none"
-        @click="close(); emit('settings')"
+        @click="settings"
       >
         <Icon :name="Settings" :size="17" />Account settings
       </button>

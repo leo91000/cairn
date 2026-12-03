@@ -72,6 +72,8 @@ it('marks a keyboard arrival in Beacon Account while preserving the installation
   const links = await location('https://cairn.test', 'https://quiet-cedar-1234abcd.cairn.test/settings')
   const url = new URL(links.accountSettingsUrl('quiet-cedar-1234abcd', false, undefined, undefined, true))
   const marker = links.accountKeyboardFocusParam
+  expect(links.accountSettingsLocation(true)).toEqual({ path: '/settings/account', query: { [marker]: '1' } })
+  expect(links.accountSettingsLocation(false)).toEqual({ path: '/settings/account', query: {} })
   expect(url.searchParams.get(marker)).toBe('1')
   expect(url.searchParams.get('return_to')).toBe('https://quiet-cedar-1234abcd.cairn.test/settings')
   expect(url.searchParams.get('workspace_return')).toBe('https://quiet-cedar-1234abcd.cairn.test/')

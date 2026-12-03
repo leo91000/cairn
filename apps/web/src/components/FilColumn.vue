@@ -15,22 +15,23 @@ import { state } from '../api'
 import { waitLeft } from '../chat-wait'
 import { restoreConversation } from '../dismissals'
 import {
-  canNavigateFilRows,
   canReadOpenConversation,
   collapsedFilSections,
   filFilter,
   filFocusedControl,
   filPreviewContainsPoint,
-  filPreviewFocusVisible,
+  filPreviewFocusBounds,
   filPreviewOwnsFocus,
   filPreviewPlacement,
   filRowDescription,
+  filRowShortcut,
   filScrollAnchor,
   filScrollTop,
   filSearchFocused,
   filSearchOpen,
   filSearchSelection,
   keepFilFilterOpen,
+  keepFilPreviewOnScroll,
   openFilSnooze,
   revealFocusedFilControl,
   setFilSectionCollapsed,
@@ -123,15 +124,14 @@ const peekCard = ref<HTMLElement>()
 let peekTarget: HTMLElement | undefined
 let peekTimer: ReturnType<typeof setTimeout> | undefined
 let hidePeekTimer: ReturnType<typeof setTimeout> | undefined
+let peekPointer: { x: number, y: number } | undefined
 const hoverable = typeof matchMedia === 'function' && matchMedia('(hover: hover)').matches
 onBeforeUnmount(unpeek)
 
-function positionPeek(item: FilItem) {
-  const row = peekTarget?.closest('[data-fil-key]')
-  const focusedRow = document.activeElement?.closest('[data-fil-key]')
-  const focusedBounds = focusedRow && focusedRow !== row && filRoot.value?.contains(focusedRow)
-    ? focusedRow.getBoundingClientRect()
-    : undefined
+function positionPreview(item: FilItem) {
+  const target = peekTarget
+  const row = target?.closest('[data-fil-key]')
+  const focusedBounds = target && filPreviewFocusBounds(target, innerWidth, innerHeight)
   const placement = row && filPreviewPlacement(row.getBoundingClientRect(), innerWidth, innerHeight, focusedBounds)
   peeked.value = placement ? { item, placement } : null
 }
@@ -144,6 +144,8 @@ function peek(item: FilItem, event: MouseEvent | FocusEvent) {
     return
   }
 
+  if (event instanceof MouseEvent)
+    peekPointer = { x: event.clientX, y: event.clientY }
   if (event.type === 'focus' && peekTarget && !filPreviewOwnsFocus(peekTarget, target))
     unpeek()
   if (!item.preview || !hoverable) {
@@ -159,7 +161,7 @@ function peek(item: FilItem, event: MouseEvent | FocusEvent) {
   peekTarget = target
   peekTimer = setTimeout(() => {
     peekTimer = undefined
-    positionPeek(item)
+    positionPreview(item)
   }, 350)
 }
 
@@ -169,6 +171,7 @@ function unpeek() {
   peekTimer = undefined
   hidePeekTimer = undefined
   peekTarget = undefined
+  peekPointer = undefined
   peeked.value = null
 }
 
@@ -188,7 +191,10 @@ function leavePeek() {
 }
 
 function movePeekPointer(event: MouseEvent) {
-  if (!peekTarget || !peeked.value)
+  if (!peekTarget)
+    return
+  peekPointer = { x: event.clientX, y: event.clientY }
+  if (!peeked.value)
     return
   // Keep the text hoverable by position without taking pointer hits from the Fil.
   if (filPreviewContainsPoint(peekCard.value?.getBoundingClientRect(), event.clientX, event.clientY))
@@ -372,25 +378,28 @@ function key(event: KeyboardEvent) {
 
   if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || typingTarget(event.target) || document.querySelector('dialog[open], [popover]:popover-open'))
     return
-  if (event.key === 'j' || event.key === 'k') {
-    const root = filRoot.value
-    const target = event.target
-    if (!root || !(target instanceof HTMLElement) || !canNavigateFilRows(root, target, router.currentRoute.value.path))
-      return
-
+  if (event.key === '/') {
     event.preventDefault()
-    move(event.key === 'j' ? 1 : -1)
+    void openSearch()
+    return
   }
-  else if (event.key === 'Enter' && cursor.value && !(event.target instanceof HTMLElement && event.target.closest('a, button, input, textarea, select, summary, [tabindex]'))) {
+
+  const target = event.target
+  const root = filRoot.value
+  if (!root || !(target instanceof HTMLElement))
+    return
+
+  const shortcut = filRowShortcut(event.key, root, target, router.currentRoute.value.path)
+  if (shortcut === 'j' || shortcut === 'k') {
+    event.preventDefault()
+    move(shortcut === 'j' ? 1 : -1)
+  }
+  else if (shortcut === 'Enter' && cursor.value) {
     const item = flat.value.find(item => item.key === cursor.value)
     if (item) {
       event.preventDefault()
       open(item)
     }
-  }
-  else if (event.key === '/') {
-    event.preventDefault()
-    void openSearch()
   }
 }
 
@@ -480,9 +489,16 @@ function onScroll(event: Event) {
   if (!scroller || !list || event.currentTarget !== scroller)
     return
 
-  // J/K can move the scrollport and focus a row before the browser dispatches scroll.
-  if (!peekTimer || !peekTarget || !filPreviewFocusVisible(peekTarget, scroller))
-    unpeek()
+  if (peekTarget) {
+    if (!keepFilPreviewOnScroll(peekTarget, scroller, peekPointer, peekCard.value?.getBoundingClientRect())) {
+      unpeek()
+    }
+    else {
+      keepPeek()
+      if (peeked.value)
+        positionPreview(peeked.value.item)
+    }
+  }
 
   const top = scroller.getBoundingClientRect().top
   if (scroller !== list) {
@@ -615,7 +631,7 @@ watch(sections, () => {
   else if (peeked.value) {
     const item = flat.value.find(item => item.key === peeked.value?.item.key)
     if (item?.preview)
-      positionPeek(item)
+      positionPreview(item)
     else
       unpeek()
   }

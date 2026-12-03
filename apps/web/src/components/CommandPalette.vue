@@ -36,6 +36,7 @@ import {
   focusAndReveal,
   focusIsUnclaimed,
   focusResponsiveControl,
+  menuTrigger,
   responsiveNavKey,
 } from '../navigation-focus'
 import { localReads } from '../reads'
@@ -318,9 +319,10 @@ watch(active, async () => {
   await nextTick()
   list.value?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' })
 })
-const previous = document.activeElement as HTMLElement | null
-// A Fil row or section can be remounted while the palette is open.
-const openerKey = responsiveNavKey(previous)
+const activeBeforePalette = document.activeElement
+const previous = (menuTrigger(activeBeforePalette) ?? activeBeforePalette) as HTMLElement | null
+// An opener can be remounted while the palette is open.
+const openerKey = responsiveNavKey(activeBeforePalette)
 const filOpener = !!previous?.closest('.fil')
 let handOffFocus = false
 onBeforeUnmount(() => {
@@ -333,10 +335,7 @@ onBeforeUnmount(() => {
   // removing the dialog gives the destination ownership of focus.
   if (!handOffFocus) {
     dialog.value?.close()
-    if (previous?.getClientRects().length) {
-      previous.focus()
-    }
-    else if (openerKey) {
+    if (!focusAndReveal(previous) && openerKey) {
       const restoreOpener = () => {
         if (document.activeElement !== previous && !focusIsUnclaimed(document))
           return true
