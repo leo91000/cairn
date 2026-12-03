@@ -362,11 +362,22 @@ function closePalette() {
 async function onPhone() {
   const focused = layoutFocus.current()
   const source = focused?.isConnected ? focused : undefined
+  const filOwnedFocus = Boolean(source?.closest('.fil'))
   const isPhone = phoneQuery.matches
   phone.value = isPhone
   // The target may be a newly mounted Fil or Settings control.
   await nextTick()
   if (!source || phone.value !== isPhone)
+    return
+
+  if (isPhone && filOwnedFocus && route.path.startsWith('/chats')
+    && (document.activeElement === source || focusIsUnclaimed(document))
+    && focusAndReveal(mainScroller.value?.querySelector<HTMLElement>('[data-fil-conversation-back]'))) {
+    return
+  }
+
+  // The replacement Fil restores the filter's focus and selection together.
+  if (route.path === '/' && source.matches('[data-responsive-nav="fil-filter-input"]'))
     return
 
   focusResponsiveNav(document, source, () => {

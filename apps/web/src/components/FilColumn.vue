@@ -15,11 +15,13 @@ import { state } from '../api'
 import { waitLeft } from '../chat-wait'
 import { restoreConversation } from '../dismissals'
 import {
+  canNavigateFilRows,
   canReadOpenConversation,
   collapsedFilSections,
   filFilter,
   filFocusedControl,
   filPreviewContainsPoint,
+  filPreviewFocusVisible,
   filPreviewOwnsFocus,
   filPreviewPlacement,
   filRowDescription,
@@ -125,8 +127,12 @@ const hoverable = typeof matchMedia === 'function' && matchMedia('(hover: hover)
 onBeforeUnmount(unpeek)
 
 function positionPeek(item: FilItem) {
-  const row = peekTarget?.closest('article')?.getBoundingClientRect()
-  const placement = row && filPreviewPlacement(row, innerWidth, innerHeight)
+  const row = peekTarget?.closest('[data-fil-key]')
+  const focusedRow = document.activeElement?.closest('[data-fil-key]')
+  const focusedBounds = focusedRow && focusedRow !== row && filRoot.value?.contains(focusedRow)
+    ? focusedRow.getBoundingClientRect()
+    : undefined
+  const placement = row && filPreviewPlacement(row.getBoundingClientRect(), innerWidth, innerHeight, focusedBounds)
   peeked.value = placement ? { item, placement } : null
 }
 
@@ -317,7 +323,7 @@ function move(delta: number) {
   const index = items.findIndex(item => item.key === cursor.value)
   const next = items[Math.min(items.length - 1, Math.max(0, index < 0 ? 0 : index + delta))]
   cursor.value = next.key
-  const row = document.querySelector(`[data-fil-key="${CSS.escape(next.key)}"]`)
+  const row = listScroller.value?.querySelector(`[data-fil-key="${CSS.escape(next.key)}"]`)
   row?.scrollIntoView({ block: 'nearest' })
   row?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true })
 }
@@ -367,6 +373,11 @@ function key(event: KeyboardEvent) {
   if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || typingTarget(event.target) || document.querySelector('dialog[open], [popover]:popover-open'))
     return
   if (event.key === 'j' || event.key === 'k') {
+    const root = filRoot.value
+    const target = event.target
+    if (!root || !(target instanceof HTMLElement) || !canNavigateFilRows(root, target, router.currentRoute.value.path))
+      return
+
     event.preventDefault()
     move(event.key === 'j' ? 1 : -1)
   }
@@ -462,13 +473,17 @@ function observeFilScrollport() {
 }
 
 function onScroll(event: Event) {
-  unpeek()
   if (!props.active)
     return
   const scroller = activeScroller()
   const list = listScroller.value
   if (!scroller || !list || event.currentTarget !== scroller)
     return
+
+  // J/K can move the scrollport and focus a row before the browser dispatches scroll.
+  if (!peekTimer || !peekTarget || !filPreviewFocusVisible(peekTarget, scroller))
+    unpeek()
+
   const top = scroller.getBoundingClientRect().top
   if (scroller !== list) {
     const listTop = list.getBoundingClientRect().top
@@ -855,6 +870,7 @@ onBeforeUnmount(() => {
               class="min-h-0! min-w-0 flex-1 border-0! bg-transparent! p-0! text-[12px] text-ink shadow-none! outline-none"
               placeholder="Title, agent or project"
               aria-label="Filter conversations"
+              :data-responsive-nav="searching ? 'fil-filter-input' : undefined"
               @focus="onFilterFocus"
               @blur="onFilterBlur"
               @input="captureFilterSelection"
@@ -898,6 +914,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             data-fil-section-control="toggle"
+            :data-responsive-nav="`fil-section:${section.key}:toggle`"
             class="flex items-center gap-1.5 rounded-md text-[12px] font-semibold transition-colors disabled:cursor-default"
             :class="section.key === 'needs' ? 'text-danger' : section.key === 'running' ? 'text-accent' : 'text-muted hover:text-ink'"
             :aria-label="`${section.label} ${section.count}`"
@@ -914,6 +931,7 @@ onBeforeUnmount(() => {
             v-if="section.key === 'unread' && !section.collapsed"
             type="button"
             data-fil-section-control="read-section"
+            :data-responsive-nav="`fil-section:${section.key}:read`"
             class="ml-auto rounded-md px-1 text-[11px] font-medium text-muted hover:text-ink"
             @click="readAll(section.items)"
           >
@@ -923,6 +941,7 @@ onBeforeUnmount(() => {
         <template v-for="{ item, nested, rowId } in section.rows" :key="item.key">
           <article
             :data-fil-key="item.key"
+            :data-responsive-nav-fallback="`fil-row:${item.key}:more`"
             :data-fil-kind="item.kind"
             :data-unread="isUnread(item) ? '' : undefined"
             :data-fil-nested="nested ? '' : undefined"
@@ -932,6 +951,7 @@ onBeforeUnmount(() => {
             <button
               type="button"
               data-fil-control="open"
+              :data-responsive-nav="`fil-row:${item.key}:open`"
               class="flex min-w-0 flex-1 items-start gap-2 py-2.5 pr-2 text-left"
               :class="nested ? 'pl-2.5' : 'pl-1.5'"
               :aria-label="`Open “${item.title}”`"
@@ -985,6 +1005,7 @@ onBeforeUnmount(() => {
               v-if="isUnread(item) && item.readAt"
               type="button"
               data-fil-control="read"
+              :data-responsive-nav="`fil-row:${item.key}:read`"
               :aria-label="`Mark “${item.title}” as read`"
               title="Mark as read"
               class="absolute right-9 top-1.5 grid size-7 shrink-0 place-items-center rounded-md bg-hover text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink phone:static phone:bg-transparent phone:opacity-100"
@@ -994,6 +1015,7 @@ onBeforeUnmount(() => {
             </button>
             <MenuButton
               :label="`More actions for “${item.title}”`"
+              :responsive-nav="`fil-row:${item.key}:more`"
               trigger-class="absolute right-1 top-1.5 grid size-7 shrink-0 place-items-center rounded-md bg-hover text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink aria-expanded:opacity-100 phone:static phone:mr-1 phone:bg-transparent phone:opacity-100"
               :width="210"
             >

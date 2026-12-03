@@ -22,6 +22,7 @@ import {
   state,
 } from '../api'
 import {
+  accountKeyboardFocusParam,
   accountSettingsUrl,
   beaconOrigin,
   centralAccount,
@@ -45,6 +46,7 @@ import {
   Plus,
 } from '../icons'
 import { installationKey } from '../installation-context'
+import { focusAndReveal, focusIsUnclaimed } from '../navigation-focus'
 import { pendingPhoneSectionFocus, phoneLayoutKey, phoneSettingsFocusParam } from '../settings-paths'
 import { iconButton } from '../ui'
 
@@ -72,19 +74,31 @@ onMounted(async () => {
 // Once a panel has mounted (e.g., an active email sign-in challenge), keep it mounted across width resizes.
 const panelInitialized = ref(Boolean(section.value || !phone.value))
 const sectionPanel = ref<HTMLElement>()
+const accountHeading = ref<HTMLElement>()
 watch([section, phone], ([currentSection, isPhone]) => {
   if (currentSection || !isPhone)
     panelInitialized.value = true
 })
-watch([section, navigationDisabled], async ([currentSection, disabled]) => {
-  if (!currentSection || !phone.value || disabled)
+watch([section, navigationDisabled, () => route.query[accountKeyboardFocusParam]], async ([currentSection, disabled, marker]) => {
+  const accountArrival = centralAccount && currentSection === 'account' && marker === '1'
+  if (!currentSection || (!accountArrival && !phone.value) || disabled)
     return
+
   await nextTick()
-  if (section.value !== currentSection || !phone.value || navigationDisabled.value)
+  if (section.value !== currentSection || navigationDisabled.value)
     return
-  const active = document.activeElement
-  if (!active || active === document.body || active === document.documentElement)
+
+  if (accountArrival && route.query[accountKeyboardFocusParam] === '1') {
+    if (focusIsUnclaimed(document))
+      focusAndReveal(accountHeading.value)
+
+    const query = { ...route.query }
+    delete query[accountKeyboardFocusParam]
+    await router.replace({ path: route.path, query, hash: route.hash })
+  }
+  else if (phone.value && focusIsUnclaimed(document)) {
     sectionPanel.value?.querySelector<HTMLButtonElement>('[data-settings-back]')?.focus({ preventScroll: true })
+  }
 }, { immediate: true })
 
 // An installation awaiting an update cannot answer: its settings wait until it can.
@@ -217,10 +231,10 @@ async function copy(value: string) {
         Back to settings
       </UiButton>
       <template v-if="section === 'account' || !section">
-        <h2 class="text-xl font-heading">
+        <h2 ref="accountHeading" tabindex="-1" class="text-xl font-heading">
           Account
         </h2>
-        <UiButton v-if="installationHost" @click="redirect(accountSettingsUrl(installationHost, false, state.accountId, state.installationId))">
+        <UiButton v-if="installationHost" @click="redirect(accountSettingsUrl(installationHost, false, state.accountId, state.installationId, $event.detail === 0))">
           Open account settings
         </UiButton>
         <slot v-else name="account" />

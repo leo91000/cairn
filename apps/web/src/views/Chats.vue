@@ -1580,7 +1580,12 @@ function key(event: KeyboardEvent) {
         <h1 class="sr-only hidden phone:block">
           {{ heading?.title || 'New conversation' }}
         </h1>
-        <RouterLink to="/" class="hidden size-11 shrink-0 place-items-center rounded-full text-ink hover:bg-hover phone:grid" aria-label="Back to the Fil">
+        <RouterLink
+          to="/"
+          class="hidden size-11 shrink-0 place-items-center rounded-full text-ink hover:bg-hover phone:grid"
+          aria-label="Back to the Fil"
+          data-fil-conversation-back
+        >
           <Icon :name="ChevronLeft" :size="22" />
         </RouterLink>
         <!-- On phones the trigger is the conversation itself: agent, title and where it runs. -->

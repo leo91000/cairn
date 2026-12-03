@@ -16,6 +16,7 @@ const props = withDefaults(defineProps<{
   title?: string
   disabled?: boolean
   triggerClass?: ClassValue
+  responsiveNav?: string
   placement?: 'below' | 'above'
   /** Which trigger edge the menu lines up with. */
   align?: 'start' | 'end'
@@ -208,6 +209,7 @@ defineExpose({ show, hide, trigger })
     aria-haspopup="menu"
     :aria-expanded="open"
     :aria-controls="open ? id : undefined"
+    :data-responsive-nav="responsiveNav"
     :disabled="disabled"
     @click.stop="toggle"
     @keydown="triggerKeydown"

@@ -66,6 +66,35 @@ isolatedWorkspaceTest('keyboard palette navigation restores or hands off focus a
   await expect(page.getByRole('heading', { name: 'Rules', level: 1, exact: true })).toBeFocused()
 })
 
+isolatedWorkspaceTest('browser history between Agent profiles asks before discarding the draft', async ({ page, workspace }) => {
+  const first = workspace.service.agent({ name: 'First history agent' })
+  const second = workspace.service.agent({ name: 'Second history agent' })
+  await page.goto(workspacePath(`/agents/${first.id}`))
+  await authenticateWorkspace(page)
+  await expect(page.getByRole('heading', { name: first.name, level: 1 })).toBeVisible()
+  await page.getByRole('link', { name: 'Back to agents' }).click()
+  await page.getByRole('link', { name: second.name, exact: true }).click()
+  await openAgentSection(page, 'Identity & instructions')
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved history draft')
+  const secondUrl = page.url()
+  const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+
+  // Jump straight past the list and the second Agent's overview.
+  await page.evaluate(() => history.go(-3))
+  await expect(discard).toBeVisible()
+  await discard.getByRole('button', { name: 'Keep editing' }).press('Enter')
+  await expect(page).toHaveURL(secondUrl)
+  await expect(name).toHaveValue('Unsaved history draft')
+  await expect(name).toBeFocused()
+
+  await page.evaluate(() => history.go(-3))
+  await expect(discard).toBeVisible()
+  await discard.getByRole('button', { name: 'Discard changes' }).press('Enter')
+  await expect(page).toHaveURL(workspacePath(`/agents/${first.id}`))
+  await expect(page.getByRole('heading', { name: first.name, level: 1 })).toBeFocused()
+})
+
 isolatedWorkspaceTest('All settings returns keyboard focus to the compact Agent section control', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 768, height: 440 })
   const agent = workspace.service.agent({ name: 'Keyboard focus agent' })

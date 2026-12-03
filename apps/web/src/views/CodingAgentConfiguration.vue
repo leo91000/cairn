@@ -10,7 +10,7 @@ import {
   ref,
   watch,
 } from 'vue'
-import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
+import { useRoute } from 'vue-router'
 import { providers } from '../../../../packages/contracts/accounts'
 import { getCodingAgentConfiguration } from '../../../../packages/contracts/generated/getCodingAgentConfiguration'
 import { previewCodingAgentConfiguration } from '../../../../packages/contracts/generated/previewCodingAgentConfiguration'
@@ -27,7 +27,7 @@ import ProviderMark from '../components/ProviderMark.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiSegments from '../components/UiSegments.vue'
-import { useDiscardNavigation } from '../discard-navigation'
+import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
 import {
   ArrowLeft,
   Check,
@@ -307,8 +307,7 @@ function confirmNavigation() {
   return dirty.value ? confirmLeave() : true
 }
 
-onBeforeRouteLeave(confirmNavigation)
-onBeforeRouteUpdate(confirmNavigation)
+guardEditorNavigation(confirmNavigation, 'id', 'provider')
 watch(() => [provider.value, agentId.value], load, { immediate: true })
 
 function focusActionGroup(event: MouseEvent) {

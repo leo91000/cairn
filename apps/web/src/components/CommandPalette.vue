@@ -33,6 +33,7 @@ import {
   X,
 } from '../icons'
 import {
+  focusAndReveal,
   focusIsUnclaimed,
   focusResponsiveControl,
   responsiveNavKey,
@@ -318,7 +319,9 @@ watch(active, async () => {
   list.value?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' })
 })
 const previous = document.activeElement as HTMLElement | null
+// A Fil row or section can be remounted while the palette is open.
 const openerKey = responsiveNavKey(previous)
+const filOpener = !!previous?.closest('.fil')
 let handOffFocus = false
 onBeforeUnmount(() => {
   window.removeEventListener('pointerup', finishPointer)
@@ -339,6 +342,7 @@ onBeforeUnmount(() => {
           return true
 
         return focusResponsiveControl(document, openerKey)
+          || (filOpener && focusAndReveal(document.querySelector<HTMLElement>('[data-fil-conversation-back]')))
       }
 
       void nextTick(() => {
@@ -407,6 +411,7 @@ function cancel() {
       ref="dialog"
       class="command-palette m-0 mx-auto mt-[12vh] flex max-h-[min(560px,80dvh)] w-[calc(100%_-_24px)] max-w-[640px] flex-col overflow-hidden rounded-[22px] border border-line bg-surface p-0 text-ink shadow-pop open:flex phone:mt-[max(12px,env(safe-area-inset-top))]"
       aria-label="Search and commands"
+      data-command-palette
       @cancel.prevent="cancel"
       @click="event => { if (event.target === dialog) emit('close') }"
       @keydown="keydown"

@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import type { IconName } from '../icons'
 import { computed, inject, nextTick } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ownerPage, state } from '../api'
+import { accountKeyboardFocusParam, installationHost } from '../beacon-location'
 import {
   Activity,
   BookOpen,
@@ -25,6 +26,7 @@ import Icon from './Icon.vue'
 // since their dock only holds the Fil, Rules and Settings.
 const props = withDefaults(defineProps<{ variant?: 'sidebar' | 'page', disabled?: boolean }>(), { variant: 'sidebar', disabled: false })
 const route = useRoute()
+const router = useRouter()
 const focusDestination = inject(focusSettingsDestinationKey)
 const installation = inject(installationKey, null)
 const navigationDisabled = computed(() => props.disabled || Boolean(installation?.current.value?.disabled))
@@ -95,9 +97,15 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
   }
 
   const keyboard = event.detail === 0 && plainLinkActivation(event)
-    && (props.variant === 'sidebar' || !item.to.startsWith('/settings/'))
-  const destination = keyboard ? settingsKeyboardDestination(item.to, route.path) : item.to
-  if (keyboard && destination === route.path) {
+  if (keyboard && installationHost && item.to === '/settings/account') {
+    event.preventDefault()
+    await router.push({ path: item.to, query: { [accountKeyboardFocusParam]: '1' } })
+    return
+  }
+
+  const focusInPage = keyboard && (props.variant === 'sidebar' || !item.to.startsWith('/settings/'))
+  const destination = focusInPage ? settingsKeyboardDestination(item.to, route.path) : item.to
+  if (focusInPage && destination === route.path) {
     event.preventDefault()
     focusDestination?.()
     return
@@ -105,7 +113,7 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
 
   await navigate(event)
   await nextTick()
-  if (keyboard && route.path === destination)
+  if (focusInPage && route.path === destination)
     focusDestination?.()
 }
 </script>

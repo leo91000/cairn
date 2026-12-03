@@ -6,6 +6,7 @@ import {
   state,
 } from './api'
 import {
+  accountKeyboardFocusParam,
   accountSettingsUrl,
   beaconOrigin,
   centralAccount,
@@ -93,7 +94,8 @@ export function workspaceRouter(base = '/') {
 
     if (installationSubdomains && installationRoute && state.ready && state.authenticated) {
       if (!centralAccount && to.path === '/settings/account') {
-        redirect(accountSettingsUrl(installationRoute, false, state.accountId, state.installationId))
+        const keyboard = to.query[accountKeyboardFocusParam] === '1'
+        redirect(accountSettingsUrl(installationRoute, false, state.accountId, state.installationId, keyboard))
         return false
       }
 

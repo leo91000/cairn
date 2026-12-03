@@ -1,6 +1,17 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { effectScope } from 'vue'
-import { useDiscardNavigation } from '../src/discard-navigation'
+import { editorUpdateGuard, useDiscardNavigation } from '../src/discard-navigation'
+
+it('guards an editor item change while allowing section changes on the same item', async () => {
+  const confirm = vi.fn(async () => false)
+  const guard = editorUpdateGuard(confirm, ['id', 'provider'])
+
+  expect(guard({ id: 'a', provider: 'codex' }, { id: 'a', provider: 'codex' })).toBe(true)
+  expect(confirm).not.toHaveBeenCalled()
+  await expect(guard({ id: 'a', provider: 'claude' }, { id: 'a', provider: 'codex' })).resolves.toBe(false)
+  await expect(guard({ id: 'b', provider: 'codex' }, { id: 'a', provider: 'codex' })).resolves.toBe(false)
+  expect(confirm).toHaveBeenCalledTimes(2)
+})
 
 it.each([false, true])('settles the original navigation with discard=%s only after the prompt is answered', async (discard) => {
   const scope = effectScope()

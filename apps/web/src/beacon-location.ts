@@ -32,6 +32,7 @@ export function installationUrl(slug: string, path = '/') {
 
 export const workspaceReturnParam = 'cairn_workspace_return'
 export const workspaceKeyboardReturnParam = 'cairn_workspace_keyboard'
+export const accountKeyboardFocusParam = 'cairn_account_focus'
 const workspaceReturnStoragePrefix = 'cairn-workspace-return:'
 let lastWorkspacePath = '/'
 
@@ -165,13 +166,15 @@ export function forwardWorkspaceReturn(destination: URL, slug: string): URL {
   return destination
 }
 
-export function accountSettingsUrl(slug: string, confirm = false, accountId?: string, installationId?: string) {
+export function accountSettingsUrl(slug: string, confirm = false, accountId?: string, installationId?: string, keyboard = false) {
   const url = new URL(`/installations/${encodeURIComponent(slug)}/settings/account`, beaconOrigin)
   url.searchParams.set('return_to', window.location.pathname === '/settings/account' ? installationUrl(slug, '/settings') : window.location.href)
   const returnTarget = lastWorkspacePath !== '/' ? lastWorkspacePath : (storedWorkspacePath(accountId, installationId) ?? '/')
   url.searchParams.set('workspace_return', installationUrl(slug, returnTarget))
   if (confirm)
     url.searchParams.set('confirm_identity', '1')
+  if (keyboard)
+    url.searchParams.set(accountKeyboardFocusParam, '1')
   return url.href
 }
 

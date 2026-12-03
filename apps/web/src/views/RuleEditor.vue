@@ -15,7 +15,7 @@ import {
   ref,
   watch,
 } from 'vue'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { createHookRule } from '../../../../packages/contracts/generated/createHookRule'
 import { getHookRule } from '../../../../packages/contracts/generated/getHookRule'
 import { getHookRuleCatalog } from '../../../../packages/contracts/generated/getHookRuleCatalog'
@@ -31,7 +31,7 @@ import RuleFlow from '../components/RuleFlow.vue'
 import RuleStepEditor from '../components/RuleStepEditor.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
-import { useDiscardNavigation } from '../discard-navigation'
+import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
 import {
   catalogHook,
   describeTrigger,
@@ -616,11 +616,11 @@ onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload)
   void load()
 })
-onBeforeRouteLeave(() => {
+guardEditorNavigation(() => {
   if (leavingAfterSave || !definition.value || JSON.stringify(definition.value) === loadedDefinition.value)
     return true
   return confirmLeave()
-})
+}, 'id')
 
 function beforeUnload(event: BeforeUnloadEvent) {
   if (!leavingAfterSave && definition.value && JSON.stringify(definition.value) !== loadedDefinition.value)
@@ -648,7 +648,12 @@ onBeforeUnmount(() => {
     <header class="flex flex-wrap items-center gap-3 border-b border-line pb-3" :inert="celebrating">
       <!-- On narrow screens, validation must not change the title's wrapping mid-press. -->
       <div class="flex min-w-0 flex-1 items-center gap-3 max-[480px]:basis-full">
-        <RouterLink :to="rule ? { path: '/rules', query: { rule: rule.id } } : '/rules'" class="grid size-10 shrink-0 place-items-center rounded-full border border-line text-ink hover:bg-hover" aria-label="Back to the rules">
+        <RouterLink
+          :to="rule ? { path: '/rules', query: { rule: rule.id } } : '/rules'"
+          class="grid size-10 shrink-0 place-items-center rounded-full border border-line text-ink hover:bg-hover"
+          aria-label="Back to the rules"
+          data-editor-arrival-focus
+        >
           <Icon :name="ArrowLeft" :size="18" />
         </RouterLink>
         <div class="min-w-0 flex-1">

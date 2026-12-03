@@ -23,7 +23,7 @@ import {
   ref,
   watch,
 } from 'vue'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { providers as codingAgents } from '../../../../packages/contracts/accounts'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { createAgent } from '../../../../packages/contracts/generated/createAgent'
@@ -93,7 +93,7 @@ import Modal from '../components/Modal.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiSwitch from '../components/UiSwitch.vue'
-import { useDiscardNavigation } from '../discard-navigation'
+import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
 import {
   ArrowLeft,
   ChevronRight,
@@ -1041,11 +1041,7 @@ function open(target?: SectionId) {
   void router.push({ query: target ? { section: target } : {} })
 }
 
-onBeforeRouteLeave(() => {
-  if (leaving.value || !dirty.value || busy.value)
-    return true
-  return confirmLeave()
-})
+guardEditorNavigation(() => leaving.value || !dirty.value ? true : confirmLeave(), 'id')
 
 function beforeUnload(event: BeforeUnloadEvent) {
   if (dirty.value && !leaving.value)

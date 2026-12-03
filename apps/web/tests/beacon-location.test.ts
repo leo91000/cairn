@@ -68,6 +68,16 @@ it('keeps account settings and confirmation on the central origin', async () => 
   expect(url.searchParams.get('return_to')).toBe('https://quiet-cedar-1234abcd.cairn.test/settings/sensitive')
 })
 
+it('marks a keyboard arrival in Beacon Account while preserving the installation return links', async () => {
+  const links = await location('https://cairn.test', 'https://quiet-cedar-1234abcd.cairn.test/settings')
+  const url = new URL(links.accountSettingsUrl('quiet-cedar-1234abcd', false, undefined, undefined, true))
+  const marker = links.accountKeyboardFocusParam
+  expect(url.searchParams.get(marker)).toBe('1')
+  expect(url.searchParams.get('return_to')).toBe('https://quiet-cedar-1234abcd.cairn.test/settings')
+  expect(url.searchParams.get('workspace_return')).toBe('https://quiet-cedar-1234abcd.cairn.test/')
+  expect(new URL(links.accountSettingsUrl('quiet-cedar-1234abcd')).searchParams.has(marker)).toBe(false)
+})
+
 it('restores a workspace return from history when session storage is full', async () => {
   const origin = 'https://quiet-cedar-1234abcd.cairn.test'
   const current = `${origin}/settings/account`

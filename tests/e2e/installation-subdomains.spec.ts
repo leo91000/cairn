@@ -214,6 +214,8 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await page.getByRole('button', { name: 'Open account settings', exact: true }).press('Enter')
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
     expect(new URL(page.url()).origin).toBe(origin)
+    await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeFocused()
+    await expect(page).toHaveURL(url => !url.searchParams.has('cairn_account_focus'))
     await page.getByRole('link', { name: 'Back to Cairn', exact: true }).press('Enter')
     await expect(page).toHaveURL(rulesUrl)
     await expect(rulesHeading).toBeFocused()

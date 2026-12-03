@@ -79,6 +79,60 @@ describe('fil-view', () => {
     expect(filPreviewPlacement({ top: 96, bottom: 166, right: 308 }, 320, 240)).toBeUndefined()
   })
 
+  it('keeps a hovered preview clear of the row above it that has keyboard focus', async () => {
+    const { filPreviewPlacement } = await import('../src/fil-view')
+    const row = { top: 393, bottom: 446, right: 308 }
+    const focused = {
+      top: 340,
+      bottom: 393,
+      left: 12,
+      right: 308,
+    }
+    expect(filPreviewPlacement(row, 320, 600, focused)).toEqual({
+      bottom: 264,
+      left: 8,
+      maxHeight: 328,
+      width: 304,
+    })
+    expect(filPreviewPlacement(row, 320, 500, { ...focused, top: 100 })).toBeUndefined()
+    expect(filPreviewPlacement(row, 1024, 600, focused)).toEqual(filPreviewPlacement(row, 1024, 600))
+  })
+
+  it('scopes letter navigation to the Fil or unclaimed focus on its home page', async () => {
+    const { canNavigateFilRows } = await import('../src/fil-view')
+    const row = {} as HTMLElement
+    const schedule = {} as HTMLElement
+    const body = {} as HTMLElement
+    const root = {} as HTMLElement
+    const document = { body, documentElement: root } as Document
+    const fil = { contains: (element: HTMLElement) => element === row, ownerDocument: document } as HTMLElement
+
+    expect(canNavigateFilRows(fil, row, '/rules')).toBe(true)
+    expect(canNavigateFilRows(fil, schedule, '/rules')).toBe(false)
+    expect(canNavigateFilRows(fil, schedule, '/')).toBe(false)
+    expect(canNavigateFilRows(fil, body, '/rules')).toBe(false)
+    expect(canNavigateFilRows(fil, body, '/')).toBe(true)
+    expect(canNavigateFilRows(fil, root, '/')).toBe(true)
+  })
+
+  it('keeps a pending preview on scroll while its focused button remains fully visible', async () => {
+    const { filPreviewFocusVisible } = await import('../src/fil-view')
+    const bounds = { top: 120, bottom: 174 }
+    const target = { getBoundingClientRect: () => bounds } as HTMLElement
+    const scroller = {
+      getBoundingClientRect: () => ({ top: 90 }),
+      clientTop: 1,
+      clientHeight: 400,
+      ownerDocument: { activeElement: target },
+    } as unknown as HTMLElement
+
+    expect(filPreviewFocusVisible(target, scroller)).toBe(true)
+    bounds.top = 89
+    expect(filPreviewFocusVisible(target, scroller)).toBe(false)
+    bounds.top = 120
+    expect(filPreviewFocusVisible({ ...target }, scroller)).toBe(false)
+  })
+
   it('keeps a preview for actions in its own row or pointer coordinates on the card', async () => {
     class TestNode {}
 
@@ -209,7 +263,18 @@ describe('fil-view', () => {
   it('keeps an empty filter open while focus moves to its close button', async () => {
     class TestNode {}
 
+    class TestElement extends TestNode {
+      constructor(private inPalette: boolean) {
+        super()
+      }
+
+      closest(selector: string) {
+        return selector === '[data-command-palette]' && this.inPalette
+      }
+    }
+
     vi.stubGlobal('Node', TestNode)
+    vi.stubGlobal('HTMLElement', TestElement)
     const { keepFilFilterOpen } = await import('../src/fil-view')
     const close = new TestNode() as Node
     const outside = new TestNode() as Node
@@ -218,6 +283,8 @@ describe('fil-view', () => {
     expect(keepFilFilterOpen('', group, close)).toBe(true)
     expect(keepFilFilterOpen('', group, outside)).toBe(false)
     expect(keepFilFilterOpen('', group, null)).toBe(false)
+    expect(keepFilFilterOpen('', group, new TestElement(true) as unknown as Node)).toBe(true)
+    expect(keepFilFilterOpen('', group, new TestElement(false) as unknown as Node)).toBe(false)
     expect(keepFilFilterOpen('notes', group, outside)).toBe(true)
   })
 

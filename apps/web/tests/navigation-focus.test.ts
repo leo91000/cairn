@@ -61,18 +61,18 @@ it('restores focus to a link while Settings temporarily marks it aria-disabled',
   expect(target.focus).toHaveBeenCalledOnce()
 })
 
-it('uses a captured search key to focus the visible counterpart when the opener is removed', () => {
+it.each(['workspace-search', 'fil-row:chat:1:open', 'fil-section:unread:toggle', 'fil-filter-input'])('restores a captured %s opener to its visible counterpart', (openerKey) => {
   vi.stubGlobal('CSS', { escape: (value: string) => value })
   const desktop = focusTarget(false)
   const phone = focusTarget()
-  vi.mocked(desktop.element.getAttribute).mockReturnValue('workspace-search')
+  vi.mocked(desktop.element.getAttribute).mockReturnValue(openerKey)
   const key = responsiveNavKey(desktop.element)
   vi.mocked(desktop.element.getAttribute).mockReturnValue(null)
   const querySelectorAll = vi.fn(() => [desktop.element, phone.element])
   const document = { querySelectorAll } as unknown as Document
 
   expect(focusResponsiveControl(document, key!)).toBe(true)
-  expect(querySelectorAll).toHaveBeenCalledWith('[data-responsive-nav="workspace-search"]')
+  expect(querySelectorAll).toHaveBeenCalledWith(`[data-responsive-nav="${openerKey}"]`)
   expect(desktop.focus).not.toHaveBeenCalled()
   expect(phone.focus).toHaveBeenCalledOnce()
 })

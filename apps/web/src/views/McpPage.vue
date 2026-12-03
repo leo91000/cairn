@@ -12,8 +12,6 @@ import {
   watch,
 } from 'vue'
 import {
-  onBeforeRouteLeave,
-  onBeforeRouteUpdate,
   useRoute,
   useRouter,
 } from 'vue-router'
@@ -42,7 +40,7 @@ import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiSegments from '../components/UiSegments.vue'
 import UiSwitch from '../components/UiSwitch.vue'
-import { useDiscardNavigation } from '../discard-navigation'
+import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
 import {
   Activity,
   ArrowLeft,
@@ -637,8 +635,7 @@ function confirmNavigation() {
   return leaving.value || !dirty.value ? true : confirmLeave()
 }
 
-onBeforeRouteLeave(confirmNavigation)
-onBeforeRouteUpdate((to, from) => to.params.id !== from.params.id ? confirmNavigation() : true)
+guardEditorNavigation(confirmNavigation, 'id')
 
 function answerLeave(discard: boolean) {
   if (discard)

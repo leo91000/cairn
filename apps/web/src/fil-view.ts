@@ -17,6 +17,7 @@ export function filRowDescription(rowId: string, item: FilItem, previewId?: stri
 
 export function keepFilFilterOpen(query: string, group: HTMLElement, next: EventTarget | null) {
   return Boolean(query) || (next instanceof Node && group.contains(next))
+    || (next instanceof HTMLElement && !!next.closest('[data-command-palette]'))
 }
 
 export function canReadOpenConversation(target: HTMLElement, pointerOutsideConversation: boolean) {
@@ -27,25 +28,65 @@ export function canReadOpenConversation(target: HTMLElement, pointerOutsideConve
   return Boolean(target.closest('main') && !target.closest('dialog, [role="dialog"]'))
 }
 
-export function filPreviewPlacement(row: Pick<DOMRect, 'top' | 'right' | 'bottom'>, width: number, height: number) {
+export function canNavigateFilRows(fil: HTMLElement, target: HTMLElement, path: string) {
+  const { body, documentElement } = fil.ownerDocument
+  return fil.contains(target) || (path === '/' && (target === body || target === documentElement))
+}
+
+type VerticalBounds = Pick<DOMRect, 'top' | 'bottom'>
+
+function previewSpace(top: number, bottom: number, anchor: 'top' | 'bottom', obstacle?: VerticalBounds) {
+  if (!obstacle || obstacle.bottom <= top || obstacle.top >= bottom)
+    return { top, bottom }
+
+  const before = Math.max(top, obstacle.top)
+  const after = Math.min(bottom, obstacle.bottom)
+  if (before - top === bottom - after)
+    return anchor === 'top' ? { top, bottom: before } : { top: after, bottom }
+  return before - top > bottom - after ? { top, bottom: before } : { top: after, bottom }
+}
+
+export function filPreviewPlacement(
+  row: VerticalBounds & Pick<DOMRect, 'right'>,
+  width: number,
+  height: number,
+  focused?: VerticalBounds & Pick<DOMRect, 'left' | 'right'>,
+) {
   const margin = 8
   const gap = 4
-  const above = row.top - margin - gap
-  const below = height - row.bottom - margin - gap
-  const maxHeight = Math.max(above, below)
-  if (maxHeight < 120 || row.bottom <= 0 || row.top >= height)
+  if (row.bottom <= 0 || row.top >= height)
     return undefined
 
   const cardWidth = Math.min(320, width - 2 * margin)
   const beside = row.right + 12 + cardWidth <= width - margin
   const left = beside ? row.right + 12 : Math.max(margin, Math.min(row.right, width - margin) - cardWidth)
-  const vertical = above > below ? { bottom: height - row.top + gap } : { top: row.bottom + gap }
+  const obstacle = focused && focused.left < left + cardWidth && focused.right > left
+    ? { top: focused.top - gap, bottom: focused.bottom + gap }
+    : undefined
+  const above = previewSpace(margin, row.top - gap, 'bottom', obstacle)
+  const below = previewSpace(row.bottom + gap, height - margin, 'top', obstacle)
+  const aboveHeight = above.bottom - above.top
+  const belowHeight = below.bottom - below.top
+  const maxHeight = Math.max(aboveHeight, belowHeight)
+  if (maxHeight < 120)
+    return undefined
+
+  const vertical = aboveHeight > belowHeight ? { bottom: height - above.bottom } : { top: below.top }
   return {
     left,
     width: cardWidth,
     maxHeight,
     ...vertical,
   }
+}
+
+export function filPreviewFocusVisible(target: HTMLElement, scroller: HTMLElement) {
+  if (scroller.ownerDocument.activeElement !== target)
+    return false
+
+  const bounds = target.getBoundingClientRect()
+  const top = scroller.getBoundingClientRect().top + scroller.clientTop
+  return bounds.top >= top && bounds.bottom <= top + scroller.clientHeight
 }
 
 export function filPreviewOwnsFocus(trigger: HTMLElement, target: EventTarget | null) {

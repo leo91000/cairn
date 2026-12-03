@@ -2592,7 +2592,7 @@ test('a browser history jump between connections asks before discarding edits', 
   const dialog = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
   await expect(dialog).toBeVisible()
   await dialog.getByRole('button', { name: 'Discard changes', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Earlier connection', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Earlier connection', exact: true })).toBeFocused()
 })
 
 test('a late test result cannot restore a deleted connection when refreshing fails', async ({ page, workspace }) => {

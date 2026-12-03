@@ -9,6 +9,28 @@ import {
 } from './fixtures'
 import { openSettings, sidebar } from './navigation'
 
+test('a long Account email reflows inside the phone and narrow desktop panes', async ({ page, workspace }) => {
+  const { email } = workspace.emailProof()
+  expect(email).toMatch(/^browser_[a-f0-9]{32}@example\.test$/)
+  await page.setViewportSize({ width: 320, height: 844 })
+  await page.goto(workspacePath('/settings/account'))
+  await signIn(page)
+  const methods = page.getByRole('region', { name: 'Sign-in methods' })
+  await expect(methods.getByText(`${email} · Keep at least one sign-in method.`)).toBeVisible()
+
+  for (const width of [320, 641]) {
+    await page.setViewportSize({ width, height: 844 })
+    await expect.poll(() => methods.evaluate((element) => {
+      const scroller = element.closest('.page')!
+      return Math.max(
+        element.scrollWidth - element.clientWidth,
+        scroller.scrollWidth - scroller.clientWidth,
+        document.documentElement.scrollWidth - innerWidth,
+      )
+    })).toBeLessThanOrEqual(1)
+  }
+})
+
 test('the phone Settings dock moves keyboard focus from Plugins into Settings', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(workspacePath('/plugins'))

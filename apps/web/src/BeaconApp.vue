@@ -1135,7 +1135,7 @@ onMounted(async () => {
       <h1 class="font-heading text-2xl mb-3">
         {{ installation?.name || (session.installations.length ? 'Your installations' : 'No installations yet') }}
       </h1>
-      <p class="text-muted mb-5">
+      <p class="text-muted mb-5 wrap-anywhere">
         You’re signed in as {{ session.account?.email }}.
       </p>
       <PendingInvitations @accepted="id => openInstallation({ id, name: '' })" />

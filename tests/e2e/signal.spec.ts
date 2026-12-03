@@ -158,6 +158,11 @@ test('workspace keyboard navigation bypasses a long Fil', async ({ page, workspa
   await page.keyboard.press('Tab')
   await expect(page.getByRole('button', { name: 'Schedule an agent', exact: true })).toBeFocused()
 
+  for (const key of ['j', 'k']) {
+    await page.keyboard.press(key)
+    await expect(page.getByRole('button', { name: 'Schedule an agent', exact: true })).toBeFocused()
+  }
+
   await skip.press('Enter')
   await expect(page.getByRole('main')).toBeFocused()
   await page.keyboard.press('Tab')
@@ -185,8 +190,121 @@ test('the Fil search toggle closes an empty focused search', async ({ page }) =>
   await expect(input).not.toBeFocused()
 })
 
+test('a focused desktop Fil row hands off to the conversation at the phone breakpoint', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await signIn(page)
+  const row = filList(page).getByRole('button', { name: 'Open “fixture:hang”', exact: true })
+  await row.press('Enter')
+  await expect(row).toHaveAttribute('aria-current', 'page')
+  await expect(row).toBeFocused()
+
+  await page.setViewportSize({ width: 640, height: 844 })
+  await expect(page.getByRole('link', { name: 'Back to the Fil' })).toBeFocused()
+})
+
+test('closing Search restores the focused Fil control across the phone breakpoint', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await signIn(page)
+  const palette = page.getByRole('dialog', { name: 'Search and commands' })
+  const row = filList(page).getByRole('button', { name: /^Open “/ }).first()
+  const section = filList(page).locator('button[aria-expanded]').first()
+  const filter = page.getByRole('textbox', { name: 'Filter conversations' })
+
+  for (const control of [row, section, filter]) {
+    if (control === filter)
+      await page.getByRole('button', { name: 'Filter the Fil', exact: true }).click()
+    await control.focus()
+    await page.keyboard.press('Control+k')
+    await expect(palette).toBeVisible()
+    await page.setViewportSize({ width: 640, height: 844 })
+    await expect(page.getByRole('heading', { name: 'Fil', exact: true })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(palette).toBeHidden()
+    await expect(control).toBeFocused()
+    await page.setViewportSize({ width: 641, height: 844 })
+    await expect(control).toBeFocused()
+  }
+})
+
 test.describe('hover previews', () => {
   test.use({ hasTouch: false })
+
+  async function seedUnreadPreviews(page: Page, workspace: Workspace, withPreview: (index: number) => boolean) {
+    await page.setViewportSize({ width: 320, height: 600 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await useRelayForHttpMocks(page)
+    const seed = await workspace.api('/api/chats', 'POST', {})
+    const now = Date.now()
+    const chats = Array.from({ length: 14 }, (_, index) => ({
+      ...seed,
+      id: randomUUID(),
+      title: `Preview result ${index}`,
+      status: 'succeeded',
+      unread: true,
+      finishedAt: now - index * 1000,
+      updatedAt: now - index * 1000,
+      preview: withPreview(index) ? Array.from({ length: 12 }, (_, line) => `Result ${index}, line ${line + 1}`).join('\n') : null,
+    }))
+    await page.route('**/api/chats/stream?**', route => route.fulfill({
+      contentType: 'text/event-stream',
+      body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
+        events: [],
+        state: {
+          run: null,
+          chat: null,
+          chats,
+          artifacts: [],
+        },
+        reset: true,
+        more: false,
+      })}\n\n`,
+    }))
+    await signIn(page)
+    await page.evaluate(() => document.fonts.ready)
+  }
+
+  test('a keyboard result preview opens after J first scrolls the Unread list', async ({ page, workspace }) => {
+    await seedUnreadPreviews(page, workspace, () => true)
+    const list = filList(page)
+    const rows = list.getByRole('button', { name: /^Open “Preview result/ })
+    const preview = page.getByRole('tooltip')
+    await rows.first().focus()
+    await expect(preview).toContainText('Result 0, line 1')
+    const initialScroll = await list.evaluate(element => element.scrollTop)
+
+    for (let index = 1; index < await rows.count(); index++) {
+      await page.keyboard.press('j')
+      await expect(rows.nth(index)).toBeFocused()
+      if (await list.evaluate(element => element.scrollTop) > initialScroll) {
+        await expect(preview).toContainText(`Result ${index}, line 1`)
+        return
+      }
+    }
+
+    throw new Error('Keyboard navigation did not scroll the Unread list')
+  })
+
+  test('a hovered result preview leaves the preceding keyboard-focused row uncovered', async ({ page, workspace }) => {
+    await seedUnreadPreviews(page, workspace, index => index === 8)
+    const list = filList(page)
+    const button = list.getByRole('button', { name: 'Open “Preview result 8”', exact: true })
+    await button.evaluate((element) => {
+      const scroller = element.closest('[aria-label="Conversations"]')!
+      scroller.scrollTop += element.getBoundingClientRect().top - 393
+    })
+    const focused = list.getByRole('button', { name: 'Open “Preview result 7”', exact: true })
+    await list.getByRole('button', { name: 'More actions for “Preview result 6”', exact: true }).focus()
+    await page.keyboard.press('Tab')
+    await expect(focused).toBeFocused()
+    await button.hover()
+    await expect(focused).toBeFocused()
+    const preview = page.getByRole('tooltip')
+    await expect(preview).toBeVisible()
+
+    const row = (await focused.locator('xpath=..').boundingBox())!
+    const tip = (await preview.boundingBox())!
+    expect(tip.y + tip.height <= row.y || tip.y >= row.y + row.height).toBe(true)
+  })
 
   test('a narrow Fil preview leaves the focused row clear of pointer hits', async ({ page, workspace }) => {
     await page.setViewportSize({ width: 320, height: 600 })
