@@ -210,8 +210,16 @@ export function accountSettingsUrl(slug: string, confirm = false, accountId?: st
   url.searchParams.set('workspace_return', installationUrl(slug, returnTarget))
   if (installationHost === slug && accountId && installationId) {
     const draftReturn = stashAccountDrafts(accountId, installationId)
-    if (draftReturn)
+    if (draftReturn) {
       url.searchParams.set(accountDraftReturnParam, draftReturn)
+      try {
+        // Browser Back can reload this entry without following the Account return link.
+        // WebKit can also reload it without the serialized history state.
+        current.searchParams.set(accountDraftReturnParam, draftReturn)
+        window.history.replaceState({ ...window.history.state, cairnDraftReturnId: draftReturn }, '', current.href)
+      }
+      catch {}
+    }
   }
 
   if (confirm)
@@ -265,13 +273,18 @@ export function takeAccountDraftReturn() {
     return
 
   const url = new URL(window.location.href)
-  const id = url.searchParams.get(accountDraftReturnParam)
-  if (id !== null) {
+  const urlId = url.searchParams.get(accountDraftReturnParam)
+  const state = window.history.state
+  const hasDraftState = state && typeof state === 'object' && 'cairnDraftReturnId' in state
+  const { cairnDraftReturnId, ...rest } = hasDraftState ? state : {}
+  if (urlId !== null || hasDraftState) {
     url.searchParams.delete(accountDraftReturnParam)
-    window.history.replaceState(window.history.state, '', url.href)
+    window.history.replaceState(hasDraftState ? rest : state, '', url.href)
   }
 
-  return validAccountDraftReturn(id) ? id : undefined
+  if (validAccountDraftReturn(urlId))
+    return urlId
+  return validAccountDraftReturn(cairnDraftReturnId) ? cairnDraftReturnId : undefined
 }
 
 export function sharedPreference(name: string) {

@@ -110,6 +110,16 @@ it('derives a phone Fil return target and section from the departing conversatio
   expect(conversationFilOrigin(undefined, sections)).toBeUndefined()
 })
 
+it('prefers the live section when a conversation moves while open on a phone', () => {
+  const previous = { key: 'chat:working', section: 'running' }
+  const recent = [{ key: 'recent', items: [{ key: 'chat:working', chatId: 'working' }] }] as FilSection[]
+
+  expect(conversationFilOrigin('working', recent, previous)).toEqual({ key: 'chat:working', section: 'recent' })
+  expect(conversationFilOrigin(undefined, recent, previous)).toEqual({ key: 'chat:working', section: 'recent' })
+  expect(conversationFilOrigin('working', [], previous)).toEqual(previous)
+  expect(conversationFilOrigin(undefined, [], previous)).toEqual(previous)
+})
+
 it('reveals the focused workspace element with the nearest scroll alignment', () => {
   const target = focusTarget()
   expect(focusAndReveal(target.element)).toBe(true)

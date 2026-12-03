@@ -227,6 +227,58 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await expect(composer).toHaveValue(unsent)
     await composer.fill('')
 
+    await test.step('a full session store preserves an unsent message after a fresh load on browser Back', async () => {
+      const privateDraft = 'The private rehearsal begins at the harbor'
+      const workspace = `${hostedOrigin}/chats`
+      await page.evaluate(() => {
+        let length = 0
+        for (let step = 1024 * 1024; step >= 1; step /= 2) {
+          while (true) {
+            try {
+              sessionStorage.setItem('test-quota-padding', 'x'.repeat(length + step))
+              length += step
+            }
+            catch (error) {
+              if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError')
+                throw error
+              break
+            }
+          }
+        }
+
+        document.documentElement.dataset.beforeAccount = 'true'
+      })
+      await composer.fill(privateDraft)
+      expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), privateDraft)).toBe(false)
+
+      const accountRequest = page.waitForRequest((request) => {
+        const url = new URL(request.url())
+        return request.isNavigationRequest() && url.origin === origin && url.pathname.endsWith('/settings/account')
+      })
+      const sidebar = page.getByRole('complementary', { name: 'Sidebar' })
+      await sidebar.getByRole('button', { name: /^Account(?::|$)/ }).click()
+      await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+      const request = await accountRequest
+      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      const requestValues = new URL(request.url()).searchParams.values()
+      for (const value of [...requestValues, request.url(), await request.headerValue('referer'), await page.evaluate(() => document.referrer)])
+        expect(decodeURIComponent(value ?? '').replaceAll('+', ' ')).not.toContain(privateDraft)
+
+      await page.goBack()
+      await expect(composer).toBeVisible()
+      if (await page.locator('html').getAttribute('data-before-account') === 'true')
+        await page.reload()
+      await expect(page).toHaveURL(workspace)
+      await expect(composer).toHaveValue(privateDraft)
+      expect(await page.evaluate(() => ({
+        historyId: history.state?.cairnDraftReturnId,
+        returns: Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:')),
+      }))).toEqual({ historyId: undefined, returns: [] })
+
+      await page.evaluate(() => sessionStorage.removeItem('test-quota-padding'))
+      await composer.fill('')
+    })
+
     await test.step('a full session store preserves a search draft through Beacon Account', async () => {
       await page.evaluate(() => localStorage.setItem('test-full-session-storage', '1'))
       await page.addInitScript((workspaceOrigin) => {

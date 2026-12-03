@@ -43,6 +43,46 @@ describe('fil-view', () => {
     vi.resetModules()
   })
 
+  it('chooses a fully visible enabled row or toggle for a scrolled-away menu', async () => {
+    const { visibleFilMenuControl } = await import('../src/fil-view')
+    const documentElement = { clientWidth: 720, clientHeight: 320 }
+    const scroller = {
+      parentElement: documentElement,
+      clientTop: 1,
+      clientLeft: 1,
+      clientHeight: 238,
+      clientWidth: 258,
+      getBoundingClientRect: () => ({ top: 40, left: 0 }),
+    }
+    const ownerDocument = {
+      documentElement,
+      defaultView: { getComputedStyle: () => ({ overflowX: 'auto', overflowY: 'auto' }) },
+    }
+    const control = (top: number, bottom: number, disabled = false) => ({
+      disabled,
+      ownerDocument,
+      parentElement: scroller,
+      getClientRects: () => [{}],
+      getBoundingClientRect: () => ({
+        top,
+        bottom,
+        left: 8,
+        right: 250,
+      }),
+    })
+    const disabled = control(44, 60, true)
+    const above = control(20, 33)
+    const clipped = control(30, 65)
+    const visible = control(65, 110)
+    const below = control(280, 300)
+    const querySelectorAll = vi.fn(() => [above, clipped, disabled, visible, below])
+    const list = { querySelectorAll } as unknown as HTMLElement
+
+    expect(visibleFilMenuControl(list)).toBe(visible)
+    querySelectorAll.mockReturnValue([above, clipped, disabled, below])
+    expect(visibleFilMenuControl(list)).toBeUndefined()
+  })
+
   it('retains the gap above the first visible Fil row when a section heading is clipped', async () => {
     const { captureFilScrollAnchor } = await import('../src/fil-view')
 

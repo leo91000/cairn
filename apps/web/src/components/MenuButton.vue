@@ -7,6 +7,7 @@ import {
   useId,
 } from 'vue'
 import { trackMenuAnchor } from '../menu-anchor'
+import { revealClippedFocus } from '../navigation-focus'
 
 // A trigger and a small action menu in the top layer, so it is never clipped by a scroller or a
 // rounded mosaic and still opens above modal dialogs. Arrow keys, Home/End, Escape and Tab follow
@@ -26,7 +27,7 @@ const props = withDefaults(defineProps<{
   describedby?: string
   /** Keep a menu at screen scale when its trigger lives in a zoomed graph. */
   teleport?: boolean
-  /** A visible focus target when the trigger has scrolled out of view. */
+  /** Where to return focus when the trigger has scrolled out of view. */
   clippedTriggerFocus?: () => HTMLElement | null | undefined
 }>(), { placement: 'below', align: 'end', width: 224 })
 const emit = defineEmits<{ open: [], close: [] }>()
@@ -145,10 +146,12 @@ function hide(restore = true) {
 
 function dismissClipped() {
   const hadFocus = menu.value?.contains(document.activeElement)
-  const fallback = props.clippedTriggerFocus?.()
+  const fallback = hadFocus ? props.clippedTriggerFocus?.() : undefined
   hide(Boolean(hadFocus && !fallback && trigger.value?.isConnected && trigger.value.getClientRects().length))
-  if (hadFocus && fallback?.getClientRects().length)
+  if (fallback?.getClientRects().length) {
     fallback.focus({ preventScroll: true })
+    revealClippedFocus(fallback)
+  }
 }
 
 function outside(event: Event) {

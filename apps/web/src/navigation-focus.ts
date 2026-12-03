@@ -15,12 +15,13 @@ export interface FilConversationOrigin {
   section?: string
 }
 
-export function conversationFilOrigin(chatId: string | undefined, sections: FilSection[]): FilConversationOrigin | undefined {
-  if (!chatId)
+export function conversationFilOrigin(chatId: string | undefined, sections: FilSection[], previous?: FilConversationOrigin): FilConversationOrigin | undefined {
+  const key = chatId ? `chat:${chatId}` : previous?.key
+  if (!key)
     return undefined
 
-  const section = sections.find(section => section.items.some(item => item.chatId === chatId))
-  return { key: `chat:${chatId}`, section: section?.key }
+  const section = sections.find(section => section.items.some(item => item.key === key))
+  return { key, section: section?.key ?? (previous?.key === key ? previous.section : undefined) }
 }
 
 export type DialogReturnFocus = HTMLElement | (() => HTMLElement | undefined | false)
@@ -45,9 +46,14 @@ export function focusAndReveal(target: HTMLElement | null | undefined) {
 }
 
 export function revealClippedFocus(target: Element) {
+  if (focusIsClipped(target))
+    target.scrollIntoView({ block: 'nearest' })
+}
+
+export function focusIsClipped(target: Element) {
   const { defaultView: view, documentElement } = target.ownerDocument
   if (!view)
-    return
+    return false
 
   const bounds = target.getBoundingClientRect()
   let left = 0
@@ -71,8 +77,7 @@ export function revealClippedFocus(target: Element) {
     }
   }
 
-  if (bounds.left < left || bounds.right > right || bounds.top < top || bounds.bottom > bottom)
-    target.scrollIntoView({ block: 'nearest' })
+  return bounds.left < left || bounds.right > right || bounds.top < top || bounds.bottom > bottom
 }
 
 export function focusIsUnclaimed(document: Document) {

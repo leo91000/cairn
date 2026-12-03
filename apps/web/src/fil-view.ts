@@ -1,6 +1,7 @@
 import type { FilItem, FilSectionKey } from './signal'
 import { ref } from 'vue'
 import { rememberWorkspacePath } from './beacon-location'
+import { focusIsClipped } from './navigation-focus'
 import { localDateTime } from './schedule-time'
 import { isUnread, tomorrowMorning } from './signal'
 
@@ -173,6 +174,13 @@ export function revealFilFocus(target: HTMLElement, scroller: HTMLElement) {
 
   if (row.top < visibleTop || row.bottom > visibleBottom)
     target.scrollIntoView({ block: 'nearest' })
+}
+
+export function visibleFilMenuControl(list: HTMLElement | undefined) {
+  const controls = list?.querySelectorAll<HTMLButtonElement>('button[data-fil-control="open"], button[data-fil-section-control="toggle"]')
+  return Array.from(controls ?? []).find(control =>
+    !control.disabled && control.getClientRects().length && !focusIsClipped(control),
+  )
 }
 
 const legacyStorageKey = 'cairn.fil.collapsed'

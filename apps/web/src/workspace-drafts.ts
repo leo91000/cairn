@@ -36,8 +36,8 @@ export function clearPendingWorkspaceDrafts() {
   pendingDrafts.clear()
 }
 
-export function validAccountDraftReturn(value: string | null): value is string {
-  return value !== null && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(value)
+export function validAccountDraftReturn(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(value)
 }
 
 function removeExpiredReturns() {

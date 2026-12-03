@@ -250,6 +250,32 @@ isolatedWorkspaceTest('phone Fil hands keyboard focus to a running conversation 
   await expect(row).toBeInViewport({ ratio: 1 })
 })
 
+isolatedWorkspaceTest('phone Fil returns keyboard focus to the collapsed section a conversation moved into', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const title = 'Running conversation that moves to Recent'
+  const { run } = await startConversation(workspace, title, 'Wait. fixture:chat-hang')
+  await expect.poll(() => workspace.service.store.run(run.id)?.status).toBe('running')
+  await signIn(page, false)
+
+  const running = filList(page).getByRole('region', { name: 'Running', exact: true })
+  await expect(running.getByRole('button', { name: 'Running 1', exact: true })).toBeVisible()
+  await running.getByRole('button', { name: `Open “${title}”`, exact: true }).press('Enter')
+  const back = page.getByRole('link', { name: 'Back to the Fil', exact: true })
+  await expect(back).toBeFocused()
+
+  const stop = page.getByRole('button', { name: 'Stop response', exact: true })
+  await stop.press('Enter')
+  await expect(stop).toBeHidden()
+  await back.press('Enter')
+
+  await expect(page).toHaveURL(workspacePath('/'))
+  await expect(running).toBeHidden()
+  const recent = filList(page).getByRole('button', { name: /^Recent \d+$/ })
+  await expect(recent).toHaveAttribute('aria-expanded', 'false')
+  await expect(recent).toBeFocused()
+  await expect(recent).toBeInViewport({ ratio: 1 })
+})
+
 test('Back to the Fil hands focus to the open desktop row when widening from 640px to 641px', async ({ page }) => {
   await page.setViewportSize({ width: 640, height: 844 })
   await signIn(page)
@@ -1010,6 +1036,38 @@ isolatedWorkspaceTest('a live Needs you update keeps the focused collapsed Recen
   finally {
     deliverUpdate.resolve()
   }
+})
+
+isolatedWorkspaceTest('a scrolled-away Fil row menu returns keyboard focus inside the visible scrollport', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 720, height: 320 })
+  for (let index = 0; index < 18; index++) {
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    workspace.service.store.put('chats', { id: chat.id, title: `Conversation ${index + 1}` })
+  }
+
+  await signIn(page)
+
+  const trigger = filList(page).getByRole('button', { name: /^More actions for/ }).first()
+  await trigger.scrollIntoViewIfNeeded()
+  await trigger.press('Enter')
+  const menu = page.getByRole('menu', { name: /^More actions for/ })
+  await expect(menu.getByRole('menuitem').first()).toBeFocused()
+
+  const scrollport = page.locator('[data-fil-scroller]')
+  const bounds = (await scrollport.boundingBox())!
+  await page.mouse.move(bounds.x + 14, bounds.y + bounds.height / 2)
+  await page.mouse.wheel(0, 500)
+  await expect(menu).toBeHidden()
+  await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+  await expect(sidebar(page).getByRole('button', { name: 'Filter the Fil', exact: true })).not.toBeInViewport()
+  await expect.poll(() => scrollport.evaluate((element) => {
+    const active = element.ownerDocument.activeElement
+    const viewport = element.getBoundingClientRect()
+    const focus = active?.getBoundingClientRect()
+    return !!focus && element.querySelector('[aria-label="Conversations"]')?.contains(active)
+      && focus.top >= viewport.top && focus.bottom <= viewport.bottom
+      && focus.left >= viewport.left && focus.right <= viewport.right
+  })).toBe(true)
 })
 
 isolatedWorkspaceTest('a live Needs you update moves the open Unread actions menu with its trigger', async ({ page, workspace }) => {

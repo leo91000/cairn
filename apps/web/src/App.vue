@@ -730,8 +730,7 @@ watch([() => route.path, routeChatId, selectedFilOrigin, listedConversation], as
     return
 
   const conversation = findConversation(id)
-  const currentOrigin = conversationFilOrigin(conversation?.id, filSections(fil.value))
-  const origin = explicitOrigin ?? currentOrigin ?? departingOrigin
+  const origin = conversationFilOrigin(conversation?.id, filSections(fil.value), explicitOrigin ?? departingOrigin)
   if (origin)
     focusPhoneFilOrigin(phoneFil.value, origin)
 

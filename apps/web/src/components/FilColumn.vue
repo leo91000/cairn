@@ -41,6 +41,7 @@ import {
   revealFocusedFilControl,
   setFilSectionCollapsed,
   toggleFilSection,
+  visibleFilMenuControl,
 } from '../fil-view'
 import {
   Check,
@@ -58,7 +59,7 @@ import {
   Search,
   X,
 } from '../icons'
-import { focusIsUnclaimed } from '../navigation-focus'
+import { focusIsClipped, focusIsUnclaimed } from '../navigation-focus'
 import { localReads, markRead } from '../reads'
 import { typingTarget } from '../shortcuts'
 import {
@@ -237,8 +238,28 @@ const working = computed(() => [...new Map(views.value.all
 const searchOpen = filSearchOpen
 const searching = computed(() => searchOpen.value || !!filter.value)
 
+let menuReturnTarget: HTMLElement | null | undefined
+let menuReturnTimer: ReturnType<typeof setTimeout> | undefined
+
+function visibleControlOrFilter() {
+  return visibleFilMenuControl(listScroller.value) ?? (searching.value ? filterInput.value : filterToggle.value)
+}
+
+function settleMenuReturnFocus(target: HTMLElement) {
+  clearTimeout(menuReturnTimer)
+  // The wheel can keep moving the scrollport after the trigger first leaves it.
+  menuReturnTimer = setTimeout(() => {
+    menuReturnTarget = undefined
+    if (props.active && document.activeElement === target && focusIsClipped(target))
+      focusFilElement(visibleControlOrFilter())
+  }, 120)
+}
+
 function filMenuReturnFocus() {
-  return searching.value ? filterInput.value : filterToggle.value
+  menuReturnTarget = visibleControlOrFilter()
+  if (menuReturnTarget)
+    settleMenuReturnFocus(menuReturnTarget)
+  return menuReturnTarget
 }
 
 async function openSearch() {
@@ -514,6 +535,9 @@ function onScroll(event: Event) {
   const list = listScroller.value
   if (!scroller || !list || event.currentTarget !== scroller)
     return
+
+  if (menuReturnTarget)
+    settleMenuReturnFocus(menuReturnTarget)
 
   if (peekTarget) {
     if (!keepFilPreviewOnScroll(peekTarget, scroller, peekPointer, peekCard.value?.getBoundingClientRect())) {
@@ -802,6 +826,7 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   unmounting = true
+  clearTimeout(menuReturnTimer)
   hostScroller?.removeEventListener('scroll', onScroll)
   hostScroller = null
   shortViewport?.removeEventListener('change', onShortViewportChange)

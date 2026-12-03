@@ -213,7 +213,7 @@ function useLocalStorage() {
   return items
 }
 
-it('returns a quota-limited draft from installation-only storage using a one-time ID', async () => {
+it.each(['link', 'history'])('returns a quota-limited draft from installation-only storage via %s', async (source) => {
   const central = 'https://cairn.test'
   const slug = 'quiet-cedar-1234abcd'
   const workspace = `https://${slug}.cairn.test/chats`
@@ -222,6 +222,16 @@ it('returns a quota-limited draft from installation-only storage using a one-tim
   fullSessionStorage()
   const storage = useLocalStorage()
   const leaving = await location(central, workspace)
+  const workspaceLocation = new URL(workspace)
+  const history = {
+    state: { position: 1 },
+    replaceState(state: { position: number }, _title: string, url?: string) {
+      this.state = state
+      if (url)
+        workspaceLocation.href = url
+    },
+  }
+  vi.stubGlobal('window', { location: workspaceLocation, history })
   const { accountDraftReturnParam, saveWorkspaceDraft } = await import('../src/workspace-drafts')
   leaving.rememberWorkspacePath('/chats', 'account', 'installation')
   saveWorkspaceDraft(key, text, 'true')
@@ -232,18 +242,35 @@ it('returns a quota-limited draft from installation-only storage using a one-tim
   expect(accountUrl.origin).toBe(central)
   expect(accountUrl.searchParams.get('workspace_return')).toBe(workspace)
   expect(decodeURIComponent(accountUrl.href).replaceAll('+', ' ')).not.toContain(text)
+  expect(workspaceLocation.searchParams.get(accountDraftReturnParam)).toBe(id)
+  expect(decodeURIComponent(workspaceLocation.href).replaceAll('+', ' ')).not.toContain(text)
   expect(storage.size).toBe(1)
+  expect(history.state).toMatchObject({ position: 1, cairnDraftReturnId: id })
+  expect(JSON.stringify(history.state)).not.toContain(text)
 
   const beacon = await location(central, accountUrl.href)
   expect(beacon.takeAccountDraftReturn()).toBeUndefined()
   const installation = { id: 'installation', slug }
   const returnUrl = beacon.accountWorkspaceDestination(installation, [installation], workspace, null, id)!
   expect(new URL(returnUrl).searchParams.get(accountDraftReturnParam)).toBe(id)
-  const arriving = await location(central, returnUrl)
-  const replaceState = vi.fn()
-  vi.stubGlobal('window', { location: new URL(returnUrl), history: { state: { position: 1 }, replaceState } })
+  const arrivalUrl = source === 'history' ? workspace : returnUrl
+  const arriving = await location(central, arrivalUrl)
+  const current = new URL(arrivalUrl)
+  const preservedState = source === 'history'
+    ? { position: 1, cairnWorkspaceReturn: { accountId: 'account', installationId: 'installation', path: '/chats' } }
+    : { position: 2 }
+  const arrivingHistory = {
+    state: source === 'history' ? history.state : preservedState,
+    replaceState: vi.fn((state: { position: number }, _title: string, url: string) => {
+      arrivingHistory.state = state
+      current.href = url
+    }),
+  }
+  vi.stubGlobal('window', { location: current, history: arrivingHistory })
   const returnedId = arriving.takeAccountDraftReturn()
-  expect(replaceState).toHaveBeenCalledWith({ position: 1 }, '', workspace)
+  expect(returnedId).toBe(id)
+  expect(arrivingHistory.replaceState).toHaveBeenCalledExactlyOnceWith(preservedState, '', workspace)
+  expect(arriving.takeAccountDraftReturn()).toBeUndefined()
   const { readWorkspaceDraft, restoreAccountDrafts } = await import('../src/workspace-drafts')
 
   restoreAccountDrafts(undefined, 'account', 'installation')
