@@ -101,7 +101,7 @@ import {
 } from './settings-paths'
 import { modifier, typingTarget } from './shortcuts'
 import { filOf, filSections, filViews } from './signal'
-import { workspaceActionsKey } from './workspace-actions'
+import { activateNewConversation, workspaceActionsKey } from './workspace-actions'
 
 useAgentPortraits()
 const router = useRouter()
@@ -121,6 +121,7 @@ provide(workspaceActionsKey, {
     connectionOpener = opener
     connectionOpen.value = true
   },
+  followNewConversation,
   openPhoneFilConversation,
   returnToPhoneFil,
 })
@@ -143,11 +144,18 @@ function trackConversationPointer(event: PointerEvent) {
   pointerOutsideConversation.value = !(event.target instanceof Element && event.target.closest('main, [data-fil-key]'))
 }
 
-function newConversation(text?: string) {
+async function newConversation(text?: string) {
   if (route.path.startsWith('/chats') && conversationView.value?.newConversation)
     return conversationView.value.newConversation(text)
 
-  return router.push({ path: '/chats', query: text ? { draft: text } : undefined })
+  const failure = await router.push('/chats')
+  if (!failure && text) {
+    await nextTick()
+    if (route.path === '/chats')
+      conversationView.value?.setDraft(text)
+  }
+
+  return failure
 }
 
 // One sidebar holds the whole navigation: the installation, new work, search, Rules, the run journal
@@ -293,7 +301,7 @@ async function navigateWorkspace(to: string, keyboard: boolean, opener?: HTMLEle
     focusDestination(route.path)
 }
 
-async function createFromPalette(text: string, keyboard: boolean, opener: HTMLElement | null) {
+async function openNewConversation(text: string, keyboard: boolean, opener: HTMLElement | null) {
   if (await handOffNavigation(() => newConversation(text), keyboard, opener) && keyboard && route.path === '/chats')
     focusDestination(route.path)
 }
@@ -324,18 +332,10 @@ function followSettings(event: MouseEvent, navigate: (event: MouseEvent) => Prom
   return followWorkspacePage(event, navigate, '/settings')
 }
 
-async function followNewConversation(event: MouseEvent) {
-  if (navigationDisabled.value) {
-    event.preventDefault()
-    return
-  }
-
-  if (!plainLinkActivation(event))
-    return
-  event.preventDefault()
-  await newConversation()
-  if (event.detail === 0 && route.path === '/chats')
-    focusDestination(route.path)
+function followNewConversation(event: MouseEvent) {
+  activateNewConversation(event, navigationDisabled.value, (keyboard, opener) => {
+    void openNewConversation('', keyboard, opener)
+  })
 }
 
 async function backFromIntegrations(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) {
@@ -854,7 +854,7 @@ function key(event: KeyboardEvent) {
   }
   else if (letter === 'c') {
     event.preventDefault()
-    newConversation()
+    void openNewConversation('', true, document.activeElement as HTMLElement | null)
   }
   else if (letter === 'r') {
     const composer = document.querySelector<HTMLTextAreaElement>('.chat-composer textarea')
@@ -1257,7 +1257,7 @@ function submitSnooze() {
     @close="closePalette"
     @shortcuts="openShortcuts"
     @navigate="navigateWorkspace"
-    @create="createFromPalette"
+    @create="openNewConversation"
     @trash="openTrash"
   />
   <ShortcutSheet v-if="shortcutsOpen" @close="shortcutsOpen = false" />

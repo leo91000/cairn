@@ -193,3 +193,89 @@ it('prefers the latest workspace return as session storage fills and recovers', 
   expect(history.state).toEqual({ position: 2 })
   expect(links.storedWorkspacePath()).toBe('/chats/1')
 })
+
+function fullSessionStorage() {
+  vi.stubGlobal('sessionStorage', {
+    getItem: () => null,
+    setItem() { throw new DOMException('Storage full', 'QuotaExceededError') },
+  })
+}
+
+function useLocalStorage() {
+  const items = new Map<string, string>()
+  vi.stubGlobal('localStorage', {
+    get length() { return items.size },
+    getItem: (key: string) => items.get(key) ?? null,
+    setItem: (key: string, value: string) => items.set(key, value),
+    removeItem: (key: string) => items.delete(key),
+    key: (index: number) => [...items.keys()][index] ?? null,
+  })
+  return items
+}
+
+it('returns a quota-limited draft from installation-only storage using a one-time ID', async () => {
+  const central = 'https://cairn.test'
+  const slug = 'quiet-cedar-1234abcd'
+  const workspace = `https://${slug}.cairn.test/chats`
+  const key = 'cairn-chat-draft:installation:new:agent:'
+  const text = 'Private invitation to the rehearsal'
+  fullSessionStorage()
+  const storage = useLocalStorage()
+  const leaving = await location(central, workspace)
+  const { accountDraftReturnParam, saveWorkspaceDraft } = await import('../src/workspace-drafts')
+  leaving.rememberWorkspacePath('/chats', 'account', 'installation')
+  saveWorkspaceDraft(key, text, 'true')
+
+  const accountUrl = new URL(leaving.accountSettingsUrl(slug, false, 'account', 'installation'))
+  const id = accountUrl.searchParams.get(accountDraftReturnParam)
+  expect(id).toBeTruthy()
+  expect(accountUrl.origin).toBe(central)
+  expect(accountUrl.searchParams.get('workspace_return')).toBe(workspace)
+  expect(decodeURIComponent(accountUrl.href).replaceAll('+', ' ')).not.toContain(text)
+  expect(storage.size).toBe(1)
+
+  const beacon = await location(central, accountUrl.href)
+  expect(beacon.takeAccountDraftReturn()).toBeUndefined()
+  const installation = { id: 'installation', slug }
+  const returnUrl = beacon.accountWorkspaceDestination(installation, [installation], workspace, null, id)!
+  expect(new URL(returnUrl).searchParams.get(accountDraftReturnParam)).toBe(id)
+  const arriving = await location(central, returnUrl)
+  const replaceState = vi.fn()
+  vi.stubGlobal('window', { location: new URL(returnUrl), history: { state: { position: 1 }, replaceState } })
+  const returnedId = arriving.takeAccountDraftReturn()
+  expect(replaceState).toHaveBeenCalledWith({ position: 1 }, '', workspace)
+  const { readWorkspaceDraft, restoreAccountDrafts } = await import('../src/workspace-drafts')
+
+  restoreAccountDrafts(undefined, 'account', 'installation')
+  restoreAccountDrafts(returnedId, 'another-account', 'installation')
+  expect(readWorkspaceDraft(key).text).toBeNull()
+  restoreAccountDrafts(returnedId, 'account', 'installation')
+  expect(readWorkspaceDraft(key)).toEqual({ text, plan: 'true' })
+  expect(storage.size).toBe(0)
+})
+
+it('removes expired account drafts and keeps in-memory edits when both stores are full', async () => {
+  fullSessionStorage()
+  const storage = useLocalStorage()
+  const central = 'https://cairn.test'
+  const slug = 'quiet-cedar-1234abcd'
+  const workspace = `https://${slug}.cairn.test/chats`
+  const links = await location(central, workspace)
+  const {
+    accountDraftReturnParam,
+    readWorkspaceDraft,
+    restoreAccountDrafts,
+    saveWorkspaceDraft,
+  } = await import('../src/workspace-drafts')
+  const key = 'cairn-chat-draft:installation:new:agent:'
+  storage.set('cairn-account-drafts:expired', JSON.stringify({ expiresAt: Date.now() - 1 }))
+  restoreAccountDrafts(undefined, 'account', 'installation')
+  expect(storage.size).toBe(0)
+
+  vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+    throw new DOMException('Storage full', 'QuotaExceededError')
+  })
+  saveWorkspaceDraft(key, 'Still in the composer', 'false')
+  expect(new URL(links.accountSettingsUrl(slug, false, 'account', 'installation')).searchParams.has(accountDraftReturnParam)).toBe(false)
+  expect(readWorkspaceDraft(key)).toEqual({ text: 'Still in the composer', plan: 'false' })
+})

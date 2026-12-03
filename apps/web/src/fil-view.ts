@@ -264,6 +264,11 @@ export interface FilScrollAnchor {
   offset: number
 }
 
+export function captureFilScrollAnchor(key: string, top: number, row: VerticalBounds): FilScrollAnchor | undefined {
+  if (row.bottom > top + 1)
+    return { key, offset: top - row.top }
+}
+
 type FilScrollOffset = { listTop: number } | { sidebarTop: number }
 
 export function captureFilScrollOffset(scrollTop: number, listOffset?: number): FilScrollOffset | null {

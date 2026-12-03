@@ -227,6 +227,51 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await expect(composer).toHaveValue(unsent)
     await composer.fill('')
 
+    await test.step('a full session store preserves a search draft through Beacon Account', async () => {
+      await page.evaluate(() => localStorage.setItem('test-full-session-storage', '1'))
+      await page.addInitScript((workspaceOrigin) => {
+        if (location.origin !== workspaceOrigin || localStorage.getItem('test-full-session-storage') !== '1')
+          return
+        const set = Storage.prototype.setItem
+        Storage.prototype.setItem = function (key, value) {
+          if (this === sessionStorage)
+            throw new DOMException('Storage full', 'QuotaExceededError')
+          return set.call(this, key, value)
+        }
+      }, hostedOrigin)
+      await page.goto(`${hostedOrigin}/`)
+      const privateDraft = 'The owls moved the private rehearsal to Thursday'
+      await page.getByRole('button', { name: 'Search workspace', exact: true }).click()
+      await palette.getByRole('combobox', { name: 'Search', exact: true }).fill(privateDraft)
+      await palette.getByRole('option', { name: /^Start a conversation:/ }).click()
+      await expect(composer).toHaveValue(privateDraft)
+      await expect(page).toHaveURL(`${hostedOrigin}/chats`)
+
+      const accountRequest = page.waitForRequest((request) => {
+        const url = new URL(request.url())
+        return request.isNavigationRequest() && url.origin === origin && url.pathname.endsWith('/settings/account')
+      })
+      const sidebar = page.getByRole('complementary', { name: 'Sidebar' })
+      await sidebar.getByRole('button', { name: /^Account(?::|$)/ }).click()
+      await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+      const accountUrl = new URL((await accountRequest).url())
+      expect(accountUrl.searchParams.get('workspace_return')).toBe(`${hostedOrigin}/chats`)
+      for (const value of accountUrl.searchParams.values()) {
+        expect(decodeURIComponent(value).replaceAll('+', ' ')).not.toContain(privateDraft)
+        expect(decodeURIComponent(value)).not.toContain('draft=')
+      }
+
+      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      expect(await page.evaluate(() => window.name)).not.toContain(privateDraft)
+      expect(await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:')))).toEqual([])
+      await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+      await expect(page).toHaveURL(`${hostedOrigin}/chats`)
+      await expect(composer).toHaveValue(privateDraft)
+      expect(await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:')))).toEqual([])
+      await page.evaluate(() => localStorage.removeItem('test-full-session-storage'))
+      await page.goto(`${hostedOrigin}/`)
+    })
+
     await page.addInitScript((workspaceOrigin) => {
       if (location.origin !== workspaceOrigin || location.pathname !== '/rules')
         return

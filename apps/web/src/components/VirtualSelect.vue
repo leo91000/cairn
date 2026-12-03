@@ -40,7 +40,7 @@ const props = withDefaults(defineProps<{
   actionLabel?: string
   responsiveNav?: string
 }>(), { placeholder: 'Select an option', emptyText: 'No options available' })
-const emit = defineEmits<{ action: [] }>()
+const emit = defineEmits<{ action: [event: MouseEvent] }>()
 const model = defineModel<string>({ default: '' })
 const id = useId()
 const root = ref<HTMLElement>()
@@ -446,7 +446,7 @@ onBeforeUnmount(() => {
           :disabled="disabled || loading"
           class="flex min-h-11 w-full items-center gap-2.5 rounded-lg px-3 text-sm text-accent hover:bg-soft focus-visible:bg-soft focus-visible:inset-focus-ring"
           @keydown.tab="close()"
-          @click="close(); input?.focus({ preventScroll: true }); emit('action')"
+          @click="close(); input?.focus({ preventScroll: true }); emit('action', $event)"
         >
           <Icon :name="Plus" :size="17" />{{ actionLabel }}
         </button>

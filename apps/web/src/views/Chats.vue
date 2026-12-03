@@ -158,6 +158,7 @@ import { delegatedChatsKey, openSubagentKey, subagentState } from '../subagents'
 import { iconButton } from '../ui'
 import { useLiveRun } from '../use-live-run'
 import { workspaceActionsKey } from '../workspace-actions'
+import { readWorkspaceDraft, saveWorkspaceDraft } from '../workspace-drafts'
 import { chatPath } from '../workspace-links'
 
 const router = useRouter()
@@ -690,29 +691,21 @@ let draftKey = ''
 let restoringDraft = false
 
 function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
-  if (!key)
-    return
-  sessionStorage.setItem(key, text)
-  sessionStorage.setItem(`${key}:plan`, String(plan))
+  if (key)
+    saveWorkspaceDraft(key, text, String(plan))
 }
 
 function loadDraft(keepPlanning = false) {
   restoringDraft = true
   try {
     draftKey = `cairn-chat-draft:${draftScope}${selectedChatId.value || `new:${agentId.value}:${projectId.value}`}`
-    const savedText = sessionStorage.getItem(draftKey)
+    const saved = readWorkspaceDraft(draftKey)
     const incomingText = typeof route.query.draft === 'string' ? route.query.draft : undefined
-    draft.value = savedText ?? incomingText ?? ''
-    const savedPlan = sessionStorage.getItem(`${draftKey}:plan`)
-    if (savedPlan !== null || !keepPlanning)
-      planning.value = savedPlan === 'true'
-    // Account returns keep the route but omit the draft. Keep its text in this origin's tab storage.
-    if (savedText === null && incomingText) {
-      try {
-        sessionStorage.setItem(draftKey, incomingText)
-      }
-      catch {}
-    }
+    draft.value = saved.text ?? incomingText ?? ''
+    if (saved.plan !== null || !keepPlanning)
+      planning.value = saved.plan === 'true'
+    if (saved.text === null && incomingText)
+      saveWorkspaceDraft(draftKey, incomingText, saved.plan)
   }
   finally {
     restoringDraft = false
@@ -725,12 +718,12 @@ watch(selectedChatId, (id, previous) => {
   if (id && previous === chatId.value && id !== previous) {
     const previousKey = `cairn-chat-draft:${draftScope}${previous}`
     const destinationKey = `cairn-chat-draft:${draftScope}${id}`
-    const text = sessionStorage.getItem(previousKey) ?? draft.value
-    const plan = sessionStorage.getItem(`${previousKey}:plan`)
+    const previousDraft = readWorkspaceDraft(previousKey)
+    const text = previousDraft.text ?? draft.value
     if (text)
-      saveDraft(destinationKey, text, plan === 'true')
-    else if (plan !== null)
-      sessionStorage.setItem(`${destinationKey}:plan`, plan)
+      saveDraft(destinationKey, text, previousDraft.plan === 'true')
+    else if (previousDraft.plan !== null)
+      saveWorkspaceDraft(destinationKey, readWorkspaceDraft(destinationKey).text, previousDraft.plan)
   }
 
   loadDraft(!!createdChat && (id === createdChat.id || chatId.value === createdChat.slug))
@@ -828,7 +821,11 @@ function openConversations(view: 'active' | 'trash' = 'active') {
   history.value = true
 }
 
-defineExpose({ newConversation, openTrash: () => openConversations('trash') })
+defineExpose({
+  newConversation,
+  setDraft: (text: string) => { draft.value = text },
+  openTrash: () => openConversations('trash'),
+})
 
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
   const originalDraft = draft.value
@@ -1582,7 +1579,7 @@ function key(event: KeyboardEvent) {
         :selected="selectedChatId"
         :anchor="switcherAnchor"
         @close="history = false"
-        @create="newConversation"
+        @create="workspaceActions ? workspaceActions.followNewConversation($event) : newConversation()"
         @deleted="id => { if (id === selectedChatId) newConversation() }"
       />
       <!-- One row, as on Android: who and what on the left, files and the ⋯ menu on the right. -->

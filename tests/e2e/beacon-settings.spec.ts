@@ -460,6 +460,7 @@ test('Back to settings has a visible keyboard outline in light and dark mode', a
 })
 
 test('the installation picker offers adding an installation after the options, also from the keyboard', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 520 })
   await addInstallationOption(page)
   const connectionButton = sidebar(page).getByRole('button', { name: /^Connection: / })
   await expect(connectionButton).toBeVisible()
@@ -481,7 +482,11 @@ test('the installation picker offers adding an installation after the options, a
   await page.keyboard.press('Enter')
   await expect(picker).toHaveAttribute('aria-expanded', 'false')
   await expect(page.getByLabel('Installation claim code', { exact: true })).not.toHaveValue('')
-  await expect(page.getByLabel('Installation command', { exact: true })).toHaveValue(/--claim-code/)
+  const command = page.getByLabel('Installation command', { exact: true })
+  await expect(command).toHaveValue(/--claim-code/)
+  await expect(command).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(page.getByLabel('Installation claim code', { exact: true })).toBeFocused()
 })
 
 test('an installation awaiting an update still permits account and installation settings', async ({ page }) => {

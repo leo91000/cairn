@@ -29,7 +29,7 @@ import VirtualSelect from './VirtualSelect.vue'
 
 // The anchor is resolved when used: a breakpoint change can hide the trigger that opened it.
 const props = defineProps<{ chats: ChatView[], selected?: string, anchor?: () => HTMLElement | undefined }>()
-const emit = defineEmits<{ close: [], create: [], deleted: [id: string] }>()
+const emit = defineEmits<{ close: [], create: [event: MouseEvent], deleted: [id: string] }>()
 const dialog = ref<HTMLDialogElement>()
 const query = ref('')
 const view = defineModel<'active' | 'trash'>('view', { default: 'active' })
@@ -132,7 +132,7 @@ function time(timestamp: number) {
             <Icon :name="X" :size="19" />
           </button>
         </header>
-        <button class="mb-4 flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-lg bg-accent px-3 py-2 text-xs font-semibold text-canvas" @click="emit('create')">
+        <button class="mb-4 flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-lg bg-accent px-3 py-2 text-xs font-semibold text-canvas" @click="emit('create', $event)">
           <Icon :name="Plus" :size="17" />New conversation
         </button>
         <div class="mb-3 flex shrink-0 items-center justify-end">

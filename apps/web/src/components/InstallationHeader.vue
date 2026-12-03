@@ -59,7 +59,7 @@ function select(next: string) {
         responsive-nav="installation-connection"
         class="installation-select -ml-2"
         @update:model-value="select"
-        @action="installation?.add()"
+        @action="installation?.add($event)"
       />
       <button
         ref="trigger"

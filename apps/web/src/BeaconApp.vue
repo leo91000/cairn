@@ -3,6 +3,7 @@ import type { AccountSession, BeaconInstallation, DeviceReview } from './beacon-
 import {
   computed,
   defineAsyncComponent,
+  nextTick,
   onMounted,
   onScopeDispose,
   provide,
@@ -67,8 +68,12 @@ import {
   Settings,
 } from './icons'
 import { installationKey } from './installation-context'
+import { focusAfterAsyncAction } from './navigation-focus'
 import Authorize from './views/Authorize.vue'
+import { accountDraftReturnParam, clearPendingWorkspaceDrafts, restoreAccountDrafts } from './workspace-drafts'
 
+const props = defineProps<{ accountDraftReturn?: string }>()
+let pendingAccountDraftReturn = props.accountDraftReturn
 const PrivacyPolicy = defineAsyncComponent(() => import('./views/PrivacyPolicy.vue'))
 const PluginOAuthCallback = defineAsyncComponent(() => import('./views/PluginOAuthCallback.vue'))
 const PerformanceSettings = defineAsyncComponent(() => import('./components/PerformanceSettings.vue'))
@@ -124,6 +129,8 @@ const busy = ref(false)
 const methodBusy = ref(false)
 const error = ref('')
 const claimCode = ref('')
+const claimPending = ref(false)
+const installationCommandField = ref<HTMLTextAreaElement>()
 const installationCommand = computed(() => formatInstallationCommand(claimCode.value))
 const showSharing = ref(false)
 const showInvitations = ref(false)
@@ -171,8 +178,11 @@ watch(session, (value) => {
   state.installationId = installation.value?.id || ''
   state.authenticated = value?.authenticated || false
   state.ready = ready.value
-  if (!value?.authenticated || (previousAccount && state.accountId !== previousAccount) || (previousInstallation && state.installationId !== previousInstallation))
+  if (!value?.authenticated || (previousAccount && state.accountId !== previousAccount) || (previousInstallation && state.installationId !== previousInstallation)) {
+    clearPendingWorkspaceDrafts()
     resetFilView()
+  }
+
   if (!value?.authenticated) {
     if (installationHost && !state.signingOut) {
       const login = new URL('/', beaconOrigin)
@@ -224,6 +234,11 @@ watch(session, (value) => {
   state.installationRole = installation.value?.role || 'owner'
 
   if (installation.value) {
+    if (installationHost && state.accountId) {
+      restoreAccountDrafts(pendingAccountDraftReturn, state.accountId, installation.value.id)
+      pendingAccountDraftReturn = undefined
+    }
+
     try {
       localStorage.setItem(`cairn-current-installation:${value.account?.id}`, installation.value.id)
       rememberPreference(`cairn_installation_${value.account?.id}`, installation.value.id)
@@ -517,10 +532,22 @@ async function forgetInstallation() {
   }
 }
 
-async function addInstallation() {
-  busy.value = true
+async function addInstallation(event: MouseEvent) {
+  if (claimPending.value)
+    return
+
+  const keyboard = event.detail === 0
+  const opener = document.activeElement as HTMLElement | null
+  claimPending.value = true
   error.value = ''
   claimCode.value = ''
+  if (keyboard) {
+    // Keep focus on the command while it is populated and the picker is disabled.
+    await nextTick()
+    focusAfterAsyncAction(document, opener, installationCommandField.value)
+  }
+
+  busy.value = true
   try {
     const value = await installationRequest('claim-code')
     claimCode.value = value.code
@@ -530,6 +557,12 @@ async function addInstallation() {
   }
   finally {
     busy.value = false
+    claimPending.value = false
+  }
+
+  if (keyboard && !claimCode.value) {
+    await nextTick()
+    focusAfterAsyncAction(document, opener, undefined)
   }
 }
 
@@ -724,7 +757,7 @@ const accountReturnUrl = computed(() => {
   if (!installationSubdomains || !centralAccount || !accountPage || !session.value)
     return undefined
 
-  return accountWorkspaceDestination(installation.value, session.value.installations, accountWorkspaceReturn, accountReturn)
+  return accountWorkspaceDestination(installation.value, session.value.installations, accountWorkspaceReturn, accountReturn, accountUrlParams.get(accountDraftReturnParam))
 })
 
 // Phones hide the installation bar: the Fil header and the Connection sheet carry it instead.
@@ -865,23 +898,35 @@ onMounted(async () => {
         @sign-out="signOut"
       />
     </header>
-    <div v-if="claimCode" class="grid gap-3 border-b border-line px-4 py-3">
+    <div v-if="claimCode || claimPending" class="grid gap-3 border-b border-line px-4 py-3">
       <label>Installation command<textarea
-        :value="installationCommand"
+        ref="installationCommandField"
+        :value="claimCode ? installationCommand : ''"
+        placeholder="Generating installation command…"
         readonly
         autocomplete="off"
         rows="4"
         spellcheck="false"
         class="w-full font-mono text-xs"
       /></label>
-      <label>Installation claim code<input :value="claimCode" readonly autocomplete="off"></label>
-      <p class="text-sm text-muted">
+      <label v-if="claimCode">Installation claim code<input :value="claimCode" readonly autocomplete="off"></label>
+      <p v-if="claimCode" class="text-sm text-muted">
         {{ installationInstructions }}
       </p>
-      <UiButton size="small" :disabled="busy" @click="loadSession">
+      <UiButton
+        v-if="claimCode"
+        size="small"
+        :disabled="busy"
+        @click="loadSession"
+      >
         Refresh installations
       </UiButton>
-      <UiButton size="small" :disabled="busy" @click="claimCode = ''">
+      <UiButton
+        v-if="claimCode"
+        size="small"
+        :disabled="busy"
+        @click="claimCode = ''"
+      >
         Close
       </UiButton>
     </div>
@@ -1215,17 +1260,19 @@ onMounted(async () => {
             {{ claimStatus }}
           </p>
         </form>
-        <div v-if="claimCode" class="grid gap-3 mb-6 rounded-xl border border-line bg-inset p-4">
+        <div v-if="claimCode || claimPending" class="grid gap-3 mb-6 rounded-xl border border-line bg-inset p-4">
           <label>Installation command<textarea
-            :value="installationCommand"
+            ref="installationCommandField"
+            :value="claimCode ? installationCommand : ''"
+            placeholder="Generating installation command…"
             readonly
             autocomplete="off"
             rows="4"
             spellcheck="false"
             class="w-full font-mono text-xs"
           /></label>
-          <label>Installation claim code<input :value="claimCode" readonly autocomplete="off"></label>
-          <p class="text-xs text-muted">
+          <label v-if="claimCode">Installation claim code<input :value="claimCode" readonly autocomplete="off"></label>
+          <p v-if="claimCode" class="text-xs text-muted">
             {{ installationInstructions }}
           </p>
         </div>

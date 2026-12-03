@@ -13,6 +13,7 @@ import {
 } from 'vue'
 import {
   conversationFilOrigin,
+  focusAfterAsyncAction,
   focusAndReveal,
   focusNavigationDestination,
   focusPhoneFilOrigin,
@@ -29,6 +30,7 @@ import {
   useEditorSectionReturn,
 } from '../src/navigation-focus'
 import { settingsKeyboardDestination } from '../src/settings-paths'
+import { activateNewConversation } from '../src/workspace-actions'
 
 function focusTarget(visible = true, disabled = false) {
   const focus = vi.fn()
@@ -52,6 +54,53 @@ function focusTarget(visible = true, disabled = false) {
 }
 
 afterEach(() => vi.unstubAllGlobals())
+
+it('gives an async installation claim command focus unless the user has moved on', () => {
+  const command = focusTarget()
+  const picker = focusTarget()
+  const otherControl = focusTarget()
+  const body = focusTarget()
+  const document = { body: body.element, activeElement: picker.element } as unknown as Document
+
+  expect(focusAfterAsyncAction(document, picker.element, command.element)).toBe(true)
+  expect(command.focus).toHaveBeenCalledOnce()
+
+  Object.assign(document, { activeElement: otherControl.element })
+  expect(focusAfterAsyncAction(document, picker.element, command.element)).toBe(false)
+  expect(command.focus).toHaveBeenCalledOnce()
+
+  Object.assign(document, { activeElement: body.element })
+  expect(focusAfterAsyncAction(document, picker.element, undefined)).toBe(true)
+  expect(picker.focus).toHaveBeenCalledOnce()
+})
+
+it.each([0, 1])('requests composer focus only for keyboard activation of a New conversation control (detail %d)', (detail) => {
+  const opener = focusTarget().element
+  const open = vi.fn()
+  const preventDefault = vi.fn()
+  const event = {
+    button: 0,
+    detail,
+    currentTarget: opener,
+    preventDefault,
+  } as unknown as MouseEvent
+
+  activateNewConversation(event, false, open)
+  expect(preventDefault).toHaveBeenCalledOnce()
+  expect(open).toHaveBeenCalledWith(detail === 0, opener)
+})
+
+it('leaves modified New conversation link activation to the browser and blocks disabled navigation', () => {
+  const open = vi.fn()
+  const preventDefault = vi.fn()
+  const event = { button: 0, metaKey: true, preventDefault } as unknown as MouseEvent
+
+  activateNewConversation(event, false, open)
+  expect(preventDefault).not.toHaveBeenCalled()
+  activateNewConversation(event, true, open)
+  expect(preventDefault).toHaveBeenCalledOnce()
+  expect(open).not.toHaveBeenCalled()
+})
 
 it('derives a phone Fil return target and section from the departing conversation', () => {
   const sections = [{ key: 'running', items: [{ key: 'chat:working', chatId: 'working' }] }] as FilSection[]

@@ -17,6 +17,7 @@ import { waitLeft } from '../chat-wait'
 import { restoreConversation } from '../dismissals'
 import {
   canReadOpenConversation,
+  captureFilScrollAnchor,
   captureFilScrollOffset,
   collapsedFilSections,
   filFilter,
@@ -535,9 +536,9 @@ function onScroll(event: Event) {
 
   const rows = list.querySelectorAll<HTMLElement>('[data-fil-key]')
   for (const row of rows) {
-    const rect = row.getBoundingClientRect()
-    if (rect.bottom > top + 1) {
-      filScrollAnchor.value = { key: row.dataset.filKey!, offset: Math.max(0, top - rect.top) }
+    const anchor = captureFilScrollAnchor(row.dataset.filKey!, top, row.getBoundingClientRect())
+    if (anchor) {
+      filScrollAnchor.value = anchor
       return
     }
   }

@@ -84,6 +84,12 @@ export function restoreUnclaimedFocus(document: Document, target: HTMLElement | 
   return focusIsUnclaimed(document) && focusAndReveal(target)
 }
 
+export function focusAfterAsyncAction(document: Document, opener: HTMLElement | null, destination: HTMLElement | undefined) {
+  if (document.activeElement === opener || focusIsUnclaimed(document))
+    return focusAndReveal(destination) || restoreUnclaimedFocus(document, opener)
+  return false
+}
+
 export function focusPageHeading(container: HTMLElement | undefined) {
   return focusHeading(container, 'h1')
 }

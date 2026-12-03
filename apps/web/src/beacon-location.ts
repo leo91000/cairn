@@ -1,4 +1,5 @@
 import { settingsPage } from './settings-paths'
+import { accountDraftReturnParam, stashAccountDrafts, validAccountDraftReturn } from './workspace-drafts'
 
 // Server-injected configuration avoids assuming a production hostname in the browser.
 const root = typeof document !== 'undefined' ? document.getElementById('app') : null
@@ -195,6 +196,9 @@ export function forwardWorkspaceReturn(destination: URL, slug: string): URL {
   destination.searchParams.delete(workspaceReturnParam)
   if (returnPath && !settingsPage(new URL(returnPath, destination.origin).pathname))
     destination.searchParams.set(workspaceReturnParam, returnPath)
+  const draftReturn = params.get(accountDraftReturnParam)
+  if (installationSubdomains && destination.origin === new URL(installationUrl(slug)).origin && validAccountDraftReturn(draftReturn))
+    destination.searchParams.set(accountDraftReturnParam, draftReturn)
   return destination
 }
 
@@ -204,6 +208,12 @@ export function accountSettingsUrl(slug: string, confirm = false, accountId?: st
   url.searchParams.set('return_to', current.pathname === '/settings/account' ? installationUrl(slug, '/settings') : sanitizeWorkspaceReturnUrl(current).href)
   const returnTarget = lastWorkspacePath !== '/' ? lastWorkspacePath : (storedWorkspacePath(accountId, installationId) ?? '/')
   url.searchParams.set('workspace_return', installationUrl(slug, returnTarget))
+  if (installationHost === slug && accountId && installationId) {
+    const draftReturn = stashAccountDrafts(accountId, installationId)
+    if (draftReturn)
+      url.searchParams.set(accountDraftReturnParam, draftReturn)
+  }
+
   if (confirm)
     url.searchParams.set('confirm_identity', '1')
   if (keyboard)
@@ -236,10 +246,32 @@ export function accountWorkspaceDestination(
   installations: Array<{ id: string, slug?: string }>,
   workspace: string | null,
   returnTo: string | null,
+  draftReturn: string | null = null,
 ) {
-  return workspaceReturn(workspace, installations)
+  const destination = workspaceReturn(workspace, installations)
     ?? workspaceReturn(returnTo, installations)
     ?? (installation?.slug ? installationUrl(installation.slug) : undefined)
+  if (!destination || !installationSubdomains || !installation?.slug || !validAccountDraftReturn(draftReturn))
+    return destination
+
+  const target = new URL(destination)
+  if (target.origin === new URL(installationUrl(installation.slug)).origin)
+    target.searchParams.set(accountDraftReturnParam, draftReturn)
+  return target.href
+}
+
+export function takeAccountDraftReturn() {
+  if (!installationHost)
+    return
+
+  const url = new URL(window.location.href)
+  const id = url.searchParams.get(accountDraftReturnParam)
+  if (id !== null) {
+    url.searchParams.delete(accountDraftReturnParam)
+    window.history.replaceState(window.history.state, '', url.href)
+  }
+
+  return validAccountDraftReturn(id) ? id : undefined
 }
 
 export function sharedPreference(name: string) {

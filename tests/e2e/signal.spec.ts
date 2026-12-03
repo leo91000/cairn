@@ -1265,6 +1265,49 @@ isolatedWorkspaceTest('Back to Cairn reveals keyboard focus and preserves pointe
   })).toBe(true)
 })
 
+for (const height of [320, 844]) {
+  isolatedWorkspaceTest(`pointer return from Settings preserves a partially visible Fil heading at 720×${height}`, async ({ page, workspace }) => {
+    await page.setViewportSize({ width: 720, height })
+    for (let index = 0; index < 24; index++) {
+      const recent = await workspace.api('/api/chats', 'POST', {})
+      workspace.service.store.put('chats', { id: recent.id, title: `Recent conversation ${index}` })
+    }
+
+    await signIn(page)
+    const list = filList(page)
+    const scroller = height === 320 ? page.locator('[data-fil-scroller]') : list
+    const heading = list.locator('[data-fil-section="recent"] [data-fil-section-control="toggle"]')
+    await expect(heading).toBeVisible()
+    const settings = sidebar(page).getByRole('link', { name: 'Settings', exact: true })
+    await settings.focus()
+    const savedScroll = await heading.evaluate(async (button, short) => {
+      const list = button.closest('[role="region"]')!
+      const viewport = short ? list.closest('[data-fil-scroller]')! : list
+      const row = button.getBoundingClientRect()
+      const scrollTop = viewport.scrollTop + row.top + row.height / 2 - viewport.getBoundingClientRect().top
+      const scrolled = new Promise(resolve => viewport.addEventListener('scroll', resolve, { once: true }))
+      viewport.scrollTop = scrollTop
+      await scrolled
+      return viewport.scrollTop
+    }, height === 320)
+    expect(savedScroll).toBeGreaterThan(0)
+
+    await settings.click()
+    await sidebar(page).getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+    await expect(page).toHaveURL(workspacePath('/'))
+    await expect.poll(async () => Math.abs(await scroller.evaluate(element => element.scrollTop) - savedScroll)).toBeLessThanOrEqual(1)
+  })
+}
+
+test('the reading pane New conversation link moves keyboard focus to the composer', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await signIn(page, false)
+  const readingPane = page.getByRole('region', { name: 'Reading pane', exact: true })
+  await readingPane.getByRole('link', { name: 'New conversation', exact: true }).press('Enter')
+  await expect(page).toHaveURL(workspacePath('/chats'))
+  await expect(page.getByLabel('Message', { exact: true })).toBeFocused()
+})
+
 isolatedWorkspaceTest('pointer return from Settings keeps the short sidebar scrolled above the Fil list', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 720, height: 320 })
   for (let index = 0; index < 8; index++) {

@@ -1,6 +1,6 @@
 import { createApp } from 'vue'
 import { installationRoute } from './api'
-import { installationHost } from './beacon-location'
+import { installationHost, takeAccountDraftReturn } from './beacon-location'
 import BeaconApp from './BeaconApp.vue'
 import { prepareDraftTransfer } from './draft-transfer'
 import { workspaceRouter } from './router'
@@ -11,6 +11,7 @@ import '@fontsource-variable/manrope/wght.css'
 import './styles/index.css'
 
 prepareDraftTransfer()
+const accountDraftReturn = takeAccountDraftReturn()
 
 const base = installationRoute && !installationHost ? `/installations/${installationRoute}/` : '/'
 const router = workspaceRouter(base)
@@ -26,7 +27,7 @@ if (window.location.pathname === '/browser/drafts' && installationHost) {
 }
 else {
   startWebUpdates(router)
-  const app = createApp(BeaconApp).use(router)
+  const app = createApp(BeaconApp, { accountDraftReturn }).use(router)
   // A failed initial lazy import still needs the shell and its recovery notice.
   const mount = () => {
     app.mount('#app')

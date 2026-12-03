@@ -43,6 +43,14 @@ describe('fil-view', () => {
     vi.resetModules()
   })
 
+  it('retains the gap above the first visible Fil row when a section heading is clipped', async () => {
+    const { captureFilScrollAnchor } = await import('../src/fil-view')
+
+    expect(captureFilScrollAnchor('above', 100, { top: 55, bottom: 100 })).toBeUndefined()
+    expect(captureFilScrollAnchor('below-heading', 100, { top: 119, bottom: 171 })).toEqual({ key: 'below-heading', offset: -19 })
+    expect(captureFilScrollAnchor('clipped-row', 100, { top: 89, bottom: 141 })).toEqual({ key: 'clipped-row', offset: 11 })
+  })
+
   it('scopes the open-conversation shortcut to the main pane or document focus', async () => {
     const { canReadOpenConversation } = await import('../src/fil-view')
     const target = (inMain = false, inDialog = false) => ({

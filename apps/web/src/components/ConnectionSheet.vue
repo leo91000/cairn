@@ -45,9 +45,16 @@ function select(id: string) {
     installation?.select(id)
 }
 
-function add() {
-  emit('close')
-  installation?.add()
+async function add(event: MouseEvent) {
+  handingOffFocus = event.detail === 0
+  try {
+    emit('close')
+    await nextTick()
+    await installation?.add(event)
+  }
+  finally {
+    handingOffFocus = false
+  }
 }
 
 async function openSettings(event: MouseEvent) {
