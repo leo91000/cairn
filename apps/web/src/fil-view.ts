@@ -48,6 +48,28 @@ export function filPreviewPlacement(row: Pick<DOMRect, 'top' | 'right' | 'bottom
   }
 }
 
+export function filPreviewOwnsFocus(trigger: HTMLElement, target: EventTarget | null) {
+  return target instanceof Node && Boolean(trigger.closest('[data-fil-key]')?.contains(target))
+}
+
+export function filPreviewContainsPoint(bounds: DOMRect | undefined, x: number, y: number) {
+  return !!bounds && x >= bounds.left && x < bounds.right && y >= bounds.top && y < bounds.bottom
+}
+
+export function revealFocusedFilControl(fil: HTMLElement, list: HTMLElement, scroller: HTMLElement, host: HTMLElement | null) {
+  const active = fil.ownerDocument.activeElement
+  if (!(active instanceof HTMLElement) || !fil.contains(active) || !active.getClientRects().length)
+    return
+
+  const viewport = list.contains(active) ? scroller : host
+  if (!viewport?.contains(active))
+    return
+
+  // An open popover is outside the scrolling layout; reveal its row instead.
+  const row = active.closest<HTMLElement>('[data-fil-key]')
+  revealFilFocus(row && active.closest('[popover]:popover-open') ? row : active, viewport)
+}
+
 export function revealFilFocus(target: HTMLElement, scroller: HTMLElement) {
   const row = target.getBoundingClientRect()
   const { scrollPaddingTop, scrollPaddingBottom } = getComputedStyle(scroller)

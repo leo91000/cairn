@@ -15,11 +15,16 @@ export function useStickySaveBar() {
 
   watchPostEffect((onCleanup) => {
     const bar = saveBar.value
-    const scroller = bar?.closest('main')
+    const scroller = bar?.closest<HTMLElement>('.page')
     if (!bar || !scroller)
       return
 
+    const pressedPointers = new Set<number>()
+
     const revealFocus = () => {
+      if (pressedPointers.size)
+        return
+
       const field = document.activeElement
       if (!(field instanceof HTMLElement) || field === scroller || !field.getClientRects().length || !scroller.contains(field) || bar.contains(field))
         return
@@ -40,6 +45,18 @@ export function useStickySaveBar() {
       frame = requestAnimationFrame(revealFocus)
     }
 
+    function holdPointer(event: PointerEvent) {
+      pressedPointers.add(event.pointerId)
+    }
+
+    function releasePointer(event: PointerEvent) {
+      pressedPointers.delete(event.pointerId)
+    }
+
+    function clearPointers() {
+      pressedPointers.clear()
+    }
+
     const observer = new ResizeObserver(() => {
       scroller.style.setProperty(scrollInset, `${bar.offsetHeight + clearance}px`)
       afterFocusScroll()
@@ -47,11 +64,19 @@ export function useStickySaveBar() {
     observer.observe(bar)
     observer.observe(scroller)
     scroller.addEventListener('focusin', afterFocusScroll)
+    scroller.addEventListener('pointerdown', holdPointer, true)
+    window.addEventListener('pointerup', releasePointer, true)
+    window.addEventListener('pointercancel', releasePointer, true)
+    window.addEventListener('blur', clearPointers)
     window.addEventListener('resize', afterFocusScroll)
     onCleanup(() => {
       observer.disconnect()
       cancelAnimationFrame(frame)
       scroller.removeEventListener('focusin', afterFocusScroll)
+      scroller.removeEventListener('pointerdown', holdPointer, true)
+      window.removeEventListener('pointerup', releasePointer, true)
+      window.removeEventListener('pointercancel', releasePointer, true)
+      window.removeEventListener('blur', clearPointers)
       window.removeEventListener('resize', afterFocusScroll)
       scroller.style.removeProperty(scrollInset)
     })

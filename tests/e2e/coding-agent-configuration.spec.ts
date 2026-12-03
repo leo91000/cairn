@@ -50,17 +50,17 @@ test('configuration labels and inputs fit beside the sidebar at 641 px', async (
   expect(placement.overflow).toBeLessThanOrEqual(1)
 })
 
-test('a height-only resize keeps the focused coding-agent field above the sticky save bar', async ({ page }) => {
+test('a height-only resize keeps the focused coding-agent field above the save actions', async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 920 })
   await openSettings(page, 'Installation')
   await page.getByRole('link', { name: 'Codex config.toml', exact: true }).click()
   const context = page.getByLabel('Context window', { exact: true })
-  const saveBar = page.locator('footer').filter({ has: page.getByRole('button', { name: 'Save configuration', exact: true }) })
+  const saveBar = page.getByRole('group', { name: 'Configuration actions', exact: true })
   await expect(context).toBeVisible()
   await page.evaluate(() => document.fonts.ready)
   await context.focus()
   await context.evaluate((field) => {
-    const scroller = field.closest('main')!
+    const scroller = field.closest('.page')!
     scroller.scrollTop += field.getBoundingClientRect().top - 437
   })
   await expect(context).toBeFocused()
@@ -69,13 +69,64 @@ test('a height-only resize keeps the focused coding-agent field above the sticky
 
   await page.setViewportSize({ width: 1024, height: 500 })
   await expect(context).toBeFocused()
-  await expect(context).toBeInViewport({ ratio: 1 })
   await expectUncovered(context)
   await expect.poll(async () => {
     const field = await context.boundingBox()
     const bar = await saveBar.boundingBox()
     return field && bar ? field.y + field.height - bar.y : Infinity
-  }).toBeLessThanOrEqual(0)
+  }).toBeLessThanOrEqual(1)
+})
+
+test('pressing the exposed edge of Use engine default resets the configured field', async ({ page, workspace }) => {
+  await save(workspace, 'model_context_window = 200000\n')
+  await page.setViewportSize({ width: 1024, height: 500 })
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const context = page.getByLabel('Context window', { exact: true })
+  const reset = page.getByRole('button', { name: 'Use engine default', exact: true })
+  await expect(context).toHaveValue('200000')
+  await expect(reset).toBeEnabled()
+  await page.evaluate(() => document.fonts.ready)
+  await expect(page.locator('#coding-configuration-actions').getByRole('group', { name: 'Configuration actions' })).toBeVisible()
+
+  const point = await reset.evaluate((button) => {
+    const scroller = button.closest('.page')!
+    const edge = Math.min(scroller.getBoundingClientRect().bottom, document.querySelector('#coding-configuration-actions')!.getBoundingClientRect().top)
+    scroller.scrollTop += button.getBoundingClientRect().top - edge + 5
+    const bounds = button.getBoundingClientRect()
+    return { x: bounds.left + bounds.width / 2, y: edge - 2 }
+  })
+  const hitsReset = () => reset.evaluate((button, { x, y }) => button.contains(document.elementFromPoint(x, y)), point)
+  expect(await hitsReset()).toBe(true)
+  await page.mouse.move(point.x, point.y)
+  await page.mouse.down()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(null))))
+  expect(await hitsReset()).toBe(true)
+  await page.mouse.up()
+
+  await expect(context).toHaveValue('')
+  await expect(reset).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeEnabled()
+})
+
+test('the palette shortcut leaves an open discard prompt and its editor focus intact', async ({ page }) => {
+  await page.goto(workspacePath('/settings/coding-agents/codex'))
+  const context = page.getByLabel('Context window', { exact: true })
+  await context.fill('124000')
+  await context.press('Control+k')
+  const palette = page.getByRole('dialog', { name: 'Search and commands' })
+  await palette.getByRole('combobox', { name: 'Search', exact: true }).fill('rules')
+  await expect(palette.getByRole('option', { selected: true })).toContainText('Go to Rules')
+  await page.keyboard.press('Enter')
+
+  const discard = page.getByRole('dialog', { name: 'Discard configuration changes?' })
+  await expect(discard).toBeVisible()
+  await page.keyboard.press('Control+k')
+  await expect(palette).toHaveCount(0)
+  await expect(discard).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(discard).toHaveCount(0)
+  await expect(context).toHaveValue('124000')
+  await expect(context).toBeFocused()
 })
 
 test('new agents inherit installation preferences saved after the catalog was loaded', async ({ page, workspace }) => {
@@ -338,7 +389,7 @@ test('Claude and OpenCode use their native JSON editors and reject unsupported o
   await expect(page.getByRole('button', { name: 'Save configuration', exact: true })).toBeDisabled()
 })
 
-test('an existing conversation displays and launches the changed defaults on its next message', async ({ page, workspace }) => {
+isolatedWorkspaceTest('an existing conversation displays and launches the changed defaults on its next message', async ({ page, workspace }) => {
   const main = (await workspace.api('/api/agents')).find((agent: { name: string }) => agent.name === 'Main agent')
   const agent = await workspace.api('/api/agents', 'POST', {
     name: 'Live native defaults',

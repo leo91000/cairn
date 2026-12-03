@@ -73,6 +73,16 @@ export function trackLayoutFocus(document: Document) {
   }
 }
 
+export function responsiveNavKey(source: Element | null) {
+  return source?.getAttribute('data-responsive-nav')
+    ?? source?.closest('[data-responsive-nav-fallback]')?.getAttribute('data-responsive-nav-fallback')
+}
+
+export function focusResponsiveControl(document: Document, key: string) {
+  const matches = document.querySelectorAll<HTMLElement>(`[data-responsive-nav="${CSS.escape(key)}"]`)
+  return Array.from(matches).some(focusAndReveal)
+}
+
 export function focusResponsiveNav(document: Document, source: Element, fallback: () => void) {
   if (source.getClientRects().length)
     return
@@ -80,13 +90,11 @@ export function focusResponsiveNav(document: Document, source: Element, fallback
   if (document.activeElement !== source && !focusIsUnclaimed(document))
     return
 
-  const key = source.getAttribute('data-responsive-nav')
-    ?? source.closest('[data-responsive-nav-fallback]')?.getAttribute('data-responsive-nav-fallback')
+  const key = responsiveNavKey(source)
   if (!key)
     return
 
-  const matches = document.querySelectorAll<HTMLElement>(`[data-responsive-nav="${CSS.escape(key)}"]`)
-  if (!Array.from(matches).some(focusAndReveal))
+  if (!focusResponsiveControl(document, key))
     fallback()
 }
 

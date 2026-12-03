@@ -310,6 +310,41 @@ test('failed saves keep feedback visible above a scrolled MCP form', async ({ pa
   expect(saves).toBe(1)
 })
 
+test('the MCP save bar leaves a pressed editor button in place until release', async ({ page, workspace }) => {
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Sticky save bar fixture',
+    transport: 'stdio',
+    command: 'printf',
+    args: Array.from({ length: 10 }, (_, index) => `arg-${index}`),
+    auth: 'none',
+  })
+  await page.setViewportSize({ width: 390, height: 440 })
+  await page.goto(workspacePath(`/mcps/${connection.id}`))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: /^Server/ }).click()
+  await page.getByLabel('Command', { exact: true }).fill('echo')
+  const save = page.getByRole('region', { name: 'Unsaved changes' })
+  await expect(save).toBeVisible()
+  await page.evaluate(() => document.fonts.ready)
+
+  const add = page.getByRole('button', { name: 'Add argument', exact: true })
+  const point = await add.evaluate((button) => {
+    const scroller = button.closest('.page')!
+    const footer = scroller.querySelector('[aria-label="Unsaved changes"]')!
+    scroller.scrollTop += button.getBoundingClientRect().top - footer.getBoundingClientRect().top + 5
+    const rect = button.getBoundingClientRect()
+    return { x: rect.left + rect.width / 2, y: footer.getBoundingClientRect().top - 2 }
+  })
+  const hitsAdd = () => add.evaluate((button, { x, y }) => button.contains(document.elementFromPoint(x, y)), point)
+  expect(await hitsAdd()).toBe(true)
+  await page.mouse.move(point.x, point.y)
+  await page.mouse.down()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(null))))
+  expect(await hitsAdd()).toBe(true)
+  await page.mouse.up()
+  await expect(page.getByRole('textbox', { name: 'Argument 11', exact: true })).toBeVisible()
+})
+
 test('workspace consent shows the signed-in account and defaults to the current installation', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/mcps'))

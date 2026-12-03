@@ -80,6 +80,29 @@ it('reveals existing focus when the scroll pane resizes and removes the viewport
     frame.mock.lastCall![0]()
     expect(scroller.scrollTop).toBe(64)
 
+    scroller.scrollTop = 0
+    const pointer = (type: string) => Object.assign(new Event(type), { pointerId: 7 })
+    scroller.dispatchEvent(pointer('pointerdown'))
+    scroller.dispatchEvent(new Event('focusin'))
+    frame.mock.lastCall![0]()
+    expect(scroller.scrollTop).toBe(0)
+
+    resize([], {} as ResizeObserver)
+    frame.mock.lastCall![0]()
+    expect(scroller.scrollTop).toBe(0)
+
+    viewport.dispatchEvent(pointer('pointerup'))
+    scroller.dispatchEvent(new Event('focusin'))
+    frame.mock.lastCall![0]()
+    expect(scroller.scrollTop).toBe(64)
+
+    scroller.scrollTop = 0
+    scroller.dispatchEvent(pointer('pointerdown'))
+    viewport.dispatchEvent(pointer('pointercancel'))
+    scroller.dispatchEvent(new Event('focusin'))
+    frame.mock.lastCall![0]()
+    expect(scroller.scrollTop).toBe(64)
+
     frame.mockClear()
     viewport.dispatchEvent(new Event('resize'))
     expect(frame).toHaveBeenCalledOnce()

@@ -19,6 +19,8 @@ import {
   collapsedFilSections,
   filFilter,
   filFocusedControl,
+  filPreviewContainsPoint,
+  filPreviewOwnsFocus,
   filPreviewPlacement,
   filRowDescription,
   filScrollAnchor,
@@ -28,7 +30,7 @@ import {
   filSearchSelection,
   keepFilFilterOpen,
   openFilSnooze,
-  revealFilFocus,
+  revealFocusedFilControl,
   setFilSectionCollapsed,
   toggleFilSection,
 } from '../fil-view'
@@ -128,13 +130,18 @@ function positionPeek(item: FilItem) {
   peeked.value = placement ? { item, placement } : null
 }
 
-function peek(item: FilItem, event: Event) {
+function peek(item: FilItem, event: MouseEvent | FocusEvent) {
   const target = event.currentTarget as HTMLElement
   // Keyboard focus owns its preview until it moves or Escape dismisses it.
-  if (event.type === 'mouseenter' && peekTarget !== target && peekTarget?.matches(':focus'))
+  if (event instanceof MouseEvent && peekTarget !== target
+    && (peekTarget?.matches(':focus') || filPreviewContainsPoint(peekCard.value?.getBoundingClientRect(), event.clientX, event.clientY))) {
     return
+  }
+
+  if (event.type === 'focus' && peekTarget && !filPreviewOwnsFocus(peekTarget, target))
+    unpeek()
   if (!item.preview || !hoverable) {
-    if (!peekTarget?.matches(':hover, :focus') && !peekCard.value?.matches(':hover'))
+    if (!peekTarget?.matches(':hover, :focus'))
       unpeek()
     return
   }
@@ -166,12 +173,27 @@ function keepPeek() {
 
 function leavePeek() {
   // Preserve focus/hover ownership and allow the pointer to cross the gap to the card.
-  if (peekTarget?.matches(':hover, :focus') || peekCard.value?.matches(':hover'))
+  if (peekTarget?.matches(':hover, :focus') || hidePeekTimer !== undefined)
     return
   clearTimeout(peekTimer)
   peekTimer = undefined
   keepPeek()
   hidePeekTimer = setTimeout(unpeek, 150)
+}
+
+function movePeekPointer(event: MouseEvent) {
+  if (!peekTarget || !peeked.value)
+    return
+  // Keep the text hoverable by position without taking pointer hits from the Fil.
+  if (filPreviewContainsPoint(peekCard.value?.getBoundingClientRect(), event.clientX, event.clientY))
+    keepPeek()
+  else
+    leavePeek()
+}
+
+function dismissPeekOnFocus(event: FocusEvent) {
+  if (peekTarget && !filPreviewOwnsFocus(peekTarget, event.target))
+    unpeek()
 }
 
 // The agents at work, once each, for the header's stack of avatars.
@@ -363,6 +385,8 @@ function key(event: KeyboardEvent) {
 
 let hostScroller: HTMLElement | null = null
 let shortViewport: MediaQueryList | null = null
+let scrollportObserver: ResizeObserver | undefined
+let shortViewportFrame = 0
 
 function activeScroller() {
   const list = listScroller.value
@@ -401,13 +425,40 @@ function restoreScroll() {
   }
 }
 
+function revealCurrentFilFocus() {
+  const list = listScroller.value
+  const fil = filRoot.value
+  const scroller = activeScroller()
+  if (props.active && fil && list && scroller)
+    revealFocusedFilControl(fil, list, scroller, hostScroller)
+}
+
 function onShortViewportChange() {
-  requestAnimationFrame(() => {
+  cancelAnimationFrame(shortViewportFrame)
+  shortViewportFrame = requestAnimationFrame(() => {
     restoreScroll()
-    const active = document.activeElement
-    if (active instanceof HTMLElement && listScroller.value?.contains(active))
-      active.scrollIntoView({ block: 'nearest' })
+    revealCurrentFilFocus()
   })
+}
+
+function observeFilScrollport() {
+  const list = listScroller.value
+  if (!list)
+    return
+
+  let scroller = activeScroller()
+  let height = scroller?.clientHeight ?? 0
+  scrollportObserver = new ResizeObserver(() => {
+    const currentScroller = activeScroller()
+    const currentHeight = currentScroller?.clientHeight ?? 0
+    if (currentScroller === scroller && currentHeight > 0 && currentHeight < height)
+      revealCurrentFilFocus()
+    scroller = currentScroller
+    height = currentHeight
+  })
+  scrollportObserver.observe(list)
+  if (hostScroller)
+    scrollportObserver.observe(hostScroller)
 }
 
 function onScroll(event: Event) {
@@ -484,10 +535,7 @@ watch(sections, async () => {
   await nextTick()
   const current = document.activeElement
   if (current === active) {
-    const scroller = list.contains(active) ? activeScroller() : hostScroller
-    // An open popover is outside the scrolling layout; reveal its row instead.
-    if (scroller)
-      revealFilFocus(row && active.closest('[popover]:popover-open') ? row : active, scroller)
+    revealCurrentFilFocus()
     return
   }
 
@@ -634,7 +682,10 @@ onMounted(async () => {
   }
 
   restoreScroll()
+  observeFilScrollport()
   document.addEventListener('keydown', key)
+  document.addEventListener('focusin', dismissPeekOnFocus)
+  document.addEventListener('mousemove', movePeekPointer)
   window.addEventListener('resize', unpeek)
   if (!props.active) {
     filSearchFocused.value = false
@@ -709,9 +760,13 @@ onBeforeUnmount(() => {
   hostScroller = null
   shortViewport?.removeEventListener('change', onShortViewportChange)
   shortViewport = null
+  cancelAnimationFrame(shortViewportFrame)
+  scrollportObserver?.disconnect()
   if (filterInput.value && document.activeElement === filterInput.value)
     captureFilterSelection()
   document.removeEventListener('keydown', key)
+  document.removeEventListener('focusin', dismissPeekOnFocus)
+  document.removeEventListener('mousemove', movePeekPointer)
   window.removeEventListener('resize', unpeek)
 })
 </script>
@@ -993,7 +1048,7 @@ onBeforeUnmount(() => {
           v-if="peeked"
           ref="peekCard"
           role="tooltip"
-          class="fixed z-40 overflow-hidden rounded-xl border border-line bg-raised p-3.5 shadow-[0_12px_32px_#0000002e] [&>*]:pointer-events-none"
+          class="pointer-events-none fixed z-40 overflow-hidden rounded-xl border border-line bg-raised p-3.5 shadow-[0_12px_32px_#0000002e]"
           :style="{
             left: `${peeked.placement.left}px`,
             width: `${peeked.placement.width}px`,
@@ -1001,8 +1056,6 @@ onBeforeUnmount(() => {
             top: peeked.placement.top === undefined ? undefined : `${peeked.placement.top}px`,
             bottom: peeked.placement.bottom === undefined ? undefined : `${peeked.placement.bottom}px`,
           }"
-          @mouseenter="keepPeek"
-          @mouseleave="leavePeek"
         >
           <div class="flex items-center gap-2">
             <AgentAvatar :name="peeked.item.agent" :identity="peeked.item.agentKey" :size="20" />

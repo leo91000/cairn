@@ -30,6 +30,20 @@ it('uses a subdomain and preserves a deep path, query and fragment', async () =>
   expect(() => links.installationUrl('quiet-cedar-1234abcd', '//evil.test')).toThrow('Invalid installation path')
 })
 
+it('marks a keyboard return without replacing the subdomain, workspace query, or fragment', async () => {
+  const links = await location('https://cairn.test', 'https://cairn.test/installations/quiet-cedar-1234abcd/settings/account')
+  const destination = new URL(links.installationUrl('quiet-cedar-1234abcd', '/rules?source=account#rules'))
+  links.markWorkspaceKeyboardReturn(destination)
+
+  const marker = links.workspaceKeyboardReturnParam
+  expect(links.isWorkspaceKeyboardReturn(destination.searchParams.get(marker))).toBe(true)
+  expect(links.isWorkspaceKeyboardReturn(['1', '1'])).toBe(false)
+  expect(links.isWorkspaceKeyboardReturn('true')).toBe(false)
+  destination.searchParams.delete(marker)
+  expect(destination.href).toBe('https://quiet-cedar-1234abcd.cairn.test/rules?source=account#rules')
+  expect(links.isWorkspaceKeyboardReturn(destination.searchParams.get(marker))).toBe(false)
+})
+
 it('keeps path routing available before wildcard DNS and TLS are enabled', async () => {
   const links = await location('https://cairn.test', 'https://cairn.test/', false)
   expect(links.installationHost).toBe('')

@@ -14,6 +14,7 @@ import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { canUseAgent, defaultAgent } from '../agent-use'
 import { state } from '../api'
 import { chatList } from '../chat-list'
+import { paletteRunsHighlightedCommand } from '../command-palette-keys'
 import {
   Activity,
   BookOpen,
@@ -31,6 +32,11 @@ import {
   Trash2,
   X,
 } from '../icons'
+import {
+  focusIsUnclaimed,
+  focusResponsiveControl,
+  responsiveNavKey,
+} from '../navigation-focus'
 import { localReads } from '../reads'
 import { modifier } from '../shortcuts'
 import { filOf, filViews } from '../signal'
@@ -312,6 +318,7 @@ watch(active, async () => {
   list.value?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' })
 })
 const previous = document.activeElement as HTMLElement | null
+const openerKey = responsiveNavKey(previous)
 let handOffFocus = false
 onBeforeUnmount(() => {
   window.removeEventListener('pointerup', finishPointer)
@@ -323,7 +330,26 @@ onBeforeUnmount(() => {
   // removing the dialog gives the destination ownership of focus.
   if (!handOffFocus) {
     dialog.value?.close()
-    previous?.focus()
+    if (previous?.getClientRects().length) {
+      previous.focus()
+    }
+    else if (openerKey) {
+      const restoreOpener = () => {
+        if (document.activeElement !== previous && !focusIsUnclaimed(document))
+          return true
+
+        return focusResponsiveControl(document, openerKey)
+      }
+
+      void nextTick(() => {
+        // The media-query change can mount the counterpart after this Vue update.
+        if (!restoreOpener()) {
+          requestAnimationFrame(() => {
+            void nextTick(restoreOpener)
+          })
+        }
+      })
+    }
   }
 })
 onMounted(() => {
@@ -359,7 +385,7 @@ function keydown(event: KeyboardEvent) {
     event.preventDefault()
     active.value = (active.value - 1 + total) % total
   }
-  else if (event.key === 'Enter' && !event.isComposing) {
+  else if (paletteRunsHighlightedCommand(event)) {
     event.preventDefault()
     const command = displayedResults.value[active.value]
     if (command)
@@ -430,7 +456,7 @@ function cancel() {
             class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors duration-100"
             :class="active === index ? 'bg-soft' : ''"
             @mousemove="active = index"
-            @click="run(command)"
+            @click="run(command, $event.detail === 0)"
           >
             <AgentAvatar
               v-if="command.avatar"

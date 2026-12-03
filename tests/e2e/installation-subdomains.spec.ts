@@ -196,6 +196,28 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await expect(composer).toHaveValue(accountDraft)
     await composer.fill('')
 
+    await page.addInitScript((workspaceOrigin) => {
+      if (location.origin !== workspaceOrigin || location.pathname !== '/rules')
+        return
+      const set = Storage.prototype.setItem
+      Storage.prototype.setItem = function (key, value) {
+        if (this === sessionStorage)
+          throw new DOMException('Storage full', 'QuotaExceededError')
+        return set.call(this, key, value)
+      }
+    }, hostedOrigin)
+    const rulesUrl = `${hostedOrigin}/rules?source=account#rules`
+    await page.goto(rulesUrl)
+    const rulesHeading = page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })
+    await expect(rulesHeading).toBeVisible()
+    await page.getByRole('link', { name: 'Settings', exact: true }).press('Enter')
+    await page.getByRole('button', { name: 'Open account settings', exact: true }).press('Enter')
+    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    expect(new URL(page.url()).origin).toBe(origin)
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).press('Enter')
+    await expect(page).toHaveURL(rulesUrl)
+    await expect(rulesHeading).toBeFocused()
+
     const desktopViewport = page.viewportSize()!
     await page.setViewportSize({ width: 390, height: 844 })
     const phoneConversationUrl = `${conversationUrl}?source=account#reply`

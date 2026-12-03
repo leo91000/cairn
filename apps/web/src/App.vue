@@ -30,11 +30,14 @@ import {
 import {
   clearStoredWorkspacePath,
   consumeWorkspaceReturnPath,
+  isWorkspaceKeyboardReturn,
   rememberWorkspacePath,
   storedWorkspacePath,
+  workspaceKeyboardReturnParam,
   workspaceReturnParam,
 } from './beacon-location'
 import { useChatList } from './chat-list'
+import { paletteShortcutAllowed } from './command-palette-keys'
 import AccountMenu from './components/AccountMenu.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import ConnectionSheet from './components/ConnectionSheet.vue'
@@ -69,6 +72,7 @@ import {
 import { installationKey } from './installation-context'
 import {
   focusAndReveal,
+  focusIsUnclaimed,
   focusNavigationDestination,
   focusPageHeading,
   focusResponsiveNav,
@@ -97,6 +101,7 @@ const route = useRoute()
 const paletteOpen = ref(false)
 const shortcutsOpen = ref(false)
 const conversationView = ref<InstanceType<typeof Chats>>()
+const mainLandmark = ref<HTMLElement>()
 const mainScroller = ref<HTMLElement>()
 const pointerOutsideConversation = ref(false)
 const connectionOpen = ref(false)
@@ -158,34 +163,41 @@ if (returnedSection)
 
 void router.isReady().then(async () => {
   const hasWorkspaceReturn = workspaceReturnParam in route.query
-  if (hasWorkspaceReturn || phoneSettingsFocusParam in route.query) {
+  const keyboardReturn = isWorkspaceKeyboardReturn(route.query[workspaceKeyboardReturnParam])
+  if (hasWorkspaceReturn || phoneSettingsFocusParam in route.query || workspaceKeyboardReturnParam in route.query) {
     const query = { ...route.query }
     delete query[workspaceReturnParam]
     delete query[phoneSettingsFocusParam]
+    delete query[workspaceKeyboardReturnParam]
     await router.replace({ path: route.path, query, hash: route.hash })
     if (hasWorkspaceReturn && !workspacePathPersisted)
       rememberWorkspacePath(workspacePath.value, state.accountId, state.installationId)
+    if (keyboardReturn && !settingsMode.value)
+      await restoreWorkspaceFocus()
   }
 })
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
 const backToWorkspaceUrl = computed(() => workspacePath.value === '/' ? installation?.current.value?.returnTo : undefined)
 const sidebarBackLink = ref<HTMLAnchorElement>()
 const workspaceReturnFromKeyboard = ref(false)
-watch(settingsMode, async (entering) => {
+watch(settingsMode, (entering) => {
   if (entering || !workspaceReturnFromKeyboard.value)
     return
 
   workspaceReturnFromKeyboard.value = false
+  void restoreWorkspaceFocus()
+}, { flush: 'post' })
+
+async function restoreWorkspaceFocus() {
   // The Fil restores its saved scroll position when it mounts.
   await nextTick()
 
-  const active = document.activeElement
-  if (!active || active === document.body || active === document.documentElement) {
+  if (focusIsUnclaimed(document)) {
     const currentConversation = document.querySelector<HTMLButtonElement>('aside[aria-label="Sidebar"] [data-fil-key] button[aria-current="page"]')
     if (!focusAndReveal(currentConversation) && !focusPageHeading(mainScroller.value))
       focusAndReveal(document.querySelector<HTMLAnchorElement>('aside[aria-label="Sidebar"] a[href$="/chats"]'))
   }
-}, { flush: 'post' })
+}
 
 function returnToWorkspace(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) {
   if (navigationDisabled.value) {
@@ -207,7 +219,7 @@ function returnToWorkspace(event: MouseEvent, navigate: (event: MouseEvent) => P
 }
 
 function focusMain() {
-  mainScroller.value?.focus({ preventScroll: true })
+  mainLandmark.value?.focus({ preventScroll: true })
 }
 
 function focusDestination(path: string) {
@@ -306,7 +318,7 @@ function followBackToWorkspace(event: MouseEvent) {
   const destination = backToWorkspaceUrl.value
   if (destination && installation?.returnToWorkspace) {
     event.preventDefault()
-    installation.returnToWorkspace(destination)
+    installation.returnToWorkspace(destination, event.detail === 0)
   }
 }
 
@@ -340,6 +352,12 @@ const phoneQuery = window.matchMedia('(width <= 640px)')
 const phone = ref(phoneQuery.matches)
 provide(phoneLayoutKey, phone)
 const layoutFocus = trackLayoutFocus(document)
+
+function closePalette() {
+  // Escape can arrive before the responsive controls have caught up with a resize.
+  phone.value = phoneQuery.matches
+  paletteOpen.value = false
+}
 
 async function onPhone() {
   const focused = layoutFocus.current()
@@ -681,7 +699,14 @@ function key(event: KeyboardEvent) {
     return
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
-    paletteOpen.value = !paletteOpen.value
+    const palette = document.querySelector<HTMLDialogElement>('dialog.command-palette[open]')
+    if (paletteShortcutAllowed(document, palette)) {
+      if (paletteOpen.value)
+        closePalette()
+      else
+        paletteOpen.value = true
+    }
+
     return
   }
 
@@ -965,6 +990,9 @@ function submitSnooze() {
       </footer>
     </aside>
     <main
+      id="main-content"
+      ref="mainLandmark"
+      tabindex="-1"
       class="flex min-h-0 min-w-0 flex-1 flex-col"
       @touchstart.capture.passive="touchConfigurationScrollport"
       @touchend.capture="finishConfigurationScrollportTouch"
@@ -972,10 +1000,9 @@ function submitSnooze() {
       @pointercancel.capture="handOffConfigurationTouch"
     >
       <div
-        id="main-content"
         ref="mainScroller"
         tabindex="-1"
-        class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scroll-padding-bottom:var(--editor-save-clearance,0px)] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 phone:[&.page-default]:[scroll-padding-bottom:max(var(--editor-save-clearance,0px),calc(6.5rem+env(safe-area-inset-bottom)))] [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
+        class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scroll-padding-bottom:var(--editor-save-clearance,0px)] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
         :class="{
           'page-fil': filPage,
           'page-tasks': route.path === '/rules',
@@ -983,6 +1010,7 @@ function submitSnooze() {
           'flex overflow-hidden': filWorkspace,
           'page-chat': route.path.startsWith('/chats'),
           'page-default': !filPage && !route.path.startsWith('/chats'),
+          'phone:[&.page-default]:[scroll-padding-bottom:max(var(--editor-save-clearance,0px),calc(6.5rem+env(safe-area-inset-bottom)))]': !configurationActions,
           '[&[data-configuration-visible-focus]:focus-within]:[overflow-anchor:none]': configurationActions,
           // These editors own the spacing around their sticky save bar.
           'page-flush': route.path.startsWith('/agents/') || (route.path.startsWith('/mcps/') && route.path !== '/mcps/callback') || route.path.startsWith('/settings/coding-agents/'),
@@ -1121,7 +1149,7 @@ function submitSnooze() {
   </Transition>
   <CommandPalette
     v-if="paletteOpen"
-    @close="paletteOpen = false"
+    @close="closePalette"
     @shortcuts="openShortcuts"
     @navigate="navigateWorkspace"
     @create="createFromPalette"

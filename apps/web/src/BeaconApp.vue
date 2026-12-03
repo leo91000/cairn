@@ -25,6 +25,7 @@ import {
   installationHost,
   installationSubdomains,
   installationUrl,
+  markWorkspaceKeyboardReturn,
   rememberPreference,
   sharedPreference,
   workspaceReturn,
@@ -545,7 +546,7 @@ async function oauth(provider: 'google' | 'github') {
   }
 }
 
-async function navigateInstallation(value: { id: string, slug?: string }, destination: string) {
+async function navigateInstallation(value: { id: string, slug?: string }, destination: string, keyboardReturn = false) {
   if (navigationPending.value || state.redirecting)
     return
   navigationPending.value = true
@@ -554,6 +555,9 @@ async function navigateInstallation(value: { id: string, slug?: string }, destin
   state.redirecting = true
   try {
     const target = new URL(destination, beaconOrigin)
+    if (keyboardReturn)
+      markWorkspaceKeyboardReturn(target)
+
     if (value.slug) {
       const transferId = await transferInstallationDrafts(value.id, value.slug, session.value?.account?.id || '')
       if (transferId)
@@ -733,9 +737,9 @@ provide(installationKey, {
   select: selectInstallation,
   add: addInstallation,
   accountSettings: () => void router.push('/settings/account'),
-  returnToWorkspace: (destination: string) => {
+  returnToWorkspace: (destination: string, keyboard: boolean) => {
     if (installation.value)
-      void navigateInstallation(installation.value, destination)
+      void navigateInstallation(installation.value, destination, keyboard)
   },
   signOut,
 })
@@ -887,7 +891,7 @@ onMounted(async () => {
           v-if="installationSubdomains && centralAccount"
           size="small"
           :disabled="busy || methodBusy || state.redirecting"
-          @click="accountReturnUrl ? navigateInstallation(installation, accountReturnUrl) : openInstallation(installation)"
+          @click="accountReturnUrl ? navigateInstallation(installation, accountReturnUrl, $event.detail === 0) : openInstallation(installation)"
         >
           Back to installation
         </UiButton>

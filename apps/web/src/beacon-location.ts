@@ -31,8 +31,17 @@ export function installationUrl(slug: string, path = '/') {
 }
 
 export const workspaceReturnParam = 'cairn_workspace_return'
+export const workspaceKeyboardReturnParam = 'cairn_workspace_keyboard'
 const workspaceReturnStoragePrefix = 'cairn-workspace-return:'
 let lastWorkspacePath = '/'
+
+export function markWorkspaceKeyboardReturn(destination: URL) {
+  destination.searchParams.set(workspaceKeyboardReturnParam, '1')
+}
+
+export function isWorkspaceKeyboardReturn(value: unknown) {
+  return value === '1'
+}
 
 function workspaceReturnStorageKey(accountId?: string, installationId?: string) {
   return `${workspaceReturnStoragePrefix}${accountId || 'local'}:${installationId || 'local'}`

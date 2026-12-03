@@ -283,7 +283,9 @@ test.describe('hover previews', () => {
     await trigger.hover()
     await expect(tooltip).toBeVisible()
     await expect(trigger).toHaveAccessibleDescription('Unread Finished The build passed and the result is ready to read.')
-    await tooltip.hover()
+    // The preview stays readable under the pointer while hits pass through it.
+    const tip = (await tooltip.boundingBox())!
+    await page.mouse.move(tip.x + tip.width / 2, tip.y + tip.height / 2)
     await expect(tooltip).toBeVisible()
     await expect(row).toHaveAttribute('data-unread', '')
     await page.keyboard.press('Escape')
@@ -317,6 +319,63 @@ test.describe('hover previews', () => {
     })
     await expect(row).toHaveCount(0)
     await expect(tooltip).toBeHidden()
+  })
+
+  test('Tab dismisses a hovered Fil preview when focus moves to the Running row', async ({ page, workspace }) => {
+    await page.setViewportSize({ width: 320, height: 844 })
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    await useRelayForHttpMocks(page)
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    const now = Date.now()
+    const chats = [{
+      ...chat,
+      title: 'Long unread result',
+      status: 'succeeded',
+      unread: true,
+      finishedAt: now,
+      updatedAt: now,
+      preview: Array.from({ length: 10 }, (_, line) => `Line ${line + 1} of the result`).join('\n'),
+    }, {
+      ...chat,
+      id: randomUUID(),
+      title: 'Running after unread',
+      status: 'running',
+      unread: false,
+      updatedAt: now,
+    }]
+    await page.route('**/api/chats/stream?**', route => route.fulfill({
+      contentType: 'text/event-stream',
+      body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
+        events: [],
+        state: {
+          run: null,
+          chat: null,
+          chats,
+          artifacts: [],
+        },
+        reset: true,
+        more: false,
+      })}\n\n`,
+    }))
+    await signIn(page)
+    const unread = filList(page).getByRole('button', { name: 'Open “Long unread result”', exact: true })
+    const running = filList(page).getByRole('button', { name: 'Open “Running after unread”', exact: true })
+    await unread.focus()
+    await unread.hover()
+    const tooltip = page.getByRole('tooltip')
+    await expect(tooltip).toBeVisible()
+    await expect(tooltip).toHaveCSS('pointer-events', 'none')
+    const bounds = (await running.boundingBox())!
+    const tip = (await tooltip.boundingBox())!
+    expect(tip.y).toBeLessThan(bounds.y)
+    expect(tip.y + tip.height).toBeGreaterThan(bounds.y + bounds.height)
+
+    for (let tab = 0; tab < 8 && !await running.evaluate(button => button === document.activeElement); tab++)
+      await page.keyboard.press('Tab')
+
+    await expect(running).toBeFocused()
+    await expect(tooltip).toBeHidden()
+    await expectUncovered(running)
   })
 })
 
@@ -611,6 +670,97 @@ isolatedWorkspaceTest('keyboard palette navigation moves focus to the chosen des
   await expect(page.locator('.chat-composer textarea')).toBeFocused()
   await choose(title, title)
   await expect(page.getByRole('heading', { name: title, exact: true, level: 1 })).toBeFocused()
+})
+
+isolatedWorkspaceTest('Enter on Close search preserves an unsent phone draft', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await signIn(page)
+  await page.getByRole('link', { name: 'New conversation', exact: true }).click()
+  const composer = page.locator('.chat-composer textarea')
+  const draft = 'Keep this unsent draft when closing search'
+  await composer.fill(draft)
+  await page.keyboard.press('Control+k')
+
+  const palette = page.getByRole('dialog', { name: 'Search and commands' })
+  await expect(palette.getByRole('combobox', { name: 'Search', exact: true })).toBeFocused()
+  await expect(palette.getByRole('option', { selected: true })).toContainText('New conversation')
+  await page.keyboard.press('Tab')
+  await expect(palette.getByRole('button', { name: 'Close search', exact: true })).toBeFocused()
+  await page.keyboard.press('Enter')
+
+  await expect(palette).toHaveCount(0)
+  await expect(composer).toHaveValue(draft)
+  await expect(composer).toBeFocused()
+})
+
+isolatedWorkspaceTest('Enter runs the tab-focused Settings option in the palette', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 780 })
+  await signIn(page)
+  await page.getByRole('button', { name: 'Search workspace', exact: true }).press('Control+k')
+
+  const palette = page.getByRole('dialog', { name: 'Search and commands' })
+  await expect(palette.getByRole('combobox', { name: 'Search', exact: true })).toBeFocused()
+  const settings = palette.getByRole('option', { name: /Go to Settings/ })
+  for (let tab = 0; tab < 10 && !await settings.evaluate(button => button === document.activeElement); tab++)
+    await page.keyboard.press('Tab')
+  await expect(settings).toBeFocused()
+  await expect(palette.getByRole('option', { selected: true })).toContainText('New conversation')
+
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/\/settings$/)
+  await expect(page.getByRole('link', { name: 'Back to Cairn', exact: true })).toBeFocused()
+})
+
+isolatedWorkspaceTest('Escape restores the palette opener across the phone breakpoint', async ({ page }) => {
+  await page.setViewportSize({ width: 641, height: 844 })
+  await signIn(page)
+  const desktop = page.getByRole('complementary', { name: 'Sidebar', exact: true }).getByRole('button', { name: 'Search workspace', exact: true })
+  const phone = page.getByRole('complementary', { name: 'Fil', exact: true }).getByRole('button', { name: 'Search workspace', exact: true })
+  const input = page.getByRole('dialog', { name: 'Search and commands' }).getByRole('combobox', { name: 'Search', exact: true })
+
+  await desktop.press('Control+k')
+  await expect(input).toBeFocused()
+  await page.setViewportSize({ width: 640, height: 844 })
+  await page.keyboard.press('Escape')
+  await expect(phone).toBeFocused()
+
+  await page.keyboard.press('Control+k')
+  await expect(input).toBeFocused()
+  await page.setViewportSize({ width: 641, height: 844 })
+  await page.keyboard.press('Escape')
+  await expect(desktop).toBeFocused()
+})
+
+isolatedWorkspaceTest('a height-only shrink keeps a focused row in the short Fil scrollport', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 720, height: 520 })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  const title = 'Focused Fil row at the lower edge'
+  for (let index = 0; index < 14; index++) {
+    const recent = await workspace.api('/api/chats', 'POST', {})
+    workspace.service.store.put('chats', { id: recent.id, title: index === 8 ? title : `Recent row ${index}` })
+  }
+
+  await signIn(page)
+  const row = filList(page).getByRole('button', { name: `Open “${title}”`, exact: true })
+  await expect(row).toBeVisible()
+  await page.evaluate(() => document.fonts.ready)
+  await row.evaluate((button) => {
+    const scroller = button.closest('[data-fil-scroller]')!
+    scroller.scrollTop += button.getBoundingClientRect().top - 330
+    button.focus({ preventScroll: true })
+  })
+  await expect(row).toBeFocused()
+  expect((await row.boundingBox())!.y).toBeGreaterThan(300)
+  await expect(row).toBeInViewport({ ratio: 1 })
+
+  await page.setViewportSize({ width: 720, height: 320 })
+  await expect(row).toBeFocused()
+  await expect.poll(() => row.evaluate((button) => {
+    const scroller = button.closest('[data-fil-scroller]')!.getBoundingClientRect()
+    const target = button.getBoundingClientRect()
+    return Math.max(scroller.top - target.top, target.bottom - scroller.bottom)
+  })).toBeLessThanOrEqual(1)
+  await expectUncovered(row)
 })
 
 isolatedWorkspaceTest('Back to Cairn reveals keyboard focus and preserves pointer scroll in a short window', async ({ page, workspace }) => {

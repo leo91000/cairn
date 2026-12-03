@@ -79,6 +79,59 @@ describe('fil-view', () => {
     expect(filPreviewPlacement({ top: 96, bottom: 166, right: 308 }, 320, 240)).toBeUndefined()
   })
 
+  it('keeps a preview for actions in its own row or pointer coordinates on the card', async () => {
+    class TestNode {}
+
+    vi.stubGlobal('Node', TestNode)
+    const { filPreviewOwnsFocus, filPreviewContainsPoint } = await import('../src/fil-view')
+    const action = new TestNode()
+    const nextRow = new TestNode()
+    const row = { contains: (node: TestNode) => node === action }
+    const trigger = { closest: () => row } as unknown as HTMLElement
+    const card = {
+      left: 8,
+      right: 312,
+      top: 200,
+      bottom: 348,
+    } as DOMRect
+
+    expect(filPreviewOwnsFocus(trigger, action as Node)).toBe(true)
+    expect(filPreviewOwnsFocus(trigger, nextRow as Node)).toBe(false)
+    expect(filPreviewOwnsFocus(trigger, null)).toBe(false)
+    expect(filPreviewContainsPoint(card, 150, 280)).toBe(true)
+    expect(filPreviewContainsPoint(card, 150, 350)).toBe(false)
+    expect(filPreviewContainsPoint(undefined, 150, 280)).toBe(false)
+  })
+
+  it.each(['row', 'section toggle', 'filter'])('reveals the focused %s when its Fil viewport shrinks', async (control) => {
+    const { revealFocusedFilControl } = await import('../src/fil-view')
+
+    class Target {
+      getClientRects = () => [{}]
+      getBoundingClientRect = () => ({ top: 330, bottom: 367 })
+      closest = () => null
+      scrollIntoView = vi.fn()
+    }
+
+    vi.stubGlobal('HTMLElement', Target)
+    vi.stubGlobal('getComputedStyle', () => ({ scrollPaddingTop: '0px', scrollPaddingBottom: '0px' }))
+    const active = new Target()
+    const fil = { ownerDocument: { activeElement: active }, contains: () => true } as unknown as HTMLElement
+    const list = { contains: () => control !== 'filter' } as unknown as HTMLElement
+    const scroller = {
+      contains: () => true,
+      getBoundingClientRect: () => ({ top: 0 }),
+      clientTop: 0,
+      clientHeight: 463,
+    } as unknown as HTMLElement
+
+    revealFocusedFilControl(fil, list, scroller, scroller)
+    expect(active.scrollIntoView).not.toHaveBeenCalled()
+    Object.assign(scroller, { clientHeight: 263 })
+    revealFocusedFilControl(fil, list, scroller, scroller)
+    expect(active.scrollIntoView).toHaveBeenCalledExactlyOnceWith({ block: 'nearest' })
+  })
+
   it('reveals retained Fil focus only when it crosses the padded scroll viewport', async () => {
     const { revealFilFocus } = await import('../src/fil-view')
     const scroller = {

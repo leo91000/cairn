@@ -13,8 +13,10 @@ import {
 import {
   focusAndReveal,
   focusNavigationDestination,
+  focusResponsiveControl,
   focusResponsiveNav,
   plainLinkActivation,
+  responsiveNavKey,
   restoreUnclaimedFocus,
   useEditorSectionReturn,
 } from '../src/navigation-focus'
@@ -57,6 +59,22 @@ it('restores focus to a link while Settings temporarily marks it aria-disabled',
 
   expect(focusAndReveal(target.element)).toBe(true)
   expect(target.focus).toHaveBeenCalledOnce()
+})
+
+it('uses a captured search key to focus the visible counterpart when the opener is removed', () => {
+  vi.stubGlobal('CSS', { escape: (value: string) => value })
+  const desktop = focusTarget(false)
+  const phone = focusTarget()
+  vi.mocked(desktop.element.getAttribute).mockReturnValue('workspace-search')
+  const key = responsiveNavKey(desktop.element)
+  vi.mocked(desktop.element.getAttribute).mockReturnValue(null)
+  const querySelectorAll = vi.fn(() => [desktop.element, phone.element])
+  const document = { querySelectorAll } as unknown as Document
+
+  expect(focusResponsiveControl(document, key!)).toBe(true)
+  expect(querySelectorAll).toHaveBeenCalledWith('[data-responsive-nav="workspace-search"]')
+  expect(desktop.focus).not.toHaveBeenCalled()
+  expect(phone.focus).toHaveBeenCalledOnce()
 })
 
 it('restores the opener after a cancelled navigation only if focus was lost', () => {

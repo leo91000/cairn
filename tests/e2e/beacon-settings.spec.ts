@@ -616,9 +616,10 @@ test('opening Account from scrolled phone Settings resets scroll and focuses Bac
   await page.goto(workspacePath('/settings'))
   await signIn(page)
   const main = page.getByRole('main')
+  const scrollport = main.locator('.page')
   const account = main.getByRole('link', { name: 'Account', exact: true })
   await account.scrollIntoViewIfNeeded()
-  await expect.poll(() => main.evaluate(el => el.scrollTop)).toBeGreaterThan(0)
+  await expect.poll(() => scrollport.evaluate(el => el.scrollTop)).toBeGreaterThan(0)
   await account.focus()
   await page.keyboard.press('Enter')
 
@@ -626,7 +627,7 @@ test('opening Account from scrolled phone Settings resets scroll and focuses Bac
   const back = main.getByRole('button', { name: 'Back to settings', exact: true })
   await expect(back).toBeFocused()
   await expect(back).toBeInViewport({ ratio: 1 })
-  await expect.poll(() => main.evaluate(el => el.scrollTop)).toBe(0)
+  await expect.poll(() => scrollport.evaluate(el => el.scrollTop)).toBe(0)
 })
 
 test('phone Settings keeps keyboard focus when opening the list and returning from Account', async ({ page }) => {
