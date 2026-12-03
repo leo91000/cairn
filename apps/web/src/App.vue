@@ -11,6 +11,7 @@ import {
   onWatcherCleanup,
   provide,
   ref,
+  shallowRef,
   watch,
 } from 'vue'
 import {
@@ -71,11 +72,14 @@ import {
 } from './icons'
 import { installationKey } from './installation-context'
 import {
+  filConversationBack,
   focusAndReveal,
   focusIsUnclaimed,
   focusNavigationDestination,
+  focusOpenFilRow,
   focusPageHeading,
   focusResponsiveNav,
+  focusWorkspaceReturn,
   plainLinkActivation,
   responsiveNavKey,
   restoreUnclaimedFocus,
@@ -181,6 +185,11 @@ const navigationDisabled = computed(() => Boolean(installation?.current.value?.d
 const backToWorkspaceUrl = computed(() => workspacePath.value === '/' ? installation?.current.value?.returnTo : undefined)
 const sidebarBackLink = ref<HTMLAnchorElement>()
 const workspaceReturnFromKeyboard = ref(false)
+const pendingFilReturn = shallowRef<{ path: string, fallback: Element }>()
+const phoneQuery = window.matchMedia('(width <= 640px)')
+const phone = ref(phoneQuery.matches)
+provide(phoneLayoutKey, phone)
+
 watch(settingsMode, (entering) => {
   if (entering || !workspaceReturnFromKeyboard.value)
     return
@@ -193,11 +202,9 @@ async function restoreWorkspaceFocus() {
   // The Fil restores its saved scroll position when it mounts.
   await nextTick()
 
-  if (focusIsUnclaimed(document)) {
-    const currentConversation = document.querySelector<HTMLButtonElement>('aside[aria-label="Sidebar"] [data-fil-key] button[aria-current="page"]')
-    if (!focusAndReveal(currentConversation) && !focusPageHeading(mainScroller.value))
-      focusAndReveal(document.querySelector<HTMLAnchorElement>('aside[aria-label="Sidebar"] a[href$="/chats"]'))
-  }
+  const path = route.path
+  const fallback = focusWorkspaceReturn(document, mainScroller.value, path.startsWith('/chats/'))
+  pendingFilReturn.value = fallback && !phone.value ? { path, fallback } : undefined
 }
 
 function returnToWorkspace(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) {
@@ -349,9 +356,6 @@ watch(() => [state.authenticated, state.accountId, state.installationId], ([auth
   }
 })
 
-const phoneQuery = window.matchMedia('(width <= 640px)')
-const phone = ref(phoneQuery.matches)
-provide(phoneLayoutKey, phone)
 const layoutFocus = trackLayoutFocus(document)
 
 function closePalette() {
@@ -374,7 +378,7 @@ async function onPhone() {
 
   if (isPhone && filOwnedFocus && route.path.startsWith('/chats')
     && (document.activeElement === source || focusIsUnclaimed(document))
-    && focusAndReveal(mainScroller.value?.querySelector<HTMLElement>('[data-fil-conversation-back]'))) {
+    && focusAndReveal(mainScroller.value?.querySelector<HTMLElement>(filConversationBack))) {
     return
   }
 
@@ -642,6 +646,13 @@ const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/ru
 // The agent and MCP pages keep their own save bar at the bottom.
 const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || /^\/runs\/./.test(route.path) || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/'))
 const chats = useChatList()
+// A return from Beacon starts a new document. The Fil can mount before its conversation list.
+watch([chats, () => route.path, phone], () => {
+  const pending = pendingFilReturn.value
+  if (pending && (pending.path !== route.path || phone.value || document.activeElement !== pending.fallback || focusOpenFilRow(document)))
+    pendingFilReturn.value = undefined
+}, { flush: 'post' })
+
 const selectedChatId = computed(() => {
   if (!route.path.startsWith('/chats/'))
     return undefined

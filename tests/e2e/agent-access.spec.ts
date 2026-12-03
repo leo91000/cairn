@@ -109,6 +109,29 @@ isolatedWorkspaceTest('All settings returns keyboard focus to the compact Agent 
   await expect(control).toBeInViewport({ ratio: 1 })
 })
 
+isolatedWorkspaceTest('browser Back from compact Agent identity restores its control and keeps the draft', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 844 })
+  const agent = workspace.service.agent({ name: 'Browser Back agent' })
+  const overview = workspacePath(`/agents/${agent.id}`)
+  await page.goto(overview)
+  await authenticateWorkspace(page)
+
+  const identity = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Identity & instructions/ })
+  await identity.press('Enter')
+  await expect(page.getByRole('link', { name: 'All settings', exact: true })).toBeVisible()
+  const name = page.getByRole('textbox', { name: 'Name', exact: true })
+  await name.fill('Unsaved agent name')
+  await expect(name).toBeFocused()
+
+  await page.goBack()
+  await expect(page).toHaveURL(overview)
+  await expect(identity).toBeFocused()
+  await expect(identity).toBeInViewport({ ratio: 1 })
+  await expect(page.getByRole('button', { name: 'Discard', exact: true })).toBeVisible()
+  await identity.press('Enter')
+  await expect(name).toHaveValue('Unsaved agent name')
+})
+
 isolatedWorkspaceTest('the Agent save bar leaves focused fields visible at short window heights', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Short window agent' })
   for (const { width, height, field } of [

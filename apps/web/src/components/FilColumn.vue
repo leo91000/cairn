@@ -20,6 +20,7 @@ import {
   filFilter,
   filFocusedControl,
   filPreviewContainsPoint,
+  filPreviewCoversFocus,
   filPreviewFocusBounds,
   filPreviewOwnsFocus,
   filPreviewPlacement,
@@ -133,7 +134,10 @@ function positionPreview(item: FilItem) {
   const row = target?.closest('[data-fil-key]')
   const focusedBounds = target && filPreviewFocusBounds(target, innerWidth, innerHeight)
   const placement = row && filPreviewPlacement(row.getBoundingClientRect(), innerWidth, innerHeight, focusedBounds)
-  peeked.value = placement ? { item, placement } : null
+  if (placement)
+    peeked.value = { item, placement }
+  else
+    unpeek()
 }
 
 function peek(item: FilItem, event: MouseEvent | FocusEvent) {
@@ -159,6 +163,7 @@ function peek(item: FilItem, event: MouseEvent | FocusEvent) {
   if (peekTarget !== target)
     peeked.value = null
   peekTarget = target
+  window.addEventListener('scroll', onExternalScroll, { capture: true, passive: true })
   peekTimer = setTimeout(() => {
     peekTimer = undefined
     positionPreview(item)
@@ -166,6 +171,7 @@ function peek(item: FilItem, event: MouseEvent | FocusEvent) {
 }
 
 function unpeek() {
+  window.removeEventListener('scroll', onExternalScroll, true)
   clearTimeout(peekTimer)
   clearTimeout(hidePeekTimer)
   peekTimer = undefined
@@ -173,6 +179,15 @@ function unpeek() {
   peekTarget = undefined
   peekPointer = undefined
   peeked.value = null
+}
+
+function onExternalScroll(event: Event) {
+  // The Fil handles its own scroll ownership. A pending card measures focus when it opens.
+  if (!props.active || event.target === activeScroller() || !peekTarget || !peeked.value || !peekCard.value)
+    return
+
+  if (filPreviewCoversFocus(peekCard.value.getBoundingClientRect(), peekTarget, innerWidth, innerHeight))
+    positionPreview(peeked.value.item)
 }
 
 function keepPeek() {

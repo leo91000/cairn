@@ -200,6 +200,33 @@ describe('fil-view', () => {
     expect(keepFilPreviewOnScroll(hovered, scroller, { x: 300, y: 190 }, card)).toBe(true)
   })
 
+  it('detects a focused Run history link scrolling underneath an open preview', async () => {
+    const { filPreviewCoversFocus } = await import('../src/fil-view')
+    const link = {
+      left: 310,
+      right: 475,
+      top: 278,
+      bottom: 298,
+      width: 165,
+      height: 20,
+    }
+    const trigger = {
+      ownerDocument: { activeElement: { getBoundingClientRect: () => link } },
+    } as HTMLElement
+    const card = {
+      left: 275,
+      right: 595,
+      top: 310,
+      bottom: 485,
+    }
+
+    expect(filPreviewCoversFocus(card, trigger, 1100, 844)).toBe(false)
+    link.top += 40
+    link.bottom += 40
+    expect(filPreviewCoversFocus(card, trigger, 1100, 844)).toBe(true)
+    expect(filPreviewCoversFocus({ ...card, top: 350 }, trigger, 1100, 844)).toBe(false)
+  })
+
   it('keeps a preview for actions in its own row or pointer coordinates on the card', async () => {
     class TestNode {}
 

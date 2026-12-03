@@ -245,6 +245,7 @@ defineExpose({ show, hide, trigger })
         <div
           :id="id"
           role="menu"
+          class="[&_[role=menuitem]:focus-visible]:inset-focus-ring"
           :aria-label="menuLabel ?? label"
           :aria-describedby="describedby"
         >
@@ -272,7 +273,6 @@ defineExpose({ show, hide, trigger })
 .menu-item:hover:not(:disabled),
 .menu-item:focus {
   background: var(--color-hover);
-  outline: none;
 }
 .menu-item:disabled { opacity: .5; cursor: default; }
 @media (pointer: coarse) {

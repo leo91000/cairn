@@ -37,3 +37,17 @@ it.each(['light', 'dark'] as const)('keeps editor and Settings section heading t
   for (const [label, surface] of [['muted', 'canvas'], ['muted', 'sidebar'], ['danger', 'canvas']] as const)
     expect(textContrast(color(`color-${label}`, scheme), color(`color-${surface}`, scheme)), `${label} on ${surface}`).toBeGreaterThanOrEqual(4.5)
 })
+
+it.each(['light', 'dark'] as const)('keeps the menu and option focus ring above 3:1 in %s mode', (scheme) => {
+  const token = /@utility inset-focus-ring\s*\{\s*outline: 2px solid var\(--([\w-]+)\)/.exec(theme)?.[1]
+  expect(token).toBeDefined()
+  const ring = color(token!, scheme)
+  for (const surface of ['surface', 'raised', 'inset', 'hover', 'soft', 'danger-surface'])
+    expect(textContrast(ring, color(`color-${surface}`, scheme)), `focus ring on ${surface}`).toBeGreaterThanOrEqual(3)
+
+  // The virtualized options use their own light-theme fills for active and selected rows.
+  if (scheme === 'light') {
+    for (const background of [[233, 232, 245], [225, 223, 242]])
+      expect(textContrast(ring, background)).toBeGreaterThanOrEqual(3)
+  }
+})

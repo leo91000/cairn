@@ -15,8 +15,8 @@ export function textContrast(foreground: readonly number[], background: readonly
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
 }
 
-export async function renderedTextContrast(label: Locator) {
-  const { background, foreground } = await label.evaluate((element) => {
+async function renderedContrast(target: Locator, property: 'color' | 'outlineColor') {
+  const { background, foreground } = await target.evaluate((element, property) => {
     const canvas = document.createElement('canvas')
     canvas.width = canvas.height = 1
     const pixel = canvas.getContext('2d')!
@@ -46,7 +46,15 @@ export async function renderedTextContrast(label: Locator) {
       return Array.from(pixel.getImageData(0, 0, 1, 1).data)
     }
 
-    return { background: renderedPixel(), foreground: renderedPixel(getComputedStyle(element).color) }
-  })
+    return { background: renderedPixel(), foreground: renderedPixel(getComputedStyle(element)[property]) }
+  }, property)
   return textContrast(foreground, background)
+}
+
+export function renderedTextContrast(label: Locator) {
+  return renderedContrast(label, 'color')
+}
+
+export function renderedOutlineContrast(control: Locator) {
+  return renderedContrast(control, 'outlineColor')
 }

@@ -10,6 +10,7 @@ import {
 import * as vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import * as agentAccess from '../src/agent-access'
+import * as agentPageMeta from '../src/agent-page-meta'
 import * as agentUse from '../src/agent-use'
 import * as discardNavigation from '../src/discard-navigation'
 import * as navigationFocus from '../src/navigation-focus'
@@ -49,6 +50,7 @@ function pageSetup() {
     },
     'vue-router': { useRoute: () => ({ params: { id: original.id }, query: {} }), useRouter: () => ({}), onBeforeRouteLeave() {} },
     '../agent-access': agentAccess,
+    '../agent-page-meta': agentPageMeta,
     '../plugin-grants': pluginGrants,
     '../agent-use': agentUse,
     '../discard-navigation': discardNavigation,

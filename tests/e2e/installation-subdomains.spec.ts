@@ -189,9 +189,13 @@ test('installation subdomains preserve browser drafts and canonical account acce
     expect(accountUrl.searchParams.get('workspace_return')).toBe(conversationUrl)
     const accountDraft = 'Keep this draft when returning from Account settings'
     await page.evaluate(({ id, chatId, draft }) => sessionStorage.setItem(`cairn-chat-draft:${id}:${chatId}`, draft), { id: installation.id, chatId: chat.id, draft: accountDraft })
-    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).press('Enter')
     await expect(page).toHaveURL(conversationUrl)
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+    const openRow = page.getByRole('complementary', { name: 'Sidebar' })
+      .getByRole('button', { name: 'Open “Keep this draft across origins”', exact: true })
+    await expect(openRow).toHaveAttribute('aria-current', 'page')
+    await expect(openRow).toBeFocused()
     const composer = page.getByLabel('Message', { exact: true })
     await expect(composer).toHaveValue(accountDraft)
     await composer.fill('')
@@ -225,11 +229,47 @@ test('installation subdomains preserve browser drafts and canonical account acce
     const phoneConversationUrl = `${conversationUrl}?source=account#reply`
     await page.goto(phoneConversationUrl)
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
-    await page.goto(`${hostedOrigin}/settings/account`)
+    const backToFil = page.getByRole('link', { name: 'Back to the Fil', exact: true })
+    await backToFil.focus()
+    await page.keyboard.press('g')
+    await page.keyboard.press('s')
+    const accountSection = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Account', exact: true })
+    await accountSection.press('Enter')
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
     expect(new URL(page.url()).origin).toBe(origin)
-    await page.getByRole('button', { name: 'Back to installation', exact: true }).click()
-    await expect(page).toHaveURL(phoneConversationUrl)
+    await page.addInitScript((workspaceOrigin) => {
+      if (location.origin !== workspaceOrigin || !new URLSearchParams(location.search).has('cairn_workspace_keyboard'))
+        return
+      const open = IDBFactory.prototype.open
+      IDBFactory.prototype.open = function (name, version) {
+        if (name === 'cairn-history-v3')
+          throw new DOMException('History storage unavailable', 'SecurityError')
+        return open.call(this, name, version)
+      }
+    }, hostedOrigin)
+    const detailStream = '**/api/chats/*/stream?**'
+    let detailRequested = false
+    const releaseDetail = Promise.withResolvers()
+    await page.route(detailStream, async (route) => {
+      detailRequested = true
+      await releaseDetail.promise
+      await route.continue()
+    })
+    try {
+      await page.getByRole('button', { name: 'Back to installation', exact: true }).press('Enter')
+      await expect(page).toHaveURL(phoneConversationUrl)
+      await expect.poll(() => detailRequested).toBe(true)
+      await expect(page.getByRole('heading', { name: 'New conversation', level: 1, exact: true })).toBeAttached()
+      await expect(backToFil).toBeFocused()
+      await expect(backToFil).toBeInViewport({ ratio: 1 })
+    }
+    finally {
+      releaseDetail.resolve(undefined)
+      await page.unrouteAll({ behavior: 'wait' })
+    }
+
+    await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+    await expect(backToFil).toBeFocused()
 
     await page.addInitScript(() => {
       if (location.pathname !== '/settings' || innerWidth > 420)

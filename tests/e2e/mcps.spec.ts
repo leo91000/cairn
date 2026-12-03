@@ -196,6 +196,34 @@ test('Overview returns keyboard focus to the compact MCP section control', async
   await expect(control).toBeInViewport({ ratio: 1 })
 })
 
+test('browser Back from compact MCP Server restores its control and keeps the draft', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 844 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Browser Back MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  const overview = workspacePath(`/mcps/${connection.id}`)
+  await page.goto(overview)
+  await authenticateWorkspace(page)
+
+  const server = page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Server/ })
+  await server.press('Enter')
+  await expect(page.getByRole('link', { name: 'Overview', exact: true })).toBeVisible()
+  const name = page.getByRole('textbox', { name: 'Name', exact: true })
+  await name.fill('Unsaved MCP name')
+  await expect(name).toBeFocused()
+
+  await page.goBack()
+  await expect(page).toHaveURL(overview)
+  await expect(server).toBeFocused()
+  await expect(server).toBeInViewport({ ratio: 1 })
+  await expect(page.getByRole('button', { name: 'Discard', exact: true })).toBeVisible()
+  await server.press('Enter')
+  await expect(name).toHaveValue('Unsaved MCP name')
+})
+
 test('MCP section navigation keeps keyboard focus when resizing', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 800 })
   const connection = await workspace.api('/api/mcps', 'POST', {
@@ -345,6 +373,10 @@ test('the MCP save bar leaves a pressed editor button in place until release', a
   const save = page.getByRole('region', { name: 'Unsaved changes' })
   await expect(save).toBeVisible()
   await page.evaluate(() => document.fonts.ready)
+  // The save bar's resize observer schedules focus scrolling for the next frame.
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+  }))
 
   const add = page.getByRole('button', { name: 'Add argument', exact: true })
   const point = await add.evaluate((button) => {

@@ -95,3 +95,8 @@
 @custom-variant tablet (@media (width <= 900px));
 @custom-variant compact (@media (width <= 1200px));
 @custom-variant short (@media (height <= 650px));
+
+@utility inset-focus-ring {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}

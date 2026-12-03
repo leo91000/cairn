@@ -160,7 +160,7 @@ onBeforeUnmount(() => {
         type="button"
         role="menuitem"
         tabindex="-1"
-        class="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-sm hover:bg-hover focus-visible:bg-soft focus-visible:outline-none"
+        class="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-sm hover:bg-hover focus-visible:bg-soft focus-visible:inset-focus-ring"
         @click="settings"
       >
         <Icon :name="Settings" :size="17" />Account settings
@@ -170,7 +170,7 @@ onBeforeUnmount(() => {
         type="button"
         role="menuitem"
         tabindex="-1"
-        class="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-sm hover:bg-hover focus-visible:bg-soft focus-visible:outline-none"
+        class="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-sm hover:bg-hover focus-visible:bg-soft focus-visible:inset-focus-ring"
         @click="close(); emit('shortcuts')"
       >
         <Icon :name="Keyboard" :size="17" />Keyboard shortcuts
@@ -180,7 +180,7 @@ onBeforeUnmount(() => {
         type="button"
         role="menuitem"
         tabindex="-1"
-        class="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-sm text-danger hover:bg-danger-surface focus-visible:bg-danger-surface focus-visible:outline-none"
+        class="flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-sm text-danger hover:bg-danger-surface focus-visible:bg-danger-surface focus-visible:inset-focus-ring"
         @click="close(); emit('signOut')"
       >
         <Icon :name="LogOut" :size="17" />Sign out

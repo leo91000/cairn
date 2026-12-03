@@ -57,6 +57,12 @@ export function filPreviewFocusBounds(trigger: HTMLElement, width: number, heigh
     return bounds
 }
 
+export function filPreviewCoversFocus(card: PreviewBounds, trigger: HTMLElement, width: number, height: number) {
+  const focused = filPreviewFocusBounds(trigger, width, height)
+  return Boolean(focused && card.left < focused.right && card.right > focused.left
+    && card.top < focused.bottom && card.bottom > focused.top)
+}
+
 function previewSpace(top: number, bottom: number, anchor: 'top' | 'bottom', obstacle?: VerticalBounds) {
   if (!obstacle || obstacle.bottom <= top || obstacle.top >= bottom)
     return { top, bottom }

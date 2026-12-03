@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { join } from 'node:path'
-import { renderedTextContrast } from '../fixtures/text-contrast'
+import { renderedOutlineContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -202,6 +202,22 @@ test('a focused desktop Fil row hands off to the conversation at the phone break
   await expect(page.getByRole('link', { name: 'Back to the Fil' })).toBeFocused()
 })
 
+test('Back to the Fil hands focus to the open desktop row when widening from 640px to 641px', async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 844 })
+  await signIn(page)
+  const row = filList(page).getByRole('button', { name: 'Open “fixture:hang”', exact: true })
+  await row.click()
+  const back = page.getByRole('link', { name: 'Back to the Fil', exact: true })
+  await back.focus()
+  await expect(back).toBeFocused()
+
+  await page.setViewportSize({ width: 641, height: 844 })
+  const desktopRow = sidebar(page).getByRole('button', { name: 'Open “fixture:hang”', exact: true })
+  await expect(desktopRow).toHaveAttribute('aria-current', 'page')
+  await expect(desktopRow).toBeFocused()
+  await expect(desktopRow).toBeInViewport({ ratio: 1 })
+})
+
 test('closing Search restores the focused Fil control across the phone breakpoint', async ({ page }) => {
   await page.setViewportSize({ width: 641, height: 844 })
   await signIn(page)
@@ -265,6 +281,29 @@ test('an open Account menu returns focus to the visible Account trigger across t
   await page.setViewportSize({ width: 641, height: 844 })
   await expect(settings).toBeHidden()
   await expect(desktop).toBeFocused()
+})
+
+test('desktop Account menu items have an inset keyboard focus ring with 3:1 contrast in both themes', async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 844 })
+  await signIn(page, false)
+  const account = sidebar(page).getByRole('button', { name: /^Account(?::|$)/ })
+  const menu = page.getByRole('menu', { name: 'Account', exact: true })
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    await account.focus()
+    for (const name of ['Account settings', 'Keyboard shortcuts', 'Sign out']) {
+      await page.keyboard.press('ArrowDown')
+      const item = menu.getByRole('menuitem', { name, exact: true })
+      await expect(item).toBeFocused()
+      await expect(item).toHaveCSS('outline-style', 'solid')
+      await expect(item).toHaveCSS('outline-width', '2px')
+      await expect(item).toHaveCSS('outline-offset', '-2px')
+      await expect.poll(() => renderedOutlineContrast(item), { message: `${name} focus ring in ${colorScheme} mode` }).toBeGreaterThanOrEqual(3)
+    }
+
+    await page.keyboard.press('Escape')
+    await expect(menu).toBeHidden()
+  }
 })
 
 test('dismissing workspace search opened from Account settings returns focus to Account', async ({ page }) => {
@@ -409,6 +448,51 @@ test.describe('hover previews', () => {
       expect(tip.x + tip.width <= bounds.x || tip.x >= bounds.x + bounds.width
         || tip.y + tip.height <= bounds.y || tip.y >= bounds.y + bounds.height).toBe(true)
     }
+  })
+
+  test('ArrowUp in Run history keeps the focused task link clear of a hovered Fil preview', async ({ page, workspace }) => {
+    await seedUnreadPreviews(page, workspace, index => index === 1, { width: 1100, height: 844 })
+    const [run] = await workspace.api('/api/runs')
+    const runs = Array.from({ length: 30 }, (_, index) => ({ ...run, id: randomUUID(), taskName: `History task ${index}` }))
+    await page.route('**/api/runs?**', route => route.fulfill({ json: runs }))
+    await sidebar(page).getByRole('link', { name: 'Runs', exact: true }).click()
+
+    const trigger = filList(page).getByRole('button', { name: 'Open “Preview result 1”', exact: true })
+    const row = trigger.locator('xpath=..')
+    const rowBounds = (await row.boundingBox())!
+    const link = page.getByRole('link', { name: 'History task 14', exact: true })
+    const scrollport = page.getByRole('main').locator('.page')
+    await link.evaluate((element, rowBottom) => {
+      const bounds = element.getBoundingClientRect()
+      const taskLink = element as HTMLAnchorElement
+      element.closest('.page')!.scrollTop += bounds.bottom - rowBottom + 6
+      taskLink.focus({ preventScroll: true })
+    }, rowBounds.y + rowBounds.height)
+    await trigger.hover()
+    const preview = page.getByRole('tooltip')
+    await expect(preview).toContainText('Result 1, line 1')
+    const initialPreview = (await preview.boundingBox())!
+    const initialLink = (await link.boundingBox())!
+    expect(initialLink.y + initialLink.height).toBeLessThan(initialPreview.y)
+    const initialScroll = await scrollport.evaluate(element => element.scrollTop)
+
+    await page.keyboard.press('ArrowUp')
+    await expect.poll(async () => {
+      const bounds = (await link.boundingBox())!
+      return bounds.y >= initialPreview.y && bounds.y + bounds.height <= initialPreview.y + initialPreview.height
+        && bounds.x >= initialPreview.x && bounds.x + bounds.width <= initialPreview.x + initialPreview.width
+    }).toBe(true)
+    expect(await scrollport.evaluate(element => element.scrollTop)).toBeLessThan(initialScroll)
+    await expect(link).toBeFocused()
+    await expect(link).toBeInViewport({ ratio: 1 })
+    await expect.poll(async () => {
+      const tip = await preview.boundingBox()
+      if (!tip)
+        return true
+      const focused = (await link.boundingBox())!
+      return [focused, rowBounds].every(bounds => tip.x + tip.width <= bounds.x || tip.x >= bounds.x + bounds.width
+        || tip.y + tip.height <= bounds.y || tip.y >= bounds.y + bounds.height)
+    }).toBe(true)
   })
 
   test('ArrowDown repositions a preview while its Fil result remains focused and visible', async ({ page, workspace }) => {

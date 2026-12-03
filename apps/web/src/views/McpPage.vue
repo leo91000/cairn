@@ -5,7 +5,6 @@ import type { AgentAccess, ConnectionHealth, ToolEffect } from '../mcp-tools'
 import { twMerge } from 'tailwind-merge'
 import {
   computed,
-  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -173,8 +172,8 @@ const {
   sectionList,
   editorHeading,
   sectionHeading: heading,
+  sectionPanel,
   compactReturn,
-  returnToSections,
 } = useEditorSectionReturn(section)
 const saveBar = useStickySaveBar()
 const sections = computed<{ group: string, items: Section[] }[]>(() => [
@@ -649,11 +648,6 @@ function beforeUnload(event: BeforeUnloadEvent) {
     event.preventDefault()
 }
 
-watch(section, async () => {
-  await nextTick()
-  heading.value?.focus()
-})
-
 watch([id, () => section.value === 'agents'], () => {
   void refreshAgentList().catch(e => error.value = (e as Error).message)
 }, { immediate: true })
@@ -985,13 +979,13 @@ const accountState = computed(() => {
               ref="compactReturn"
               :href="href"
               class="mb-4 hidden min-h-11 items-center gap-1.5 text-sm text-muted hover:text-ink @max-[660px]:inline-flex"
-              @click="returnToSections($event, navigate)"
+              @click="navigate"
             >
               <Icon :name="ArrowLeft" :size="16" />Overview
             </a>
           </RouterLink>
 
-          <section :aria-labelledby="`mcp-section-${section}`" class="grid min-w-0 gap-5">
+          <section ref="sectionPanel" :aria-labelledby="`mcp-section-${section}`" class="grid min-w-0 gap-5">
             <h2
               :id="`mcp-section-${section}`"
               ref="heading"

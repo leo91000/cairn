@@ -1584,7 +1584,7 @@ function key(event: KeyboardEvent) {
           to="/"
           class="hidden size-11 shrink-0 place-items-center rounded-full text-ink hover:bg-hover phone:grid"
           aria-label="Back to the Fil"
-          data-fil-conversation-back
+          data-responsive-nav="fil-conversation-back"
         >
           <Icon :name="ChevronLeft" :size="22" />
         </RouterLink>

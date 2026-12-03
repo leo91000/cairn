@@ -262,7 +262,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="virtual-select min-w-0 w-full relative" :class="{ 'vs-ghost': variant === 'ghost', 'vs-compact': compact, 'vs-open': open, 'vs-disabled': disabled, 'vs-invalid': invalid }">
+  <div ref="root" class="virtual-select group/select min-w-0 w-full relative" :class="{ 'vs-ghost': variant === 'ghost', 'vs-compact': compact, 'vs-open': open, 'vs-disabled': disabled, 'vs-invalid': invalid }">
     <label v-if="!hideLabel" :for="`${id}-input`" class="vs-label block mb-2 text-xs font-medium text-muted">{{ label }}</label>
     <div class="vs-control flex items-center gap-2.5 min-h-12 w-full pr-2.5 pl-[13px] bg-raised border border-control rounded-[10px] [transition:border-color_.15s,_box-shadow_.15s] phone:min-h-12 phone:gap-2 [@media(prefers-reduced-motion:_reduce)]:[transition:none] py-0">
       <span v-if="leadingIcon" class="vs-leading grid place-items-center w-[29px] h-[29px] rounded-lg text-muted bg-surface shrink-0"><Icon :name="leadingIcon" :size="17" /></span>
@@ -384,7 +384,7 @@ onBeforeUnmount(() => {
               :aria-disabled="row.option.disabled || undefined"
               :aria-label="row.option.label"
               :aria-description="[row.option.group, row.option.description, row.option.status?.label].filter(Boolean).join(' · ')"
-              :class="{ 'is-active': active === row.optionIndex, 'is-selected': row.option.value === model, 'is-disabled': row.option.disabled }"
+              :class="{ 'is-active group-has-[input:focus]/select:inset-focus-ring': active === row.optionIndex, 'is-selected': row.option.value === model, 'is-disabled': row.option.disabled }"
               :style="{ top: `${row.top}px`, height: `${row.height}px` }"
               @pointermove="!row.option.disabled && (active = row.optionIndex!)"
               @mousedown.prevent
@@ -412,6 +412,7 @@ onBeforeUnmount(() => {
         <span><kbd>↑</kbd><kbd>↓</kbd> Navigate <kbd>↵</kbd> Choose</span><button
           v-if="query"
           type="button"
+          class="focus-visible:inset-focus-ring"
           @mousedown.prevent
           @click="query = ''; input?.focus({ preventScroll: true })"
         >
@@ -420,6 +421,7 @@ onBeforeUnmount(() => {
           v-else
           type="button"
           aria-label="Close options"
+          class="focus-visible:inset-focus-ring"
           @mousedown.prevent
           @click="close(); input?.focus({ preventScroll: true })"
         >
@@ -431,7 +433,7 @@ onBeforeUnmount(() => {
           ref="action"
           type="button"
           :disabled="disabled || loading"
-          class="flex min-h-11 w-full items-center gap-2.5 rounded-lg px-3 text-sm text-accent hover:bg-soft focus-visible:bg-soft focus-visible:outline-none"
+          class="flex min-h-11 w-full items-center gap-2.5 rounded-lg px-3 text-sm text-accent hover:bg-soft focus-visible:bg-soft focus-visible:inset-focus-ring"
           @keydown.tab="close()"
           @click="close(); input?.focus({ preventScroll: true }); emit('action')"
         >

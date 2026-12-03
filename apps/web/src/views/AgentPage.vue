@@ -17,7 +17,6 @@ import type { GrantDraft } from '../plugin-grants'
 import type { Catalog } from '../plugins'
 import {
   computed,
-  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -137,8 +136,8 @@ const {
   overviewPanel,
   editorHeading,
   sectionHeading: heading,
+  sectionPanel,
   compactReturn,
-  returnToSections,
 } = useEditorSectionReturn(section)
 const saveBar = useStickySaveBar()
 
@@ -1049,12 +1048,6 @@ function beforeUnload(event: BeforeUnloadEvent) {
     event.preventDefault()
 }
 
-// Focus follows the opened section so keyboard and screen reader users land on it.
-watch(section, async () => {
-  await nextTick()
-  heading.value?.focus()
-})
-
 onMounted(async () => {
   window.addEventListener('beforeunload', beforeUnload)
   if (isNew.value && !section.value)
@@ -1197,7 +1190,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               ref="compactReturn"
               :href="href"
               class="mb-4 hidden min-h-11 items-center gap-1.5 text-sm text-muted hover:text-ink @max-[660px]:inline-flex"
-              @click="returnToSections($event, navigate)"
+              @click="navigate"
             >
               <Icon :name="ArrowLeft" :size="16" />All settings
             </a>
@@ -1227,7 +1220,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             <AgentOverview :groups="overviewShown" @open="open" />
           </div>
 
-          <section v-else :aria-labelledby="`agent-section-${section}`" class="grid min-w-0 gap-5">
+          <section
+            v-else
+            ref="sectionPanel"
+            :aria-labelledby="`agent-section-${section}`"
+            class="grid min-w-0 gap-5"
+          >
             <h2
               :id="`agent-section-${section}`"
               ref="heading"

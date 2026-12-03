@@ -33,6 +33,7 @@ import {
   X,
 } from '../icons'
 import {
+  filConversationBack,
   focusAndReveal,
   focusIsUnclaimed,
   focusResponsiveControl,
@@ -341,7 +342,7 @@ onBeforeUnmount(() => {
           return true
 
         return focusResponsiveControl(document, openerKey)
-          || (filOpener && focusAndReveal(document.querySelector<HTMLElement>('[data-fil-conversation-back]')))
+          || (filOpener && focusAndReveal(document.querySelector<HTMLElement>(filConversationBack)))
       }
 
       void nextTick(() => {
@@ -408,7 +409,7 @@ function cancel() {
   <Teleport to="body">
     <dialog
       ref="dialog"
-      class="command-palette m-0 mx-auto mt-[12vh] flex max-h-[min(560px,80dvh)] w-[calc(100%_-_24px)] max-w-[640px] flex-col overflow-hidden rounded-[22px] border border-line bg-surface p-0 text-ink shadow-pop open:flex phone:mt-[max(12px,env(safe-area-inset-top))]"
+      class="command-palette group/palette m-0 mx-auto mt-[12vh] flex max-h-[min(560px,80dvh)] w-[calc(100%_-_24px)] max-w-[640px] flex-col overflow-hidden rounded-[22px] border border-line bg-surface p-0 text-ink shadow-pop open:flex phone:mt-[max(12px,env(safe-area-inset-top))]"
       aria-label="Search and commands"
       data-command-palette
       @cancel.prevent="cancel"
@@ -457,8 +458,8 @@ function cancel() {
             role="option"
             :aria-selected="active === index"
             :data-active="active === index"
-            class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors duration-100"
-            :class="active === index ? 'bg-soft' : ''"
+            class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors duration-100 focus-visible:inset-focus-ring"
+            :class="active === index ? 'bg-soft group-has-[input:focus]/palette:inset-focus-ring' : ''"
             @mousemove="active = index"
             @click="run(command, $event.detail === 0)"
           >

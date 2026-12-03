@@ -15,6 +15,7 @@ import {
   focusNavigationDestination,
   focusResponsiveControl,
   focusResponsiveNav,
+  focusWorkspaceReturn,
   menuTrigger,
   plainLinkActivation,
   responsiveNavKey,
@@ -176,57 +177,92 @@ it('restores the opener after a cancelled navigation only if focus was lost', ()
   expect(opener.focus).toHaveBeenCalledOnce()
 })
 
-it('waits for the compact section list before focusing the section that was closed', async () => {
+it.each(['field', 'body', 'other control', 'missing section control'] as const)('handles compact section return with %s', async (scenario) => {
   vi.stubGlobal('CSS', { escape: (value: string) => value })
   const section = ref<string | undefined>('network')
-  const { sectionList, returnToSections } = useEditorSectionReturn(section)
-  const target = focusTarget()
-  const querySelector = vi.fn(() => target.element)
-  const navigation = Promise.withResolvers()
-  const returning = returnToSections({ detail: 0 } as MouseEvent, () => navigation.promise)
+  const control = focusTarget(scenario !== 'missing section control')
+  const heading = focusTarget()
+  const back = focusTarget()
+  const field = focusTarget()
+  const { element: body } = focusTarget()
+  const other = focusTarget()
+  const document = {
+    body,
+    activeElement: scenario === 'body' ? body : scenario === 'other control' ? other.element : field.element,
+  }
+  Object.assign(back.element, { ownerDocument: document })
+  const scope = effectScope()
+  const {
+    sectionList,
+    editorHeading,
+    compactReturn,
+    sectionPanel,
+  } = scope.run(() => useEditorSectionReturn(section))!
+  const querySelector = vi.fn(() => control.element)
+  try {
+    compactReturn.value = back.element as HTMLAnchorElement
+    sectionPanel.value = { contains: element => element === field.element } as HTMLElement
+    editorHeading.value = heading.element
+    section.value = undefined
+    await nextTick()
+    sectionList.value = { querySelector } as unknown as HTMLElement
+    await nextTick()
 
-  expect(target.focus).not.toHaveBeenCalled()
-  section.value = undefined
-  sectionList.value = { querySelector } as unknown as HTMLElement
-  navigation.resolve(undefined)
-  await returning
+    if (scenario === 'other control') {
+      expect(querySelector).not.toHaveBeenCalled()
+    }
+    else {
+      expect(querySelector).toHaveBeenCalledWith('[data-editor-section="network"]')
+    }
 
-  expect(querySelector).toHaveBeenCalledWith('[data-editor-section="network"]')
-  expect(target.focus).toHaveBeenCalledOnce()
-  expect(target.scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
+    expect(control.focus).toHaveBeenCalledTimes(scenario === 'field' || scenario === 'body' ? 1 : 0)
+    expect(heading.focus).toHaveBeenCalledTimes(scenario === 'missing section control' ? 1 : 0)
+  }
+  finally {
+    scope.stop()
+  }
 })
 
-it('uses the editor heading when the original control cannot be focused', async () => {
+it('hands focus from Back to the Fil to the open desktop row or New conversation', () => {
   vi.stubGlobal('CSS', { escape: (value: string) => value })
-  const section = ref<string | undefined>('network')
-  const { sectionList, editorHeading, returnToSections } = useEditorSectionReturn(section)
-  const target = focusTarget(true, true)
-  const heading = focusTarget()
-  sectionList.value = { querySelector: () => target.element } as unknown as HTMLElement
-  editorHeading.value = heading.element
+  const phoneBack = focusTarget(false)
+  const row = focusTarget()
+  const create = focusTarget()
+  const { element: body } = focusTarget()
+  vi.mocked(phoneBack.element.getAttribute).mockReturnValue('fil-conversation-back')
+  const document = {
+    body,
+    activeElement: body,
+    querySelector: (selector: string) => selector.includes('aria-current') ? row.element : create.element,
+  } as unknown as Document
+  const fallback = vi.fn()
 
-  await returnToSections({ detail: 0 } as MouseEvent, async () => {
-    section.value = undefined
-  })
-
-  expect(target.focus).not.toHaveBeenCalled()
-  expect(heading.focus).toHaveBeenCalledOnce()
-  expect(heading.scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
+  focusResponsiveNav(document, phoneBack.element, fallback)
+  expect(row.focus).toHaveBeenCalledOnce()
+  expect(create.focus).not.toHaveBeenCalled()
+  row.getClientRects.mockReturnValue([])
+  focusResponsiveNav(document, phoneBack.element, fallback)
+  expect(create.focus).toHaveBeenCalledOnce()
+  expect(fallback).not.toHaveBeenCalled()
 })
 
-it('leaves focus alone for pointer activation and unsuccessful navigation', async () => {
-  const section = ref<string | undefined>('network')
-  const { editorHeading, returnToSections } = useEditorSectionReturn(section)
+it('restores a keyboard return to the visible existing conversation entry', () => {
+  const phoneBack = focusTarget()
   const heading = focusTarget()
-  editorHeading.value = heading.element
+  const row = focusTarget(false)
+  const main = { querySelector: () => phoneBack.element, querySelectorAll: () => [heading.element] } as unknown as HTMLElement
+  const { element: body } = focusTarget()
+  const document = { body, activeElement: body, querySelector: () => row.element } as unknown as Document
 
-  await returnToSections({ detail: 0 } as MouseEvent, async () => new Error('Navigation cancelled'))
-  await returnToSections({ detail: 1 } as MouseEvent, async () => {
-    section.value = undefined
-  })
-
+  focusWorkspaceReturn(document, main, true)
+  expect(phoneBack.focus).toHaveBeenCalledOnce()
   expect(heading.focus).not.toHaveBeenCalled()
-  expect(heading.scrollIntoView).not.toHaveBeenCalled()
+
+  phoneBack.getClientRects.mockReturnValue([])
+  row.getClientRects.mockReturnValue([{}])
+  focusWorkspaceReturn(document, main, true)
+  expect(row.focus).toHaveBeenCalledOnce()
+  expect(heading.focus).not.toHaveBeenCalled()
 })
 
 it('respects cancelled or modified link activations', () => {

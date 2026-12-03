@@ -1,5 +1,13 @@
 import type { Ref } from 'vue'
-import { nextTick, ref, watchPostEffect } from 'vue'
+import {
+  nextTick,
+  ref,
+  watch,
+  watchPostEffect,
+} from 'vue'
+
+export const filConversationBack = '[data-responsive-nav="fil-conversation-back"]'
+const workspaceSidebar = 'aside[aria-label="Sidebar"]'
 
 export function plainLinkActivation(event: MouseEvent) {
   return !event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
@@ -64,6 +72,28 @@ export function focusPageHeading(container: HTMLElement | undefined) {
   }
 
   return false
+}
+
+export function focusOpenFilRow(document: Document) {
+  return focusAndReveal(document.querySelector<HTMLElement>(`${workspaceSidebar} [data-fil-control="open"][aria-current="page"]`))
+}
+
+function focusNewConversation(document: Document) {
+  return focusAndReveal(document.querySelector<HTMLElement>(`${workspaceSidebar} [data-responsive-nav="/chats"]`))
+}
+
+export function focusWorkspaceReturn(document: Document, main: HTMLElement | undefined, existingConversation: boolean) {
+  if (!focusIsUnclaimed(document))
+    return
+
+  if (existingConversation && focusAndReveal(main?.querySelector<HTMLElement>(filConversationBack)))
+    return
+  if (focusOpenFilRow(document))
+    return
+
+  focusPageHeading(main) || focusNewConversation(document)
+  if (existingConversation)
+    return document.activeElement
 }
 
 export function focusNavigationDestination(main: HTMLElement | undefined, path: string, sidebarBackLink?: HTMLAnchorElement) {
@@ -133,6 +163,9 @@ export function focusResponsiveNav(document: Document, source: Element, fallback
   if (!key)
     return
 
+  if (key === 'fil-conversation-back' && (focusOpenFilRow(document) || focusNewConversation(document)))
+    return
+
   if (!focusResponsiveControl(document, key))
     fallback()
 }
@@ -143,6 +176,7 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
   const overviewPanel = ref<HTMLElement>()
   const editorHeading = ref<HTMLElement>()
   const sectionHeading = ref<HTMLElement>()
+  const sectionPanel = ref<HTMLElement>()
   const compactReturn = ref<HTMLAnchorElement>()
 
   function sectionControl(list: HTMLElement | undefined, id: string) {
@@ -204,16 +238,22 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
     })
   })
 
-  async function returnToSections(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) {
-    const previous = section.value
-    const failure = await navigate(event)
-    if (failure || event.detail !== 0 || !previous || section.value)
-      return
+  watch(section, async (id, previous) => {
+    // Capture focus while the compact section is still mounted.
+    const back = compactReturn.value
+    const document = back?.ownerDocument
+    const active = document?.activeElement
+    const returnToControl = !id && previous && document && back.getClientRects().length
+      && (focusIsUnclaimed(document) || active === back || sectionPanel.value?.contains(active ?? null))
 
     await nextTick()
-    if (!focusAndReveal(sectionControl(sectionList.value, previous)))
-      focusAndReveal(editorHeading.value)
-  }
+    if (section.value !== id)
+      return
+    if (id)
+      sectionHeading.value?.focus()
+    else if (returnToControl && (focusIsUnclaimed(document) || document.activeElement === active))
+      focusAndReveal(sectionControl(sectionList.value, previous)) || focusAndReveal(editorHeading.value)
+  })
 
   return {
     editorRoot,
@@ -221,7 +261,7 @@ export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>
     overviewPanel,
     editorHeading,
     sectionHeading,
+    sectionPanel,
     compactReturn,
-    returnToSections,
   }
 }
