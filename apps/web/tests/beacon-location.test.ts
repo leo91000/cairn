@@ -13,7 +13,10 @@ async function location(origin: string, current: string, enabled = true) {
   return import('../src/beacon-location')
 }
 
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
 
 it('accepts a single Account focus target on the Settings return URL', () => {
   expect(phoneSettingsReturnSection('/settings', `?${phoneSettingsFocusParam}=account`)).toBe('account')
@@ -249,7 +252,7 @@ it.each(['link', 'history'])('returns a quota-limited draft from installation-on
   expect(JSON.stringify(history.state)).not.toContain(text)
 
   const beacon = await location(central, accountUrl.href)
-  expect(beacon.takeAccountDraftReturn()).toBeUndefined()
+  expect(beacon.captureAccountDraftReturn()).toBeUndefined()
   const installation = { id: 'installation', slug }
   const returnUrl = beacon.accountWorkspaceDestination(installation, [installation], workspace, null, id)!
   expect(new URL(returnUrl).searchParams.get(accountDraftReturnParam)).toBe(id)
@@ -261,23 +264,89 @@ it.each(['link', 'history'])('returns a quota-limited draft from installation-on
     : { position: 2 }
   const arrivingHistory = {
     state: source === 'history' ? history.state : preservedState,
-    replaceState: vi.fn((state: { position: number }, _title: string, url: string) => {
+    replaceState: vi.fn((state: { position: number }, _title: string, url?: string) => {
       arrivingHistory.state = state
-      current.href = url
+      if (url)
+        current.href = url
     }),
   }
   vi.stubGlobal('window', { location: current, history: arrivingHistory })
-  const returnedId = arriving.takeAccountDraftReturn()
+  const returnedId = arriving.captureAccountDraftReturn()
   expect(returnedId).toBe(id)
-  expect(arrivingHistory.replaceState).toHaveBeenCalledExactlyOnceWith(preservedState, '', workspace)
-  expect(arriving.takeAccountDraftReturn()).toBeUndefined()
-  const { readWorkspaceDraft, restoreAccountDrafts } = await import('../src/workspace-drafts')
-
+  expect(current.href).toBe(workspace)
+  arriving.rememberAccountDraftReturn(returnedId!)
+  expect(arrivingHistory.state).toMatchObject(preservedState)
+  // Reload before the session request has succeeded or a composer has mounted.
+  vi.resetModules()
+  const reloading = await import('../src/beacon-location')
+  expect(reloading.captureAccountDraftReturn()).toBe(id)
+  const { readWorkspaceDraft, restoreAccountDrafts, saveWorkspaceDraft: saveRestoredDraft } = await import('../src/workspace-drafts')
   restoreAccountDrafts(undefined, 'account', 'installation')
   restoreAccountDrafts(returnedId, 'another-account', 'installation')
   expect(readWorkspaceDraft(key).text).toBeNull()
+  const duringAccountVisit = Date.now() + 6 * 60 * 60 * 1000
+  vi.spyOn(Date, 'now').mockReturnValue(duringAccountVisit)
   restoreAccountDrafts(returnedId, 'account', 'installation')
-  expect(readWorkspaceDraft(key)).toEqual({ text, plan: 'true' })
+  expect(readWorkspaceDraft(key)).toEqual({ text, plan: 'true', accountFallback: true })
+  saveRestoredDraft(key, text, 'true')
+  expect(storage.size).toBe(1)
+
+  const edited = `${text} tomorrow`
+  saveRestoredDraft(key, edited, 'true')
+  vi.resetModules()
+  const reload = await import('../src/workspace-drafts')
+  expect(reload.readWorkspaceDraft(key).text).toBeNull()
+  reload.restoreAccountDrafts(returnedId, 'account', 'installation')
+  expect(reload.readWorkspaceDraft(key)).toEqual({ text: edited, plan: 'true', accountFallback: true })
+
+  if (source === 'history') {
+    reload.saveWorkspaceDraft(key, '', 'false')
+    expect(storage.size).toBe(0)
+    return
+  }
+
+  const session = new Map<string, string>()
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => session.get(key) ?? null,
+    setItem: (key: string, value: string) => session.set(key, value),
+  })
+  reload.saveWorkspaceDraft(key, edited, 'true')
+  expect(storage.size).toBe(0)
+  expect(reload.readWorkspaceDraft(key)).toEqual({ text: edited, plan: 'true' })
+})
+
+it('keeps at most eight abandoned Account draft returns per installation origin', async () => {
+  fullSessionStorage()
+  const storage = useLocalStorage()
+  let now = Date.now()
+  vi.spyOn(Date, 'now').mockImplementation(() => now)
+  const ids = []
+  for (let index = 0; index < 9; index++) {
+    vi.resetModules()
+    const { saveWorkspaceDraft, stashAccountDrafts } = await import('../src/workspace-drafts')
+    saveWorkspaceDraft('cairn-chat-draft:installation:new:agent:', `Private draft ${index}`, 'false')
+    ids.push(stashAccountDrafts('account', 'installation'))
+    now++
+  }
+
+  expect([...storage.keys()]).toEqual(ids.slice(1).map(id => `cairn-account-drafts:${id}`))
+})
+
+it('clears the same Account draft after its conversation slug resolves to a UUID', async () => {
+  fullSessionStorage()
+  const storage = useLocalStorage()
+  vi.resetModules()
+  const { readWorkspaceDraft, saveWorkspaceDraft, stashAccountDrafts } = await import('../src/workspace-drafts')
+  const slugKey = 'cairn-chat-draft:installation:bright-otter'
+  const chatKey = 'cairn-chat-draft:installation:081bc0ba-a13d-433c-a2c4-b351b567e0d3'
+  saveWorkspaceDraft(slugKey, 'Draft before chat detail loaded', 'false')
+  stashAccountDrafts('account', 'installation')
+
+  const draft = readWorkspaceDraft(slugKey)
+  saveWorkspaceDraft(chatKey, draft.text, draft.plan, slugKey)
+  expect(readWorkspaceDraft(slugKey).text).toBeNull()
+  expect(readWorkspaceDraft(chatKey)).toMatchObject(draft)
+  saveWorkspaceDraft(chatKey, '', 'false')
   expect(storage.size).toBe(0)
 })
 

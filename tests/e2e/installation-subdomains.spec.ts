@@ -227,7 +227,53 @@ test('installation subdomains preserve browser drafts and canonical account acce
     await expect(composer).toHaveValue(unsent)
     await composer.fill('')
 
-    await test.step('a full session store preserves an unsent message after a fresh load on browser Back', async () => {
+    const accountDraftBackups = () => page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:')))
+    const opaqueDraftId = 'cairn_account_drafts'
+    await page.addInitScript((workspaceOrigin) => {
+      if (location.origin === workspaceOrigin && localStorage.getItem('test-long-account-visit') === '1') {
+        const now = Date.now
+        Date.now = () => now() + 6 * 60 * 1000
+      }
+    }, hostedOrigin)
+
+    async function openAccountWithDraft(text: string, workspace: string) {
+      const navigation = page.waitForRequest((request) => {
+        const url = new URL(request.url())
+        return request.isNavigationRequest() && url.origin === origin && url.pathname.endsWith('/settings/account')
+      })
+      const sidebar = page.getByRole('complementary', { name: 'Sidebar' })
+      await sidebar.getByRole('button', { name: /^Account(?::|$)/ }).click()
+      await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+      const request = await navigation
+      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      const accountUrl = new URL(request.url())
+      expect(accountUrl.searchParams.get('workspace_return')).toBe(workspace)
+      const id = accountUrl.searchParams.get(opaqueDraftId)
+      expect(id).toBeTruthy()
+      for (const value of [...accountUrl.searchParams.values(), request.url(), await request.headerValue('referer'), await page.evaluate(() => document.referrer)]) {
+        const decoded = decodeURIComponent(value ?? '').replaceAll('+', ' ')
+        expect(decoded).not.toContain(text)
+        expect(decoded).not.toContain('draft=')
+      }
+
+      expect(await page.evaluate(() => window.name)).not.toContain(text)
+      expect(await accountDraftBackups()).toEqual([])
+      return id
+    }
+
+    async function followDraftReturnLink(text: string, id: string | null) {
+      const navigation = page.waitForRequest((request) => {
+        const url = new URL(request.url())
+        return request.isNavigationRequest() && url.origin === hostedOrigin && url.searchParams.get(opaqueDraftId) === id
+      })
+      await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+      const request = await navigation
+      await expect(page).toHaveURL(url => url.origin === hostedOrigin && !url.searchParams.has(opaqueDraftId))
+      for (const value of [request.url(), await request.headerValue('referer'), await page.evaluate(() => document.referrer)])
+        expect(decodeURIComponent(value ?? '').replaceAll('+', ' ')).not.toContain(text)
+    }
+
+    await test.step('browser Back after six minutes and an immediate reload preserve a quota-limited draft', async () => {
       const privateDraft = 'The private rehearsal begins at the harbor'
       const workspace = `${hostedOrigin}/chats`
       await page.evaluate(() => {
@@ -251,35 +297,30 @@ test('installation subdomains preserve browser drafts and canonical account acce
       await composer.fill(privateDraft)
       expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), privateDraft)).toBe(false)
 
-      const accountRequest = page.waitForRequest((request) => {
-        const url = new URL(request.url())
-        return request.isNavigationRequest() && url.origin === origin && url.pathname.endsWith('/settings/account')
-      })
-      const sidebar = page.getByRole('complementary', { name: 'Sidebar' })
-      await sidebar.getByRole('button', { name: /^Account(?::|$)/ }).click()
-      await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-      const request = await accountRequest
-      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
-      const requestValues = new URL(request.url()).searchParams.values()
-      for (const value of [...requestValues, request.url(), await request.headerValue('referer'), await page.evaluate(() => document.referrer)])
-        expect(decodeURIComponent(value ?? '').replaceAll('+', ' ')).not.toContain(privateDraft)
-
+      await page.evaluate(() => localStorage.setItem('test-long-account-visit', '1'))
+      const id = await openAccountWithDraft(privateDraft, workspace)
       await page.goBack()
       await expect(composer).toBeVisible()
       if (await page.locator('html').getAttribute('data-before-account') === 'true')
         await page.reload()
+      await expect(page.locator('html')).not.toHaveAttribute('data-before-account', 'true')
       await expect(page).toHaveURL(workspace)
+      expect(await page.evaluate(() => Date.now())).toBeGreaterThan(Date.now() + 5 * 60 * 1000)
       await expect(composer).toHaveValue(privateDraft)
-      expect(await page.evaluate(() => ({
-        historyId: history.state?.cairnDraftReturnId,
-        returns: Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:')),
-      }))).toEqual({ historyId: undefined, returns: [] })
+      expect(await accountDraftBackups()).toEqual([`cairn-account-drafts:${id}`])
+      expect(await page.evaluate(() => document.referrer)).not.toContain(privateDraft)
 
+      await page.reload()
+      await expect(composer).toHaveValue(privateDraft)
       await page.evaluate(() => sessionStorage.removeItem('test-quota-padding'))
+      await page.reload()
+      await expect(composer).toHaveValue(privateDraft)
+      expect(await accountDraftBackups()).toEqual([])
       await composer.fill('')
+      await page.evaluate(() => localStorage.removeItem('test-long-account-visit'))
     })
 
-    await test.step('a full session store preserves a search draft through Beacon Account', async () => {
+    await test.step('Back to Cairn after six minutes preserves a quota-limited search draft through reload and edits', async () => {
       await page.evaluate(() => localStorage.setItem('test-full-session-storage', '1'))
       await page.addInitScript((workspaceOrigin) => {
         if (location.origin !== workspaceOrigin || localStorage.getItem('test-full-session-storage') !== '1')
@@ -299,29 +340,52 @@ test('installation subdomains preserve browser drafts and canonical account acce
       await expect(composer).toHaveValue(privateDraft)
       await expect(page).toHaveURL(`${hostedOrigin}/chats`)
 
-      const accountRequest = page.waitForRequest((request) => {
-        const url = new URL(request.url())
-        return request.isNavigationRequest() && url.origin === origin && url.pathname.endsWith('/settings/account')
-      })
-      const sidebar = page.getByRole('complementary', { name: 'Sidebar' })
-      await sidebar.getByRole('button', { name: /^Account(?::|$)/ }).click()
-      await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-      const accountUrl = new URL((await accountRequest).url())
-      expect(accountUrl.searchParams.get('workspace_return')).toBe(`${hostedOrigin}/chats`)
-      for (const value of accountUrl.searchParams.values()) {
-        expect(decodeURIComponent(value).replaceAll('+', ' ')).not.toContain(privateDraft)
-        expect(decodeURIComponent(value)).not.toContain('draft=')
-      }
-
-      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
-      expect(await page.evaluate(() => window.name)).not.toContain(privateDraft)
-      expect(await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:')))).toEqual([])
-      await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
-      await expect(page).toHaveURL(`${hostedOrigin}/chats`)
+      const workspace = `${hostedOrigin}/chats`
+      await page.evaluate(() => localStorage.setItem('test-long-account-visit', '1'))
+      const id = await openAccountWithDraft(privateDraft, workspace)
+      await followDraftReturnLink(privateDraft, id)
+      await expect(page).toHaveURL(workspace)
+      expect(await page.evaluate(() => Date.now())).toBeGreaterThan(Date.now() + 5 * 60 * 1000)
       await expect(composer).toHaveValue(privateDraft)
-      expect(await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:')))).toEqual([])
+      expect(await accountDraftBackups()).toEqual([`cairn-account-drafts:${id}`])
+
+      await page.reload()
+      await expect(composer).toHaveValue(privateDraft)
+      const edited = `${privateDraft} evening`
+      await composer.fill(edited)
+      await page.reload()
+      await expect(composer).toHaveValue(edited)
+      await composer.fill('')
+      expect(await accountDraftBackups()).toEqual([])
+      await page.reload()
+      await expect(composer).toHaveValue('')
+      await page.evaluate(() => localStorage.removeItem('test-long-account-visit'))
+    })
+
+    await test.step('Back to Cairn preserves an existing chat draft across an initial session 503', async () => {
+      const privateDraft = 'The private rehearsal still needs a pianist'
+      await page.goto(conversationUrl)
+      await composer.fill(privateDraft)
+      const id = await openAccountWithDraft(privateDraft, conversationUrl)
+      const sessionUrl = `${hostedOrigin}/api/account/session`
+      await page.route(sessionUrl, route => route.request().frame() === page.mainFrame()
+        ? route.fulfill({ status: 503 })
+        : route.continue())
+      await followDraftReturnLink(privateDraft, id)
+      await expect(page.getByText('Unable to reach Cairn. Please try again.', { exact: true })).toBeVisible()
+      await expect(page).toHaveURL(conversationUrl)
+      await expect(composer).toHaveCount(0)
+      expect(await accountDraftBackups()).toEqual([`cairn-account-drafts:${id}`])
+
+      await page.unroute(sessionUrl)
+      await page.reload()
+      await expect(composer).toHaveValue(privateDraft)
+      await page.getByRole('button', { name: /^(Send|Queue)$/, exact: true }).click()
+      await expect(composer).toHaveValue('')
+      expect(await accountDraftBackups()).toEqual([])
+      await page.reload()
+      await expect(composer).toHaveValue('')
       await page.evaluate(() => localStorage.removeItem('test-full-session-storage'))
-      await page.goto(`${hostedOrigin}/`)
     })
 
     await page.addInitScript((workspaceOrigin) => {

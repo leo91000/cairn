@@ -704,7 +704,9 @@ function loadDraft(keepPlanning = false) {
     draft.value = saved.text ?? incomingText ?? ''
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
-    if (saved.text === null && incomingText)
+    if (saved.accountFallback)
+      saveWorkspaceDraft(draftKey, saved.text, saved.plan)
+    else if (saved.text === null && incomingText)
       saveWorkspaceDraft(draftKey, incomingText, saved.plan)
   }
   finally {
@@ -721,9 +723,9 @@ watch(selectedChatId, (id, previous) => {
     const previousDraft = readWorkspaceDraft(previousKey)
     const text = previousDraft.text ?? draft.value
     if (text)
-      saveDraft(destinationKey, text, previousDraft.plan === 'true')
+      saveWorkspaceDraft(destinationKey, text, String(previousDraft.plan === 'true'), previousKey)
     else if (previousDraft.plan !== null)
-      saveWorkspaceDraft(destinationKey, readWorkspaceDraft(destinationKey).text, previousDraft.plan)
+      saveWorkspaceDraft(destinationKey, readWorkspaceDraft(destinationKey).text, previousDraft.plan, previousKey)
   }
 
   loadDraft(!!createdChat && (id === createdChat.id || chatId.value === createdChat.slug))

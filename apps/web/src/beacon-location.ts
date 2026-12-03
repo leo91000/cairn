@@ -268,23 +268,26 @@ export function accountWorkspaceDestination(
   return target.href
 }
 
-export function takeAccountDraftReturn() {
+export function captureAccountDraftReturn() {
   if (!installationHost)
     return
 
   const url = new URL(window.location.href)
   const urlId = url.searchParams.get(accountDraftReturnParam)
   const state = window.history.state
-  const hasDraftState = state && typeof state === 'object' && 'cairnDraftReturnId' in state
-  const { cairnDraftReturnId, ...rest } = hasDraftState ? state : {}
-  if (urlId !== null || hasDraftState) {
+  const historyId = state?.cairnDraftReturnId
+  const id = validAccountDraftReturn(urlId) ? urlId : validAccountDraftReturn(historyId) ? historyId : undefined
+  if (urlId !== null) {
     url.searchParams.delete(accountDraftReturnParam)
-    window.history.replaceState(hasDraftState ? rest : state, '', url.href)
+    window.history.replaceState(state, '', url.href)
   }
 
-  if (validAccountDraftReturn(urlId))
-    return urlId
-  return validAccountDraftReturn(cairnDraftReturnId) ? cairnDraftReturnId : undefined
+  return id
+}
+
+export function rememberAccountDraftReturn(id: string) {
+  if (window.history.state?.cairnDraftReturnId !== id)
+    window.history.replaceState({ ...window.history.state, cairnDraftReturnId: id }, '')
 }
 
 export function sharedPreference(name: string) {
