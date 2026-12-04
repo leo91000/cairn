@@ -392,6 +392,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
 async fn clean_conversations(s: Arc<Service>) {
     let mut timer = tokio::time::interval(Duration::from_secs(15));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut reserve_first = false;
     loop {
         tokio::select! {
             () = s.shutdown.cancelled() => break,
@@ -400,13 +401,14 @@ async fn clean_conversations(s: Arc<Service>) {
         }
         tokio::select! {
             () = s.shutdown.cancelled() => break,
-            result = s.cleanup_conversations() => {
+            result = s.cleanup_conversation_pass(reserve_first) => {
                 if let Err(error) = result {
                     let detail = json!({ "message": error.message });
                     audit(&s.store, "conversation.cleanup_failed", detail).await;
                 }
             }
         }
+        reserve_first = !reserve_first;
     }
 }
 

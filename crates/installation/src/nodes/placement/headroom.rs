@@ -101,14 +101,33 @@ fn select(
         return Ok(None);
     };
     let (pending, staging_inodes, work_inodes) = pressure.pending_staging();
+    let minimum_seed = super::super::workspace::empty_preparation_bound();
+    let minimum_work_inodes = minimum_seed.workload(false).inodes;
+    let staging_inodes_fit = if staging.shares_pool {
+        staging
+            .free_inodes
+            .saturating_sub(staging_inodes.saturating_add(work_inodes))
+            >= minimum_seed
+                .staging_inodes
+                .saturating_add(minimum_work_inodes)
+    } else {
+        staging.free_inodes.saturating_sub(staging_inodes) >= minimum_seed.staging_inodes
+    };
+    let staging_bytes_fit = staging.shares_pool
+        || staging.headroom_bytes.saturating_sub(pending)
+            >= minimum_seed.staging_bytes_for_allocation(staging.allocation_unit);
     if !pressure.supports_retirement()
         || !pressure.staging_policy_is_current(db, id)?
         || pressure.waiting_for_retained_inventory()
         || staging.allocation_unit == 0
         || staging.work_quota.allocation_unit == 0
-        || staging.free_inodes <= staging_inodes
-        || staging.work_pool_free_inodes <= work_inodes
-        || (!staging.shares_pool && staging.headroom_bytes <= pending)
+        || !staging_inodes_fit
+        || !staging_bytes_fit
+        || staging.work_pool_free_inodes.saturating_sub(work_inodes) < minimum_work_inodes
+        || staging
+            .work_quota
+            .inode_limit(allowance_mib * disk_capacity::MIB)
+            < minimum_work_inodes
         || !usable_capacity_sample(db, id, Some(&pressure.stamp), sample.captured_at)?
         || !matches!(
             pressure_reclaim_state(db, id, Some(&pressure.stamp), sample.captured_at)?,
@@ -213,7 +232,7 @@ fn select(
 }
 
 /// Run inside the conversation cleanup pass with its storage locks held.
-pub(crate) async fn maintain(s: &Service) -> Result<()> {
+pub(crate) async fn maintain(s: &Service) -> Result<bool> {
     let excluded: HashSet<_> = s.worker.active.lock().await.keys().cloned().collect();
     let selected = s
         .store
@@ -237,12 +256,12 @@ pub(crate) async fn maintain(s: &Service) -> Result<()> {
         })
         .await?;
     let Some((node, run)) = selected else {
-        return Ok(());
+        return Ok(false);
     };
 
     let preparation = s.worker.run_preparation_lock(&run).await;
     let Ok(_preparation) = preparation.try_lock_owned() else {
-        return Ok(());
+        return Ok(false);
     };
     let active = s.worker.active.lock().await;
     let excluded = active.keys().cloned().collect();
@@ -269,7 +288,7 @@ pub(crate) async fn maintain(s: &Service) -> Result<()> {
     if claimed {
         s.worker.notify_retirement();
     }
-    Ok(())
+    Ok(claimed)
 }
 
 #[cfg(test)]
@@ -398,6 +417,16 @@ mod tests {
             assert_eq!(select(db, &node, &attempts, 3, &HashSet::from([victim.clone()]))?, None);
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, Some(Plan::Expire(victim.clone())));
 
+            let mut starved = report(90, json!(20 * gib));
+            starved["staging"]["freeInodes"] = 1.into();
+            publish(&mut node, starved)?;
+            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None, "a separate staging volume must hold the minimum seed");
+            let mut starved = report(90, json!(20 * gib));
+            starved["staging"]["headroomBytes"] = 1.into();
+            publish(&mut node, starved)?;
+            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None);
+            publish(&mut node, report(90, json!(20 * gib)))?;
+
             db.0.execute_batch("SAVEPOINT distinct_pool")?;
             let mut distinct = node.clone();
             distinct["limits"]["diskMiB"] = (128 * 1024).into();
@@ -456,10 +485,28 @@ mod tests {
                 .unwrap()["environmentState"],
             "expired",
         );
-        service.cleanup_conversations().await.unwrap();
+        let next_due = id();
+        service
+            .store
+            .save_conversation_boundary(json!({
+                "id": next_due, "lastActivityAt": now() - 8 * crate::conversation_lifecycle::DAY,
+            }))
+            .await
+            .unwrap();
+        service.cleanup_conversation_pass(true).await.unwrap();
         assert_eq!(
             service.store.run(&victim).await.unwrap()["environmentState"],
             "expired"
+        );
+        assert!(
+            service
+                .store
+                .conversation_boundary(&next_due)
+                .await
+                .unwrap()
+                .unwrap()["environmentState"]
+                .is_null(),
+            "a reserve claim and routine expiration share the pass limit",
         );
         assert!(service.store.run(&busy).await.unwrap()["environmentState"].is_null());
         service

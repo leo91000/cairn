@@ -578,6 +578,10 @@ fn expire_inactive(db: &Db<'_>, id: &str) -> Result<bool> {
 
 impl Service {
     pub async fn cleanup_conversations(&self) -> Result<()> {
+        self.cleanup_conversation_pass(false).await
+    }
+
+    pub(crate) async fn cleanup_conversation_pass(&self, reserve_first: bool) -> Result<()> {
         let _process_lock = match storage_lock(&self.config.data_dir) {
             Ok(lock) => lock,
             Err(error) if error.is_conflict() => return Ok(()),
@@ -603,6 +607,12 @@ impl Service {
             })
             .await?;
         chats.sort_by_key(|chat| chat.retry_after.unwrap_or(0));
+        if reserve_enabled
+            && reserve_first
+            && crate::nodes::placement::headroom::maintain(self).await?
+        {
+            return Ok(());
+        }
         for chat in &chats {
             // Preparation can create run files before execution is registered as active.
             let preparation = self
@@ -646,7 +656,7 @@ impl Service {
             // One deletion per pass bounds cleanup load, including backlog.
             return Ok(());
         }
-        if reserve_enabled {
+        if reserve_enabled && !reserve_first {
             crate::nodes::placement::headroom::maintain(self).await?;
         }
         Ok(())

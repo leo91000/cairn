@@ -870,7 +870,7 @@ async fn retention_defaults_to_seven_days_and_validates_persisted_owner_settings
             StatusCode::BAD_REQUEST
         );
     }
-    let policy = json!({ "inactivityDays": 14 });
+    let policy = json!({ "inactivityDays": 14, "nativeStartReserve": 0 });
     assert_eq!(
         app.request("PUT", RETENTION, policy.clone()).await.1,
         policy

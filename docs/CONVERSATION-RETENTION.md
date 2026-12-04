@@ -39,12 +39,13 @@ The target is limited by the node's available slots and applies to nodes where
 a currently authorized account can start a conversation with an eligible agent.
 It covers disk allowances for standard starts
 (up to 32 GiB each), while project and home staging still need their own space.
-Every 15 seconds, the background pass can schedule one early expiration. It
-uses the same oldest-first eligibility checks and measured exclusive backing as
-admission, and waits for each disk retirement and a fresh observation before
-expiring another environment on that node. A new conversation can use a ready
-fallback while the reserve is replenished. The inactivity setting of zero also
-disables the reserve.
+The cleanup pass alternates which policy gets first priority every 15 seconds.
+Each pass processes at most one conversation. The reserve uses the same
+oldest-first eligibility checks and measured exclusive backing as admission.
+It requires room to stage the minimum startup metadata and waits for each disk
+retirement and a fresh observation before expiring another environment on that
+node. A new conversation can use a ready fallback while the reserve is
+replenished. The inactivity setting of zero also disables the reserve.
 
 Expiration removes the conversation's working environment: local run files,
 managed worktrees (including unpushed changes), tools stored in the environment, native provider

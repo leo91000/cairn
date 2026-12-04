@@ -57,6 +57,10 @@ pub(crate) struct BeforeRetirement {
 }
 
 impl BeforeRetirement {
+    pub(crate) fn is_background(&self) -> bool {
+        self.requester.get("requestingRun") == Some(&Value::Null)
+    }
+
     pub(crate) fn belongs_to(&self, run: &Value) -> bool {
         pressure_requested_by(&self.requester, run)
     }

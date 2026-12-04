@@ -874,7 +874,6 @@ impl Snapshot {
             let Some(resources) = request.resources_for(node, model.negotiated()) else {
                 continue;
             };
-            let mut reuse = true;
             let release = sample
                 .as_ref()
                 .map(|sample| {
@@ -886,9 +885,17 @@ impl Snapshot {
                     )
                 })
                 .transpose()?;
-            if let Some(ReclaimState::Waiting(before) | ReclaimState::Failed(before)) = release {
-                reuse = request.run_id() != before.victim;
-            }
+            let reuse = match release {
+                Some(ReclaimState::Waiting(before)) if before.is_background() => {
+                    // The controller refuses new starts while it retires the disk.
+                    full.push(fleet.describe(request, node)?);
+                    continue;
+                }
+                Some(ReclaimState::Waiting(before) | ReclaimState::Failed(before)) => {
+                    request.run_id() != before.victim
+                }
+                _ => true,
+            };
             let Some(headroom) = fleet.fit(request, &admission_node, &resources, model, reuse)?
             else {
                 full.push(fleet.describe(request, node)?);
@@ -1227,11 +1234,7 @@ impl Snapshot {
         } else {
             inode_limit
         };
-        let extra_per_entry = super::files::entry_allocation(capacity.allocation_unit)
-            .saturating_sub(super::files::ENTRY_ALLOCATION);
-        let bytes = preparation
-            .staging_bytes
-            .saturating_add(preparation.staging_inodes.saturating_mul(extra_per_entry));
+        let bytes = preparation.staging_bytes_for_allocation(capacity.allocation_unit);
         let (pending, pending_inodes, pending_work_inodes) = pressure.pending_staging();
         let free_inodes = capacity.free_inodes.saturating_sub(pending_inodes);
         let inodes_fit = if capacity.shares_pool {
@@ -4245,12 +4248,24 @@ mod tests {
                     },
                 )?;
                 db.0.execute_batch("SAVEPOINT background_retirement")?;
+                let original = snapshot.nodes[0].clone();
+                let mut ample = super::super::disk_capacity::observation(&original).unwrap();
+                let details = super::super::disk_capacity::pressure_sample(db, &original, &ample)?.unwrap();
+                ample.free_bytes = 64 * 1024 * MIB;
+                ample.observed_free_bytes = Some(ample.free_bytes);
+                ample.staging = details.staging;
+                ample.stamp = Some(details.stamp);
+                publish(&mut snapshot.nodes[0], &mut ample)?;
+                assert_eq!(snapshot.select(db, &request, true)?.node["id"], primary);
                 crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, None)?;
+                let ready_during_cleanup = snapshot.select(db, &request, true)?;
+                assert_eq!(ready_during_cleanup.node["id"], fallback);
                 assert!(
-                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none(),
+                    snapshot.pressure(db, &request, true, Some(&ready_during_cleanup), &HashSet::new())?.is_none(),
                     "background retirement does not delay a ready fallback"
                 );
                 db.0.execute_batch("ROLLBACK TO background_retirement; RELEASE background_retirement")?;
+                snapshot.nodes[0] = original;
 
                 crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, Some(&run))?;
                 assert_eq!(db.run(&oldest)?.unwrap()["pinnedNodeId"], primary);
