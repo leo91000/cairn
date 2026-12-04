@@ -1739,11 +1739,15 @@ impl Service {
                     node.clone(),
                     retirement.id.clone(),
                 );
-                self.store
+                if let Err(fence_error) = self
+                    .store
                     .transaction(move |db| {
                         set_background_deletion_in_flight(db, &run, &target, Some(&id), false)
                     })
-                    .await?;
+                    .await
+                {
+                    failure.get_or_insert(fence_error);
+                }
                 if error.code.as_deref() != Some(NATIVE_START_PENDING) {
                     failure.get_or_insert(error);
                 }
@@ -2501,4 +2505,127 @@ mod tests {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_failed_background_fence_update_keeps_every_disk_queued_for_retry() {
+    use crate::node_fixture::DbNodeFixture;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let run = id();
+    let retirement_id = id();
+    let first = crate::nodes::LOCAL_NODE_ID;
+    let second = id();
+    let fail = Arc::new(AtomicBool::new(true));
+    let node_routes = axum::Router::new()
+        .route(
+            "/health",
+            axum::routing::get(|| async { axum::Json(json!({ "diskRetirementProtocol": 2 })) }),
+        )
+        .route(
+            "/disks/{run}/delete",
+            axum::routing::post({
+                let fail = fail.clone();
+                move |axum::Json(body): axum::Json<Value>| {
+                    let fail = fail.clone();
+                    async move {
+                        if fail.load(Ordering::SeqCst) {
+                            (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(json!({})),
+                            )
+                        } else {
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(json!({
+                                    "deleted": true, "retirementId": body["retirementId"],
+                                    "poolStamp": { "bootId": "fixture", "bootMs": 1 },
+                                })),
+                            )
+                        }
+                    }
+                }
+            }),
+        );
+    let app = node_routes
+        .clone()
+        .nest(&format!("/internal/execution/{second}"), node_routes);
+    let (origin, server) = crate::common::serve_locally(app).await;
+    let root = tempfile::tempdir().unwrap();
+    let service = Service::new(crate::config::Config {
+        public_url: origin.clone(),
+        runner_url: origin,
+        ..crate::common::config(root.path())
+    })
+    .await
+    .unwrap();
+    let expected = vec![first.to_owned(), second];
+    let retirement = Retirement {
+        id: retirement_id.clone(),
+        run_id: run,
+        nodes: expected.clone(),
+        background: true,
+        local: true,
+        fenced: true,
+        cleaned: true,
+        isolated: true,
+        ..Default::default()
+    };
+    service.store.transaction(move |db| {
+            for node in &retirement.nodes {
+                db.put_node_fixture(&json!({ "id": node, "capabilities": { "backend": "native" } }))?;
+            }
+            db.put(RETIREMENTS, &serde_json::to_value(retirement)?)?;
+            db.0.execute_batch(
+                "CREATE TRIGGER fail_fence_clear BEFORE UPDATE OF data ON records
+                 WHEN NEW.kind='native-capacity-disk-deletions' AND json_extract(NEW.data,'$.inFlight')=0
+                 BEGIN SELECT RAISE(FAIL,'fixture fence write failed'); END;",
+            )?;
+            Ok(())
+        }).await.unwrap();
+
+    service.cleanup_retired_environments().await.unwrap();
+    let saved = service
+        .store
+        .get(RETIREMENTS, &retirement_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved["nodes"], json!(expected));
+    assert!(saved["error"].is_string());
+
+    let mut retry = saved;
+    retry["retryAfter"] = Value::Null;
+    service
+        .store
+        .transaction(move |db| {
+            db.0.execute_batch("DROP TRIGGER fail_fence_clear;")?;
+            db.put(RETIREMENTS, &retry)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    fail.store(false, Ordering::SeqCst);
+    service.cleanup_retired_environments().await.unwrap();
+    assert!(
+        service
+            .store
+            .get(RETIREMENTS, &retirement_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    service
+        .store
+        .read(|db| {
+            assert!(db.list(DISK_DELETIONS)?.is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.shutdown.cancel();
+    server.abort();
 }
