@@ -9,6 +9,7 @@ import {
 } from './beacon-location'
 import { acceptLegacyDraft, validLegacyDraft } from './legacy-draft-location'
 import {
+  importWorkspaceDrafts,
   legacyDraftsRevoked,
   legacyWorkspaceDraftPrefix,
   workspaceDraftPrefix,
@@ -77,34 +78,32 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
     return
   }
 
-  // Session discovery may have failed before this call on a previous load.
-  // Retire the entry's marker only once we can check the scoped mailbox.
-  window.history.replaceState({ ...window.history.state, [transferHistoryKey]: undefined }, '')
   removeExpiredTransfers()
-  const key = transferPrefix + workspaceDraftStorageScope({ installationId, accountId }) + transferId
+  const scope = { installationId, accountId }
+  const key = transferPrefix + workspaceDraftStorageScope(scope) + transferId
   const raw = localStorage.getItem(key)
-  if (!raw)
-    return
-  const batch = JSON.parse(raw)
-  if (batch.id !== installationId || batch.accountId !== accountId || batch.origin !== beaconOrigin || batch.expiresAt <= Date.now()) {
+  if (raw) {
+    const batch = JSON.parse(raw)
+    if (batch.id === installationId && batch.accountId === accountId && batch.origin === beaconOrigin && batch.expiresAt > Date.now()) {
+      const drafts = new Map<string, { text: string | null, plan: string | null }>()
+      for (const [field, value] of draftEntries(batch.drafts, installationId, accountId)) {
+        const plan = field.endsWith(':plan')
+        const key = plan ? field.slice(0, -5) : field
+        const draft = drafts.get(key) ?? { text: null, plan: null }
+        draft[plan ? 'plan' : 'text'] = value
+        drafts.set(key, draft)
+      }
+
+      if (!importWorkspaceDrafts(scope, drafts))
+        throw new Error('Unable to persist transferred drafts')
+      if (validLegacyDraft(batch.legacyDraft))
+        acceptLegacyDraft(batch.legacyDraft)
+    }
+
     localStorage.removeItem(key)
-    return
   }
 
-  const entries = draftEntries(batch.drafts, installationId, accountId)
-  const existingDrafts = new Set(entries.map(([key]) => key.endsWith(':plan') ? key.slice(0, -5) : key)
-    .filter(key => sessionStorage.getItem(key) !== null || sessionStorage.getItem(`${key}:plan`) !== null))
-  for (const [key, value] of entries) {
-    // Text and Plan belong together. Empty text is a newer deliberate clear,
-    // including legacy drafts whose absent Plan field means ordinary execution.
-    const draftKey = key.endsWith(':plan') ? key.slice(0, -5) : key
-    if (!existingDrafts.has(draftKey))
-      sessionStorage.setItem(key, value)
-  }
-
-  localStorage.removeItem(key)
-  if (validLegacyDraft(batch.legacyDraft))
-    acceptLegacyDraft(batch.legacyDraft)
+  window.history.replaceState({ ...window.history.state, [transferHistoryKey]: undefined }, '')
 }
 
 // Transfer only this installation's drafts, directly between browser frames.

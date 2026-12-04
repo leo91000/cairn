@@ -13,6 +13,7 @@ import {
 import { useRouter } from 'vue-router'
 import {
   accountSessionEnded,
+  endUnauthenticatedBeaconSession,
   installationRoute,
   logoutAccount,
   redirect,
@@ -45,6 +46,7 @@ import {
   formatInstallationCommand,
   INSTALLATION_INSTRUCTIONS as installationInstructions,
   installationStatus,
+  signedOutSession,
 } from './beacon-session'
 import { startClientPerformance } from './client-performance-runtime'
 import AccountMenu from './components/AccountMenu.vue'
@@ -75,6 +77,7 @@ import {
   clearLegacyDraft,
   forwardLegacyDraft,
   legacyDraftForNavigation,
+  legacyDraftSignInReturnPath,
   restoreLegacyDraft,
 } from './legacy-draft-location'
 import { focusAfterAsyncAction } from './navigation-focus'
@@ -83,6 +86,7 @@ import {
   accountDraftReturnParam,
   activeWorkingDraftId,
   clearPendingWorkspaceDrafts,
+  rememberDraftAccount,
   restoreAccountDrafts,
 } from './workspace-drafts'
 
@@ -214,6 +218,9 @@ watch(session, (value) => {
     return
   }
 
+  if (state.accountId && state.accountId !== previousAccount)
+    rememberDraftAccount(state.accountId)
+
   if (installation.value)
     restoreLegacyDraft(state.accountId)
 
@@ -265,9 +272,17 @@ watch(session, (value) => {
       if (restored) {
         pendingAccountDraftReturn = undefined
         rememberAccountDraftReturn()
-        rememberWorkingDraft(activeWorkingDraftId())
       }
 
+      if (installationHost) {
+        try {
+          restoreInstallationDrafts(scope.installationId, scope.accountId)
+        }
+        catch { error.value = 'Unable to restore your drafts. Reload to try again.' }
+      }
+
+      if (restored || activeWorkingDraftId())
+        rememberWorkingDraft(activeWorkingDraftId())
       restoredDraftScope = scopeId
     }
 
@@ -312,17 +327,13 @@ async function loadSession() {
   busy.value = true
   error.value = ''
   try {
-    const [account, available] = await Promise.all([accountRequest('session'), accountRequest('options')])
-    if (installationHost && account.authenticated) {
-      const installation = account.installations.find((item: { id: string, slug: string }) => item.slug === installationHost)
-      if (installation) {
-        try {
-          restoreInstallationDrafts(installation.id, account.account.id)
-        }
-        catch { error.value = 'Unable to restore your drafts. Reopen the original link to try again.' }
-      }
-    }
-
+    const request = accountRequest('session').then((account: AccountSession | null) => {
+      const current = account === null ? signedOutSession : account
+      if (current?.authenticated === false && current.account === null)
+        endUnauthenticatedBeaconSession()
+      return current
+    })
+    const [account, available] = await Promise.all([request, accountRequest('options')])
     session.value = account
     options.value = available
     ready.value = true
@@ -607,7 +618,7 @@ async function oauth(provider: 'google' | 'github') {
       sessionStorage.removeItem(beaconReturnKey)
       if (installationRoute || claimPage || authorizePage || pluginCallbackPage || (centralAccount && accountReturn)) {
         const destination = pluginCallbackPage ? pluginCallbackLocation : claimPage ? '/claim' : `${window.location.pathname}${window.location.search}${window.location.hash}`
-        sessionStorage.setItem(beaconReturnKey, destination)
+        sessionStorage.setItem(beaconReturnKey, legacyDraftSignInReturnPath(new URL(destination, window.location.origin)))
       }
     }
     catch {}
@@ -725,6 +736,7 @@ async function refreshAvailability() {
       return
     if (response.status === 401 && session.value === current && !availabilityStopped) {
       availabilityStopped = true
+      endUnauthenticatedBeaconSession()
       redirect(window.location.href)
       return
     }

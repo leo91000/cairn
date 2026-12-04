@@ -101,6 +101,14 @@ export function forwardLegacyDraft(target: URL, accountId?: string) {
   }
 }
 
+export function legacyDraftSignInReturnPath(destination: URL) {
+  if (chatPath(destination.pathname))
+    destination.searchParams.delete('draft')
+
+  forwardLegacyDraft(destination)
+  return `${destination.pathname}${destination.search}${destination.hash}`
+}
+
 export function acceptLegacyDraft(draft: LegacyDraft) {
   if (!incomingDraft && draft.path === window.location.pathname)
     incomingDraft = draft
@@ -137,8 +145,10 @@ export function clearLegacyDraft() {
   pendingHandoff = undefined
 }
 
-export function forgetLegacyAccountDrafts(accountId: string) {
-  clearLegacyDraft()
+export function forgetLegacyAccountDrafts(accountId?: string, { preserveIncoming = false } = {}) {
+  if (!preserveIncoming)
+    incomingDraft = undefined
+  pendingHandoff = undefined
   for (const storage of ['sessionStorage', 'localStorage'] as const) {
     try {
       const drafts = globalThis[storage]
@@ -153,7 +163,7 @@ export function forgetLegacyAccountDrafts(accountId: string) {
         }
         catch {}
 
-        if (!owner || owner === accountId)
+        if (accountId === undefined || !owner || owner === accountId)
           drafts.removeItem(key)
       }
     }

@@ -25,7 +25,7 @@ import { clearEarlierHistory, clearHistoryCache } from './history-cache'
 import { InstallationTransport } from './installation-transport'
 import { forgetLegacyAccountDrafts } from './legacy-draft-location'
 import { observeTransport } from './transport-observation'
-import { forgetAccountDrafts, rotateDraftGeneration } from './workspace-drafts'
+import { forgetAccountDrafts, forgetUnauthenticatedWorkspaceDrafts, rotateDraftGeneration } from './workspace-drafts'
 
 // Resolve the beacon context before any shared view reads its local cache.
 export const beaconEntry = typeof document !== 'undefined' && document.getElementById('app')?.hasAttribute('data-beacon')
@@ -65,7 +65,7 @@ watch(() => state.signingOut || (state.ready && !state.authenticated), (clear) =
   void clearHistoryCache()
   clearEarlierHistory()
 }, { flush: 'sync' })
-export const installationTransport = new InstallationTransport(state)
+export const installationTransport = new InstallationTransport(state, authenticationFailed)
 watch(() => [state.ready, state.authenticated, state.installationId, state.signingOut, state.redirecting, state.installationOnline, documentLifetime.value.signal.aborted], () => {
   installationTransport.availabilityChanged(state.installationOnline)
   if (beaconEntry && state.ready && state.authenticated && !state.signingOut && !state.redirecting && !documentLifetime.value.signal.aborted)
@@ -269,7 +269,7 @@ async function apiResponse(url: string, options: RequestInit) {
 
 function failure(status: number, data: any) {
   if (status === 401)
-    state.authenticated = false
+    authenticationFailed()
   const message = typeof data?.error === 'string' ? data.error : ''
   return new ApiError(message || 'Request failed. Please try again.', status, !!message.trim())
 }
@@ -309,7 +309,7 @@ async function requestOnce<T = any>(
 
   if (!response.ok) {
     if (response.status === 401)
-      state.authenticated = false
+      authenticationFailed()
     // A refused change may come from access the owner just removed: show what remains.
     const method = (options.method || 'GET').toUpperCase()
     if (response.status === 403 && method !== 'GET' && method !== 'HEAD')
@@ -689,6 +689,20 @@ export function finishAccountSignOut(accountId = state.accountId) {
   forgetLegacyAccountDrafts(accountId)
   state.authenticated = false
   state.csrf = ''
+}
+
+export function endUnauthenticatedBeaconSession() {
+  forgetUnauthenticatedWorkspaceDrafts(state.accountId, installationSubdomains ? beaconOrigin : undefined)
+  forgetLegacyAccountDrafts(undefined, { preserveIncoming: true })
+  state.authenticated = false
+  state.csrf = ''
+}
+
+function authenticationFailed() {
+  if (beaconEntry && state.authenticated)
+    endUnauthenticatedBeaconSession()
+  else
+    state.authenticated = false
 }
 
 export function accountSessionEnded() {

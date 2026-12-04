@@ -61,12 +61,20 @@ test('a legacy draft survives email-code sign-in with clean Beacon URLs and is c
   await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-sign-in')
 })
 
+test('a legacy draft survives subdomain OAuth sign-in through the central Beacon', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-oauth')
+})
+
 test('sending in one tab leaves the other tab’s Account draft intact', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'isolated-send')
 })
 
 test('a central pre-upgrade session draft transfers to the subdomain and is removed from central storage', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-session-redirect')
+})
+
+test('a central pre-upgrade draft transfers when the destination subdomain session storage is full', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-session-quota')
 })
 
 test('Back to Cairn recovers the first quota-limited draft after ten more Account visits', async ({ page, browser }, testInfo) => {
@@ -83,7 +91,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-error' | 'legacy-sign-in' | 'isolated-send' | 'edited-send',
+  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-quota' | 'legacy-session-error' | 'legacy-sign-in' | 'legacy-oauth' | 'isolated-send' | 'edited-send',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -194,8 +202,15 @@ async function runInstallationSubdomainJourney(
       await page.getByRole('button', { name: 'Sign in', exact: true }).click()
     }
 
+    async function signInForDraftJourney() {
+      if (scenario === 'legacy-oauth')
+        await page.getByRole('button', { name: 'Continue with Google', exact: true }).click()
+      else
+        await signInWithEmail()
+    }
+
     await page.goto(origin)
-    await signInWithEmail()
+    await signInForDraftJourney()
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const code = await page.getByLabel('Installation claim code').inputValue()
     fixture.start('target/debug/cairn', {
@@ -292,7 +307,7 @@ async function runInstallationSubdomainJourney(
       return
     }
 
-    if (scenario === 'legacy-sign-in') {
+    if (scenario === 'legacy-sign-in' || scenario === 'legacy-oauth') {
       const destination = `${hostedOrigin}/chats`
       const legacyUrl = `${destination}?draft=example`
       await signOutFromMenu(page)
@@ -307,7 +322,7 @@ async function runInstallationSubdomainJourney(
       const returnUrl = new URL(signIn.searchParams.get('return_to')!)
       expect(returnUrl.href).not.toContain('example')
       expect(returnUrl.searchParams.get('cairn_legacy_draft_handoff')).toMatch(/^[a-f0-9-]{36}$/)
-      await signInWithEmail()
+      await signInForDraftJourney()
       await expect(page).toHaveURL(destination)
       await expect(composer).toHaveValue('example')
 
@@ -315,13 +330,13 @@ async function runInstallationSubdomainJourney(
       await expect(page).toHaveURL(`${origin}/`)
       // Reusing the original return link cannot replay the draft after logout.
       await page.goto(signIn.href)
-      await signInWithEmail()
+      await signInForDraftJourney()
       await expect(page).toHaveURL(destination)
       await expect(composer).toHaveValue('')
       return
     }
 
-    if (scenario === 'legacy-session-redirect') {
+    if (scenario === 'legacy-session-redirect' || scenario === 'legacy-session-quota') {
       const settingsPath = `/api/installations/${installation.id}/api/settings/chat-plan`
       const enabled = await page.evaluate(async ({ path, headers }) => {
         const settings = await (await fetch(path)).json()
@@ -332,6 +347,8 @@ async function runInstallationSubdomainJourney(
         })).ok
       }, { path: settingsPath, headers: csrf })
       expect(enabled).toBe(true)
+      if (scenario === 'legacy-session-quota')
+        await fillSessionStorage(page)
 
       const accountUrl = `${origin}/installations/${installation.slug}/settings/account`
       const profile = page.getByRole('heading', { name: 'Profile', exact: true })
@@ -348,6 +365,18 @@ async function runInstallationSubdomainJourney(
       await expect(page).toHaveURL(`${hostedOrigin}/chats`)
       await expect(composer).toHaveValue(text)
       await expect(page.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'true')
+
+      if (scenario === 'legacy-session-quota') {
+        expect(await page.evaluate(text => ({
+          session: Object.values(sessionStorage).includes(text),
+          fallback: Object.keys(localStorage).some(key => key.startsWith('cairn-working-drafts:') && localStorage.getItem(key)?.includes(text)),
+          mailbox: Object.keys(localStorage).some(key => key.startsWith('cairn-draft-transfer:')),
+        }), text)).toEqual({ session: false, fallback: true, mailbox: false })
+        await page.evaluate(() => sessionStorage.removeItem('test-quota-padding'))
+        await page.reload()
+        await expect(composer).toHaveValue(text)
+        await expect(page.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'true')
+      }
 
       await page.goto(accountUrl)
       await expect(profile).toBeVisible()

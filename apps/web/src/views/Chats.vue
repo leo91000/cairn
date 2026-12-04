@@ -883,12 +883,13 @@ defineExpose({
 
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
   const originalDraft = draft.value
+  const originalPlan = planRequested.value
   const text = planApproval ? 'Implement the plan you proposed.' : originalDraft.trim()
   if (readOnly.value || noAgent.value || (!planApproval && !canSend.value) || busy.value)
     return
   // Submission authority belongs to the originating draft, never the draft
   // navigation might load while creation or attachment uploads are outstanding.
-  const requestedPlan = !planApproval && planRequested.value
+  const requestedPlan = !planApproval && originalPlan
   const selectedProvider = chosenProvider.value
   const selectedModel = model.value
   const selectedReasoning = reasoning.value
@@ -979,7 +980,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       }
     }
 
-    const acceptDraftSend = prepareWorkspaceDraftSend(draftScope, originDraftKey, originalDraft, chat.id, chat.slug)
+    const acceptDraftSend = prepareWorkspaceDraftSend(draftScope, originDraftKey, { text: originalDraft, plan: originalPlan }, chat.id, chat.slug)
     if (editingMessage)
       await editChatMessage(api, { chatId: chat.id, messageId: editingMessage, message: submission.message })
     else
@@ -987,7 +988,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     acceptDraftSend()
     rememberWorkingDraft(activeWorkingDraftId())
 
-    const sentDraft = currentComposition() && draft.value === originalDraft
+    const sentDraft = currentComposition() && draft.value === originalDraft && planRequested.value === originalPlan
     if (sentDraft) {
       restoringDraft = true
       try {

@@ -9,6 +9,7 @@ import {
   forwardLegacyDraft,
   legacyDraftForNavigation,
   legacyDraftHandoffParam,
+  legacyDraftSignInReturnPath,
   restoreLegacyDraft,
   takeLegacyDraft,
 } from '../src/legacy-draft-location'
@@ -54,6 +55,35 @@ function storage() {
     removeItem: (key: string) => entries.delete(key),
   }
 }
+
+it('carries only an opaque ID through a path-based OAuth return', () => {
+  const path = '/installations/quiet-cedar/chats'
+  const initial = new URL(`https://cairn.test${path}?draft=Private%20sample&bookmark=yes#reply`)
+  const history = {
+    state: null,
+    replaceState: vi.fn((_state, _title, url) => { window.location.href = url }),
+  }
+  vi.stubGlobal('window', { location: initial, history })
+  vi.stubGlobal('sessionStorage', storage())
+  vi.stubGlobal('localStorage', storage())
+  captureLegacyDraft()
+
+  const returned = legacyDraftSignInReturnPath(new URL(window.location.href))
+  const callback = new URL(returned, initial.origin)
+  expect(callback.pathname).toBe(path)
+  expect(callback.hash).toBe('#reply')
+  expect(callback.searchParams.get('bookmark')).toBe('yes')
+  expect(callback.searchParams.get(legacyDraftHandoffParam)).toMatch(/^[a-f0-9-]{36}$/)
+  expect(decodeURIComponent(returned)).not.toContain('Private sample')
+  expect(returned).not.toContain('draft=')
+
+  vi.stubGlobal('window', { location: callback, history })
+  captureLegacyDraft()
+  expect(window.location.search).toBe('?bookmark=yes')
+  restoreLegacyDraft('account-id')
+  expect(takeLegacyDraft(path)).toBe('Private sample')
+  expect(takeLegacyDraft(path)).toBeUndefined()
+})
 
 it.each([false, true])('restores a legacy draft once after signing in with a clean return URL (session quota: %s)', async (full) => {
   vi.resetModules()

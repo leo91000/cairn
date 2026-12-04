@@ -19,6 +19,13 @@ export interface AccountSession {
   installations: BeaconInstallation[]
 }
 
+export const signedOutSession: AccountSession = {
+  authenticated: false,
+  account: null,
+  csrf: null,
+  installations: [],
+}
+
 export interface DeviceReview {
   code: string
   name: string
@@ -61,6 +68,9 @@ async function accountRequestOnce(route: string, csrf: string, body: unknown, sc
   })
   if (response.status === 204)
     return
+  if (route === 'session' && response.status === 401)
+    return signedOutSession
+
   const text = await response.text()
   clientPerformance.probe('API')
   const value = text ? clientPerformance.measure('JSON_DECODE', () => JSON.parse(text), scope) : undefined

@@ -119,6 +119,16 @@ it.each(['', 'A newer draft'])('preserves a newer target draft, including an exp
   expect(localStorage.getItem(key)).toBeNull()
 })
 
+it('imports into a destination with only orphaned draft metadata', async () => {
+  const transfer = await import('../src/draft-transfer')
+  const key = mailbox()
+  sessionStorage.setItem(draftKey.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'), '123:sent')
+  transfer.prepareDraftTransfer()
+  transfer.restoreInstallationDrafts('installation-id', 'account-id')
+  expect(sessionStorage.getItem(draftKey)).toBe('An original draft')
+  expect(localStorage.getItem(key)).toBeNull()
+})
+
 it.each(['foreign-account', 'expired'])('rejects an incompatible mailbox: %s', async (kind) => {
   const transfer = await import('../src/draft-transfer')
   const key = mailbox(transferId, kind === 'foreign-account' ? 'other-account' : 'account-id', kind === 'expired' ? Date.now() - 1 : Date.now() + 60000)
@@ -138,6 +148,54 @@ it.each(['true', 'false'])('restores the Plan choice %s with its draft text', as
   transfer.restoreInstallationDrafts('installation-id', 'account-id')
   expect(sessionStorage.getItem(draftKey)).toBe('An original draft')
   expect(sessionStorage.getItem(`${draftKey}:plan`)).toBe(plan)
+})
+
+it.each([false, true])('can reload a quota-limited import after freeing space (localStorage write also blocked: %s)', async (blockLocal) => {
+  const transfer = await import('../src/draft-transfer')
+  const drafts = await import('../src/workspace-drafts')
+  const key = mailbox()
+  const batch = JSON.parse(localStorage.getItem(key)!)
+  const scope = { accountId: batch.accountId, installationId: batch.id }
+  batch.drafts[`${draftKey}:plan`] = 'true'
+  localStorage.setItem(key, JSON.stringify(batch))
+
+  const reject = () => {
+    throw new DOMException('Storage full', 'QuotaExceededError')
+  }
+
+  // Fail after writing text, so a partially imported revision cannot block retry.
+  const write = sessionStorage.setItem.bind(sessionStorage)
+  const sessionWrite = vi.spyOn(sessionStorage, 'setItem').mockImplementation((field, value) => {
+    if (field !== draftKey)
+      reject()
+    write(field, value)
+  })
+  const localWrite = blockLocal ? vi.spyOn(localStorage, 'setItem').mockImplementation(reject) : undefined
+  transfer.prepareDraftTransfer()
+  if (blockLocal) {
+    expect(() => transfer.restoreInstallationDrafts(scope.installationId, scope.accountId)).toThrow('Unable to persist')
+    expect(sessionStorage.getItem(draftKey)).toBeNull()
+    expect(window.history.state.cairnDraftTransferId).toBe(transferId)
+    expect(localStorage.getItem(key)).not.toBeNull()
+  }
+  else {
+    transfer.restoreInstallationDrafts(scope.installationId, scope.accountId)
+    expect(drafts.readWorkspaceDraft(draftKey)).toEqual({ text: 'An original draft', plan: 'true' })
+    expect(window.history.state.cairnDraftTransferId).toBeUndefined()
+    expect(localStorage.getItem(key)).toBeNull()
+  }
+
+  const workingId = drafts.activeWorkingDraftId()
+  sessionWrite.mockRestore()
+  localWrite?.mockRestore()
+  vi.resetModules()
+  const reload = await import('../src/draft-transfer')
+  const reloadedDrafts = await import('../src/workspace-drafts')
+  reloadedDrafts.restoreAccountDrafts(undefined, workingId, scope)
+  reload.restoreInstallationDrafts(scope.installationId, scope.accountId)
+  expect(reloadedDrafts.readWorkspaceDraft(draftKey)).toEqual({ text: 'An original draft', plan: 'true' })
+  expect(window.history.state.cairnDraftTransferId).toBeUndefined()
+  expect(localStorage.getItem(key)).toBeNull()
 })
 
 it.each([null, 'false'])('keeps a newer ordinary draft with its own Plan choice %j', async (plan) => {

@@ -5,7 +5,12 @@ import {
   it,
   vi,
 } from 'vitest'
-import { finishAccountSignOut, logoutAccount, state } from '../src/api'
+import {
+  endUnauthenticatedBeaconSession,
+  finishAccountSignOut,
+  logoutAccount,
+  state,
+} from '../src/api'
 import { captureLegacyDraft, takeLegacyDraft } from '../src/legacy-draft-location'
 import {
   activeWorkingDraftId,
@@ -19,6 +24,7 @@ import {
   readWorkspaceDraft,
   reconcileConversationDraft,
   reconcileWorkspaceDrafts,
+  rememberDraftAccount,
   restoreAccountDrafts,
   rotateDraftGeneration,
   saveWorkspaceDraft,
@@ -164,6 +170,39 @@ it.each([false, true])('scrubs Account snapshots, working drafts and legacy hand
   }
 })
 
+it('cleans up a revoked browser after reload and keeps its newly captured sign-in draft', () => {
+  const path = '/installations/installation/chats'
+  vi.stubGlobal('window', {
+    location: new URL(`https://cairn.test${path}?draft=Fresh`),
+    history: { state: null, replaceState: vi.fn() },
+  })
+  vi.stubGlobal('document', { cookie: '' })
+  captureLegacyDraft()
+  rememberDraftAccount(scope.accountId)
+  saveWorkspaceDraft(chat, 'Account session draft', 'true', { scope })
+  const snapshot = stashAccountDrafts(scope.accountId, scope.installationId)!
+  sessionStorage.setItem('cairn-chat-draft:installation:other-chat', 'Pre-upgrade draft')
+  const oldSnapshot = `cairn-account-drafts:${crypto.randomUUID()}`
+  const oldMailbox = `cairn-draft-transfer:${crypto.randomUUID()}`
+  localStorage.setItem(oldSnapshot, JSON.stringify({ accountId: scope.accountId, entries: [] }))
+  localStorage.setItem(oldMailbox, JSON.stringify({ accountId: scope.accountId, drafts: {} }))
+  localStorage.setItem('cairn-legacy-draft-handoff:pending', JSON.stringify({ accountId: scope.accountId }))
+
+  clearPendingWorkspaceDrafts()
+  expect(state.accountId).toBe('')
+  endUnauthenticatedBeaconSession()
+
+  expect(sessionStorage.length).toBe(0)
+  expect(localStorage.getItem(backupKey(snapshot))).toBeNull()
+  expect(localStorage.getItem(oldSnapshot)).toBeNull()
+  expect(localStorage.getItem(oldMailbox)).toBeNull()
+  expect(localStorage.getItem('cairn-legacy-draft-handoff:pending')).toBeNull()
+  expect(localStorage.getItem('cairn-draft-generation:member')).toMatch(/^\d+$/)
+  expect(takeLegacyDraft(path)).toBe('Fresh')
+  restoreAccountDrafts(snapshot, undefined, scope)
+  expect(readWorkspaceDraft(workspaceDraftKey(scope, 'chat-id', '', '')).text).toBeNull()
+})
+
 it.each([false, true])('restores Account text and Plan in a new tab when original session quota is full: %j', (full) => {
   vi.stubGlobal('sessionStorage', storage(full))
   saveWorkspaceDraft(chat, 'Plan for the original tab', 'true', { scope })
@@ -301,7 +340,7 @@ it.each([false, true])('consumes only the submitted snapshot text after switchin
   const submitted = edited ? 'Second tab edit' : 'Original Account draft'
   if (edited)
     saveWorkspaceDraft(chat, submitted, 'false', { scope })
-  const acceptSend = prepareWorkspaceDraftSend(scope, chat, submitted, 'chat-id')
+  const acceptSend = prepareWorkspaceDraftSend(scope, chat, { text: submitted, plan: false }, 'chat-id')
   saveWorkspaceDraft(otherChat, 'Draft in the newly opened conversation', 'false', { scope })
   acceptSend()
 
@@ -311,6 +350,24 @@ it.each([false, true])('consumes only the submitted snapshot text after switchin
   vi.stubGlobal('sessionStorage', storage())
   restoreAccountDrafts(id, undefined, scope)
   expect(readWorkspaceDraft(chat).text).toBe(edited ? 'Original Account draft' : null)
+})
+
+it.each([null, 'false'])('only consumes the sent Plan revision of identical Account text (original Plan: %j)', (originalPlan) => {
+  const text = 'Same words with two Plan choices'
+  saveWorkspaceDraft(chat, text, originalPlan, { scope })
+  const ordinary = stashAccountDrafts(scope.accountId, scope.installationId, { linkToWorkspace: true })!
+  expect(sessionStorage.getItem(chat.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'))).toContain(ordinary)
+
+  saveWorkspaceDraft(chat, text, 'true', { scope })
+  expect(sessionStorage.getItem(chat.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'))).not.toContain(ordinary)
+  const plan = stashAccountDrafts(scope.accountId, scope.installationId, { linkToWorkspace: true })!
+  prepareWorkspaceDraftSend(scope, chat, { text, plan: true }, 'chat-id')()
+  expect(localStorage.getItem(backupKey(plan))).toBeNull()
+
+  clearPendingWorkspaceDrafts()
+  vi.stubGlobal('sessionStorage', storage())
+  restoreAccountDrafts(ordinary, undefined, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text, plan: originalPlan })
 })
 
 it('consumes a quota-limited draft from the working record shared by browser history entries', () => {
@@ -326,7 +383,7 @@ it('consumes a quota-limited draft from the working record shared by browser his
   clearPendingWorkspaceDrafts()
   restoreAccountDrafts(accountEntry, workspaceEntry, scope)
   expect(activeWorkingDraftId()).toBe(workspaceEntry)
-  prepareWorkspaceDraftSend(scope, chat, 'Draft before visiting Account', 'chat-id')()
+  prepareWorkspaceDraftSend(scope, chat, { text: 'Draft before visiting Account', plan: false }, 'chat-id')()
 
   clearPendingWorkspaceDrafts()
   restoreAccountDrafts(accountEntry, workspaceEntry, scope)
@@ -350,7 +407,8 @@ it.each([chat, provisional])('invalidates only its linked Account snapshots when
   const otherTab = stashAccountDrafts(scope.accountId, scope.installationId)
   vi.stubGlobal('sessionStorage', sendingTab)
 
-  const acceptSend = prepareWorkspaceDraftSend(scope, origin, readWorkspaceDraft(origin).text!, 'chat-id', 'chat-slug')
+  const draft = readWorkspaceDraft(origin)
+  const acceptSend = prepareWorkspaceDraftSend(scope, origin, { text: draft.text!, plan: draft.plan === 'true' }, 'chat-id', 'chat-slug')
   saveWorkspaceDraft(otherChat, 'Draft in the newly opened conversation', 'false', { scope })
   clock.mockReturnValue(now + 100)
   const future = stashAccountDrafts(scope.accountId, scope.installationId)
