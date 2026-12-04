@@ -51,10 +51,10 @@ const router = useRouter()
 
 const tab = defineModel<'flow' | 'history' | 'versions'>('tab', { required: true })
 const expandedVersions = defineModel<number[]>('expandedVersions', { required: true })
+const deleting = defineModel<boolean>('deleting', { required: true })
 const latestTriggering = ref('')
 const busy = ref(false)
 const error = ref('')
-const deleting = ref(false)
 let duplicateId = crypto.randomUUID()
 
 const agentName = (id: string) => props.catalog?.agents.find(agent => agent.agentId === id)?.name ?? state.agents.find(agent => agent.id === id)?.name ?? 'Unknown agent'
@@ -191,7 +191,6 @@ const sources: Record<string, string> = {
       <UiButton
         v-if="block.kind === 'disabled' && rule.allowed.enable"
         size="small"
-        data-rule-detail-control="enable"
         :disabled="busy"
         @click="toggle"
       >
@@ -200,7 +199,6 @@ const sources: Record<string, string> = {
       <UiButton
         v-else-if="block.kind === 'emergencyPaused' && rule.allowed.emergencyPause"
         size="small"
-        data-rule-detail-control="resume"
         :disabled="busy"
         @click="pause(false)"
       >
@@ -209,7 +207,6 @@ const sources: Record<string, string> = {
       <UiButton
         v-else-if="block.kind === 'budgetExhausted' && rule.allowed.liftBudget"
         size="small"
-        data-rule-detail-control="lift-budget"
         :disabled="busy"
         @click="lift"
       >
@@ -218,7 +215,6 @@ const sources: Record<string, string> = {
       <UiButton
         v-else-if="block.kind === 'rightsLost' && rule.allowed.edit"
         size="small"
-        data-rule-detail-control="edit-access"
         @click="router.push(`/rules/${rule.id}/edit`)"
       >
         Edit
@@ -237,7 +233,6 @@ const sources: Record<string, string> = {
     <div class="flex flex-wrap gap-2">
       <UiButton
         v-if="rule.allowed.runNow"
-        data-rule-detail-control="run"
         :disabled="busy"
         @click="runNow"
       >
@@ -246,14 +241,12 @@ const sources: Record<string, string> = {
       <UiButton
         v-if="rule.allowed.edit"
         variant="primary"
-        data-rule-detail-control="edit"
         @click="router.push(`/rules/${rule.id}/edit`)"
       >
         <Icon :name="Pencil" :size="15" />Edit
       </UiButton>
       <UiButton
         v-if="rule.allowed.disable"
-        data-rule-detail-control="disable"
         :disabled="busy"
         @click="toggle"
       >
@@ -261,7 +254,6 @@ const sources: Record<string, string> = {
       </UiButton>
       <UiButton
         v-else-if="rule.allowed.enable && !rule.blocks.some(block => block.kind === 'disabled')"
-        data-rule-detail-control="enable"
         :disabled="busy"
         @click="toggle"
       >
@@ -269,7 +261,6 @@ const sources: Record<string, string> = {
       </UiButton>
       <UiButton
         v-if="rule.allowed.duplicate"
-        data-rule-detail-control="duplicate"
         :disabled="busy"
         @click="duplicate"
       >
@@ -277,7 +268,6 @@ const sources: Record<string, string> = {
       </UiButton>
       <UiButton
         v-if="rule.allowed.emergencyPause && !rule.blocks.some(block => block.kind === 'emergencyPaused')"
-        data-rule-detail-control="pause"
         :disabled="busy"
         title="Stops it and its triggerings in progress; only you can resume it."
         @click="pause(true)"
@@ -287,7 +277,7 @@ const sources: Record<string, string> = {
       <UiButton
         v-if="rule.allowed.delete"
         variant="danger-outline"
-        data-rule-detail-control="delete"
+        data-rule-delete
         :disabled="busy"
         @click="deleting = true"
       >
@@ -337,14 +327,12 @@ const sources: Record<string, string> = {
         <RouterLink
           v-if="version.conversationId"
           :to="`/chats/${version.conversationId}`"
-          :data-rule-detail-control="`version-${version.version}-conversation`"
           class="mt-2 inline-block text-xs font-semibold text-accent"
         >
           Open the conversation where this version was written
         </RouterLink>
         <details class="mt-3" :open="expandedVersions.includes(version.version)">
           <summary
-            :data-rule-detail-control="`version-${version.version}-flow`"
             class="cursor-pointer text-xs font-semibold text-muted"
             @click.prevent="toggleVersion(version.version)"
           >

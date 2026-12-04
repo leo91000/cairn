@@ -1,5 +1,5 @@
-import type { Page } from '@playwright/test'
 import { renderedOutlineContrast, renderedPlaceholderContrast, renderedTextContrast } from '../fixtures/text-contrast'
+import { expectProvisionalDraftSurvivesAccount, fillSessionStorage } from './account-draft-journey'
 import {
   expect,
   expectSingleScroll,
@@ -12,33 +12,18 @@ import {
 } from './fixtures'
 import { openSettings, sidebar } from './navigation'
 
-async function fillSessionStorage(page: Page) {
-  await page.evaluate(() => {
-    let length = 0
-    for (let step = 1024 * 1024; step >= 1; step /= 2) {
-      while (true) {
-        try {
-          sessionStorage.setItem('test-quota-padding', 'x'.repeat(length + step))
-          length += step
-        }
-        catch (error) {
-          if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError')
-            throw error
-          break
-        }
-      }
-    }
-  })
-}
-
-for (const role of ['owner', 'member'] as const) {
-  isolatedWorkspaceTest(`path-based Account returns a quota-limited Plan draft for the ${role}`, async ({ page, browser, workspace }) => {
+for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-quota'] as const) {
+  const provisional = scenario.startsWith('provisional-')
+  const title = provisional
+    ? `path-based Account returns a member's provisional Plan draft (${scenario})`
+    : `path-based Account returns a quota-limited Plan draft for the ${scenario}`
+  isolatedWorkspaceTest(title, async ({ page, browser, workspace }) => {
     const planSettings = await workspace.api('/api/settings/chat-plan')
     await workspace.api('/api/settings/chat-plan', 'PUT', { ...planSettings, enabled: true })
     await page.goto(workspacePath('/chats'))
     await signIn(page)
 
-    const memberContext = role === 'member' ? await browser.newContext() : undefined
+    const memberContext = scenario !== 'owner' ? await browser.newContext() : undefined
     const tab = memberContext ? await memberContext.newPage() : page
     await tab.setViewportSize({ width: 1440, height: 900 })
     let releasePermissions: (() => void) | undefined
@@ -69,6 +54,11 @@ for (const role of ['owner', 'member'] as const) {
         await workspace.api(`/api/agents/${agent.id}/accounts/${accountId}`, 'PUT', { agentId: agent.id, accountId })
         const usable = await tab.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/usable-agents`)
         expect(await usable.json()).toEqual({ agentIds: [agent.id] })
+        if (provisional) {
+          await expectProvisionalDraftSurvivesAccount(tab, workspaceUrl, agent.name, scenario === 'provisional-quota')
+          return
+        }
+
         await tab.goto(workspaceUrl)
         await expect(tab.getByRole('radio', { name: agent.name, exact: true })).toBeChecked()
       }

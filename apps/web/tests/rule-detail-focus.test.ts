@@ -6,45 +6,42 @@ import {
 } from 'vitest'
 import { captureRuleDetailFocus, findRuleDetailFocus } from '../src/rule-detail-focus'
 
+class Control {
+  matches = vi.fn().mockReturnValue(false)
+}
+
 afterEach(() => vi.unstubAllGlobals())
 
 const ruleId = 'displayed-rule'
 
-it.each([
-  ['tab', null, '[data-rule-detail-tabs] button[value="versions"]'],
-  ['action', 'edit', '[data-rule-detail-control="edit"]'],
-  ['version disclosure', 'version-2-flow', '[data-rule-detail-control="version-2-flow"]'],
-])('transfers focus to the matching rule detail %s', (kind, control, selector) => {
-  vi.stubGlobal('CSS', { escape: (value: string) => value })
-  const source = { contains: vi.fn().mockReturnValue(true) } as unknown as HTMLElement
-  const focused = {
-    closest: (candidate: string) => {
-      if (candidate.includes('button'))
-        return kind === 'tab' ? { value: 'versions' } : null
-      return control ? { getAttribute: () => control } : null
-    },
-  } as unknown as Element
-  const counterpart = { matches: vi.fn().mockReturnValue(false) }
-  const destination = {
-    querySelector: vi.fn(value => value === selector ? counterpart : null),
+it('restores the same graph control among several version graphs', () => {
+  vi.stubGlobal('HTMLElement', Control)
+  const zoomIn = new Control() as unknown as HTMLElement
+  const detail = {
+    contains: (element: Element) => element === zoomIn,
+    querySelector: vi.fn(),
   } as unknown as HTMLElement
 
-  const captured = captureRuleDetailFocus(source, focused, ruleId)
-  expect(captured).toEqual({ ruleId, selector })
-  expect(findRuleDetailFocus(destination, captured, ruleId)).toBe(counterpart)
+  const focus = captureRuleDetailFocus(detail, zoomIn, ruleId)
+  expect(findRuleDetailFocus(detail, focus, ruleId)).toBe(zoomIn)
+  expect(detail.querySelector).not.toHaveBeenCalled()
+  expect(findRuleDetailFocus(detail, focus, 'different-rule')).toBeUndefined()
+  expect(captureRuleDetailFocus(detail, new Control() as unknown as HTMLElement, ruleId)).toBeUndefined()
 })
 
-it('uses the selected tab when the sheet control is gone and ignores focus outside the detail', () => {
-  const source = { contains: vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true) } as unknown as HTMLElement
-  const focused = { closest: () => null, getAttribute: () => null } as unknown as Element
-  const selectedTab = { matches: vi.fn().mockReturnValue(false) }
-  const destination = {
-    querySelector: vi.fn(selector => selector === '[data-rule-detail-tabs] button[aria-pressed="true"]' ? selectedTab : null),
+it.each(['removed', 'disabled'])('falls back to the selected tab when the focused control is %s', (state) => {
+  vi.stubGlobal('HTMLElement', Control)
+  const control = new Control()
+  const element = control as unknown as HTMLElement
+  const selectedTab = new Control()
+  const detail = {
+    contains: vi.fn().mockReturnValue(true),
+    querySelector: vi.fn().mockReturnValue(selectedTab),
   } as unknown as HTMLElement
 
-  expect(captureRuleDetailFocus(source, focused, ruleId)).toBeUndefined()
-  const captured = captureRuleDetailFocus(source, focused, ruleId)
-  expect(captured).toEqual({ ruleId, selector: '[data-rule-detail-tabs] button[aria-pressed="true"]' })
-  expect(findRuleDetailFocus(destination, captured, ruleId)).toBe(selectedTab)
-  expect(findRuleDetailFocus(destination, captured, 'different-rule')).toBeUndefined()
+  const focus = captureRuleDetailFocus(detail, element, ruleId)
+  vi.mocked(detail.contains).mockReturnValue(state !== 'removed')
+  control.matches.mockImplementation(selector => state === 'disabled' && selector === ':disabled')
+  expect(findRuleDetailFocus(detail, focus, ruleId)).toBe(selectedTab)
+  expect(detail.querySelector).toHaveBeenCalledWith('[data-rule-detail-tabs] button[aria-pressed="true"]')
 })

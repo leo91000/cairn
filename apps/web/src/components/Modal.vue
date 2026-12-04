@@ -7,6 +7,7 @@ import {
   onMounted,
   ref,
   useId,
+  watch,
 } from 'vue'
 import { state } from '../api'
 import { X } from '../icons'
@@ -17,7 +18,7 @@ import Icon from './Icon.vue'
 // `drawer` opens a panel along the right edge, and a bottom sheet on phones like `sheet`.
 // `headless` names the dialog without a title bar; the content draws its own heading.
 // `workbench` fills most of the viewport for editors with their own layout, and all of it on phones.
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   title: string
   wide?: boolean
   workbench?: boolean
@@ -26,13 +27,14 @@ const props = defineProps<{
   headless?: boolean
   initialFocus?: () => HTMLElement | null | undefined
   returnFocus?: DialogReturnFocus
-}>()
+  open?: boolean
+}>(), { open: true })
 const emit = defineEmits<{ close: [] }>()
 const dialog = ref<HTMLDialogElement>()
 const titleId = useId()
-const previous = document.activeElement as HTMLElement | null
-onMounted(async () => {
-  await nextTick()
+let previous = document.activeElement as HTMLElement | null
+
+function show() {
   // Give the native dialog its focus target before opening it.
   const target = props.initialFocus?.()
   const setAutofocus = target && !target.hasAttribute('autofocus')
@@ -41,11 +43,30 @@ onMounted(async () => {
   dialog.value?.showModal()
   if (setAutofocus)
     target.removeAttribute('autofocus')
-})
-onBeforeUnmount(() => {
+}
+
+function close() {
+  if (!dialog.value?.open)
+    return
   dialog.value?.close()
   restoreDialogOpener(previous, props.returnFocus)
+}
+
+onMounted(async () => {
+  await nextTick()
+  if (props.open && !dialog.value?.open)
+    show()
 })
+watch(() => props.open, (open) => {
+  if (!open) {
+    close()
+  }
+  else if (!dialog.value?.open) {
+    previous = document.activeElement as HTMLElement | null
+    show()
+  }
+}, { flush: 'post' })
+onBeforeUnmount(close)
 </script>
 
 <template>

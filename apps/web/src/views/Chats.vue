@@ -736,10 +736,20 @@ watch([() => state.usableAgents, agents], ([usable]) => {
 
   agentId.value = agent
   // The initial agent can be a placeholder while a member's access is loading.
-  if (waitingForDraftAgent && agent && !draftEdited && !attachments.value.length) {
+  if (waitingForDraftAgent && agent) {
     if (!projects.value.some(project => project.value === projectId.value))
       projectId.value = ''
-    loadDraft()
+
+    const editedDraft = draftEdited && (draft.value || planning.value)
+    if (!editedDraft && !attachments.value.length) {
+      loadDraft()
+    }
+    else {
+      const previousKey = draftKey
+      draftKey = workspaceDraftKey(draftScope.installationId, selectedChatId.value, agent, projectId.value)
+      if (editedDraft)
+        persistDraft(draftKey, draft.value, String(planning.value), { previousKey })
+    }
   }
 
   if (agent)

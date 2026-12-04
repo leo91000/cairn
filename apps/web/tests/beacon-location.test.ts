@@ -503,6 +503,43 @@ it('clears the same Account draft after its conversation slug resolves to a UUID
   expect(storage.size).toBe(0)
 })
 
+it.each([
+  { quotaFull: false, text: 'Plan before access loads' },
+  { quotaFull: true, text: 'Plan before access loads' },
+  { quotaFull: true, text: '' },
+])('migrates a provisional Plan draft to the authorized agent ($quotaFull, $text)', async ({ quotaFull, text }) => {
+  const scope = { accountId: 'member', installationId: 'installation' }
+  const storage = useLocalStorage()
+  const session = new Map<string, string>()
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => session.get(key) ?? null,
+    setItem(key: string, value: string) {
+      if (quotaFull)
+        throw new DOMException('Storage full', 'QuotaExceededError')
+      session.set(key, value)
+    },
+    removeItem: (key: string) => session.delete(key),
+  })
+  vi.resetModules()
+  const leaving = await import('../src/workspace-drafts')
+  const provisional = leaving.workspaceDraftKey(scope.installationId, undefined, 'main', '')
+  const authorized = leaving.workspaceDraftKey(scope.installationId, undefined, 'research', '')
+  session.set(provisional, 'Stale Main draft')
+  session.set(`${provisional}:plan`, 'false')
+
+  leaving.saveWorkspaceDraft(provisional, text, 'true', { scope })
+  leaving.saveWorkspaceDraft(authorized, text, 'true', { scope, previousKey: provisional })
+  const id = leaving.stashAccountDrafts(scope.accountId, scope.installationId)
+  expect(!!id).toBe(quotaFull)
+
+  vi.resetModules()
+  const returning = await import('../src/workspace-drafts')
+  returning.restoreAccountDrafts(id, scope.accountId, scope.installationId)
+  expect(returning.readWorkspaceDraft(provisional)).toEqual({ text: null, plan: null })
+  expect(returning.readWorkspaceDraft(authorized)).toMatchObject({ text, plan: 'true' })
+  expect(storage.size).toBe(quotaFull ? 1 : 0)
+})
+
 it('removes expired account drafts and keeps in-memory edits when both stores are full', async () => {
   fullSessionStorage()
   const storage = useLocalStorage()

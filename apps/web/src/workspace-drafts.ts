@@ -102,7 +102,7 @@ export function saveWorkspaceDraft(
     catch {}
   }
 
-  // A slug can resolve to its UUID after the composer has already accepted input.
+  // Keep the previous draft until the resolved key has a durable copy.
   if (previousKey && (saved || backedUp)) {
     try {
       sessionStorage.removeItem(previousKey)

@@ -10,6 +10,7 @@ import {
   onBeforeUnmount,
   onMounted,
   ref,
+  useId,
   useTemplateRef,
   watch,
 } from 'vue'
@@ -51,10 +52,15 @@ const tab = ref<'flow' | 'history' | 'versions'>('flow')
 const versions = ref<HookRuleVersion[] | null>(null)
 const versionsError = ref('')
 const expandedVersions = ref<number[]>([])
+const deleting = ref(false)
 const inlineDetail = useTemplateRef<HTMLElement>('inlineDetail')
 const sheetDetail = useTemplateRef<HTMLElement>('sheetDetail')
+const detail = useTemplateRef<HTMLElement>('detail')
+const sheetDetailId = useId()
+const sheetTarget = `#${CSS.escape(sheetDetailId)}`
 const autoSheetId = ref<string | null>(null)
 let sheetFocus: RuleDetailFocus | undefined
+let detailScrollTop = 0
 let timer: ReturnType<typeof setInterval>
 let disposed = false
 let listRequest = 0
@@ -97,34 +103,50 @@ const chosenId = computed(() => typeof route.query.rule === 'string' ? route.que
 const legacyMission = computed(() => typeof route.query.mission === 'string' ? route.query.mission : null)
 const selectedId = computed(() => chosenId.value ?? (!legacyMission.value ? visible.value[0]?.id : undefined))
 const shownId = computed(() => wide.value || chosenId.value || autoSheetId.value === selectedId.value ? selectedId.value : undefined)
+// Keep the same detail while the narrow layout shows only the list.
+const detailId = computed<string | undefined>(previous => shownId.value ?? (previous === selectedId.value ? previous : undefined))
+// Let an open confirmation keep the top layer when a sheet would open below it.
+const sheetOpen = computed<boolean>(previous => !wide.value && !!shownRule.value && shownRule.value.id === shownId.value && (!deleting.value || previous === true))
 const summary = computed(() => {
   const active = scoped.value.filter(rule => !rule.blocks.length).length
   return `${active} active · ${scoped.value.length - active} stopped`
 })
 const agentName = (id: string) => state.agents.find(agent => agent.id === id)?.name ?? catalog.value?.agents.find(agent => agent.agentId === id)?.name ?? 'Agent'
+const detailScroller = () => wide.value ? inlineDetail.value : sheetDetail.value?.parentElement
 
 async function onWide() {
   const next = wideQuery.matches
   if (next === wide.value)
     return
 
-  const detail = wide.value ? inlineDetail.value : sheetDetail.value
-  const focus = captureRuleDetailFocus(detail, document.activeElement, shownRule.value?.id)
+  const ruleId = shownRule.value?.id
+  const focus = captureRuleDetailFocus(detail.value, document.activeElement, ruleId)
+  const previousScroller = detailScroller()
+  if (previousScroller?.getClientRects().length)
+    detailScrollTop = previousScroller.scrollTop
   sheetFocus = next ? undefined : focus
-  autoSheetId.value = !next && !chosenId.value ? focus?.ruleId ?? null : null
+  if (!next && !sheetFocus && deleting.value) {
+    const opener = detail.value?.querySelector('[data-rule-delete]') ?? null
+    sheetFocus = captureRuleDetailFocus(detail.value, opener, ruleId)
+  }
+
+  autoSheetId.value = !next && !chosenId.value ? sheetFocus?.ruleId ?? null : null
   wide.value = next
 
-  if (next && focus) {
-    await nextTick()
-    if (wide.value)
-      focusAndReveal(findRuleDetailFocus(inlineDetail.value, focus, shownRule.value?.id))
-  }
+  await nextTick()
+  if (wide.value !== next || shownRule.value?.id !== ruleId)
+    return
+
+  const scroller = detailScroller()
+  if (scroller)
+    scroller.scrollTop = detailScrollTop
+  focusAndReveal(findRuleDetailFocus(detail.value, focus, ruleId))
 }
 
 function initialSheetFocus() {
   const focus = sheetFocus
   sheetFocus = undefined
-  return findRuleDetailFocus(sheetDetail.value, focus, shownRule.value?.id)
+  return findRuleDetailFocus(detail.value, focus, shownRule.value?.id)
 }
 
 async function load() {
@@ -151,8 +173,8 @@ async function load() {
 async function loadShown() {
   const request = ++detailRequest
   const scope = listScope.value
-  const id = shownId.value
-  const current = () => !disposed && request === detailRequest && scope === listScope.value && shownId.value === id
+  const id = detailId.value
+  const current = () => !disposed && request === detailRequest && scope === listScope.value && detailId.value === id
   if (!id) {
     shownRule.value = null
     return
@@ -188,7 +210,7 @@ async function changed(rule: HookRule | null) {
   listRequest++
   detailRequest++
   if (!rule) {
-    rules.value = rules.value.filter(entry => entry.id !== shownId.value)
+    rules.value = rules.value.filter(entry => entry.id !== detailId.value)
     shownRule.value = null
     closeSheet()
   }
@@ -223,16 +245,18 @@ watch(listScope, () => {
 watch([selectedId, listScope], () => {
   tab.value = 'flow'
   expandedVersions.value = []
+  deleting.value = false
   autoSheetId.value = null
+  detailScrollTop = 0
+  sheetFocus = undefined
 }, { immediate: true })
 
-watch([shownId, listScope], () => {
+watch([detailId, listScope], () => {
   shownRule.value = null
   void loadShown()
 }, { immediate: true })
 
-// Both detail layouts need the same version controls as soon as they mount.
-watch([shownId, tab, listScope], async ([id, section], _previous, onCleanup) => {
+watch([detailId, tab, listScope], async ([id, section], _previous, onCleanup) => {
   versions.value = null
   versionsError.value = ''
   if (!id || section !== 'versions')
@@ -306,7 +330,8 @@ onMounted(() => {
   timer = setInterval(() => {
     if (!document.hidden) {
       void load()
-      void loadShown()
+      if (shownId.value)
+        void loadShown()
     }
   }, 10000)
 })
@@ -328,6 +353,16 @@ onBeforeUnmount(() => {
   <UiAlert v-if="legacyLinkError || error">
     {{ legacyLinkError || error }}
   </UiAlert>
+  <Modal
+    :open="sheetOpen"
+    :title="shownRule?.definition.name ?? 'Selected rule'"
+    :initial-focus="initialSheetFocus"
+    sheet
+    headless
+    @close="closeSheet"
+  >
+    <div :id="sheetDetailId" ref="sheetDetail" />
+  </Modal>
   <div class="rules flex min-h-0 flex-1">
     <section
       class="flex min-h-0 shrink-0 flex-col"
@@ -432,49 +467,30 @@ onBeforeUnmount(() => {
       </ul>
     </section>
     <section
-      v-if="wide"
+      v-show="wide"
       ref="inlineDetail"
       class="min-h-0 min-w-0 flex-1 overflow-y-auto border-l border-line pl-6 [scrollbar-width:thin]"
       aria-label="Selected rule"
     >
-      <RuleDetail
-        v-if="shownRule"
-        :key="shownRule.id"
-        v-model:tab="tab"
-        v-model:expanded-versions="expandedVersions"
-        class="max-w-200"
-        :rule="shownRule"
-        :versions="versions"
-        :versions-error="versionsError"
-        :catalog="catalog"
-        :creator-name="creatorName(shownRule.creatorAccountId)"
-        @changed="changed"
-      />
-      <Empty v-else-if="!loading && !legacyMission" title="Your rules, in one place" description="Create a rule to answer events from your plugins." />
+      <Teleport :to="sheetTarget" :disabled="wide">
+        <div v-if="shownRule" ref="detail" :class="wide ? 'max-w-200' : 'px-5 pt-5 pb-6'">
+          <RuleDetail
+            :key="shownRule.id"
+            v-model:tab="tab"
+            v-model:expanded-versions="expandedVersions"
+            v-model:deleting="deleting"
+            :rule="shownRule"
+            :versions="versions"
+            :versions-error="versionsError"
+            :catalog="catalog"
+            :creator-name="creatorName(shownRule.creatorAccountId)"
+            :sheet="!wide"
+            @changed="changed"
+            @close="closeSheet"
+          />
+        </div>
+      </Teleport>
+      <Empty v-if="!shownRule && !loading && !legacyMission" title="Your rules, in one place" description="Create a rule to answer events from your plugins." />
     </section>
   </div>
-  <Modal
-    v-if="!wide && shownRule && shownRule.id === shownId"
-    :title="shownRule.definition.name"
-    :initial-focus="initialSheetFocus"
-    sheet
-    headless
-    @close="closeSheet"
-  >
-    <div ref="sheetDetail" class="px-5 pt-5 pb-6">
-      <RuleDetail
-        :key="shownRule.id"
-        v-model:tab="tab"
-        v-model:expanded-versions="expandedVersions"
-        :rule="shownRule"
-        :versions="versions"
-        :versions-error="versionsError"
-        :catalog="catalog"
-        :creator-name="creatorName(shownRule.creatorAccountId)"
-        sheet
-        @changed="changed"
-        @close="closeSheet"
-      />
-    </div>
-  </Modal>
 </template>

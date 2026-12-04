@@ -7,6 +7,7 @@ import { connect } from 'node:net'
 import { join } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
+import { expectProvisionalDraftSurvivesAccount, fillSessionStorage } from './account-draft-journey'
 import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
 import { signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
@@ -23,11 +24,17 @@ test('Back to Cairn recovers the first quota-limited draft after ten more Accoun
   await runInstallationSubdomainJourney(page, browser, testInfo, 'concurrent-drafts')
 })
 
+for (const storage of ['session', 'quota'] as const) {
+  test(`subdomain Account returns a member's provisional Plan draft (${storage})`, async ({ page, browser }, testInfo) => {
+    await runInstallationSubdomainJourney(page, browser, testInfo, `provisional-${storage}`)
+  })
+}
+
 async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'plan-draft' | 'concurrent-drafts',
+  scenario: 'account-access' | 'plan-draft' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -199,31 +206,12 @@ async function runInstallationSubdomainJourney(
       }
     }
 
-    async function fillSessionStorage(tab = page) {
-      await tab.evaluate(() => {
-        let length = 0
-        for (let step = 1024 * 1024; step >= 1; step /= 2) {
-          while (true) {
-            try {
-              sessionStorage.setItem('test-quota-padding', 'x'.repeat(length + step))
-              length += step
-            }
-            catch (error) {
-              if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError')
-                throw error
-              break
-            }
-          }
-        }
-      })
-    }
-
     if (scenario === 'concurrent-drafts') {
       const workspace = `${hostedOrigin}/chats`
       const text = 'Keep the first unfinished draft'
       await page.goto(workspace)
       await expect(composer).toBeVisible()
-      await fillSessionStorage()
+      await fillSessionStorage(page)
       await composer.fill(text)
       expect(await page.evaluate(draft => Object.values(sessionStorage).includes(draft), text)).toBe(false)
       const firstId = await openAccountWithDraft(text, workspace)
@@ -250,7 +238,7 @@ async function runInstallationSubdomainJourney(
       return
     }
 
-    if (scenario === 'plan-draft') {
+    if (scenario === 'plan-draft' || scenario === 'provisional-session' || scenario === 'provisional-quota') {
       const workspace = `${hostedOrigin}/chats`
       const planToggle = page.getByRole('button', { name: 'Plan first', exact: true })
       const status = await page.evaluate(async ({ id, headers }) => {
@@ -263,13 +251,66 @@ async function runInstallationSubdomainJourney(
         })).status
       }, { id: installation.id, headers: csrf })
       expect(status).toBe(200)
+      if (scenario !== 'plan-draft') {
+        const agent = fixture.seed.agent({ name: 'Research agent' })
+        const email = 'subdomain-draft-member@example.test'
+        const apiRoot = `/api/installations/${installation.id}`
+        const ownerWrite = (path: string, method: 'POST' | 'PUT', body: Record<string, string>) => page.evaluate(async ({
+          url,
+          method,
+          body,
+          csrf,
+        }) => {
+          const response = await fetch(url, {
+            method,
+            headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+            body: JSON.stringify(body),
+          })
+          return response.ok
+        }, {
+          url: `${apiRoot}${path}`,
+          method,
+          body,
+          csrf: session.csrf,
+        })
+        expect(await ownerWrite('/sharing/invitations', 'POST', { email })).toBe(true)
+        const member = await browser.newContext({
+          viewport: { width: 1440, height: 900 },
+          serviceWorkers: 'block',
+          ...(browserName === 'webkit' ? { proxy: { server: `http://127.0.0.1:${frontPort}` } } : {}),
+        })
+        try {
+          const tab = await member.newPage()
+          await tab.goto(origin)
+          await tab.getByLabel('Email address', { exact: true }).fill(email)
+          const previousMessages = fixture.messages.length
+          await tab.getByRole('button', { name: 'Send code', exact: true }).click()
+          await expect.poll(() => fixture.messages.length).toBeGreaterThan(previousMessages)
+          await tab.getByLabel('Email code', { exact: true }).fill(fixture.messages.at(-1)!.match(/\b\d{8}\b/)![0])
+          await tab.getByRole('button', { name: 'Sign in', exact: true }).click()
+          await tab.getByRole('button', { name: 'Accept invitation', exact: true }).click()
+          await expect(tab).toHaveURL(url => url.origin === hostedOrigin)
+          const memberSession = await tab.evaluate(() => fetch('/api/account/session').then(response => response.json()))
+          const accountId = memberSession.account.id
+          expect(await ownerWrite(`/api/agents/${agent.id}/accounts/${accountId}`, 'PUT', { agentId: agent.id, accountId })).toBe(true)
+          const usable = await tab.evaluate(path => fetch(path).then(response => response.json()), `${apiRoot}/api/usable-agents`)
+          expect(usable).toEqual({ agentIds: [agent.id] })
+          await expectProvisionalDraftSurvivesAccount(tab, workspace, agent.name, scenario === 'provisional-quota')
+        }
+        finally {
+          await member.close()
+        }
+
+        return
+      }
+
       await page.goto(workspace)
       await expect(planToggle).toBeEnabled()
       await page.evaluate((id) => {
         for (const key of Object.keys(sessionStorage).filter(key => key.startsWith(`cairn-chat-draft:${id}:new:`)))
           sessionStorage.removeItem(key)
       }, installation.id)
-      await fillSessionStorage()
+      await fillSessionStorage(page)
 
       await expect(composer).toHaveValue('')
       await planToggle.click()
@@ -400,7 +441,7 @@ async function runInstallationSubdomainJourney(
     await test.step('browser Back after six minutes and an immediate reload preserve a quota-limited draft', async () => {
       const privateDraft = 'The private rehearsal begins at the harbor'
       const workspace = `${hostedOrigin}/chats`
-      await fillSessionStorage()
+      await fillSessionStorage(page)
       await page.evaluate(() => document.documentElement.dataset.beforeAccount = 'true')
       await composer.fill(privateDraft)
       expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), privateDraft)).toBe(false)

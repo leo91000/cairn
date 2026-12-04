@@ -42,6 +42,64 @@ for (const selection of ['manual', 'automatic'] as const) {
     }
   })
 
+  test(`the ${selection} rule selection keeps an expanded version's zoom and graph focus across layouts`, async ({ page, workspace }) => {
+    await page.setViewportSize({ width: 1181, height: 900 })
+    const fixture = await rulesFixture(workspace)
+    const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
+    const url = workspacePath(selection === 'manual' ? `/rules?rule=${rule.id}` : '/rules')
+    await page.goto(url)
+    await signIn(page)
+
+    const inline = page.getByRole('region', { name: 'Selected rule', exact: true })
+    const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
+    const version = (detail: typeof inline) => detail.getByRole('region', { name: 'Versions', exact: true }).locator(':scope > article')
+    const zoomLabel = (detail: typeof inline) => version(detail).getByText(/^\d+%$/)
+    const zoomIn = (detail: typeof inline) => version(detail).getByRole('button', { name: 'Zoom in', exact: true })
+
+    await inline.getByRole('button', { name: 'Versions', exact: true }).press('Enter')
+    await version(inline).getByText('View this version’s flow', { exact: true }).press('Enter')
+    const initialZoom = (await zoomLabel(inline).textContent())!
+    await zoomIn(inline).press('Enter')
+    await zoomIn(inline).press('Enter')
+    await expect(zoomLabel(inline)).not.toHaveText(initialZoom)
+    const zoom = (await zoomLabel(inline).textContent())!
+    await expect(zoomIn(inline)).toBeFocused()
+
+    for (const [width, detail] of [[1180, sheet], [1181, inline]] as const) {
+      await page.setViewportSize({ width, height: 900 })
+      await expect(zoomLabel(detail)).toHaveText(zoom)
+      await expect(zoomIn(detail)).toBeFocused()
+      await expect(page).toHaveURL(url)
+    }
+  })
+
+  test(`the ${selection} rule selection keeps an open confirmation focused across layouts`, async ({ page, workspace }) => {
+    await page.setViewportSize({ width: 1181, height: 900 })
+    const fixture = await rulesFixture(workspace)
+    const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
+    await page.goto(workspacePath(selection === 'manual' ? `/rules?rule=${rule.id}` : '/rules'))
+    await signIn(page)
+
+    const pane = page.locator('section[aria-label="Selected rule"]')
+    const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
+    const confirmation = page.getByRole('dialog', { name: 'Delete this rule?', exact: true })
+    const cancel = confirmation.getByRole('button', { name: 'Keep the rule', exact: true })
+    await pane.getByRole('button', { name: 'Delete', exact: true }).press('Enter')
+    await cancel.focus()
+
+    for (const width of [1180, 1181, 1180]) {
+      await page.setViewportSize({ width, height: 900 })
+      if (width === 1181)
+        await expect(pane).toBeVisible()
+      else
+        await expect(pane).toBeHidden()
+      await expect(cancel).toBeFocused()
+    }
+
+    await cancel.press('Enter')
+    await expect(sheet.getByRole('button', { name: 'Delete', exact: true })).toBeFocused()
+  })
+
   test(`the ${selection} rule selection keeps keyboard focus across both detail layouts`, async ({ page, workspace }) => {
     await page.setViewportSize({ width: 1440, height: 900 })
     const fixture = await rulesFixture(workspace)
