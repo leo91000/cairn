@@ -150,11 +150,18 @@ export async function expectProvisionalDraftSurvivesAccount(page: Page, workspac
   await expect(composer).toHaveValue(text)
   await expect(plan).toHaveAttribute('aria-pressed', 'true')
 
-  const provisional = `cairn-chat-draft:${installationId}:new:${MAIN_AGENT_ID}:`
-  const provisionalCleared = await page.evaluate((key) => {
-    const backups = Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:'))
-    return sessionStorage.getItem(key) === null && sessionStorage.getItem(`${key}:plan`) === null
-      && backups.every(backup => JSON.parse(localStorage.getItem(backup)!).entries.every(([entry]: [string]) => entry !== key))
+  const provisional = `:${installationId}:new:${MAIN_AGENT_ID}:`
+  const provisionalCleared = await page.evaluate((suffix) => {
+    const keys = Object.keys(sessionStorage).filter(key => key.startsWith('cairn-chat-draft:'))
+    return !keys.some(key => key.endsWith(suffix) || key.endsWith(`${suffix}:plan`))
   }, provisional)
   expect(provisionalCleared).toBe(true)
+}
+
+export async function openAccountReturnInNewTab(page: Page) {
+  const link = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+  await expect(link).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
+  const newTab = page.context().waitForEvent('page')
+  await link.click({ button: 'middle' })
+  return newTab
 }

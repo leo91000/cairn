@@ -33,6 +33,7 @@ import {
   clearStoredWorkspacePath,
   consumeWorkspaceReturnPath,
   isWorkspaceKeyboardReturn,
+  rememberWorkingDraft,
   rememberWorkspacePath,
   storedWorkspacePath,
   workspaceKeyboardReturnParam,
@@ -102,6 +103,12 @@ import {
 import { modifier, typingTarget } from './shortcuts'
 import { filOf, filSections, filViews } from './signal'
 import { activateNewConversation, workspaceActionsKey } from './workspace-actions'
+import {
+  accountDraftReturnParam,
+  activeWorkingDraftId,
+  restoreAccountDrafts,
+  validAccountDraftReturn,
+} from './workspace-drafts'
 
 useAgentPortraits()
 const router = useRouter()
@@ -196,6 +203,17 @@ void router.isReady().then(async () => {
 })
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
 const backToWorkspaceUrl = computed(() => installation?.current.value?.returnTo)
+const inlineAccountDraft = computed(() => route.path === '/settings/account' ? route.query[accountDraftReturnParam] : undefined)
+const workspaceLink = computed(() => {
+  const target = router.resolve(workspacePath.value).href
+  const draftReturn = inlineAccountDraft.value
+  if (!validAccountDraftReturn(draftReturn))
+    return target
+
+  const url = new URL(target, window.location.origin)
+  url.searchParams.set(accountDraftReturnParam, draftReturn)
+  return url.href
+})
 const sidebarBackLink = ref<HTMLAnchorElement>()
 const workspaceReturnFromKeyboard = ref(false)
 const pendingFilReturn = shallowRef<{ path: string, fallback: Element }>()
@@ -257,6 +275,12 @@ function returnToWorkspace(event: MouseEvent, navigate: (event: MouseEvent) => P
   }
 
   if (plainLinkActivation(event)) {
+    const snapshot = inlineAccountDraft.value
+    if (validAccountDraftReturn(snapshot)) {
+      restoreAccountDrafts(snapshot, activeWorkingDraftId(), { accountId: state.accountId, installationId: state.installationId })
+      rememberWorkingDraft(activeWorkingDraftId())
+    }
+
     workspaceReturnFromKeyboard.value = event.detail === 0
     if (!workspaceReturnFromKeyboard.value) {
       filFocusedControl.value = null
@@ -1029,13 +1053,13 @@ function submitSnooze() {
         </a>
         <RouterLink
           v-else
-          v-slot="{ href, navigate }"
+          v-slot="{ navigate }"
           :to="workspacePath"
           custom
         >
           <a
             ref="sidebarBackLink"
-            :href="href"
+            :href="workspaceLink"
             data-responsive-nav="back-to-cairn"
             class="mx-2.5 mt-3.5 flex h-9 items-center gap-2 rounded-lg px-2 text-[13.5px] font-semibold text-muted hover:bg-hover hover:text-ink"
             :class="{ 'pointer-events-none opacity-50': navigationDisabled }"

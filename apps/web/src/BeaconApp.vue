@@ -30,7 +30,9 @@ import {
   installationSubdomains,
   installationUrl,
   markWorkspaceKeyboardReturn,
+  rememberAccountDraftReturn,
   rememberPreference,
+  rememberWorkingDraft,
   sanitizeWorkspaceReturnUrl,
   sharedPreference,
   workspaceReturn,
@@ -70,10 +72,16 @@ import {
 import { installationKey } from './installation-context'
 import { focusAfterAsyncAction } from './navigation-focus'
 import Authorize from './views/Authorize.vue'
-import { accountDraftReturnParam, clearPendingWorkspaceDrafts, restoreAccountDrafts } from './workspace-drafts'
+import {
+  accountDraftReturnParam,
+  activeWorkingDraftId,
+  clearPendingWorkspaceDrafts,
+  restoreAccountDrafts,
+} from './workspace-drafts'
 
 const props = defineProps<{ accountDraftReturn?: string }>()
 let pendingAccountDraftReturn = props.accountDraftReturn
+let restoredDraftScope = ''
 const PrivacyPolicy = defineAsyncComponent(() => import('./views/PrivacyPolicy.vue'))
 const PluginOAuthCallback = defineAsyncComponent(() => import('./views/PluginOAuthCallback.vue'))
 const PerformanceSettings = defineAsyncComponent(() => import('./components/PerformanceSettings.vue'))
@@ -180,6 +188,7 @@ watch(session, (value) => {
   state.ready = ready.value
   if (!value?.authenticated || (previousAccount && state.accountId !== previousAccount) || (previousInstallation && state.installationId !== previousInstallation)) {
     clearPendingWorkspaceDrafts()
+    restoredDraftScope = ''
     resetFilView()
   }
 
@@ -234,9 +243,17 @@ watch(session, (value) => {
   state.installationRole = installation.value?.role || 'owner'
 
   if (installation.value) {
-    if (state.accountId) {
-      restoreAccountDrafts(pendingAccountDraftReturn, state.accountId, installation.value.id)
-      pendingAccountDraftReturn = undefined
+    const scope = { accountId: state.accountId, installationId: installation.value.id }
+    const scopeId = JSON.stringify(scope)
+    if (scope.accountId && restoredDraftScope !== scopeId) {
+      const restored = restoreAccountDrafts(pendingAccountDraftReturn, window.history.state?.cairnWorkingDraftId, scope)
+      if (restored) {
+        pendingAccountDraftReturn = undefined
+        rememberAccountDraftReturn()
+        rememberWorkingDraft(activeWorkingDraftId())
+      }
+
+      restoredDraftScope = scopeId
     }
 
     try {
@@ -939,7 +956,10 @@ onMounted(async () => {
     <p v-if="navigationPending" role="status" class="px-6 py-4 text-muted">
       Opening installation…
     </p>
-    <App v-if="!navigationPending && ((!installation.updateRequired && !state.protocolError) || router.currentRoute.value.path.startsWith('/settings'))">
+    <App
+      v-if="!navigationPending && ((!installation.updateRequired && !state.protocolError) || router.currentRoute.value.path.startsWith('/settings'))"
+      :key="`${state.accountId}:${installation.id}`"
+    >
       <template #settings-account>
         <UiButton
           v-if="installationSubdomains && centralAccount"

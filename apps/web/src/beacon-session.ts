@@ -1,4 +1,5 @@
 import type { SelectOption } from './select'
+import { beaconAccountFetch } from './beacon-account-fetch'
 import { beaconOrigin } from './beacon-location'
 import { clientPerformance } from './client-performance'
 
@@ -52,7 +53,7 @@ export function buildInstallationOptions(installations: BeaconInstallation[]): S
 }
 
 async function accountRequestOnce(route: string, csrf: string, body: unknown, scope: ReturnType<typeof clientPerformance.capture>) {
-  const response = await fetch(`/api/account/${route}`, {
+  const response = await beaconAccountFetch(`/api/account/${route}`, {
     method: body === undefined ? 'GET' : 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },

@@ -259,11 +259,12 @@ export function accountWorkspaceDestination(
   const destination = workspaceReturn(workspace, installations)
     ?? workspaceReturn(returnTo, installations)
     ?? (installation?.slug ? installationUrl(installation.slug) : undefined)
-  if (!destination || !installationSubdomains || !installation?.slug || !validAccountDraftReturn(draftReturn))
+  if (!destination || !installation?.slug || !validAccountDraftReturn(draftReturn))
     return destination
 
   const target = new URL(destination)
-  if (target.origin === new URL(installationUrl(installation.slug)).origin)
+  const home = new URL(installationUrl(installation.slug))
+  if (target.origin === home.origin && target.pathname.startsWith(home.pathname))
     target.searchParams.set(accountDraftReturnParam, draftReturn)
   return target.href
 }
@@ -271,6 +272,10 @@ export function accountWorkspaceDestination(
 export function captureAccountDraftReturn() {
   const url = new URL(window.location.href)
   if (!installationHost && (installationSubdomains || !/^\/installations\/[\w-]+(?:\/|$)/.test(url.pathname)))
+    return
+
+  // The Account route carries the snapshot for the outgoing link.
+  if (url.pathname.endsWith('/settings/account'))
     return
 
   const urlId = url.searchParams.get(accountDraftReturnParam)
@@ -285,7 +290,7 @@ export function captureAccountDraftReturn() {
   return id
 }
 
-export function rememberAccountDraftReturn(id: string) {
+export function rememberAccountDraftReturn(id?: string) {
   try {
     if (window.history.state?.cairnDraftReturnId !== id)
       window.history.replaceState({ ...window.history.state, cairnDraftReturnId: id }, '')
@@ -308,4 +313,12 @@ export function rememberPreference(name: string, value: string) {
   const root = new URL(beaconOrigin)
   const secure = root.protocol === 'https:' ? '; Secure' : ''
   document.cookie = `${encodeURIComponent(name)}=${encodeURIComponent(value)}; Domain=${root.hostname}; Path=/; SameSite=Lax; Max-Age=31536000${secure}`
+}
+
+export function rememberWorkingDraft(id: string | undefined) {
+  try {
+    if (window.history.state?.cairnWorkingDraftId !== id)
+      window.history.replaceState({ ...window.history.state, cairnWorkingDraftId: id }, '')
+  }
+  catch {}
 }

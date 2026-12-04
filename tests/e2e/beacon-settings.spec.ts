@@ -1,5 +1,12 @@
+import type { Page, Request } from '@playwright/test'
+import type { Workspace } from './fixtures'
 import { renderedOutlineContrast, renderedPlaceholderContrast, renderedTextContrast } from '../fixtures/text-contrast'
-import { expectNewerProvisionalDraftSurvives, expectProvisionalDraftSurvivesAccount, fillSessionStorage } from './account-draft-journey'
+import {
+  expectNewerProvisionalDraftSurvives,
+  expectProvisionalDraftSurvivesAccount,
+  fillSessionStorage,
+  openAccountReturnInNewTab,
+} from './account-draft-journey'
 import {
   expect,
   expectSingleScroll,
@@ -10,7 +17,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { openSettings, sidebar } from './navigation'
+import { openSettings, sidebar, signOutFromMenu } from './navigation'
 
 for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-quota', 'newer-draft'] as const) {
   const provisional = scenario.startsWith('provisional-')
@@ -35,25 +42,7 @@ for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-q
       if (memberContext) {
         const agent = workspace.service.agent({ name: 'Research agent' })
         permittedAgent = agent.id
-        const owner = await (await page.request.get(`${workspace.url}/api/account/session`)).json()
-        const email = `draft-member-${crypto.randomUUID()}@example.test`
-        const invitation = await page.request.post(`${workspace.url}/api/installations/${workspace.installationId}/sharing/invitations`, {
-          headers: { 'origin': workspace.url, 'x-csrf-token': owner.csrf },
-          data: { email },
-        })
-        expect(invitation.ok()).toBe(true)
-        await tab.goto(workspace.url)
-        await tab.getByLabel('Email address', { exact: true }).fill(email)
-        await tab.getByRole('button', { name: 'Send code', exact: true }).click()
-        await expect.poll(() => workspace.emailProof().code).not.toBe('')
-        await tab.getByLabel('Email code', { exact: true }).fill(workspace.emailProof().code)
-        await tab.getByRole('button', { name: 'Sign in', exact: true }).click()
-        await tab.getByRole('button', { name: 'Accept invitation', exact: true }).click()
-        await expect(tab).toHaveURL(new URL(workspacePath('/'), workspace.url).href)
-        await expect(tab.getByRole('status', { name: 'Installation availability', exact: true })).toBeVisible()
-        const session = await (await tab.request.get(`${workspace.url}/api/account/session`)).json()
-        const accountId = session.account.id
-        await workspace.api(`/api/agents/${agent.id}/accounts/${accountId}`, 'PUT', { agentId: agent.id, accountId })
+        await inviteDraftMember(page, tab, workspace, agent.id, `draft-member-${crypto.randomUUID()}@example.test`)
         const usable = await tab.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/usable-agents`)
         expect(await usable.json()).toEqual({ agentIds: [agent.id] })
         if (scenario === 'newer-draft') {
@@ -1018,4 +1007,126 @@ test('resizing bare settings across 640 px keeps the account panel mounted', asy
   await page.keyboard.press('Enter')
   await expect(page).toHaveURL(workspacePath('/'))
   await expect(page.getByRole('heading', { name: 'Pick up where your agents are.', exact: true, level: 1 })).toBeFocused()
+})
+
+isolatedWorkspaceTest('middle-clicking Back to Cairn recovers a quota-limited path-based draft and Plan', async ({ page, workspace }) => {
+  const settings = await workspace.api('/api/settings/chat-plan')
+  await workspace.api('/api/settings/chat-plan', 'PUT', { ...settings, enabled: true })
+  const workspaceUrl = new URL(workspacePath('/chats'), workspace.url).href
+  await page.goto(workspaceUrl)
+  await signIn(page)
+
+  const text = 'Plan a rehearsal from the path-based Account page'
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  const plan = page.getByRole('button', { name: 'Plan first', exact: true })
+  await expect(plan).toBeEnabled()
+  await fillSessionStorage(page)
+  await composer.fill(text)
+  await plan.click()
+  expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
+
+  await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+
+  const tab = await openAccountReturnInNewTab(page)
+  try {
+    await expect(tab).toHaveURL(workspaceUrl)
+    await expect(tab.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(text)
+    await expect(tab.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  }
+  finally {
+    await tab.close()
+  }
+})
+
+async function inviteDraftMember(ownerPage: Page, memberPage: Page, workspace: Workspace, agentId: string, email: string) {
+  const owner = await (await ownerPage.request.get(`${workspace.url}/api/account/session`)).json()
+  const invitation = await ownerPage.request.post(`${workspace.url}/api/installations/${workspace.installationId}/sharing/invitations`, {
+    headers: { 'origin': workspace.url, 'x-csrf-token': owner.csrf },
+    data: { email },
+  })
+  expect(invitation.ok()).toBe(true)
+
+  await memberPage.goto(workspace.url)
+  await memberPage.getByLabel('Email address', { exact: true }).fill(email)
+  await memberPage.getByRole('button', { name: 'Send code', exact: true }).click()
+  await expect.poll(() => workspace.emailProof().code).not.toBe('')
+  await memberPage.getByLabel('Email code', { exact: true }).fill(workspace.emailProof().code)
+  await memberPage.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await memberPage.getByRole('button', { name: 'Accept invitation', exact: true }).click()
+  await expect(memberPage).toHaveURL(new URL(workspacePath('/'), workspace.url).href)
+  await expect(memberPage.getByRole('status', { name: 'Installation availability', exact: true })).toBeVisible()
+
+  const member = await (await memberPage.request.get(`${workspace.url}/api/account/session`)).json()
+  const accountId = member.account.id
+  await workspace.api(`/api/agents/${agentId}/accounts/${accountId}`, 'PUT', { agentId, accountId })
+}
+
+isolatedWorkspaceTest('signing out scrubs the recovered Owner draft before a Member opens the shared conversation in the same tab', async ({ page, browser, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Shared research agent' })
+  const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
+  const conversation = workspacePath(`/chats/${chat.slug}`)
+  await page.goto(conversation)
+  await signIn(page)
+
+  const memberContext = await browser.newContext()
+  const cookies = await (async () => {
+    try {
+      const memberPage = await memberContext.newPage()
+      await inviteDraftMember(page, memberPage, workspace, agent.id, 'shared-draft-member@example.test')
+      return await memberContext.cookies(workspace.url)
+    }
+    finally {
+      await memberContext.close()
+    }
+  })()
+
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  const text = 'Owner’s private draft in the shared conversation'
+  await expect(composer).toBeEditable()
+  await fillSessionStorage(page)
+  await composer.fill(text)
+  expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
+  await page.evaluate(() => sessionStorage.removeItem('test-quota-padding'))
+  await page.reload()
+  await expect(composer).toHaveValue(text)
+  expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(true)
+
+  await signOutFromMenu(page)
+  await page.waitForURL(new URL('/', workspace.url).href)
+  await expect(page.getByLabel('Email address', { exact: true })).toBeVisible()
+  expect(await page.evaluate(text => [...Object.values(sessionStorage), ...Object.values(localStorage)].some(value => value.includes(text)), text)).toBe(false)
+  await page.context().addCookies(cookies)
+
+  const accessible = await page.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/chats/${chat.id}`)
+  expect(accessible.ok()).toBe(true)
+  await page.goto(conversation)
+  await expect(composer).toBeEditable()
+  await expect(composer).toHaveValue('')
+})
+
+isolatedWorkspaceTest('a legacy path-based draft reaches the composer without appearing in Beacon request referrers', async ({ page, workspace }) => {
+  const path = workspacePath('/chats')
+  await page.goto(path)
+  await signIn(page)
+
+  const text = 'legacy-secret-draft'
+  const requests: Request[] = []
+  page.on('request', (request) => {
+    if (!request.isNavigationRequest() && new URL(request.url()).origin === workspace.url)
+      requests.push(request)
+  })
+
+  await page.evaluate(({ path, text }) => history.replaceState(history.state, '', `${path}?draft=${text}`), { path, text })
+  const sessionRequest = page.waitForResponse(response => new URL(response.url()).pathname === '/api/account/session')
+  await page.reload()
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(text)
+  await expect(page).toHaveURL(new URL(path, workspace.url).href)
+  const session = (await sessionRequest).request()
+  expect(await session.headerValue('referer')).toBe(`${workspace.url}/`)
+  for (const request of requests) {
+    expect(request.url()).not.toContain(text)
+    expect(request.headers().referer ?? '').not.toContain(text)
+  }
 })

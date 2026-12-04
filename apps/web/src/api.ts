@@ -11,7 +11,8 @@ import { listMcps } from '../../../packages/contracts/generated/listMcps'
 import { listProjects } from '../../../packages/contracts/generated/listProjects'
 import { listSkills } from '../../../packages/contracts/generated/listSkills'
 import { listUsableAgents } from '../../../packages/contracts/generated/listUsableAgents'
-import { beaconOrigin, installationHost } from './beacon-location'
+import { beaconAccountFetch } from './beacon-account-fetch'
+import { beaconOrigin, installationHost, installationSubdomains } from './beacon-location'
 import { clientPerformance } from './client-performance'
 import { ProtocolMismatch } from './direct-channel'
 import {
@@ -23,6 +24,7 @@ import {
 import { clearEarlierHistory, clearHistoryCache } from './history-cache'
 import { InstallationTransport } from './installation-transport'
 import { observeTransport } from './transport-observation'
+import { forgetAccountDrafts, rotateDraftGeneration } from './workspace-drafts'
 
 // Resolve the beacon context before any shared view reads its local cache.
 export const beaconEntry = typeof document !== 'undefined' && document.getElementById('app')?.hasAttribute('data-beacon')
@@ -257,7 +259,9 @@ async function apiResponse(url: string, options: RequestInit) {
   const path = transportPath(url)
   const response = path
     ? await installationTransport.request(path, url, requestOptions)
-    : await fetch(url, requestOptions)
+    : url.startsWith('/api/account/')
+      ? await beaconAccountFetch(url, requestOptions)
+      : await fetch(url, requestOptions)
   requestOptions.signal.throwIfAborted()
   return response
 }
@@ -679,16 +683,20 @@ export function duration(start: number | null, end: number | null) {
 }
 
 export async function logoutAccount() {
+  const accountId = state.accountId
   const alreadySigningOut = state.signingOut
   state.signingOut = true
   try {
-    const response = await fetch('/api/account/logout', {
+    const response = await beaconAccountFetch('/api/account/logout', {
       method: 'POST',
       headers: { 'X-CSRF-Token': state.csrf },
     })
     if (!response.ok && response.status !== 401)
       throw new Error('Unable to sign out. Please try again.')
 
+    if (installationSubdomains)
+      rotateDraftGeneration(accountId, beaconOrigin)
+    forgetAccountDrafts(accountId)
     state.authenticated = false
     state.csrf = ''
   }

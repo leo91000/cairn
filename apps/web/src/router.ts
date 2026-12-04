@@ -15,6 +15,8 @@ import {
   installationUrl,
 } from './beacon-location'
 
+import { accountDraftReturnParam, stashAccountDrafts } from './workspace-drafts'
+
 export function workspaceRouter(base = '/') {
   const router = createRouter({
     history: createWebHistory(base),
@@ -88,7 +90,7 @@ export function workspaceRouter(base = '/') {
       { path: '/:pathMatch(.*)*', redirect: '/' },
     ],
   })
-  router.beforeEach((to) => {
+  router.beforeEach((to, from) => {
     if (to.path === '/' && typeof to.query.rule === 'string')
       return { path: '/rules', query: to.query }
 
@@ -104,6 +106,14 @@ export function workspaceRouter(base = '/') {
         redirect(destination.href)
         return false
       }
+    }
+
+    if (!installationSubdomains && state.accountId && state.installationId
+      && to.path === '/settings/account' && from.path !== '/settings/account'
+      && !(accountDraftReturnParam in to.query)) {
+      const draftReturn = stashAccountDrafts(state.accountId, state.installationId)
+      if (draftReturn)
+        return { path: to.path, query: { ...to.query, [accountDraftReturnParam]: draftReturn }, hash: to.hash }
     }
 
     return state.installationRole === 'member' && ownerPage(to.path) ? '/settings' : true

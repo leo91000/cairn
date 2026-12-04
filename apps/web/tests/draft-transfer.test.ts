@@ -10,7 +10,7 @@ const origin = 'https://cairn.test'
 const child = 'https://quiet-cedar-1234abcd.cairn.test'
 const transferId = '12345678-1234-1234-1234-123456789abc'
 const anotherTransfer = '87654321-4321-4321-4321-cba987654321'
-const draftKey = 'cairn-chat-draft:installation-id:chat-id'
+const draftKey = 'cairn-chat-draft:account:account-id:-:installation-id:chat-id'
 
 function storage() {
   const values = new Map<string, string>()
@@ -24,7 +24,7 @@ function storage() {
 }
 
 function mailbox(id = transferId, accountId = 'account-id', expiresAt = Date.now() + 60000) {
-  const key = `cairn-draft-transfer:${id}`
+  const key = `cairn-draft-transfer:account:account-id:-:installation-id:${id}`
   localStorage.setItem(key, JSON.stringify({
     id: 'installation-id',
     accountId,

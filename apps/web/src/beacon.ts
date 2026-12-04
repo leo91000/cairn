@@ -1,16 +1,30 @@
 import { createApp } from 'vue'
 import { installationRoute } from './api'
-import { captureAccountDraftReturn, installationHost, rememberAccountDraftReturn } from './beacon-location'
+import {
+  captureAccountDraftReturn,
+  installationHost,
+  rememberAccountDraftReturn,
+  rememberWorkingDraft,
+} from './beacon-location'
 import BeaconApp from './BeaconApp.vue'
 import { prepareDraftTransfer } from './draft-transfer'
+import { captureLegacyDraft } from './legacy-draft-location'
 import { workspaceRouter } from './router'
 import DraftTransfer from './views/DraftTransfer.vue'
 import { startWebUpdates } from './web-update'
-import { activeAccountDraftReturnId } from './workspace-drafts'
+import { activeWorkingDraftId, forgetRevokedAccountDrafts, listenForDraftCleanup } from './workspace-drafts'
 import '@fontsource-variable/dm-sans/wght.css'
 import '@fontsource-variable/manrope/wght.css'
 import './styles/index.css'
 
+captureLegacyDraft()
+listenForDraftCleanup()
+forgetRevokedAccountDrafts()
+window.addEventListener('pageshow', forgetRevokedAccountDrafts)
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible')
+    forgetRevokedAccountDrafts()
+})
 prepareDraftTransfer()
 const accountDraftReturn = captureAccountDraftReturn()
 
@@ -20,9 +34,8 @@ const router = workspaceRouter(base)
 if (accountDraftReturn)
   rememberAccountDraftReturn(accountDraftReturn)
 router.afterEach((_to, _from, failure) => {
-  const id = activeAccountDraftReturnId()
-  if (!failure && id)
-    rememberAccountDraftReturn(id)
+  if (!failure && activeWorkingDraftId())
+    rememberWorkingDraft(activeWorkingDraftId())
 })
 
 // The beacon account shell renders these pages outside the workspace.

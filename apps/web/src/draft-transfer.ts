@@ -1,3 +1,4 @@
+import { beaconAccountFetch } from './beacon-account-fetch'
 import {
   beaconOrigin,
   centralAccount,
@@ -5,6 +6,7 @@ import {
   installationSubdomains,
   installationUrl,
 } from './beacon-location'
+import { workspaceDraftPrefix, workspaceDraftStorageScope } from './workspace-drafts'
 
 const transferPrefix = 'cairn-draft-transfer:'
 const transferParameter = 'cairn_draft_transfer'
@@ -15,11 +17,11 @@ function validTransferId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value)
 }
 
-function draftEntries(drafts: unknown, installationId: string) {
+function draftEntries(drafts: unknown, installationId: string, accountId: string) {
   if (!drafts || typeof drafts !== 'object' || Array.isArray(drafts))
     throw new Error('Invalid draft transfer')
   const entries = Object.entries(drafts)
-  const prefix = `cairn-chat-draft:${installationId}:`
+  const prefix = workspaceDraftPrefix({ installationId, accountId })
   const draftKeys = new Set(entries.map(([key]) => key.endsWith(':plan') ? key.slice(0, -5) : key))
   if (draftKeys.size > 1000 || entries.length > 2000 || entries.some(([key, value]) => !key.startsWith(prefix) || typeof value !== 'string' || value.length > 1000000 || (key.endsWith(':plan') && value !== 'true' && value !== 'false')))
     throw new Error('Invalid draft transfer')
@@ -66,7 +68,7 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
   }
 
   removeExpiredTransfers()
-  const key = `${transferPrefix}${pendingTransfer}`
+  const key = transferPrefix + workspaceDraftStorageScope({ installationId, accountId }) + pendingTransfer
   const raw = localStorage.getItem(key)
   if (!raw)
     return
@@ -77,7 +79,7 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
     return
   }
 
-  const entries = draftEntries(batch.drafts, installationId)
+  const entries = draftEntries(batch.drafts, installationId, accountId)
   const existingDrafts = new Set(entries.map(([key]) => key.endsWith(':plan') ? key.slice(0, -5) : key)
     .filter(key => sessionStorage.getItem(key) !== null || sessionStorage.getItem(`${key}:plan`) !== null))
   for (const [key, value] of entries) {
@@ -98,7 +100,7 @@ export async function transferInstallationDrafts(id: string, slug: string, accou
   if (!installationSubdomains || !centralAccount)
     return
   const drafts: Record<string, string> = {}
-  const prefix = `cairn-chat-draft:${id}:`
+  const prefix = workspaceDraftPrefix({ installationId: id, accountId })
   for (let i = 0; i < sessionStorage.length; i++) {
     const key = sessionStorage.key(i)
     if (key?.startsWith(prefix))
@@ -152,7 +154,7 @@ export async function receiveInstallationDrafts(slug: string) {
   const transferId = new URL(window.location.href).searchParams.get(transferParameter)
   if (!validTransferId(transferId))
     return
-  const response = await fetch('/api/account/session', { credentials: 'same-origin' })
+  const response = await beaconAccountFetch('/api/account/session', { credentials: 'same-origin' })
   if (!response.ok)
     return
   const session = await response.json()
@@ -168,9 +170,9 @@ export async function receiveInstallationDrafts(slug: string) {
       return
     let ok = false
     try {
-      draftEntries(data.drafts, installation.id)
+      draftEntries(data.drafts, installation.id, session.account.id)
       removeExpiredTransfers()
-      localStorage.setItem(`${transferPrefix}${transferId}`, JSON.stringify({
+      localStorage.setItem(transferPrefix + workspaceDraftStorageScope({ installationId: installation.id, accountId: session.account.id }) + transferId, JSON.stringify({
         id: installation.id,
         accountId: session.account.id,
         origin: beaconOrigin,

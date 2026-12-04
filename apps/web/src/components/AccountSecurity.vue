@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onScopeDispose, ref } from 'vue'
 import { state } from '../api'
+import { beaconAccountFetch } from '../beacon-account-fetch'
 import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
@@ -39,7 +40,7 @@ let confirmationTimer: ReturnType<typeof setTimeout> | undefined
 onScopeDispose(() => clearTimeout(confirmationTimer))
 
 async function request(route: string, method = 'GET', body?: unknown) {
-  const response = await fetch(`/api/account/${route}`, {
+  const response = await beaconAccountFetch(`/api/account/${route}`, {
     method,
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': state.csrf },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -48,7 +49,7 @@ async function request(route: string, method = 'GET', body?: unknown) {
     const confirmingIdentity = route.startsWith('reauth/') || route.startsWith('passkeys/reauth/')
     if (confirmingIdentity) {
       // A rejected proof also uses 401; sign out only if the session is gone.
-      const current = await fetch('/api/account/session').then((response) => {
+      const current = await beaconAccountFetch('/api/account/session').then((response) => {
         return response.headers.get('content-type')?.includes('application/json') ? response.json() : undefined
       }).catch(() => undefined)
       if (current?.authenticated === false)

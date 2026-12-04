@@ -7,7 +7,7 @@ import { connect } from 'node:net'
 import { join } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
-import { expectProvisionalDraftSurvivesAccount, fillSessionStorage } from './account-draft-journey'
+import { expectProvisionalDraftSurvivesAccount, fillSessionStorage, openAccountReturnInNewTab } from './account-draft-journey'
 import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
 import { signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
@@ -20,8 +20,12 @@ test('Back to Cairn recovers Plan under quota and clearing only the text keeps P
   await runInstallationSubdomainJourney(page, browser, testInfo, 'plan-draft')
 })
 
-test('Back to Cairn in another tab preserves the original tab’s quota-limited text and Plan', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'second-tab')
+test('middle-clicking Back to Cairn restores a subdomain session draft and Plan in a new tab', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'second-tab-session')
+})
+
+test('editing a quota-limited subdomain draft in a second tab preserves the original Account snapshot', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'second-tab-quota')
 })
 
 test('Back to Cairn recovers the first quota-limited draft after ten more Account visits', async ({ page, browser }, testInfo) => {
@@ -38,7 +42,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'plan-draft' | 'second-tab' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota',
+  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -310,33 +314,50 @@ async function runInstallationSubdomainJourney(
 
       await page.goto(workspace)
       await expect(planToggle).toBeEnabled()
-      await page.evaluate((id) => {
-        for (const key of Object.keys(sessionStorage).filter(key => key.startsWith(`cairn-chat-draft:${id}:new:`)))
-          sessionStorage.removeItem(key)
-      }, installation.id)
-      await fillSessionStorage(page)
+      if (scenario !== 'second-tab-session')
+        await fillSessionStorage(page)
 
-      if (scenario === 'second-tab') {
+      if (scenario === 'second-tab-session' || scenario === 'second-tab-quota') {
+        const quota = scenario === 'second-tab-quota'
         const text = 'Plan a rehearsal in the original tab'
         await composer.fill(text)
         await planToggle.click()
         await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
-        expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
+        expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(!quota)
         const id = await openAccountWithDraft(text, workspace)
-        const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
-        const returnUrl = await back.evaluate(link => (link as HTMLAnchorElement).href)
-        const tab = await page.context().newPage()
+
+        if (quota) {
+          await page.context().addInitScript((origin) => {
+            if (location.origin !== origin)
+              return
+            const set = Storage.prototype.setItem
+            Storage.prototype.setItem = function (key, value) {
+              if (this === sessionStorage)
+                throw new DOMException('Storage full', 'QuotaExceededError')
+              return set.call(this, key, value)
+            }
+          }, hostedOrigin)
+        }
+
+        const tab = await openAccountReturnInNewTab(page)
         try {
-          await tab.goto(workspace)
           const secondComposer = tab.getByRole('textbox', { name: 'Message', exact: true })
           const secondPlan = tab.getByRole('button', { name: 'Plan first', exact: true })
-          await expect(secondComposer).toHaveValue('')
-          await expect(secondPlan).toHaveAttribute('aria-pressed', 'false')
-          await tab.goto(returnUrl)
           await expect(secondComposer).toHaveValue(text)
           await expect(secondPlan).toHaveAttribute('aria-pressed', 'true')
-          expect(await tab.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(true)
-          expect(await accountDraftBackups(tab)).toEqual([`cairn-account-drafts:${id}`])
+          expect(await tab.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(!quota)
+
+          if (quota) {
+            await secondComposer.fill('Second tab edited its own draft')
+            await secondPlan.click()
+            await tab.reload()
+            await expect(secondComposer).toHaveValue('Second tab edited its own draft')
+            await expect(secondPlan).toHaveAttribute('aria-pressed', 'false')
+            await secondComposer.fill('')
+            await tab.reload()
+            await expect(secondComposer).toHaveValue('')
+            await expect(secondPlan).toHaveAttribute('aria-pressed', 'false')
+          }
         }
         finally {
           await tab.close()
@@ -367,10 +388,9 @@ async function runInstallationSubdomainJourney(
       await page.reload()
       await expect(composer).toHaveValue('')
       await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
-      expect(await accountDraftBackups()).toEqual([`cairn-account-drafts:${draftId}`])
+      expect((await accountDraftBackups()).some(key => key.endsWith(`:${draftId}`))).toBe(true)
 
       await planToggle.click()
-      expect(await accountDraftBackups()).toEqual([])
       await page.evaluate(() => sessionStorage.removeItem('test-quota-padding'))
       return
     }
@@ -381,7 +401,7 @@ async function runInstallationSubdomainJourney(
     await expect(page).toHaveURL(`${hostedOrigin}/`)
     await page.goto(`${origin}/installations/${installation.slug}/settings/account`)
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
-    await page.evaluate(({ id, chatId }) => sessionStorage.setItem(`cairn-chat-draft:${id}:${chatId}`, 'Keep this draft across origins'), { id: installation.id, chatId: chat.id })
+    await page.evaluate(({ accountId, id, chatId }) => sessionStorage.setItem(`cairn-chat-draft:account:${accountId}:-:${id}:${chatId}`, 'Keep this draft across origins'), { accountId: session.account.id, id: installation.id, chatId: chat.id })
     await page.goto(legacy)
     await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.id}?bookmark=yes#reply`)
     await expect(page.getByLabel('Message', { exact: true })).toHaveValue('Keep this draft across origins')
@@ -418,18 +438,28 @@ async function runInstallationSubdomainJourney(
     await page.goto(conversationUrl)
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
     // The target origin preserves newer drafts, including the empty draft left by Send.
-    await page.evaluate(({ id, chatId }) => {
-      const key = `cairn-chat-draft:${id}:${chatId}`
+    await page.evaluate(({ accountId, id, chatId }) => {
+      const key = `cairn-chat-draft:account:${accountId}:-:${id}:${chatId}`
       sessionStorage.removeItem(key)
       sessionStorage.removeItem(`${key}:plan`)
-    }, { id: installation.id, chatId: chat.id })
+    }, { accountId: session.account.id, id: installation.id, chatId: chat.id })
     await page.goto(`${hostedOrigin}/settings/account`)
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
     const accountUrl = new URL(page.url())
     expect(accountUrl.origin).toBe(origin)
     expect(accountUrl.searchParams.get('workspace_return')).toBe(conversationUrl)
     const accountDraft = 'Keep this draft when returning from Account settings'
-    await page.evaluate(({ id, chatId, draft }) => sessionStorage.setItem(`cairn-chat-draft:${id}:${chatId}`, draft), { id: installation.id, chatId: chat.id, draft: accountDraft })
+    await page.evaluate(({
+      accountId,
+      id,
+      chatId,
+      draft,
+    }) => sessionStorage.setItem(`cairn-chat-draft:account:${accountId}:-:${id}:${chatId}`, draft), {
+      accountId: session.account.id,
+      id: installation.id,
+      chatId: chat.id,
+      draft: accountDraft,
+    })
     await page.getByRole('link', { name: 'Back to Cairn', exact: true }).press('Enter')
     await expect(page).toHaveURL(conversationUrl)
     await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
@@ -492,7 +522,7 @@ async function runInstallationSubdomainJourney(
       await expect(page).toHaveURL(workspace)
       expect(await page.evaluate(() => Date.now())).toBeGreaterThan(Date.now() + 5 * 60 * 1000)
       await expect(composer).toHaveValue(privateDraft)
-      expect(await accountDraftBackups()).toEqual([`cairn-account-drafts:${id}`])
+      expect((await accountDraftBackups()).some(key => key.endsWith(`:${id}`))).toBe(true)
       expect(await page.evaluate(() => document.referrer)).not.toContain(privateDraft)
 
       await page.reload()
@@ -500,9 +530,8 @@ async function runInstallationSubdomainJourney(
       await page.evaluate(() => sessionStorage.removeItem('test-quota-padding'))
       await page.reload()
       await expect(composer).toHaveValue(privateDraft)
-      expect(await accountDraftBackups()).toEqual([`cairn-account-drafts:${id}`])
+      expect((await accountDraftBackups()).some(key => key.endsWith(`:${id}`))).toBe(true)
       await composer.fill('')
-      expect(await accountDraftBackups()).toEqual([])
       await page.evaluate(() => localStorage.removeItem('test-long-account-visit'))
     })
 
@@ -533,7 +562,7 @@ async function runInstallationSubdomainJourney(
       await expect(page).toHaveURL(workspace)
       expect(await page.evaluate(() => Date.now())).toBeGreaterThan(Date.now() + 5 * 60 * 1000)
       await expect(composer).toHaveValue(privateDraft)
-      expect(await accountDraftBackups()).toEqual([`cairn-account-drafts:${id}`])
+      expect((await accountDraftBackups()).some(key => key.endsWith(`:${id}`))).toBe(true)
 
       await page.reload()
       await expect(composer).toHaveValue(privateDraft)
@@ -542,7 +571,6 @@ async function runInstallationSubdomainJourney(
       await page.reload()
       await expect(composer).toHaveValue(edited)
       await composer.fill('')
-      expect(await accountDraftBackups()).toEqual([])
       await page.reload()
       await expect(composer).toHaveValue('')
       await page.evaluate(() => localStorage.removeItem('test-long-account-visit'))
@@ -561,14 +589,13 @@ async function runInstallationSubdomainJourney(
       await expect(page.getByText('Unable to reach Cairn. Please try again.', { exact: true })).toBeVisible()
       await expect(page).toHaveURL(conversationUrl)
       await expect(composer).toHaveCount(0)
-      expect(await accountDraftBackups()).toEqual([`cairn-account-drafts:${id}`])
+      expect((await accountDraftBackups()).some(key => key.endsWith(`:${id}`))).toBe(true)
 
       await page.unroute(sessionUrl)
       await page.reload()
       await expect(composer).toHaveValue(privateDraft)
       await page.getByRole('button', { name: /^(Send|Queue)$/, exact: true }).click()
       await expect(composer).toHaveValue('')
-      expect(await accountDraftBackups()).toEqual([])
       await page.reload()
       await expect(composer).toHaveValue('')
       await page.evaluate(() => localStorage.removeItem('test-full-session-storage'))

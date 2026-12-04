@@ -56,7 +56,7 @@ import {
   MAX_MESSAGE_SIZE,
   validateSelection,
 } from '../attachments'
-import { rememberAccountDraftReturn } from '../beacon-location'
+import { rememberWorkingDraft } from '../beacon-location'
 import {
   chatDelivery,
   chatWaitNotice,
@@ -138,6 +138,7 @@ import {
   X,
 } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
+import { takeLegacyDraft } from '../legacy-draft-location'
 import { modelCatalogs } from '../models'
 import { useReadWhileOpen } from '../reads'
 import { useRetryState } from '../run-retry'
@@ -161,9 +162,11 @@ import { iconButton } from '../ui'
 import { useLiveRun } from '../use-live-run'
 import { workspaceActionsKey } from '../workspace-actions'
 import {
+  activeWorkingDraftId,
+  captureWorkspaceDraftScope,
   migrateWorkspaceDraft,
+  onDraftCleanup,
   readWorkspaceDraft,
-  restoreWorkspaceDraft,
   saveWorkspaceDraft,
   workspaceDraftKey,
 } from '../workspace-drafts'
@@ -689,7 +692,7 @@ const projects = computed(() => [{
   value: '',
   label: 'All authorized projects',
 }, ...state.projects.filter(project => selectedAgent.value?.access.projects === null || selectedAgent.value?.access.projects.includes(project.id)).map(project => ({ value: project.id, label: project.name }))])
-const draftScope = { accountId: state.accountId, installationId: state.installationId }
+const draftScope = captureWorkspaceDraftScope(state.accountId, state.installationId)
 let createdChat: Chat | undefined
 let draftKey = ''
 let restoringDraft = false
@@ -697,9 +700,8 @@ let draftEdited = false
 let waitingForDraftAgent = state.usableAgents === null
 
 function persistDraft(key: string, text: string | null, plan: string | null, options?: { previousKey?: string, sent?: boolean }) {
-  const id = saveWorkspaceDraft(key, text, plan, { scope: draftScope, ...options })
-  if (id)
-    rememberAccountDraftReturn(id)
+  saveWorkspaceDraft(key, text, plan, { scope: draftScope, ...options })
+  rememberWorkingDraft(activeWorkingDraftId())
 }
 
 function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
@@ -713,19 +715,18 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
     if (previousKey && !projects.value.some(project => project.value === projectId.value))
       projectId.value = ''
 
-    draftKey = workspaceDraftKey(draftScope.installationId, selectedChatId.value, agentId.value, projectId.value)
+    draftKey = workspaceDraftKey(draftScope, selectedChatId.value, agentId.value, projectId.value)
     if (previousKey) {
-      const id = migrateWorkspaceDraft(previousKey, draftKey, draftScope, draftEdited)
-      if (id)
-        rememberAccountDraftReturn(id)
+      migrateWorkspaceDraft(previousKey, draftKey, draftScope, draftEdited)
+      rememberWorkingDraft(activeWorkingDraftId())
     }
 
-    const saved = restoreWorkspaceDraft(draftKey)
-    const incomingText = typeof route.query.draft === 'string' ? route.query.draft : undefined
+    const saved = readWorkspaceDraft(draftKey)
+    const incomingText = takeLegacyDraft(window.location.pathname)
     draft.value = saved.text ?? incomingText ?? ''
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
-    if (!saved.accountFallback && saved.text === null && incomingText)
+    if (saved.text === null && incomingText)
       persistDraft(draftKey, incomingText, saved.plan)
   }
   finally {
@@ -738,9 +739,18 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
 const linkedAgent = typeof route.query.agent === 'string' ? route.query.agent : ''
 const requestedMain = !linkedAgent || linkedAgent === MAIN_AGENT_ID
 const provisionalMainKey = !route.params.id && requestedMain && agentId.value && !canUseAgent(state.usableAgents, MAIN_AGENT_ID)
-  ? workspaceDraftKey(draftScope.installationId, undefined, MAIN_AGENT_ID, projectId.value)
+  ? workspaceDraftKey(draftScope, undefined, MAIN_AGENT_ID, projectId.value)
   : undefined
 loadDraft({ previousKey: provisionalMainKey })
+const stopDraftCleanup = onDraftCleanup((matches) => {
+  if (matches(draftKey)) {
+    draftKey = ''
+    draftEdited = false
+    draft.value = ''
+    planning.value = false
+  }
+})
+onBeforeUnmount(stopDraftCleanup)
 watch([() => state.usableAgents, agents], ([usable]) => {
   if (route.params.id || usable === null)
     return
@@ -765,8 +775,8 @@ watch([() => state.usableAgents, agents], ([usable]) => {
 watch(selectedChatId, (id, previous) => {
   // Text or an explicit Plan choice can arrive before a slug resolves to its UUID.
   if (id && previous === chatId.value && id !== previous) {
-    const previousKey = workspaceDraftKey(draftScope.installationId, previous, agentId.value, projectId.value)
-    const destinationKey = workspaceDraftKey(draftScope.installationId, id, agentId.value, projectId.value)
+    const previousKey = workspaceDraftKey(draftScope, previous, agentId.value, projectId.value)
+    const destinationKey = workspaceDraftKey(draftScope, id, agentId.value, projectId.value)
     const previousDraft = readWorkspaceDraft(previousKey)
     const text = previousDraft.text ?? draft.value
     if (text)
@@ -999,7 +1009,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     clearAttachments()
     submission = undefined
     if (!detail.value) {
-      const key = workspaceDraftKey(draftScope.installationId, chat.id, agentId.value, projectId.value)
+      const key = workspaceDraftKey(draftScope, chat.id, agentId.value, projectId.value)
       persistDraft(key, draft.value, String(planning.value), { sent: sentDraft })
       await router.push(chatPath(chat))
     }

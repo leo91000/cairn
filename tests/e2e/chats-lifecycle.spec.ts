@@ -984,7 +984,7 @@ test('permanently deleting a chat removes its quota-limited unsent draft from br
 
   const text = 'Private unsent text to delete along with the conversation'
   const backups = () => page.evaluate(text => Object.keys(localStorage)
-    .filter(key => key.startsWith('cairn-account-drafts:') && localStorage.getItem(key)?.includes(text)), text)
+    .filter(key => key.startsWith('cairn-working-drafts:') && localStorage.getItem(key)?.includes(text)), text)
   await composer.fill(text)
   expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
   await expect.poll(backups).toHaveLength(1)
@@ -1274,4 +1274,48 @@ test('compaction is unavailable while a turn runs and explains why', async ({ pa
   await expect(page.getByRole('menu', { name: 'Chat details', exact: true })).toHaveAccessibleDescription(/Wait for the current turn to finish before compacting\.$/)
   await expect(workspace.api(`/api/chats/${chat.id}/compact`, 'POST', {})).rejects.toThrow(/Wait for the current turn to finish/)
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
+})
+
+test('deleting a conversation in another tab clears its UUID and slug drafts from the open tab', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const conversation = workspacePath(`/chats/${chat.slug}`)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+
+  const uidDraft = 'Unsent text in the first tab'
+  const slugDraft = 'Unsent text stored before the slug resolved'
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await composer.fill(uidDraft)
+  // Seed the provisional slug copy left by editing before the first stream resolves.
+  await page.evaluate(({
+    id,
+    slug,
+    uidDraft,
+    slugDraft,
+  }) => {
+    const key = Object.keys(sessionStorage).find(key => key.endsWith(`:${id}`) && sessionStorage.getItem(key) === uidDraft)
+    if (!key)
+      throw new Error('Expected the resolved UUID draft')
+    sessionStorage.setItem(key.slice(0, -id.length) + slug, slugDraft)
+  }, {
+    id: chat.id,
+    slug: chat.slug,
+    uidDraft,
+    slugDraft,
+  })
+
+  const tab = await page.context().newPage()
+  try {
+    await tab.goto(new URL(conversation, workspace.url).href)
+    await tab.getByRole('button', { name: 'Chat details', exact: true }).click()
+    await tab.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
+    await tab.getByRole('button', { name: 'Delete now', exact: true }).click()
+    await expect(tab).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
+    await expect(composer).toHaveValue('')
+    await expect.poll(() => page.evaluate(({ id, slug }) => Object.keys(sessionStorage)
+      .filter(key => key.startsWith('cairn-chat-draft') && [id, slug].some(chat => key.endsWith(`:${chat}`) || key.endsWith(`:${chat}:plan`))), { id: chat.id, slug: chat.slug })).toEqual([])
+  }
+  finally {
+    await tab.close()
+  }
 })
