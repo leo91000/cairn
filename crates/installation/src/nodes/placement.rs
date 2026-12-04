@@ -1123,18 +1123,7 @@ struct PreparationCapacity {
 
 impl PreparationCapacity {
     fn shortfall(&self) -> u64 {
-        let available = self.storage.headroom_bytes;
-        let deficit = match self.storage.headroom_deficit_bytes {
-            Some(bytes) => bytes,
-            // An old report with zero headroom cannot bound how many bytes
-            // the control filesystem needs before a preparation would fit.
-            None if available == 0 => return u64::MAX,
-            None => 0,
-        };
-        self.bytes
-            .saturating_add(self.pending)
-            .saturating_add(deficit)
-            .saturating_sub(available)
+        self.storage.shortfall(self.bytes, self.pending)
     }
 
     fn charge(&self, model: DiskModel) -> DiskModel {
@@ -1143,13 +1132,7 @@ impl PreparationCapacity {
 
     fn proven_staging_shortfall(&self, raw_work_pool_free: u64) -> u64 {
         self.storage
-            .operating_reserve_bytes
-            .filter(|_| self.storage.shares_pool)
-            .map_or(0, |reserve| {
-                reserve
-                    .saturating_add(self.required_bytes)
-                    .saturating_sub(raw_work_pool_free)
-            })
+            .proven_staging_shortfall(self.required_bytes, raw_work_pool_free)
     }
 }
 

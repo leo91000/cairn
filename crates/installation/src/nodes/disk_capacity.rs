@@ -136,6 +136,29 @@ pub(crate) struct StagingCapacity {
 }
 
 impl StagingCapacity {
+    pub(super) fn shortfall(self, bytes: u64, pending: u64) -> u64 {
+        let deficit = match self.headroom_deficit_bytes {
+            Some(bytes) => bytes,
+            // A zero headroom report without a deficit cannot bound reclamation.
+            None if self.headroom_bytes == 0 => return u64::MAX,
+            None => 0,
+        };
+        bytes
+            .saturating_add(pending)
+            .saturating_add(deficit)
+            .saturating_sub(self.headroom_bytes)
+    }
+
+    pub(super) fn proven_staging_shortfall(self, bytes: u64, raw_work_pool_free: u64) -> u64 {
+        self.operating_reserve_bytes
+            .filter(|_| self.shares_pool)
+            .map_or(0, |reserve| {
+                reserve
+                    .saturating_add(bytes)
+                    .saturating_sub(raw_work_pool_free)
+            })
+    }
+
     fn uses_current_policy(&self, db: &Db<'_>, node: &str) -> Result<bool> {
         Ok(db
             .node_storage_configuration(node)?

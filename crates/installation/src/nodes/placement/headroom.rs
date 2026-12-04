@@ -74,10 +74,11 @@ fn select(
         return Ok(None);
     }
 
-    let active = attempts
-        .iter()
-        .filter(|attempt| attempt.node_id == id && nodes::is_active_attempt(attempt))
-        .count() as u64;
+    let active = || {
+        attempts
+            .iter()
+            .filter(|attempt| attempt.node_id == id && nodes::is_active_attempt(attempt))
+    };
     let slots = nodes::slots(node).min(node["runtimeSlots"].as_u64().unwrap_or(u64::MAX));
     let limit_mib = node["limits"]["diskMiB"].as_u64().unwrap_or(0);
     let allowance_mib = native_default_disk_mib(limit_mib, 0);
@@ -85,7 +86,7 @@ fn select(
         return Ok(None);
     }
     let starts = starts
-        .min(slots.saturating_sub(active))
+        .min(slots.saturating_sub(active().count() as u64))
         .min(limit_mib / allowance_mib);
     if starts == 0 || scheduled_retirement(db, id)? != ScheduledRetirement::Clear {
         return Ok(None);
@@ -97,33 +98,37 @@ fn select(
     let Some(pressure) = disk_capacity::pressure_sample(db, node, &sample)? else {
         return Ok(None);
     };
+    // An allowance can be materialized before the controller receives the start.
+    // Wait for the controller's acknowledgement before queuing a deletion.
+    if active().any(|attempt| !pressure.prepared_work_attempts.contains(&attempt.id)) {
+        return Ok(None);
+    }
     let Some((staging, free)) = pressure.staging.zip(pressure.observed_free_bytes) else {
         return Ok(None);
     };
     let (pending, staging_inodes, work_inodes) = pressure.pending_staging();
     let minimum_seed = super::super::workspace::empty_preparation_bound();
+    let minimum_staging_bytes = minimum_seed.staging_bytes_for_allocation(staging.allocation_unit);
     let minimum_work_inodes = minimum_seed.workload(false).inodes;
-    let staging_inodes_fit = if staging.shares_pool {
+    let staging_starts = if staging.shares_pool {
         staging
             .free_inodes
             .saturating_sub(staging_inodes.saturating_add(work_inodes))
-            >= minimum_seed
+            / minimum_seed
                 .staging_inodes
                 .saturating_add(minimum_work_inodes)
     } else {
-        staging.free_inodes.saturating_sub(staging_inodes) >= minimum_seed.staging_inodes
+        staging.free_inodes.saturating_sub(staging_inodes) / minimum_seed.staging_inodes
     };
-    let staging_bytes_fit = staging.shares_pool
-        || staging.headroom_bytes.saturating_sub(pending)
-            >= minimum_seed.staging_bytes_for_allocation(staging.allocation_unit);
+    let work_starts =
+        staging.work_pool_free_inodes.saturating_sub(work_inodes) / minimum_work_inodes;
+    let starts = starts.min(staging_starts).min(work_starts);
     if !pressure.supports_retirement()
         || !pressure.staging_policy_is_current(db, id)?
         || pressure.waiting_for_retained_inventory()
         || staging.allocation_unit == 0
         || staging.work_quota.allocation_unit == 0
-        || !staging_inodes_fit
-        || !staging_bytes_fit
-        || staging.work_pool_free_inodes.saturating_sub(work_inodes) < minimum_work_inodes
+        || starts == 0
         || staging
             .work_quota
             .inode_limit(allowance_mib * disk_capacity::MIB)
@@ -143,11 +148,24 @@ fn select(
     // reach the whole requested reserve even after reclaiming every idle disk.
     let required = (1..=starts).find_map(|count| {
         let allowance = count * allowance_mib * disk_capacity::MIB;
-        let shortfall = |model| {
-            disk_capacity::admission_shortfall(node, attempts, &sample, "", allowance, false, model)
+        let bytes = count.saturating_mul(minimum_staging_bytes);
+        let staging_shortfall = staging.shortfall(bytes, pending);
+        if !staging.shares_pool && staging_shortfall > 0 {
+            return None;
+        }
+        let shortfall = |model: disk_capacity::Model| {
+            disk_capacity::admission_shortfall(
+                node,
+                attempts,
+                &sample,
+                "",
+                allowance,
+                false,
+                model.with_initial_staging(bytes, staging.shares_pool),
+            )
         };
-        let proven = shortfall(proof);
-        let expected = shortfall(model);
+        let proven = shortfall(proof).max(staging.proven_staging_shortfall(bytes, free));
+        let expected = shortfall(model).max(staging_shortfall);
         (proven > 0 && expected > 0).then_some(proven.max(expected))
     });
     let Some(required) = required else {
@@ -425,15 +443,37 @@ mod tests {
             starved["staging"]["headroomBytes"] = 1.into();
             publish(&mut node, starved)?;
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None);
+
+            let mut shared = report(96, json!(20 * gib));
+            shared["staging"]["sharesPool"] = true.into();
+            shared["staging"]["headroomBytes"] = (96 * gib).into();
+            publish(&mut node, shared)?;
+            assert_eq!(
+                select(db, &node, &attempts, 3, &excluded)?,
+                Some(Plan::Expire(victim.clone())),
+                "minimum staging exceeds three allowances on an exactly sized shared pool",
+            );
+            let mut shared = report(90, json!(20 * gib));
+            shared["staging"]["sharesPool"] = true.into();
+            shared["staging"]["headroomBytes"] = 0.into();
+            shared["staging"]["headroomDeficitBytes"] = (30 * gib).into();
+            shared["staging"]["operatingReserveBytes"] = (120 * gib).into();
+            publish(&mut node, shared)?;
+            assert_eq!(
+                select(db, &node, &attempts, 3, &excluded)?,
+                None,
+                "reclaimable bytes must cover the shared staging floor too",
+            );
             publish(&mut node, report(90, json!(20 * gib)))?;
 
             db.0.execute_batch("SAVEPOINT distinct_pool")?;
             let mut distinct = node.clone();
-            distinct["limits"]["diskMiB"] = (128 * 1024).into();
+            distinct["limits"]["diskMiB"] = (129 * 1024).into();
             let active = id();
             db.put_attempt_fixture(&json!({
                 "id": active, "runId": busy, "nodeId": node_id, "createdAt": at - 1,
                 "resources": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 },
+                "diskMaterialized": true,
             }))?;
             let mut sample = report(180, json!(20 * gib));
             sample["usedBytes"] = (20 * gib).into();
@@ -442,6 +482,13 @@ mod tests {
                 "unownedPoolBytes": 20 * gib, "outsidePoolBytes": 0,
                 "usablePoolBytes": 200 * gib, "matchedAttempts": [active],
             });
+            publish(&mut distinct, sample.clone())?;
+            assert_eq!(
+                select(db, &distinct, &db.attempts()?, 3, &excluded)?,
+                None,
+                "a manager-side allocation still approaching controller startup protects the node",
+            );
+            sample["preparedWorkAttempts"] = json!([active]);
             publish(&mut distinct, sample)?;
             assert_eq!(
                 select(db, &distinct, &db.attempts()?, 3, &excluded)?,
