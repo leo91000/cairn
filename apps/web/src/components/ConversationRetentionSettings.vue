@@ -8,15 +8,25 @@ import UiAlert from './UiAlert.vue'
 import UiButton from './UiButton.vue'
 
 const days = ref<number | string>(7)
+const reserve = ref<number | string>(0)
+const reserveSupported = ref(false)
 const loaded = ref(false)
 const busy = ref(false)
 const confirming = ref(false)
 const error = ref('')
-const valid = computed(() => days.value !== '' && Number.isInteger(Number(days.value)) && Number(days.value) >= 0 && Number(days.value) <= 36500)
+
+function validInteger(value: number | string, max: number) {
+  return value !== '' && Number.isInteger(Number(value)) && Number(value) >= 0 && Number(value) <= max
+}
+
+const valid = computed(() => validInteger(days.value, 36500) && (!reserveSupported.value || validInteger(reserve.value, 4)))
 
 onMounted(async () => {
   try {
-    days.value = (await getConversationRetention(api, {})).inactivityDays
+    const policy = await getConversationRetention(api, {})
+    days.value = policy.inactivityDays
+    reserve.value = policy.nativeStartReserve ?? 0
+    reserveSupported.value = policy.nativeStartReserve != null
     loaded.value = true
   }
   catch (cause) {
@@ -28,8 +38,13 @@ async function save() {
   busy.value = true
   error.value = ''
   try {
-    const policy = await setConversationRetention(api, { inactivityDays: Number(days.value) })
+    const policy = await setConversationRetention(api, {
+      inactivityDays: Number(days.value),
+      ...(reserveSupported.value ? { nativeStartReserve: Number(reserve.value) } : {}),
+    })
     days.value = policy.inactivityDays
+    reserve.value = policy.nativeStartReserve ?? 0
+    reserveSupported.value = policy.nativeStartReserve != null
     confirming.value = false
     notify('Conversation retention saved')
   }
@@ -64,6 +79,19 @@ async function save() {
         required
         :disabled="busy"
       ></label>
+      <label v-if="reserveSupported">Reserved starts per native node<input
+        v-model="reserve"
+        type="number"
+        min="0"
+        max="4"
+        step="1"
+        required
+        :disabled="busy"
+        aria-describedby="native-start-reserve-help"
+      ></label>
+      <p v-if="reserveSupported" id="native-start-reserve-help" class="text-sm text-muted">
+        Keep disk space for up to four standard conversation starts per native node. Cairn can expire inactive environments in the background. Use 0 to turn off the reserve. An inactivity delay of 0 suspends the reserve.
+      </p>
       <UiButton type="submit" :disabled="busy || !valid">
         Save conversation retention
       </UiButton>
@@ -71,6 +99,9 @@ async function save() {
     <Modal v-if="confirming" title="Save conversation retention?" @close="!busy && (confirming = false)">
       <p class="my-4">
         {{ Number(days) === 0 ? 'Automatic environment cleanup will be disabled. Working files already removed cannot be recovered.' : `Working environments inactive for ${days} days will be permanently removed, including existing conversations. On native nodes low on space, inactive environments can be removed earlier. History, uploaded attachments and published files are retained. Unpushed changes cannot be recovered.` }}
+      </p>
+      <p v-if="reserveSupported && Number(days) > 0 && Number(reserve) > 0" class="my-4">
+        Cairn can permanently remove inactive working environments before a new conversation starts to keep disk space for {{ reserve }} standard starts per native node.
       </p>
       <UiAlert v-if="error" class="my-3">
         {{ error }}

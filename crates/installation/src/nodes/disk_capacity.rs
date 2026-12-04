@@ -299,6 +299,7 @@ const ALLOWANCE_RELEASES: &str = "native-capacity-allowance-releases";
 const INITIAL_CAPACITY_REPORTS: &str = "native-capacity-negotiations";
 const RETIREMENT_BASELINES: &str = "native-capacity-retirement-baselines";
 const PRESSURE_MEASUREMENTS: &str = "native-capacity-measurements";
+const HEADROOM_MEASUREMENTS: &str = "native-headroom-measurements";
 const STAGE_RESERVATIONS: &str = "native-stage-reservations";
 const MEASUREMENT_WAIT_MS: i64 = 60_000;
 pub(crate) const MEASUREMENT_ADMISSION: &str = "nativeReclamationMeasurement";
@@ -926,13 +927,28 @@ fn measurement_key(node: &str) -> String {
     format!("{PRESSURE_MEASUREMENTS}:{node}")
 }
 
+pub(super) fn request_headroom_measurement(db: &Db<'_>, node: &str, runs: &[String]) -> Result<()> {
+    let id = format!("{HEADROOM_MEASUREMENTS}:{node}");
+    if let Some(record) = db.get(HEADROOM_MEASUREMENTS, &id)?
+        && now().saturating_sub(record["requestedAt"].as_i64().unwrap_or(0))
+            < MEASUREMENT_WAIT_MS / 2
+        && record["runs"] == json!(runs)
+    {
+        return Ok(());
+    }
+    db.put(
+        HEADROOM_MEASUREMENTS,
+        &json!({
+            "id": id,
+            "requestedAt": now(),
+            "runs": runs,
+        }),
+    )?;
+    Ok(())
+}
+
 pub(super) fn request_extended_report(db: &Db<'_>, node: &str) -> Result<Value> {
-    disk_growth_reply(
-        db,
-        &measurement_key(node),
-        crate::task_storage::limit_mib(db)?,
-        &[],
-    )
+    disk_growth_reply(db, node, crate::task_storage::limit_mib(db)?, &[])
 }
 
 /// Keep a requested scan running after the admission wait expires. Its result
@@ -1861,16 +1877,16 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             },
         }));
     }
-    disk_growth_reply(db, &measurement, task_limit_mib, &grants)
+    disk_growth_reply(db, text(node, "id"), task_limit_mib, &grants)
 }
 
 fn disk_growth_reply(
     db: &Db<'_>,
-    measurement: &str,
+    node: &str,
     task_limit_mib: u64,
     grants: &[Value],
 ) -> Result<Value> {
-    let requested = db.get(PRESSURE_MEASUREMENTS, measurement)?;
+    let requested = db.get(PRESSURE_MEASUREMENTS, &measurement_key(node))?;
     let legacy_scan = requested
         .as_ref()
         .is_some_and(|record| !record["requests"].is_object());
@@ -1892,12 +1908,29 @@ fn disk_growth_reply(
             .then_with(|| a.0.cmp(&b.0))
     });
     let mut seen = HashSet::new();
-    let runs: Vec<_> = requests
+    let mut runs: Vec<_> = requests
         .iter()
         .flat_map(|(_, request)| request.runs.iter().map(String::as_str))
         .filter(|run| seen.insert(*run))
         .take(4096)
         .collect();
+    let headroom = if runs.is_empty() && !legacy_scan {
+        db.get(
+            HEADROOM_MEASUREMENTS,
+            &format!("{HEADROOM_MEASUREMENTS}:{node}"),
+        )?
+        .filter(|record| {
+            at.saturating_sub(record["requestedAt"].as_i64().unwrap_or(0)) < MEASUREMENT_WAIT_MS
+        })
+    } else {
+        None
+    };
+    if let Some(hint) = headroom
+        .as_ref()
+        .and_then(|record| record["runs"].as_array())
+    {
+        runs.extend(hint.iter().filter_map(Value::as_str).take(4096));
+    }
     Ok(json!({
         "protocol": 1,
         "nativePoolActiveAllowancesOnly": true,
@@ -1930,6 +1963,45 @@ fn persist_grant(
 mod tests {
     use super::*;
     use crate::common::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn background_measurement_hints_yield_to_admission_and_survive_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let node = "node";
+                db.add_run_fixture(
+                    &json!({ "id": "queued", "taskId": crate::config::id(), "status": "queued" }),
+                    None,
+                )?;
+                request_headroom_measurement(db, node, &["background".into()])?;
+                assert_eq!(
+                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    json!(["background"])
+                );
+                assert!(wait_for_measurement(
+                    db,
+                    node,
+                    "queued",
+                    false,
+                    &["admission"],
+                    1
+                )?);
+                assert_eq!(
+                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    json!(["admission"])
+                );
+                db.remove(PRESSURE_MEASUREMENTS, &measurement_key(node))?;
+                assert_eq!(
+                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    json!(["background"])
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn measurement_deadlines_follow_admissions_and_hints_follow_nodes() {

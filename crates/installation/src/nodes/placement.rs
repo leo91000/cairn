@@ -1,4 +1,6 @@
 //! Atomic admission, durable attempt ownership and native capacity checks.
+pub(crate) mod headroom;
+
 use super::{LOCAL_NODE_ID, Resources, disk_capacity::Model as DiskModel, is_active_attempt};
 use crate::{
     config::now,
@@ -27,12 +29,38 @@ const PRESSURE_PREPARATION: &str = "nativePressurePreparation";
 
 pub(crate) use super::attempts::{Attempt, AttemptRole};
 
+fn retained_victim_activity(
+    db: &Db<'_>,
+    run: &str,
+    node: &str,
+    sampled_at: i64,
+    attempts: &[&Attempt],
+) -> Result<Option<i64>> {
+    if attempts.is_empty()
+        || attempts.iter().any(|attempt| {
+            is_active_attempt(attempt)
+                || attempt.created_at >= sampled_at
+                || attempt.released_at.is_some_and(|at| at >= sampled_at)
+        })
+    {
+        return Ok(None);
+    }
+
+    crate::conversation_lifecycle::pressure_victim(db, run, node, sampled_at)
+}
+
 pub fn defaults() -> Resources {
     Resources {
         cpu: 2,
         memory_mi_b: 4096,
         disk_mi_b: 32768,
     }
+}
+
+fn native_default_disk_mib(limit: u64, reserve: u64) -> u64 {
+    defaults()
+        .disk_mi_b
+        .min(limit.saturating_sub(reserve + JOURNAL_MIB) / 4 * 4)
 }
 
 fn disk_total(volume: &Value, requested: u64, replacing: bool) -> u64 {
@@ -215,7 +243,7 @@ impl<'a> Request<'a> {
                 .or(self.checkpoint["resources"]["diskMiB"].as_u64())
         };
         let disk = prior.unwrap_or_else(|| {
-            let usable = if node["diskGrowthProtocol"] == 1 {
+            if node["diskGrowthProtocol"] == 1 {
                 let reserve = if active_only {
                     0
                 } else {
@@ -223,11 +251,10 @@ impl<'a> Request<'a> {
                         limits.disk_mi_b.saturating_mul(super::disk_capacity::MIB),
                     ) / super::disk_capacity::MIB
                 };
-                limits.disk_mi_b.saturating_sub(reserve + JOURNAL_MIB) / 4 * 4
+                native_default_disk_mib(limits.disk_mi_b, reserve)
             } else {
-                limits.disk_mi_b
-            };
-            defaults().disk_mi_b.min(usable)
+                defaults().disk_mi_b.min(limits.disk_mi_b)
+            }
         });
         let resources = Resources {
             cpu: limits.cpu.min(32),
@@ -1565,28 +1592,15 @@ impl Snapshot {
                 if *retained == 0 || run == request.run_id() || excluded.contains(run) {
                     continue;
                 }
-                let Some(activity) = crate::conversation_lifecycle::pressure_victim(
-                    db,
-                    run,
-                    id,
-                    sample.captured_at,
-                )?
-                else {
-                    continue;
-                };
                 let Some(related) = attempts_by_run.get(run.as_str()) else {
                     continue;
                 };
-                let attempts = || related.iter().copied();
-                if attempts().any(|attempt| {
-                    is_active_attempt(attempt)
-                        || attempt.created_at >= sample.captured_at
-                        || attempt
-                            .released_at
-                            .is_some_and(|at| at >= sample.captured_at)
-                }) {
+                let Some(activity) =
+                    retained_victim_activity(db, run, id, sample.captured_at, related)?
+                else {
                     continue;
-                }
+                };
+                let attempts = || related.iter().copied();
                 let item = (activity, run.clone());
                 let released = |attempt: &super::attempts::Attempt| {
                     attempt.released
@@ -4158,6 +4172,7 @@ mod tests {
                 let policy = db.conversation_retention()?;
                 db.save_conversation_retention(&cairn_contracts::ConversationRetention {
                     inactivity_days: 0,
+                    ..policy.clone()
                 })?;
                 assert!(
                     snapshot

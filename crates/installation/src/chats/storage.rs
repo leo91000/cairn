@@ -300,18 +300,29 @@ fn decode_enum(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<Conve
         .transpose()
 }
 
+const NATIVE_START_RESERVE: &str = "conversation-retention:native-start-reserve";
+
 impl Db<'_> {
     pub fn conversation_retention(&self) -> Result<cairn_contracts::ConversationRetention> {
-        Ok(self
+        let (days, starts): (Option<u32>, Option<String>) = self
             .0
-            .prepare_cached("SELECT inactivity_days FROM conversation_retention WHERE singleton=1")?
-            .query_row([], |r| {
-                Ok(cairn_contracts::ConversationRetention {
-                    inactivity_days: r.get(0)?,
-                })
-            })
-            .optional()?
-            .unwrap_or_default())
+            .prepare_cached(
+                "SELECT (SELECT inactivity_days FROM conversation_retention WHERE singleton=1),
+                    (SELECT data FROM kv WHERE key=?1)",
+            )?
+            .query_row([NATIVE_START_RESERVE], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(cairn_contracts::ConversationRetention {
+            inactivity_days: days.unwrap_or_else(|| {
+                cairn_contracts::ConversationRetention::default().inactivity_days
+            }),
+            native_start_reserve: Some(
+                starts
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?
+                    .unwrap_or_default(),
+            ),
+        })
     }
 
     pub fn save_conversation_retention(
@@ -321,7 +332,18 @@ impl Db<'_> {
         if policy.inactivity_days > 36500 {
             return Err(Error::bad("Choose a whole number of days from 0 to 36500."));
         }
+        let starts = policy.native_start_reserve.unwrap_or_default();
+        if starts > 4 {
+            return Err(Error::bad(
+                "Choose a whole number of reserved starts from 0 to 4.",
+            ));
+        }
         self.0.prepare_cached("INSERT INTO conversation_retention VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET inactivity_days=excluded.inactivity_days")?.execute([policy.inactivity_days])?;
+        if starts == 0 {
+            self.delete(NATIVE_START_RESERVE)?;
+        } else {
+            self.set_as(NATIVE_START_RESERVE, &starts, None)?;
+        }
         Ok(())
     }
 

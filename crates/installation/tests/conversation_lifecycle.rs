@@ -853,7 +853,10 @@ async fn empty_conversations_start_their_inactivity_clock_at_creation() {
 #[tokio::test]
 async fn retention_defaults_to_seven_days_and_validates_persisted_owner_settings() {
     let app = App::new().await;
-    assert_eq!(app.get(RETENTION).await.1, json!({ "inactivityDays": 7 }));
+    assert_eq!(
+        app.get(RETENTION).await.1,
+        json!({ "inactivityDays": 7, "nativeStartReserve": 0 })
+    );
     for invalid in [
         json!({}),
         json!({ "inactivityDays": -1 }),
@@ -1224,6 +1227,43 @@ async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_acc
     assert!(!artifact_path.exists());
     assert!(!attachments.exists());
     assert_eq!(app.get(&chat_path(&expired)).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn retention_keeps_the_native_start_reserve_when_older_clients_save_the_delay() {
+    let app = App::new().await;
+    for (input, expected) in [
+        (
+            json!({ "inactivityDays": 7, "nativeStartReserve": 3 }),
+            json!({ "inactivityDays": 7, "nativeStartReserve": 3 }),
+        ),
+        (
+            json!({ "inactivityDays": 0 }),
+            json!({ "inactivityDays": 0, "nativeStartReserve": 3 }),
+        ),
+        (
+            json!({ "inactivityDays": 7, "nativeStartReserve": 0 }),
+            json!({ "inactivityDays": 7, "nativeStartReserve": 0 }),
+        ),
+    ] {
+        let (status, policy) = app.request("PUT", RETENTION, input).await;
+        assert_eq!(status, StatusCode::OK, "{policy}");
+        assert_eq!(policy, expected);
+        assert_eq!(app.get(RETENTION).await.1, expected);
+    }
+
+    let (status, _) = app
+        .request(
+            "PUT",
+            RETENTION,
+            json!({ "inactivityDays": 1, "nativeStartReserve": 5 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        app.get(RETENTION).await.1,
+        json!({ "inactivityDays": 7, "nativeStartReserve": 0 })
+    );
 }
 
 #[tokio::test]

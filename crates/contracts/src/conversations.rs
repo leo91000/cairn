@@ -1113,11 +1113,39 @@ mod tests {
 pub struct ConversationRetention {
     #[schemars(range(min = 0, max = 36500))]
     pub inactivity_days: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 4))]
+    pub native_start_reserve: Option<u8>,
 }
 
 impl Default for ConversationRetention {
     fn default() -> Self {
-        Self { inactivity_days: 7 }
+        Self {
+            inactivity_days: 7,
+            native_start_reserve: Some(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetConversationRetentionInput {
+    #[schemars(range(min = 0, max = 36500))]
+    pub inactivity_days: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 4))]
+    pub native_start_reserve: Option<u8>,
+}
+
+impl SetConversationRetentionInput {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.inactivity_days > 36500 {
+            return Err("Choose a whole number of days from 0 to 36500.");
+        }
+        if self.native_start_reserve.is_some_and(|starts| starts > 4) {
+            return Err("Choose a whole number of reserved starts from 0 to 4.");
+        }
+        Ok(())
     }
 }
 

@@ -3422,6 +3422,15 @@
           "maximum": 36500,
           "minimum": 0,
           "type": "integer"
+        },
+        "nativeStartReserve": {
+          "format": "uint8",
+          "maximum": 4,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         }
       },
       "required": [
@@ -15043,6 +15052,30 @@
       "required": [
         "chatId",
         "expiresInHours"
+      ],
+      "type": "object"
+    },
+    "SetConversationRetentionInput": {
+      "additionalProperties": false,
+      "properties": {
+        "inactivityDays": {
+          "format": "uint32",
+          "maximum": 36500,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "nativeStartReserve": {
+          "format": "uint8",
+          "maximum": 4,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "inactivityDays"
       ],
       "type": "object"
     },

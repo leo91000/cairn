@@ -31,6 +31,19 @@ that decision and verifies the conversation's own disk and inode allowances.
 When the source is still being prepared, it uses the transfer limits. A shortfall on a separate staging filesystem cannot be covered by
 reclaiming the work volume.
 
+Set **Reserved starts per native node** in the same section on web or
+**Démarrages en réserve par nœud natif** on Android. The default is 0. Values
+from 1 to 4 reclaim space in the background for that many standard conversation
+disk allowances per eligible native node, even when no conversation is waiting.
+The target is limited
+by the node's available slots. It covers disk allowances for standard starts
+(up to 32 GiB each), while project and home staging still need their own space.
+Every 15 seconds, the background pass can schedule one early expiration. It
+uses the same oldest-first eligibility checks and measured exclusive backing as
+admission, and waits for each disk retirement and a fresh observation before
+expiring another environment on that node. The inactivity setting of zero also
+disables this reserve.
+
 Expiration removes the conversation's working environment: local run files,
 managed worktrees (including unpushed changes), tools stored in the environment, native provider
 session, node disks and local base blocks. It retains the conversation,
@@ -116,8 +129,10 @@ next node/backend without a loss warning or `discardWorkingFiles`. The migration
 preview reports `environmentExpired`. Current management, destination and native
 provenance grants still apply. No old disk is read, transferred or converted.
 
-`GET /api/settings/conversations` returns `{ "inactivityDays": 7 }` by default;
-`PUT` accepts the same shape and records an audit entry. Existing owner-only HTTP
+`GET /api/settings/conversations` returns
+`{ "inactivityDays": 7, "nativeStartReserve": 0 }` by default.
+`PUT` accepts the same shape and records an audit entry. A request that omits
+`nativeStartReserve` keeps the saved reserve. Existing owner-only HTTP
 authorization is unchanged. Public MCP and `cairn_installation` expose
 `get_conversation_retention` (`read`) and `set_conversation_retention` (`manage`),
 with revocable installation grants rechecked at the database boundary.

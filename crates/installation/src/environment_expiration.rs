@@ -465,11 +465,7 @@ pub(crate) fn reclaim_under_pressure(
     requester: &Value,
 ) -> Result<()> {
     let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
-    let expiration = Expiration {
-        preserve_pins: true,
-        ..Expiration::new(Cause::Inactivity)
-    };
-    request_in(db, victim, &expiration, false)?;
+    expire_capacity_victim(db, node, victim)?;
     db.put(
         PRESSURE_RECLAIMS,
         &json!({
@@ -482,6 +478,15 @@ pub(crate) fn reclaim_under_pressure(
             "before": before,
         }),
     )?;
+    Ok(())
+}
+
+pub(crate) fn expire_capacity_victim(db: &Db<'_>, node: &str, victim: &str) -> Result<()> {
+    let expiration = Expiration {
+        preserve_pins: true,
+        ..Expiration::new(Cause::Inactivity)
+    };
+    request_in(db, victim, &expiration, false)?;
     db.audit(
         "chat.environment.capacity_reclaimed",
         &json!({

@@ -336,17 +336,22 @@ impl Service {
         authorize: crate::authorization::Authorization,
     ) -> Result<Value> {
         authorize.recheck().await?;
-        let policy: Retention = serde_json::from_value(input)
-            .map_err(|_| Error::bad("Choose a whole number of days from 0 to 36500."))?;
-        if policy.inactivity_days > 36500 {
-            return Err(Error::bad("Choose a whole number of days from 0 to 36500."));
-        }
+        let input: cairn_contracts::SetConversationRetentionInput = serde_json::from_value(input)
+            .map_err(|_| {
+            Error::bad("Specify whole numbers for inactivity days and reserved starts.")
+        })?;
+        input.validate().map_err(Error::bad)?;
         let result = self
             .store
             .transaction(move |db| {
-                let value = serde_json::to_value(&policy)?;
                 authorize.authorize(db)?;
+                let mut policy = retention(db)?;
+                policy.inactivity_days = input.inactivity_days;
+                if let Some(starts) = input.native_start_reserve {
+                    policy.native_start_reserve = Some(starts);
+                }
                 db.save_conversation_retention(&policy)?;
+                let value = serde_json::to_value(&policy)?;
                 db.audit("conversation.retention.updated", &value)?;
                 Ok(value)
             })
