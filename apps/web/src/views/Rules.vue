@@ -53,6 +53,8 @@ const versions = ref<HookRuleVersion[] | null>(null)
 const versionsError = ref('')
 const expandedVersions = ref<number[]>([])
 const deleting = ref(false)
+const ruleList = useTemplateRef<HTMLElement>('ruleList')
+const rulesHeading = useTemplateRef<HTMLHeadingElement>('rulesHeading')
 const inlineDetail = useTemplateRef<HTMLElement>('inlineDetail')
 const sheetDetail = useTemplateRef<HTMLElement>('sheetDetail')
 const detail = useTemplateRef<HTMLElement>('detail')
@@ -60,6 +62,7 @@ const sheetDetailId = useId()
 const sheetTarget = `#${CSS.escape(sheetDetailId)}`
 const autoSheetId = ref<string | null>(null)
 let sheetFocus: RuleDetailFocus | undefined
+let sheetRuleId: string | undefined
 let detailScrollTop = 0
 let timer: ReturnType<typeof setInterval>
 let disposed = false
@@ -146,7 +149,18 @@ async function onWide() {
 function initialSheetFocus() {
   const focus = sheetFocus
   sheetFocus = undefined
-  return findRuleDetailFocus(detail.value, focus, shownRule.value?.id)
+  sheetRuleId = shownRule.value?.id
+  return findRuleDetailFocus(detail.value, focus, sheetRuleId)
+}
+
+function sheetReturnFocus() {
+  // The resize handler moves focus back into the inline detail when it reappears.
+  if (wide.value || disposed)
+    return false as const
+
+  const rows = ruleList.value
+  const opener = sheetRuleId && rows?.querySelector<HTMLButtonElement>(`[data-rule-row="${CSS.escape(sheetRuleId)}"]`)
+  return opener || rows?.querySelector<HTMLButtonElement>('[data-rule-row]') || rulesHeading.value || undefined
 }
 
 async function load() {
@@ -357,6 +371,7 @@ onBeforeUnmount(() => {
     :open="sheetOpen"
     :title="shownRule?.definition.name ?? 'Selected rule'"
     :initial-focus="initialSheetFocus"
+    :return-focus="sheetReturnFocus"
     sheet
     headless
     @close="closeSheet"
@@ -371,7 +386,7 @@ onBeforeUnmount(() => {
     >
       <header class="flex items-start gap-2 pr-1">
         <div class="min-w-0 flex-1">
-          <h1 class="m-0! font-heading text-[32px] leading-9 font-bold tracking-[-0.8px]">
+          <h1 ref="rulesHeading" tabindex="-1" class="m-0! font-heading text-[32px] leading-9 font-bold tracking-[-0.8px]">
             Rules
           </h1>
           <p class="m-0! mt-0.5! truncate text-base text-muted">
@@ -430,10 +445,15 @@ onBeforeUnmount(() => {
           {{ option.label }}<span :class="filter === option.value ? 'text-canvas/60' : 'text-muted'">{{ option.count }}</span>
         </button>
       </div>
-      <ul class="m-0! mt-2! flex min-h-0 flex-1 list-none flex-col gap-2.5 overflow-y-auto overscroll-contain p-0! pb-6! [scrollbar-width:thin]" data-testid="rules">
+      <ul ref="ruleList" class="m-0! mt-2! flex min-h-0 flex-1 list-none flex-col gap-2.5 overflow-y-auto overscroll-contain p-0! pb-6! [scrollbar-width:thin]" data-testid="rules">
         <li v-for="rule in visible" :key="rule.id">
           <article class="relative rounded-[22px] border py-3.5 pr-3.5 pl-4" :class="shownId === rule.id && wide ? 'border-accent/30 bg-soft' : rule.blocks.length ? 'border-line bg-transparent' : 'border-line bg-surface'">
-            <button class="absolute inset-0 rounded-[22px] focus-visible:outline-2 focus-visible:outline-accent" :aria-label="`Open ${rule.name}`" @click="select(rule)" />
+            <button
+              class="absolute inset-0 rounded-[22px] focus-visible:outline-2 focus-visible:outline-accent"
+              :aria-label="`Open ${rule.name}`"
+              :data-rule-row="rule.id"
+              @click="select(rule)"
+            />
             <div class="pointer-events-none">
               <div class="flex items-center gap-2">
                 <span class="inline-flex min-w-0 items-center gap-1.5 rounded-full bg-hover py-0.5 pr-2.5 pl-1.5 text-xs font-semibold text-muted">

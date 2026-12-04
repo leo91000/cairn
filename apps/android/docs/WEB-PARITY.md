@@ -44,6 +44,14 @@ Sur le web mobile, **Back to settings** depuis Beacon rend le focus à
 les réglages du compte sur Beacon conserve la conversation et
 transfère ses brouillons entre origines. Quand le stockage de session est plein,
 l’historique du navigateur conserve la destination de retour après rechargement.
+Si les droits d’un membre arrivent au retour de Beacon, son texte et son choix
+**Plan first** suivent l’agent autorisé dont le champ est libre. Les réglages
+Android restent dans l’application.
+Sur le web, fermer la fiche compacte d’une règle rend le focus à sa ligne,
+à la première règle visible ou au titre de la liste si elle est vide.
+Sur Android, les statuts du Fil et les résumés de **Réglages** utilisent les
+couleurs de texte du thème natif, avec un contraste d’au moins 4,5:1 en clair
+comme en sombre.
 Sur le web, la fiche **Connection** reste ouverte au changement de largeur et
 rend le focus au contrôle visible. Annuler une nouvelle conversation lancée
 depuis la palette rend le focus au champ en cours d’édition.

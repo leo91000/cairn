@@ -507,7 +507,8 @@ it.each([
   { quotaFull: false, text: 'Plan before access loads' },
   { quotaFull: true, text: 'Plan before access loads' },
   { quotaFull: true, text: '' },
-])('migrates a provisional Plan draft to the authorized agent ($quotaFull, $text)', async ({ quotaFull, text }) => {
+  { quotaFull: false, text: 'Ordinary draft', plan: 'false' },
+])('migrates a provisional draft after the Account visit ($quotaFull, $text)', async ({ quotaFull, text, plan = 'true' }) => {
   const scope = { accountId: 'member', installationId: 'installation' }
   const storage = useLocalStorage()
   const session = new Map<string, string>()
@@ -527,17 +528,40 @@ it.each([
   session.set(provisional, 'Stale Main draft')
   session.set(`${provisional}:plan`, 'false')
 
-  leaving.saveWorkspaceDraft(provisional, text, 'true', { scope })
-  leaving.saveWorkspaceDraft(authorized, text, 'true', { scope, previousKey: provisional })
+  leaving.saveWorkspaceDraft(provisional, text, plan, { scope })
   const id = leaving.stashAccountDrafts(scope.accountId, scope.installationId)
   expect(!!id).toBe(quotaFull)
 
   vi.resetModules()
   const returning = await import('../src/workspace-drafts')
   returning.restoreAccountDrafts(id, scope.accountId, scope.installationId)
-  expect(returning.readWorkspaceDraft(provisional)).toEqual({ text: null, plan: null })
-  expect(returning.readWorkspaceDraft(authorized)).toMatchObject({ text, plan: 'true' })
+  returning.migrateWorkspaceDraft(provisional, authorized, scope)
+
+  vi.resetModules()
+  const reloading = await import('../src/workspace-drafts')
+  reloading.restoreAccountDrafts(id, scope.accountId, scope.installationId)
+  expect(reloading.readWorkspaceDraft(provisional)).toEqual({ text: null, plan: null })
+  expect(reloading.readWorkspaceDraft(authorized)).toMatchObject({ text, plan })
   expect(storage.size).toBe(quotaFull ? 1 : 0)
+})
+
+it('preserves both drafts if the authorized agent already has a draft', async () => {
+  fullSessionStorage()
+  useLocalStorage()
+  const scope = { accountId: 'member', installationId: 'installation' }
+  const {
+    migrateWorkspaceDraft,
+    readWorkspaceDraft,
+    saveWorkspaceDraft,
+    workspaceDraftKey,
+  } = await import('../src/workspace-drafts')
+  const provisional = workspaceDraftKey(scope.installationId, undefined, 'main', '')
+  const authorized = workspaceDraftKey(scope.installationId, undefined, 'research', '')
+  saveWorkspaceDraft(provisional, 'Provisional draft', 'true', { scope })
+  saveWorkspaceDraft(authorized, 'Existing draft', 'false', { scope })
+  migrateWorkspaceDraft(provisional, authorized, scope)
+  expect(readWorkspaceDraft(provisional)).toMatchObject({ text: 'Provisional draft', plan: 'true' })
+  expect(readWorkspaceDraft(authorized)).toMatchObject({ text: 'Existing draft', plan: 'false' })
 })
 
 it('removes expired account drafts and keeps in-memory edits when both stores are full', async () => {

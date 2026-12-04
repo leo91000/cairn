@@ -1,4 +1,5 @@
 import type { Page, Route } from '@playwright/test'
+import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import { expect, useRelayForHttpMocks } from './fixtures'
 import { sidebar } from './navigation'
 
@@ -21,7 +22,7 @@ export async function fillSessionStorage(page: Page) {
   })
 }
 
-export async function expectProvisionalDraftSurvivesAccount(page: Page, workspaceUrl: string, agentName: string, quotaFull: boolean) {
+export async function expectProvisionalDraftSurvivesAccount(page: Page, workspaceUrl: string, installationId: string, agentName: string, quotaFull: boolean) {
   await useRelayForHttpMocks(page)
   const permissions = '**/api/usable-agents'
   const hold = Promise.withResolvers<void>()
@@ -49,7 +50,29 @@ export async function expectProvisionalDraftSurvivesAccount(page: Page, workspac
     await expect(plan).toHaveAttribute('aria-pressed', 'true')
     expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(!quotaFull)
 
-    hold.resolve()
+    await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+    await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+
+    if (new URL(page.url()).origin === new URL(workspaceUrl).origin) {
+      // The path-based Account page shares the workspace document. Let access resolve here.
+      const response = page.waitForResponse(permissions, { timeout: 7000 })
+      hold.resolve()
+      await (await response).finished()
+      await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+    }
+    else {
+      // The subdomain return mounts a new workspace document with access still pending.
+      const returning = page.waitForRequest(permissions, { timeout: 7000 })
+      await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+      await returning
+      await expect(agent).toHaveCount(0)
+      await expect(composer).toHaveValue(text)
+      await expect(plan).toHaveAttribute('aria-pressed', 'true')
+      hold.resolve()
+    }
+
+    await expect(page).toHaveURL(workspaceUrl)
     await expect(agent).toBeChecked()
     await expect(composer).toHaveValue(text)
     await expect(plan).toHaveAttribute('aria-pressed', 'true')
@@ -59,16 +82,16 @@ export async function expectProvisionalDraftSurvivesAccount(page: Page, workspac
     await page.unroute(permissions, delayPermissions)
   }
 
-  await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
-  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
-  await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
-  await expect(page).toHaveURL(workspaceUrl)
-  for (const reload of [false, true]) {
-    if (reload)
-      await page.reload()
-    await expect(agent).toBeChecked()
-    await expect(composer).toHaveValue(text)
-    await expect(plan).toHaveAttribute('aria-pressed', 'true')
-  }
+  await page.reload()
+  await expect(agent).toBeChecked()
+  await expect(composer).toHaveValue(text)
+  await expect(plan).toHaveAttribute('aria-pressed', 'true')
+
+  const provisional = `cairn-chat-draft:${installationId}:new:${MAIN_AGENT_ID}:`
+  const provisionalCleared = await page.evaluate((key) => {
+    const backups = Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:'))
+    return sessionStorage.getItem(key) === null && sessionStorage.getItem(`${key}:plan`) === null
+      && backups.every(backup => JSON.parse(localStorage.getItem(backup)!).entries.every(([entry]: [string]) => entry !== key))
+  }, provisional)
+  expect(provisionalCleared).toBe(true)
 }

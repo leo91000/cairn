@@ -295,7 +295,7 @@ async function runInstallationSubdomainJourney(
           expect(await ownerWrite(`/api/agents/${agent.id}/accounts/${accountId}`, 'PUT', { agentId: agent.id, accountId })).toBe(true)
           const usable = await tab.evaluate(path => fetch(path).then(response => response.json()), `${apiRoot}/api/usable-agents`)
           expect(usable).toEqual({ agentIds: [agent.id] })
-          await expectProvisionalDraftSurvivesAccount(tab, workspace, agent.name, scenario === 'provisional-quota')
+          await expectProvisionalDraftSurvivesAccount(tab, workspace, installation.id, agent.name, scenario === 'provisional-quota')
         }
         finally {
           await member.close()

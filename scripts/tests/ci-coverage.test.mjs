@@ -533,8 +533,16 @@ describe('parallel CI coverage', () => {
       'VITE_CAIRN_TEST_RESUME_DIAGNOSTICS=true pnpm exec vite build --config apps/web/vite.config.ts',
     ])
 
-    const ruleHistoryJourneys = browser.steps.find(step => step.name === 'Run rule editor and history journeys')
-    expect(ruleHistoryJourneys['timeout-minutes']).toBe(7)
+    for (const [browserName, project, output] of [
+      ['Chromium', 'journeys-rules', 'rules-pages-chromium'],
+      ['WebKit', 'layout-webkit-rules', 'rules-pages-webkit'],
+    ]) {
+      const step = browser.steps.find(step => step.name === `Run ${browserName} rule and history journeys`)
+      expect(step).toMatchObject({
+        'timeout-minutes': 7,
+        'run': `pnpm test:e2e --project=${project} --workers=1 --retries=0 --fail-on-flaky-tests --output=test-results/${output}`,
+      })
+    }
 
     const existingRuleEditorJourneys = browser.steps.find(step => step.name === 'Run existing rule editor journeys')
     expect(existingRuleEditorJourneys['timeout-minutes']).toBe(7)

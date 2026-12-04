@@ -24,6 +24,7 @@ import {
 import { useRoute, useRouter } from 'vue-router'
 import { providers } from '../../../../packages/contracts/accounts'
 import { latestArtifacts } from '../../../../packages/contracts/artifacts'
+import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { compactChat } from '../../../../packages/contracts/generated/compactChat'
 import { createChat } from '../../../../packages/contracts/generated/createChat'
 import { deleteChatMessage } from '../../../../packages/contracts/generated/deleteChatMessage'
@@ -159,7 +160,12 @@ import { delegatedChatsKey, openSubagentKey, subagentState } from '../subagents'
 import { iconButton } from '../ui'
 import { useLiveRun } from '../use-live-run'
 import { workspaceActionsKey } from '../workspace-actions'
-import { readWorkspaceDraft, saveWorkspaceDraft, workspaceDraftKey } from '../workspace-drafts'
+import {
+  migrateWorkspaceDraft,
+  readWorkspaceDraft,
+  saveWorkspaceDraft,
+  workspaceDraftKey,
+} from '../workspace-drafts'
 import { chatPath } from '../workspace-links'
 
 const router = useRouter()
@@ -686,7 +692,6 @@ const draftScope = { accountId: state.accountId, installationId: state.installat
 let createdChat: Chat | undefined
 let draftKey = ''
 let restoringDraft = false
-let draftEdited = false
 let waitingForDraftAgent = state.usableAgents === null
 
 function persistDraft(key: string, text: string | null, plan: string | null, options?: { previousKey?: string, sent?: boolean }) {
@@ -700,11 +705,19 @@ function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
     persistDraft(key, text, String(plan))
 }
 
-function loadDraft(keepPlanning = false) {
+function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boolean, previousKey?: string } = {}) {
   restoringDraft = true
   try {
+    if (previousKey && !projects.value.some(project => project.value === projectId.value))
+      projectId.value = ''
+
     draftKey = workspaceDraftKey(draftScope.installationId, selectedChatId.value, agentId.value, projectId.value)
-    draftEdited = false
+    if (previousKey) {
+      const id = migrateWorkspaceDraft(previousKey, draftKey, draftScope)
+      if (id)
+        rememberAccountDraftReturn(id)
+    }
+
     const saved = readWorkspaceDraft(draftKey)
     const incomingText = typeof route.query.draft === 'string' ? route.query.draft : undefined
     draft.value = saved.text ?? incomingText ?? ''
@@ -720,7 +733,13 @@ function loadDraft(keepPlanning = false) {
   }
 }
 
-loadDraft()
+// On a path-based installation, access can finish loading while Account settings is open.
+const linkedAgent = typeof route.query.agent === 'string' ? route.query.agent : ''
+const requestedMain = !linkedAgent || linkedAgent === MAIN_AGENT_ID
+const provisionalMainKey = !route.params.id && requestedMain && agentId.value && !canUseAgent(state.usableAgents, MAIN_AGENT_ID)
+  ? workspaceDraftKey(draftScope.installationId, undefined, MAIN_AGENT_ID, projectId.value)
+  : undefined
+loadDraft({ previousKey: provisionalMainKey })
 watch([() => state.usableAgents, agents], ([usable]) => {
   if (route.params.id || usable === null)
     return
@@ -736,21 +755,8 @@ watch([() => state.usableAgents, agents], ([usable]) => {
 
   agentId.value = agent
   // The initial agent can be a placeholder while a member's access is loading.
-  if (waitingForDraftAgent && agent) {
-    if (!projects.value.some(project => project.value === projectId.value))
-      projectId.value = ''
-
-    const editedDraft = draftEdited && (draft.value || planning.value)
-    if (!editedDraft && !attachments.value.length) {
-      loadDraft()
-    }
-    else {
-      const previousKey = draftKey
-      draftKey = workspaceDraftKey(draftScope.installationId, selectedChatId.value, agent, projectId.value)
-      if (editedDraft)
-        persistDraft(draftKey, draft.value, String(planning.value), { previousKey })
-    }
-  }
+  if (waitingForDraftAgent && agent)
+    loadDraft({ previousKey: draftKey })
 
   if (agent)
     waitingForDraftAgent = false
@@ -768,14 +774,12 @@ watch(selectedChatId, (id, previous) => {
       persistDraft(destinationKey, readWorkspaceDraft(destinationKey).text, previousDraft.plan, { previousKey })
   }
 
-  loadDraft(!!createdChat && (id === createdChat.id || chatId.value === createdChat.slug))
+  loadDraft({ keepPlanning: !!createdChat && (id === createdChat.id || chatId.value === createdChat.slug) })
 })
 watch([draft, planning], () => {
   // Save user changes before a navigation can change the destination key.
-  if (!restoringDraft) {
-    draftEdited = true
+  if (!restoringDraft)
     saveDraft()
-  }
 }, { flush: 'sync' })
 watch(agentId, () => {
   if (!projects.value.some(project => project.value === projectId.value))
@@ -1500,7 +1504,7 @@ watch(chatId, (id) => {
   }
 
   // Plan mode follows the first message into the conversation it created.
-  loadDraft(opening)
+  loadDraft({ keepPlanning: opening })
 })
 
 function key(event: KeyboardEvent) {

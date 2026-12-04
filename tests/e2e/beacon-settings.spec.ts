@@ -55,7 +55,7 @@ for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-q
         const usable = await tab.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/usable-agents`)
         expect(await usable.json()).toEqual({ agentIds: [agent.id] })
         if (provisional) {
-          await expectProvisionalDraftSurvivesAccount(tab, workspaceUrl, agent.name, scenario === 'provisional-quota')
+          await expectProvisionalDraftSurvivesAccount(tab, workspaceUrl, workspace.installationId, agent.name, scenario === 'provisional-quota')
           return
         }
 

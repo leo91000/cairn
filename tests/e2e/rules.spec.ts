@@ -150,6 +150,38 @@ for (const selection of ['manual', 'automatic'] as const) {
   })
 }
 
+test('dismissing a compact rule sheet returns focus to the list', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1181, height: 900 })
+  const fixture = await rulesFixture(workspace)
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
+  await page.goto(workspacePath('/rules'))
+  await signIn(page)
+
+  const inline = page.getByRole('region', { name: 'Selected rule', exact: true })
+  const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
+  const row = page.getByRole('button', { name: `Open ${rule.definition.name}`, exact: true })
+
+  await inline.getByRole('button', { name: 'Versions', exact: true }).press('Enter')
+  await page.setViewportSize({ width: 1180, height: 900 })
+  await expect(sheet.getByRole('button', { name: 'Versions', exact: true })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(sheet).toBeHidden()
+  await expect(row).toBeFocused()
+
+  await row.click()
+  await sheet.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(sheet).toBeHidden()
+  await expect(row).toBeFocused()
+
+  await row.press('Enter')
+  await sheet.getByRole('button', { name: 'Delete', exact: true }).press('Enter')
+  await page.getByRole('dialog', { name: 'Delete this rule?', exact: true })
+    .getByRole('button', { name: 'Delete the rule', exact: true })
+    .press('Enter')
+  await expect(sheet).toBeHidden()
+  await expect(page.getByRole('heading', { name: 'Rules', exact: true })).toBeFocused()
+})
+
 test('active and stopped rule labels meet AA contrast in both themes', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const fixture = await rulesFixture(workspace)

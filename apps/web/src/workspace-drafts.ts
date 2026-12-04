@@ -41,6 +41,15 @@ function hasDraftContent(draft: WorkspaceDraft) {
   return !!draft.text || draft.plan === 'true'
 }
 
+export function migrateWorkspaceDraft(previousKey: string, key: string, scope: DraftScope) {
+  if (previousKey === key || hasDraftContent(readWorkspaceDraft(key)))
+    return
+
+  const { text, plan } = readWorkspaceDraft(previousKey)
+  if (hasDraftContent({ text, plan }))
+    return saveWorkspaceDraft(key, text, plan, { scope, previousKey })
+}
+
 export function saveWorkspaceDraft(
   key: string,
   text: string | null,
