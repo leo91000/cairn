@@ -2,6 +2,8 @@ import type { Page, Request } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { renderedOutlineContrast, renderedPlaceholderContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import {
+  expectClearedDraftStaysCleared,
+  expectLegacyDraftSurvivesRedirect,
   expectNewerProvisionalDraftSurvives,
   expectProvisionalDraftSurvivesAccount,
   fillSessionStorage,
@@ -1034,10 +1036,88 @@ isolatedWorkspaceTest('middle-clicking Back to Cairn recovers a quota-limited pa
     await expect(tab).toHaveURL(workspaceUrl)
     await expect(tab.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(text)
     await expect(tab.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await fillSessionStorage(tab)
+    await tab.getByRole('textbox', { name: 'Message', exact: true }).fill('Edited in the second tab')
   }
   finally {
     await tab.close()
   }
+
+  await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+  await expect(composer).toHaveValue(text)
+  await expect(plan).toHaveAttribute('aria-pressed', 'true')
+})
+
+isolatedWorkspaceTest('a path-based Account history entry cannot restore an explicitly cleared quota-limited Plan draft', async ({ page, workspace }) => {
+  const settings = await workspace.api('/api/settings/chat-plan')
+  await workspace.api('/api/settings/chat-plan', 'PUT', { ...settings, enabled: true })
+  const workspaceUrl = new URL(workspacePath('/chats'), workspace.url).href
+  await page.goto(workspaceUrl)
+  await signIn(page)
+  await expectClearedDraftStaysCleared(page, workspaceUrl)
+})
+
+isolatedWorkspaceTest('upgrading restores merge-base text and Plan and sign-out scrubs every legacy draft', async ({ page, workspace }) => {
+  const settings = await workspace.api('/api/settings/chat-plan')
+  await workspace.api('/api/settings/chat-plan', 'PUT', { ...settings, enabled: true })
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const path = workspacePath(`/chats/${chat.id}`)
+  await page.goto(path)
+  await signIn(page)
+  await page.evaluate(({ installation, chat }) => {
+    const key = `cairn-chat-draft:${installation}:${chat}`
+    sessionStorage.setItem(key, 'Unsaved before the upgrade')
+    sessionStorage.setItem(`${key}:plan`, 'true')
+    sessionStorage.setItem('cairn-chat-draft:another-installation:new:main:', 'Legacy text outside this installation')
+  }, { installation: workspace.installationId, chat: chat.id })
+  await page.reload()
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('Unsaved before the upgrade')
+  await expect(page.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  expect(await page.evaluate(key => sessionStorage.getItem(key), `cairn-chat-draft:${workspace.installationId}:${chat.id}`)).toBeNull()
+
+  await signOutFromMenu(page)
+  await page.waitForURL(new URL('/', workspace.url).href)
+  await expect(page.getByLabel('Email address', { exact: true })).toBeVisible()
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('cairn-chat-draft')))).toEqual([])
+})
+
+isolatedWorkspaceTest('path-based sign-out revokes drafts in tabs that were away from Cairn', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const path = workspacePath(`/chats/${chat.id}`)
+  await page.goto(path)
+  await signIn(page)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  const text = 'Draft from the prior sign-in'
+  const accountId = async () => (await (await page.request.get(`${workspace.url}/api/account/session`)).json()).account.id
+  const originalAccount = await accountId()
+  await composer.fill(text)
+  const key = await page.evaluate(text => Object.keys(sessionStorage).find(key => sessionStorage.getItem(key) === text), text)
+  expect(key).toBeTruthy()
+  await page.goto('about:blank')
+
+  const tab = await page.context().newPage()
+  try {
+    await tab.goto(new URL(path, workspace.url).href)
+    await signOutFromMenu(tab)
+    await tab.waitForURL(new URL('/', workspace.url).href)
+    await expect(tab.getByLabel('Email address', { exact: true })).toBeVisible()
+    workspace.expireEmailDeliveryCooldown()
+    await signIn(tab)
+    expect(await accountId()).toBe(originalAccount)
+    await page.goto(new URL(path, workspace.url).href)
+    await expect(composer).toHaveValue('')
+    expect(await page.evaluate(key => key && sessionStorage.getItem(key), key)).toBeNull()
+  }
+  finally {
+    await tab.close()
+  }
+})
+
+isolatedWorkspaceTest('a legacy draft survives the path-based UUID to slug redirect without leaking in HTTP', async ({ page, workspace }) => {
+  const destination = new URL(workspacePath('/chats'), workspace.url).href
+  await page.goto(destination)
+  await signIn(page)
+  await expectLegacyDraftSurvivesRedirect(page, `${workspace.url}/installations/${workspace.installationId}/chats`, destination)
 })
 
 async function inviteDraftMember(ownerPage: Page, memberPage: Page, workspace: Workspace, agentId: string, email: string) {

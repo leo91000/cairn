@@ -51,6 +51,7 @@ async function navigationSetup() {
   vi.stubGlobal('fetch', fetch)
   const api = await import('../src/api')
   const beaconSession = await import('../src/beacon-session')
+  const legacyDraftLocation = await import('../src/legacy-draft-location')
   const transfer = Promise.withResolvers<string | undefined>()
   const handoff = vi.fn(() => transfer.promise)
   const imports: Record<string, any> = {
@@ -81,6 +82,7 @@ async function navigationSetup() {
     },
     './client-performance-runtime': { startClientPerformance: () => ({ stop() {} }) },
     './draft-transfer': { transferInstallationDrafts: handoff },
+    './legacy-draft-location': legacyDraftLocation,
   }
   const source = readFileSync(new URL('../src/BeaconApp.vue', import.meta.url), 'utf8')
   const script = compileScript(parse(source).descriptor, { id: 'installation-navigation-test' }).content

@@ -70,6 +70,7 @@ import {
   Settings,
 } from './icons'
 import { installationKey } from './installation-context'
+import { forwardLegacyDraft } from './legacy-draft-location'
 import { focusAfterAsyncAction } from './navigation-focus'
 import Authorize from './views/Authorize.vue'
 import {
@@ -623,6 +624,7 @@ async function navigateInstallation(value: { id: string, slug?: string }, destin
         target.searchParams.set('cairn_draft_transfer', transferId)
     }
 
+    forwardLegacyDraft(target)
     redirect(target.href)
   }
   catch (cause) {

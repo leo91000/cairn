@@ -10,12 +10,14 @@ import {
   clearPendingWorkspaceDrafts,
   forgetAccountDrafts,
   forgetConversationDrafts,
-  forgetRevokedAccountDrafts,
   listenForDraftCleanup,
   migrateWorkspaceDraft,
   onDraftCleanup,
   readWorkspaceDraft,
+  reconcileConversationDraft,
+  reconcileWorkspaceDrafts,
   restoreAccountDrafts,
+  rotateDraftGeneration,
   saveWorkspaceDraft,
   stashAccountDrafts,
   workspaceDraftKey,
@@ -127,7 +129,7 @@ it.each([false, true])('restores Account text and Plan in a new tab when origina
   expect(sessionStorage.getItem(chat)).toBe('Plan for the original tab')
 })
 
-it('preserves the original immutable snapshot when a second quota-limited tab edits and clears its copy', () => {
+it('preserves the original immutable snapshot when a second quota-limited tab edits its copy', () => {
   vi.stubGlobal('sessionStorage', storage(true))
   saveWorkspaceDraft(chat, 'Owner’s original Plan', 'true', { scope })
   const id = stashAccountDrafts(scope.accountId, scope.installationId)!
@@ -143,8 +145,6 @@ it('preserves the original immutable snapshot when a second quota-limited tab ed
   restoreAccountDrafts(undefined, secondWorkingId, scope)
   expect(readWorkspaceDraft(chat)).toEqual({ text: 'Second tab edits', plan: 'false' })
 
-  saveWorkspaceDraft(chat, '', 'false', { scope })
-  expect(activeWorkingDraftId()).toBeUndefined()
   expect(localStorage.getItem(backupKey(id))).toBe(original)
   clearPendingWorkspaceDrafts()
   restoreAccountDrafts(id, undefined, scope)
@@ -229,7 +229,7 @@ it('moves a recovered provisional draft to the authorized key even at quota', ()
   expect(readWorkspaceDraft(authorized)).toEqual({ text: 'Plan before access loads', plan: 'true' })
 })
 
-it('drops the working fallback when the draft is sent but keeps Plan in its session', () => {
+it('drops the working fallback and invalidates the snapshot when sent but keeps Plan in its session', () => {
   vi.stubGlobal('sessionStorage', storage(true))
   saveWorkspaceDraft(chat, 'Draft to send', 'true', { scope })
   const id = stashAccountDrafts(scope.accountId, scope.installationId)!
@@ -239,6 +239,39 @@ it('drops the working fallback when the draft is sent but keeps Plan in its sess
   expect(activeWorkingDraftId()).toBeUndefined()
   expect(stashAccountDrafts(scope.accountId, scope.installationId)).toBeUndefined()
   expect(readWorkspaceDraft(chat)).toEqual({ text: '', plan: 'true' })
+  expect(localStorage.getItem(backupKey(id))).toBeNull()
+})
+
+it('never restores a quota-limited Account snapshot after explicitly clearing text and Plan', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  saveWorkspaceDraft(chat, 'Plan before opening Account', 'true', { scope })
+  saveWorkspaceDraft(otherChat, 'Unrelated draft', 'true', { scope })
+  const id = stashAccountDrafts(scope.accountId, scope.installationId)
+
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(id, undefined, scope)
+  const workingId = activeWorkingDraftId()
+  saveWorkspaceDraft(chat, '', 'true', { scope })
+  saveWorkspaceDraft(chat, '', 'false', { scope })
+
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(id, workingId, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: null, plan: null })
+  expect(readWorkspaceDraft(otherChat)).toEqual({ text: 'Unrelated draft', plan: 'true' })
+})
+
+it('clears only recovered snapshots and follows their original keys through slug resolution', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  saveWorkspaceDraft(slug, 'Before resolution', 'true', { scope })
+  const recovered = stashAccountDrafts(scope.accountId, scope.installationId)!
+  const independent = stashAccountDrafts(scope.accountId, scope.installationId)!
+
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(recovered, undefined, scope)
+  reconcileConversationDraft(slug, chat, scope)
+  saveWorkspaceDraft(chat, '', 'false', { scope })
+  expect(localStorage.getItem(backupKey(recovered))).toBeNull()
+  expect(localStorage.getItem(backupKey(independent))).not.toBeNull()
 })
 
 it('keeps Plan after clearing the text while session storage is full', () => {
@@ -314,12 +347,94 @@ it('scrubs old-generation copies on a subdomain after sign-out on the Beacon ori
   saveWorkspaceDraft(chat, 'Other account’s draft', 'false', { scope })
   vi.stubGlobal('document', { cookie: 'cairn_draft_generation_owner=12345678-1234-1234-1234-123456789abc' })
 
-  forgetRevokedAccountDrafts()
+  reconcileWorkspaceDrafts()
   expect(localStorage.length).toBe(0)
   expect(readWorkspaceDraft(ownerKey)).toEqual({ text: null, plan: null })
   expect(readWorkspaceDraft(chat)).toEqual({ text: 'Other account’s draft', plan: 'false' })
   saveWorkspaceDraft(ownerKey, 'An edit from the stale session', 'true', { scope: owner })
   expect(readWorkspaceDraft(ownerKey).text).toBeNull()
+})
+
+it('adopts merge-base text and Plan once and removes all legacy drafts on sign-out', () => {
+  const legacy = 'cairn-chat-draft:installation:chat-id'
+  const unrelated = 'cairn-chat-draft:other-installation:new:main:'
+  sessionStorage.setItem(legacy, 'Plan from the merge base')
+  sessionStorage.setItem(`${legacy}:plan`, 'true')
+  sessionStorage.setItem(`${unrelated}:plan`, 'true')
+
+  expect(readWorkspaceDraft(chat)).toEqual({ text: 'Plan from the merge base', plan: 'true' })
+  expect(sessionStorage.getItem(chat)).toBe('Plan from the merge base')
+  expect(sessionStorage.getItem(legacy)).toBeNull()
+  expect(sessionStorage.getItem(`${legacy}:plan`)).toBeNull()
+  forgetAccountDrafts(scope.accountId)
+  expect(sessionStorage.length).toBe(0)
+})
+
+it('purges path-based drafts with old or absent generations after a tab missed sign-out', () => {
+  const awayTab = sessionStorage
+  const legacy = 'cairn-chat-draft:installation:chat-id'
+  awayTab.setItem(legacy, 'Unclaimed merge-base draft')
+  saveWorkspaceDraft(chat, 'Draft before sign-out', 'true', { scope })
+
+  vi.stubGlobal('sessionStorage', storage())
+  rotateDraftGeneration(scope.accountId)
+  forgetAccountDrafts(scope.accountId)
+  const next = workspaceDraftKey(scope, 'chat-id', '', '')
+  expect(next).not.toBe(chat)
+
+  vi.stubGlobal('sessionStorage', awayTab)
+  expect(readWorkspaceDraft(chat).text).toBeNull()
+  expect(readWorkspaceDraft(next).text).toBeNull()
+  expect(awayTab.length).toBe(0)
+  saveWorkspaceDraft(next, 'Next signed-in session', 'false', { scope })
+  expect(readWorkspaceDraft(next).text).toBe('Next signed-in session')
+  const now = Date.now()
+  vi.spyOn(Date, 'now').mockReturnValue(now - 600000)
+  rotateDraftGeneration(scope.accountId)
+  expect(Number(workspaceDraftKey(scope, 'chat-id', '', '').split(':')[3])).toBeGreaterThan(Number(next.split(':')[3]))
+})
+
+it('reconciles persisted permanent deletion after a tab was away, then expires the marker', () => {
+  const now = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  const awayTab = sessionStorage
+  const legacy = 'cairn-chat-draft:installation:chat-slug'
+  awayTab.setItem(legacy, 'Unclaimed slug draft')
+  saveWorkspaceDraft(chat, 'UUID draft', 'true', { scope })
+  saveWorkspaceDraft(slug, 'Slug draft', 'false', { scope })
+  saveWorkspaceDraft(otherChat, 'Different chat', 'false', { scope })
+
+  vi.stubGlobal('sessionStorage', storage())
+  forgetConversationDrafts(scope.installationId, 'chat-id', 'chat-slug')
+  vi.stubGlobal('sessionStorage', awayTab)
+  reconcileWorkspaceDrafts()
+  for (const key of [chat, slug, legacy]) {
+    expect(awayTab.getItem(key)).toBeNull()
+    expect(awayTab.getItem(`${key}:plan`)).toBeNull()
+  }
+
+  expect(readWorkspaceDraft(otherChat).text).toBe('Different chat')
+  clock.mockReturnValue(now + 7 * 86400000)
+  reconcileWorkspaceDrafts()
+  expect(localStorage.length).toBe(0)
+})
+
+it('reconciles slug drafts into the canonical UUID by timestamp and retires the alias', () => {
+  saveWorkspaceDraft(slug, 'Draft while resolving', 'true', { scope })
+  reconcileConversationDraft(slug, chat, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: 'Draft while resolving', plan: 'true' })
+  expect(readWorkspaceDraft(slug).text).toBeNull()
+
+  saveWorkspaceDraft(slug, 'Stale slug draft', 'true', { scope })
+  saveWorkspaceDraft(chat, 'Newer UUID draft', 'false', { scope })
+  reconcileConversationDraft(slug, chat, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: 'Newer UUID draft', plan: 'false' })
+  expect(readWorkspaceDraft(slug)).toEqual({ text: null, plan: null })
+
+  saveWorkspaceDraft(slug, 'Newer slug draft', 'true', { scope })
+  reconcileConversationDraft(slug, chat, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: 'Newer slug draft', plan: 'true' })
+  expect(readWorkspaceDraft(slug).text).toBeNull()
 })
 
 it('keeps edits in memory when both storage areas are full', () => {

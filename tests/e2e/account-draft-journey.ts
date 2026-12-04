@@ -1,4 +1,4 @@
-import type { Page, Route } from '@playwright/test'
+import type { Page, Request, Route } from '@playwright/test'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import { expect, useRelayForHttpMocks } from './fixtures'
 import { sidebar } from './navigation'
@@ -164,4 +164,66 @@ export async function openAccountReturnInNewTab(page: Page) {
   const newTab = page.context().waitForEvent('page')
   await link.click({ button: 'middle' })
   return newTab
+}
+
+export async function expectClearedDraftStaysCleared(page: Page, workspaceUrl: string) {
+  const text = 'Plan before explicitly clearing the draft'
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  const plan = page.getByRole('button', { name: 'Plan first', exact: true })
+  const profile = page.getByRole('heading', { name: 'Profile', exact: true })
+  const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+  await expect(plan).toBeEnabled()
+  await fillSessionStorage(page)
+  await composer.fill(text)
+  await plan.click()
+  expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
+
+  await sidebar(page).getByRole('button', { name: /^Account(?::|$)/ }).click()
+  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+  await expect(profile).toBeVisible()
+  await back.click()
+  await expect(page).toHaveURL(workspaceUrl)
+  await expect(composer).toHaveValue(text)
+  await expect(plan).toHaveAttribute('aria-pressed', 'true')
+
+  await composer.fill('')
+  await plan.click()
+  await page.goBack()
+  await expect(profile).toBeVisible()
+  await page.reload()
+  await expect(profile).toBeVisible()
+  await back.click()
+  await expect(page).toHaveURL(workspaceUrl)
+  await expect(composer).toHaveValue('')
+  await expect(plan).toHaveAttribute('aria-pressed', 'false')
+}
+
+export async function expectLegacyDraftSurvivesRedirect(page: Page, entry: string, destination: string) {
+  const text = 'Example'
+  const legacy = `${entry}?draft=${text}`
+  const requests: Request[] = []
+  const record = (request: Request) => {
+    if (request.url() !== legacy)
+      requests.push(request)
+  }
+
+  page.on('request', record)
+  // Give the browser the legacy address while fetching the first document from
+  // its clean URL. A real initial HTTP navigation containing a query has
+  // already disclosed that query by the time any browser code can run.
+  await page.route(legacy, route => route.continue({ url: entry }), { times: 1 })
+
+  try {
+    await page.goto(legacy)
+    await expect(page).toHaveURL(destination)
+    await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(text)
+    expect(requests.some(request => request.isNavigationRequest() && request.url() === destination)).toBe(true)
+    for (const request of requests) {
+      expect(request.url()).not.toContain(text)
+      expect(request.headers().referer ?? '').not.toContain(text)
+    }
+  }
+  finally {
+    page.off('request', record)
+  }
 }

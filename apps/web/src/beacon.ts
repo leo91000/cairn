@@ -12,18 +12,18 @@ import { captureLegacyDraft } from './legacy-draft-location'
 import { workspaceRouter } from './router'
 import DraftTransfer from './views/DraftTransfer.vue'
 import { startWebUpdates } from './web-update'
-import { activeWorkingDraftId, forgetRevokedAccountDrafts, listenForDraftCleanup } from './workspace-drafts'
+import { activeWorkingDraftId, listenForDraftCleanup, reconcileWorkspaceDrafts } from './workspace-drafts'
 import '@fontsource-variable/dm-sans/wght.css'
 import '@fontsource-variable/manrope/wght.css'
 import './styles/index.css'
 
 captureLegacyDraft()
 listenForDraftCleanup()
-forgetRevokedAccountDrafts()
-window.addEventListener('pageshow', forgetRevokedAccountDrafts)
+reconcileWorkspaceDrafts()
+window.addEventListener('pageshow', reconcileWorkspaceDrafts)
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible')
-    forgetRevokedAccountDrafts()
+    reconcileWorkspaceDrafts()
 })
 prepareDraftTransfer()
 const accountDraftReturn = captureAccountDraftReturn()

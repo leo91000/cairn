@@ -14,7 +14,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { filList, showWholeFil } from './navigation'
+import { filList, showWholeFil, sidebar } from './navigation'
 
 test('conversation navigation uses desktop search and the phone switcher without losing drafts', async ({ page, workspace }) => {
   test.setTimeout(60000)
@@ -1276,46 +1276,112 @@ test('compaction is unavailable while a turn runs and explains why', async ({ pa
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
 })
 
-test('deleting a conversation in another tab clears its UUID and slug drafts from the open tab', async ({ page, workspace }) => {
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  const conversation = workspacePath(`/chats/${chat.slug}`)
-  await page.goto(workspacePath(`/chats/${chat.id}`))
-  await authenticateWorkspace(page)
+for (const away of [false, true]) {
+  test(`deleting a conversation clears its UUID and slug drafts from a tab that is ${away ? 'away from Cairn' : 'open'}`, async ({ page, workspace }) => {
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    const conversation = workspacePath(`/chats/${chat.slug}`)
+    await page.goto(workspacePath(`/chats/${chat.id}`))
+    await authenticateWorkspace(page)
 
-  const uidDraft = 'Unsent text in the first tab'
-  const slugDraft = 'Unsent text stored before the slug resolved'
-  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
-  await composer.fill(uidDraft)
-  // Seed the provisional slug copy left by editing before the first stream resolves.
-  await page.evaluate(({
-    id,
-    slug,
-    uidDraft,
-    slugDraft,
-  }) => {
-    const key = Object.keys(sessionStorage).find(key => key.endsWith(`:${id}`) && sessionStorage.getItem(key) === uidDraft)
-    if (!key)
-      throw new Error('Expected the resolved UUID draft')
-    sessionStorage.setItem(key.slice(0, -id.length) + slug, slugDraft)
-  }, {
-    id: chat.id,
-    slug: chat.slug,
-    uidDraft,
-    slugDraft,
+    const uidDraft = 'Unsent text in the first tab'
+    const slugDraft = 'Unsent text stored before the slug resolved'
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    await composer.fill(uidDraft)
+    // Seed the provisional slug copy left by editing before the first stream resolves.
+    await page.evaluate(({
+      id,
+      slug,
+      uidDraft,
+      slugDraft,
+    }) => {
+      const key = Object.keys(sessionStorage).find(key => key.endsWith(`:${id}`) && sessionStorage.getItem(key) === uidDraft)
+      if (!key)
+        throw new Error('Expected the resolved UUID draft')
+      sessionStorage.setItem(key.slice(0, -id.length) + slug, slugDraft)
+    }, {
+      id: chat.id,
+      slug: chat.slug,
+      uidDraft,
+      slugDraft,
+    })
+
+    if (away)
+      await page.goto('about:blank')
+
+    const tab = await page.context().newPage()
+    try {
+      await tab.goto(new URL(conversation, workspace.url).href)
+      await tab.getByRole('button', { name: 'Chat details', exact: true }).click()
+      await tab.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
+      await tab.getByRole('button', { name: 'Delete now', exact: true }).click()
+      await expect(tab).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
+      if (away)
+        await page.goto(new URL(workspacePath('/chats'), workspace.url).href)
+      await expect(composer).toHaveValue('')
+      await expect.poll(() => page.evaluate(({ id, slug }) => Object.keys(sessionStorage)
+        .filter(key => key.startsWith('cairn-chat-draft') && [id, slug].some(chat => key.endsWith(`:${chat}`) || key.endsWith(`:${chat}:plan`))), { id: chat.id, slug: chat.slug })).toEqual([])
+    }
+    finally {
+      await tab.close()
+    }
   })
+}
 
-  const tab = await page.context().newPage()
+test('returning from Account reconciles a provisional slug draft and reload keeps the newer UUID draft', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const title = 'Conversation resolved while Account is open'
+  workspace.service.store.put('chats', { ...chat, title })
+  const path = workspacePath(`/chats/${chat.slug}`)
+  const streams = /\/api\/chats(?:\/[^/?]+)?\/stream(?:\?|$)/
+  const hold = Promise.withResolvers<void>()
+  const delay = async (route: Route) => {
+    await hold.promise
+    await route.continue()
+  }
+
+  await useRelayForHttpMocks(page)
+  await page.route(streams, delay)
   try {
-    await tab.goto(new URL(conversation, workspace.url).href)
-    await tab.getByRole('button', { name: 'Chat details', exact: true }).click()
-    await tab.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
-    await tab.getByRole('button', { name: 'Delete now', exact: true }).click()
-    await expect(tab).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
-    await expect(composer).toHaveValue('')
-    await expect.poll(() => page.evaluate(({ id, slug }) => Object.keys(sessionStorage)
-      .filter(key => key.startsWith('cairn-chat-draft') && [id, slug].some(chat => key.endsWith(`:${chat}`) || key.endsWith(`:${chat}:plan`))), { id: chat.id, slug: chat.slug })).toEqual([])
+    await page.goto(path)
+    await authenticateWorkspace(page)
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    const original = 'Written on the slug URL before resolution'
+    await composer.fill(original)
+    const provisional = await page.evaluate((text) => {
+      const key = Object.keys(sessionStorage).find(key => sessionStorage.getItem(key) === text)
+      if (!key)
+        throw new Error('Expected the provisional draft in sessionStorage')
+      return { key, meta: sessionStorage.getItem(key.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'))! }
+    }, original)
+    expect(provisional.key).toMatch(new RegExp(`:${chat.slug}$`))
+
+    await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+    await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    const list = page.waitForResponse(response => /\/api\/chats\/stream(?:\?|$)/.test(response.url()) && response.ok())
+    hold.resolve()
+    await list
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible()
+    await expect(composer).toHaveValue(original)
+    expect(await page.evaluate(key => sessionStorage.getItem(key), provisional.key)).toBeNull()
+
+    const replacement = 'Newer text written under the UUID'
+    await composer.fill(replacement)
+    await page.evaluate(({ key, meta, text }) => {
+      // Re-create a stale alias left by a previous build after the UUID edit.
+      sessionStorage.setItem(key, text)
+      sessionStorage.setItem(`${key}:plan`, 'true')
+      sessionStorage.setItem(key.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'), meta)
+    }, { ...provisional, text: original })
+
+    await page.reload()
+    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible()
+    await expect(composer).toHaveValue(replacement)
+    expect(await page.evaluate(key => sessionStorage.getItem(key), provisional.key)).toBeNull()
   }
   finally {
-    await tab.close()
+    hold.resolve()
+    await page.unroute(streams, delay)
   }
 })

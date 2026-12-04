@@ -7,7 +7,13 @@ import { connect } from 'node:net'
 import { join } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
-import { expectProvisionalDraftSurvivesAccount, fillSessionStorage, openAccountReturnInNewTab } from './account-draft-journey'
+import {
+  expectClearedDraftStaysCleared,
+  expectLegacyDraftSurvivesRedirect,
+  expectProvisionalDraftSurvivesAccount,
+  fillSessionStorage,
+  openAccountReturnInNewTab,
+} from './account-draft-journey'
 import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
 import { signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
@@ -28,6 +34,14 @@ test('editing a quota-limited subdomain draft in a second tab preserves the orig
   await runInstallationSubdomainJourney(page, browser, testInfo, 'second-tab-quota')
 })
 
+test('a subdomain Account history entry cannot restore an explicitly cleared quota-limited Plan draft', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'cleared-draft')
+})
+
+test('a central legacy draft survives the subdomain redirect without leaking in HTTP', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-redirect')
+})
+
 test('Back to Cairn recovers the first quota-limited draft after ten more Account visits', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'concurrent-drafts')
 })
@@ -42,7 +56,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota',
+  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -169,6 +183,11 @@ async function runInstallationSubdomainJourney(
     const installation = session.installations[0]
     const csrf = { 'origin': hostedOrigin, 'x-csrf-token': session.csrf }
     const composer = page.getByLabel('Message', { exact: true })
+
+    if (scenario === 'legacy-redirect') {
+      await expectLegacyDraftSurvivesRedirect(page, `${origin}/installations/${installation.slug}/chats`, `${hostedOrigin}/chats`)
+      return
+    }
 
     const accountDraftBackups = (tab = page) => tab.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:')))
     const opaqueDraftId = 'cairn_account_drafts'
@@ -313,6 +332,11 @@ async function runInstallationSubdomainJourney(
       }
 
       await page.goto(workspace)
+      if (scenario === 'cleared-draft') {
+        await expectClearedDraftStaysCleared(page, workspace)
+        return
+      }
+
       await expect(planToggle).toBeEnabled()
       if (scenario !== 'second-tab-session')
         await fillSessionStorage(page)
@@ -352,10 +376,6 @@ async function runInstallationSubdomainJourney(
             await secondPlan.click()
             await tab.reload()
             await expect(secondComposer).toHaveValue('Second tab edited its own draft')
-            await expect(secondPlan).toHaveAttribute('aria-pressed', 'false')
-            await secondComposer.fill('')
-            await tab.reload()
-            await expect(secondComposer).toHaveValue('')
             await expect(secondPlan).toHaveAttribute('aria-pressed', 'false')
           }
         }

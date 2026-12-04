@@ -1,5 +1,6 @@
 import type { Locator, Page, WorkerInfo } from '@playwright/test'
 import { execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import {
   copyFile,
@@ -28,6 +29,7 @@ export interface Workspace {
   installationId: string
   installationSlug: string
   emailProof: () => { email: string, code: string }
+  expireEmailDeliveryCooldown: () => void
   setAccountUsage: (id: string, value: unknown) => Promise<void>
   setOpenCodeGoUsage: (id: string, apiKey: string, value: unknown) => void
   setLegacyCodexLogin: (available: boolean) => Promise<void>
@@ -357,6 +359,10 @@ async function withWorkspace(
       installationSlug,
       signIn,
       emailProof: () => ({ email: accountEmail, code: beacon.messages.at(-1)?.match(/\b\d{8}\b/)?.[0] ?? '' }),
+      expireEmailDeliveryCooldown: () => {
+        const digest = createHash('sha256').update(accountEmail).digest('hex')
+        executeBeaconSql(isolatedDatabase, `UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key = 'email:${digest}'`)
+      },
       projectPath,
       service,
       api,

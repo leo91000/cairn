@@ -4,7 +4,7 @@ import {
   it,
   vi,
 } from 'vitest'
-import { captureLegacyDraft, takeLegacyDraft } from '../src/legacy-draft-location'
+import { captureLegacyDraft, forwardLegacyDraft, takeLegacyDraft } from '../src/legacy-draft-location'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -34,4 +34,30 @@ it('only sends the origin as the referrer for Beacon account requests', async ()
     credentials: 'same-origin',
     referrerPolicy: 'origin',
   })
+})
+
+it.each([false, true])('hands a stripped legacy draft to a canonical URL across origins: %j', (crossOrigin) => {
+  const source = new URL('https://cairn.test/installations/uuid/chats?draft=Example#reply')
+  const target = new URL(crossOrigin ? 'https://quiet-cedar.cairn.test/chats#reply' : 'https://cairn.test/installations/quiet-cedar/chats#reply')
+  const entries = new Map<string, string>()
+  const replaceState = vi.fn()
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: (key: string, value: string) => entries.set(key, value),
+    removeItem: (key: string) => entries.delete(key),
+  })
+  vi.stubGlobal('window', { location: source, history: { state: null, replaceState } })
+  captureLegacyDraft()
+  forwardLegacyDraft(target)
+  expect(target.search).toBe('')
+  expect(target.hash).toBe(crossOrigin ? '#cairn_legacy_draft=Example&hash=%23reply' : '#reply')
+  expect(entries.size).toBe(crossOrigin ? 0 : 1)
+
+  vi.stubGlobal('window', { location: target, history: { state: null, replaceState } })
+  captureLegacyDraft()
+  expect(takeLegacyDraft(target.pathname)).toBe('Example')
+  expect(takeLegacyDraft(target.pathname)).toBeUndefined()
+  expect(entries.size).toBe(0)
+  if (crossOrigin)
+    expect(replaceState).toHaveBeenLastCalledWith(null, '', 'https://quiet-cedar.cairn.test/chats#reply')
 })

@@ -694,8 +694,7 @@ export async function logoutAccount() {
     if (!response.ok && response.status !== 401)
       throw new Error('Unable to sign out. Please try again.')
 
-    if (installationSubdomains)
-      rotateDraftGeneration(accountId, beaconOrigin)
+    rotateDraftGeneration(accountId, installationSubdomains ? beaconOrigin : undefined)
     forgetAccountDrafts(accountId)
     state.authenticated = false
     state.csrf = ''

@@ -167,6 +167,7 @@ import {
   migrateWorkspaceDraft,
   onDraftCleanup,
   readWorkspaceDraft,
+  reconcileConversationDraft,
   saveWorkspaceDraft,
   workspaceDraftKey,
 } from '../workspace-drafts'
@@ -179,17 +180,16 @@ const detail = ref<ChatDetail | null>(null)
 const recoverable = computed(() => detail.value?.lifecycle === 'trash' && (detail.value?.purgeAt ?? 0) > Date.now())
 const inactive = computed(() => !!detail.value?.lifecycle && detail.value.lifecycle !== 'active')
 const chatId = computed(() => typeof route.params.id === 'string' ? route.params.id : undefined)
-const selectedChatId = computed(() => {
+const resolvedChat = computed(() => {
   const key = chatId.value
   if (!key)
-    return undefined
-  const known = chats.value.find(chat => chat.id === key || chat.slug === key)
-  if (known)
-    return known.id
-  if (detail.value && (detail.value.id === key || detail.value.slug === key))
-    return detail.value.id
-  return key
+    return
+
+  return chats.value.find(chat => chat.id === key || chat.slug === key)
+    ?? (detail.value && (detail.value.id === key || detail.value.slug === key) ? detail.value : undefined)
 })
+const selectedChatId = computed(() => resolvedChat.value?.id ?? chatId.value)
+const resolvedChatSlug = computed(() => resolvedChat.value?.slug)
 // While a conversation opens, the header names it from the Fil.
 const listed = computed(() => chats.value.find(chat => chat.id === selectedChatId.value))
 const heading = computed(() => detail.value ?? listed.value)
@@ -699,7 +699,12 @@ let restoringDraft = false
 let draftEdited = false
 let waitingForDraftAgent = state.usableAgents === null
 
-function persistDraft(key: string, text: string | null, plan: string | null, options?: { previousKey?: string, sent?: boolean }) {
+function slugDraftKey() {
+  const slug = resolvedChatSlug.value
+  return slug ? workspaceDraftKey(draftScope, slug, agentId.value, projectId.value) : undefined
+}
+
+function persistDraft(key: string, text: string | null, plan: string | null, options?: { sent?: boolean }) {
   saveWorkspaceDraft(key, text, plan, { scope: draftScope, ...options })
   rememberWorkingDraft(activeWorkingDraftId())
 }
@@ -716,12 +721,13 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
       projectId.value = ''
 
     draftKey = workspaceDraftKey(draftScope, selectedChatId.value, agentId.value, projectId.value)
-    if (previousKey) {
+    if (previousKey)
       migrateWorkspaceDraft(previousKey, draftKey, draftScope, draftEdited)
-      rememberWorkingDraft(activeWorkingDraftId())
-    }
-
+    const slugKey = slugDraftKey()
+    if (slugKey)
+      reconcileConversationDraft(slugKey, draftKey, draftScope)
     const saved = readWorkspaceDraft(draftKey)
+    rememberWorkingDraft(activeWorkingDraftId())
     const incomingText = takeLegacyDraft(window.location.pathname)
     draft.value = saved.text ?? incomingText ?? ''
     if (saved.plan !== null || !keepPlanning)
@@ -772,19 +778,7 @@ watch([() => state.usableAgents, agents], ([usable]) => {
   if (agent)
     waitingForDraftAgent = false
 })
-watch(selectedChatId, (id, previous) => {
-  // Text or an explicit Plan choice can arrive before a slug resolves to its UUID.
-  if (id && previous === chatId.value && id !== previous) {
-    const previousKey = workspaceDraftKey(draftScope, previous, agentId.value, projectId.value)
-    const destinationKey = workspaceDraftKey(draftScope, id, agentId.value, projectId.value)
-    const previousDraft = readWorkspaceDraft(previousKey)
-    const text = previousDraft.text ?? draft.value
-    if (text)
-      persistDraft(destinationKey, text, String(previousDraft.plan === 'true'), { previousKey })
-    else if (previousDraft.plan !== null)
-      persistDraft(destinationKey, readWorkspaceDraft(destinationKey).text, previousDraft.plan, { previousKey })
-  }
-
+watch([selectedChatId, resolvedChatSlug], ([id]) => {
   loadDraft({ keepPlanning: !!createdChat && (id === createdChat.id || chatId.value === createdChat.slug) })
 })
 watch([draft, planning], () => {
