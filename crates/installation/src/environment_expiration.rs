@@ -182,16 +182,18 @@ pub(crate) fn begin_disk_deletion(
     retirement: Option<&str>,
 ) -> Result<()> {
     let id = disk_deletion_key(run, node, retirement);
-    if db.get(DISK_DELETIONS, &id)?.is_some() || !tracks_native_disk_deletion(db, node)? {
+    let existing = db.get(DISK_DELETIONS, &id)?;
+    if existing.is_none() && !tracks_native_disk_deletion(db, node)? {
         return Ok(());
     }
     // The logical expiration may precede this physical fence. Foreground
     // admission can use its existing budget until this fence is published.
-    let background = match retirement {
-        Some(retirement) => db
+    let background = match (existing.as_ref(), retirement) {
+        (Some(existing), _) => existing["background"] == true,
+        (None, Some(retirement)) => db
             .get(RETIREMENTS, retirement)?
             .is_some_and(|value| value["runId"] == run && value["background"] == true),
-        None => false,
+        (None, None) => false,
     };
     if background && crate::nodes::disk_capacity::native_starts_pending(db, node)? {
         return Err(Error::coded(
@@ -200,18 +202,59 @@ pub(crate) fn begin_disk_deletion(
             "Waiting for a native execution to start before retiring an inactive disk.",
         ));
     }
-    let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
-    save_disk_deletion(db, &id, node, before.as_ref(), background)
+    if existing.is_none() {
+        let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
+        save_disk_deletion(db, &id, node, before.as_ref(), background)?;
+    }
+    if background {
+        set_background_deletion_in_flight(db, run, node, retirement, true)?;
+    }
+    Ok(())
 }
 
-pub(crate) fn background_disk_deletion_in_flight(db: &Db<'_>, node: &str) -> Result<bool> {
-    Ok(db
-        .0
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM records WHERE kind=?1
-           AND json_extract(data, '$.nodeId')=?2 AND json_extract(data, '$.background')=1)",
+pub(crate) fn set_background_deletion_in_flight(
+    db: &Db<'_>,
+    run: &str,
+    node: &str,
+    retirement: Option<&str>,
+    in_flight: bool,
+) -> Result<()> {
+    db.0.prepare_cached(
+        "UPDATE records SET data=json_set(data,'$.inFlight',?3)
+         WHERE kind=?1 AND id=?2 AND json_extract(data,'$.background')=1",
+    )?
+    .execute(rusqlite::params![
+        DISK_DELETIONS,
+        disk_deletion_key(run, node, retirement),
+        in_flight
+    ])?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackgroundDeletion {
+    InFlight,
+    Unacknowledged,
+}
+
+pub(crate) fn background_disk_deletion(
+    db: &Db<'_>,
+    node: &str,
+) -> Result<Option<BackgroundDeletion>> {
+    let in_flight: Option<bool> =
+        db.0.prepare_cached(
+            "SELECT MAX(coalesce(json_extract(data, '$.inFlight'), 0)) FROM records
+             WHERE kind=?1 AND json_extract(data, '$.nodeId')=?2
+               AND json_extract(data, '$.background')=1",
         )?
-        .query_row([DISK_DELETIONS, node], |row| row.get(0))?)
+        .query_row([DISK_DELETIONS, node], |row| row.get(0))?;
+    Ok(in_flight.map(|active| {
+        if active {
+            BackgroundDeletion::InFlight
+        } else {
+            BackgroundDeletion::Unacknowledged
+        }
+    }))
 }
 
 /// A later sample could already include a partial unlink. The unchanged
@@ -717,13 +760,24 @@ impl Retirement {
 /// The old manager could persist a partial batch as the baseline for the next
 /// request, or stop between batches with no fence at all. Repair those states
 /// before the worker or incoming heartbeats can use them for admission.
-pub(crate) fn restore_interrupted_deletion_fences(db: &mut Db<'_>) -> Result<()> {
+pub(crate) fn restore_interrupted_deletion_fences(db: &Db<'_>) -> Result<()> {
+    // Requests belonged to the previous manager, but their capacity fences
+    // still protect against granting space from an unacknowledged unlink.
+    db.0.prepare_cached(
+        "UPDATE records SET data=json_remove(data,'$.inFlight')
+         WHERE kind=?1 AND json_extract(data,'$.inFlight')=1",
+    )?
+    .execute([DISK_DELETIONS])?;
     for data in db.json_rows(
         "SELECT data FROM records WHERE kind=?1
          AND json_extract(data, '$.local')=1 AND json_extract(data, '$.fenced')=1",
         [RETIREMENTS],
     )? {
         let retirement: Retirement = serde_json::from_value(data)?;
+        if retirement.background {
+            // Background requests always publish their fence before dispatch.
+            continue;
+        }
         for node in &retirement.nodes {
             if retirement.attempts_on_node(node).len() <= crate::storage::retirement::MAX_ATTEMPTS
                 || !tracks_native_disk_deletion(db, node)?
@@ -1680,6 +1734,16 @@ impl Service {
             )
             .await
             {
+                let (run, target, id) = (
+                    retirement.run_id.clone(),
+                    node.clone(),
+                    retirement.id.clone(),
+                );
+                self.store
+                    .transaction(move |db| {
+                        set_background_deletion_in_flight(db, &run, &target, Some(&id), false)
+                    })
+                    .await?;
                 if error.code.as_deref() != Some(NATIVE_START_PENDING) {
                     failure.get_or_insert(error);
                 }

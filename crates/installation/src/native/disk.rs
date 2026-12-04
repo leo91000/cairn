@@ -46,7 +46,7 @@ async fn staging_lock_path(state: &Path, run: &str) -> Result<PathBuf> {
     Ok(locks.join(run))
 }
 
-pub(super) const METADATA_RESERVE: u64 = MIB;
+pub(crate) const METADATA_RESERVE: u64 = MIB;
 
 pub(crate) fn available(limit: u64, used: u64) -> u64 {
     limit.saturating_sub(used).saturating_sub(METADATA_RESERVE)

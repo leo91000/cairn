@@ -143,7 +143,8 @@ fn select(
     }
 
     let model = pressure.model(node, attempts);
-    let proof = model.reserve_pressure_floor(free, pressure.reflink_pool_verified);
+    let work_free = free.saturating_sub(crate::native::disk::METADATA_RESERVE);
+    let proof = model.reserve_pressure_floor(work_free, pressure.reflink_pool_verified);
     // Work towards the next attainable start. A small pool may be unable to
     // reach the whole requested reserve even after reclaiming every idle disk.
     let required = (1..=starts).find_map(|count| {
@@ -443,6 +444,15 @@ mod tests {
             starved["staging"]["headroomBytes"] = 1.into();
             publish(&mut node, starved)?;
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None);
+
+            let mut margin = report(96, json!(20 * gib));
+            margin["freeBytes"] = (96 * gib - crate::native::disk::METADATA_RESERVE).into();
+            publish(&mut node, margin)?;
+            assert_eq!(
+                select(db, &node, &attempts, 3, &excluded)?,
+                Some(Plan::Expire(victim.clone())),
+                "the fixed work-pool metadata margin also applies with separate staging",
+            );
 
             let mut shared = report(96, json!(20 * gib));
             shared["staging"]["sharesPool"] = true.into();
