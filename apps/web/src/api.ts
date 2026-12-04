@@ -691,9 +691,9 @@ export function finishAccountSignOut(accountId = state.accountId) {
   state.csrf = ''
 }
 
-export function endUnauthenticatedBeaconSession() {
+export function endUnauthenticatedBeaconSession({ preserveLegacyArrival = false } = {}) {
   forgetUnauthenticatedWorkspaceDrafts(state.accountId, installationSubdomains ? beaconOrigin : undefined)
-  forgetLegacyAccountDrafts(undefined, { preserveIncoming: true })
+  forgetLegacyAccountDrafts(undefined, { preserveIncoming: preserveLegacyArrival })
   state.authenticated = false
   state.csrf = ''
 }

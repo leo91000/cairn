@@ -22,6 +22,7 @@ import {
   openAccountReturnInNewTab,
 } from './account-draft-journey'
 import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
+import { enableChatPlan } from './chat-plan-setup'
 import { signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
 
@@ -51,6 +52,14 @@ test('a central legacy draft survives the subdomain redirect without leaking in 
 
 test('a legacy draft transfer survives a transient subdomain session error and reload', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-session-error')
+})
+
+test('deleting a conversation in another tab preserves the rest of a pending draft transfer', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-transfer-deletion')
+})
+
+test('Plan fixture setup waits for a successful settings read after a 503', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'plan-setup-error')
 })
 
 test('sending an edited subdomain Account draft keeps the original return snapshot', async ({ page, browser }, testInfo) => {
@@ -91,7 +100,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-quota' | 'legacy-session-error' | 'legacy-sign-in' | 'legacy-oauth' | 'isolated-send' | 'edited-send',
+  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-quota' | 'legacy-session-error' | 'legacy-transfer-deletion' | 'legacy-sign-in' | 'legacy-oauth' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -236,6 +245,103 @@ async function runInstallationSubdomainJourney(
     const installation = session.installations[0]
     const csrf = { 'origin': hostedOrigin, 'x-csrf-token': session.csrf }
     const composer = page.getByLabel('Message', { exact: true })
+    const planToggle = page.getByRole('button', { name: 'Plan first', exact: true })
+    const installationApi = `${hostedOrigin}/api/installations/${installation.id}`
+
+    async function installationRequest(path: string, method?: string, body?: unknown) {
+      const response = await page.evaluate(async ({
+        url,
+        method,
+        headers,
+        body,
+      }) => {
+        const response = await fetch(url, { method, headers, body })
+        return { status: response.status, text: await response.text() }
+      }, {
+        url: installationApi + path,
+        method,
+        headers: { ...csrf, 'Content-Type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      })
+      expect(response.status, `${method ?? 'GET'} ${path}`).toBe(200)
+      return JSON.parse(response.text)
+    }
+
+    if (scenario === 'plan-setup-error') {
+      const path = `${installationApi}/api/settings/chat-plan`
+      const methods: string[] = []
+      await page.route(path, (route) => {
+        methods.push(route.request().method())
+        return methods.length === 1
+          ? route.fulfill({ status: 503, json: { error: 'Installation temporarily unavailable' } })
+          : route.continue()
+      })
+
+      await enableChatPlan(installationRequest)
+      await page.unroute(path)
+      const reads = methods.filter(method => method === 'GET')
+      expect(reads.length).toBeGreaterThanOrEqual(2)
+      expect(methods).toEqual([...reads, 'PUT'])
+      await page.goto(`${hostedOrigin}/chats`)
+      await expect(planToggle).toBeEnabled()
+      return
+    }
+
+    if (scenario === 'legacy-transfer-deletion') {
+      await enableChatPlan(installationRequest)
+
+      const deleted = await installationRequest('/api/chats', 'POST', {})
+      const retained = await installationRequest('/api/chats', 'POST', {})
+      const accountUrl = `${origin}/installations/${installation.slug}/settings/account`
+      await page.goto(accountUrl)
+      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await page.evaluate(({ id, deleted, retained }) => {
+        const prefix = `cairn-chat-draft:${id}:`
+        for (const [chat, text] of [[deleted, 'Delete this draft'], [retained, 'Keep this Plan draft']]) {
+          sessionStorage.setItem(prefix + chat, text)
+          sessionStorage.setItem(`${prefix}${chat}:plan`, 'true')
+        }
+      }, { id: installation.id, deleted: deleted.slug, retained: retained.id })
+      const sessionPath = `${hostedOrigin}/api/account/session`
+      let failedSession = false
+      await page.route(sessionPath, (route) => {
+        if (route.request().frame() === page.mainFrame() && !failedSession) {
+          failedSession = true
+          return route.fulfill({ status: 503 })
+        }
+
+        return route.continue()
+      })
+
+      const destination = `${hostedOrigin}/chats/${retained.slug}`
+      await page.goto(`${origin}/installations/${installation.id}/chats/${retained.slug}`)
+      await expect(page).toHaveURL(destination)
+      await expect(page.getByText('Unable to reach Cairn. Please try again.', { exact: true })).toBeVisible()
+      expect(failedSession).toBe(true)
+
+      const deletingTab = await page.context().newPage()
+      try {
+        await deletingTab.goto(`${hostedOrigin}/chats/${deleted.slug}`)
+        await deletingTab.getByRole('button', { name: 'Chat details', exact: true }).click()
+        await deletingTab.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
+        await deletingTab.getByRole('button', { name: 'Delete now', exact: true }).click()
+        await expect(deletingTab).toHaveURL(`${hostedOrigin}/chats`)
+      }
+      finally {
+        await deletingTab.close()
+      }
+
+      const transferred = await page.evaluate(() => Object.keys(localStorage)
+        .filter(key => key.startsWith('cairn-draft-transfer:'))
+        .flatMap(key => Object.values(JSON.parse(localStorage.getItem(key)!).drafts)))
+      expect(transferred.sort()).toEqual(['Keep this Plan draft', 'true'])
+      await page.reload()
+      await expect(page).toHaveURL(destination)
+      await expect(composer).toHaveValue('Keep this Plan draft')
+      await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
+      expect(await page.evaluate(() => Object.values(sessionStorage))).not.toContain('Delete this draft')
+      return
+    }
 
     if (scenario === 'legacy-session-error') {
       const entry = `${origin}/installations/${installation.slug}/chats`
@@ -337,16 +443,7 @@ async function runInstallationSubdomainJourney(
     }
 
     if (scenario === 'legacy-session-redirect' || scenario === 'legacy-session-quota') {
-      const settingsPath = `/api/installations/${installation.id}/api/settings/chat-plan`
-      const enabled = await page.evaluate(async ({ path, headers }) => {
-        const settings = await (await fetch(path)).json()
-        return (await fetch(path, {
-          method: 'PUT',
-          headers: { ...headers, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...settings, enabled: true }),
-        })).ok
-      }, { path: settingsPath, headers: csrf })
-      expect(enabled).toBe(true)
+      await enableChatPlan(installationRequest)
       if (scenario === 'legacy-session-quota')
         await fillSessionStorage(page)
 
@@ -502,17 +599,7 @@ async function runInstallationSubdomainJourney(
 
     if (scenario !== 'account-access') {
       const workspace = `${hostedOrigin}/chats`
-      const planToggle = page.getByRole('button', { name: 'Plan first', exact: true })
-      const status = await page.evaluate(async ({ id, headers }) => {
-        const path = `/api/installations/${id}/api/settings/chat-plan`
-        const settings = await (await fetch(path)).json()
-        return (await fetch(path, {
-          method: 'PUT',
-          headers: { ...headers, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...settings, enabled: true }),
-        })).status
-      }, { id: installation.id, headers: csrf })
-      expect(status).toBe(200)
+      await enableChatPlan(installationRequest)
       if (scenario === 'provisional-session' || scenario === 'provisional-quota') {
         const agent = fixture.seed.agent({ name: 'Research agent' })
         const email = 'subdomain-draft-member@example.test'

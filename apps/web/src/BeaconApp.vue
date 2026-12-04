@@ -39,6 +39,7 @@ import {
   sharedPreference,
   workspaceReturn,
 } from './beacon-location'
+import { saveBeaconOAuthReturn, takeBeaconOAuthReturn } from './beacon-oauth-return'
 import {
   beaconAccountRequest,
   beaconInstallationRequest,
@@ -165,7 +166,6 @@ const confirmForget = ref(false)
 const installation = ref<BeaconInstallation | null>(null)
 const router = useRouter()
 const installationOptions = computed(() => buildInstallationOptions(session.value?.installations ?? []))
-const beaconReturnKey = 'cairn-installation-return'
 const authorizePage = window.location.pathname === '/authorize'
 const claimPage = window.location.pathname === '/claim'
 const privacyPage = window.location.pathname === '/privacy'
@@ -330,7 +330,7 @@ async function loadSession() {
     const request = accountRequest('session').then((account: AccountSession | null) => {
       const current = account === null ? signedOutSession : account
       if (current?.authenticated === false && current.account === null)
-        endUnauthenticatedBeaconSession()
+        endUnauthenticatedBeaconSession({ preserveLegacyArrival: true })
       return current
     })
     const [account, available] = await Promise.all([request, accountRequest('options')])
@@ -614,14 +614,13 @@ async function oauth(provider: 'google' | 'github') {
   error.value = ''
   try {
     const start = await accountRequest(`oauth/${provider}/start`, {})
-    try {
-      sessionStorage.removeItem(beaconReturnKey)
-      if (installationRoute || claimPage || authorizePage || pluginCallbackPage || (centralAccount && accountReturn)) {
-        const destination = pluginCallbackPage ? pluginCallbackLocation : claimPage ? '/claim' : `${window.location.pathname}${window.location.search}${window.location.hash}`
-        sessionStorage.setItem(beaconReturnKey, legacyDraftSignInReturnPath(new URL(destination, window.location.origin)))
-      }
+    if (installationRoute || claimPage || authorizePage || pluginCallbackPage || (centralAccount && accountReturn)) {
+      const destination = pluginCallbackPage ? pluginCallbackLocation : claimPage ? '/claim' : `${window.location.pathname}${window.location.search}${window.location.hash}`
+      saveBeaconOAuthReturn(legacyDraftSignInReturnPath(new URL(destination, window.location.origin)))
     }
-    catch {}
+    else {
+      saveBeaconOAuthReturn()
+    }
 
     window.location.assign(start.url)
   }
@@ -851,9 +850,8 @@ onMounted(async () => {
   // OAuth callbacks return to the beacon root. Restore this tab's explicit
   // account or installation page before the session chooses an installation.
   try {
-    const destination = sessionStorage.getItem(beaconReturnKey)
-    if (url.pathname === '/' && destination) {
-      sessionStorage.removeItem(beaconReturnKey)
+    const destination = url.pathname === '/' ? takeBeaconOAuthReturn() : undefined
+    if (destination) {
       const target = new URL(destination, beaconOrigin)
       const returningToLogin = installationSubdomains && centralAccount && target.pathname === '/' && target.searchParams.has('return_to')
       const allowedPath = destination === '/claim' || /^\/authorize(?:\?|$)/.test(destination) || /^\/plugins\/oauth\/callback(?:\?|$)/.test(destination) || /^\/installations\/[\w-]+\//.test(destination) || returningToLogin

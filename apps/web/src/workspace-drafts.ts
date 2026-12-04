@@ -427,12 +427,6 @@ export function saveWorkspaceDraft(
   else if (!previousKey && text?.trim() === '' && plan === 'true') {
     updateSnapshotEntries(scope, draft.snapshots, snapshot => ({ ...snapshot, text: '', plan: 'true' }))
   }
-  else if (!previousKey && (current.plan === 'true') !== (plan === 'true')) {
-    draft.snapshots = draft.snapshots?.filter(({ id, key }) => {
-      const snapshot = readEntries(snapshotPrefix, scope, id).get(key)
-      return snapshot && (snapshot.plan === 'true') === (plan === 'true')
-    })
-  }
 
   storeDraft(key, draft, scope, workingEntries(), { previousKey })
 }
@@ -756,6 +750,25 @@ function removeDraftBatchEntries(matches: (key: string) => boolean) {
   catch {}
 }
 
+function removeTransferDrafts(key: string, matches: (key: string) => boolean) {
+  const batch = JSON.parse(localStorage.getItem(key) || 'null')
+  if (!batch)
+    return
+
+  const drafts = Object.entries(batch.drafts ?? {})
+  const remaining = drafts.filter(([field]) => !matches(field.endsWith(':plan') ? field.slice(0, -5) : field))
+  const chat = typeof batch.legacyDraft?.path === 'string'
+    ? /^\/chats\/([^/?#]+)\/?$/.exec(batch.legacyDraft.path)?.[1]
+    : undefined
+  const deletedLegacy = chat && typeof batch.id === 'string' && matches(legacyWorkspaceDraftPrefix(batch.id) + chat)
+  const legacyDraft = deletedLegacy ? undefined : batch.legacyDraft
+
+  if (!remaining.length && !legacyDraft)
+    localStorage.removeItem(key)
+  else if (remaining.length !== drafts.length || deletedLegacy)
+    localStorage.setItem(key, JSON.stringify({ ...batch, drafts: Object.fromEntries(remaining), legacyDraft }))
+}
+
 function clearDrafts(matches: (key: string) => boolean, matchesScope?: (scope: string) => boolean) {
   try {
     for (const key of new Set([...sessionDraftKeys(), ...pendingDrafts.keys()])) {
@@ -776,16 +789,10 @@ function clearDrafts(matches: (key: string) => boolean, matchesScope?: (scope: s
       }
 
       if (key.startsWith(transferPrefix)) {
-        const batch = JSON.parse(localStorage.getItem(key) || 'null')
-        for (const draftKey of Object.keys(batch?.drafts ?? {})) {
-          const base = draftKey.endsWith(':plan') ? draftKey.slice(0, -5) : draftKey
-          if (matches(base)) {
-            // A transfer is a single-use handoff. A deleted conversation
-            // invalidates its outstanding mailbox before it can restore a draft.
-            localStorage.removeItem(key)
-            break
-          }
+        try {
+          removeTransferDrafts(key, matches)
         }
+        catch {}
       }
     }
   }

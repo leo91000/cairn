@@ -6,6 +6,7 @@ import {
 } from 'vitest'
 import {
   captureLegacyDraft,
+  forgetLegacyAccountDrafts,
   forwardLegacyDraft,
   legacyDraftForNavigation,
   legacyDraftHandoffParam,
@@ -30,6 +31,41 @@ it('strips legacy draft text before the app starts and delivers it once to the o
   expect(replaceState).toHaveBeenCalledWith(state, '', `https://cairn.test${path}?agent=research#reply`)
   expect(takeLegacyDraft(path)).toBe('private draft')
   expect(takeLegacyDraft(path)).toBeUndefined()
+})
+
+it.each([false, true])('keeps only the active legacy sign-in handoff after OAuth cancellation (session quota: %s)', (full) => {
+  const path = '/installations/quiet-cedar/chats'
+  const location = new URL(`https://cairn.test${path}?draft=retry-sample`)
+  const history = {
+    state: null,
+    replaceState: vi.fn((_state, _title, url) => { location.href = url }),
+  }
+  vi.stubGlobal('window', { location, history })
+  vi.stubGlobal('sessionStorage', storage())
+  vi.stubGlobal('localStorage', storage())
+  if (full)
+    vi.spyOn(sessionStorage, 'setItem').mockImplementation(() => { throw new DOMException('Storage full', 'QuotaExceededError') })
+
+  captureLegacyDraft()
+  const firstReturn = legacyDraftSignInReturnPath(new URL(location.href))
+  const staleKey = `cairn-legacy-draft-handoff:${crypto.randomUUID()}`
+  localStorage.setItem(staleKey, JSON.stringify({ path, text: 'Stale', expiresAt: Date.now() + 60000 }))
+  const cancelled = new URL(firstReturn, location.origin)
+  cancelled.searchParams.set('sign_in_error', 'oauth')
+  location.href = cancelled.href
+  captureLegacyDraft()
+  forgetLegacyAccountDrafts(undefined, { preserveIncoming: true })
+  expect(localStorage.getItem(staleKey)).toBeNull()
+
+  location.searchParams.delete('sign_in_error')
+  const retryReturn = legacyDraftSignInReturnPath(new URL(location.href))
+  expect(retryReturn).toBe(firstReturn)
+  expect(retryReturn).not.toContain('retry-sample')
+  location.href = new URL(retryReturn, location.origin).href
+  captureLegacyDraft()
+  restoreLegacyDraft('account-id')
+  expect(takeLegacyDraft(path)).toBe('retry-sample')
+  expect(sessionStorage.length + localStorage.length).toBe(0)
 })
 
 it('only sends the origin as the referrer for Beacon account requests', async () => {

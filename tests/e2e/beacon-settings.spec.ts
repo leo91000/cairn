@@ -10,6 +10,7 @@ import {
   fillSessionStorage,
   openAccountReturnInNewTab,
 } from './account-draft-journey'
+import { enableChatPlan } from './chat-plan-setup'
 import {
   expect,
   expectSingleScroll,
@@ -36,8 +37,7 @@ for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-q
   if (scenario === 'newer-draft')
     title = 'a newer member Plan draft survives permissions loading and path-based Account return'
   isolatedWorkspaceTest(title, async ({ page, browser, workspace }) => {
-    const planSettings = await workspace.api('/api/settings/chat-plan')
-    await workspace.api('/api/settings/chat-plan', 'PUT', { ...planSettings, enabled: true })
+    await enableChatPlan(workspace.api)
     await page.goto(workspacePath('/chats'))
     await signIn(page)
 
@@ -1021,8 +1021,7 @@ test('resizing bare settings across 640 px keeps the account panel mounted', asy
 })
 
 isolatedWorkspaceTest('middle-clicking Back to Cairn recovers a quota-limited path-based draft and Plan', async ({ page, workspace }) => {
-  const settings = await workspace.api('/api/settings/chat-plan')
-  await workspace.api('/api/settings/chat-plan', 'PUT', { ...settings, enabled: true })
+  await enableChatPlan(workspace.api)
   const workspaceUrl = new URL(workspacePath('/chats'), workspace.url).href
   await page.goto(workspaceUrl)
   await signIn(page)
@@ -1058,8 +1057,7 @@ isolatedWorkspaceTest('middle-clicking Back to Cairn recovers a quota-limited pa
 })
 
 isolatedWorkspaceTest('a path-based Account history entry cannot restore an explicitly cleared quota-limited Plan draft', async ({ page, workspace }) => {
-  const settings = await workspace.api('/api/settings/chat-plan')
-  await workspace.api('/api/settings/chat-plan', 'PUT', { ...settings, enabled: true })
+  await enableChatPlan(workspace.api)
   const workspaceUrl = new URL(workspacePath('/chats'), workspace.url).href
   await page.goto(workspaceUrl)
   await signIn(page)
@@ -1074,53 +1072,64 @@ isolatedWorkspaceTest('sending an edited path-based Account draft keeps the orig
   await expectEditedAccountDraftSurvivesSend(page, workspaceUrl)
 })
 
-isolatedWorkspaceTest('sending the Plan revision keeps an earlier ordinary Account draft with identical text', async ({ page, workspace }) => {
-  const settings = await workspace.api('/api/settings/chat-plan')
-  await workspace.api('/api/settings/chat-plan', 'PUT', { ...settings, enabled: true })
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  const workspaceUrl = new URL(workspacePath(`/chats/${chat.slug}`), workspace.url).href
-  await page.goto(workspaceUrl)
-  await signIn(page)
+for (const toggleBack of [false, true]) {
+  const title = toggleBack
+    ? 'sending after toggling Plan twice invalidates the original Account return link'
+    : 'sending the Plan revision keeps an earlier ordinary Account draft with identical text'
+  isolatedWorkspaceTest(title, async ({ page, workspace }) => {
+    await enableChatPlan(workspace.api)
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    const workspaceUrl = new URL(workspacePath(`/chats/${chat.slug}`), workspace.url).href
+    await page.goto(workspaceUrl)
+    await signIn(page)
 
-  const text = 'Same words with and without Plan'
-  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
-  const plan = page.getByRole('button', { name: 'Plan first', exact: true })
-  const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+    const text = 'Same words with and without Plan'
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    const plan = page.getByRole('button', { name: 'Plan first', exact: true })
+    const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
 
-  async function visitAccount() {
-    await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
-    await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
-    await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
-    return new URL((await back.getAttribute('href'))!, page.url()).href
-  }
+    async function visitAccount() {
+      await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+      await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+      await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
+      return new URL((await back.getAttribute('href'))!, page.url()).href
+    }
 
-  await expect(plan).toHaveAttribute('aria-pressed', 'false')
-  await composer.fill(text)
-  const ordinary = await visitAccount()
-  await back.click()
-  await expect(composer).toHaveValue(text)
-  await plan.click()
-  await expect(plan).toHaveAttribute('aria-pressed', 'true')
-  const planned = await visitAccount()
-  expect(planned).not.toBe(ordinary)
-  await back.click()
-  await expect(composer).toHaveValue(text)
-  await expect(plan).toHaveAttribute('aria-pressed', 'true')
-  await page.getByRole('button', { name: 'Send', exact: true }).click()
-  await expect(composer).toHaveValue('')
-  await expect(page.getByText(text, { exact: true }).first()).toBeVisible()
+    await expect(plan).toHaveAttribute('aria-pressed', 'false')
+    await composer.fill(text)
+    const ordinary = await visitAccount()
+    await back.click()
+    await expect(composer).toHaveValue(text)
+    await plan.click()
+    await expect(plan).toHaveAttribute('aria-pressed', 'true')
+    if (toggleBack) {
+      await plan.click()
+      await expect(plan).toHaveAttribute('aria-pressed', 'false')
+    }
+    else {
+      const planned = await visitAccount()
+      expect(planned).not.toBe(ordinary)
+      await back.click()
+      await expect(composer).toHaveValue(text)
+      await expect(plan).toHaveAttribute('aria-pressed', 'true')
+    }
 
-  const restored = await page.context().newPage()
-  try {
-    await restored.goto(ordinary)
-    await expect(restored).toHaveURL(workspaceUrl)
-    await expect(restored.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(text)
-    await expect(restored.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'false')
-  }
-  finally {
-    await restored.close()
-  }
-})
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await expect(composer).toHaveValue('')
+    await expect(page.getByText(text, { exact: true }).first()).toBeVisible()
+
+    const restored = await page.context().newPage()
+    try {
+      await restored.goto(ordinary)
+      await expect(restored).toHaveURL(workspaceUrl)
+      await expect(restored.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(toggleBack ? '' : text)
+      await expect(restored.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'false')
+    }
+    finally {
+      await restored.close()
+    }
+  })
+}
 
 isolatedWorkspaceTest('browser Back and Forward cannot restore a sent quota-limited Account draft', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -1262,8 +1271,7 @@ for (const planFirst of [false, true]) {
     ? 'clearing only text keeps Plan on an Account return link opened in a fresh tab'
     : 'browser Back and Forward cannot restore a cleared path-based Account draft'
   isolatedWorkspaceTest(title, async ({ page, workspace }) => {
-    const settings = await workspace.api('/api/settings/chat-plan')
-    await workspace.api('/api/settings/chat-plan', 'PUT', { ...settings, enabled: true })
+    await enableChatPlan(workspace.api)
     const path = workspacePath('/chats')
     await page.goto(path)
     await signIn(page)
@@ -1314,8 +1322,7 @@ for (const planFirst of [false, true]) {
 }
 
 isolatedWorkspaceTest('upgrading restores merge-base text and Plan and sign-out scrubs every legacy draft', async ({ page, workspace }) => {
-  const settings = await workspace.api('/api/settings/chat-plan')
-  await workspace.api('/api/settings/chat-plan', 'PUT', { ...settings, enabled: true })
+  await enableChatPlan(workspace.api)
   const chat = await workspace.api('/api/chats', 'POST', {})
   const path = workspacePath(`/chats/${chat.id}`)
   await page.goto(path)
@@ -1449,46 +1456,66 @@ isolatedWorkspaceTest('remote device revocation scrubs session drafts and Accoun
   }
 })
 
-isolatedWorkspaceTest('path-based OAuth returns a legacy draft through an opaque ID', async ({ page, workspace }) => {
-  const destination = new URL(workspacePath('/chats'), workspace.url).href
-  const legacy = `${destination}?draft=sample`
-  const provider = new URL('/fixture-oauth?state=opaque-state', workspace.url)
-  provider.hostname = '127.0.0.1'
-  const callback = new URL('/fixture-oauth-callback?state=opaque-state', workspace.url)
-  const requests: Request[] = []
-  page.on('request', request => requests.push(request))
-  await page.route(legacy, route => route.continue({ url: destination }), { times: 1 })
-  await page.route('**/api/account/options', async (route) => {
-    const response = await route.fetch()
-    await route.fulfill({ response, json: { ...await response.json(), google: true } })
-  })
-  await page.route('**/api/account/oauth/google/start', route => route.fulfill({ json: { url: provider.href } }))
-  await page.route(provider.href, route => route.fulfill({
-    contentType: 'text/html',
-    body: `<a href="${callback.href}">Authorize fixture sign-in</a>`,
-  }))
-  await page.route(callback.href, async (route) => {
-    await newDraftTestSession(page, workspace)
-    await route.fulfill({
-      contentType: 'text/html',
-      body: `<script>location.replace(${JSON.stringify(workspace.url)})</script>`,
+for (const [title, text] of [
+  ['path-based OAuth returns a legacy draft through an opaque ID', 'sample'],
+  ['path-based OAuth cancellation preserves the legacy draft for retry', 'retry-sample'],
+  ['path-based OAuth returns a legacy draft when session storage is full', 'quota-oauth'],
+]) {
+  isolatedWorkspaceTest(title, async ({ page, workspace }) => {
+    const destination = new URL(workspacePath('/chats'), workspace.url).href
+    const legacy = `${destination}?draft=${text}`
+    const provider = new URL('/fixture-oauth?state=opaque-state', workspace.url)
+    provider.hostname = '127.0.0.1'
+    const callback = new URL('/fixture-oauth-callback?state=opaque-state', workspace.url)
+    const cancelled = new URL('/?sign_in_error=oauth', workspace.url)
+    const requests: Request[] = []
+    page.on('request', request => requests.push(request))
+    await page.route(legacy, route => route.continue({ url: destination }), { times: 1 })
+    await page.route('**/api/account/options', async (route) => {
+      const response = await route.fetch()
+      await route.fulfill({ response, json: { ...await response.json(), google: true } })
     })
+    await page.route('**/api/account/oauth/google/start', route => route.fulfill({ json: { url: provider.href } }))
+    await page.route(provider.href, route => route.fulfill({
+      contentType: 'text/html',
+      body: `<a href="${callback.href}">Authorize fixture sign-in</a>
+        <a href="${cancelled.href}">Cancel fixture sign-in</a>`,
+    }))
+    await page.route(callback.href, async (route) => {
+      await newDraftTestSession(page, workspace)
+      await route.fulfill({
+        contentType: 'text/html',
+        body: `<script>location.replace(${JSON.stringify(workspace.url)})</script>`,
+      })
+    })
+
+    await page.goto(legacy)
+    const google = page.getByRole('button', { name: 'Continue with Google', exact: true })
+    if (text === 'quota-oauth')
+      await fillSessionStorage(page)
+
+    await google.click()
+    if (text === 'retry-sample') {
+      await page.getByRole('link', { name: 'Cancel fixture sign-in', exact: true }).click()
+      await expect(page.getByText('Sign-in was cancelled or could not be verified.', { exact: false })).toBeVisible()
+      await expect(page).toHaveURL(destination)
+      await google.click()
+    }
+
+    await page.getByRole('link', { name: 'Authorize fixture sign-in', exact: true }).click()
+    await expect(page).toHaveURL(destination)
+    await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(text)
+    expect(requests.some(request => new URL(request.url()).searchParams.has('cairn_legacy_draft_handoff'))).toBe(true)
+    for (const request of requests) {
+      if (request.url() !== legacy)
+        expect(decodeURIComponent(request.url())).not.toContain(text)
+      expect(await request.headerValue('referer') ?? '').not.toContain(text)
+    }
+
+    expect(await page.evaluate(() => document.referrer)).not.toContain(text)
+    expect(await page.evaluate(() => localStorage.getItem('cairn-installation-return'))).toBeNull()
   })
-
-  await page.goto(legacy)
-  await page.getByRole('button', { name: 'Continue with Google', exact: true }).click()
-  await page.getByRole('link', { name: 'Authorize fixture sign-in', exact: true }).click()
-  await expect(page).toHaveURL(destination)
-  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('sample')
-  expect(requests.some(request => new URL(request.url()).searchParams.has('cairn_legacy_draft_handoff'))).toBe(true)
-  for (const request of requests) {
-    if (request.url() !== legacy)
-      expect(decodeURIComponent(request.url())).not.toContain('sample')
-    expect(await request.headerValue('referer') ?? '').not.toContain('sample')
-  }
-
-  expect(await page.evaluate(() => document.referrer)).not.toContain('sample')
-})
+}
 
 async function inviteDraftMember(ownerPage: Page, memberPage: Page, workspace: Workspace, agentId: string, email: string) {
   const owner = await (await ownerPage.request.get(`${workspace.url}/api/account/session`)).json()

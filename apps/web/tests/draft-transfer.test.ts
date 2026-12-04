@@ -109,6 +109,50 @@ it('retains the opaque mailbox ID across a reload before the account session loa
   expect(JSON.stringify(window.history.state)).not.toContain(transferId)
 })
 
+it('removes both aliases of a deleted chat from a pending mailbox and restores another chat after reload', async () => {
+  const key = mailbox()
+  const slugKey = draftKey.replace('chat-id', 'chat-slug')
+  const otherKey = draftKey.replace('chat-id', 'other-chat')
+  const batch = JSON.parse(localStorage.getItem(key)!)
+  batch.legacyDraft = { path: '/chats/chat-slug', text: 'Deleted chat from a legacy link' }
+  batch.drafts = {
+    ...batch.drafts,
+    [`${draftKey}:plan`]: 'false',
+    [slugKey]: 'The same deleted chat under its slug',
+    [`${slugKey}:plan`]: 'true',
+    [otherKey]: 'Unrelated draft',
+    [`${otherKey}:plan`]: 'true',
+  }
+  localStorage.setItem(key, JSON.stringify(batch))
+  const firstLoad = await import('../src/draft-transfer')
+  firstLoad.prepareDraftTransfer()
+  const { forgetConversationDrafts } = await import('../src/workspace-drafts')
+  const deletedOnly = mailbox(anotherTransfer)
+  forgetConversationDrafts('installation-id', 'chat-id', 'chat-slug')
+
+  expect(localStorage.getItem(deletedOnly)).toBeNull()
+  expect(JSON.parse(localStorage.getItem(key)!)).toEqual({
+    id: batch.id,
+    accountId: batch.accountId,
+    origin: batch.origin,
+    expiresAt: batch.expiresAt,
+    drafts: {
+      [otherKey]: 'Unrelated draft',
+      [`${otherKey}:plan`]: 'true',
+    },
+  })
+
+  vi.resetModules()
+  const reload = await import('../src/draft-transfer')
+  reload.prepareDraftTransfer()
+  reload.restoreInstallationDrafts('installation-id', 'account-id')
+  expect(sessionStorage.getItem(otherKey)).toBe('Unrelated draft')
+  expect(sessionStorage.getItem(`${otherKey}:plan`)).toBe('true')
+  expect(sessionStorage.getItem(draftKey)).toBeNull()
+  expect(sessionStorage.getItem(slugKey)).toBeNull()
+  expect(localStorage.getItem(key)).toBeNull()
+})
+
 it.each(['', 'A newer draft'])('preserves a newer target draft, including an explicitly cleared value %j', async (value) => {
   const transfer = await import('../src/draft-transfer')
   const key = mailbox()

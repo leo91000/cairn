@@ -190,7 +190,7 @@ it('cleans up a revoked browser after reload and keeps its newly captured sign-i
 
   clearPendingWorkspaceDrafts()
   expect(state.accountId).toBe('')
-  endUnauthenticatedBeaconSession()
+  endUnauthenticatedBeaconSession({ preserveLegacyArrival: true })
 
   expect(sessionStorage.length).toBe(0)
   expect(localStorage.getItem(backupKey(snapshot))).toBeNull()
@@ -359,7 +359,7 @@ it.each([null, 'false'])('only consumes the sent Plan revision of identical Acco
   expect(sessionStorage.getItem(chat.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'))).toContain(ordinary)
 
   saveWorkspaceDraft(chat, text, 'true', { scope })
-  expect(sessionStorage.getItem(chat.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'))).not.toContain(ordinary)
+  expect(sessionStorage.getItem(chat.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'))).toContain(ordinary)
   const plan = stashAccountDrafts(scope.accountId, scope.installationId, { linkToWorkspace: true })!
   prepareWorkspaceDraftSend(scope, chat, { text, plan: true }, 'chat-id')()
   expect(localStorage.getItem(backupKey(plan))).toBeNull()
@@ -368,6 +368,25 @@ it.each([null, 'false'])('only consumes the sent Plan revision of identical Acco
   vi.stubGlobal('sessionStorage', storage())
   restoreAccountDrafts(ordinary, undefined, scope)
   expect(readWorkspaceDraft(chat)).toEqual({ text, plan: originalPlan })
+})
+
+it('invalidates an Account return snapshot when the submitted text and Plan match after two toggles', () => {
+  const text = 'Same words after toggling Plan twice'
+  saveWorkspaceDraft(chat, text, 'false', { scope })
+  const snapshot = stashAccountDrafts(scope.accountId, scope.installationId)!
+
+  clearPendingWorkspaceDrafts()
+  vi.stubGlobal('sessionStorage', storage())
+  restoreAccountDrafts(snapshot, undefined, scope)
+  saveWorkspaceDraft(chat, text, 'true', { scope })
+  saveWorkspaceDraft(chat, text, 'false', { scope })
+  prepareWorkspaceDraftSend(scope, chat, { text, plan: false }, 'chat-id')()
+
+  expect(localStorage.getItem(backupKey(snapshot))).toBeNull()
+  clearPendingWorkspaceDrafts()
+  vi.stubGlobal('sessionStorage', storage())
+  restoreAccountDrafts(snapshot, undefined, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: null, plan: null })
 })
 
 it('consumes a quota-limited draft from the working record shared by browser history entries', () => {

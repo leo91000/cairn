@@ -106,6 +106,11 @@ export function legacyDraftSignInReturnPath(destination: URL) {
     destination.searchParams.delete('draft')
 
   forwardLegacyDraft(destination)
+  if (pendingHandoff && !destination.searchParams.has(legacyDraftHandoffParam)
+    && destination.origin === window.location.origin && destination.pathname === window.location.pathname) {
+    destination.searchParams.set(legacyDraftHandoffParam, pendingHandoff)
+  }
+
   return `${destination.pathname}${destination.search}${destination.hash}`
 }
 
@@ -148,6 +153,7 @@ export function clearLegacyDraft() {
 export function forgetLegacyAccountDrafts(accountId?: string, { preserveIncoming = false } = {}) {
   if (!preserveIncoming)
     incomingDraft = undefined
+  const arrival = preserveIncoming ? pendingHandoff : undefined
   pendingHandoff = undefined
   for (const storage of ['sessionStorage', 'localStorage'] as const) {
     try {
@@ -159,7 +165,13 @@ export function forgetLegacyAccountDrafts(accountId?: string, { preserveIncoming
 
         let owner: unknown
         try {
-          owner = JSON.parse(drafts.getItem(key) || 'null')?.accountId
+          const saved = JSON.parse(drafts.getItem(key) || 'null')
+          owner = saved?.accountId
+          if (arrival && key === handoffPrefix + arrival && owner === undefined && saved?.expiresAt > Date.now()
+            && validLegacyDraft(saved) && saved.path === window.location.pathname) {
+            pendingHandoff = arrival
+            continue
+          }
         }
         catch {}
 
