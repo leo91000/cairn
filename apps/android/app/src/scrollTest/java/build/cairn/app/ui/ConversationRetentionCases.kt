@@ -2,10 +2,13 @@ package build.cairn.app.ui
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import build.cairn.contracts.ConversationRetention
 import build.cairn.contracts.SetConversationRetentionInput
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -87,6 +90,48 @@ abstract class ConversationRetentionCases {
             listOf(SetConversationRetentionInput(14, 3), SetConversationRetentionInput(0, 3)),
             saves.toList(),
         )
+    }
+
+    @Test
+    fun recreationClosesConfirmationWhileTheRetentionPolicyReloads() {
+        val restoration = StateRestorationTester(compose)
+        val loaded = ConversationRetention(0, 3)
+        val reloaded = CompletableDeferred<ConversationRetention>()
+        val loads = AtomicInteger()
+        val saves = CopyOnWriteArrayList<SetConversationRetentionInput>()
+        restoration.setContent {
+            MaterialTheme {
+                Page {
+                    ConversationRetentionSettings(
+                        load = { if (loads.getAndIncrement() == 0) loaded else reloaded.await() },
+                        save = {
+                            saves += it
+                            ConversationRetention(it.inactivityDays, it.nativeStartReserve)
+                        },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("Jours d’inactivité").performScrollTo().performTextReplacement("7")
+        compose
+            .onNodeWithText("Démarrages en réserve par nœud natif")
+            .performScrollTo()
+            .performTextReplacement("0")
+        compose.onNodeWithText("Enregistrer les réglages").performScrollTo().performClick()
+        compose.onNodeWithText("Enregistrer les réglages ?").assertExists()
+
+        restoration.emulateSavedInstanceStateRestore()
+        compose.waitUntil { loads.get() == 2 }
+        compose.onNodeWithText("Enregistrer les réglages ?").assertDoesNotExist()
+        compose.onNodeWithText("Confirmer").assertDoesNotExist()
+        assertEquals(emptyList<SetConversationRetentionInput>(), saves.toList())
+
+        reloaded.complete(loaded)
+        compose.onNodeWithText("Jours d’inactivité").performScrollTo().assertTextContains("0")
+        compose
+            .onNodeWithText("Démarrages en réserve par nœud natif")
+            .performScrollTo()
+            .assertTextContains("3")
     }
 
     @Test

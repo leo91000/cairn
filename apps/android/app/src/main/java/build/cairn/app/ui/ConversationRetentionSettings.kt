@@ -31,7 +31,7 @@ internal fun ConversationRetentionSettings(
     var reserveSupported by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    var confirming by rememberSaveable { mutableStateOf(false) }
+    var confirming by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var saved by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
