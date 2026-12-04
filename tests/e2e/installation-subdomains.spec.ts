@@ -389,33 +389,38 @@ async function runInstallationSubdomainJourney(
         expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(!quota)
         const id = await openAccountWithDraft(text, workspace)
 
-        if (quota) {
-          await page.context().addInitScript((origin) => {
-            if (location.origin !== origin)
-              return
-            const set = Storage.prototype.setItem
-            Storage.prototype.setItem = function (key, value) {
-              if (this === sessionStorage)
-                throw new DOMException('Storage full', 'QuotaExceededError')
-              return set.call(this, key, value)
-            }
-          }, hostedOrigin)
-        }
-
         const tab = await openAccountReturnInNewTab(page)
         try {
           const secondComposer = tab.getByRole('textbox', { name: 'Message', exact: true })
           const secondPlan = tab.getByRole('button', { name: 'Plan first', exact: true })
           await expect(secondComposer).toHaveValue(text)
           await expect(secondPlan).toHaveAttribute('aria-pressed', 'true')
-          expect(await tab.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(!quota)
-
           if (quota) {
+            // WebKit can load a middle-clicked tab before context init scripts
+            // are installed. Force quota on a fresh navigation in the same tab.
+            const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+            const returnUrl = new URL((await back.getAttribute('href'))!, page.url())
+            await tab.addInitScript(() => {
+              const set = Storage.prototype.setItem
+              Storage.prototype.setItem = function (key, value) {
+                if (this === sessionStorage)
+                  throw new DOMException('Storage full', 'QuotaExceededError')
+                return set.call(this, key, value)
+              }
+            })
+            await tab.evaluate(() => sessionStorage.clear())
+            await tab.goto(returnUrl.href)
+            await expect(secondComposer).toHaveValue(text)
+            await expect(secondPlan).toHaveAttribute('aria-pressed', 'true')
+            expect(await tab.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
             await secondComposer.fill('Second tab edited its own draft')
             await secondPlan.click()
             await tab.reload()
             await expect(secondComposer).toHaveValue('Second tab edited its own draft')
             await expect(secondPlan).toHaveAttribute('aria-pressed', 'false')
+          }
+          else {
+            expect(await tab.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(true)
           }
         }
         finally {
