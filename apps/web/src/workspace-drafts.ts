@@ -792,7 +792,7 @@ function removeTransferDrafts(key: string, matches: (key: string) => boolean) {
   const deletedLegacy = chat && typeof batch.id === 'string' && matches(legacyWorkspaceDraftPrefix(batch.id) + chat)
   const legacyDraft = deletedLegacy ? undefined : batch.legacyDraft
 
-  if (!remaining.length && !legacyDraft) {
+  if (!remaining.length && !legacyDraft && !batch.conversationText) {
     localStorage.removeItem(key)
   }
   else if (remaining.length !== drafts.length || deletedLegacy) {
@@ -939,6 +939,12 @@ export function forgetAccountDrafts(accountId: string) {
   channel?.postMessage(cleanup)
 }
 
+export interface DraftGenerationChange {
+  accountId: string
+  before: number
+  after: number
+}
+
 export function forgetUnauthenticatedWorkspaceDrafts(accountId?: string, beaconOrigin?: string) {
   const accounts = new Set(accountId ? [accountId] : [])
 
@@ -976,12 +982,18 @@ export function forgetUnauthenticatedWorkspaceDrafts(accountId?: string, beaconO
 
   if (!accounts.size && sessionKeys.some(legacySessionDraft))
     rotateDraftGeneration('')
-  for (const owner of accounts)
+  const changes: DraftGenerationChange[] = []
+  for (const owner of accounts) {
+    const before = Number(accountGeneration(owner)) || 0
     rotateDraftGeneration(owner, beaconOrigin)
+    changes.push({ accountId: owner, before, after: Number(accountGeneration(owner)) || 0 })
+  }
 
   // Old Account snapshots and transfer mailboxes used the opaque ID alone.
   const beaconDraftScope = (scope: string) => !scope.startsWith('local:')
   clearDrafts(key => beaconDraftScope(key.slice(draftPrefix.length)), beaconDraftScope)
   for (const owner of accounts)
     channel?.postMessage({ accountId: owner })
+
+  return changes
 }

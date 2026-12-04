@@ -85,7 +85,7 @@ export function notify(message: string) {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number, readonly explained = !!message.trim()) { super(message) }
+  constructor(message: string, readonly status: number, readonly explained = !!message.trim(), readonly retryAfter: string | null = null) { super(message) }
 }
 
 class ConnectionError extends Error {
@@ -267,11 +267,11 @@ async function apiResponse(url: string, options: RequestInit) {
   return response
 }
 
-function failure(status: number, data: any) {
+function failure(status: number, data: any, retryAfter: string | null = null) {
   if (status === 401)
     authenticationFailed()
   const message = typeof data?.error === 'string' ? data.error : ''
-  return new ApiError(message || 'Request failed. Please try again.', status, !!message.trim())
+  return new ApiError(message || 'Request failed. Please try again.', status, !!message.trim(), retryAfter)
 }
 
 async function requestOnce<T = any>(
@@ -442,6 +442,21 @@ export function apiUpload<T = any>(url: string, body: Blob, options: { method?: 
 
 export function api<T = any>(url: string, options: RequestInit = {}): Promise<T> {
   return requestApi<T>(apiUrl(url), options)
+}
+
+/** A background API check whose caller owns the retry policy. */
+export async function apiOnce<T>(url: string, options: RequestInit): Promise<T> {
+  const signal = documentSignal(options.signal)
+  const response = await apiResponse(apiUrl(url), { ...options, signal })
+  const data = await response.json().catch((error) => {
+    if (response.ok)
+      throw error
+  })
+  signal.throwIfAborted()
+  if (!response.ok)
+    throw failure(response.status, data, response.headers.get('Retry-After'))
+
+  return data
 }
 
 export function accountApi<T = any>(url: string, options: RequestInit = {}): Promise<T> {
@@ -692,8 +707,8 @@ export function finishAccountSignOut(accountId = state.accountId) {
 }
 
 export function endUnauthenticatedBeaconSession({ preserveLegacyArrival = false } = {}) {
-  forgetUnauthenticatedWorkspaceDrafts(state.accountId, installationSubdomains ? beaconOrigin : undefined)
-  forgetLegacyAccountDrafts(undefined, { preserveIncoming: preserveLegacyArrival })
+  const generationChanges = forgetUnauthenticatedWorkspaceDrafts(state.accountId, installationSubdomains ? beaconOrigin : undefined)
+  forgetLegacyAccountDrafts(undefined, { preserveIncoming: preserveLegacyArrival, generationChanges })
   state.authenticated = false
   state.csrf = ''
 }

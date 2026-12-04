@@ -1,7 +1,7 @@
 import type { ChatView } from '../../../packages/contracts/chats'
 import { onScopeDispose, ref, watch } from 'vue'
 import { getChat } from '../../../packages/contracts/generated/getChat'
-import { api, ApiError, state } from './api'
+import { ApiError, apiOnce, state } from './api'
 import { documentLifetime } from './document-lifetime'
 import {
   cacheScope,
@@ -22,7 +22,16 @@ export const chatPlanEnabled = ref(false)
 let known = false
 // The list shown came from a server stream, not from storage.
 let served = false
-let draftCheck: { session: string, signal: AbortSignal } | undefined
+
+interface DraftCheck {
+  session: string
+  signal: AbortSignal
+  running: boolean
+  queued?: ChatView[]
+  confirmations: Map<string, 'resolved' | { delay: number, retryAt: number }>
+}
+
+let draftCheck: DraftCheck | undefined
 /** The server's list waiting to be saved: saving serializes it, at most every few seconds. */
 let unsaved: { session: string, chats: ChatView[], planTurnsEnabled: boolean } | undefined
 let saveTimer: ReturnType<typeof setTimeout> | undefined
@@ -30,6 +39,8 @@ let lastSaved: { chats: ChatView[], planTurnsEnabled: boolean } | undefined
 // The server shares a list for up to a quarter second; this leaves ample margin.
 const RECENT = 10_000
 const SAVE_DELAY = 2000
+const DRAFT_RETRY_DELAY = 1000
+const MAX_DRAFT_RETRY_DELAY = 60_000
 
 function saveList() {
   saveTimer = undefined
@@ -65,32 +76,81 @@ function forgetRemoved(previous: ChatView[], chats: ChatView[], spareRecent = fa
   }).catch(() => {})
 }
 
-function checkConversationDrafts(chats: ChatView[]) {
+function retryAfterTime(header: string | null, now: number) {
+  if (!header)
+    return 0
+
+  const value = header.trim()
+  return /^\d+$/.test(value) ? now + Number(value) * 1000 : Date.parse(value) || 0
+}
+
+async function checkConversationDrafts(chats: ChatView[]) {
   if (!state.authenticated || state.signingOut || !state.csrf)
     return
 
   const session = cacheSession()
   const { signal } = documentLifetime.value
-  if (draftCheck?.session === session && draftCheck.signal === signal)
+  if (draftCheck?.session !== session || draftCheck.signal !== signal) {
+    draftCheck = {
+      session,
+      signal,
+      running: false,
+      confirmations: new Map(),
+    }
+  }
+
+  const check = draftCheck
+  if (check.running) {
+    check.queued = chats
     return
+  }
 
-  draftCheck = { session, signal }
+  for (const { id, slug } of chats) {
+    check.confirmations.delete(id)
+    if (slug)
+      check.confirmations.delete(slug)
+  }
+
   const scope = captureWorkspaceDraftScope(state.accountId, state.installationId)
-  const current = () => !signal.aborted && state.authenticated && !state.signingOut && state.accountId === scope.accountId && cacheSession() === session
-  void reconcileMissingConversationDrafts(scope, chats, async (id) => {
-    if (!current())
-      return false
+  const current = () => draftCheck === check && !signal.aborted && state.authenticated && !state.signingOut && state.accountId === scope.accountId && cacheSession() === session
+  check.running = true
+  try {
+    await reconcileMissingConversationDrafts(scope, chats, async (id) => {
+      const previous = check.confirmations.get(id)
+      if (!current() || previous === 'resolved' || (previous && previous.retryAt > Date.now()))
+        return false
 
-    try {
-      await getChat((path, options) => api(path, { ...options, signal }), { chatId: id })
-      return false
-    }
-    catch (error) {
-      // The active list omits trash. The detail route resolves UUIDs and
-      // slugs across lifecycle states, and reports a missing record explicitly.
-      return current() && error instanceof ApiError && error.status === 404 && error.message === 'Chat not found'
-    }
-  }, signal)
+      try {
+        await getChat((path, options) => apiOnce(path, { ...options, signal }), { chatId: id })
+        check.confirmations.set(id, 'resolved')
+        return false
+      }
+      catch (error) {
+        if (!current())
+          return false
+
+        // The active list omits trash. The detail route resolves UUIDs and
+        // slugs across lifecycle states, and reports a missing record explicitly.
+        if (error instanceof ApiError && error.status === 404 && error.message === 'Chat not found') {
+          check.confirmations.set(id, 'resolved')
+          return true
+        }
+
+        const now = Date.now()
+        const delay = previous ? Math.min(previous.delay * 2, MAX_DRAFT_RETRY_DELAY) : DRAFT_RETRY_DELAY
+        const retryAfter = error instanceof ApiError ? retryAfterTime(error.retryAfter, now) : 0
+        check.confirmations.set(id, { delay, retryAt: Math.max(now + delay, retryAfter) })
+        return false
+      }
+    }, signal)
+  }
+  finally {
+    check.running = false
+    const queued = check.queued
+    check.queued = undefined
+    if (queued && current())
+      void checkConversationDrafts(queued)
+  }
 }
 
 /** Shows a list from a stream; a saved one only until the server's list arrives. */
@@ -105,7 +165,7 @@ export function publishChats(chats: ChatView[], options: { saved?: boolean, plan
   chatPlanEnabled.value = options.planTurnsEnabled === true
   known = true
   if (!options.saved)
-    checkConversationDrafts(chats)
+    void checkConversationDrafts(chats)
   // A snapshot that keeps the same list and Plan setting saves nothing again.
   const planTurnsEnabled = options.planTurnsEnabled === true
   const pending = unsaved ?? lastSaved

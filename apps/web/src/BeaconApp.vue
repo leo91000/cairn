@@ -65,7 +65,7 @@ import UiAlert from './components/UiAlert.vue'
 import UiButton from './components/UiButton.vue'
 import VirtualSelect from './components/VirtualSelect.vue'
 import WebUpdateNotice from './components/WebUpdateNotice.vue'
-import { restoreInstallationDrafts, transferInstallationDrafts } from './draft-transfer'
+import { restoreInstallationDrafts, transferInstallationDrafts, transferParameter } from './draft-transfer'
 import { resetFilView } from './fil-view'
 import {
   KeyRound,
@@ -646,9 +646,9 @@ async function navigateInstallation(value: { id: string, slug?: string }, destin
     }
     else if (value.slug) {
       const legacyDraft = legacyDraftForNavigation(target)
-      const transferId = await transferInstallationDrafts(value.id, value.slug, session.value?.account?.id || '', legacyDraft)
+      const transferId = await transferInstallationDrafts(value.id, value.slug, session.value?.account?.id || '', { legacyDraft })
       if (transferId)
-        target.searchParams.set('cairn_draft_transfer', transferId)
+        target.searchParams.set(transferParameter, transferId)
       clearLegacyDraft()
     }
 

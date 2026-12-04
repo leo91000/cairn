@@ -1311,9 +1311,10 @@ test('compaction is unavailable while a turn runs and explains why', async ({ pa
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
 })
 
-for (const state of ['open', 'away from Cairn', 'away with local storage at quota'] as const) {
+for (const state of ['open', 'away from Cairn', 'away with local storage at quota', 'away with local storage at quota and a rate-limited confirmation'] as const) {
   test(`deleting a conversation clears its UUID and slug drafts from a tab that is ${state}`, async ({ page, workspace }) => {
-    const quota = state === 'away with local storage at quota'
+    const limited = state === 'away with local storage at quota and a rate-limited confirmation'
+    const quota = state === 'away with local storage at quota' || limited
     const chat = await workspace.api('/api/chats', 'POST', {})
     const trashed = quota ? await workspace.api('/api/chats', 'POST', {}) : undefined
     if (trashed) {
@@ -1374,10 +1375,40 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
         expect(await tab.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-draft-deleted:')))).toEqual([])
       }
 
+      const readDeleted = (status: number) => page.waitForResponse(response => response.status() === status
+        && new URL(response.url()).pathname.endsWith(`/api/chats/${chat.id}`))
+      if (limited) {
+        await page.route(`**/api/chats/${chat.id}`, route => route.fulfill({
+          status: 429,
+          headers: { 'Retry-After': '2' },
+          json: { error: 'Too many requests' },
+        }), { times: 1 })
+      }
+
+      const rateLimited = limited && readDeleted(429)
       const readTrash = trashed && page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.slug}`))
       if (state !== 'open')
         await page.goto(new URL(workspacePath('/chats'), workspace.url).href)
       await expect(composer).toHaveValue('')
+      if (rateLimited) {
+        await rateLimited
+        expect((await readTrash!).status()).toBe(200)
+        expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), uidDraft)).toBe(true)
+
+        const now = await page.evaluate(() => Date.now())
+        await page.clock.setFixedTime(new Date(now + 2100))
+        const retried = readDeleted(404)
+        const navigationRequests: string[] = []
+        page.on('request', (request) => {
+          if (request.isNavigationRequest())
+            navigationRequests.push(request.url())
+        })
+        // A new conversation publishes another active list on the live Fil stream.
+        await workspace.api('/api/chats', 'POST', {})
+        await retried
+        expect(navigationRequests).toEqual([])
+      }
+
       await expect.poll(() => page.evaluate(({ id, slug }) => Object.keys(sessionStorage)
         .filter(key => key.startsWith('cairn-chat-draft') && [id, slug].some(chat => key.endsWith(`:${chat}`) || key.endsWith(`:${chat}:plan`))), { id: chat.id, slug: chat.slug })).toEqual([])
       if (readTrash) {

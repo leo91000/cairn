@@ -1,8 +1,14 @@
+import type { DraftGenerationChange } from './workspace-drafts'
 import { captureWorkspaceDraftScope, validAccountDraftReturn } from './workspace-drafts'
 
 export interface LegacyDraft {
   path: string
   text: string
+}
+
+interface StoredLegacyDraft extends LegacyDraft {
+  expiresAt: number
+  preservedThrough?: Record<string, number>
 }
 
 let incomingDraft: LegacyDraft | undefined
@@ -11,6 +17,7 @@ const canonicalHandoffKey = 'cairn-legacy-draft-handoff'
 const handoffHistoryKey = 'cairnLegacyDraftHandoffId'
 const handoffPrefix = 'cairn-legacy-draft-handoff:'
 const handoffLifetime = 5 * 60 * 1000
+const handoffStorages = ['sessionStorage', 'localStorage'] as const
 const fragmentKey = 'cairn_legacy_draft'
 export const legacyDraftHandoffParam = 'cairn_legacy_draft_handoff'
 
@@ -32,18 +39,32 @@ export function legacyDraftHandoffId(url: URL) {
 }
 
 function pruneExpiredHandoffs() {
-  try {
-    for (let index = localStorage.length - 1; index >= 0; index--) {
-      const key = localStorage.key(index)
-      if (!key?.startsWith(handoffPrefix))
-        continue
+  for (const storage of handoffStorages) {
+    try {
+      const drafts = globalThis[storage]
+      for (let index = drafts.length - 1; index >= 0; index--) {
+        const key = drafts.key(index)
+        if (!key?.startsWith(handoffPrefix))
+          continue
 
-      const saved = JSON.parse(localStorage.getItem(key) || 'null')
-      if (!saved || !(saved.expiresAt > Date.now()))
-        localStorage.removeItem(key)
+        const saved = JSON.parse(drafts.getItem(key) || 'null')
+        if (!saved || !(saved.expiresAt > Date.now()))
+          drafts.removeItem(key)
+      }
     }
+    catch {}
   }
-  catch {}
+}
+
+function saveOpaqueHandoff(saved: string) {
+  const id = crypto.randomUUID()
+  for (const storage of handoffStorages) {
+    try {
+      globalThis[storage].setItem(handoffPrefix + id, saved)
+      return id
+    }
+    catch {}
+  }
 }
 
 export function captureLegacyDraft() {
@@ -57,6 +78,15 @@ export function captureLegacyDraft() {
     ? legacyDraftHandoffId(url)
     : validAccountDraftReturn(historyId) ? historyId : undefined
 
+  pruneExpiredHandoffs()
+  incomingDraft = undefined
+  const draft = { path: url.pathname, text }
+  if (validLegacyDraft(draft)) {
+    pendingHandoff = saveOpaqueHandoff(JSON.stringify({ ...draft, expiresAt: Date.now() + handoffLifetime }))
+    if (!pendingHandoff)
+      incomingDraft = draft
+  }
+
   if (text !== null || transferred || hasMarker) {
     url.searchParams.delete('draft')
     url.searchParams.delete(legacyDraftHandoffParam)
@@ -67,14 +97,27 @@ export function captureLegacyDraft() {
       ? { ...state, [handoffHistoryKey]: pendingHandoff }
       : state, '', url.href)
   }
-
-  incomingDraft = text && chatPath(url.pathname) ? { path: url.pathname, text } : undefined
-  pruneExpiredHandoffs()
 }
 
 export function legacyDraftForNavigation(target: URL) {
-  if (incomingDraft?.path === window.location.pathname && chatPath(target.pathname))
+  if (!chatPath(target.pathname))
+    return
+
+  if (incomingDraft?.path === window.location.pathname)
     return { ...incomingDraft, path: target.pathname }
+
+  if (pendingHandoff) {
+    for (const storage of handoffStorages) {
+      try {
+        const saved = JSON.parse(globalThis[storage].getItem(handoffPrefix + pendingHandoff) || 'null')
+        if (saved?.expiresAt > Date.now() && saved.accountId === undefined
+          && validLegacyDraft(saved) && saved.path === window.location.pathname) {
+          return { path: target.pathname, text: saved.text }
+        }
+      }
+      catch {}
+    }
+  }
 }
 
 export function forwardLegacyDraft(target: URL, accountId?: string) {
@@ -82,13 +125,18 @@ export function forwardLegacyDraft(target: URL, accountId?: string) {
   if (!draft || target.origin !== window.location.origin)
     return
 
+  if (!accountId && pendingHandoff && target.pathname === window.location.pathname) {
+    target.searchParams.set(legacyDraftHandoffParam, pendingHandoff)
+    return pendingHandoff
+  }
+
   const saved = JSON.stringify({ ...draft, accountId, expiresAt: Date.now() + handoffLifetime })
   if (accountId) {
     try {
       // Canonical navigation within this origin needs no URL marker when
       // the draft can stay in this tab's session storage.
       sessionStorage.setItem(canonicalHandoffKey, saved)
-      incomingDraft = undefined
+      clearLegacyDraft()
       return
     }
     catch {}
@@ -96,16 +144,11 @@ export function forwardLegacyDraft(target: URL, accountId?: string) {
 
   // Sign-in uses a single-use ID so another tab or unrelated navigation to
   // this chat cannot consume the draft, even when session storage is full.
-  const id = crypto.randomUUID()
-  const key = handoffPrefix + id
-  for (const storage of ['sessionStorage', 'localStorage'] as const) {
-    try {
-      globalThis[storage].setItem(key, saved)
-      target.searchParams.set(legacyDraftHandoffParam, id)
-      incomingDraft = undefined
-      return id
-    }
-    catch {}
+  const id = saveOpaqueHandoff(saved)
+  if (id) {
+    clearLegacyDraft()
+    target.searchParams.set(legacyDraftHandoffParam, id)
+    return id
   }
 }
 
@@ -153,7 +196,7 @@ export function restoreLegacyDraft(accountId: string) {
   const id = consumePendingHandoff()
 
   const key = id ? handoffPrefix + id : canonicalHandoffKey
-  const storages = id ? ['sessionStorage', 'localStorage'] as const : ['sessionStorage'] as const
+  const storages = id ? handoffStorages : ['sessionStorage'] as const
   for (const storage of storages) {
     try {
       const raw = globalThis[storage].getItem(key)
@@ -163,7 +206,7 @@ export function restoreLegacyDraft(accountId: string) {
       globalThis[storage].removeItem(key)
       const saved = JSON.parse(raw)
       const signedOutAt = Number(captureWorkspaceDraftScope(accountId, '').generation) || 0
-      if (saved?.expiresAt > Date.now() && saved.expiresAt - handoffLifetime > signedOutAt
+      if (saved?.expiresAt > Date.now() && afterSignOut(saved, accountId, signedOutAt)
         && (!saved.accountId || saved.accountId === accountId) && validLegacyDraft(saved)) {
         acceptLegacyDraft(saved)
       }
@@ -176,13 +219,28 @@ export function restoreLegacyDraft(accountId: string) {
 
 export function clearLegacyDraft() {
   incomingDraft = undefined
-  consumePendingHandoff()
+  const id = consumePendingHandoff()
+  if (id) {
+    for (const storage of handoffStorages) {
+      try {
+        globalThis[storage].removeItem(handoffPrefix + id)
+      }
+      catch {}
+    }
+  }
 }
 
-export function forgetLegacyAccountDrafts(accountId?: string, { preserveIncoming = false } = {}) {
+function afterSignOut(saved: StoredLegacyDraft, accountId: string, signedOutAt: number) {
+  return saved.expiresAt - handoffLifetime > signedOutAt || saved.preservedThrough?.[accountId] === signedOutAt
+}
+
+export function forgetLegacyAccountDrafts(
+  accountId?: string,
+  { preserveIncoming = false, generationChanges = [] }: { preserveIncoming?: boolean, generationChanges?: DraftGenerationChange[] } = {},
+) {
   if (!preserveIncoming)
     clearLegacyDraft()
-  for (const storage of ['sessionStorage', 'localStorage'] as const) {
+  for (const storage of handoffStorages) {
     try {
       const drafts = globalThis[storage]
       for (let index = drafts.length - 1; index >= 0; index--) {
@@ -198,6 +256,22 @@ export function forgetLegacyAccountDrafts(accountId?: string, { preserveIncoming
           // Keep anonymous, unexpired sign-in handoffs until consumed or signed out explicitly.
           if (preserveIncoming && key.startsWith(handoffPrefix) && owner === undefined
             && saved?.expiresAt > Date.now() && validLegacyDraft(saved)) {
+            if (key === handoffPrefix + pendingHandoff && saved.path === window.location.pathname && generationChanges.length) {
+              // Preserve the active link through automatic cleanup only if it
+              // was valid before that cleanup. A later sign-out still revokes it.
+              const handoff = saved as StoredLegacyDraft
+              const preservedThrough = { ...handoff.preservedThrough }
+              for (const { accountId, before, after } of generationChanges) {
+                if (afterSignOut(handoff, accountId, before))
+                  preservedThrough[accountId] = after
+              }
+
+              try {
+                drafts.setItem(key, JSON.stringify({ ...handoff, preservedThrough }))
+              }
+              catch {}
+            }
+
             continue
           }
         }

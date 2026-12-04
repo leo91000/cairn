@@ -19,11 +19,40 @@ import {
   workspaceKeyboardDestination,
   workspaceKeyboardReturnParam,
 } from './beacon-location'
-
+import { transferInstallationDrafts, transferParameter } from './draft-transfer'
 import { accountDraftReturnParam, activeWorkingDraftId, stashAccountDrafts } from './workspace-drafts'
 
 function leavesCentralAccount(path: string) {
   return installationSubdomains && installationRoute && state.ready && state.authenticated && centralAccount && path !== '/settings/account'
+}
+
+function installationDestination(path: string) {
+  return forwardWorkspaceReturn(new URL(installationUrl(installationRoute, path)), installationRoute)
+}
+
+export async function startConversationFromCentralAccount(text: string, keyboard: boolean) {
+  if (!leavesCentralAccount('/chats'))
+    return false
+
+  const { accountId, installationId } = state
+  const destination = installationDestination('/chats')
+  if (keyboard)
+    destination.searchParams.set(workspaceKeyboardReturnParam, workspaceKeyboardDestination)
+
+  if (text) {
+    const id = await transferInstallationDrafts(installationId, installationRoute, accountId, { conversationText: text })
+    if (!leavesCentralAccount('/chats') || state.redirecting || state.signingOut
+      || state.accountId !== accountId || state.installationId !== installationId) {
+      return true
+    }
+
+    if (!id)
+      throw new Error('Unable to transfer the conversation draft. Please try again.')
+    destination.searchParams.set(transferParameter, id)
+  }
+
+  redirect(destination.href)
+  return true
 }
 
 export function workspaceNavigationTarget(to: RouteLocationResolved, keyboard: boolean) {
@@ -123,8 +152,7 @@ export function workspaceRouter(base = '/') {
     }
 
     if (leavesCentralAccount(to.path)) {
-      const destination = forwardWorkspaceReturn(new URL(installationUrl(installationRoute, to.fullPath)), installationRoute)
-      redirect(destination.href)
+      redirect(installationDestination(to.fullPath).href)
       return false
     }
 

@@ -108,6 +108,7 @@ import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
+import { takeTransferredConversationText } from '../draft-transfer'
 import {
   ArrowUp,
   ArrowUpRight,
@@ -729,12 +730,15 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
       reconcileConversationDraft(slugKey, draftKey, draftScope)
     const saved = readWorkspaceDraft(draftKey)
     rememberWorkingDraft(activeWorkingDraftId())
+    const conversationText = window.location.pathname === '/chats'
+      ? takeTransferredConversationText(draftScope.accountId, draftScope.installationId)
+      : undefined
     const incomingText = takeLegacyDraft(window.location.pathname)
-    draft.value = saved.text ?? incomingText ?? ''
+    draft.value = conversationText ?? saved.text ?? incomingText ?? ''
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
-    if (saved.text === null && incomingText)
-      persistDraft(draftKey, incomingText, saved.plan)
+    if (conversationText !== undefined || (saved.text === null && incomingText))
+      persistDraft(draftKey, draft.value, saved.plan)
   }
   finally {
     draftEdited = false

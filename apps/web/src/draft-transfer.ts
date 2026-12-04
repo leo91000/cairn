@@ -18,9 +18,21 @@ import {
 } from './workspace-drafts'
 
 const transferPrefix = 'cairn-draft-transfer:'
-const transferParameter = 'cairn_draft_transfer'
+export const transferParameter = 'cairn_draft_transfer'
 const transferLifetime = 5 * 60 * 1000
 const transferHistoryKey = 'cairnDraftTransferId'
+let transferredConversation: { installationId: string, accountId: string, text: string } | undefined
+
+function validConversationText(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 1_000_000
+}
+
+export function takeTransferredConversationText(accountId: string, installationId: string) {
+  const conversation = transferredConversation
+  transferredConversation = undefined
+  if (conversation?.accountId === accountId && conversation.installationId === installationId)
+    return conversation.text
+}
 
 function validTransferId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value)
@@ -120,6 +132,8 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
         throw new Error('Unable to persist transferred drafts')
       if (validLegacyDraft(batch.legacyDraft))
         acceptLegacyDraft(batch.legacyDraft)
+      if (window.location.pathname === '/chats' && validConversationText(batch.conversationText))
+        transferredConversation = { installationId, accountId, text: batch.conversationText }
     }
 
     localStorage.removeItem(key)
@@ -130,7 +144,12 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
 
 // Transfer only this installation's drafts, directly between browser frames.
 // The central server never stores or receives their contents.
-export async function transferInstallationDrafts(id: string, slug: string, accountId: string, legacyDraft?: LegacyDraft) {
+export async function transferInstallationDrafts(
+  id: string,
+  slug: string,
+  accountId: string,
+  { legacyDraft, conversationText }: { legacyDraft?: LegacyDraft, conversationText?: string } = {},
+) {
   if (!installationSubdomains || !centralAccount || !accountId)
     return
   const drafts: Record<string, string> = {}
@@ -162,7 +181,7 @@ export async function transferInstallationDrafts(id: string, slug: string, accou
       drafts[scopedKey] = value
   }
 
-  if (!legacyDraft && !Object.values(drafts).some(Boolean))
+  if (!legacyDraft && !conversationText && !Object.values(drafts).some(Boolean))
     return
 
   const transferId = crypto.randomUUID()
@@ -193,6 +212,7 @@ export async function transferInstallationDrafts(id: string, slug: string, accou
           drafts,
           timestamps,
           legacyDraft,
+          conversationText,
         }, target.origin)
       }
 
@@ -237,6 +257,8 @@ export async function receiveInstallationDrafts(slug: string) {
       draftTimestamps(data.timestamps, fields)
       if (data.legacyDraft !== undefined && !validLegacyDraft(data.legacyDraft))
         throw new Error('Invalid legacy draft transfer')
+      if (data.conversationText !== undefined && !validConversationText(data.conversationText))
+        throw new Error('Invalid conversation text transfer')
 
       removeExpiredTransfers()
       localStorage.setItem(transferPrefix + workspaceDraftStorageScope({ installationId: installation.id, accountId: session.account.id }) + transferId, JSON.stringify({
@@ -247,6 +269,7 @@ export async function receiveInstallationDrafts(slug: string) {
         drafts: data.drafts,
         timestamps: data.timestamps,
         legacyDraft: data.legacyDraft,
+        conversationText: data.conversationText,
       }))
       ok = true
     }

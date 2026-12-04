@@ -68,6 +68,25 @@ it('restores this tab’s mailbox before rendering and removes its opaque URL ma
   expect(localStorage.getItem(unrelated)).not.toBeNull()
 })
 
+it('keeps new conversation text when a chat draft is deleted before the mailbox is read', async () => {
+  window.location.pathname = '/chats'
+  const transfer = await import('../src/draft-transfer')
+  const key = mailbox()
+  const batch = JSON.parse(localStorage.getItem(key)!)
+  const conversationText = 'Private palette phrase'
+  localStorage.setItem(key, JSON.stringify({ ...batch, conversationText }))
+
+  const { forgetConversationDrafts } = await import('../src/workspace-drafts')
+  forgetConversationDrafts('installation-id', 'chat-id')
+  transfer.prepareDraftTransfer()
+  transfer.restoreInstallationDrafts('installation-id', 'account-id')
+  expect(transfer.takeTransferredConversationText('account-id', 'installation-id')).toBe(conversationText)
+  expect(transfer.takeTransferredConversationText('account-id', 'installation-id')).toBeUndefined()
+  expect(window.location.href).not.toContain(conversationText)
+  expect(sessionStorage.getItem(draftKey)).toBeNull()
+  expect(localStorage.getItem(key)).toBeNull()
+})
+
 it.each(['account-id', 'foreign-account'])('restores the legacy link payload only for its authorized account: %s', async (accountId) => {
   const transfer = await import('../src/draft-transfer')
   const { takeLegacyDraft } = await import('../src/legacy-draft-location')

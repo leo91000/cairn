@@ -74,6 +74,12 @@ test('a legacy draft survives subdomain OAuth sign-in through the central Beacon
   await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-oauth')
 })
 
+for (const method of ['google', 'email'] as const) {
+  test(`reloading a path-based legacy draft before ${method} sign-in keeps the draft`, async ({ page, browser }, testInfo) => {
+    await runInstallationSubdomainJourney(page, browser, testInfo, `legacy-reload-${method}`)
+  })
+}
+
 test('two full tabs complete Google sign-in in order and recover their own legacy drafts', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'concurrent-oauth')
 })
@@ -102,6 +108,10 @@ test('keyboard shortcuts from central Account focus the destination and preserve
   await runInstallationSubdomainJourney(page, browser, testInfo, 'account-shortcuts')
 })
 
+test('keyboard palette conversations from central Account focus the composer and keep the typed text private', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'account-palette')
+})
+
 for (const storage of ['session', 'quota'] as const) {
   test(`subdomain Account returns a member's provisional Plan draft (${storage})`, async ({ page, browser }, testInfo) => {
     await runInstallationSubdomainJourney(page, browser, testInfo, `provisional-${storage}`)
@@ -112,7 +122,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'account-shortcuts' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-quota' | 'legacy-session-error' | 'legacy-transfer-deletion' | 'legacy-sign-in' | 'legacy-oauth' | 'concurrent-oauth' | 'newer-slug-transfer' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
+  scenario: 'account-access' | 'account-shortcuts' | 'account-palette' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-quota' | 'legacy-session-error' | 'legacy-transfer-deletion' | 'legacy-sign-in' | 'legacy-oauth' | 'legacy-reload-google' | 'legacy-reload-email' | 'concurrent-oauth' | 'newer-slug-transfer' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -132,9 +142,11 @@ async function runInstallationSubdomainJourney(
   isolated.searchParams.set('options', `-c search_path=${schema}`)
   let frontPort = 0
   let holdOAuth = false
+  let paletteRequests: { url: string, referrer: string }[] | undefined
   const forwardHost = (host: string) => host.startsWith('localhost:') ? `cairn.localhost:${frontPort}` : host
   const upgraded = new Set<Duplex>()
   const proxy = createServer((request, response) => {
+    paletteRequests?.push({ url: request.url ?? '', referrer: request.headers.referer ?? '' })
     const provider = new URL(request.url || '/', `http://127.0.0.1:${frontPort}`)
     if (provider.pathname === '/test/provider/authorize') {
       const callback = new URL(provider.searchParams.get('redirect_uri')!)
@@ -231,7 +243,7 @@ async function runInstallationSubdomainJourney(
     }
 
     async function signInForDraftJourney() {
-      if (scenario === 'legacy-oauth' || scenario === 'concurrent-oauth')
+      if (scenario === 'legacy-oauth' || scenario === 'concurrent-oauth' || scenario === 'legacy-reload-google')
         await page.getByRole('button', { name: 'Continue with Google', exact: true }).click()
       else
         await signInWithEmail()
@@ -539,6 +551,68 @@ async function runInstallationSubdomainJourney(
       await signInForDraftJourney()
       await expect(page).toHaveURL(destination)
       await expect(composer).toHaveValue('')
+      return
+    }
+
+    if (scenario === 'legacy-reload-google' || scenario === 'legacy-reload-email') {
+      await signOutFromMenu(page)
+      await expect(page).toHaveURL(`${origin}/`)
+      const entry = `${origin}/installations/${installation.slug}/chats`
+      const legacyUrl = `${entry}?draft=sample`
+      await page.route(legacyUrl, route => route.continue({ url: entry }), { times: 1 })
+      await page.goto(legacyUrl)
+      await expect(page.getByLabel('Email address')).toBeVisible()
+      await expect(page).toHaveURL(entry)
+      await page.reload()
+      await expect(page.getByLabel('Email address')).toBeVisible()
+      await expect(page).toHaveURL(entry)
+      await signInForDraftJourney()
+      await expect(page).toHaveURL(`${hostedOrigin}/chats`)
+      await expect(composer).toHaveValue('sample')
+      return
+    }
+
+    if (scenario === 'account-palette') {
+      const accountUrl = `${origin}/installations/${installation.slug}/settings/account`
+      const destination = `${hostedOrigin}/chats`
+      const phrase = 'A private phrase from central Account'
+      const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
+      const search = palette.getByRole('combobox', { name: 'Search', exact: true })
+      paletteRequests = []
+
+      for (const text of ['', phrase]) {
+        await page.goto(accountUrl)
+        await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+        await page.keyboard.press('Control+k')
+        await expect(search).toBeFocused()
+        if (text)
+          await search.fill(text)
+        const label = text ? `Start a conversation: “${text}”` : 'New conversation'
+        await expect(palette.getByRole('option', { selected: true })).toContainText(label)
+
+        const arrival = page.waitForRequest(request => request.isNavigationRequest() && request.frame() === page.mainFrame()
+          && new URL(request.url()).origin === hostedOrigin && new URL(request.url()).pathname === '/chats')
+        await search.press('Enter')
+        const url = new URL((await arrival).url())
+        expect(url.searchParams.get('cairn_workspace_keyboard')).toBe('destination')
+        if (text)
+          expect(url.searchParams.get('cairn_draft_transfer')).toMatch(/^[a-f0-9-]{36}$/)
+        await expect(page).toHaveURL(destination)
+        await expect(composer).toHaveValue(text)
+        await expect(composer).toBeFocused()
+        const referrer = await page.evaluate(() => document.referrer)
+        expect(decodeURIComponent(referrer).replaceAll('+', ' ')).not.toContain(phrase)
+
+        if (!text)
+          await composer.fill('Draft already saved in the installation')
+      }
+
+      expect(paletteRequests.some(({ url }) => new URL(url, hostedOrigin).pathname === '/browser/drafts')).toBe(true)
+      for (const { url, referrer } of paletteRequests) {
+        expect(decodeURIComponent(url).replaceAll('+', ' ')).not.toContain(phrase)
+        expect(decodeURIComponent(referrer).replaceAll('+', ' ')).not.toContain(phrase)
+      }
+
       return
     }
 

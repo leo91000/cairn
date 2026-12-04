@@ -11,7 +11,7 @@ import {
   logoutAccount,
   state,
 } from '../src/api'
-import { captureLegacyDraft, takeLegacyDraft } from '../src/legacy-draft-location'
+import { captureLegacyDraft, restoreLegacyDraft, takeLegacyDraft } from '../src/legacy-draft-location'
 import {
   activeWorkingDraftId,
   clearPendingWorkspaceDrafts,
@@ -193,13 +193,16 @@ it('cleans up a revoked browser after reload and keeps its newly captured sign-i
   expect(state.accountId).toBe('')
   endUnauthenticatedBeaconSession({ preserveLegacyArrival: true })
 
-  expect(sessionStorage.length).toBe(0)
+  expect(sessionStorage.length).toBe(1)
+  expect(sessionStorage.key(0)).toMatch(/^cairn-legacy-draft-handoff:/)
   expect(localStorage.getItem(backupKey(snapshot))).toBeNull()
   expect(localStorage.getItem(oldSnapshot)).toBeNull()
   expect(localStorage.getItem(oldMailbox)).toBeNull()
   expect(localStorage.getItem('cairn-legacy-draft-handoff:pending')).toBeNull()
   expect(localStorage.getItem('cairn-draft-generation:member')).toMatch(/^\d+$/)
+  restoreLegacyDraft(scope.accountId)
   expect(takeLegacyDraft(path)).toBe('Fresh')
+  expect(sessionStorage.length).toBe(0)
   restoreAccountDrafts(snapshot, undefined, scope)
   expect(readWorkspaceDraft(workspaceDraftKey(scope, 'chat-id', '', '')).text).toBeNull()
 })

@@ -14,14 +14,16 @@ import {
 } from '../src/history-cache'
 
 vi.mock('../src/api', () => ({
-  api: vi.fn(),
+  apiOnce: vi.fn(),
   state: {
     authenticated: true,
     signingOut: false,
     csrf: 'test-session',
     installationId: '',
   },
-  ApiError: class extends Error {},
+  ApiError: class extends Error {
+    constructor(message: string, readonly status: number, readonly explained = true, readonly retryAfter: string | null = null) { super(message) }
+  },
 }))
 vi.mock('../src/live-connection', () => ({
   liveConnection: vi.fn(() => ({ close: vi.fn(), reconnect: vi.fn() })),
@@ -131,4 +133,67 @@ it('saves the list again when only the Plan setting changes', async () => {
   await vi.advanceTimersByTimeAsync(2000)
   expect(await history.readChatList(scope)).toMatchObject({ planTurnsEnabled: true })
   vi.useRealTimers()
+})
+
+it('retries only pending draft confirmations after the server delay and backs off on transient errors', async () => {
+  vi.resetModules()
+  vi.useFakeTimers()
+  const { apiOnce, ApiError, state } = await import('../src/api')
+  const { publishChats } = await import('../src/chat-list')
+  const { captureWorkspaceDraftScope, workspaceDraftKey } = await import('../src/workspace-drafts')
+  const entries = new Map<string, string>()
+  vi.stubGlobal('localStorage', { length: 0, getItem: () => null })
+  vi.stubGlobal('sessionStorage', {
+    get length() { return entries.size },
+    key: (index: number) => [...entries.keys()][index],
+    getItem: (key: string) => entries.get(key) ?? null,
+    removeItem: (key: string) => entries.delete(key),
+  })
+
+  const scope = captureWorkspaceDraftScope(state.accountId, state.installationId)
+  const deleted = workspaceDraftKey(scope, 'deleted', '', '')
+  const trash = workspaceDraftKey(scope, 'trash', '', '')
+  entries.set(deleted, 'Deleted draft')
+  entries.set(trash, 'Recoverable draft')
+  const attempts = [
+    new ApiError('Rate limited', 429, true, '3'),
+    new ApiError('Unavailable', 503),
+    new TypeError('Network interrupted'),
+    new ApiError('Chat not found', 404),
+  ]
+  const request = vi.mocked(apiOnce).mockImplementation(async (path) => {
+    if (path === '/chats/deleted')
+      throw attempts.shift()
+    return {} as never
+  })
+  const calls = (id: string) => request.mock.calls.filter(([path]) => path === `/chats/${id}`).length
+
+  try {
+    publishChats([])
+    publishChats([])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls('deleted')).toBe(1)
+    expect(calls('trash')).toBe(1)
+
+    for (const [delay, beforeRetry] of [[3000, 1], [2000, 2], [4000, 3]] as const) {
+      await vi.advanceTimersByTimeAsync(delay - 1)
+      publishChats([])
+      await vi.advanceTimersByTimeAsync(0)
+      expect(calls('deleted')).toBe(beforeRetry)
+      expect(entries.get(deleted)).toBe('Deleted draft')
+      await vi.advanceTimersByTimeAsync(1)
+      publishChats([])
+      await vi.advanceTimersByTimeAsync(0)
+      expect(calls('deleted')).toBe(beforeRetry + 1)
+    }
+
+    expect(entries.has(deleted)).toBe(false)
+    expect(entries.get(trash)).toBe('Recoverable draft')
+    expect(calls('trash')).toBe(1)
+  }
+  finally {
+    request.mockReset()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
 })

@@ -23,6 +23,7 @@ import {
 } from 'vue-router'
 import { useAgentPortraits } from './agent-avatars'
 import {
+  notify,
   ownerPage,
   refresh,
   refreshUsableAgents,
@@ -92,7 +93,7 @@ import {
   workspaceShortcutDestination,
 } from './navigation-focus'
 import { localReads } from './reads'
-import { workspaceNavigationTarget } from './router'
+import { startConversationFromCentralAccount, workspaceNavigationTarget } from './router'
 import { scheduledTimestamp } from './schedule-time'
 import {
   focusSettingsDestinationKey,
@@ -149,9 +150,12 @@ function trackConversationPointer(event: PointerEvent) {
   pointerOutsideConversation.value = !(event.target instanceof Element && event.target.closest('main, [data-fil-key]'))
 }
 
-async function newConversation(text?: string) {
+async function newConversation(text: string, keyboard: boolean) {
   if (route.path.startsWith('/chats') && conversationView.value?.newConversation)
     return conversationView.value.newConversation(text)
+
+  if (await startConversationFromCentralAccount(text, keyboard))
+    return
 
   const failure = await router.push('/chats')
   if (!failure && text) {
@@ -330,8 +334,15 @@ async function navigateWorkspace(to: string, keyboard: boolean, opener?: HTMLEle
 }
 
 async function openNewConversation(text: string, keyboard: boolean, opener: HTMLElement | null) {
-  if (await handOffNavigation(() => newConversation(text), keyboard, opener) && keyboard && route.path === '/chats')
-    focusDestination(route.path)
+  try {
+    if (await handOffNavigation(() => newConversation(text, keyboard), keyboard, opener) && keyboard && route.path === '/chats')
+      focusDestination(route.path)
+  }
+  catch (error) {
+    notify(error instanceof Error ? error.message : 'Unable to open the conversation. Please try again.')
+    if (keyboard)
+      restoreUnclaimedFocus(document, opener)
+  }
 }
 
 async function openTrash(keyboard: boolean, opener: HTMLElement | null) {

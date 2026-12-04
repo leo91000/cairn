@@ -20,6 +20,8 @@ afterEach(() => vi.unstubAllGlobals())
 
 it('strips legacy draft text before the app starts and delivers it once to the original composer', () => {
   const path = '/installations/quiet-cedar/chats/bright-otter'
+  vi.stubGlobal('sessionStorage', storage())
+  vi.stubGlobal('localStorage', storage())
   const state = { position: 2 }
   const replaceState = vi.fn()
   vi.stubGlobal('window', {
@@ -28,9 +30,48 @@ it('strips legacy draft text before the app starts and delivers it once to the o
   })
 
   captureLegacyDraft()
-  expect(replaceState).toHaveBeenCalledWith(state, '', `https://cairn.test${path}?agent=research#reply`)
+  expect(replaceState).toHaveBeenCalledWith({ ...state, cairnLegacyDraftHandoffId: expect.any(String) }, '', `https://cairn.test${path}?agent=research#reply`)
+  restoreLegacyDraft('account-id')
   expect(takeLegacyDraft(path)).toBe('private draft')
   expect(takeLegacyDraft(path)).toBeUndefined()
+})
+
+it.each([false, true])('persists the incoming draft at URL scrub and restores it after reload before sign-in (session quota: %s)', async (full) => {
+  const path = '/installations/quiet-cedar/chats'
+  const url = new URL(`https://cairn.test${path}?draft=sample`)
+  const history = {
+    state: {} as Record<string, unknown>,
+    replaceState(state: Record<string, unknown>, _title: string, href?: string) {
+      this.state = state
+      if (href)
+        url.href = href
+    },
+  }
+  vi.stubGlobal('window', { location: url, history })
+  vi.stubGlobal('sessionStorage', storage())
+  vi.stubGlobal('localStorage', storage())
+  if (full)
+    vi.spyOn(sessionStorage, 'setItem').mockImplementation(() => { throw new DOMException('Storage full', 'QuotaExceededError') })
+
+  captureLegacyDraft()
+  forgetLegacyAccountDrafts(undefined, { preserveIncoming: true })
+  expect(url.search).toBe('')
+  const id = history.state.cairnLegacyDraftHandoffId
+  expect(id).toMatch(/^[a-f0-9-]{36}$/)
+  expect(JSON.stringify(history.state)).not.toContain('sample')
+  const key = `cairn-legacy-draft-handoff:${id}`
+  const persisted = full ? localStorage : sessionStorage
+  expect(JSON.parse(persisted.getItem(key)!)).toMatchObject({ path, text: 'sample' })
+
+  vi.resetModules()
+  const reloaded = await import('../src/legacy-draft-location')
+  reloaded.captureLegacyDraft()
+  reloaded.forgetLegacyAccountDrafts(undefined, { preserveIncoming: true })
+  const returnPath = reloaded.legacyDraftSignInReturnPath(new URL(url))
+  expect(returnPath).toBe(`${path}?${legacyDraftHandoffParam}=${id}`)
+  reloaded.restoreLegacyDraft('account-id')
+  expect(reloaded.takeLegacyDraft(path)).toBe('sample')
+  expect(persisted.getItem(key)).toBeNull()
 })
 
 it.each([false, true])('keeps the active legacy sign-in handoff after cancellation and reload (session quota: %s)', async (full) => {
