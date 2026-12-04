@@ -561,7 +561,7 @@ mod tests {
             .read(move |db| {
                 assert_eq!(
                     scheduled_retirement(db, &node_id)?,
-                    ScheduledRetirement::Pending
+                    ScheduledRetirement::Background
                 );
                 let node = db.node_boundary(&node_id)?.unwrap();
                 assert_eq!(

@@ -1384,7 +1384,9 @@ fn usable_for_admission(
     Ok(usable_capacity_sample(db, node, stamp, captured_at)?
         && match pressure_reclaim_state(db, node, stamp, captured_at)? {
             ReclaimState::Available => true,
-            ReclaimState::Waiting(before) | ReclaimState::Failed(before) => before.same_observation,
+            ReclaimState::Waiting(before) | ReclaimState::Failed(before) => {
+                before.is_background() || before.same_observation
+            }
         })
 }
 
