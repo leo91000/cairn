@@ -118,6 +118,7 @@ const shortcutsOpen = ref(false)
 const conversationView = ref<InstanceType<typeof Chats>>()
 const mainLandmark = ref<HTMLElement>()
 const mainScroller = ref<HTMLElement>()
+const workspaceSidebar = ref<HTMLElement>()
 const pointerOutsideConversation = ref(false)
 const connectionOpen = ref(false)
 let connectionOpener: HTMLButtonElement | undefined
@@ -139,12 +140,6 @@ function connectionReturnFocus() {
 
   const controls = document.querySelectorAll<HTMLButtonElement>('button[data-responsive-nav="installation-connection"]')
   return Array.from(controls).find(control => control.getClientRects().length) ?? mainScroller.value
-}
-
-async function closeConnection() {
-  // The dialog can receive Escape before the media query's change handler runs.
-  await onPhone()
-  connectionOpen.value = false
 }
 
 function trackConversationPointer(event: PointerEvent) {
@@ -417,6 +412,15 @@ watch(() => [state.authenticated, state.accountId, state.installationId], ([auth
 })
 
 const layoutFocus = trackLayoutFocus(document)
+
+async function closeConnection() {
+  // Escape can arrive with the sidebar already hidden by CSS and the phone
+  // Fil still unmounted. Read the laid-out sidebar and mount the return target
+  // before the native dialog closes and restores focus.
+  phone.value = workspaceSidebar.value ? !workspaceSidebar.value.getClientRects().length : phoneQuery.matches
+  await nextTick()
+  connectionOpen.value = false
+}
 
 function closePalette() {
   // Escape can arrive before the responsive controls have caught up with a resize.
@@ -958,7 +962,7 @@ function submitSnooze() {
       <Icon :name="LoaderCircle" :size="12" class="animate-spin motion-reduce:animate-none" />
       Connection lost · reconnecting…
     </p>
-    <aside class="sidebar z-30 flex w-68 shrink-0 flex-col border-r border-line bg-sidebar phone:hidden" aria-label="Sidebar">
+    <aside ref="workspaceSidebar" class="sidebar z-30 flex w-68 shrink-0 flex-col border-r border-line bg-sidebar phone:hidden" aria-label="Sidebar">
       <template v-if="!settingsMode">
         <div data-fil-scroller class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin]">
           <div class="shrink-0 px-3.5 pb-2 pt-3.5">

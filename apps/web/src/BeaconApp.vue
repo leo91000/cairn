@@ -12,6 +12,7 @@ import {
 } from 'vue'
 import { useRouter } from 'vue-router'
 import {
+  accountSessionEnded,
   installationRoute,
   logoutAccount,
   redirect,
@@ -202,7 +203,7 @@ watch(session, (value) => {
     clearLegacyDraft()
 
   if (!value?.authenticated) {
-    if (installationHost && !state.signingOut) {
+    if (installationHost && !state.signingOut && !state.redirecting) {
       const login = new URL('/', beaconOrigin)
       const returnUrl = sanitizeWorkspaceReturnUrl(new URL(window.location.href))
       forwardLegacyDraft(returnUrl)
@@ -1014,7 +1015,7 @@ onMounted(async () => {
             @clear-error="error = ''"
             @oauth="oauth"
             @session-updated="session = $event"
-            @signed-out="redirect('/')"
+            @signed-out="accountSessionEnded"
           />
         </div>
         <section aria-label="Account security" class="border-b border-line py-6">
@@ -1023,7 +1024,7 @@ onMounted(async () => {
             :passkeys="options.passkeys"
             embedded
             @confirm-identity="openIdentityConfirmation('Confirm identity before revoking other devices')"
-            @signed-out="redirect('/')"
+            @signed-out="accountSessionEnded"
           />
         </section>
       </template>
@@ -1173,7 +1174,7 @@ onMounted(async () => {
           return-label="Back to settings"
           @close="showIdentityConfirmation = false"
           @confirmed="identityConfirmed"
-          @signed-out="redirect('/')"
+          @signed-out="accountSessionEnded"
         />
       </div>
     </Modal>
@@ -1208,7 +1209,7 @@ onMounted(async () => {
       @close="showIdentityConfirmation ? showIdentityConfirmation = false : showSecurity = false"
       @confirm-identity="openIdentityConfirmation('Confirm identity before revoking other devices')"
       @confirmed="identityConfirmed"
-      @signed-out="redirect('/')"
+      @signed-out="accountSessionEnded"
     />
     <AccountMethods
       v-else-if="session?.authenticated && showMethods"
@@ -1221,7 +1222,7 @@ onMounted(async () => {
       @clear-error="error = ''"
       @oauth="oauth"
       @session-updated="session = $event"
-      @signed-out="redirect('/')"
+      @signed-out="accountSessionEnded"
       @close="showMethods = false; changeEmail()"
     />
     <template v-else-if="session?.authenticated">

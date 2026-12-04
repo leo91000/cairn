@@ -166,6 +166,37 @@ export async function openAccountReturnInNewTab(page: Page) {
   return newTab
 }
 
+export async function expectEditedAccountDraftSurvivesSend(page: Page, workspaceUrl: string) {
+  const original = 'Original draft saved before opening Account settings'
+  const edited = 'Edited version sent from the second tab'
+  await page.goto(workspaceUrl)
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill(original)
+  await sidebar(page).getByRole('button', { name: /^Account(?::|$)/ }).click()
+  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+
+  const sendingTab = await openAccountReturnInNewTab(page)
+  try {
+    const composer = sendingTab.getByRole('textbox', { name: 'Message', exact: true })
+    await expect(composer).toHaveValue(original)
+    await composer.fill(edited)
+    await sendingTab.getByRole('button', { name: 'Send', exact: true }).click()
+    await expect(composer).toHaveValue('')
+    await expect(sendingTab.getByText(edited, { exact: true }).first()).toBeVisible()
+
+    const restored = await openAccountReturnInNewTab(page)
+    try {
+      await expect(restored).toHaveURL(workspaceUrl)
+      await expect(restored.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(original)
+    }
+    finally {
+      await restored.close()
+    }
+  }
+  finally {
+    await sendingTab.close()
+  }
+}
+
 export async function expectClearedDraftStaysCleared(page: Page, workspaceUrl: string) {
   const text = 'Plan before explicitly clearing the draft'
   const composer = page.getByRole('textbox', { name: 'Message', exact: true })

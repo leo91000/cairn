@@ -3,6 +3,7 @@ import type { Workspace } from './fixtures'
 import { renderedOutlineContrast, renderedPlaceholderContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import {
   expectClearedDraftStaysCleared,
+  expectEditedAccountDraftSurvivesSend,
   expectLegacyDraftSurvivesRedirect,
   expectNewerProvisionalDraftSurvives,
   expectProvisionalDraftSurvivesAccount,
@@ -466,6 +467,7 @@ test('the installation picker and Connection sheet preserve focus across 640 px'
   await wideConnection.press('Enter')
   await expect(close).toBeFocused()
   await page.setViewportSize({ width: 640, height: 844 })
+  await expect(connection).toHaveCSS('border-bottom-left-radius', '0px')
   await expect(close).toBeFocused()
   await page.keyboard.press('Escape')
   await expect(connection).toBeHidden()
@@ -474,6 +476,7 @@ test('the installation picker and Connection sheet preserve focus across 640 px'
   await phoneConnection.press('Enter')
   await expect(close).toBeFocused()
   await page.setViewportSize({ width: 641, height: 844 })
+  await expect(connection).toHaveCSS('border-bottom-left-radius', '15px')
   await expect(close).toBeFocused()
   await close.press('Enter')
   await expect(connection).toBeHidden()
@@ -1061,6 +1064,84 @@ isolatedWorkspaceTest('a path-based Account history entry cannot restore an expl
   await page.goto(workspaceUrl)
   await signIn(page)
   await expectClearedDraftStaysCleared(page, workspaceUrl)
+})
+
+isolatedWorkspaceTest('sending an edited path-based Account draft keeps the original return snapshot', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const workspaceUrl = new URL(workspacePath(`/chats/${chat.slug}`), workspace.url).href
+  await page.goto(workspaceUrl)
+  await signIn(page)
+  await expectEditedAccountDraftSurvivesSend(page, workspaceUrl)
+})
+
+isolatedWorkspaceTest('browser Back and Forward cannot restore a sent quota-limited Account draft', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const path = workspacePath(`/chats/${chat.slug}`)
+  await page.goto(path)
+  await signIn(page)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  const text = 'Send the quota-limited draft after going back'
+  await fillSessionStorage(page)
+  await composer.fill(text)
+  expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
+
+  await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+  const profile = page.getByRole('heading', { name: 'Profile', exact: true })
+  const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+  await expect(profile).toBeVisible()
+  await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
+
+  await page.goBack()
+  await expect(page).toHaveURL(path)
+  await page.reload()
+  await expect(composer).toHaveValue(text)
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(composer).toHaveValue('')
+  await expect(page.getByText(text, { exact: true }).first()).toBeVisible()
+
+  await page.goForward()
+  await expect(profile).toBeVisible()
+  await page.reload()
+  await expect(profile).toBeVisible()
+  await back.click()
+  await expect(page).toHaveURL(path)
+  await expect(composer).toHaveValue('')
+})
+
+isolatedWorkspaceTest('Account security sign-out removes conversation drafts before signing back in as the same account', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const path = workspacePath(`/chats/${chat.slug}`)
+  await page.goto(path)
+  await signIn(page)
+  const accountId = () => page.evaluate(async () => (await (await fetch('/api/account/session')).json()).account.id)
+  const originalAccount = await accountId()
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await composer.fill('Draft before signing out this device')
+
+  await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+  const security = page.getByRole('region', { name: 'Account security', exact: true })
+  const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+  await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
+  const returnUrl = new URL((await back.getAttribute('href'))!, page.url()).href
+  await security.getByRole('button', { name: 'Revoke this device', exact: true }).click()
+  await expect(page.getByLabel('Email address', { exact: true })).toBeVisible()
+  expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('cairn-chat-draft:')))).toEqual([])
+  expect(await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:')))).toEqual([])
+  expect(await page.evaluate(account => localStorage.getItem(`cairn-draft-generation:${account}`), originalAccount)).toMatch(/^\d+$/)
+
+  workspace.expireEmailDeliveryCooldown()
+  await page.getByLabel('Email address', { exact: true }).fill(workspace.emailProof().email)
+  await page.getByRole('button', { name: 'Send code', exact: true }).click()
+  await expect(page.getByLabel('Email code', { exact: true })).toBeVisible()
+  await page.getByLabel('Email code', { exact: true }).fill(workspace.emailProof().code)
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+  await expect(sidebar(page).getByRole('button', { name: /^Account:/ })).toBeVisible()
+  expect(await accountId()).toBe(originalAccount)
+  await page.goto(returnUrl)
+  await expect(page).toHaveURL(path)
+  await expect(composer).toHaveValue('')
 })
 
 isolatedWorkspaceTest('a successful Send clears its Account snapshot after switching conversations', async ({ page, workspace }) => {

@@ -1,4 +1,4 @@
-import { validAccountDraftReturn } from './workspace-drafts'
+import { captureWorkspaceDraftScope, validAccountDraftReturn } from './workspace-drafts'
 
 export interface LegacyDraft {
   path: string
@@ -120,8 +120,11 @@ export function restoreLegacyDraft(accountId: string) {
 
       globalThis[storage].removeItem(key)
       const saved = JSON.parse(raw)
-      if (saved?.expiresAt > Date.now() && (!saved.accountId || saved.accountId === accountId) && validLegacyDraft(saved))
+      const signedOutAt = Number(captureWorkspaceDraftScope(accountId, '').generation) || 0
+      if (saved?.expiresAt > Date.now() && saved.expiresAt - handoffLifetime > signedOutAt
+        && (!saved.accountId || saved.accountId === accountId) && validLegacyDraft(saved)) {
         acceptLegacyDraft(saved)
+      }
 
       return
     }
@@ -132,6 +135,30 @@ export function restoreLegacyDraft(accountId: string) {
 export function clearLegacyDraft() {
   incomingDraft = undefined
   pendingHandoff = undefined
+}
+
+export function forgetLegacyAccountDrafts(accountId: string) {
+  clearLegacyDraft()
+  for (const storage of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      const drafts = globalThis[storage]
+      for (let index = drafts.length - 1; index >= 0; index--) {
+        const key = drafts.key(index)
+        if (!key || (key !== canonicalHandoffKey && !key.startsWith(handoffPrefix)))
+          continue
+
+        let owner: unknown
+        try {
+          owner = JSON.parse(drafts.getItem(key) || 'null')?.accountId
+        }
+        catch {}
+
+        if (!owner || owner === accountId)
+          drafts.removeItem(key)
+      }
+    }
+    catch {}
+  }
 }
 
 export function takeLegacyDraft(path: string) {

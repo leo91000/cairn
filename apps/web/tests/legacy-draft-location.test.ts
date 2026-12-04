@@ -12,6 +12,7 @@ import {
   restoreLegacyDraft,
   takeLegacyDraft,
 } from '../src/legacy-draft-location'
+import { rotateDraftGeneration } from '../src/workspace-drafts'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -116,6 +117,29 @@ it.each(['expired', 'other chat'])('discards a legacy sign-in handoff that is %s
   captureLegacyDraft()
   restoreLegacyDraft('account-id')
   expect(takeLegacyDraft(target.pathname)).toBeUndefined()
+  expect(sessionStorage.length + localStorage.length).toBe(0)
+})
+
+it('rejects a pending legacy handoff on an installation after the account signs out on Beacon', () => {
+  const source = new URL('https://quiet-cedar.cairn.test/chats?draft=Example')
+  const target = new URL('/chats', source)
+  const history = { state: null, replaceState: vi.fn() }
+  vi.stubGlobal('sessionStorage', storage())
+  vi.stubGlobal('localStorage', storage())
+  vi.stubGlobal('document', { cookie: '' })
+  vi.stubGlobal('window', { location: source, history })
+  captureLegacyDraft()
+  forwardLegacyDraft(target)
+  expect(target.searchParams.has(legacyDraftHandoffParam)).toBe(true)
+
+  const installationStorage = localStorage
+  vi.stubGlobal('localStorage', storage())
+  rotateDraftGeneration('account-id', 'https://cairn.test')
+  vi.stubGlobal('localStorage', installationStorage)
+  vi.stubGlobal('window', { location: target, history })
+  captureLegacyDraft()
+  restoreLegacyDraft('account-id')
+  expect(takeLegacyDraft('/chats')).toBeUndefined()
   expect(sessionStorage.length + localStorage.length).toBe(0)
 })
 

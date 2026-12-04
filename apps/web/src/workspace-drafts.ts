@@ -413,7 +413,7 @@ export function saveWorkspaceDraft(
     snapshots: mergeSnapshotEntries(current.snapshots, previous?.snapshots),
   }
   if (!previousKey && (sent || !hasDraftContent(draft))) {
-    updateSnapshotEntries(scope, draft.snapshots)
+    updateSnapshotEntries(scope, draft.snapshots, undefined, sent ? current.text : undefined)
     draft.snapshots = undefined
   }
   else if (!previousKey && text?.trim() === '' && plan === 'true') {
@@ -437,6 +437,8 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
       submitted.set(key, draft)
   }
 
+  const workingId = activeWorkingDraftId()
+
   return () => {
     if (revokedScope(workspaceDraftStorageScope(scope)))
       return
@@ -448,20 +450,29 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
 
       const current = readDraftRecord(key)
       const unchanged = current.updatedAt === original.updatedAt && current.text === original.text && current.plan === original.plan
-      // The submitted revision owns these Account links even if the composer
-      // has since switched conversations or the draft has been edited again.
-      updateSnapshotEntries(scope, mergeSnapshotEntries(original.snapshots, unchanged ? current.snapshots : undefined))
-      if (!unchanged)
-        continue
+      // Only consume the text this revision recovered. A different edit in a
+      // second tab can still carry references to the original Account draft.
+      updateSnapshotEntries(scope, mergeSnapshotEntries(original.snapshots, unchanged ? current.snapshots : undefined), undefined, original.text)
+      if (unchanged) {
+        // A newer edit under another alias can still win when the route
+        // resolves to the conversation UUID.
+        storeDraft(key, {
+          text: '',
+          plan: current.plan,
+          updatedAt: current.updatedAt ?? 0,
+          sent: true,
+        }, scope, workingEntries())
+      }
 
-      // This consumes the saved revision. A newer edit under another alias
-      // still needs to win when the route resolves to the conversation UUID.
-      storeDraft(key, {
-        text: '',
-        plan: current.plan,
-        updatedAt: current.updatedAt ?? 0,
-        sent: true,
-      }, scope, workingEntries())
+      if (workingId) {
+        try {
+          // Other history entries can still point to the working batch loaded
+          // on reload, even after this document starts writing a new batch.
+          updateDraftBatch(batchKey(workingPrefix, scope, workingId), (candidate, draft) =>
+            candidate === key && draft?.updatedAt === original.updatedAt && draft?.text === original.text && draft?.plan === original.plan)
+        }
+        catch {}
+      }
     }
   }
 }
@@ -553,15 +564,20 @@ export function restoreAccountDrafts(id: string | undefined, workingId: string |
   try {
     reconcileWorkspaceDrafts()
     pruneDraftBatches()
-    const fallback = readEntries(workingPrefix, scope, workingId)
-    working = fallback.size && workingId ? { scope, id: workingId, owned: false } : undefined
+    const savedWorking = readEntries(workingPrefix, scope, workingId)
+    const fallback = new Map(savedWorking)
+    // Stashing from the live workspace must link the snapshot on the same
+    // working record already referenced by that workspace's history entry.
+    const owned = working?.id === workingId && working?.owned === true
+    working = fallback.size && workingId ? { scope, id: workingId, owned } : undefined
     const snapshot = readEntries(snapshotPrefix, scope, id)
     for (const [key, draft] of snapshot) {
       const current = readDraftRecord(key, fallback)
       const winner = current.updatedAt === undefined || (draft.updatedAt ?? 0) > current.updatedAt ? draft : current
       if (id && !winner.sent && hasDraftContent(winner)) {
         const snapshots = mergeSnapshotEntries(winner.snapshots, draft.snapshots, [{ id, key }])
-        fallback.set(key, { ...winner, snapshots })
+        if (winner !== fallback.get(key) || snapshots?.length !== winner.snapshots?.length)
+          fallback.set(key, { ...winner, snapshots })
       }
     }
 
@@ -582,7 +598,9 @@ export function restoreAccountDrafts(id: string | undefined, workingId: string |
       }
     }
 
-    if (snapshot.size || remaining.size !== fallback.size)
+    // Reloading a history entry with the same linked drafts must not fork a
+    // second working batch that could outlive Send in another history entry.
+    if (remaining.size !== savedWorking.size || [...remaining].some(([key, draft]) => draft !== savedWorking.get(key)))
       writeWorkingDrafts(scope, remaining)
     return true
   }
@@ -645,7 +663,7 @@ function deletedConversations(prune = false) {
 
 function updateDraftBatch(
   key: string,
-  matches: (key: string) => boolean,
+  matches: (key: string, draft: WorkspaceDraft) => boolean,
   replace?: (draft: WorkspaceDraft) => WorkspaceDraft,
 ) {
   const batch = readBatch(key)
@@ -654,7 +672,7 @@ function updateDraftBatch(
 
   let changed = false
   const entries = batch.entries.flatMap((entry) => {
-    if (!Array.isArray(entry) || !matches(entry[0]))
+    if (!Array.isArray(entry) || !matches(entry[0], entry[1]))
       return [entry]
 
     changed = true
@@ -670,12 +688,13 @@ function updateSnapshotEntries(
   scope: DraftScope,
   entries: SnapshotEntry[] | undefined,
   replace?: (draft: WorkspaceDraft) => WorkspaceDraft,
+  text?: string | null,
 ) {
   const prefix = workspaceDraftPrefix(scope)
   for (const { id, key } of entries ?? []) {
     if (validAccountDraftReturn(id) && key.startsWith(prefix)) {
       try {
-        updateDraftBatch(batchKey(snapshotPrefix, scope, id), candidate => candidate === key, replace)
+        updateDraftBatch(batchKey(snapshotPrefix, scope, id), (candidate, draft) => candidate === key && (text === undefined || draft?.text === text), replace)
       }
       catch {}
     }

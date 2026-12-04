@@ -23,6 +23,7 @@ import {
 } from './document-lifetime'
 import { clearEarlierHistory, clearHistoryCache } from './history-cache'
 import { InstallationTransport } from './installation-transport'
+import { forgetLegacyAccountDrafts } from './legacy-draft-location'
 import { observeTransport } from './transport-observation'
 import { forgetAccountDrafts, rotateDraftGeneration } from './workspace-drafts'
 
@@ -682,6 +683,22 @@ export function duration(start: number | null, end: number | null) {
     : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
 }
 
+export function finishAccountSignOut(accountId = state.accountId) {
+  rotateDraftGeneration(accountId, installationSubdomains ? beaconOrigin : undefined)
+  forgetAccountDrafts(accountId)
+  forgetLegacyAccountDrafts(accountId)
+  state.authenticated = false
+  state.csrf = ''
+}
+
+export function accountSessionEnded() {
+  if (state.redirecting)
+    return
+
+  finishAccountSignOut()
+  redirect(`${beaconOrigin}/`)
+}
+
 export async function logoutAccount() {
   const accountId = state.accountId
   const alreadySigningOut = state.signingOut
@@ -694,10 +711,7 @@ export async function logoutAccount() {
     if (!response.ok && response.status !== 401)
       throw new Error('Unable to sign out. Please try again.')
 
-    rotateDraftGeneration(accountId, installationSubdomains ? beaconOrigin : undefined)
-    forgetAccountDrafts(accountId)
-    state.authenticated = false
-    state.csrf = ''
+    finishAccountSignOut(accountId)
   }
   finally {
     state.signingOut = alreadySigningOut

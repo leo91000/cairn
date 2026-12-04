@@ -18,7 +18,7 @@ import {
 const transferPrefix = 'cairn-draft-transfer:'
 const transferParameter = 'cairn_draft_transfer'
 const transferLifetime = 5 * 60 * 1000
-let pendingTransfer = ''
+const transferHistoryKey = 'cairnDraftTransferId'
 
 function validTransferId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value)
@@ -56,18 +56,19 @@ export function prepareDraftTransfer() {
   const url = new URL(window.location.href)
   const id = url.searchParams.get(transferParameter)
   if (id !== null) {
-    pendingTransfer = validTransferId(id) ? id : ''
     url.searchParams.delete(transferParameter)
-    window.history.replaceState(window.history.state, '', url.href)
+    window.history.replaceState({
+      ...window.history.state,
+      [transferHistoryKey]: validTransferId(id) ? id : undefined,
+    }, '', url.href)
   }
 }
 
 // WebKit partitions iframe sessionStorage; a short-lived target-origin mailbox survives navigation.
 // Consume only this tab's account/installation-bound batch before the composer is mounted.
 export function restoreInstallationDrafts(installationId: string, accountId: string) {
-  const transferId = pendingTransfer
-  pendingTransfer = ''
-  if (!transferId) {
+  const transferId: unknown = window.history.state?.[transferHistoryKey]
+  if (!validTransferId(transferId)) {
     try {
       removeExpiredTransfers()
     }
@@ -76,6 +77,9 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
     return
   }
 
+  // Session discovery may have failed before this call on a previous load.
+  // Retire the entry's marker only once we can check the scoped mailbox.
+  window.history.replaceState({ ...window.history.state, [transferHistoryKey]: undefined }, '')
   removeExpiredTransfers()
   const key = transferPrefix + workspaceDraftStorageScope({ installationId, accountId }) + transferId
   const raw = localStorage.getItem(key)

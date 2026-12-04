@@ -1,4 +1,9 @@
-import type { Browser, Page, TestInfo } from '@playwright/test'
+import type {
+  Browser,
+  Page,
+  Request,
+  TestInfo,
+} from '@playwright/test'
 import type { AddressInfo } from 'node:net'
 import type { Duplex } from 'node:stream'
 import { once } from 'node:events'
@@ -10,6 +15,7 @@ import { expect, test } from '@playwright/test'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import {
   expectClearedDraftStaysCleared,
+  expectEditedAccountDraftSurvivesSend,
   expectLegacyDraftSurvivesRedirect,
   expectProvisionalDraftSurvivesAccount,
   fillSessionStorage,
@@ -43,6 +49,14 @@ test('a central legacy draft survives the subdomain redirect without leaking in 
   await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-redirect')
 })
 
+test('a legacy draft transfer survives a transient subdomain session error and reload', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-session-error')
+})
+
+test('sending an edited subdomain Account draft keeps the original return snapshot', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'edited-send')
+})
+
 test('a legacy draft survives email-code sign-in with clean Beacon URLs and is consumed once', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-sign-in')
 })
@@ -69,7 +83,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-sign-in' | 'isolated-send',
+  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-error' | 'legacy-sign-in' | 'isolated-send' | 'edited-send',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -207,6 +221,42 @@ async function runInstallationSubdomainJourney(
     const installation = session.installations[0]
     const csrf = { 'origin': hostedOrigin, 'x-csrf-token': session.csrf }
     const composer = page.getByLabel('Message', { exact: true })
+
+    if (scenario === 'legacy-session-error') {
+      const entry = `${origin}/installations/${installation.slug}/chats`
+      const destination = `${hostedOrigin}/chats`
+      const legacyUrl = `${entry}?draft=example`
+      const requests: Request[] = []
+      let sessionFailures = 0
+      page.on('request', request => requests.push(request))
+      await page.route(legacyUrl, route => route.continue({ url: entry }), { times: 1 })
+      await page.route(`${hostedOrigin}/api/account/session`, (route) => {
+        if (route.request().frame() === page.mainFrame() && sessionFailures === 0) {
+          sessionFailures++
+          return route.fulfill({ status: 503 })
+        }
+
+        return route.fallback()
+      })
+
+      await page.goto(legacyUrl)
+      await expect(page.getByText('Unable to reach Cairn. Please try again.', { exact: true })).toBeVisible()
+      await expect(page).toHaveURL(destination)
+      await expect(composer).toHaveCount(0)
+      expect(requests.some(request => new URL(request.url()).pathname === '/browser/drafts')).toBe(true)
+      expect(sessionFailures).toBe(1)
+      await page.reload()
+      await expect(page).toHaveURL(destination)
+      await expect(composer).toHaveValue('example')
+      for (const request of requests) {
+        if (request.url() !== legacyUrl)
+          expect(request.url()).not.toContain('example')
+        expect(await request.headerValue('referer') ?? '').not.toContain('example')
+      }
+
+      expect(await page.evaluate(() => document.referrer)).not.toContain('example')
+      return
+    }
 
     if (scenario === 'legacy-redirect') {
       const entry = `${origin}/installations/${installation.slug}/chats`
@@ -349,7 +399,7 @@ async function runInstallationSubdomainJourney(
       }
     }
 
-    if (scenario === 'isolated-send') {
+    if (scenario === 'isolated-send' || scenario === 'edited-send') {
       const chat = await page.evaluate(async ({ id, headers }) => (await fetch(`/api/installations/${id}/api/chats`, {
         method: 'POST',
         headers: { ...headers, 'Content-Type': 'application/json' },
@@ -357,6 +407,11 @@ async function runInstallationSubdomainJourney(
       })).json(), { id: installation.id, headers: csrf })
       const path = `/chats/${chat.slug}`
       const chatUrl = `${hostedOrigin}${path}`
+      if (scenario === 'edited-send') {
+        await expectEditedAccountDraftSurvivesSend(page, chatUrl)
+        return
+      }
+
       const otherTab = await page.context().newPage()
       try {
         await page.goto(chatUrl)

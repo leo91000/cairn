@@ -38,7 +38,15 @@ function mailbox(id = transferId, accountId = 'account-id', expiresAt = Date.now
 beforeEach(() => {
   vi.resetModules()
   const location = new URL(`${child}/chats/chat-slug?bookmark=yes&cairn_draft_transfer=${transferId}#reply`)
-  const browser = { location, parent: {} as unknown, history: { state: null, replaceState: vi.fn() } }
+  const history = {
+    state: null as Record<string, unknown> | null,
+    replaceState: vi.fn((state: Record<string, unknown> | null, _title: string, url?: string) => {
+      history.state = state
+      if (url)
+        location.href = url
+    }),
+  }
+  const browser = { location, parent: {} as unknown, history }
   browser.parent = browser
   vi.stubGlobal('window', browser)
   vi.stubGlobal('document', { getElementById: () => ({ getAttribute: (name: string) => name === 'data-beacon-origin' ? origin : name === 'data-beacon-subdomains' ? 'true' : null }) })
@@ -53,7 +61,7 @@ it('restores this tab’s mailbox before rendering and removes its opaque URL ma
   const key = mailbox()
   const unrelated = mailbox(anotherTransfer)
   transfer.prepareDraftTransfer()
-  expect(window.history.replaceState).toHaveBeenCalledWith(null, '', `${child}/chats/chat-slug?bookmark=yes#reply`)
+  expect(window.location.href).toBe(`${child}/chats/chat-slug?bookmark=yes#reply`)
   transfer.restoreInstallationDrafts('installation-id', 'account-id')
   expect(sessionStorage.getItem(draftKey)).toBe('An original draft')
   expect(localStorage.getItem(key)).toBeNull()
@@ -70,13 +78,35 @@ it.each(['account-id', 'foreign-account'])('restores the legacy link payload onl
   localStorage.setItem(key, JSON.stringify(batch))
 
   transfer.prepareDraftTransfer()
-  expect(window.history.replaceState).toHaveBeenCalledWith(null, '', `${child}/chats/chat-slug?bookmark=yes#reply`)
+  expect(window.location.href).toBe(`${child}/chats/chat-slug?bookmark=yes#reply`)
   transfer.restoreInstallationDrafts('installation-id', accountId)
   expect(takeLegacyDraft('/chats/chat-slug')).toBe(accountId === 'account-id' ? 'Private link text' : undefined)
 
   transfer.restoreInstallationDrafts('installation-id', 'account-id')
   expect(takeLegacyDraft('/chats/chat-slug')).toBeUndefined()
   expect(localStorage.getItem(key) === null).toBe(accountId === 'account-id')
+})
+
+it('retains the opaque mailbox ID across a reload before the account session loads', async () => {
+  const key = mailbox()
+  const batch = JSON.parse(localStorage.getItem(key)!)
+  batch.drafts = {}
+  batch.legacyDraft = { path: '/chats/chat-slug', text: 'Private link text' }
+  localStorage.setItem(key, JSON.stringify(batch))
+
+  const firstLoad = await import('../src/draft-transfer')
+  firstLoad.prepareDraftTransfer()
+  expect(window.location.search).toBe('?bookmark=yes')
+  expect(JSON.stringify(window.history.state)).not.toContain('Private link text')
+  // A transient session error leaves the mailbox unread. Reload drops module state.
+  vi.resetModules()
+  const reload = await import('../src/draft-transfer')
+  const { takeLegacyDraft } = await import('../src/legacy-draft-location')
+  reload.prepareDraftTransfer()
+  reload.restoreInstallationDrafts('installation-id', 'account-id')
+  expect(takeLegacyDraft('/chats/chat-slug')).toBe('Private link text')
+  expect(localStorage.getItem(key)).toBeNull()
+  expect(JSON.stringify(window.history.state)).not.toContain(transferId)
 })
 
 it.each(['', 'A newer draft'])('preserves a newer target draft, including an explicitly cleared value %j', async (value) => {
