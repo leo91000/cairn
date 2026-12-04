@@ -886,12 +886,12 @@ impl Snapshot {
                 })
                 .transpose()?;
             let reuse = match release {
-                Some(ReclaimState::Waiting(before)) if before.is_background() => {
-                    // The controller refuses new starts while it retires the disk.
-                    full.push(fleet.describe(request, node)?);
-                    continue;
-                }
                 Some(ReclaimState::Waiting(before) | ReclaimState::Failed(before)) => {
+                    if before.blocks_background_admission(db, text(node, "id"))? {
+                        // The controller refuses new starts during physical retirement.
+                        full.push(fleet.describe(request, node)?);
+                        continue;
+                    }
                     request.run_id() != before.victim
                 }
                 _ => true,
@@ -4239,14 +4239,47 @@ mod tests {
                 ample.staging = details.staging;
                 ample.stamp = Some(details.stamp);
                 publish(&mut snapshot.nodes[0], &mut ample)?;
+                db.put_node_fixture(&snapshot.nodes[0])?;
                 assert_eq!(snapshot.select(db, &request, true)?.node["id"], primary);
                 crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, None)?;
+                let retirement = db.run(&oldest)?.unwrap()["environmentRetirementId"].as_str().unwrap().to_owned();
+
+                let alternatives = snapshot.nodes.split_off(1);
+                assert_eq!(
+                    snapshot.select(db, &request, true)?.node["id"], primary,
+                    "the sole node can admit from its baseline before deletion begins",
+                );
+                snapshot.nodes.extend(alternatives);
+
+                db.0.execute_batch("SAVEPOINT starting_before_delete")?;
+                db.put_attempt_fixture(&json!({
+                    "id": id(), "runId": queued, "nodeId": primary, "createdAt": stamp + 1,
+                    "resources": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 },
+                }))?;
+                let deferred = crate::environment_expiration::begin_disk_deletion(
+                    db, &oldest, &primary, Some(&retirement),
+                ).unwrap_err();
+                assert_eq!(deferred.code.as_deref(), Some("native_start_pending"));
+                db.0.execute_batch("ROLLBACK TO starting_before_delete; RELEASE starting_before_delete")?;
+                crate::environment_expiration::begin_disk_deletion(
+                    db, &oldest, &primary, Some(&retirement),
+                )?;
                 let ready_during_cleanup = snapshot.select(db, &request, true)?;
                 assert_eq!(ready_during_cleanup.node["id"], fallback);
                 assert!(
                     snapshot.pressure(db, &request, true, Some(&ready_during_cleanup), &HashSet::new())?.is_none(),
                     "background retirement does not delay a ready fallback"
                 );
+                let receipt = serde_json::from_value(json!({"bootId": "fixture", "bootMs": 100}))?;
+                crate::environment_expiration::finish_disk_deletion(
+                    db, &oldest, &primary, Some(&retirement), Some(&receipt),
+                )?;
+                let alternatives = snapshot.nodes.split_off(1);
+                assert_eq!(
+                    snapshot.select(db, &request, true)?.node["id"], primary,
+                    "the sole node can use verified pre-delete headroom after the controller unlocks",
+                );
+                snapshot.nodes.extend(alternatives);
                 db.0.execute_batch("ROLLBACK TO background_retirement; RELEASE background_retirement")?;
                 snapshot.nodes[0] = original;
 

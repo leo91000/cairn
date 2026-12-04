@@ -1190,6 +1190,28 @@ pub(super) fn pressure_sample(
     load_pressure_sample(db, text(node, "id"), observation, value)
 }
 
+pub(crate) fn native_starts_pending(db: &Db<'_>, node: &str) -> Result<bool> {
+    let active = db
+        .attempts()?
+        .into_iter()
+        .filter(|attempt| attempt.node_id == node && super::is_active_attempt(attempt))
+        .collect::<Vec<_>>();
+    if active.is_empty() {
+        return Ok(false);
+    }
+
+    let record = db.node_boundary(node)?.unwrap_or_default();
+    let pressure = observation(&record)
+        .map(|sample| pressure_sample(db, &record, &sample))
+        .transpose()?
+        .flatten();
+    Ok(active.iter().any(|attempt| {
+        pressure
+            .as_ref()
+            .is_none_or(|pressure| !pressure.prepared_work_attempts.contains(&attempt.id))
+    }))
+}
+
 fn load_pressure_sample(
     db: &Db<'_>,
     node: &str,

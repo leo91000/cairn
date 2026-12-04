@@ -45,8 +45,9 @@ oldest-first eligibility checks and measured exclusive backing as admission.
 It accounts for the minimum startup metadata, waits for admitted executions to
 start, and waits for each disk retirement and a fresh observation before
 expiring another environment on that node. A new conversation can use a ready
-fallback while the reserve is replenished. The inactivity setting of zero also
-disables the reserve.
+fallback during disk deletion. A start that fits the previously verified budget
+can proceed before the deletion begins or after the controller acknowledges it.
+The inactivity setting of zero also disables the reserve.
 
 Expiration removes the conversation's working environment: local run files,
 managed worktrees (including unpushed changes), tools stored in the environment, native provider

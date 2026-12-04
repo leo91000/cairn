@@ -43,6 +43,7 @@ const PRESSURE_RECLAIMS: &str = "native-capacity-reclaims";
 const DISK_RELEASES: &str = "native-capacity-disk-releases";
 const DISK_DELETIONS: &str = "native-capacity-disk-deletions";
 const PURGE_RELEASES: &str = "native-capacity-purge-releases";
+const NATIVE_START_PENDING: &str = "native_start_pending";
 
 pub(crate) enum ReclaimState {
     Available,
@@ -57,8 +58,16 @@ pub(crate) struct BeforeRetirement {
 }
 
 impl BeforeRetirement {
-    pub(crate) fn is_background(&self) -> bool {
-        self.requester.get("requestingRun") == Some(&Value::Null)
+    pub(crate) fn blocks_background_admission(&self, db: &Db<'_>, node: &str) -> Result<bool> {
+        let Some(retirement) = self.requester["backgroundRetirementId"].as_str() else {
+            return Ok(false);
+        };
+        Ok(db
+            .get(
+                DISK_DELETIONS,
+                &disk_deletion_key(&self.victim, node, Some(retirement)),
+            )?
+            .is_some())
     }
 
     pub(crate) fn belongs_to(&self, run: &Value) -> bool {
@@ -176,6 +185,22 @@ pub(crate) fn begin_disk_deletion(
     let id = disk_deletion_key(run, node, retirement);
     if db.get(DISK_DELETIONS, &id)?.is_some() || !tracks_native_disk_deletion(db, node)? {
         return Ok(());
+    }
+    // The logical expiration may precede this physical fence. Foreground
+    // admission can use its existing budget until this fence is published.
+    if retirement.is_some()
+        && db
+            .get(PRESSURE_RECLAIMS, &pressure_reclaim_key(node))?
+            .is_some_and(|reclaim| {
+                reclaim["victim"] == run && reclaim["backgroundRetirementId"].as_str() == retirement
+            })
+        && crate::nodes::disk_capacity::native_starts_pending(db, node)?
+    {
+        return Err(Error::coded(
+            503,
+            NATIVE_START_PENDING,
+            "Waiting for a native execution to start before retiring an inactive disk.",
+        ));
     }
     let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
     save_disk_deletion(db, &id, node, before.as_ref())
@@ -475,6 +500,15 @@ pub(crate) fn reclaim_under_pressure(
         ..Expiration::new(Cause::Inactivity)
     };
     request_in(db, victim, &expiration, false)?;
+    let background_retirement = if requester.is_none() {
+        Some(crate::error::required(
+            db.run(victim)?
+                .and_then(|run| run["environmentRetirementId"].as_str().map(str::to_owned)),
+            "The expired environment has no disk retirement.",
+        )?)
+    } else {
+        None
+    };
     // A background cleanup fences stale capacity without delaying a ready fallback.
     let fallback_after = requester.map_or(0, |_| now().saturating_add(RETRY_MS));
     db.put(
@@ -485,6 +519,7 @@ pub(crate) fn reclaim_under_pressure(
             "requestingRun": requester.map(|run| &run["id"]),
             "requestingExecution": requester.map(crate::waits::execution_id),
             "requestingRevision": requester.map(|run| &run["environmentAdmissionRevision"]),
+            "backgroundRetirementId": background_retirement,
             "fallbackAfter": fallback_after,
             "before": before,
         }),
@@ -1590,7 +1625,9 @@ impl Service {
             )
             .await
             {
-                failure.get_or_insert(error);
+                if error.code.as_deref() != Some(NATIVE_START_PENDING) {
+                    failure.get_or_insert(error);
+                }
                 remaining.push(node);
             }
         }
