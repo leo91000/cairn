@@ -4,7 +4,14 @@ import {
   it,
   vi,
 } from 'vitest'
-import { captureLegacyDraft, forwardLegacyDraft, takeLegacyDraft } from '../src/legacy-draft-location'
+import {
+  captureLegacyDraft,
+  forwardLegacyDraft,
+  legacyDraftForNavigation,
+  legacyDraftHandoffParam,
+  restoreLegacyDraft,
+  takeLegacyDraft,
+} from '../src/legacy-draft-location'
 
 afterEach(() => vi.unstubAllGlobals())
 
@@ -36,28 +43,105 @@ it('only sends the origin as the referrer for Beacon account requests', async ()
   })
 })
 
-it.each([false, true])('hands a stripped legacy draft to a canonical URL across origins: %j', (crossOrigin) => {
-  const source = new URL('https://cairn.test/installations/uuid/chats?draft=Example#reply')
-  const target = new URL(crossOrigin ? 'https://quiet-cedar.cairn.test/chats#reply' : 'https://cairn.test/installations/quiet-cedar/chats#reply')
+function storage() {
   const entries = new Map<string, string>()
-  const replaceState = vi.fn()
-  vi.stubGlobal('sessionStorage', {
+  return {
+    get length() { return entries.size },
+    key: (index: number) => [...entries.keys()][index] ?? null,
     getItem: (key: string) => entries.get(key) ?? null,
     setItem: (key: string, value: string) => entries.set(key, value),
     removeItem: (key: string) => entries.delete(key),
-  })
+  }
+}
+
+it.each([false, true])('restores a legacy draft once after signing in with a clean return URL (session quota: %s)', async (full) => {
+  vi.resetModules()
+  const origin = 'https://quiet-cedar.cairn.test'
+  const source = new URL(`${origin}/chats?draft=Example#reply`)
+  const replaceState = vi.fn()
+  vi.stubGlobal('sessionStorage', storage())
+  vi.stubGlobal('localStorage', storage())
+  if (full)
+    vi.spyOn(sessionStorage, 'setItem').mockImplementation(() => { throw new DOMException('Storage full', 'QuotaExceededError') })
+
+  vi.stubGlobal('document', { getElementById: () => ({ getAttribute: (name: string) => name === 'data-beacon-origin' ? 'https://cairn.test' : 'true' }) })
+  const { sanitizeWorkspaceReturnUrl, workspaceReturn } = await import('../src/beacon-location')
   vi.stubGlobal('window', { location: source, history: { state: null, replaceState } })
   captureLegacyDraft()
+  const target = sanitizeWorkspaceReturnUrl(source)
   forwardLegacyDraft(target)
-  expect(target.search).toBe('')
-  expect(target.hash).toBe(crossOrigin ? '#cairn_legacy_draft=Example&hash=%23reply' : '#reply')
-  expect(entries.size).toBe(crossOrigin ? 0 : 1)
+  expect(target.href).not.toContain('Example')
+  expect(target.hash).toBe('#reply')
+  expect(target.searchParams.get(legacyDraftHandoffParam)).toMatch(/^[a-f0-9-]{36}$/)
+  const installations = [{ id: 'id', slug: 'quiet-cedar' }]
+  expect(workspaceReturn(target.href, installations)).toBe(target.href)
+  expect(workspaceReturn(target.href, [])).toBeUndefined()
+
+  vi.stubGlobal('window', { location: new URL('/chats', target), history: { state: null, replaceState } })
+  captureLegacyDraft()
+  restoreLegacyDraft('account-id')
+  expect(takeLegacyDraft('/chats')).toBeUndefined()
 
   vi.stubGlobal('window', { location: target, history: { state: null, replaceState } })
   captureLegacyDraft()
-  expect(takeLegacyDraft(target.pathname)).toBe('Example')
+  expect(replaceState).toHaveBeenLastCalledWith(null, '', `${origin}/chats#reply`)
   expect(takeLegacyDraft(target.pathname)).toBeUndefined()
-  expect(entries.size).toBe(0)
-  if (crossOrigin)
-    expect(replaceState).toHaveBeenLastCalledWith(null, '', 'https://quiet-cedar.cairn.test/chats#reply')
+  restoreLegacyDraft('account-id')
+  expect(takeLegacyDraft(target.pathname)).toBe('Example')
+  expect(sessionStorage.length + localStorage.length).toBe(0)
+  captureLegacyDraft()
+  restoreLegacyDraft('account-id')
+  expect(takeLegacyDraft(target.pathname)).toBeUndefined()
+})
+
+it.each(['expired', 'other chat'])('discards a legacy sign-in handoff that is %s', (condition) => {
+  const source = new URL('https://quiet-cedar.cairn.test/chats?draft=Example')
+  const target = new URL('/chats', source)
+  const replaceState = vi.fn()
+  vi.stubGlobal('sessionStorage', storage())
+  vi.stubGlobal('localStorage', storage())
+  vi.stubGlobal('window', { location: source, history: { state: null, replaceState } })
+  captureLegacyDraft()
+  forwardLegacyDraft(target)
+  if (condition === 'expired') {
+    const key = sessionStorage.key(0)!
+    const saved = JSON.parse(sessionStorage.getItem(key)!)
+    sessionStorage.setItem(key, JSON.stringify({ ...saved, expiresAt: Date.now() - 1 }))
+  }
+  else {
+    target.pathname = '/chats/other'
+  }
+
+  vi.stubGlobal('window', { location: target, history: { state: null, replaceState } })
+  captureLegacyDraft()
+  restoreLegacyDraft('account-id')
+  expect(takeLegacyDraft(target.pathname)).toBeUndefined()
+  expect(sessionStorage.length + localStorage.length).toBe(0)
+})
+
+it('leaves cross-origin draft contents for the mailbox and preserves the destination URL', () => {
+  const source = new URL('https://cairn.test/installations/uuid/chats?draft=Example')
+  const target = new URL('https://quiet-cedar.cairn.test/chats#reply')
+  vi.stubGlobal('window', { location: source, history: { state: null, replaceState: vi.fn() } })
+  captureLegacyDraft()
+  forwardLegacyDraft(target)
+  expect(target.href).toBe('https://quiet-cedar.cairn.test/chats#reply')
+  expect(legacyDraftForNavigation(target)).toEqual({ path: '/chats', text: 'Example' })
+})
+
+it.each(['account-id', 'foreign-account'])('keeps canonical same-origin navigation clean and scoped to the current account: %s', (accountId) => {
+  const source = new URL('https://cairn.test/installations/uuid/chats?draft=Example')
+  const target = new URL('/installations/quiet-cedar/chats#reply', source)
+  const history = { state: null, replaceState: vi.fn() }
+  vi.stubGlobal('sessionStorage', storage())
+  vi.stubGlobal('window', { location: source, history })
+  captureLegacyDraft()
+  forwardLegacyDraft(target, 'account-id')
+  expect(target.href).toBe('https://cairn.test/installations/quiet-cedar/chats#reply')
+
+  vi.stubGlobal('window', { location: target, history })
+  captureLegacyDraft()
+  restoreLegacyDraft(accountId)
+  expect(takeLegacyDraft(target.pathname)).toBe(accountId === 'account-id' ? 'Example' : undefined)
+  expect(sessionStorage.length).toBe(0)
 })

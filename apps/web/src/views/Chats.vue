@@ -1692,7 +1692,7 @@ function key(event: KeyboardEvent) {
               <span class="flex min-w-0 items-center gap-1 text-[14px] font-semibold leading-tight text-ink">
                 <span class="truncate">{{ heading?.title || 'New conversation' }}</span><Icon :name="ChevronDown" :size="14" class="shrink-0 text-muted" />
               </span>
-              <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] font-normal leading-tight" :class="headerState?.failed ? 'text-coral' : 'text-muted'" :title="connectionDescription || undefined">
+              <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] font-normal leading-tight" :class="headerState?.failed ? 'text-danger' : 'text-muted'" :title="connectionDescription || undefined">
                 <span class="size-1.5 shrink-0 rounded-full" :class="connectionTone(currentInstallation, state.transportRoute)" />
                 <span class="truncate" :data-header-status="headerState ? '' : undefined">{{ headerState?.label || headerProject || headerAgent }}</span>
               </span>
@@ -1728,7 +1728,7 @@ function key(event: KeyboardEvent) {
               v-if="headerState"
               data-header-status
               class="flex max-w-[45%] shrink-0 items-center gap-1.5 rounded-full px-2.5 leading-6 font-medium"
-              :class="headerState.failed ? 'bg-coral-soft text-coral' : 'bg-hover'"
+              :class="headerState.failed ? 'bg-danger-surface text-danger' : 'bg-hover text-muted'"
               :title="headerState.label"
             ><Icon
               v-if="headerState.failed"
@@ -1742,7 +1742,7 @@ function key(event: KeyboardEvent) {
               ref="contextPill"
               :aria-description="canCompact ? 'Opens compaction' : undefined"
               class="flex max-w-[25%] shrink-0 items-center gap-1.5 rounded-full px-2.5 leading-6 font-medium tabular-nums"
-              :class="(context.percent ?? 0) >= 85 ? 'bg-coral-soft text-coral' : 'bg-warning-surface text-warning'"
+              :class="(context.percent ?? 0) >= 85 ? 'bg-danger-surface text-danger' : 'bg-warning-surface text-warning'"
               :title="[context.label, ...context.details].join('\n')"
               :aria-haspopup="canCompact ? 'dialog' : undefined"
               data-testid="context-indicator"
@@ -2241,7 +2241,7 @@ function key(event: KeyboardEvent) {
               @open="openSubagent"
             />
             <form
-              class="chat-composer relative rounded-[26px] border border-line bg-surface p-1 focus-within:border-accent/50"
+              class="chat-composer relative rounded-[26px] border border-line bg-surface p-1 focus-within:border-focus-ring"
               @submit.prevent="send(editing ? editedMode : steers ? 'steer' : 'queue')"
               @dragenter.prevent="dragging++"
               @dragover.prevent

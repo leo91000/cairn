@@ -7,6 +7,7 @@ const base = readFileSync(new URL('../src/styles/base.css', import.meta.url), 'u
 const select = readFileSync(new URL('../src/styles/select.css', import.meta.url), 'utf8')
 const ruleDetail = readFileSync(new URL('../src/components/RuleDetail.vue', import.meta.url), 'utf8')
 const ruleList = readFileSync(new URL('../src/views/Rules.vue', import.meta.url), 'utf8')
+const chats = readFileSync(new URL('../src/views/Chats.vue', import.meta.url), 'utf8')
 const controlSurfaces = ['canvas', 'sidebar', 'surface', 'raised', 'inset', 'hover', 'soft', 'variant', 'danger-surface']
 
 function color(token: string, scheme: 'light' | 'dark'): number[] {
@@ -56,6 +57,20 @@ it.each(['light', 'dark'] as const)('keeps status and timestamp colors readable 
   ] as const
   for (const [label, surface] of pairs)
     expect(textContrast(color(`color-${label}`, scheme), color(`color-${surface}`, scheme)), `${label} on ${surface}`).toBeGreaterThanOrEqual(4.5)
+})
+
+it.each(['light', 'dark'] as const)('keeps failed and ordinary conversation status badges above 4.5:1 in %s mode', (scheme) => {
+  const badge = /headerState\.failed \? 'bg-([\w-]+) text-([\w-]+)' : 'bg-([\w-]+) text-([\w-]+)'/.exec(chats)
+  expect(badge).not.toBeNull()
+  const [, failedFill, failedLabel, neutralFill, neutralLabel] = badge!
+  for (const [label, fill] of [[failedLabel, failedFill], [neutralLabel, neutralFill]])
+    expect(textContrast(color(`color-${label}`, scheme), color(`color-${fill}`, scheme)), label).toBeGreaterThanOrEqual(4.5)
+})
+
+it.each(['light', 'dark'] as const)('keeps the conversation composer focus border above 3.5:1 in %s mode', (scheme) => {
+  const [, fill, border] = /class="chat-composer [^"]*\bbg-([\w-]+) [^"]*focus-within:border-([\w/-]+)/.exec(chats)!
+  for (const surface of [fill, 'canvas'])
+    expect(textContrast(color(`color-${border}`, scheme), color(`color-${surface}`, scheme)), surface).toBeGreaterThanOrEqual(3.5)
 })
 
 it.each(['light', 'dark'] as const)('keeps stopped rule labels readable on the badge and list backgrounds in %s mode', (scheme) => {

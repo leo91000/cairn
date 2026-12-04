@@ -243,15 +243,22 @@ it('drops the working fallback and invalidates the snapshot when sent but keeps 
   expect(localStorage.getItem(backupKey(id))).toBeNull()
 })
 
-it.each([chat, provisional])('invalidates every matching Account snapshot when a delayed Send succeeds: %s', (origin) => {
+it.each([chat, provisional])('invalidates only its linked Account snapshots when a delayed Send succeeds: %s', (origin) => {
   const now = Date.now()
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
   saveWorkspaceDraft(chat, 'Draft under the UUID', 'true', { scope })
   saveWorkspaceDraft(slug, 'Draft under the slug', 'false', { scope })
   saveWorkspaceDraft(provisional, 'Draft before creating a conversation', 'false', { scope })
   saveWorkspaceDraft(otherChat, 'Unrelated conversation', 'false', { scope })
-  const first = stashAccountDrafts(scope.accountId, scope.installationId)
-  const second = stashAccountDrafts(scope.accountId, scope.installationId)
+  const first = stashAccountDrafts(scope.accountId, scope.installationId, { linkToWorkspace: true })
+  const second = stashAccountDrafts(scope.accountId, scope.installationId, { linkToWorkspace: true })
+
+  const sendingTab = sessionStorage
+  clearPendingWorkspaceDrafts()
+  vi.stubGlobal('sessionStorage', storage())
+  saveWorkspaceDraft(chat, 'Distinct draft in the other tab', 'false', { scope })
+  const otherTab = stashAccountDrafts(scope.accountId, scope.installationId)
+  vi.stubGlobal('sessionStorage', sendingTab)
 
   const acceptSend = prepareWorkspaceDraftSend(scope, origin, readWorkspaceDraft(origin).text!, 'chat-id', 'chat-slug')
   saveWorkspaceDraft(otherChat, 'Draft in the newly opened conversation', 'false', { scope })
@@ -280,6 +287,11 @@ it.each([chat, provisional])('invalidates every matching Account snapshot when a
   vi.stubGlobal('sessionStorage', storage())
   restoreAccountDrafts(future, undefined, scope)
   expect(readWorkspaceDraft(chat).text).toBe('Draft under the UUID')
+
+  clearPendingWorkspaceDrafts()
+  vi.stubGlobal('sessionStorage', storage())
+  restoreAccountDrafts(otherTab, undefined, scope)
+  expect(readWorkspaceDraft(chat).text).toBe('Distinct draft in the other tab')
 })
 
 it.each([false, true])('links a departing workspace to its Account snapshot before browser Back: quota full %s', (full) => {

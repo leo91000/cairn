@@ -134,7 +134,7 @@ it('keeps direct authorization stopped while canonical navigation waits for brow
   try {
     await vue.nextTick()
     await new Promise(resolve => setTimeout(resolve, 0))
-    expect(fixture.handoff).toHaveBeenCalledWith('install', 'quiet-cedar', 'account')
+    expect(fixture.handoff).toHaveBeenCalledWith('install', 'quiet-cedar', 'account', undefined)
     expect(fixture.authorizations()).toEqual([])
     expect(fixture.state.redirecting).toBe(true)
     expect(fixture.location.assign).not.toHaveBeenCalled()

@@ -60,6 +60,25 @@ it('restores this tab’s mailbox before rendering and removes its opaque URL ma
   expect(localStorage.getItem(unrelated)).not.toBeNull()
 })
 
+it.each(['account-id', 'foreign-account'])('restores the legacy link payload only for its authorized account: %s', async (accountId) => {
+  const transfer = await import('../src/draft-transfer')
+  const { takeLegacyDraft } = await import('../src/legacy-draft-location')
+  const key = mailbox()
+  const batch = JSON.parse(localStorage.getItem(key)!)
+  batch.drafts = {}
+  batch.legacyDraft = { path: '/chats/chat-slug', text: 'Private link text' }
+  localStorage.setItem(key, JSON.stringify(batch))
+
+  transfer.prepareDraftTransfer()
+  expect(window.history.replaceState).toHaveBeenCalledWith(null, '', `${child}/chats/chat-slug?bookmark=yes#reply`)
+  transfer.restoreInstallationDrafts('installation-id', accountId)
+  expect(takeLegacyDraft('/chats/chat-slug')).toBe(accountId === 'account-id' ? 'Private link text' : undefined)
+
+  transfer.restoreInstallationDrafts('installation-id', 'account-id')
+  expect(takeLegacyDraft('/chats/chat-slug')).toBeUndefined()
+  expect(localStorage.getItem(key) === null).toBe(accountId === 'account-id')
+})
+
 it.each(['', 'A newer draft'])('preserves a newer target draft, including an explicitly cleared value %j', async (value) => {
   const transfer = await import('../src/draft-transfer')
   const key = mailbox()

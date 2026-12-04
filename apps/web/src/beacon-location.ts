@@ -1,3 +1,4 @@
+import { legacyDraftHandoffId, legacyDraftHandoffParam } from './legacy-draft-location'
 import { settingsPage } from './settings-paths'
 import { accountDraftReturnParam, stashAccountDrafts, validAccountDraftReturn } from './workspace-drafts'
 
@@ -209,7 +210,7 @@ export function accountSettingsUrl(slug: string, confirm = false, accountId?: st
   const returnTarget = lastWorkspacePath !== '/' ? lastWorkspacePath : (storedWorkspacePath(accountId, installationId) ?? '/')
   url.searchParams.set('workspace_return', installationUrl(slug, returnTarget))
   if (installationHost === slug && accountId && installationId) {
-    const draftReturn = stashAccountDrafts(accountId, installationId)
+    const draftReturn = stashAccountDrafts(accountId, installationId, { linkToWorkspace: true })
     if (draftReturn) {
       url.searchParams.set(accountDraftReturnParam, draftReturn)
       try {
@@ -242,9 +243,14 @@ export function workspaceReturn(value: string | null, installations: Array<{ id:
       return key && installations.some(item => item.id === key || item.slug === key) ? sanitizeWorkspaceReturnUrl(url).href : undefined
     }
 
-    return installationSubdomains && installations.some(item => item.slug && new URL(installationUrl(item.slug)).origin === url.origin)
-      ? sanitizeWorkspaceReturnUrl(url).href
-      : undefined
+    if (!installationSubdomains || !installations.some(item => item.slug && new URL(installationUrl(item.slug)).origin === url.origin))
+      return
+
+    const safe = sanitizeWorkspaceReturnUrl(url)
+    const legacyHandoff = legacyDraftHandoffId(url)
+    if (legacyHandoff)
+      safe.searchParams.set(legacyDraftHandoffParam, legacyHandoff)
+    return safe.href
   }
   catch { return undefined }
 }

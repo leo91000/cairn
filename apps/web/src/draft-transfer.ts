@@ -1,3 +1,4 @@
+import type { LegacyDraft } from './legacy-draft-location'
 import { beaconAccountFetch } from './beacon-account-fetch'
 import {
   beaconOrigin,
@@ -6,6 +7,7 @@ import {
   installationSubdomains,
   installationUrl,
 } from './beacon-location'
+import { acceptLegacyDraft, validLegacyDraft } from './legacy-draft-location'
 import {
   legacyDraftsRevoked,
   legacyWorkspaceDraftPrefix,
@@ -63,7 +65,9 @@ export function prepareDraftTransfer() {
 // WebKit partitions iframe sessionStorage; a short-lived target-origin mailbox survives navigation.
 // Consume only this tab's account/installation-bound batch before the composer is mounted.
 export function restoreInstallationDrafts(installationId: string, accountId: string) {
-  if (!pendingTransfer) {
+  const transferId = pendingTransfer
+  pendingTransfer = ''
+  if (!transferId) {
     try {
       removeExpiredTransfers()
     }
@@ -73,14 +77,13 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
   }
 
   removeExpiredTransfers()
-  const key = transferPrefix + workspaceDraftStorageScope({ installationId, accountId }) + pendingTransfer
+  const key = transferPrefix + workspaceDraftStorageScope({ installationId, accountId }) + transferId
   const raw = localStorage.getItem(key)
   if (!raw)
     return
   const batch = JSON.parse(raw)
   if (batch.id !== installationId || batch.accountId !== accountId || batch.origin !== beaconOrigin || batch.expiresAt <= Date.now()) {
     localStorage.removeItem(key)
-    pendingTransfer = ''
     return
   }
 
@@ -96,12 +99,13 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
   }
 
   localStorage.removeItem(key)
-  pendingTransfer = ''
+  if (validLegacyDraft(batch.legacyDraft))
+    acceptLegacyDraft(batch.legacyDraft)
 }
 
 // Transfer only this installation's drafts, directly between browser frames.
 // The central server never stores or receives their contents.
-export async function transferInstallationDrafts(id: string, slug: string, accountId: string) {
+export async function transferInstallationDrafts(id: string, slug: string, accountId: string, legacyDraft?: LegacyDraft) {
   if (!installationSubdomains || !centralAccount || !accountId)
     return
   const drafts: Record<string, string> = {}
@@ -126,7 +130,7 @@ export async function transferInstallationDrafts(id: string, slug: string, accou
       drafts[scopedKey] = value
   }
 
-  if (!Object.values(drafts).some(Boolean))
+  if (!legacyDraft && !Object.values(drafts).some(Boolean))
     return
 
   const transferId = crypto.randomUUID()
@@ -155,6 +159,7 @@ export async function transferInstallationDrafts(id: string, slug: string, accou
           id,
           accountId,
           drafts,
+          legacyDraft,
         }, target.origin)
       }
 
@@ -196,6 +201,9 @@ export async function receiveInstallationDrafts(slug: string) {
     let ok = false
     try {
       draftEntries(data.drafts, installation.id, session.account.id)
+      if (data.legacyDraft !== undefined && !validLegacyDraft(data.legacyDraft))
+        throw new Error('Invalid legacy draft transfer')
+
       removeExpiredTransfers()
       localStorage.setItem(transferPrefix + workspaceDraftStorageScope({ installationId: installation.id, accountId: session.account.id }) + transferId, JSON.stringify({
         id: installation.id,
@@ -203,6 +211,7 @@ export async function receiveInstallationDrafts(slug: string) {
         origin: beaconOrigin,
         expiresAt: Date.now() + transferLifetime,
         drafts: data.drafts,
+        legacyDraft: data.legacyDraft,
       }))
       ok = true
     }

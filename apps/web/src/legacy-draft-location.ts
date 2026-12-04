@@ -1,50 +1,137 @@
-let incomingDraft: { path: string, text: string } | undefined
-const handoffKey = 'cairn-legacy-draft-handoff'
+import { validAccountDraftReturn } from './workspace-drafts'
+
+export interface LegacyDraft {
+  path: string
+  text: string
+}
+
+let incomingDraft: LegacyDraft | undefined
+let pendingHandoff: string | undefined
+const canonicalHandoffKey = 'cairn-legacy-draft-handoff'
+const handoffPrefix = 'cairn-legacy-draft-handoff:'
+const handoffLifetime = 5 * 60 * 1000
 const fragmentKey = 'cairn_legacy_draft'
+export const legacyDraftHandoffParam = 'cairn_legacy_draft_handoff'
+
+function chatPath(path: string) {
+  return /^(?:\/installations\/[\w-]+)?\/chats(?:\/[^/?#]+)?\/?$/.test(path)
+}
+
+export function validLegacyDraft(draft: unknown): draft is LegacyDraft {
+  if (!draft || typeof draft !== 'object')
+    return false
+
+  const { path, text } = draft as Partial<LegacyDraft>
+  return typeof path === 'string' && chatPath(path) && typeof text === 'string' && !!text && text.length <= 1_000_000
+}
+
+export function legacyDraftHandoffId(url: URL) {
+  const id = url.searchParams.get(legacyDraftHandoffParam)
+  return chatPath(url.pathname) && validAccountDraftReturn(id) ? id : undefined
+}
+
+function pruneExpiredHandoffs() {
+  try {
+    for (let index = localStorage.length - 1; index >= 0; index--) {
+      const key = localStorage.key(index)
+      if (!key?.startsWith(handoffPrefix))
+        continue
+
+      const saved = JSON.parse(localStorage.getItem(key) || 'null')
+      if (!saved || !(saved.expiresAt > Date.now()))
+        localStorage.removeItem(key)
+    }
+  }
+  catch {}
+}
 
 export function captureLegacyDraft() {
   const url = new URL(window.location.href)
   const fragment = new URLSearchParams(url.hash.slice(1))
   const transferred = url.hash.startsWith(`#${fragmentKey}=`)
   const text = url.searchParams.get('draft') ?? (transferred ? fragment.get(fragmentKey) : null)
-  let saved: { path: string, text: string, expiresAt: number } | undefined
-  try {
-    const raw = sessionStorage.getItem(handoffKey)
-    if (raw !== null) {
-      sessionStorage.removeItem(handoffKey)
-      saved = JSON.parse(raw)
-    }
-  }
-  catch {}
+  pendingHandoff = legacyDraftHandoffId(url)
 
-  if (text !== null || transferred) {
+  if (text !== null || transferred || url.searchParams.has(legacyDraftHandoffParam)) {
     url.searchParams.delete('draft')
+    url.searchParams.delete(legacyDraftHandoffParam)
     if (transferred)
       url.hash = fragment.get('hash') || ''
     window.history.replaceState(window.history.state, '', url.href)
   }
 
-  const handoff = saved?.path === url.pathname && saved.expiresAt > Date.now() ? saved.text : undefined
-  const draft = text ?? handoff
-  incomingDraft = draft && /(?:^|\/)chats(?:\/[^/]+)?\/?$/.test(url.pathname) ? { path: url.pathname, text: draft } : undefined
+  incomingDraft = text && chatPath(url.pathname) ? { path: url.pathname, text } : undefined
+  pruneExpiredHandoffs()
 }
 
-export function forwardLegacyDraft(target: URL) {
-  const current = new URL(window.location.href)
-  if (incomingDraft?.path !== current.pathname || !/(?:^|\/)chats(?:\/[^/]+)?\/?$/.test(target.pathname))
+export function legacyDraftForNavigation(target: URL) {
+  if (incomingDraft?.path === window.location.pathname && chatPath(target.pathname))
+    return { ...incomingDraft, path: target.pathname }
+}
+
+export function forwardLegacyDraft(target: URL, accountId?: string) {
+  const draft = legacyDraftForNavigation(target)
+  if (!draft || target.origin !== window.location.origin)
     return
 
-  if (target.origin === current.origin) {
+  const saved = JSON.stringify({ ...draft, accountId, expiresAt: Date.now() + handoffLifetime })
+  if (accountId) {
     try {
-      sessionStorage.setItem(handoffKey, JSON.stringify({ ...incomingDraft, path: target.pathname, expiresAt: Date.now() + 60000 }))
+      // Canonical navigation within this origin needs no URL marker when
+      // the draft can stay in this tab's session storage.
+      sessionStorage.setItem(canonicalHandoffKey, saved)
+      incomingDraft = undefined
       return
     }
     catch {}
   }
 
-  // A fragment stays in the browser across origins. Keep any original anchor
-  // so the destination can restore it while stripping the handoff.
-  target.hash = new URLSearchParams({ [fragmentKey]: incomingDraft.text, hash: target.hash }).toString()
+  // Sign-in uses a single-use ID so another tab or unrelated navigation to
+  // this chat cannot consume the draft, even when session storage is full.
+  const id = crypto.randomUUID()
+  const key = handoffPrefix + id
+  for (const storage of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      globalThis[storage].setItem(key, saved)
+      target.searchParams.set(legacyDraftHandoffParam, id)
+      incomingDraft = undefined
+      return
+    }
+    catch {}
+  }
+}
+
+export function acceptLegacyDraft(draft: LegacyDraft) {
+  if (!incomingDraft && draft.path === window.location.pathname)
+    incomingDraft = draft
+}
+
+export function restoreLegacyDraft(accountId: string) {
+  const id = pendingHandoff
+  pendingHandoff = undefined
+
+  const key = id ? handoffPrefix + id : canonicalHandoffKey
+  const storages = id ? ['sessionStorage', 'localStorage'] as const : ['sessionStorage'] as const
+  for (const storage of storages) {
+    try {
+      const raw = globalThis[storage].getItem(key)
+      if (raw === null)
+        continue
+
+      globalThis[storage].removeItem(key)
+      const saved = JSON.parse(raw)
+      if (saved?.expiresAt > Date.now() && (!saved.accountId || saved.accountId === accountId) && validLegacyDraft(saved))
+        acceptLegacyDraft(saved)
+
+      return
+    }
+    catch {}
+  }
+}
+
+export function clearLegacyDraft() {
+  incomingDraft = undefined
+  pendingHandoff = undefined
 }
 
 export function takeLegacyDraft(path: string) {

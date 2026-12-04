@@ -43,6 +43,14 @@ test('a central legacy draft survives the subdomain redirect without leaking in 
   await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-redirect')
 })
 
+test('a legacy draft survives email-code sign-in with clean Beacon URLs and is consumed once', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-sign-in')
+})
+
+test('sending in one tab leaves the other tab’s Account draft intact', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'isolated-send')
+})
+
 test('a central pre-upgrade session draft transfers to the subdomain and is removed from central storage', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-session-redirect')
 })
@@ -61,7 +69,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect',
+  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-sign-in' | 'isolated-send',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -157,12 +165,23 @@ async function runInstallationSubdomainJourney(
       CAIRN_BEACON_GOOGLE_USERINFO_URL: `http://127.0.0.1:${frontPort}/test/provider/userinfo`,
     })
     await fixture.waitForBeacon(beacon, 7000)
+
+    async function signInWithEmail() {
+      if (fixture.messages.length) {
+        // Advance the disposable fixture's delivery cooldown between sign-ins.
+        executeBeaconSql(isolated, 'UPDATE account_rate_limits SET resets_at = now() - interval \'1 second\' WHERE key LIKE \'email:%\'')
+      }
+
+      const nextMessage = fixture.messages.length + 1
+      await page.getByLabel('Email address').fill('subdomain-owner@example.test')
+      await page.getByRole('button', { name: 'Send code', exact: true }).click()
+      await expect.poll(() => fixture.messages.length).toBe(nextMessage)
+      await page.getByLabel('Email code').fill(fixture.messages.at(-1)!.match(/\b\d{8}\b/)![0])
+      await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+    }
+
     await page.goto(origin)
-    await page.getByLabel('Email address').fill('subdomain-owner@example.test')
-    await page.getByRole('button', { name: 'Send code', exact: true }).click()
-    await expect.poll(() => fixture.messages.length).toBe(1)
-    await page.getByLabel('Email code').fill(fixture.messages[0]!.match(/\b\d{8}\b/)![0])
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click()
+    await signInWithEmail()
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const code = await page.getByLabel('Installation claim code').inputValue()
     fixture.start('target/debug/cairn', {
@@ -190,7 +209,65 @@ async function runInstallationSubdomainJourney(
     const composer = page.getByLabel('Message', { exact: true })
 
     if (scenario === 'legacy-redirect') {
-      await expectLegacyDraftSurvivesRedirect(page, `${origin}/installations/${installation.slug}/chats`, `${hostedOrigin}/chats`)
+      const entry = `${origin}/installations/${installation.slug}/chats`
+      const destination = `${hostedOrigin}/chats`
+      const legacyUrl = `${entry}?draft=example`
+      const scripts = `${hostedOrigin}/assets/**`
+      await page.route(legacyUrl, route => route.continue({ url: entry }), { times: 1 })
+      await page.route(scripts, (route) => {
+        const request = route.request()
+        // The small handoff frame can save the draft even when the workspace
+        // document cannot load its entry script.
+        return request.resourceType() === 'script' && request.frame() === page.mainFrame()
+          ? route.abort()
+          : route.continue()
+      })
+      await page.goto(legacyUrl)
+      await expect(page).toHaveURL(url => url.origin === hostedOrigin && url.pathname === '/chats')
+      expect(page.url()).not.toContain('example')
+      expect(new URL(page.url()).searchParams.get('cairn_draft_transfer')).toMatch(/^[a-f0-9-]{36}$/)
+      await expect(composer).toHaveCount(0)
+      await page.unroute(scripts)
+      await page.reload()
+      await expect(page).toHaveURL(destination)
+      await expect(composer).toHaveValue('example')
+      const cleanTab = await page.context().newPage()
+      try {
+        await expectLegacyDraftSurvivesRedirect(cleanTab, entry, destination)
+      }
+      finally {
+        await cleanTab.close()
+      }
+
+      return
+    }
+
+    if (scenario === 'legacy-sign-in') {
+      const destination = `${hostedOrigin}/chats`
+      const legacyUrl = `${destination}?draft=example`
+      await signOutFromMenu(page)
+      await expect(page).toHaveURL(`${origin}/`)
+      await page.route(legacyUrl, route => route.continue({ url: destination }), { times: 1 })
+      await page.goto(legacyUrl)
+      await expect(page).toHaveURL(url => url.origin === origin && url.searchParams.has('return_to'))
+      await expect(page.getByLabel('Email address')).toBeVisible()
+      const signIn = new URL(page.url())
+      expect(signIn.origin).toBe(origin)
+      expect(decodeURIComponent(signIn.href)).not.toContain('example')
+      const returnUrl = new URL(signIn.searchParams.get('return_to')!)
+      expect(returnUrl.href).not.toContain('example')
+      expect(returnUrl.searchParams.get('cairn_legacy_draft_handoff')).toMatch(/^[a-f0-9-]{36}$/)
+      await signInWithEmail()
+      await expect(page).toHaveURL(destination)
+      await expect(composer).toHaveValue('example')
+
+      await signOutFromMenu(page)
+      await expect(page).toHaveURL(`${origin}/`)
+      // Reusing the original return link cannot replay the draft after logout.
+      await page.goto(signIn.href)
+      await signInWithEmail()
+      await expect(page).toHaveURL(destination)
+      await expect(composer).toHaveValue('')
       return
     }
 
@@ -270,6 +347,41 @@ async function runInstallationSubdomainJourney(
         for (const value of [request.url(), await request.headerValue('referer'), await page.evaluate(() => document.referrer)])
           expect(decodeURIComponent(value ?? '').replaceAll('+', ' ')).not.toContain(text)
       }
+    }
+
+    if (scenario === 'isolated-send') {
+      const chat = await page.evaluate(async ({ id, headers }) => (await fetch(`/api/installations/${id}/api/chats`, {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: '{}',
+      })).json(), { id: installation.id, headers: csrf })
+      const path = `/chats/${chat.slug}`
+      const chatUrl = `${hostedOrigin}${path}`
+      const otherTab = await page.context().newPage()
+      try {
+        await page.goto(chatUrl)
+        await composer.fill('Draft in the sending tab')
+        await otherTab.goto(chatUrl)
+        const privateDraft = 'Different draft in the Account tab'
+        await otherTab.getByLabel('Message', { exact: true }).fill(privateDraft)
+        await openAccountWithDraft(privateDraft, chatUrl, otherTab)
+        await page.getByRole('button', { name: 'Send', exact: true }).click()
+        await expect(composer).toHaveValue('')
+
+        const restored = await openAccountReturnInNewTab(otherTab)
+        try {
+          await expect(restored).toHaveURL(chatUrl)
+          await expect(restored.getByLabel('Message', { exact: true })).toHaveValue(privateDraft)
+        }
+        finally {
+          await restored.close()
+        }
+      }
+      finally {
+        await otherTab.close()
+      }
+
+      return
     }
 
     if (scenario === 'concurrent-drafts') {

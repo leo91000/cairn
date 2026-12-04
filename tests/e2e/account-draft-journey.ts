@@ -217,7 +217,13 @@ export async function expectLegacyDraftSurvivesRedirect(page: Page, entry: strin
     await page.goto(legacy)
     await expect(page).toHaveURL(destination)
     await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(text)
-    expect(requests.some(request => request.isNavigationRequest() && request.url() === destination)).toBe(true)
+    expect(requests.some((request) => {
+      if (!request.isNavigationRequest())
+        return false
+      const url = new URL(request.url())
+      url.searchParams.delete('cairn_draft_transfer')
+      return url.href === destination
+    })).toBe(true)
     for (const request of requests) {
       expect(request.url()).not.toContain(text)
       expect(request.headers().referer ?? '').not.toContain(text)

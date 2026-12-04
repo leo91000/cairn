@@ -70,7 +70,12 @@ import {
   Settings,
 } from './icons'
 import { installationKey } from './installation-context'
-import { forwardLegacyDraft } from './legacy-draft-location'
+import {
+  clearLegacyDraft,
+  forwardLegacyDraft,
+  legacyDraftForNavigation,
+  restoreLegacyDraft,
+} from './legacy-draft-location'
 import { focusAfterAsyncAction } from './navigation-focus'
 import Authorize from './views/Authorize.vue'
 import {
@@ -193,15 +198,23 @@ watch(session, (value) => {
     resetFilView()
   }
 
+  if (previousAccount && state.accountId !== previousAccount)
+    clearLegacyDraft()
+
   if (!value?.authenticated) {
     if (installationHost && !state.signingOut) {
       const login = new URL('/', beaconOrigin)
-      login.searchParams.set('return_to', sanitizeWorkspaceReturnUrl(new URL(window.location.href)).href)
+      const returnUrl = sanitizeWorkspaceReturnUrl(new URL(window.location.href))
+      forwardLegacyDraft(returnUrl)
+      login.searchParams.set('return_to', returnUrl.href)
       redirect(login.href)
     }
 
     return
   }
+
+  if (installation.value)
+    restoreLegacyDraft(state.accountId)
 
   if (installationHost && accountPage) {
     const keyboard = accountUrlParams.get(accountKeyboardFocusParam) === '1'
@@ -618,13 +631,17 @@ async function navigateInstallation(value: { id: string, slug?: string }, destin
     if (keyboardReturn)
       markWorkspaceKeyboardReturn(target)
 
-    if (value.slug) {
-      const transferId = await transferInstallationDrafts(value.id, value.slug, session.value?.account?.id || '')
+    if (target.origin === window.location.origin) {
+      forwardLegacyDraft(target, state.accountId)
+    }
+    else if (value.slug) {
+      const legacyDraft = legacyDraftForNavigation(target)
+      const transferId = await transferInstallationDrafts(value.id, value.slug, session.value?.account?.id || '', legacyDraft)
       if (transferId)
         target.searchParams.set('cairn_draft_transfer', transferId)
+      clearLegacyDraft()
     }
 
-    forwardLegacyDraft(target)
     redirect(target.href)
   }
   catch (cause) {

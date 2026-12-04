@@ -15,7 +15,7 @@ export function textContrast(foreground: readonly number[], background: readonly
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
 }
 
-async function renderedContrast(target: Locator, property: 'color' | 'outlineColor' | 'placeholder', surface?: 'fill' | 'adjacent') {
+async function renderedContrast(target: Locator, property: 'color' | 'outlineColor' | 'borderTopColor' | 'placeholder', surface?: 'fill' | 'adjacent') {
   const { background, foreground } = await target.evaluate((element, { property, surface }) => {
     const canvas = document.createElement('canvas')
     canvas.width = canvas.height = 1
@@ -52,7 +52,7 @@ async function renderedContrast(target: Locator, property: 'color' | 'outlineCol
     }
 
     const style = getComputedStyle(element, property === 'placeholder' ? '::placeholder' : null)
-    const color = property === 'outlineColor' ? style.outlineColor : style.color
+    const color = style[property === 'placeholder' ? 'color' : property]
     const opacity = property === 'placeholder' ? Number(style.opacity) : 1
     return { background: renderedPixel(), foreground: renderedPixel(color, opacity) }
   }, { property, surface })
@@ -65,6 +65,10 @@ export function renderedTextContrast(label: Locator) {
 
 export function renderedOutlineContrast(control: Locator, surface?: 'fill' | 'adjacent') {
   return renderedContrast(control, 'outlineColor', surface)
+}
+
+export function renderedBorderContrast(control: Locator, surface: 'fill' | 'adjacent') {
+  return renderedContrast(control, 'borderTopColor', surface)
 }
 
 export function renderedPlaceholderContrast(input: Locator) {

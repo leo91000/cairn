@@ -1,5 +1,6 @@
 import type { Route } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
+import { renderedBorderContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import { fillSessionStorage } from './account-draft-journey'
 import {
   signIn as authenticateWorkspace,
@@ -586,9 +587,14 @@ test('failed replies show the current error instead of an old answer and can be 
   // The failure card gives the reason once; the banner above the composer does not repeat it.
   await expect(page.getByRole('note').filter({ hasText: 'Codex' })).toHaveCount(1)
   // The header names the failure in the error tone: under the title on phones, beside it on desktop.
-  await expect(headerStatus(page, /^Failed$/).locator('..')).toHaveClass(/text-coral/)
+  await expect(headerStatus(page, /^Failed$/)).toBeVisible()
   await page.setViewportSize({ width: 1280, height: 800 })
-  await expect(headerStatus(page, /^Failed$/)).toHaveClass(/text-coral/)
+  const badge = headerStatus(page, /^Failed$/)
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    await expect.poll(() => renderedTextContrast(badge), { message: `Failed badge contrast in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+  }
+
   // Opening a failed conversation is not news: the live region waits for a change.
   await page.waitForTimeout(1500)
   await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('')
@@ -609,6 +615,35 @@ test('failed replies show the current error instead of an old answer and can be 
   await expect(page.getByRole('alert')).toHaveCount(0)
   await page.reload()
   await expect(page.getByRole('alert')).toContainText('The response stopped before finishing')
+})
+
+test('the keyboard-focused composer border contrasts with both adjacent surfaces in both themes', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const badge = headerStatus(page, /^Paused$/)
+  await expect(badge).toBeVisible()
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    await expect.poll(() => renderedTextContrast(badge), { message: `Paused badge contrast in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+  }
+
+  const newConversation = sidebar(page).getByRole('link', { name: 'New conversation', exact: true })
+  await newConversation.press('Enter')
+
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  const composer = page.locator('.chat-composer').filter({ has: message })
+  await expect(page).toHaveURL(workspacePath('/chats'))
+  await expect(message).toBeFocused()
+  await expect(composer).toHaveCSS('border-top-style', 'solid')
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    for (const surface of ['fill', 'adjacent'] as const) {
+      await expect.poll(() => renderedBorderContrast(composer, surface), { message: `Composer border against ${surface} in ${colorScheme} mode` }).toBeGreaterThanOrEqual(3.5)
+    }
+  }
 })
 
 test('withdraws an obsolete question without sending an answer on desktop and mobile', async ({ page, workspace }) => {

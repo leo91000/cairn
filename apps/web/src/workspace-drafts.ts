@@ -424,27 +424,22 @@ export function saveWorkspaceDraft(
 }
 
 export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, text: string, chatId: string, slug?: string | null) {
-  const keys = [workspaceDraftKey(scope, chatId, '', '')]
+  const keys = new Set([workspaceDraftKey(scope, chatId, '', '')])
   if (slug)
-    keys.push(workspaceDraftKey(scope, slug, '', ''))
-
-  const submitted = new Map(keys.map(key => [key, readDraftRecord(key).text]))
+    keys.add(workspaceDraftKey(scope, slug, '', ''))
   if (originKey)
-    submitted.set(originKey, text)
+    keys.add(originKey)
+
+  const submitted = new Map<string, WorkspaceDraft>()
+  for (const key of keys) {
+    const draft = readDraftRecord(key)
+    if (key === originKey ? (draft.text ?? '') === text : hasDraftContent(draft))
+      submitted.set(key, draft)
+  }
 
   return () => {
     if (revokedScope(workspaceDraftStorageScope(scope)))
       return
-
-    const sentAt = Date.now()
-    const prefix = snapshotPrefix + workspaceDraftStorageScope(scope)
-    try {
-      for (const key of storageKeys(localStorage)) {
-        if (key.startsWith(prefix))
-          updateDraftBatch(key, candidate => submitted.has(candidate), undefined, sentAt)
-      }
-    }
-    catch {}
 
     const deleted = deletedConversations()
     for (const [key, original] of submitted) {
@@ -452,10 +447,13 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
         continue
 
       const current = readDraftRecord(key)
-      if ((!hasDraftContent(current) && key !== originKey) || (current.text ?? '') !== (original ?? ''))
+      const unchanged = current.updatedAt === original.updatedAt && current.text === original.text && current.plan === original.plan
+      // The submitted revision owns these Account links even if the composer
+      // has since switched conversations or the draft has been edited again.
+      updateSnapshotEntries(scope, mergeSnapshotEntries(original.snapshots, unchanged ? current.snapshots : undefined))
+      if (!unchanged)
         continue
 
-      updateSnapshotEntries(scope, current.snapshots, undefined, sentAt)
       // This consumes the saved revision. A newer edit under another alias
       // still needs to win when the route resolves to the conversation UUID.
       storeDraft(key, {
@@ -649,10 +647,9 @@ function updateDraftBatch(
   key: string,
   matches: (key: string) => boolean,
   replace?: (draft: WorkspaceDraft) => WorkspaceDraft,
-  through = Infinity,
 ) {
   const batch = readBatch(key)
-  if (!batch || batch.expiresAt - lifetime > through)
+  if (!batch)
     return
 
   let changed = false
@@ -673,13 +670,12 @@ function updateSnapshotEntries(
   scope: DraftScope,
   entries: SnapshotEntry[] | undefined,
   replace?: (draft: WorkspaceDraft) => WorkspaceDraft,
-  through?: number,
 ) {
   const prefix = workspaceDraftPrefix(scope)
   for (const { id, key } of entries ?? []) {
     if (validAccountDraftReturn(id) && key.startsWith(prefix)) {
       try {
-        updateDraftBatch(batchKey(snapshotPrefix, scope, id), candidate => candidate === key, replace, through)
+        updateDraftBatch(batchKey(snapshotPrefix, scope, id), candidate => candidate === key, replace)
       }
       catch {}
     }
