@@ -13,9 +13,11 @@ import {
   forwardWorkspaceReturn,
   installationSubdomains,
   installationUrl,
+  rememberAccountDraftReturn,
+  rememberWorkingDraft,
 } from './beacon-location'
 
-import { accountDraftReturnParam, stashAccountDrafts } from './workspace-drafts'
+import { accountDraftReturnParam, activeWorkingDraftId, stashAccountDrafts } from './workspace-drafts'
 
 export function workspaceRouter(base = '/') {
   const router = createRouter({
@@ -111,9 +113,13 @@ export function workspaceRouter(base = '/') {
     if (!installationSubdomains && state.accountId && state.installationId
       && to.path === '/settings/account' && from.path !== '/settings/account'
       && !(accountDraftReturnParam in to.query)) {
-      const draftReturn = stashAccountDrafts(state.accountId, state.installationId)
-      if (draftReturn)
+      const draftReturn = stashAccountDrafts(state.accountId, state.installationId, { linkToWorkspace: true })
+      if (draftReturn) {
+        // Browser Back returns to this entry without following the Account link.
+        rememberAccountDraftReturn(draftReturn)
+        rememberWorkingDraft(activeWorkingDraftId())
         return { path: to.path, query: { ...to.query, [accountDraftReturnParam]: draftReturn }, hash: to.hash }
+      }
     }
 
     return state.installationRole === 'member' && ownerPage(to.path) ? '/settings' : true

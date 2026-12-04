@@ -7,6 +7,7 @@ import { connect } from 'node:net'
 import { join } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
+import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import {
   expectClearedDraftStaysCleared,
   expectLegacyDraftSurvivesRedirect,
@@ -42,6 +43,10 @@ test('a central legacy draft survives the subdomain redirect without leaking in 
   await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-redirect')
 })
 
+test('a central pre-upgrade session draft transfers to the subdomain and is removed from central storage', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-session-redirect')
+})
+
 test('Back to Cairn recovers the first quota-limited draft after ten more Account visits', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'concurrent-drafts')
 })
@@ -56,7 +61,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect',
+  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -186,6 +191,40 @@ async function runInstallationSubdomainJourney(
 
     if (scenario === 'legacy-redirect') {
       await expectLegacyDraftSurvivesRedirect(page, `${origin}/installations/${installation.slug}/chats`, `${hostedOrigin}/chats`)
+      return
+    }
+
+    if (scenario === 'legacy-session-redirect') {
+      const settingsPath = `/api/installations/${installation.id}/api/settings/chat-plan`
+      const enabled = await page.evaluate(async ({ path, headers }) => {
+        const settings = await (await fetch(path)).json()
+        return (await fetch(path, {
+          method: 'PUT',
+          headers: { ...headers, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...settings, enabled: true }),
+        })).ok
+      }, { path: settingsPath, headers: csrf })
+      expect(enabled).toBe(true)
+
+      const accountUrl = `${origin}/installations/${installation.slug}/settings/account`
+      const profile = page.getByRole('heading', { name: 'Profile', exact: true })
+      const key = `cairn-chat-draft:${installation.id}:new:${MAIN_AGENT_ID}:`
+      const text = 'Plan saved on central Beacon before the upgrade'
+      await page.goto(accountUrl)
+      await expect(profile).toBeVisible()
+      await page.evaluate(({ key, text }) => {
+        sessionStorage.setItem(key, text)
+        sessionStorage.setItem(`${key}:plan`, 'true')
+      }, { key, text })
+
+      await page.goto(`${origin}/installations/${installation.id}/chats`)
+      await expect(page).toHaveURL(`${hostedOrigin}/chats`)
+      await expect(composer).toHaveValue(text)
+      await expect(page.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'true')
+
+      await page.goto(accountUrl)
+      await expect(profile).toBeVisible()
+      expect(await page.evaluate(key => [sessionStorage.getItem(key), sessionStorage.getItem(`${key}:plan`)], key)).toEqual([null, null])
       return
     }
 

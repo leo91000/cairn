@@ -6,7 +6,12 @@ import {
   installationSubdomains,
   installationUrl,
 } from './beacon-location'
-import { workspaceDraftPrefix, workspaceDraftStorageScope } from './workspace-drafts'
+import {
+  legacyDraftsRevoked,
+  legacyWorkspaceDraftPrefix,
+  workspaceDraftPrefix,
+  workspaceDraftStorageScope,
+} from './workspace-drafts'
 
 const transferPrefix = 'cairn-draft-transfer:'
 const transferParameter = 'cairn_draft_transfer'
@@ -97,14 +102,28 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
 // Transfer only this installation's drafts, directly between browser frames.
 // The central server never stores or receives their contents.
 export async function transferInstallationDrafts(id: string, slug: string, accountId: string) {
-  if (!installationSubdomains || !centralAccount)
+  if (!installationSubdomains || !centralAccount || !accountId)
     return
   const drafts: Record<string, string> = {}
   const prefix = workspaceDraftPrefix({ installationId: id, accountId })
+  const legacyPrefix = legacyWorkspaceDraftPrefix(id)
+  const includeLegacy = !legacyDraftsRevoked()
+  const legacy = new Map<string, string>()
   for (let i = 0; i < sessionStorage.length; i++) {
     const key = sessionStorage.key(i)
     if (key?.startsWith(prefix))
       drafts[key] = sessionStorage.getItem(key) || ''
+    else if (includeLegacy && key?.startsWith(legacyPrefix))
+      legacy.set(key, sessionStorage.getItem(key) || '')
+  }
+
+  const scopedDraftKeys = new Set(Object.keys(drafts).map(key => key.replace(/:plan$/, '')))
+  for (const [key, value] of legacy) {
+    const target = key.slice(legacyPrefix.length).split(':').map(encodeURIComponent).join(':')
+    const scopedKey = prefix + target
+    // Keep an existing scoped draft's text and Plan choice together.
+    if (!scopedDraftKeys.has(scopedKey.replace(/:plan$/, '')))
+      drafts[scopedKey] = value
   }
 
   if (!Object.values(drafts).some(Boolean))
@@ -147,6 +166,12 @@ export async function transferInstallationDrafts(id: string, slug: string, accou
     window.addEventListener('message', receive)
     document.body.append(frame)
   })
+
+  for (const [key, value] of legacy) {
+    if (sessionStorage.getItem(key) === value)
+      sessionStorage.removeItem(key)
+  }
+
   return transferId
 }
 

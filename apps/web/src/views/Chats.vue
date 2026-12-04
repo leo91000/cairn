@@ -166,6 +166,7 @@ import {
   captureWorkspaceDraftScope,
   migrateWorkspaceDraft,
   onDraftCleanup,
+  prepareWorkspaceDraftSend,
   readWorkspaceDraft,
   reconcileConversationDraft,
   saveWorkspaceDraft,
@@ -897,6 +898,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   const target = detail.value ?? createdChat
   const targetAgent = agentId.value
   const targetProject = projectId.value || null
+  const originDraftKey = draftKey
   submitting.value = true
   const origin = chatId.value
   const generation = compositionGeneration
@@ -977,34 +979,35 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       }
     }
 
+    const acceptDraftSend = prepareWorkspaceDraftSend(draftScope, originDraftKey, originalDraft, chat.id, chat.slug)
     if (editingMessage)
       await editChatMessage(api, { chatId: chat.id, messageId: editingMessage, message: submission.message })
     else
       await sendChatMessage(api, { chatId: chat.id, message: submission.message })
-    if (resumes)
-      await setChatPaused(api, { chatId: chat.id, paused: false })
-    // Another conversation was opened meanwhile; its composer is not this message's.
-    if (!currentComposition())
-      return
+    acceptDraftSend()
+    rememberWorkingDraft(activeWorkingDraftId())
 
-    const sentDraft = draft.value === originalDraft
+    const sentDraft = currentComposition() && draft.value === originalDraft
     if (sentDraft) {
       restoringDraft = true
       try {
         draft.value = ''
       }
       finally { restoringDraft = false }
-
-      if (draftKey)
-        persistDraft(draftKey, '', String(planning.value), { sent: true })
     }
+
+    if (resumes)
+      await setChatPaused(api, { chatId: chat.id, paused: false })
+    // Another conversation was opened meanwhile; its composer is not this message's.
+    if (!currentComposition())
+      return
 
     editing.value = null
     clearAttachments()
     submission = undefined
     if (!detail.value) {
       const key = workspaceDraftKey(draftScope, chat.id, agentId.value, projectId.value)
-      persistDraft(key, draft.value, String(planning.value), { sent: sentDraft })
+      persistDraft(key, draft.value, String(planning.value), { sent: sentDraft && !draft.value })
       await router.push(chatPath(chat))
     }
 

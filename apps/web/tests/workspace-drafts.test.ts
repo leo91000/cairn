@@ -13,6 +13,7 @@ import {
   listenForDraftCleanup,
   migrateWorkspaceDraft,
   onDraftCleanup,
+  prepareWorkspaceDraftSend,
   readWorkspaceDraft,
   reconcileConversationDraft,
   reconcileWorkspaceDrafts,
@@ -240,6 +241,78 @@ it('drops the working fallback and invalidates the snapshot when sent but keeps 
   expect(stashAccountDrafts(scope.accountId, scope.installationId)).toBeUndefined()
   expect(readWorkspaceDraft(chat)).toEqual({ text: '', plan: 'true' })
   expect(localStorage.getItem(backupKey(id))).toBeNull()
+})
+
+it.each([chat, provisional])('invalidates every matching Account snapshot when a delayed Send succeeds: %s', (origin) => {
+  const now = Date.now()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  saveWorkspaceDraft(chat, 'Draft under the UUID', 'true', { scope })
+  saveWorkspaceDraft(slug, 'Draft under the slug', 'false', { scope })
+  saveWorkspaceDraft(provisional, 'Draft before creating a conversation', 'false', { scope })
+  saveWorkspaceDraft(otherChat, 'Unrelated conversation', 'false', { scope })
+  const first = stashAccountDrafts(scope.accountId, scope.installationId)
+  const second = stashAccountDrafts(scope.accountId, scope.installationId)
+
+  const acceptSend = prepareWorkspaceDraftSend(scope, origin, readWorkspaceDraft(origin).text!, 'chat-id', 'chat-slug')
+  saveWorkspaceDraft(otherChat, 'Draft in the newly opened conversation', 'false', { scope })
+  clock.mockReturnValue(now + 100)
+  const future = stashAccountDrafts(scope.accountId, scope.installationId)
+  clock.mockReturnValue(now + 50)
+  acceptSend()
+
+  expect(readWorkspaceDraft(chat)).toEqual({ text: '', plan: 'true' })
+  expect(readWorkspaceDraft(slug)).toEqual({ text: '', plan: 'false' })
+  if (origin === provisional)
+    expect(readWorkspaceDraft(provisional)).toEqual({ text: '', plan: 'false' })
+  expect(readWorkspaceDraft(otherChat).text).toBe('Draft in the newly opened conversation')
+
+  for (const id of [first, second]) {
+    clearPendingWorkspaceDrafts()
+    vi.stubGlobal('sessionStorage', storage())
+    restoreAccountDrafts(id, undefined, scope)
+    expect(readWorkspaceDraft(chat).text).toBeNull()
+    expect(readWorkspaceDraft(slug).text).toBeNull()
+    expect(readWorkspaceDraft(provisional).text).toBe(origin === provisional ? null : 'Draft before creating a conversation')
+    expect(readWorkspaceDraft(otherChat).text).toBe('Unrelated conversation')
+  }
+
+  clearPendingWorkspaceDrafts()
+  vi.stubGlobal('sessionStorage', storage())
+  restoreAccountDrafts(future, undefined, scope)
+  expect(readWorkspaceDraft(chat).text).toBe('Draft under the UUID')
+})
+
+it.each([false, true])('links a departing workspace to its Account snapshot before browser Back: quota full %s', (full) => {
+  vi.stubGlobal('sessionStorage', storage(full))
+  saveWorkspaceDraft(chat, 'Draft before visiting Account', 'false', { scope })
+  const id = stashAccountDrafts(scope.accountId, scope.installationId, { linkToWorkspace: true })
+  expect(id).toBeDefined()
+
+  // Browser Back returns without passing the Account snapshot ID to restore.
+  const workingId = activeWorkingDraftId()
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, workingId, scope)
+  expect(readWorkspaceDraft(chat).text).toBe('Draft before visiting Account')
+  saveWorkspaceDraft(chat, '', 'false', { scope })
+
+  clearPendingWorkspaceDrafts()
+  vi.stubGlobal('sessionStorage', storage())
+  restoreAccountDrafts(id, undefined, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: null, plan: null })
+})
+
+it.each(['', '  '])('scrubs text from the Account link and keeps Plan after a clear %j', (clear) => {
+  saveWorkspaceDraft(slug, 'Plan before opening Account', 'true', { scope })
+  const id = stashAccountDrafts(scope.accountId, scope.installationId)
+  restoreAccountDrafts(id, undefined, scope)
+  reconcileConversationDraft(slug, chat, scope)
+  saveWorkspaceDraft(chat, clear, 'true', { scope })
+
+  clearPendingWorkspaceDrafts()
+  vi.stubGlobal('sessionStorage', storage())
+  restoreAccountDrafts(id, undefined, scope)
+  reconcileConversationDraft(slug, chat, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: '', plan: 'true' })
 })
 
 it('never restores a quota-limited Account snapshot after explicitly clearing text and Plan', () => {

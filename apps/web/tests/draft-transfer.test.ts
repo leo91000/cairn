@@ -105,3 +105,69 @@ it.each([null, 'false'])('keeps a newer ordinary draft with its own Plan choice 
   expect(sessionStorage.getItem(draftKey)).toBe('A newer ordinary draft')
   expect(sessionStorage.getItem(`${draftKey}:plan`)).toBe(plan)
 })
+
+it.each(['saved', 'rejected', 'signed-out'])('transfers unprefixed central drafts only with the current account and cleans up after acknowledgment: %s', async (outcome) => {
+  const listeners = new EventTarget()
+  const frame = {
+    contentWindow: { postMessage: vi.fn() },
+    remove: vi.fn(),
+  }
+  const begin = vi.fn()
+  vi.stubGlobal('window', {
+    location: new URL(`${origin}/installations/installation-id/chats`),
+    addEventListener: listeners.addEventListener.bind(listeners),
+    removeEventListener: listeners.removeEventListener.bind(listeners),
+  })
+  vi.stubGlobal('document', { ...document, createElement: () => frame, body: { append: begin } })
+  const transfer = await import('../src/draft-transfer')
+  const legacy = 'cairn-chat-draft:installation-id:'
+  const newDraft = `${legacy}new:agent-id:`
+  const otherInstallation = 'cairn-chat-draft:other-installation:new:agent-id:'
+  const scopedNewDraft = 'cairn-chat-draft:account:account-id:-:installation-id:new:agent-id:'
+  sessionStorage.setItem(newDraft, 'Legacy new-chat text')
+  sessionStorage.setItem(`${newDraft}:plan`, 'true')
+  sessionStorage.setItem(`${legacy}chat-id`, 'Legacy text for an existing chat')
+  sessionStorage.setItem(`${legacy}chat-id:plan`, 'true')
+  sessionStorage.setItem(otherInstallation, 'Unrelated installation draft')
+  sessionStorage.setItem(draftKey, 'Existing scoped text')
+  if (outcome === 'signed-out')
+    localStorage.setItem('cairn-draft-generation:account-id', '123')
+
+  const pending = transfer.transferInstallationDrafts('installation-id', new URL(child).hostname.split('.')[0]!, 'account-id')
+  if (outcome === 'signed-out') {
+    await expect(pending).resolves.toBeUndefined()
+    expect(begin).not.toHaveBeenCalled()
+    return
+  }
+
+  function deliver(data: object) {
+    const event = new Event('message')
+    Object.assign(event, { data, origin: child, source: frame.contentWindow })
+    listeners.dispatchEvent(event)
+  }
+
+  expect(begin).toHaveBeenCalledWith(frame)
+  deliver({ kind: 'cairn-drafts-ready' })
+  const [message, target] = frame.contentWindow.postMessage.mock.calls[0]!
+  expect(target).toBe(child)
+  expect(message.drafts).toEqual({
+    [draftKey]: 'Existing scoped text',
+    [scopedNewDraft]: 'Legacy new-chat text',
+    [`${scopedNewDraft}:plan`]: 'true',
+  })
+  expect(sessionStorage.getItem(newDraft)).toBe('Legacy new-chat text')
+  deliver({ kind: 'cairn-drafts-saved', transferId: message.transferId, ok: outcome === 'saved' })
+
+  if (outcome === 'saved') {
+    await expect(pending).resolves.toBe(message.transferId)
+    for (const key of [newDraft, `${newDraft}:plan`, `${legacy}chat-id`, `${legacy}chat-id:plan`])
+      expect(sessionStorage.getItem(key)).toBeNull()
+  }
+  else {
+    await expect(pending).rejects.toThrow('They remain saved here')
+    expect(sessionStorage.getItem(newDraft)).toBe('Legacy new-chat text')
+    expect(sessionStorage.getItem(`${newDraft}:plan`)).toBe('true')
+  }
+
+  expect(sessionStorage.getItem(otherInstallation)).toBe('Unrelated installation draft')
+})

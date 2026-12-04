@@ -121,6 +121,10 @@ export function workspaceDraftKey(scope: DraftScope, chatId: string | undefined,
   return workspaceDraftPrefix(scope) + (chatId ? encodeURIComponent(chatId) : `new:${encodeURIComponent(agentId)}:${encodeURIComponent(projectId)}`)
 }
 
+export function legacyWorkspaceDraftPrefix(installationId: string) {
+  return `${draftPrefix}${installationId}:`
+}
+
 function storageKeys(storage: Storage) {
   return Array.from({ length: storage.length }, (_, index) => storage.key(index)!).filter(Boolean)
 }
@@ -299,7 +303,7 @@ function readDraftRecord(key: string, entries = workingEntries()) {
   if (kind !== 'account' || !account || !installation || !target.length)
     return saved
 
-  const legacyKey = draftPrefix + [installation, ...target.map(decodeURIComponent)].join(':')
+  const legacyKey = legacyWorkspaceDraftPrefix(decodeURIComponent(installation)) + target.map(decodeURIComponent).join(':')
   if (legacyDraftsRevoked()) {
     forgetSessionDraft(legacyKey)
     return saved
@@ -409,11 +413,59 @@ export function saveWorkspaceDraft(
     snapshots: mergeSnapshotEntries(current.snapshots, previous?.snapshots),
   }
   if (!previousKey && (sent || !hasDraftContent(draft))) {
-    invalidateSnapshotEntries(scope, draft.snapshots)
+    updateSnapshotEntries(scope, draft.snapshots)
     draft.snapshots = undefined
+  }
+  else if (!previousKey && text?.trim() === '' && plan === 'true') {
+    updateSnapshotEntries(scope, draft.snapshots, snapshot => ({ ...snapshot, text: '', plan: 'true' }))
   }
 
   storeDraft(key, draft, scope, workingEntries(), previousKey)
+}
+
+export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, text: string, chatId: string, slug?: string | null) {
+  const keys = [workspaceDraftKey(scope, chatId, '', '')]
+  if (slug)
+    keys.push(workspaceDraftKey(scope, slug, '', ''))
+
+  const submitted = new Map(keys.map(key => [key, readDraftRecord(key).text]))
+  if (originKey)
+    submitted.set(originKey, text)
+
+  return () => {
+    if (revokedScope(workspaceDraftStorageScope(scope)))
+      return
+
+    const sentAt = Date.now()
+    const prefix = snapshotPrefix + workspaceDraftStorageScope(scope)
+    try {
+      for (const key of storageKeys(localStorage)) {
+        if (key.startsWith(prefix))
+          updateDraftBatch(key, candidate => submitted.has(candidate), undefined, sentAt)
+      }
+    }
+    catch {}
+
+    const deleted = deletedConversations()
+    for (const [key, original] of submitted) {
+      if (deleted.some(conversation => conversationDraftMatches(key, conversation)))
+        continue
+
+      const current = readDraftRecord(key)
+      if ((!hasDraftContent(current) && key !== originKey) || (current.text ?? '') !== (original ?? ''))
+        continue
+
+      updateSnapshotEntries(scope, current.snapshots, undefined, sentAt)
+      // This consumes the saved revision. A newer edit under another alias
+      // still needs to win when the route resolves to the conversation UUID.
+      storeDraft(key, {
+        text: '',
+        plan: current.plan,
+        updatedAt: current.updatedAt ?? 0,
+        sent: true,
+      }, scope, workingEntries())
+    }
+  }
 }
 
 function storeDraft(key: string, draft: WorkspaceDraft, scope: DraftScope, entries: Map<string, WorkspaceDraft>, previousKey?: string) {
@@ -471,7 +523,7 @@ function sessionDraftKeys() {
   catch { return [] }
 }
 
-export function stashAccountDrafts(accountId: string, installationId: string) {
+export function stashAccountDrafts(accountId: string, installationId: string, { linkToWorkspace = false } = {}) {
   const scope = { accountId, installationId }
   const prefix = workspaceDraftPrefix(scope)
   try {
@@ -490,6 +542,9 @@ export function stashAccountDrafts(accountId: string, installationId: string) {
       pruneDraftBatches()
       const id = crypto.randomUUID()
       writeBatch(batchKey(snapshotPrefix, scope, id), entries)
+      if (linkToWorkspace)
+        restoreAccountDrafts(id, activeWorkingDraftId(), scope)
+
       return id
     }
   }
@@ -551,7 +606,7 @@ function legacySessionDraft(key: string) {
   return !scope.startsWith('account:') && !scope.startsWith('local:')
 }
 
-function legacyDraftsRevoked() {
+export function legacyDraftsRevoked() {
   if (logoutCookies().some(cookie => cookie.startsWith(logoutCookiePrefix)))
     return true
   try {
@@ -590,24 +645,41 @@ function deletedConversations(prune = false) {
   return tombstones.map(({ draft }) => draft)
 }
 
-function filterDraftBatch(key: string, matches: (key: string) => boolean) {
+function updateDraftBatch(
+  key: string,
+  matches: (key: string) => boolean,
+  replace?: (draft: WorkspaceDraft) => WorkspaceDraft,
+  through = Infinity,
+) {
   const batch = readBatch(key)
-  if (!batch)
+  if (!batch || batch.expiresAt - lifetime > through)
     return
 
-  const entries = batch.entries.filter(entry => Array.isArray(entry) && !matches(entry[0]))
+  let changed = false
+  const entries = batch.entries.flatMap((entry) => {
+    if (!Array.isArray(entry) || !matches(entry[0]))
+      return [entry]
+
+    changed = true
+    return replace ? [[entry[0], replace(entry[1])]] : []
+  })
   if (entries.length === 0)
     localStorage.removeItem(key)
-  else if (entries.length !== batch.entries.length)
+  else if (changed)
     localStorage.setItem(key, JSON.stringify({ ...batch, entries }))
 }
 
-function invalidateSnapshotEntries(scope: DraftScope, entries: SnapshotEntry[] | undefined) {
+function updateSnapshotEntries(
+  scope: DraftScope,
+  entries: SnapshotEntry[] | undefined,
+  replace?: (draft: WorkspaceDraft) => WorkspaceDraft,
+  through?: number,
+) {
   const prefix = workspaceDraftPrefix(scope)
   for (const { id, key } of entries ?? []) {
     if (validAccountDraftReturn(id) && key.startsWith(prefix)) {
       try {
-        filterDraftBatch(batchKey(snapshotPrefix, scope, id), candidate => candidate === key)
+        updateDraftBatch(batchKey(snapshotPrefix, scope, id), candidate => candidate === key, replace, through)
       }
       catch {}
     }
@@ -618,7 +690,7 @@ function removeDraftBatchEntries(matches: (key: string) => boolean) {
   try {
     for (const key of storageKeys(localStorage)) {
       if (isDraftBatchKey(key))
-        filterDraftBatch(key, matches)
+        updateDraftBatch(key, matches)
     }
   }
   catch {}

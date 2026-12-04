@@ -19,7 +19,13 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
-import { openSettings, sidebar, signOutFromMenu } from './navigation'
+import {
+  filList,
+  openSettings,
+  showWholeFil,
+  sidebar,
+  signOutFromMenu,
+} from './navigation'
 
 for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-quota', 'newer-draft'] as const) {
   const provisional = scenario.startsWith('provisional-')
@@ -1056,6 +1062,127 @@ isolatedWorkspaceTest('a path-based Account history entry cannot restore an expl
   await signIn(page)
   await expectClearedDraftStaysCleared(page, workspaceUrl)
 })
+
+isolatedWorkspaceTest('a successful Send clears its Account snapshot after switching conversations', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const first = await workspace.api('/api/chats', 'POST', {})
+  const second = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${second.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'Open the second conversation' })
+  await expect.poll(() => workspace.service.chats.detail(second.id).run?.status).toBe('succeeded')
+  const firstPath = workspacePath(`/chats/${first.slug}`)
+  const secondPath = workspacePath(`/chats/${second.slug}`)
+  const text = 'Send from the first conversation'
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await page.goto(firstPath)
+  await signIn(page)
+  await composer.fill(text)
+  await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+  const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+  await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
+  const returnUrl = new URL((await back.getAttribute('href'))!, page.url()).href
+  await back.click()
+  await expect(composer).toHaveValue(text)
+
+  await showWholeFil(page)
+  const secondRow = filList(page).locator(`[data-fil-key="chat:${second.id}"]`)
+  await expect(secondRow).toBeVisible()
+
+  const messagePath = `/api/chats/${first.id}/messages`
+  const accepted = Promise.withResolvers<boolean>()
+  const release = Promise.withResolvers<void>()
+  await page.route(`**${messagePath}`, async (route) => {
+    const response = await route.fetch()
+    accepted.resolve(response.ok())
+    await release.promise
+    await route.fulfill({ response })
+  }, { times: 1 })
+
+  try {
+    const response = page.waitForResponse(response => response.url().endsWith(messagePath) && response.request().method() === 'POST')
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    expect(await accepted.promise).toBe(true)
+    await secondRow.click()
+    await expect(page).toHaveURL(secondPath)
+    await expect(composer).toHaveValue('')
+    await composer.fill('Draft in the second conversation')
+    release.resolve()
+    await (await response).finished()
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+    await expect(composer).toHaveValue('Draft in the second conversation')
+
+    const tab = await page.context().newPage()
+    try {
+      await tab.goto(returnUrl)
+      await expect(tab).toHaveURL(firstPath)
+      await expect(tab.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('')
+    }
+    finally {
+      await tab.close()
+    }
+  }
+  finally {
+    release.resolve()
+  }
+})
+
+for (const planFirst of [false, true]) {
+  const title = planFirst
+    ? 'clearing only text keeps Plan on an Account return link opened in a fresh tab'
+    : 'browser Back and Forward cannot restore a cleared path-based Account draft'
+  isolatedWorkspaceTest(title, async ({ page, workspace }) => {
+    const settings = await workspace.api('/api/settings/chat-plan')
+    await workspace.api('/api/settings/chat-plan', 'PUT', { ...settings, enabled: true })
+    const path = workspacePath('/chats')
+    await page.goto(path)
+    await signIn(page)
+
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    const plan = page.getByRole('button', { name: 'Plan first', exact: true })
+    const text = 'This Account draft will be cleared'
+    await composer.fill(text)
+    if (planFirst)
+      await plan.click()
+
+    const profile = page.getByRole('heading', { name: 'Profile', exact: true })
+    const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+    await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+    await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+    await expect(profile).toBeVisible()
+    await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
+    const returnUrl = new URL((await back.getAttribute('href'))!, page.url()).href
+
+    if (planFirst)
+      await back.click()
+    else
+      await page.goBack()
+
+    await expect(page).toHaveURL(path)
+    await expect(composer).toHaveValue(text)
+    await composer.fill('')
+    await expect(plan).toHaveAttribute('aria-pressed', String(planFirst))
+
+    if (!planFirst) {
+      await page.goForward()
+      await expect(profile).toBeVisible()
+    }
+
+    const tab = planFirst ? await page.context().newPage() : await openAccountReturnInNewTab(page)
+    try {
+      if (planFirst)
+        await tab.goto(returnUrl)
+
+      await expect(tab).toHaveURL(path)
+      await expect(tab.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('')
+      await expect(tab.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', String(planFirst))
+    }
+    finally {
+      await tab.close()
+    }
+  })
+}
 
 isolatedWorkspaceTest('upgrading restores merge-base text and Plan and sign-out scrubs every legacy draft', async ({ page, workspace }) => {
   const settings = await workspace.api('/api/settings/chat-plan')
