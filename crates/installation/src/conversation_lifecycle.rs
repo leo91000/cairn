@@ -336,17 +336,22 @@ impl Service {
         authorize: crate::authorization::Authorization,
     ) -> Result<Value> {
         authorize.recheck().await?;
-        let policy: Retention = serde_json::from_value(input)
-            .map_err(|_| Error::bad("Choose a whole number of days from 0 to 36500."))?;
-        if policy.inactivity_days > 36500 {
-            return Err(Error::bad("Choose a whole number of days from 0 to 36500."));
-        }
+        let input: cairn_contracts::SetConversationRetentionInput = serde_json::from_value(input)
+            .map_err(|_| {
+            Error::bad("Specify whole numbers for inactivity days and reserved starts.")
+        })?;
+        input.validate().map_err(Error::bad)?;
         let result = self
             .store
             .transaction(move |db| {
-                let value = serde_json::to_value(&policy)?;
                 authorize.authorize(db)?;
+                let mut policy = retention(db)?;
+                policy.inactivity_days = input.inactivity_days;
+                if let Some(starts) = input.native_start_reserve {
+                    policy.native_start_reserve = Some(starts);
+                }
                 db.save_conversation_retention(&policy)?;
+                let value = serde_json::to_value(&policy)?;
                 db.audit("conversation.retention.updated", &value)?;
                 Ok(value)
             })
@@ -573,6 +578,10 @@ fn expire_inactive(db: &Db<'_>, id: &str) -> Result<bool> {
 
 impl Service {
     pub async fn cleanup_conversations(&self) -> Result<()> {
+        self.cleanup_conversation_pass(false).await
+    }
+
+    pub(crate) async fn cleanup_conversation_pass(&self, reserve_first: bool) -> Result<()> {
         let _process_lock = match storage_lock(&self.config.data_dir) {
             Ok(lock) => lock,
             Err(error) if error.is_conflict() => return Ok(()),
@@ -581,21 +590,29 @@ impl Service {
         let Ok(_guard) = self.conversation_storage_lock.try_lock() else {
             return Ok(());
         };
-        let mut chats = self
+        let (mut chats, reserve_enabled) = self
             .store
             .read(|db| {
-                let cutoff = cutoff(&retention(db)?);
+                let policy = retention(db)?;
+                let cutoff = cutoff(&policy);
+                let reserve =
+                    cutoff.is_some() && policy.native_start_reserve.unwrap_or_default() > 0;
                 let mut due = Vec::new();
                 for chat in db.conversations()? {
                     if purge_due(&chat) || expiration_due(db, &chat, cutoff)? {
                         due.push(chat);
                     }
                 }
-                Ok(due)
+                Ok((due, reserve))
             })
             .await?;
         chats.sort_by_key(|chat| chat.retry_after.unwrap_or(0));
-        let mut expired = false;
+        if reserve_enabled
+            && reserve_first
+            && crate::nodes::placement::headroom::maintain(self).await?
+        {
+            return Ok(());
+        }
         for chat in &chats {
             // Preparation can create run files before execution is registered as active.
             let preparation = self
@@ -625,8 +642,8 @@ impl Service {
             let chat = match claim {
                 (Some(chat), _) => chat,
                 (None, true) => {
-                    expired = true;
-                    break;
+                    self.worker.notify_retirement();
+                    return Ok(());
                 }
                 (None, false) => continue,
             };
@@ -637,10 +654,10 @@ impl Service {
                 self.worker.notify();
             }
             // One deletion per pass bounds cleanup load, including backlog.
-            break;
+            return Ok(());
         }
-        if expired {
-            self.worker.notify_retirement();
+        if reserve_enabled && !reserve_first {
+            crate::nodes::placement::headroom::maintain(self).await?;
         }
         Ok(())
     }

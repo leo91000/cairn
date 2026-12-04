@@ -189,7 +189,19 @@ async fn disk_on(
         // One fence covers the disk and all captured attempts. A report
         // between controller requests could still include a partial unlink.
         if !batch.last {
-            return Ok(());
+            let (run, node, retirement) = (run.to_owned(), node.to_owned(), batch.id.to_owned());
+            return s
+                .store
+                .transaction(move |db| {
+                    crate::environment_expiration::set_background_deletion_in_flight(
+                        db,
+                        &run,
+                        &node,
+                        Some(&retirement),
+                        false,
+                    )
+                })
+                .await;
         }
     }
     if tracked_purge && value["deleted"] != true {
@@ -1044,7 +1056,10 @@ mod retirement_tests {
     #[tokio::test]
     async fn interrupted_native_retirement_keeps_capacity_fenced_through_the_last_batch() {
         use crate::{
-            environment_expiration::{observe_pressure_release, usable_capacity_sample},
+            environment_expiration::{
+                BackgroundDeletion, background_disk_deletion, observe_pressure_release,
+                usable_capacity_sample,
+            },
             node_fixture::DbNodeFixture,
             nodes::disk_capacity::PoolStamp,
         };
@@ -1111,10 +1126,17 @@ mod retirement_tests {
         config.runner_url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let service = Service::new(config).await.unwrap();
+        let background = json!({
+            "id": retirement, "runId": run, "nodes": [node],
+            "background": true, "expiredAt": crate::config::now(),
+        });
         service
             .store
             .write(move |db| {
-                db.put_node_fixture(&json!({ "id": node, "capabilities": { "backend": "native" } }))
+                db.put_node_fixture(
+                    &json!({ "id": node, "capabilities": { "backend": "native" } }),
+                )?;
+                db.put("environment-retirements", &background)
             })
             .await
             .unwrap();
@@ -1148,8 +1170,17 @@ mod retirement_tests {
             result = tokio::time::timeout(std::time::Duration::from_secs(5), between_batches.notified()) => result.unwrap(),
         }
         let usable_between_batches = sample_is_usable(4).await.unwrap();
+        let availability = service
+            .store
+            .read(move |db| background_disk_deletion(db, node))
+            .await
+            .unwrap();
         continue_retirement.notify_one();
         pending.await.unwrap();
+        assert!(matches!(
+            availability,
+            Some(BackgroundDeletion::Unacknowledged)
+        ));
         assert!(
             !usable_between_batches,
             "A partial retirement was credited between batches"

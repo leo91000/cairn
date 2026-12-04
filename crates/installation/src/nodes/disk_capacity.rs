@@ -136,6 +136,29 @@ pub(crate) struct StagingCapacity {
 }
 
 impl StagingCapacity {
+    pub(super) fn shortfall(self, bytes: u64, pending: u64) -> u64 {
+        let deficit = match self.headroom_deficit_bytes {
+            Some(bytes) => bytes,
+            // A zero headroom report without a deficit cannot bound reclamation.
+            None if self.headroom_bytes == 0 => return u64::MAX,
+            None => 0,
+        };
+        bytes
+            .saturating_add(pending)
+            .saturating_add(deficit)
+            .saturating_sub(self.headroom_bytes)
+    }
+
+    pub(super) fn proven_staging_shortfall(self, bytes: u64, raw_work_pool_free: u64) -> u64 {
+        self.operating_reserve_bytes
+            .filter(|_| self.shares_pool)
+            .map_or(0, |reserve| {
+                reserve
+                    .saturating_add(bytes)
+                    .saturating_sub(raw_work_pool_free)
+            })
+    }
+
     fn uses_current_policy(&self, db: &Db<'_>, node: &str) -> Result<bool> {
         Ok(db
             .node_storage_configuration(node)?
@@ -299,6 +322,7 @@ const ALLOWANCE_RELEASES: &str = "native-capacity-allowance-releases";
 const INITIAL_CAPACITY_REPORTS: &str = "native-capacity-negotiations";
 const RETIREMENT_BASELINES: &str = "native-capacity-retirement-baselines";
 const PRESSURE_MEASUREMENTS: &str = "native-capacity-measurements";
+const HEADROOM_MEASUREMENTS: &str = "native-headroom-measurements";
 const STAGE_RESERVATIONS: &str = "native-stage-reservations";
 const MEASUREMENT_WAIT_MS: i64 = 60_000;
 pub(crate) const MEASUREMENT_ADMISSION: &str = "nativeReclamationMeasurement";
@@ -549,6 +573,7 @@ pub(super) enum Model {
         unowned: u64,
         outside: u64,
         usable: u64,
+        observed_free_bytes: Option<u64>,
     },
     VerifiedPressure {
         preparations: PreparationCharges,
@@ -605,11 +630,13 @@ impl Model {
                 unowned,
                 outside,
                 usable,
+                observed_free_bytes,
             } => Self::Partitioned {
                 preparations: charge(preparations),
                 unowned,
                 outside,
                 usable,
+                observed_free_bytes,
             },
             Self::VerifiedPressure {
                 preparations,
@@ -653,6 +680,29 @@ impl Model {
         })
     }
 
+    /// Honor active allowances when the controller measured distinct ownership.
+    /// A physical-only floor is safer when that attribution is missing.
+    pub(super) fn reserve_pressure_floor(self, free_bytes: u64, reflink_verified: bool) -> Self {
+        match self {
+            Self::Partitioned {
+                unowned,
+                outside,
+                usable,
+                ..
+            } => Self::Partitioned {
+                preparations: PreparationCharges::default(),
+                unowned,
+                outside,
+                usable,
+                observed_free_bytes: Some(free_bytes),
+            },
+            _ if reflink_verified => self
+                .reflink_pressure_floor(free_bytes)
+                .unwrap_or_else(|| Self::pressure_floor(free_bytes)),
+            _ => Self::pressure_floor(free_bytes),
+        }
+    }
+
     fn with_distinct_usage(
         self,
         basis: Option<&ExclusivePoolUsage>,
@@ -677,6 +727,7 @@ impl Model {
             unowned: basis.unowned_pool_bytes,
             outside: basis.outside_pool_bytes,
             usable: basis.usable_pool_bytes,
+            observed_free_bytes: None,
         }
     }
 
@@ -926,13 +977,28 @@ fn measurement_key(node: &str) -> String {
     format!("{PRESSURE_MEASUREMENTS}:{node}")
 }
 
+pub(super) fn request_headroom_measurement(db: &Db<'_>, node: &str, runs: &[String]) -> Result<()> {
+    let id = format!("{HEADROOM_MEASUREMENTS}:{node}");
+    if let Some(record) = db.get(HEADROOM_MEASUREMENTS, &id)?
+        && now().saturating_sub(record["requestedAt"].as_i64().unwrap_or(0))
+            < MEASUREMENT_WAIT_MS / 2
+        && record["runs"] == json!(runs)
+    {
+        return Ok(());
+    }
+    db.put(
+        HEADROOM_MEASUREMENTS,
+        &json!({
+            "id": id,
+            "requestedAt": now(),
+            "runs": runs,
+        }),
+    )?;
+    Ok(())
+}
+
 pub(super) fn request_extended_report(db: &Db<'_>, node: &str) -> Result<Value> {
-    disk_growth_reply(
-        db,
-        &measurement_key(node),
-        crate::task_storage::limit_mib(db)?,
-        &[],
-    )
+    disk_growth_reply(db, node, crate::task_storage::limit_mib(db)?, &[])
 }
 
 /// Keep a requested scan running after the admission wait expires. Its result
@@ -1124,6 +1190,28 @@ pub(super) fn pressure_sample(
     load_pressure_sample(db, text(node, "id"), observation, value)
 }
 
+pub(crate) fn native_starts_pending(db: &Db<'_>, node: &str) -> Result<bool> {
+    let active = db
+        .attempts()?
+        .into_iter()
+        .filter(|attempt| attempt.node_id == node && super::is_active_attempt(attempt))
+        .collect::<Vec<_>>();
+    if active.is_empty() {
+        return Ok(false);
+    }
+
+    let record = db.node_boundary(node)?.unwrap_or_default();
+    let pressure = observation(&record)
+        .map(|sample| pressure_sample(db, &record, &sample))
+        .transpose()?
+        .flatten();
+    Ok(active.iter().any(|attempt| {
+        pressure
+            .as_ref()
+            .is_none_or(|pressure| !pressure.prepared_work_attempts.contains(&attempt.id))
+    }))
+}
+
 fn load_pressure_sample(
     db: &Db<'_>,
     node: &str,
@@ -1296,7 +1384,9 @@ fn usable_for_admission(
     Ok(usable_capacity_sample(db, node, stamp, captured_at)?
         && match pressure_reclaim_state(db, node, stamp, captured_at)? {
             ReclaimState::Available => true,
-            ReclaimState::Waiting(before) | ReclaimState::Failed(before) => before.same_observation,
+            ReclaimState::Waiting(before) | ReclaimState::Failed(before) => {
+                before.is_background() || before.same_observation
+            }
         })
 }
 
@@ -1587,6 +1677,7 @@ fn shortfall(
         unowned,
         outside,
         usable,
+        observed_free_bytes,
     } = model
     {
         let staging = preparations.pool.saturating_add(preparations.pending_pool);
@@ -1598,7 +1689,7 @@ fn shortfall(
             .saturating_add(preparations.pending_other)
             .saturating_sub(limit)
             .max(work.saturating_sub(usable))
-            .max(incoming.saturating_sub(sample.free_bytes));
+            .max(incoming.saturating_sub(observed_free_bytes.unwrap_or(sample.free_bytes)));
     }
     let (used, physical) = match model {
         Model::Legacy => (
@@ -1861,16 +1952,16 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             },
         }));
     }
-    disk_growth_reply(db, &measurement, task_limit_mib, &grants)
+    disk_growth_reply(db, text(node, "id"), task_limit_mib, &grants)
 }
 
 fn disk_growth_reply(
     db: &Db<'_>,
-    measurement: &str,
+    node: &str,
     task_limit_mib: u64,
     grants: &[Value],
 ) -> Result<Value> {
-    let requested = db.get(PRESSURE_MEASUREMENTS, measurement)?;
+    let requested = db.get(PRESSURE_MEASUREMENTS, &measurement_key(node))?;
     let legacy_scan = requested
         .as_ref()
         .is_some_and(|record| !record["requests"].is_object());
@@ -1892,12 +1983,29 @@ fn disk_growth_reply(
             .then_with(|| a.0.cmp(&b.0))
     });
     let mut seen = HashSet::new();
-    let runs: Vec<_> = requests
+    let mut runs: Vec<_> = requests
         .iter()
         .flat_map(|(_, request)| request.runs.iter().map(String::as_str))
         .filter(|run| seen.insert(*run))
         .take(4096)
         .collect();
+    let headroom = if runs.is_empty() && !legacy_scan {
+        db.get(
+            HEADROOM_MEASUREMENTS,
+            &format!("{HEADROOM_MEASUREMENTS}:{node}"),
+        )?
+        .filter(|record| {
+            at.saturating_sub(record["requestedAt"].as_i64().unwrap_or(0)) < MEASUREMENT_WAIT_MS
+        })
+    } else {
+        None
+    };
+    if let Some(hint) = headroom
+        .as_ref()
+        .and_then(|record| record["runs"].as_array())
+    {
+        runs.extend(hint.iter().filter_map(Value::as_str).take(4096));
+    }
     Ok(json!({
         "protocol": 1,
         "nativePoolActiveAllowancesOnly": true,
@@ -1930,6 +2038,45 @@ fn persist_grant(
 mod tests {
     use super::*;
     use crate::common::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn background_measurement_hints_yield_to_admission_and_survive_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let node = "node";
+                db.add_run_fixture(
+                    &json!({ "id": "queued", "taskId": crate::config::id(), "status": "queued" }),
+                    None,
+                )?;
+                request_headroom_measurement(db, node, &["background".into()])?;
+                assert_eq!(
+                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    json!(["background"])
+                );
+                assert!(wait_for_measurement(
+                    db,
+                    node,
+                    "queued",
+                    false,
+                    &["admission"],
+                    1
+                )?);
+                assert_eq!(
+                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    json!(["admission"])
+                );
+                db.remove(PRESSURE_MEASUREMENTS, &measurement_key(node))?;
+                assert_eq!(
+                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    json!(["background"])
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn measurement_deadlines_follow_admissions_and_hints_follow_nodes() {

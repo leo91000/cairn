@@ -309,6 +309,7 @@ fn main() {
     export::<ChatShare>(root, &mut generator, Contract::Deserialize);
     export::<SetChatShareInput>(root, &mut generator, Contract::Deserialize);
     export::<ConversationRetention>(root, &mut generator, Contract::Deserialize);
+    export::<SetConversationRetentionInput>(root, &mut generator, Contract::Deserialize);
     export::<GetConversationRetentionInput>(root, &mut generator, Contract::Deserialize);
     export::<ChatExecution>(root, &mut generator, Contract::Deserialize);
     export::<CodingAgentOptions>(root, &mut generator, Contract::Deserialize);
@@ -386,7 +387,7 @@ fn main() {
             },
             {
                 "name": "setConversationRetention",
-                "input": "ConversationRetention",
+                "input": "SetConversationRetentionInput",
                 "output": "ConversationRetention",
                 "method": "PUT",
                 "path": "/settings/conversations"

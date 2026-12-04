@@ -1,4 +1,6 @@
 //! Atomic admission, durable attempt ownership and native capacity checks.
+pub(crate) mod headroom;
+
 use super::{LOCAL_NODE_ID, Resources, disk_capacity::Model as DiskModel, is_active_attempt};
 use crate::{
     config::now,
@@ -27,12 +29,38 @@ const PRESSURE_PREPARATION: &str = "nativePressurePreparation";
 
 pub(crate) use super::attempts::{Attempt, AttemptRole};
 
+fn retained_victim_activity(
+    db: &Db<'_>,
+    run: &str,
+    node: &str,
+    sampled_at: i64,
+    attempts: &[&Attempt],
+) -> Result<Option<i64>> {
+    if attempts.is_empty()
+        || attempts.iter().any(|attempt| {
+            is_active_attempt(attempt)
+                || attempt.created_at >= sampled_at
+                || attempt.released_at.is_some_and(|at| at >= sampled_at)
+        })
+    {
+        return Ok(None);
+    }
+
+    crate::conversation_lifecycle::pressure_victim(db, run, node, sampled_at)
+}
+
 pub fn defaults() -> Resources {
     Resources {
         cpu: 2,
         memory_mi_b: 4096,
         disk_mi_b: 32768,
     }
+}
+
+fn native_default_disk_mib(limit: u64, reserve: u64) -> u64 {
+    defaults()
+        .disk_mi_b
+        .min(limit.saturating_sub(reserve + JOURNAL_MIB) / 4 * 4)
 }
 
 fn disk_total(volume: &Value, requested: u64, replacing: bool) -> u64 {
@@ -215,7 +243,7 @@ impl<'a> Request<'a> {
                 .or(self.checkpoint["resources"]["diskMiB"].as_u64())
         };
         let disk = prior.unwrap_or_else(|| {
-            let usable = if node["diskGrowthProtocol"] == 1 {
+            if node["diskGrowthProtocol"] == 1 {
                 let reserve = if active_only {
                     0
                 } else {
@@ -223,11 +251,10 @@ impl<'a> Request<'a> {
                         limits.disk_mi_b.saturating_mul(super::disk_capacity::MIB),
                     ) / super::disk_capacity::MIB
                 };
-                limits.disk_mi_b.saturating_sub(reserve + JOURNAL_MIB) / 4 * 4
+                native_default_disk_mib(limits.disk_mi_b, reserve)
             } else {
-                limits.disk_mi_b
-            };
-            defaults().disk_mi_b.min(usable)
+                defaults().disk_mi_b.min(limits.disk_mi_b)
+            }
         });
         let resources = Resources {
             cpu: limits.cpu.min(32),
@@ -579,7 +606,7 @@ async fn reserve_with_preparation(
                     db,
                     &selected.0,
                     &selected.1,
-                    &current,
+                    Some(&current),
                 )?;
                 if matches!(proof, PreparationProof::Measured(_)) {
                     db.update_run_boundary(
@@ -819,16 +846,29 @@ impl Snapshot {
     /// The best node for `request`, or why none can take it now.
     fn select(&self, db: &Db<'_>, request: &Request, configured: bool) -> Result<Candidate> {
         use super::disk_capacity::{AdmissionCapacity, admission_capacity, observation};
-        use crate::environment_expiration::{ReclaimState, pressure_reclaim_state};
+        use crate::environment_expiration::{
+            BackgroundDeletion, ReclaimState, background_disk_deletion, pressure_reclaim_state,
+        };
 
         let fleet = self.fleet();
         let mut best: Option<Candidate> = None;
         let mut refused = None;
+        let mut provisional: Option<Candidate> = None;
         let mut full = Vec::new();
         for node in &self.nodes {
             if !request.eligible(node, configured)
                 || self.retiring.iter().any(|id| node["id"] == id.as_str())
             {
+                continue;
+            }
+            let background = if crate::native::policy::node_native(node) {
+                background_disk_deletion(db, text(node, "id"))?
+            } else {
+                None
+            };
+            if background == Some(BackgroundDeletion::InFlight) {
+                // The controller refuses new starts during physical retirement.
+                full.push(fleet.describe(request, node)?);
                 continue;
             }
             let Some(AdmissionCapacity {
@@ -847,7 +887,6 @@ impl Snapshot {
             let Some(resources) = request.resources_for(node, model.negotiated()) else {
                 continue;
             };
-            let mut reuse = true;
             let release = sample
                 .as_ref()
                 .map(|sample| {
@@ -859,9 +898,12 @@ impl Snapshot {
                     )
                 })
                 .transpose()?;
-            if let Some(ReclaimState::Waiting(before) | ReclaimState::Failed(before)) = release {
-                reuse = request.run_id() != before.victim;
-            }
+            let reuse = match release {
+                Some(ReclaimState::Waiting(before) | ReclaimState::Failed(before)) => {
+                    request.run_id() != before.victim
+                }
+                _ => true,
+            };
             let Some(headroom) = fleet.fit(request, &admission_node, &resources, model, reuse)?
             else {
                 full.push(fleet.describe(request, node)?);
@@ -935,6 +977,17 @@ impl Snapshot {
                     _ => {}
                 }
             }
+            if background == Some(BackgroundDeletion::Unacknowledged) {
+                // A disconnected controller can still be deleting. Prefer a ready node;
+                // keep conservative capacity usable when this is the only destination.
+                if provisional
+                    .as_ref()
+                    .is_none_or(|best| candidate.beats(best))
+                {
+                    provisional = Some(candidate);
+                }
+                continue;
+            }
             if request.refused_at(node).is_some() {
                 // An authenticated refusal outranks a new estimate of fit.
                 // Keep this node retryable if no alternative can admit.
@@ -946,6 +999,7 @@ impl Snapshot {
             }
         }
         best.or(refused)
+            .or(provisional)
             .ok_or_else(|| Error::unavailable(shortage(&full)))
     }
 }
@@ -1089,18 +1143,7 @@ struct PreparationCapacity {
 
 impl PreparationCapacity {
     fn shortfall(&self) -> u64 {
-        let available = self.storage.headroom_bytes;
-        let deficit = match self.storage.headroom_deficit_bytes {
-            Some(bytes) => bytes,
-            // An old report with zero headroom cannot bound how many bytes
-            // the control filesystem needs before a preparation would fit.
-            None if available == 0 => return u64::MAX,
-            None => 0,
-        };
-        self.bytes
-            .saturating_add(self.pending)
-            .saturating_add(deficit)
-            .saturating_sub(available)
+        self.storage.shortfall(self.bytes, self.pending)
     }
 
     fn charge(&self, model: DiskModel) -> DiskModel {
@@ -1109,13 +1152,7 @@ impl PreparationCapacity {
 
     fn proven_staging_shortfall(&self, raw_work_pool_free: u64) -> u64 {
         self.storage
-            .operating_reserve_bytes
-            .filter(|_| self.storage.shares_pool)
-            .map_or(0, |reserve| {
-                reserve
-                    .saturating_add(self.required_bytes)
-                    .saturating_sub(raw_work_pool_free)
-            })
+            .proven_staging_shortfall(self.required_bytes, raw_work_pool_free)
     }
 }
 
@@ -1200,11 +1237,7 @@ impl Snapshot {
         } else {
             inode_limit
         };
-        let extra_per_entry = super::files::entry_allocation(capacity.allocation_unit)
-            .saturating_sub(super::files::ENTRY_ALLOCATION);
-        let bytes = preparation
-            .staging_bytes
-            .saturating_add(preparation.staging_inodes.saturating_mul(extra_per_entry));
+        let bytes = preparation.staging_bytes_for_allocation(capacity.allocation_unit);
         let (pending, pending_inodes, pending_work_inodes) = pressure.pending_staging();
         let free_inodes = capacity.free_inodes.saturating_sub(pending_inodes);
         let inodes_fit = if capacity.shares_pool {
@@ -1391,7 +1424,7 @@ impl Snapshot {
             {
                 pressure = None;
             }
-            let scheduled = || scheduled_retirement(db, id);
+            let scheduled = scheduled_retirement(db, id)?;
             let preserve_cleanup_wait = ready
                 .is_none_or(|candidate| candidate.node["id"] != node["id"])
                 && !matches!(request.preparation, PreparationProof::Unavailable);
@@ -1404,7 +1437,10 @@ impl Snapshot {
                 ReclaimState::Waiting(before) => {
                     let wait = || Pressure::Waiting(text(node, "name").to_owned());
                     if before.belongs_to(request.run)
-                        || preserve_cleanup_wait && before.holds_fallback()
+                        || preserve_cleanup_wait
+                            && (before.holds_fallback()
+                                || before.is_background()
+                                    && scheduled == ScheduledRetirement::Pending)
                     {
                         return Ok(Some(wait()));
                     }
@@ -1416,9 +1452,15 @@ impl Snapshot {
                 ReclaimState::Failed(_) => continue,
                 ReclaimState::Available => {}
             }
+            if scheduled == ScheduledRetirement::Background {
+                if ready.is_none() {
+                    pending.get_or_insert_with(|| Pressure::Waiting(text(node, "name").to_owned()));
+                }
+                continue;
+            }
             let Some((sample, pressure)) = sample.as_ref().zip(pressure.as_ref()) else {
                 if preserve_cleanup_wait
-                    && (scheduled()? == ScheduledRetirement::Pending
+                    && (scheduled == ScheduledRetirement::Pending
                         || ready.is_some() && super::disk_capacity::wait_for_fresh_report(db, id)?)
                 {
                     return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
@@ -1434,7 +1476,7 @@ impl Snapshot {
                 // A raw report collected during deletion cannot justify a new
                 // reclamation. The already-started cleanup still gets its
                 // bounded window if ordinary admission did not fit.
-                if preserve_cleanup_wait && scheduled()? == ScheduledRetirement::Pending {
+                if preserve_cleanup_wait && scheduled == ScheduledRetirement::Pending {
                     return Ok(Some(Pressure::Waiting(text(node, "name").to_owned())));
                 }
                 continue;
@@ -1539,7 +1581,7 @@ impl Snapshot {
                 continue;
             }
             let waiting = || Pressure::Waiting(text(node, "name").to_owned());
-            match (scheduled()?, inspect_source) {
+            match (scheduled, inspect_source) {
                 // Measure the real seed before waiting, since it may still fit
                 // on the original verified budget independently of cleanup.
                 (ScheduledRetirement::Pending, true) => {
@@ -1565,28 +1607,15 @@ impl Snapshot {
                 if *retained == 0 || run == request.run_id() || excluded.contains(run) {
                     continue;
                 }
-                let Some(activity) = crate::conversation_lifecycle::pressure_victim(
-                    db,
-                    run,
-                    id,
-                    sample.captured_at,
-                )?
-                else {
-                    continue;
-                };
                 let Some(related) = attempts_by_run.get(run.as_str()) else {
                     continue;
                 };
-                let attempts = || related.iter().copied();
-                if attempts().any(|attempt| {
-                    is_active_attempt(attempt)
-                        || attempt.created_at >= sample.captured_at
-                        || attempt
-                            .released_at
-                            .is_some_and(|at| at >= sample.captured_at)
-                }) {
+                let Some(activity) =
+                    retained_victim_activity(db, run, id, sample.captured_at, related)?
+                else {
                     continue;
-                }
+                };
+                let attempts = || related.iter().copied();
                 let item = (activity, run.clone());
                 let released = |attempt: &super::attempts::Attempt| {
                     attempt.released
@@ -4158,6 +4187,7 @@ mod tests {
                 let policy = db.conversation_retention()?;
                 db.save_conversation_retention(&cairn_contracts::ConversationRetention {
                     inactivity_days: 0,
+                    ..policy.clone()
                 })?;
                 assert!(
                     snapshot
@@ -4229,7 +4259,153 @@ mod tests {
                         ..Default::default()
                     },
                 )?;
-                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, &run)?;
+                db.0.execute_batch("SAVEPOINT background_retirement")?;
+                let original = snapshot.nodes.clone();
+                let mut ample = super::super::disk_capacity::observation(&original[0]).unwrap();
+                let details = super::super::disk_capacity::pressure_sample(db, &original[0], &ample)?.unwrap();
+                ample.free_bytes = 64 * 1024 * MIB;
+                ample.observed_free_bytes = Some(ample.free_bytes);
+                ample.staging = details.staging;
+                ample.stamp = Some(details.stamp);
+                let started = |node: &str| -> Result<_> {
+                    Ok(db.attempts()?.into_iter()
+                        .filter(|attempt| attempt.node_id == node && is_active_attempt(attempt))
+                        .map(|attempt| attempt.id).collect())
+                };
+                ample.prepared_work_attempts = started(&primary)?;
+                let mut refresher = ample.clone();
+                let mut backup_report = ample.clone();
+                backup_report.stamp = Some(serde_json::from_value(json!({"bootId": "backup", "bootMs": 10}))?);
+                backup_report.retained_bytes.clear();
+                backup_report.prepared_work_attempts = started(&fallback)?;
+                publish(&mut snapshot.nodes[0], &mut ample)?;
+                publish(&mut snapshot.nodes[1], &mut backup_report)?;
+                db.put_node_fixture(&snapshot.nodes[0])?;
+                db.put_node_fixture(&snapshot.nodes[1])?;
+                db.put("node-volumes", &json!({
+                    "id": format!("{oldest}:{fallback}"), "runId": oldest,
+                    "nodeId": fallback, "materialized": true, "diskMiB": 32 * 1024,
+                }))?;
+                assert_eq!(snapshot.select(db, &request, true)?.node["id"], primary);
+                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, None)?;
+                let retirement = db.run(&oldest)?.unwrap()["environmentRetirementId"].as_str().unwrap().to_owned();
+
+                refresher.stamp = Some(serde_json::from_value(json!({"bootId": "fixture", "bootMs": 90}))?);
+                publish(&mut snapshot.nodes[0], &mut refresher)?;
+                db.put_node_fixture(&snapshot.nodes[0])?;
+                let alternatives = snapshot.nodes.split_off(1);
+                assert_eq!(
+                    snapshot.select(db, &request, true)?.node["id"], primary,
+                    "the sole node can admit from a fresh report before deletion begins",
+                );
+                snapshot.nodes.extend(alternatives);
+
+                db.0.execute_batch("SAVEPOINT starting_before_delete")?;
+                db.put_attempt_fixture(&json!({
+                    "id": id(), "runId": queued, "nodeId": primary, "createdAt": stamp + 1,
+                    "resources": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 },
+                }))?;
+                let deferred = crate::environment_expiration::begin_disk_deletion(
+                    db, &oldest, &primary, Some(&retirement),
+                ).unwrap_err();
+                assert_eq!(deferred.code.as_deref(), Some("native_start_pending"));
+                db.put_attempt_fixture(&json!({
+                    "id": id(), "runId": queued, "nodeId": fallback, "createdAt": stamp + 1,
+                    "resources": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 },
+                }))?;
+                let deferred = crate::environment_expiration::begin_disk_deletion(
+                    db, &oldest, &fallback, Some(&retirement),
+                ).unwrap_err();
+                assert_eq!(deferred.code.as_deref(), Some("native_start_pending"));
+                db.0.execute_batch("ROLLBACK TO starting_before_delete; RELEASE starting_before_delete")?;
+                crate::environment_expiration::begin_disk_deletion(
+                    db, &oldest, &primary, Some(&retirement),
+                )?;
+                let ready_during_cleanup = snapshot.select(db, &request, true)?;
+                assert_eq!(ready_during_cleanup.node["id"], fallback);
+                assert!(
+                    snapshot.pressure(db, &request, true, Some(&ready_during_cleanup), &HashSet::new())?.is_none(),
+                    "background retirement does not delay a ready fallback"
+                );
+                crate::environment_expiration::set_background_deletion_in_flight(
+                    db, &oldest, &primary, Some(&retirement), false,
+                )?;
+                assert_eq!(
+                    snapshot.select(db, &request, true)?.node["id"], fallback,
+                    "a ready fallback outranks an unacknowledged deletion",
+                );
+                let alternatives = snapshot.nodes.split_off(1);
+                assert_eq!(
+                    snapshot.select(db, &request, true)?.node["id"], primary,
+                    "the only eligible node can admit from the baseline after a failed delete request",
+                );
+                snapshot.nodes.extend(alternatives);
+                crate::environment_expiration::begin_disk_deletion(
+                    db, &oldest, &primary, Some(&retirement),
+                )?;
+                crate::environment_expiration::restore_interrupted_deletion_fences(db)?;
+                assert!(matches!(
+                    crate::environment_expiration::background_disk_deletion(db, &primary)?,
+                    Some(crate::environment_expiration::BackgroundDeletion::Unacknowledged)
+                ));
+                db.0.execute_batch("SAVEPOINT starting_before_retry")?;
+                db.put_attempt_fixture(&json!({
+                    "id": id(), "runId": queued, "nodeId": primary, "createdAt": stamp + 1,
+                    "resources": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 },
+                }))?;
+                let deferred = crate::environment_expiration::begin_disk_deletion(
+                    db, &oldest, &primary, Some(&retirement),
+                ).unwrap_err();
+                assert_eq!(deferred.code.as_deref(), Some("native_start_pending"));
+                db.0.execute_batch("ROLLBACK TO starting_before_retry; RELEASE starting_before_retry")?;
+                crate::environment_expiration::begin_disk_deletion(
+                    db, &oldest, &primary, Some(&retirement),
+                )?;
+                let receipt = serde_json::from_value(json!({"bootId": "fixture", "bootMs": 100}))?;
+                crate::environment_expiration::finish_disk_deletion(
+                    db, &oldest, &primary, Some(&retirement), Some(&receipt),
+                )?;
+                let alternatives = snapshot.nodes.split_off(1);
+                assert_eq!(
+                    snapshot.select(db, &request, true)?.node["id"], primary,
+                    "the sole node can use verified pre-delete headroom after the controller unlocks",
+                );
+                snapshot.nodes.extend(alternatives);
+
+                crate::environment_expiration::begin_disk_deletion(
+                    db, &oldest, &fallback, Some(&retirement),
+                )?;
+                let preferred = snapshot.nodes.remove(0);
+                assert!(
+                    super::super::disk_capacity::admission_capacity(db, &snapshot.nodes[0])?.is_some(),
+                    "the receiver still exposes a conservative pre-delete budget",
+                );
+                assert!(
+                    snapshot.select(db, &request, true).is_err(),
+                    "new starts wait while a second native node physically erases the retired disk",
+                );
+                snapshot.nodes.insert(0, preferred);
+                db.remove("native-capacity-samples", &format!("native-capacity-samples:{fallback}"))?;
+                super::super::disk_capacity::observe_initial_report_support(db, &fallback, true)?;
+                assert!(super::super::disk_capacity::wait_for_fresh_report(db, &fallback)?);
+                let mut prefers_backup = run.clone();
+                prefers_backup["preferredNodeId"] = fallback.clone().into();
+                let prefers_backup = Request::new(&prefers_backup, &snapshot.access, &snapshot.checkpoint);
+                let available = snapshot.select(db, &prefers_backup, true)?;
+                assert_eq!(available.node["id"], primary);
+                assert!(snapshot.pressure(db, &prefers_backup, true, Some(&available), &HashSet::new())?.is_none());
+                db.put("environment-retirements", &json!({
+                    "id": id(), "runId": id(), "nodes": [fallback], "expiredAt": now(),
+                }))?;
+                assert_eq!(
+                    snapshot.pressure(db, &prefers_backup, true, Some(&available), &HashSet::new())?,
+                    Some(Pressure::Waiting(fallback.clone())),
+                    "ordinary pending retirement retains its fallback window",
+                );
+                db.0.execute_batch("ROLLBACK TO background_retirement; RELEASE background_retirement")?;
+                snapshot.nodes = original;
+
+                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, Some(&run))?;
                 assert_eq!(db.run(&oldest)?.unwrap()["pinnedNodeId"], primary);
                 assert_eq!(
                     crate::environment_expiration::retiring_nodes(db, &oldest)?,

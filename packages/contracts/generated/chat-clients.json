@@ -58,7 +58,7 @@
     "path": "/settings/conversations"
   },
   {
-    "input": "ConversationRetention",
+    "input": "SetConversationRetentionInput",
     "method": "PUT",
     "name": "setConversationRetention",
     "output": "ConversationRetention",

@@ -94,6 +94,13 @@ pub(super) struct InitialPreparationBound {
 }
 
 impl InitialPreparationBound {
+    pub(super) fn staging_bytes_for_allocation(self, allocation_unit: u64) -> u64 {
+        let extra_per_entry = super::files::entry_allocation(allocation_unit)
+            .saturating_sub(super::files::ENTRY_ALLOCATION);
+        self.staging_bytes
+            .saturating_add(self.staging_inodes.saturating_mul(extra_per_entry))
+    }
+
     pub(super) fn can_justify_expiration(&self) -> bool {
         !self.requires_archives && self.cache_miss_fits
     }
@@ -214,6 +221,11 @@ fn preparation_bound(
         },
         project: WorkSeed::default(),
     }
+}
+
+/// Fixed startup metadata and work directories before adding project or home contents.
+pub(super) fn empty_preparation_bound() -> InitialPreparationBound {
+    preparation_bound(0, 0, 0, false, false)
 }
 
 pub(super) fn prepared_seed_bound(
