@@ -163,6 +163,7 @@ import { workspaceActionsKey } from '../workspace-actions'
 import {
   migrateWorkspaceDraft,
   readWorkspaceDraft,
+  restoreWorkspaceDraft,
   saveWorkspaceDraft,
   workspaceDraftKey,
 } from '../workspace-drafts'
@@ -692,6 +693,7 @@ const draftScope = { accountId: state.accountId, installationId: state.installat
 let createdChat: Chat | undefined
 let draftKey = ''
 let restoringDraft = false
+let draftEdited = false
 let waitingForDraftAgent = state.usableAgents === null
 
 function persistDraft(key: string, text: string | null, plan: string | null, options?: { previousKey?: string, sent?: boolean }) {
@@ -713,22 +715,21 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
 
     draftKey = workspaceDraftKey(draftScope.installationId, selectedChatId.value, agentId.value, projectId.value)
     if (previousKey) {
-      const id = migrateWorkspaceDraft(previousKey, draftKey, draftScope)
+      const id = migrateWorkspaceDraft(previousKey, draftKey, draftScope, draftEdited)
       if (id)
         rememberAccountDraftReturn(id)
     }
 
-    const saved = readWorkspaceDraft(draftKey)
+    const saved = restoreWorkspaceDraft(draftKey)
     const incomingText = typeof route.query.draft === 'string' ? route.query.draft : undefined
     draft.value = saved.text ?? incomingText ?? ''
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
-    if (saved.accountFallback)
-      persistDraft(draftKey, saved.text, saved.plan)
-    else if (saved.text === null && incomingText)
+    if (!saved.accountFallback && saved.text === null && incomingText)
       persistDraft(draftKey, incomingText, saved.plan)
   }
   finally {
+    draftEdited = false
     restoringDraft = false
   }
 }
@@ -778,8 +779,10 @@ watch(selectedChatId, (id, previous) => {
 })
 watch([draft, planning], () => {
   // Save user changes before a navigation can change the destination key.
-  if (!restoringDraft)
+  if (!restoringDraft && draftKey) {
+    draftEdited = true
     saveDraft()
+  }
 }, { flush: 'sync' })
 watch(agentId, () => {
   if (!projects.value.some(project => project.value === projectId.value))
@@ -832,9 +835,7 @@ function newConversation(text = '') {
     submitting.value = false
   }
 
-  if (chatId.value)
-    saveDraft()
-  else
+  if (!chatId.value && (draft.value || planning.value))
     saveDraft(draftKey, '', false)
   // The composer resets belong to the destination, not the previous draft.
   draftKey = ''
@@ -984,10 +985,14 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
 
     const sentDraft = draft.value === originalDraft
     if (sentDraft) {
-      draft.value = ''
-      // A manual clear keeps the Plan draft. A successful send retires its backup.
-      if (draftKey && planning.value)
-        persistDraft(draftKey, '', 'true', { sent: true })
+      restoringDraft = true
+      try {
+        draft.value = ''
+      }
+      finally { restoringDraft = false }
+
+      if (draftKey)
+        persistDraft(draftKey, '', String(planning.value), { sent: true })
     }
 
     editing.value = null

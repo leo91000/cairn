@@ -281,7 +281,12 @@ it.each(['link', 'history'])('returns a quota-limited draft from installation-on
   vi.resetModules()
   const reloading = await import('../src/beacon-location')
   expect(reloading.captureAccountDraftReturn()).toBe(id)
-  const { readWorkspaceDraft, restoreAccountDrafts, saveWorkspaceDraft: saveRestoredDraft } = await import('../src/workspace-drafts')
+  const {
+    readWorkspaceDraft,
+    restoreAccountDrafts,
+    restoreWorkspaceDraft,
+    saveWorkspaceDraft: editRestoredDraft,
+  } = await import('../src/workspace-drafts')
   restoreAccountDrafts(undefined, 'account', 'installation')
   restoreAccountDrafts(returnedId, 'another-account', 'installation')
   expect(readWorkspaceDraft(key).text).toBeNull()
@@ -289,11 +294,11 @@ it.each(['link', 'history'])('returns a quota-limited draft from installation-on
   vi.spyOn(Date, 'now').mockReturnValue(duringAccountVisit)
   restoreAccountDrafts(returnedId, 'account', 'installation')
   expect(readWorkspaceDraft(key)).toEqual({ text, plan: 'true', accountFallback: true })
-  saveRestoredDraft(key, text, 'true')
+  restoreWorkspaceDraft(key)
   expect(storage.size).toBe(1)
 
   const edited = `${text} tomorrow`
-  saveRestoredDraft(key, edited, 'true')
+  editRestoredDraft(key, edited, 'true')
   vi.resetModules()
   const reload = await import('../src/workspace-drafts')
   expect(reload.readWorkspaceDraft(key).text).toBeNull()
@@ -311,9 +316,11 @@ it.each(['link', 'history'])('returns a quota-limited draft from installation-on
     getItem: (key: string) => session.get(key) ?? null,
     setItem: (key: string, value: string) => session.set(key, value),
   })
-  reload.saveWorkspaceDraft(key, edited, 'true')
-  expect(storage.size).toBe(0)
+  reload.restoreWorkspaceDraft(key)
+  expect(storage.size).toBe(1)
   expect(reload.readWorkspaceDraft(key)).toEqual({ text: edited, plan: 'true' })
+  reload.saveWorkspaceDraft(key, '', 'false')
+  expect(storage.size).toBe(0)
 })
 
 const quotaDraftKey = 'cairn-chat-draft:installation:new:agent:'

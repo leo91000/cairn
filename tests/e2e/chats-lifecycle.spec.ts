@@ -1,5 +1,6 @@
 import type { Route } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
+import { fillSessionStorage } from './account-draft-journey'
 import {
   signIn as authenticateWorkspace,
   closeChatDetails,
@@ -971,6 +972,30 @@ test('conversation deletion is visible, confirmed and permanent on desktop and m
   await expect.poll(() => workspace.service.store.get('chats', chat.id)).toBeUndefined()
   await openConversations()
   await expect(dialog.getByRole('link', { name: /Finalize the October release/ })).toHaveCount(0)
+})
+
+test('permanently deleting a chat removes its quota-limited unsent draft from browser storage', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await expect(composer).toBeEditable()
+  await fillSessionStorage(page)
+
+  const text = 'Private unsent text to delete along with the conversation'
+  const backups = () => page.evaluate(text => Object.keys(localStorage)
+    .filter(key => key.startsWith('cairn-account-drafts:') && localStorage.getItem(key)?.includes(text)), text)
+  await composer.fill(text)
+  expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
+  await expect.poll(backups).toHaveLength(1)
+
+  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
+  await page.getByRole('button', { name: 'Delete now', exact: true }).click()
+  await expect(page).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
+  await expect(composer).toHaveValue('')
+  await expect.poll(() => workspace.service.store.get('chats', chat.id)).toBeUndefined()
+  expect(await backups()).toEqual([])
 })
 
 test('deletion from another client removes the open transcript', async ({ page, workspace }) => {

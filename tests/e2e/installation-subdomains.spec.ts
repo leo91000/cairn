@@ -20,6 +20,10 @@ test('Back to Cairn recovers Plan under quota and clearing only the text keeps P
   await runInstallationSubdomainJourney(page, browser, testInfo, 'plan-draft')
 })
 
+test('Back to Cairn in another tab preserves the original tab’s quota-limited text and Plan', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'second-tab')
+})
+
 test('Back to Cairn recovers the first quota-limited draft after ten more Account visits', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'concurrent-drafts')
 })
@@ -34,7 +38,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'plan-draft' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota',
+  scenario: 'account-access' | 'plan-draft' | 'second-tab' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -238,7 +242,7 @@ async function runInstallationSubdomainJourney(
       return
     }
 
-    if (scenario === 'plan-draft' || scenario === 'provisional-session' || scenario === 'provisional-quota') {
+    if (scenario !== 'account-access') {
       const workspace = `${hostedOrigin}/chats`
       const planToggle = page.getByRole('button', { name: 'Plan first', exact: true })
       const status = await page.evaluate(async ({ id, headers }) => {
@@ -251,7 +255,7 @@ async function runInstallationSubdomainJourney(
         })).status
       }, { id: installation.id, headers: csrf })
       expect(status).toBe(200)
-      if (scenario !== 'plan-draft') {
+      if (scenario === 'provisional-session' || scenario === 'provisional-quota') {
         const agent = fixture.seed.agent({ name: 'Research agent' })
         const email = 'subdomain-draft-member@example.test'
         const apiRoot = `/api/installations/${installation.id}`
@@ -311,6 +315,38 @@ async function runInstallationSubdomainJourney(
           sessionStorage.removeItem(key)
       }, installation.id)
       await fillSessionStorage(page)
+
+      if (scenario === 'second-tab') {
+        const text = 'Plan a rehearsal in the original tab'
+        await composer.fill(text)
+        await planToggle.click()
+        await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
+        expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
+        const id = await openAccountWithDraft(text, workspace)
+        const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+        const returnUrl = await back.evaluate(link => (link as HTMLAnchorElement).href)
+        const tab = await page.context().newPage()
+        try {
+          await tab.goto(workspace)
+          const secondComposer = tab.getByRole('textbox', { name: 'Message', exact: true })
+          const secondPlan = tab.getByRole('button', { name: 'Plan first', exact: true })
+          await expect(secondComposer).toHaveValue('')
+          await expect(secondPlan).toHaveAttribute('aria-pressed', 'false')
+          await tab.goto(returnUrl)
+          await expect(secondComposer).toHaveValue(text)
+          await expect(secondPlan).toHaveAttribute('aria-pressed', 'true')
+          expect(await tab.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(true)
+          expect(await accountDraftBackups(tab)).toEqual([`cairn-account-drafts:${id}`])
+        }
+        finally {
+          await tab.close()
+        }
+
+        await followDraftReturnLink(text, id)
+        await expect(composer).toHaveValue(text)
+        await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
+        return
+      }
 
       await expect(composer).toHaveValue('')
       await planToggle.click()
@@ -464,8 +500,9 @@ async function runInstallationSubdomainJourney(
       await page.evaluate(() => sessionStorage.removeItem('test-quota-padding'))
       await page.reload()
       await expect(composer).toHaveValue(privateDraft)
-      expect(await accountDraftBackups()).toEqual([])
+      expect(await accountDraftBackups()).toEqual([`cairn-account-drafts:${id}`])
       await composer.fill('')
+      expect(await accountDraftBackups()).toEqual([])
       await page.evaluate(() => localStorage.removeItem('test-long-account-visit'))
     })
 

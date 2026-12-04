@@ -22,6 +22,69 @@ export async function fillSessionStorage(page: Page) {
   })
 }
 
+export async function expectNewerProvisionalDraftSurvives(page: Page, workspaceUrl: string, agentName: string) {
+  await useRelayForHttpMocks(page)
+  await page.goto(workspaceUrl)
+  const permissions = '**/api/usable-agents'
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  const plan = page.getByRole('button', { name: 'Plan first', exact: true })
+  const agent = page.getByRole('radio', { name: agentName, exact: true })
+  await expect(agent).toBeChecked()
+  await expect(plan).toHaveAttribute('aria-pressed', 'false')
+
+  for (const returnFromAccount of [false, true]) {
+    if (returnFromAccount)
+      await plan.click()
+    await composer.fill('Older ordinary draft for the authorized agent')
+    await expect(plan).toHaveAttribute('aria-pressed', 'false')
+
+    const hold = Promise.withResolvers<void>()
+    const delay = async (route: Route) => {
+      await hold.promise
+      await route.continue()
+    }
+
+    await page.route(permissions, delay)
+    const requested = page.waitForRequest(permissions)
+    const text = returnFromAccount ? 'New Plan draft before opening Account settings' : 'New Plan draft while access loads'
+    try {
+      await page.reload()
+      await requested
+      await expect(agent).toHaveCount(0)
+      await expect(plan).toBeEnabled()
+      await composer.fill(text)
+      await plan.click()
+
+      if (returnFromAccount) {
+        await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+        await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+        await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+        const response = page.waitForResponse(permissions)
+        hold.resolve()
+        await (await response).finished()
+        await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+      }
+      else {
+        hold.resolve()
+      }
+
+      await expect(page).toHaveURL(workspaceUrl)
+      await expect(agent).toBeChecked()
+      await expect(composer).toHaveValue(text)
+      await expect(plan).toHaveAttribute('aria-pressed', 'true')
+    }
+    finally {
+      hold.resolve()
+      await page.unroute(permissions, delay)
+    }
+
+    await page.reload()
+    await expect(agent).toBeChecked()
+    await expect(composer).toHaveValue(text)
+    await expect(plan).toHaveAttribute('aria-pressed', 'true')
+  }
+}
+
 export async function expectProvisionalDraftSurvivesAccount(page: Page, workspaceUrl: string, installationId: string, agentName: string, quotaFull: boolean) {
   await useRelayForHttpMocks(page)
   const permissions = '**/api/usable-agents'

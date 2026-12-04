@@ -1,5 +1,5 @@
 import { renderedOutlineContrast, renderedPlaceholderContrast, renderedTextContrast } from '../fixtures/text-contrast'
-import { expectProvisionalDraftSurvivesAccount, fillSessionStorage } from './account-draft-journey'
+import { expectNewerProvisionalDraftSurvives, expectProvisionalDraftSurvivesAccount, fillSessionStorage } from './account-draft-journey'
 import {
   expect,
   expectSingleScroll,
@@ -12,11 +12,13 @@ import {
 } from './fixtures'
 import { openSettings, sidebar } from './navigation'
 
-for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-quota'] as const) {
+for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-quota', 'newer-draft'] as const) {
   const provisional = scenario.startsWith('provisional-')
-  const title = provisional
-    ? `path-based Account returns a member's provisional Plan draft (${scenario})`
-    : `path-based Account returns a quota-limited Plan draft for the ${scenario}`
+  let title = `path-based Account returns a quota-limited Plan draft for the ${scenario}`
+  if (provisional)
+    title = `path-based Account returns a member's provisional Plan draft (${scenario})`
+  if (scenario === 'newer-draft')
+    title = 'a newer member Plan draft survives permissions loading and path-based Account return'
   isolatedWorkspaceTest(title, async ({ page, browser, workspace }) => {
     const planSettings = await workspace.api('/api/settings/chat-plan')
     await workspace.api('/api/settings/chat-plan', 'PUT', { ...planSettings, enabled: true })
@@ -54,6 +56,11 @@ for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-q
         await workspace.api(`/api/agents/${agent.id}/accounts/${accountId}`, 'PUT', { agentId: agent.id, accountId })
         const usable = await tab.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/usable-agents`)
         expect(await usable.json()).toEqual({ agentIds: [agent.id] })
+        if (scenario === 'newer-draft') {
+          await expectNewerProvisionalDraftSurvives(tab, workspaceUrl, agent.name)
+          return
+        }
+
         if (provisional) {
           await expectProvisionalDraftSurvivesAccount(tab, workspaceUrl, workspace.installationId, agent.name, scenario === 'provisional-quota')
           return
