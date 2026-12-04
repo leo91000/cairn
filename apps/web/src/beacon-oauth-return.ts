@@ -1,42 +1,54 @@
-const returnKey = 'cairn-installation-return'
+import { validAccountDraftReturn } from './workspace-drafts'
+
+export const beaconOAuthReturnParam = 'cairn_oauth_return'
+const returnPrefix = 'cairn-installation-return:'
 const returnLifetime = 5 * 60 * 1000
 
-export function saveBeaconOAuthReturn(destination?: string) {
-  try {
-    localStorage.removeItem(returnKey)
-  }
-  catch {}
+function pruneOAuthReturns(storage: Storage) {
+  for (let index = storage.length - 1; index >= 0; index--) {
+    const key = storage.key(index)
+    if (!key?.startsWith(returnPrefix))
+      continue
 
-  try {
-    sessionStorage.removeItem(returnKey)
-    if (destination)
-      sessionStorage.setItem(returnKey, destination)
-  }
-  catch (error) {
-    if (destination && error instanceof DOMException && error.name === 'QuotaExceededError') {
-      try {
-        localStorage.setItem(returnKey, JSON.stringify({ destination, expiresAt: Date.now() + returnLifetime }))
-      }
-      catch {}
+    let expiresAt: unknown
+    try {
+      expiresAt = JSON.parse(storage.getItem(key) || 'null')?.expiresAt
     }
+    catch {}
+
+    if (typeof expiresAt !== 'number' || expiresAt <= Date.now())
+      storage.removeItem(key)
   }
 }
 
-export function takeBeaconOAuthReturn() {
-  try {
-    const destination = sessionStorage.getItem(returnKey)
-    sessionStorage.removeItem(returnKey)
-    if (destination)
-      return destination
+export function saveBeaconOAuthReturn(id: string, destination: string) {
+  const saved = JSON.stringify({ destination, expiresAt: Date.now() + returnLifetime })
+  for (const storage of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      pruneOAuthReturns(globalThis[storage])
+      globalThis[storage].setItem(returnPrefix + id, saved)
+      return
+    }
+    catch {}
   }
-  catch {}
+}
 
-  try {
-    const fallback = localStorage.getItem(returnKey)
-    localStorage.removeItem(returnKey)
-    const saved = JSON.parse(fallback || 'null')
-    if (typeof saved?.destination === 'string' && typeof saved.expiresAt === 'number' && saved.expiresAt > Date.now())
-      return saved.destination
+export function takeBeaconOAuthReturn(id: string | null) {
+  if (!validAccountDraftReturn(id))
+    return
+
+  for (const storage of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      const key = returnPrefix + id
+      const raw = globalThis[storage].getItem(key)
+      if (raw === null)
+        continue
+
+      globalThis[storage].removeItem(key)
+      const saved = JSON.parse(raw)
+      if (typeof saved?.destination === 'string' && typeof saved.expiresAt === 'number' && saved.expiresAt > Date.now())
+        return saved.destination
+    }
+    catch {}
   }
-  catch {}
 }

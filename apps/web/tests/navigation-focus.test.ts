@@ -28,6 +28,7 @@ import {
   revealClippedFocus,
   trackLayoutFocus,
   useEditorSectionReturn,
+  workspaceShortcutDestination,
 } from '../src/navigation-focus'
 import { settingsKeyboardDestination } from '../src/settings-paths'
 import { activateNewConversation } from '../src/workspace-actions'
@@ -663,4 +664,18 @@ it('restores focus to a visible counterpart when the editor layout hides the ori
   finally {
     scope.stop()
   }
+})
+
+it('routes workspace chords to Rules, Runs, Settings and the visible Fil control', () => {
+  expect(['r', 'u', 's', 'a', 'f'].map(workspaceShortcutDestination)).toEqual(['/rules', '/runs', '/settings', '/settings', '/'])
+  expect(workspaceShortcutDestination('x')).toBeUndefined()
+  const hidden = focusTarget(false)
+  const filter = focusTarget()
+  const main = {
+    ownerDocument: { querySelectorAll: () => [hidden.element, filter.element] },
+  } as unknown as HTMLElement
+
+  focusNavigationDestination(main, workspaceShortcutDestination('f')!)
+  expect(filter.focus).toHaveBeenCalledOnce()
+  expect(hidden.focus).not.toHaveBeenCalled()
 })

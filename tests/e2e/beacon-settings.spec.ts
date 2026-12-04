@@ -946,6 +946,33 @@ isolatedWorkspaceTest('the active Integrations tab outline contrasts with its fi
   }
 })
 
+test('desktop Settings chords move focus into Rules, the Fil and Runs', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/settings'))
+  await signIn(page)
+  const agents = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true })
+  const destinations = [
+    { key: 'r', path: '/rules', target: page.getByRole('heading', { name: 'Rules', exact: true, level: 1 }) },
+    { key: 'f', path: '/', target: page.getByRole('button', { name: 'Filter the Fil', exact: true }) },
+    { key: 'u', path: '/runs', target: page.getByRole('heading', { name: 'Run history', exact: true }) },
+  ]
+
+  for (const { key, path, target } of destinations) {
+    await agents.focus()
+    await expect(agents).toBeFocused()
+    await expect(agents).toBeEnabled()
+    await page.keyboard.press('g')
+    await page.keyboard.press(key)
+    await expect(page).toHaveURL(workspacePath(path))
+    await expect(target).toBeFocused()
+
+    await page.keyboard.press('g')
+    await page.keyboard.press('s')
+    await expect(page).toHaveURL(workspacePath('/settings'))
+    await expect(page.getByRole('link', { name: 'Back to Cairn', exact: true })).toBeFocused()
+  }
+})
+
 test('keyboard activation of an already open sidebar destination moves focus into the page', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 800 })
   await page.goto(workspacePath('/connections'))
@@ -1183,6 +1210,7 @@ isolatedWorkspaceTest('Account security sign-out removes conversation drafts bef
   await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
   const returnUrl = new URL((await back.getAttribute('href'))!, page.url()).href
   await security.getByRole('button', { name: 'Revoke this device', exact: true }).click()
+  await expect(page).toHaveURL(new URL('/', workspace.url).href)
   await expect(page.getByLabel('Email address', { exact: true })).toBeVisible()
   expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('cairn-chat-draft:')))).toEqual([])
   expect(await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-account-drafts:')))).toEqual([])
@@ -1458,7 +1486,7 @@ isolatedWorkspaceTest('remote device revocation scrubs session drafts and Accoun
 
 for (const [title, text] of [
   ['path-based OAuth returns a legacy draft through an opaque ID', 'sample'],
-  ['path-based OAuth cancellation preserves the legacy draft for retry', 'retry-sample'],
+  ['reloading after path-based OAuth cancellation keeps the legacy draft for retry', 'retry-sample'],
   ['path-based OAuth returns a legacy draft when session storage is full', 'quota-oauth'],
 ]) {
   isolatedWorkspaceTest(title, async ({ page, workspace }) => {
@@ -1475,17 +1503,27 @@ for (const [title, text] of [
       const response = await route.fetch()
       await route.fulfill({ response, json: { ...await response.json(), google: true } })
     })
-    await page.route('**/api/account/oauth/google/start', route => route.fulfill({ json: { url: provider.href } }))
-    await page.route(provider.href, route => route.fulfill({
-      contentType: 'text/html',
-      body: `<a href="${callback.href}">Authorize fixture sign-in</a>
-        <a href="${cancelled.href}">Cancel fixture sign-in</a>`,
-    }))
+    let returnId: string
+    await page.route('**/api/account/oauth/google/start', (route) => {
+      returnId = route.request().postDataJSON().returnId
+      expect(returnId).toMatch(/^[a-f0-9-]{36}$/)
+      return route.fulfill({ json: { url: provider.href } })
+    })
+    await page.route(provider.href, (route) => {
+      cancelled.searchParams.set('cairn_oauth_return', returnId)
+      return route.fulfill({
+        contentType: 'text/html',
+        body: `<a href="${callback.href}">Authorize fixture sign-in</a>
+          <a href="${cancelled.href}">Cancel fixture sign-in</a>`,
+      })
+    })
     await page.route(callback.href, async (route) => {
       await newDraftTestSession(page, workspace)
+      const returned = new URL(workspace.url)
+      returned.searchParams.set('cairn_oauth_return', returnId)
       await route.fulfill({
         contentType: 'text/html',
-        body: `<script>location.replace(${JSON.stringify(workspace.url)})</script>`,
+        body: `<script>location.replace(${JSON.stringify(returned.href)})</script>`,
       })
     })
 
@@ -1499,6 +1537,8 @@ for (const [title, text] of [
       await page.getByRole('link', { name: 'Cancel fixture sign-in', exact: true }).click()
       await expect(page.getByText('Sign-in was cancelled or could not be verified.', { exact: false })).toBeVisible()
       await expect(page).toHaveURL(destination)
+      await page.reload()
+      await expect(page).toHaveURL(destination)
       await google.click()
     }
 
@@ -1509,11 +1549,11 @@ for (const [title, text] of [
     for (const request of requests) {
       if (request.url() !== legacy)
         expect(decodeURIComponent(request.url())).not.toContain(text)
-      expect(await request.headerValue('referer') ?? '').not.toContain(text)
+      expect(request.headers().referer ?? '').not.toContain(text)
     }
 
     expect(await page.evaluate(() => document.referrer)).not.toContain(text)
-    expect(await page.evaluate(() => localStorage.getItem('cairn-installation-return'))).toBeNull()
+    expect(await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-installation-return:')))).toEqual([])
   })
 }
 

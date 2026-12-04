@@ -317,7 +317,7 @@ it('moves a recovered provisional draft to the authorized key even at quota', ()
   expect(readWorkspaceDraft(authorized)).toEqual({ text: 'Plan before access loads', plan: 'true' })
 })
 
-it('drops the working fallback and invalidates the snapshot when sent but keeps Plan in its session', () => {
+it('uses session storage for Plan after sending and replaces the text snapshot', () => {
   vi.stubGlobal('sessionStorage', storage(true))
   saveWorkspaceDraft(chat, 'Draft to send', 'true', { scope })
   const id = stashAccountDrafts(scope.accountId, scope.installationId)!
@@ -325,7 +325,7 @@ it('drops the working fallback and invalidates the snapshot when sent but keeps 
   restoreAccountDrafts(id, activeWorkingDraftId(), scope)
   saveWorkspaceDraft(chat, '', 'true', { scope, sent: true })
   expect(activeWorkingDraftId()).toBeUndefined()
-  expect(stashAccountDrafts(scope.accountId, scope.installationId)).toBeUndefined()
+  expect(stashAccountDrafts(scope.accountId, scope.installationId)).toBeDefined()
   expect(readWorkspaceDraft(chat)).toEqual({ text: '', plan: 'true' })
   expect(localStorage.getItem(backupKey(id))).toBeNull()
 })
@@ -695,4 +695,29 @@ it('keeps edits in memory when both storage areas are full', () => {
   saveWorkspaceDraft(chat, 'Still in the composer', 'true', { scope })
   expect(readWorkspaceDraft(chat)).toEqual({ text: 'Still in the composer', plan: 'true' })
   expect(stashAccountDrafts(scope.accountId, scope.installationId)).toBeUndefined()
+})
+
+it('clears sent text after an in-flight edit is undone', () => {
+  const text = 'Submitted words'
+  saveWorkspaceDraft(chat, text, 'false', { scope })
+  const acceptSend = prepareWorkspaceDraftSend(scope, chat, { text, plan: false }, 'chat-id')
+  saveWorkspaceDraft(chat, `${text}x`, 'false', { scope })
+  saveWorkspaceDraft(chat, text, 'false', { scope })
+  acceptSend()
+
+  clearPendingWorkspaceDrafts()
+  expect(readWorkspaceDraft(chat)).toEqual({ text: '', plan: 'false' })
+})
+
+it('retains the empty Plan draft in the quota fallback after sending', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  const text = 'Submitted Plan'
+  saveWorkspaceDraft(chat, text, 'true', { scope })
+  prepareWorkspaceDraftSend(scope, chat, { text, plan: true }, 'chat-id')()
+  const id = activeWorkingDraftId()
+  expect(id).toBeDefined()
+
+  clearPendingWorkspaceDrafts()
+  expect(restoreAccountDrafts(undefined, id, scope)).toBe(true)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: '', plan: 'true' })
 })

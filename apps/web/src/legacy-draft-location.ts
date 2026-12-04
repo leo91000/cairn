@@ -8,6 +8,7 @@ export interface LegacyDraft {
 let incomingDraft: LegacyDraft | undefined
 let pendingHandoff: string | undefined
 const canonicalHandoffKey = 'cairn-legacy-draft-handoff'
+const handoffHistoryKey = 'cairnLegacyDraftHandoffId'
 const handoffPrefix = 'cairn-legacy-draft-handoff:'
 const handoffLifetime = 5 * 60 * 1000
 const fragmentKey = 'cairn_legacy_draft'
@@ -50,14 +51,21 @@ export function captureLegacyDraft() {
   const fragment = new URLSearchParams(url.hash.slice(1))
   const transferred = url.hash.startsWith(`#${fragmentKey}=`)
   const text = url.searchParams.get('draft') ?? (transferred ? fragment.get(fragmentKey) : null)
-  pendingHandoff = legacyDraftHandoffId(url)
+  const historyId: unknown = window.history.state?.[handoffHistoryKey]
+  const hasMarker = url.searchParams.has(legacyDraftHandoffParam)
+  pendingHandoff = hasMarker || text !== null || !chatPath(url.pathname)
+    ? legacyDraftHandoffId(url)
+    : validAccountDraftReturn(historyId) ? historyId : undefined
 
-  if (text !== null || transferred || url.searchParams.has(legacyDraftHandoffParam)) {
+  if (text !== null || transferred || hasMarker) {
     url.searchParams.delete('draft')
     url.searchParams.delete(legacyDraftHandoffParam)
     if (transferred)
       url.hash = fragment.get('hash') || ''
-    window.history.replaceState(window.history.state, '', url.href)
+    const state = window.history.state
+    window.history.replaceState(pendingHandoff || historyId !== undefined
+      ? { ...state, [handoffHistoryKey]: pendingHandoff }
+      : state, '', url.href)
   }
 
   incomingDraft = text && chatPath(url.pathname) ? { path: url.pathname, text } : undefined
@@ -119,9 +127,21 @@ export function acceptLegacyDraft(draft: LegacyDraft) {
     incomingDraft = draft
 }
 
-export function restoreLegacyDraft(accountId: string) {
+function consumePendingHandoff() {
   const id = pendingHandoff
   pendingHandoff = undefined
+  try {
+    const state = window.history.state
+    if (state?.[handoffHistoryKey] !== undefined)
+      window.history.replaceState({ ...state, [handoffHistoryKey]: undefined }, '')
+  }
+  catch {}
+
+  return id
+}
+
+export function restoreLegacyDraft(accountId: string) {
+  const id = consumePendingHandoff()
 
   const key = id ? handoffPrefix + id : canonicalHandoffKey
   const storages = id ? ['sessionStorage', 'localStorage'] as const : ['sessionStorage'] as const
@@ -147,14 +167,12 @@ export function restoreLegacyDraft(accountId: string) {
 
 export function clearLegacyDraft() {
   incomingDraft = undefined
-  pendingHandoff = undefined
+  consumePendingHandoff()
 }
 
 export function forgetLegacyAccountDrafts(accountId?: string, { preserveIncoming = false } = {}) {
   if (!preserveIncoming)
-    incomingDraft = undefined
-  const arrival = preserveIncoming ? pendingHandoff : undefined
-  pendingHandoff = undefined
+    clearLegacyDraft()
   for (const storage of ['sessionStorage', 'localStorage'] as const) {
     try {
       const drafts = globalThis[storage]
@@ -167,9 +185,10 @@ export function forgetLegacyAccountDrafts(accountId?: string, { preserveIncoming
         try {
           const saved = JSON.parse(drafts.getItem(key) || 'null')
           owner = saved?.accountId
-          if (arrival && key === handoffPrefix + arrival && owner === undefined && saved?.expiresAt > Date.now()
-            && validLegacyDraft(saved) && saved.path === window.location.pathname) {
-            pendingHandoff = arrival
+          // A signed-out page can load while another tab is at its provider.
+          // Keep anonymous, unexpired sign-in handoffs until consumed or signed out explicitly.
+          if (preserveIncoming && key.startsWith(handoffPrefix) && owner === undefined
+            && saved?.expiresAt > Date.now() && validLegacyDraft(saved)) {
             continue
           }
         }

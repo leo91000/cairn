@@ -417,7 +417,7 @@ export function saveWorkspaceDraft(
     text,
     plan,
     updatedAt: lastEditAt,
-    sent,
+    sent: sent && plan !== 'true',
     snapshots: mergeSnapshotEntries(current.snapshots, previous?.snapshots),
   }
   if (!previousKey && (sent || !hasDraftContent(draft))) {
@@ -438,6 +438,8 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
   if (originKey)
     keys.add(originKey)
 
+  const matchesSubmission = (draft: WorkspaceDraft) =>
+    (draft.text ?? '') === revision.text && (draft.plan === 'true') === revision.plan
   const submitted = new Map<string, WorkspaceDraft>()
   for (const key of keys) {
     const draft = readDraftRecord(key)
@@ -459,19 +461,21 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
         continue
 
       const current = readDraftRecord(key)
-      const unchanged = current.updatedAt === original.updatedAt && current.text === original.text && current.plan === original.plan
+      const unchanged = matchesSubmission(current)
+        || (current.updatedAt === original.updatedAt && current.text === original.text && current.plan === original.plan)
+      const cleared: WorkspaceDraft = {
+        text: '',
+        plan: current.plan,
+        updatedAt: current.updatedAt ?? 0,
+        sent: current.plan !== 'true',
+      }
       // Only consume the content this revision recovered. A different edit in a
       // second tab can still carry references to the original Account draft.
       updateSnapshotEntries(scope, mergeSnapshotEntries(original.snapshots, unchanged ? current.snapshots : undefined), undefined, original)
       if (unchanged) {
         // A newer edit under another alias can still win when the route
         // resolves to the conversation UUID.
-        storeDraft(key, {
-          text: '',
-          plan: current.plan,
-          updatedAt: current.updatedAt ?? 0,
-          sent: true,
-        }, scope, workingEntries())
+        storeDraft(key, cleared, scope, workingEntries())
       }
 
       if (workingId) {
@@ -479,7 +483,7 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
           // Other history entries can still point to the working batch loaded
           // on reload, even after this document starts writing a new batch.
           updateDraftBatch(batchKey(workingPrefix, scope, workingId), (candidate, draft) =>
-            candidate === key && draft?.updatedAt === original.updatedAt && draft?.text === original.text && draft?.plan === original.plan)
+            candidate === key && draft?.updatedAt === original.updatedAt && draft?.text === original.text && draft?.plan === original.plan, original.plan === 'true' ? draft => ({ text: '', plan: 'true', updatedAt: draft.updatedAt }) : undefined)
         }
         catch {}
       }
@@ -568,6 +572,12 @@ function sessionDraftKeys() {
     })
   }
   catch { return [] }
+}
+
+export function workspaceSessionDraftTimestamp(key: string) {
+  const { updatedAt } = readSessionDraft(key)
+  if (updatedAt !== undefined && Number.isSafeInteger(updatedAt) && updatedAt >= 0)
+    return updatedAt
 }
 
 export function stashAccountDrafts(accountId: string, installationId: string, { linkToWorkspace = false } = {}) {
@@ -763,10 +773,18 @@ function removeTransferDrafts(key: string, matches: (key: string) => boolean) {
   const deletedLegacy = chat && typeof batch.id === 'string' && matches(legacyWorkspaceDraftPrefix(batch.id) + chat)
   const legacyDraft = deletedLegacy ? undefined : batch.legacyDraft
 
-  if (!remaining.length && !legacyDraft)
+  if (!remaining.length && !legacyDraft) {
     localStorage.removeItem(key)
-  else if (remaining.length !== drafts.length || deletedLegacy)
-    localStorage.setItem(key, JSON.stringify({ ...batch, drafts: Object.fromEntries(remaining), legacyDraft }))
+  }
+  else if (remaining.length !== drafts.length || deletedLegacy) {
+    const timestamps = batch.timestamps && Object.fromEntries(Object.entries(batch.timestamps).filter(([draftKey]) => !matches(draftKey)))
+    localStorage.setItem(key, JSON.stringify({
+      ...batch,
+      drafts: Object.fromEntries(remaining),
+      timestamps,
+      legacyDraft,
+    }))
+  }
 }
 
 function clearDrafts(matches: (key: string) => boolean, matchesScope?: (scope: string) => boolean) {

@@ -33,12 +33,16 @@ it('strips legacy draft text before the app starts and delivers it once to the o
   expect(takeLegacyDraft(path)).toBeUndefined()
 })
 
-it.each([false, true])('keeps only the active legacy sign-in handoff after OAuth cancellation (session quota: %s)', (full) => {
+it.each([false, true])('keeps the active legacy sign-in handoff after cancellation and reload (session quota: %s)', async (full) => {
   const path = '/installations/quiet-cedar/chats'
   const location = new URL(`https://cairn.test${path}?draft=retry-sample`)
   const history = {
     state: null,
-    replaceState: vi.fn((_state, _title, url) => { location.href = url }),
+    replaceState: vi.fn((state, _title, url?) => {
+      history.state = state
+      if (url)
+        location.href = url
+    }),
   }
   vi.stubGlobal('window', { location, history })
   vi.stubGlobal('sessionStorage', storage())
@@ -49,7 +53,9 @@ it.each([false, true])('keeps only the active legacy sign-in handoff after OAuth
   captureLegacyDraft()
   const firstReturn = legacyDraftSignInReturnPath(new URL(location.href))
   const staleKey = `cairn-legacy-draft-handoff:${crypto.randomUUID()}`
-  localStorage.setItem(staleKey, JSON.stringify({ path, text: 'Stale', expiresAt: Date.now() + 60000 }))
+  localStorage.setItem(staleKey, JSON.stringify({ path, text: 'Stale', expiresAt: Date.now() - 1 }))
+  const otherTabKey = `cairn-legacy-draft-handoff:${crypto.randomUUID()}`
+  localStorage.setItem(otherTabKey, JSON.stringify({ path, text: 'Other tab', expiresAt: Date.now() + 60000 }))
   const cancelled = new URL(firstReturn, location.origin)
   cancelled.searchParams.set('sign_in_error', 'oauth')
   location.href = cancelled.href
@@ -58,14 +64,22 @@ it.each([false, true])('keeps only the active legacy sign-in handoff after OAuth
   expect(localStorage.getItem(staleKey)).toBeNull()
 
   location.searchParams.delete('sign_in_error')
-  const retryReturn = legacyDraftSignInReturnPath(new URL(location.href))
+  expect(location.searchParams.has(legacyDraftHandoffParam)).toBe(false)
+  expect(JSON.stringify(history.state)).not.toContain('retry-sample')
+  vi.resetModules()
+  const reload = await import('../src/legacy-draft-location')
+  reload.captureLegacyDraft()
+  reload.forgetLegacyAccountDrafts(undefined, { preserveIncoming: true })
+  const retryReturn = reload.legacyDraftSignInReturnPath(new URL(location.href))
   expect(retryReturn).toBe(firstReturn)
   expect(retryReturn).not.toContain('retry-sample')
   location.href = new URL(retryReturn, location.origin).href
-  captureLegacyDraft()
-  restoreLegacyDraft('account-id')
-  expect(takeLegacyDraft(path)).toBe('retry-sample')
-  expect(sessionStorage.length + localStorage.length).toBe(0)
+  reload.captureLegacyDraft()
+  reload.restoreLegacyDraft('account-id')
+  expect(reload.takeLegacyDraft(path)).toBe('retry-sample')
+  expect(history.state).toEqual({ cairnLegacyDraftHandoffId: undefined })
+  expect(sessionStorage.length + localStorage.length).toBe(1)
+  expect(localStorage.getItem(otherTabKey)).not.toBeNull()
 })
 
 it('only sends the origin as the referrer for Beacon account requests', async () => {
@@ -151,7 +165,9 @@ it.each([false, true])('restores a legacy draft once after signing in with a cle
 
   vi.stubGlobal('window', { location: target, history: { state: null, replaceState } })
   captureLegacyDraft()
-  expect(replaceState).toHaveBeenLastCalledWith(null, '', `${origin}/chats#reply`)
+  expect(replaceState).toHaveBeenLastCalledWith({
+    cairnLegacyDraftHandoffId: target.searchParams.get(legacyDraftHandoffParam),
+  }, '', `${origin}/chats#reply`)
   expect(takeLegacyDraft(target.pathname)).toBeUndefined()
   restoreLegacyDraft('account-id')
   expect(takeLegacyDraft(target.pathname)).toBe('Example')

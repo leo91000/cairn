@@ -74,6 +74,14 @@ test('a legacy draft survives subdomain OAuth sign-in through the central Beacon
   await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-oauth')
 })
 
+test('two full tabs complete Google sign-in in order and recover their own legacy drafts', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'concurrent-oauth')
+})
+
+test('subdomain transfer follows the newer slug revision and keeps its Plan choice', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'newer-slug-transfer')
+})
+
 test('sending in one tab leaves the other tab’s Account draft intact', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'isolated-send')
 })
@@ -100,7 +108,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-quota' | 'legacy-session-error' | 'legacy-transfer-deletion' | 'legacy-sign-in' | 'legacy-oauth' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
+  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-quota' | 'legacy-session-error' | 'legacy-transfer-deletion' | 'legacy-sign-in' | 'legacy-oauth' | 'concurrent-oauth' | 'newer-slug-transfer' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -119,6 +127,7 @@ async function runInstallationSubdomainJourney(
   const isolated = new URL(database)
   isolated.searchParams.set('options', `-c search_path=${schema}`)
   let frontPort = 0
+  let holdOAuth = false
   const forwardHost = (host: string) => host.startsWith('localhost:') ? `cairn.localhost:${frontPort}` : host
   const upgraded = new Set<Duplex>()
   const proxy = createServer((request, response) => {
@@ -127,6 +136,12 @@ async function runInstallationSubdomainJourney(
       const callback = new URL(provider.searchParams.get('redirect_uri')!)
       callback.searchParams.set('state', provider.searchParams.get('state')!)
       callback.searchParams.set('code', 'fixture-verified')
+      if (holdOAuth) {
+        response.writeHead(200, { 'content-type': 'text/html' })
+          .end(`<a href="${callback.href.replaceAll('&', '&amp;')}">Authorize fixture sign-in</a>`)
+        return
+      }
+
       response.writeHead(302, { location: callback.href }).end()
       return
     }
@@ -212,7 +227,7 @@ async function runInstallationSubdomainJourney(
     }
 
     async function signInForDraftJourney() {
-      if (scenario === 'legacy-oauth')
+      if (scenario === 'legacy-oauth' || scenario === 'concurrent-oauth')
         await page.getByRole('button', { name: 'Continue with Google', exact: true }).click()
       else
         await signInWithEmail()
@@ -410,6 +425,87 @@ async function runInstallationSubdomainJourney(
         await cleanTab.close()
       }
 
+      return
+    }
+
+    if (scenario === 'concurrent-oauth') {
+      await signOutFromMenu(page)
+      await expect(page).toHaveURL(`${origin}/`)
+      holdOAuth = true
+      const second = await page.context().newPage()
+      try {
+        const tabs = [page, second]
+        const drafts = ['private-draft-of-tab-A', 'private-draft-of-tab-B']
+        const central = `${origin}/installations/${installation.slug}/chats`
+        const requests: Request[] = []
+        const links = drafts.map(text => `${central}?draft=${text}`)
+        for (const [index, tab] of tabs.entries()) {
+          tab.on('request', request => requests.push(request))
+          const link = links[index]!
+          await tab.route(link, route => route.continue({ url: central }), { times: 1 })
+          await tab.goto(link)
+          await expect(tab).toHaveURL(central)
+          await expect(tab.getByLabel('Email address')).toBeVisible()
+          await fillSessionStorage(tab)
+        }
+
+        for (const tab of tabs) {
+          await tab.getByRole('button', { name: 'Continue with Google', exact: true }).click()
+          await expect(tab.getByRole('link', { name: 'Authorize fixture sign-in' })).toBeVisible()
+        }
+
+        for (const [index, tab] of tabs.entries()) {
+          await tab.getByRole('link', { name: 'Authorize fixture sign-in' }).click()
+          await expect(tab).toHaveURL(`${hostedOrigin}/chats`)
+          await expect(tab.getByLabel('Message', { exact: true })).toHaveValue(drafts[index]!)
+          for (const text of drafts)
+            expect(await tab.evaluate(() => document.referrer)).not.toContain(text)
+        }
+
+        expect(requests.filter(request => new URL(request.url()).pathname === '/test/provider/authorize')).toHaveLength(2)
+        for (const request of requests) {
+          const url = decodeURIComponent(request.url())
+          const referrer = request.headers().referer ?? ''
+          for (const text of drafts) {
+            if (!links.includes(request.url()))
+              expect(url).not.toContain(text)
+            expect(referrer).not.toContain(text)
+          }
+        }
+      }
+      finally {
+        await second.close()
+      }
+
+      return
+    }
+
+    if (scenario === 'newer-slug-transfer') {
+      await enableChatPlan(installationRequest)
+      const chat = await installationRequest('/api/chats', 'POST', { agentId: MAIN_AGENT_ID })
+      await page.goto(`${origin}/installations/${installation.slug}/settings/account`)
+      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await page.evaluate(({ accountId, installationId, chat }) => {
+        const generation = localStorage.getItem(`cairn-draft-generation:${accountId}`) ?? '-'
+        const scope = `account:${accountId}:${generation}:${installationId}`
+        for (const [key, text, plan, timestamp] of [
+          [chat.id, 'Older ordinary UUID draft', 'false', '100'],
+          [chat.slug, 'Newer slug Plan draft', 'true', '200'],
+        ]) {
+          sessionStorage.setItem(`cairn-chat-draft:${scope}:${key}`, text)
+          sessionStorage.setItem(`cairn-chat-draft:${scope}:${key}:plan`, plan)
+          sessionStorage.setItem(`cairn-chat-draft-meta:${scope}:${key}`, timestamp)
+        }
+      }, { accountId: session.account.id, installationId: installation.id, chat })
+
+      const destination = `${hostedOrigin}/chats/${chat.slug}`
+      await page.goto(`${origin}/installations/${installation.id}/chats/${chat.slug}`)
+      await expect(page).toHaveURL(destination)
+      await expect(composer).toHaveValue('Newer slug Plan draft')
+      await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
+      await page.reload()
+      await expect(composer).toHaveValue('Newer slug Plan draft')
+      await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
       return
     }
 

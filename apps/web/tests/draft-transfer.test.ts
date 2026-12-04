@@ -115,6 +115,7 @@ it('removes both aliases of a deleted chat from a pending mailbox and restores a
   const otherKey = draftKey.replace('chat-id', 'other-chat')
   const batch = JSON.parse(localStorage.getItem(key)!)
   batch.legacyDraft = { path: '/chats/chat-slug', text: 'Deleted chat from a legacy link' }
+  batch.timestamps = { [draftKey]: 100, [slugKey]: 200, [otherKey]: 300 }
   batch.drafts = {
     ...batch.drafts,
     [`${draftKey}:plan`]: 'false',
@@ -140,6 +141,7 @@ it('removes both aliases of a deleted chat from a pending mailbox and restores a
       [otherKey]: 'Unrelated draft',
       [`${otherKey}:plan`]: 'true',
     },
+    timestamps: { [otherKey]: 300 },
   })
 
   vi.resetModules()
@@ -281,6 +283,7 @@ it.each(['saved', 'rejected', 'signed-out'])('transfers unprefixed central draft
   sessionStorage.setItem(`${legacy}chat-id:plan`, 'true')
   sessionStorage.setItem(otherInstallation, 'Unrelated installation draft')
   sessionStorage.setItem(draftKey, 'Existing scoped text')
+  sessionStorage.setItem(draftKey.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'), '250')
   if (outcome === 'signed-out')
     localStorage.setItem('cairn-draft-generation:account-id', '123')
 
@@ -306,6 +309,7 @@ it.each(['saved', 'rejected', 'signed-out'])('transfers unprefixed central draft
     [scopedNewDraft]: 'Legacy new-chat text',
     [`${scopedNewDraft}:plan`]: 'true',
   })
+  expect(message.timestamps).toEqual({ [draftKey]: 250 })
   expect(sessionStorage.getItem(newDraft)).toBe('Legacy new-chat text')
   deliver({ kind: 'cairn-drafts-saved', transferId: message.transferId, ok: outcome === 'saved' })
 
@@ -321,4 +325,45 @@ it.each(['saved', 'rejected', 'signed-out'])('transfers unprefixed central draft
   }
 
   expect(sessionStorage.getItem(otherInstallation)).toBe('Unrelated installation draft')
+})
+
+it('preserves session timestamps through a mailbox so the newer slug draft and its Plan win', async () => {
+  const transfer = await import('../src/draft-transfer')
+  const {
+    captureWorkspaceDraftScope,
+    readWorkspaceDraft,
+    reconcileConversationDraft,
+    workspaceSessionDraftTimestamp,
+  } = await import('../src/workspace-drafts')
+  const scope = captureWorkspaceDraftScope('account-id', 'installation-id')
+  const slugKey = draftKey.replace('chat-id', 'chat-slug')
+  const metadataKey = (key: string) => key.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:')
+  sessionStorage.setItem(draftKey, 'Older UUID draft')
+  sessionStorage.setItem(`${draftKey}:plan`, 'false')
+  sessionStorage.setItem(metadataKey(draftKey), '100')
+  sessionStorage.setItem(slugKey, 'Newer slug draft')
+  sessionStorage.setItem(`${slugKey}:plan`, 'true')
+  sessionStorage.setItem(metadataKey(slugKey), JSON.stringify({ updatedAt: 200, snapshots: [{ id: 'local-only', key: slugKey }] }))
+
+  const timestamps = {
+    [draftKey]: workspaceSessionDraftTimestamp(draftKey),
+    [slugKey]: workspaceSessionDraftTimestamp(slugKey),
+  }
+  expect(timestamps).toEqual({ [draftKey]: 100, [slugKey]: 200 })
+  const drafts = {
+    [draftKey]: sessionStorage.getItem(draftKey),
+    [`${draftKey}:plan`]: sessionStorage.getItem(`${draftKey}:plan`),
+    [slugKey]: sessionStorage.getItem(slugKey),
+    [`${slugKey}:plan`]: sessionStorage.getItem(`${slugKey}:plan`),
+  }
+  vi.stubGlobal('sessionStorage', storage())
+  const key = mailbox()
+  localStorage.setItem(key, JSON.stringify({ ...JSON.parse(localStorage.getItem(key)!), drafts, timestamps }))
+
+  transfer.prepareDraftTransfer()
+  transfer.restoreInstallationDrafts(scope.installationId, scope.accountId)
+  reconcileConversationDraft(slugKey, draftKey, scope)
+  expect(readWorkspaceDraft(draftKey)).toEqual({ text: 'Newer slug draft', plan: 'true' })
+  expect(sessionStorage.getItem(metadataKey(draftKey))).toBe('200')
+  expect(readWorkspaceDraft(slugKey)).toEqual({ text: null, plan: null })
 })

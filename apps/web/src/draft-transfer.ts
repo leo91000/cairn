@@ -14,6 +14,7 @@ import {
   legacyWorkspaceDraftPrefix,
   workspaceDraftPrefix,
   workspaceDraftStorageScope,
+  workspaceSessionDraftTimestamp,
 } from './workspace-drafts'
 
 const transferPrefix = 'cairn-draft-transfer:'
@@ -34,6 +35,25 @@ function draftEntries(drafts: unknown, installationId: string, accountId: string
   if (draftKeys.size > 1000 || entries.length > 2000 || entries.some(([key, value]) => !key.startsWith(prefix) || typeof value !== 'string' || value.length > 1000000 || (key.endsWith(':plan') && value !== 'true' && value !== 'false')))
     throw new Error('Invalid draft transfer')
   return entries as [string, string][]
+}
+
+function draftTimestamps(value: unknown, fields: [string, string][]) {
+  if (value === undefined)
+    return new Map<string, number>()
+
+  if (!value || typeof value !== 'object' || Array.isArray(value))
+    throw new Error('Invalid draft transfer timestamps')
+
+  const keys = new Set(fields.map(([key]) => key.endsWith(':plan') ? key.slice(0, -5) : key))
+  const timestamps = new Map<string, number>()
+  for (const [key, timestamp] of Object.entries(value)) {
+    if (!keys.has(key) || !Number.isSafeInteger(timestamp) || timestamp < 0)
+      throw new Error('Invalid draft transfer timestamp')
+
+    timestamps.set(key, timestamp)
+  }
+
+  return timestamps
 }
 
 function removeExpiredTransfers() {
@@ -85,11 +105,13 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
   if (raw) {
     const batch = JSON.parse(raw)
     if (batch.id === installationId && batch.accountId === accountId && batch.origin === beaconOrigin && batch.expiresAt > Date.now()) {
-      const drafts = new Map<string, { text: string | null, plan: string | null }>()
-      for (const [field, value] of draftEntries(batch.drafts, installationId, accountId)) {
+      const fields = draftEntries(batch.drafts, installationId, accountId)
+      const timestamps = draftTimestamps(batch.timestamps, fields)
+      const drafts = new Map<string, { text: string | null, plan: string | null, updatedAt?: number }>()
+      for (const [field, value] of fields) {
         const plan = field.endsWith(':plan')
         const key = plan ? field.slice(0, -5) : field
-        const draft = drafts.get(key) ?? { text: null, plan: null }
+        const draft = drafts.get(key) ?? { text: null, plan: null, updatedAt: timestamps.get(key) }
         draft[plan ? 'plan' : 'text'] = value
         drafts.set(key, draft)
       }
@@ -125,6 +147,13 @@ export async function transferInstallationDrafts(id: string, slug: string, accou
   }
 
   const scopedDraftKeys = new Set(Object.keys(drafts).map(key => key.replace(/:plan$/, '')))
+  const timestamps: Record<string, number> = {}
+  for (const key of scopedDraftKeys) {
+    const timestamp = workspaceSessionDraftTimestamp(key)
+    if (timestamp !== undefined)
+      timestamps[key] = timestamp
+  }
+
   for (const [key, value] of legacy) {
     const target = key.slice(legacyPrefix.length).split(':').map(encodeURIComponent).join(':')
     const scopedKey = prefix + target
@@ -162,6 +191,7 @@ export async function transferInstallationDrafts(id: string, slug: string, accou
           id,
           accountId,
           drafts,
+          timestamps,
           legacyDraft,
         }, target.origin)
       }
@@ -203,7 +233,8 @@ export async function receiveInstallationDrafts(slug: string) {
       return
     let ok = false
     try {
-      draftEntries(data.drafts, installation.id, session.account.id)
+      const fields = draftEntries(data.drafts, installation.id, session.account.id)
+      draftTimestamps(data.timestamps, fields)
       if (data.legacyDraft !== undefined && !validLegacyDraft(data.legacyDraft))
         throw new Error('Invalid legacy draft transfer')
 
@@ -214,6 +245,7 @@ export async function receiveInstallationDrafts(slug: string) {
         origin: beaconOrigin,
         expiresAt: Date.now() + transferLifetime,
         drafts: data.drafts,
+        timestamps: data.timestamps,
         legacyDraft: data.legacyDraft,
       }))
       ok = true

@@ -142,7 +142,25 @@ export function focusWorkspaceReturn(document: Document, main: HTMLElement | und
     return document.activeElement
 }
 
+const workspaceShortcuts = new Map([
+  ['f', '/'],
+  ['r', '/rules'],
+  ['u', '/runs'],
+  ['s', '/settings'],
+  ['a', '/settings'],
+])
+
+export function workspaceShortcutDestination(letter: string) {
+  return workspaceShortcuts.get(letter)
+}
+
 export function focusNavigationDestination(main: HTMLElement | undefined, path: string, sidebarBackLink?: HTMLAnchorElement) {
+  if (path === '/' && main) {
+    const controls = main.ownerDocument.querySelectorAll<HTMLElement>('.fil [data-responsive-nav="fil-filter"]')
+    if ([...controls].some(focusAndReveal))
+      return
+  }
+
   // The account panel can temporarily disable navigation while loading.
   if (path === '/settings' && sidebarBackLink?.getClientRects().length) {
     sidebarBackLink.focus({ preventScroll: true })

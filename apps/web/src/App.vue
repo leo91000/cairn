@@ -88,6 +88,7 @@ import {
   responsiveNavKey,
   restoreUnclaimedFocus,
   trackLayoutFocus,
+  workspaceShortcutDestination,
 } from './navigation-focus'
 import { localReads } from './reads'
 import { scheduledTimestamp } from './schedule-time'
@@ -856,15 +857,10 @@ function key(event: KeyboardEvent) {
   if (chord && Date.now() - chord < 1200) {
     chord = 0
     chordHint.value = false
-    const destination = {
-      f: '/',
-      r: '/rules',
-      s: '/settings',
-      a: '/settings',
-    }[letter]
+    const destination = workspaceShortcutDestination(letter)
     if (destination) {
       event.preventDefault()
-      void navigateWorkspace(destination, settingsPage(destination))
+      void navigateWorkspace(destination, true, document.activeElement as HTMLElement | null)
     }
 
     return
@@ -1270,7 +1266,7 @@ function submitSnooze() {
     </nav>
     <Transition name="signal-pop">
       <p v-if="chordHint" class="fixed bottom-6 left-1/2 z-40 m-0 flex -translate-x-1/2 items-center gap-2 rounded-full bg-bubble px-4 py-2 text-xs font-semibold text-on-bubble shadow-lift" role="status">
-        <kbd class="keycap">G</kbd> then <kbd class="keycap">F</kbd> Fil · <kbd class="keycap">R</kbd> Rules · <kbd class="keycap">S</kbd> Settings
+        <kbd class="keycap">G</kbd> then <kbd class="keycap">F</kbd> Fil · <kbd class="keycap">R</kbd> Rules · <kbd class="keycap">U</kbd> Runs · <kbd class="keycap">S</kbd> Settings
       </p>
     </Transition>
   </div>

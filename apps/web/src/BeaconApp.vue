@@ -39,7 +39,7 @@ import {
   sharedPreference,
   workspaceReturn,
 } from './beacon-location'
-import { saveBeaconOAuthReturn, takeBeaconOAuthReturn } from './beacon-oauth-return'
+import { beaconOAuthReturnParam, saveBeaconOAuthReturn, takeBeaconOAuthReturn } from './beacon-oauth-return'
 import {
   beaconAccountRequest,
   beaconInstallationRequest,
@@ -613,13 +613,12 @@ async function oauth(provider: 'google' | 'github') {
   busy.value = true
   error.value = ''
   try {
-    const start = await accountRequest(`oauth/${provider}/start`, {})
-    if (installationRoute || claimPage || authorizePage || pluginCallbackPage || (centralAccount && accountReturn)) {
+    const wantsReturn = installationRoute || claimPage || authorizePage || pluginCallbackPage || (centralAccount && accountReturn)
+    const returnId = wantsReturn ? crypto.randomUUID() : undefined
+    const start = await accountRequest(`oauth/${provider}/start`, { returnId })
+    if (returnId) {
       const destination = pluginCallbackPage ? pluginCallbackLocation : claimPage ? '/claim' : `${window.location.pathname}${window.location.search}${window.location.hash}`
-      saveBeaconOAuthReturn(legacyDraftSignInReturnPath(new URL(destination, window.location.origin)))
-    }
-    else {
-      saveBeaconOAuthReturn()
+      saveBeaconOAuthReturn(returnId, legacyDraftSignInReturnPath(new URL(destination, window.location.origin)))
     }
 
     window.location.assign(start.url)
@@ -850,7 +849,13 @@ onMounted(async () => {
   // OAuth callbacks return to the beacon root. Restore this tab's explicit
   // account or installation page before the session chooses an installation.
   try {
-    const destination = url.pathname === '/' ? takeBeaconOAuthReturn() : undefined
+    const returnId = url.pathname === '/' ? url.searchParams.get(beaconOAuthReturnParam) : null
+    if (returnId !== null) {
+      url.searchParams.delete(beaconOAuthReturnParam)
+      window.history.replaceState(window.history.state, '', url.href)
+    }
+
+    const destination = takeBeaconOAuthReturn(returnId)
     if (destination) {
       const target = new URL(destination, beaconOrigin)
       const returningToLogin = installationSubdomains && centralAccount && target.pathname === '/' && target.searchParams.has('return_to')
@@ -882,7 +887,7 @@ onMounted(async () => {
       await openMethods()
     error.value = oauthErrors[signInError]!
     url.searchParams.delete('sign_in_error')
-    window.history.replaceState(null, '', url)
+    window.history.replaceState(window.history.state, '', url)
   }
 })
 </script>

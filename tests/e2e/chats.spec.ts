@@ -3,6 +3,9 @@ import type { Workspace } from './fixtures'
 import type { ResumeDiagnosticRecord } from './resume-diagnostic'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
+import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
+import { fillSessionStorage } from './account-draft-journey'
+import { enableChatPlan } from './chat-plan-setup'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -1188,4 +1191,62 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await page.goto(workspacePath('/agents'))
   await page.locator('article').filter({ has: page.getByRole('heading', { name: 'Release engineer', exact: true }) }).getByRole('link', { name: 'Start chat' }).click()
   await expect(page.getByRole('group', { name: 'Agent', exact: true }).getByRole('radio', { name: 'Release engineer', exact: true })).toBeChecked()
+})
+
+test('undoing an edit while Send is in flight leaves the composer empty after reload', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', { agentId: MAIN_AGENT_ID })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  const text = 'Do not restore these sent words'
+  await composer.fill(text)
+
+  const messages = `**/api/chats/${chat.id}/messages`
+  const { promise: entered, resolve: enter } = Promise.withResolvers<void>()
+  const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+  await page.route(messages, async (route) => {
+    if (route.request().method() !== 'POST')
+      return route.continue()
+
+    enter()
+    await gate
+    return route.continue()
+  })
+  try {
+    await page.getByRole('button', { name: 'Send', exact: true }).click()
+    await entered
+    await composer.press('End')
+    await composer.press('x')
+    await expect(composer).toHaveValue(`${text}x`)
+    await composer.press('Backspace')
+    await expect(composer).toHaveValue(text)
+    release()
+    await expect(composer).toHaveValue('')
+    await page.reload()
+    await expect(composer).toHaveValue('')
+  }
+  finally {
+    release()
+  }
+})
+
+test('sending with full session storage preserves the empty Plan composer on reload', async ({ page, workspace }) => {
+  await enableChatPlan(workspace.api)
+  const chat = await workspace.api('/api/chats', 'POST', { agentId: MAIN_AGENT_ID })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  const plan = page.getByRole('button', { name: 'Plan first', exact: true })
+  await expect(plan).toBeEnabled()
+  await fillSessionStorage(page)
+  await plan.click()
+  await expect(plan).toHaveAttribute('aria-pressed', 'true')
+  await composer.fill('Plan a rehearsal before making changes')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(composer).toHaveValue('')
+  await expect(plan).toHaveAttribute('aria-pressed', 'true')
+  await page.reload()
+  await expect(composer).toHaveValue('')
+  await expect(plan).toHaveAttribute('aria-pressed', 'true')
 })
