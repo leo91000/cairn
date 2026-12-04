@@ -36,6 +36,7 @@ import {
   rememberWorkingDraft,
   rememberWorkspacePath,
   storedWorkspacePath,
+  workspaceKeyboardDestination,
   workspaceKeyboardReturnParam,
   workspaceReturnParam,
 } from './beacon-location'
@@ -91,6 +92,7 @@ import {
   workspaceShortcutDestination,
 } from './navigation-focus'
 import { localReads } from './reads'
+import { workspaceNavigationTarget } from './router'
 import { scheduledTimestamp } from './schedule-time'
 import {
   focusSettingsDestinationKey,
@@ -184,7 +186,7 @@ if (returnedSection)
 
 void router.isReady().then(async () => {
   const hasWorkspaceReturn = workspaceReturnParam in route.query
-  const keyboardReturn = isWorkspaceKeyboardReturn(route.query[workspaceKeyboardReturnParam])
+  const keyboardReturn = route.query[workspaceKeyboardReturnParam]
   if (hasWorkspaceReturn || phoneSettingsFocusParam in route.query || workspaceKeyboardReturnParam in route.query) {
     const query = { ...route.query }
     delete query[workspaceReturnParam]
@@ -193,8 +195,13 @@ void router.isReady().then(async () => {
     await router.replace({ path: route.path, query, hash: route.hash })
     if (hasWorkspaceReturn && !workspacePathPersisted)
       rememberWorkspacePath(workspacePath.value, state.accountId, state.installationId)
-    if (keyboardReturn && !settingsMode.value)
+    if (keyboardReturn === workspaceKeyboardDestination) {
+      await nextTick()
+      focusDestination(route.path)
+    }
+    else if (isWorkspaceKeyboardReturn(keyboardReturn) && !settingsMode.value) {
       await restoreWorkspaceFocus()
+    }
   }
 })
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
@@ -317,7 +324,8 @@ async function handOffNavigation(
 
 async function navigateWorkspace(to: string, keyboard: boolean, opener?: HTMLElement | null) {
   const destination = router.resolve(to)
-  if (await handOffNavigation(() => router.push(to), keyboard, opener) && keyboard && route.fullPath === destination.fullPath)
+  const target = workspaceNavigationTarget(destination, keyboard)
+  if (await handOffNavigation(() => router.push(target), keyboard, opener) && keyboard && route.fullPath === destination.fullPath)
     focusDestination(route.path)
 }
 

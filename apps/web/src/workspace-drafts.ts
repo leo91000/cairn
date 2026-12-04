@@ -96,7 +96,7 @@ export function workspaceDraftStorageScope(scope: DraftScope) {
 export function rotateDraftGeneration(accountId: string, beaconOrigin?: string) {
   const generation = Math.max(Date.now(), (Number(accountGeneration(accountId)) || 0) + 1)
   try {
-    localStorage.setItem(generationPrefix + encodeURIComponent(accountId), String(generation))
+    writeWithDraftEviction(generationPrefix + encodeURIComponent(accountId), String(generation), { evictTombstones: true })
   }
   catch {}
 
@@ -247,6 +247,10 @@ function pruneDraftBatches(keepKey?: string) {
 
 function writeBatch(key: string, entries: Map<string, WorkspaceDraft>) {
   const value = JSON.stringify({ expiresAt: Date.now() + lifetime, entries: [...entries] })
+  writeWithDraftEviction(key, value)
+}
+
+function writeWithDraftEviction(key: string, value: string, { evictTombstones = false } = {}) {
   try {
     localStorage.setItem(key, value)
   }
@@ -254,8 +258,14 @@ function writeBatch(key: string, entries: Map<string, WorkspaceDraft>) {
     if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError')
       throw error
 
-    const oldestFirst = pruneDraftBatches(key).sort((a, b) => a.expiresAt - b.expiresAt)
-    for (const candidate of [...oldestFirst, undefined]) {
+    const oldestFirst = (a: { expiresAt: number }, b: { expiresAt: number }) => a.expiresAt - b.expiresAt
+    const candidates = pruneDraftBatches(key).sort(oldestFirst)
+    if (evictTombstones) {
+      for (const { key: candidate, draft } of storedTombstones(true, key).sort((a, b) => oldestFirst(a.draft, b.draft)))
+        candidates.push({ key: candidate, expiresAt: draft.expiresAt })
+    }
+
+    for (const candidate of [...candidates, undefined]) {
       try {
         localStorage.setItem(key, value)
         return
@@ -431,8 +441,10 @@ export function saveWorkspaceDraft(
   storeDraft(key, draft, scope, workingEntries(), { previousKey })
 }
 
-export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, revision: { text: string, plan: boolean }, chatId: string, slug?: string | null) {
-  const keys = new Set([workspaceDraftKey(scope, chatId, '', '')])
+export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, revision: { text: string, plan: boolean }, chatId?: string, slug?: string | null) {
+  const keys = new Set<string>()
+  if (chatId)
+    keys.add(workspaceDraftKey(scope, chatId, '', ''))
   if (slug)
     keys.add(workspaceDraftKey(scope, slug, '', ''))
   if (originKey)
@@ -655,14 +667,17 @@ export function restoreAccountDrafts(id: string | undefined, workingId: string |
   catch { return false }
 }
 
-function conversationDraftMatches(key: string, { installationId, ids }: DeletedConversation) {
-  if (!key.startsWith(draftPrefix))
-    return false
-
+function conversationDraftTarget(key: string) {
   const raw = key.slice(draftPrefix.length)
   const parts = raw.split(':')
   const target = parts[0] === 'account' || parts[0] === 'local' ? parts.slice(3) : parts
-  return target.length === 2 && target[0] === encodeURIComponent(installationId) && ids.some(id => target[1] === encodeURIComponent(id))
+  if (target.length === 2 && target[1])
+    return target
+}
+
+function conversationDraftMatches(key: string, { installationId, ids }: DeletedConversation) {
+  const target = key.startsWith(draftPrefix) && conversationDraftTarget(key)
+  return !!target && target[0] === encodeURIComponent(installationId) && ids.some(id => target[1] === encodeURIComponent(id))
 }
 
 function legacySessionDraft(key: string) {
@@ -679,11 +694,11 @@ export function legacyDraftsRevoked() {
   catch { return false }
 }
 
-function deletedConversations(prune = false) {
+function storedTombstones(prune = false, keepKey?: string) {
   const tombstones: { key: string, draft: DraftTombstone }[] = []
   try {
     for (const key of storageKeys(localStorage)) {
-      if (!key.startsWith(deletionPrefix))
+      if (!key.startsWith(deletionPrefix) || key === keepKey)
         continue
 
       let draft: DraftTombstone | undefined
@@ -706,7 +721,11 @@ function deletedConversations(prune = false) {
   }
   catch {}
 
-  return tombstones.map(({ draft }) => draft)
+  return tombstones
+}
+
+function deletedConversations(prune = false) {
+  return storedTombstones(prune).map(({ draft }) => draft)
 }
 
 function updateDraftBatch(
@@ -841,6 +860,37 @@ export function reconcileWorkspaceDrafts() {
     clearDrafts(key => deleted.some(conversation => conversationDraftMatches(key, conversation)))
 }
 
+export async function reconcileMissingConversationDrafts(
+  scope: DraftScope,
+  chats: readonly { id: string, slug?: string | null }[],
+  confirmDeleted: (id: string) => Promise<boolean>,
+  signal: AbortSignal,
+) {
+  const prefix = workspaceDraftPrefix(scope)
+  const legacyPrefix = legacyWorkspaceDraftPrefix(scope.installationId)
+  const listed = new Set(chats.flatMap(({ id, slug }) => slug ? [id, slug] : [id]))
+  const absent = new Set<string>()
+  for (const key of [...sessionDraftKeys(), ...pendingDrafts.keys(), ...workingEntries().keys()]) {
+    if (!key.startsWith(prefix) && !key.startsWith(legacyPrefix))
+      continue
+
+    const target = conversationDraftTarget(key)
+    // Both UUIDs and the readable slugs are URL path segments. A new draft
+    // has an agent and project in its key instead of a conversation target.
+    const id = target?.[1]
+    if (id && /^[\w-]+$/.test(id) && !listed.has(id))
+      absent.add(id)
+  }
+
+  for (const id of absent) {
+    if (signal.aborted || revokedScope(workspaceDraftStorageScope(scope)))
+      return
+
+    if (await confirmDeleted(id) && !signal.aborted && !revokedScope(workspaceDraftStorageScope(scope)))
+      applyCleanup({ deleted: { installationId: scope.installationId, ids: [id] } })
+  }
+}
+
 function applyCleanup(cleanup: DraftCleanup) {
   if ('deleted' in cleanup) {
     clearDrafts(key => conversationDraftMatches(key, cleanup.deleted))
@@ -875,7 +925,7 @@ export function forgetConversationDrafts(installationId: string, chatId: string,
   applyCleanup(cleanup)
   try {
     const key = `${deletionPrefix + encodeURIComponent(installationId)}:${encodeURIComponent(chatId)}`
-    localStorage.setItem(key, JSON.stringify({ ...cleanup.deleted, expiresAt: Date.now() + lifetime }))
+    writeWithDraftEviction(key, JSON.stringify({ ...cleanup.deleted, expiresAt: Date.now() + lifetime }), { evictTombstones: true })
     deletedConversations(true)
   }
   catch {}

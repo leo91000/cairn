@@ -1,7 +1,7 @@
 import type { Route } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { renderedBorderContrast, renderedTextContrast } from '../fixtures/text-contrast'
-import { fillSessionStorage } from './account-draft-journey'
+import { fillBrowserStorage, fillSessionStorage } from './account-draft-journey'
 import {
   signIn as authenticateWorkspace,
   closeChatDetails,
@@ -1311,9 +1311,21 @@ test('compaction is unavailable while a turn runs and explains why', async ({ pa
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
 })
 
-for (const away of [false, true]) {
-  test(`deleting a conversation clears its UUID and slug drafts from a tab that is ${away ? 'away from Cairn' : 'open'}`, async ({ page, workspace }) => {
+for (const state of ['open', 'away from Cairn', 'away with local storage at quota'] as const) {
+  test(`deleting a conversation clears its UUID and slug drafts from a tab that is ${state}`, async ({ page, workspace }) => {
+    const quota = state === 'away with local storage at quota'
     const chat = await workspace.api('/api/chats', 'POST', {})
+    const trashed = quota ? await workspace.api('/api/chats', 'POST', {}) : undefined
+    if (trashed) {
+      await useRelayForHttpMocks(page)
+      workspace.service.store.put('chats', {
+        ...trashed,
+        lifecycle: 'trash',
+        trashedAt: Date.now() - 86400000,
+        purgeAt: Date.now() + 86400000,
+      })
+    }
+
     const conversation = workspacePath(`/chats/${chat.slug}`)
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
@@ -1328,33 +1340,50 @@ for (const away of [false, true]) {
       slug,
       uidDraft,
       slugDraft,
+      trashedSlug,
     }) => {
       const key = Object.keys(sessionStorage).find(key => key.endsWith(`:${id}`) && sessionStorage.getItem(key) === uidDraft)
       if (!key)
         throw new Error('Expected the resolved UUID draft')
       sessionStorage.setItem(key.slice(0, -id.length) + slug, slugDraft)
+      if (trashedSlug)
+        sessionStorage.setItem(key.slice(0, -id.length) + trashedSlug, 'Keep the recoverable trash draft')
     }, {
       id: chat.id,
       slug: chat.slug,
       uidDraft,
       slugDraft,
+      trashedSlug: trashed?.slug,
     })
 
-    if (away)
+    if (state !== 'open')
       await page.goto('about:blank')
 
     const tab = await page.context().newPage()
     try {
       await tab.goto(new URL(conversation, workspace.url).href)
       await tab.getByRole('button', { name: 'Chat details', exact: true }).click()
+      if (quota)
+        await fillBrowserStorage(tab, 'localStorage')
+
       await tab.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
       await tab.getByRole('button', { name: 'Delete now', exact: true }).click()
       await expect(tab).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
-      if (away)
+      if (quota) {
+        await expect.poll(() => workspace.service.store.get('chats', chat.id)).toBeUndefined()
+        expect(await tab.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-draft-deleted:')))).toEqual([])
+      }
+
+      const readTrash = trashed && page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.slug}`))
+      if (state !== 'open')
         await page.goto(new URL(workspacePath('/chats'), workspace.url).href)
       await expect(composer).toHaveValue('')
       await expect.poll(() => page.evaluate(({ id, slug }) => Object.keys(sessionStorage)
         .filter(key => key.startsWith('cairn-chat-draft') && [id, slug].some(chat => key.endsWith(`:${chat}`) || key.endsWith(`:${chat}:plan`))), { id: chat.id, slug: chat.slug })).toEqual([])
+      if (readTrash) {
+        expect((await readTrash).status()).toBe(200)
+        expect(await page.evaluate(() => Object.values(sessionStorage))).toContain('Keep the recoverable trash draft')
+      }
     }
     finally {
       await tab.close()

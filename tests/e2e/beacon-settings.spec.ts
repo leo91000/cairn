@@ -1,5 +1,6 @@
 import type { Page, Request } from '@playwright/test'
 import type { Workspace } from './fixtures'
+import { Buffer } from 'node:buffer'
 import { renderedOutlineContrast, renderedPlaceholderContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import {
   expectClearedDraftStaysCleared,
@@ -1099,6 +1100,94 @@ isolatedWorkspaceTest('sending an edited path-based Account draft keeps the orig
   await expectEditedAccountDraftSurvivesSend(page, workspaceUrl)
 })
 
+isolatedWorkspaceTest('undoing an edit during attachment upload does not restore the sent Account draft', async ({ page, workspace }) => {
+  await enableChatPlan(workspace.api)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const workspaceUrl = new URL(workspacePath(`/chats/${chat.slug}`), workspace.url).href
+  await useRelayForHttpMocks(page)
+  await page.goto(workspaceUrl)
+  await signIn(page)
+
+  const text = 'Plan the release with the attached notes'
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  const plan = page.getByRole('button', { name: 'Plan first', exact: true })
+  await composer.fill(text)
+  await plan.click()
+  await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+  await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+  const back = page.getByRole('link', { name: 'Back to Cairn', exact: true })
+  await expect(back).toHaveAttribute('href', /[?&]cairn_account_drafts=[a-f0-9-]+/)
+  const snapshot = new URL((await back.getAttribute('href'))!, page.url()).href
+  await back.click()
+  await expect(composer).toHaveValue(text)
+  await expect(plan).toHaveAttribute('aria-pressed', 'true')
+
+  // Recover the text and Plan from the snapshot in a tab with empty session storage.
+  const sender = await page.context().newPage()
+  const releaseUpload = Promise.withResolvers<void>()
+  const releaseMessage = Promise.withResolvers<void>()
+  try {
+    await useRelayForHttpMocks(sender)
+    await sender.goto(snapshot)
+    const message = sender.getByRole('textbox', { name: 'Message', exact: true })
+    const senderPlan = sender.getByRole('button', { name: 'Plan first', exact: true })
+    await expect(message).toHaveValue(text)
+    await expect(senderPlan).toHaveAttribute('aria-pressed', 'true')
+    await sender.getByLabel('Attach files', { exact: true }).setInputFiles({
+      name: 'release.txt',
+      mimeType: 'text/plain',
+      buffer: Buffer.from('Release notes'),
+    })
+    const attachments = `**/api/chats/${chat.id}/attachments/*?name=*`
+    const messages = `**/api/chats/${chat.id}/messages`
+    const uploadStarted = Promise.withResolvers<void>()
+    const messageStarted = Promise.withResolvers<void>()
+    await sender.route(attachments, async (route) => {
+      uploadStarted.resolve()
+      await releaseUpload.promise
+      await route.continue()
+    })
+    await sender.route(messages, async (route) => {
+      expect(route.request().postDataJSON()).toMatchObject({ text, plan: true })
+      messageStarted.resolve()
+      await releaseMessage.promise
+      await route.continue()
+    })
+
+    await sender.getByRole('button', { name: 'Send', exact: true }).click()
+    await uploadStarted.promise
+    await message.fill('Change the draft while the attachment uploads')
+    releaseUpload.resolve()
+    await messageStarted.promise
+    await message.fill(text)
+    releaseMessage.resolve()
+
+    await expect(message).toHaveValue('')
+    await sender.reload()
+    await expect(senderPlan).toHaveAttribute('aria-pressed', 'true')
+    await expect(message).toHaveValue('')
+    await sender.goto(snapshot)
+    await expect(sender).toHaveURL(workspaceUrl)
+    await expect(senderPlan).toHaveAttribute('aria-pressed', 'true')
+    await expect(message).toHaveValue('')
+
+    const freshTab = await page.context().newPage()
+    try {
+      await freshTab.goto(snapshot)
+      await expect(freshTab.getByText(text, { exact: true }).first()).toBeVisible()
+      await expect(freshTab.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('')
+    }
+    finally {
+      await freshTab.close()
+    }
+  }
+  finally {
+    releaseUpload.resolve()
+    releaseMessage.resolve()
+    await sender.close()
+  }
+})
+
 for (const toggleBack of [false, true]) {
   const title = toggleBack
     ? 'sending after toggling Plan twice invalidates the original Account return link'
@@ -1484,11 +1573,12 @@ isolatedWorkspaceTest('remote device revocation scrubs session drafts and Accoun
   }
 })
 
-for (const [title, text] of [
+for (const [title, text, backFromProvider] of [
   ['path-based OAuth returns a legacy draft through an opaque ID', 'sample'],
+  ['Browser Back from Google then reloading keeps the signed-out legacy draft', 'sample', true],
   ['reloading after path-based OAuth cancellation keeps the legacy draft for retry', 'retry-sample'],
   ['path-based OAuth returns a legacy draft when session storage is full', 'quota-oauth'],
-]) {
+] as const) {
   isolatedWorkspaceTest(title, async ({ page, workspace }) => {
     const destination = new URL(workspacePath('/chats'), workspace.url).href
     const legacy = `${destination}?draft=${text}`
@@ -1533,6 +1623,15 @@ for (const [title, text] of [
       await fillSessionStorage(page)
 
     await google.click()
+    if (backFromProvider) {
+      await expect(page.getByRole('link', { name: 'Authorize fixture sign-in', exact: true })).toBeVisible()
+      await page.goBack()
+      await expect(page).toHaveURL(destination)
+      await page.reload()
+      await expect(page).toHaveURL(destination)
+      await google.click()
+    }
+
     if (text === 'retry-sample') {
       await page.getByRole('link', { name: 'Cancel fixture sign-in', exact: true }).click()
       await expect(page.getByText('Sign-in was cancelled or could not be verified.', { exact: false })).toBeVisible()

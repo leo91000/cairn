@@ -23,6 +23,7 @@ import {
   prepareWorkspaceDraftSend,
   readWorkspaceDraft,
   reconcileConversationDraft,
+  reconcileMissingConversationDrafts,
   reconcileWorkspaceDrafts,
   rememberDraftAccount,
   restoreAccountDrafts,
@@ -720,4 +721,88 @@ it('retains the empty Plan draft in the quota fallback after sending', () => {
   clearPendingWorkspaceDrafts()
   expect(restoreAccountDrafts(undefined, id, scope)).toBe(true)
   expect(readWorkspaceDraft(chat)).toEqual({ text: '', plan: 'true' })
+})
+
+it.each([false, true])('accepts a submission after an upload-time edit is undone (existing conversation: %s)', (existing) => {
+  const key = existing ? chat : provisional
+  const text = 'Plan before attaching a file'
+  saveWorkspaceDraft(key, text, 'true', { scope })
+  const snapshot = stashAccountDrafts(scope.accountId, scope.installationId)
+  vi.stubGlobal('sessionStorage', storage())
+  restoreAccountDrafts(snapshot, undefined, scope)
+
+  const acceptSend = prepareWorkspaceDraftSend(scope, key, { text, plan: true }, existing ? 'chat-id' : undefined)
+  saveWorkspaceDraft(key, 'Edit while uploading', 'true', { scope })
+  saveWorkspaceDraft(key, text, 'true', { scope })
+  acceptSend()
+
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(snapshot, undefined, scope)
+  expect(readWorkspaceDraft(key)).toEqual({ text: '', plan: 'true' })
+  vi.stubGlobal('sessionStorage', storage())
+  restoreAccountDrafts(snapshot, undefined, scope)
+  expect(readWorkspaceDraft(key).text).toBeNull()
+})
+
+it.each(['deletion', 'sign-out'])('makes room for a %s marker using the oldest Cairn caches first', (kind) => {
+  const oldest = crypto.randomUUID()
+  const newer = crypto.randomUUID()
+  const oldBatch = backupKey(oldest)
+  const newBatch = backupKey(newer)
+  const oldTombstone = 'cairn-draft-deleted:installation:older'
+  const newTombstone = 'cairn-draft-deleted:installation:newer'
+  for (const [key, offset] of [[oldBatch, 1000], [newBatch, 2000]] as const)
+    localStorage.setItem(key, JSON.stringify({ expiresAt: Date.now() + offset, entries: [[otherChat, { text: 'cached' }]] }))
+  for (const [key, offset] of [[oldTombstone, 1000], [newTombstone, 2000]] as const)
+    localStorage.setItem(key, JSON.stringify({ installationId: 'installation', ids: [key], expiresAt: Date.now() + offset }))
+  localStorage.setItem('external-data', 'untouched')
+  const set = localStorage.setItem.bind(localStorage)
+  vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+    if ([oldBatch, newBatch, oldTombstone].some(key => localStorage.getItem(key) !== null))
+      throw new DOMException('Storage full', 'QuotaExceededError')
+    set(key, value)
+  })
+
+  if (kind === 'deletion') {
+    forgetConversationDrafts(scope.installationId, 'chat-id', 'chat-slug')
+    expect(JSON.parse(localStorage.getItem('cairn-draft-deleted:installation:chat-id')!).ids).toEqual(['chat-id', 'chat-slug'])
+  }
+  else {
+    rotateDraftGeneration(scope.accountId)
+    expect(localStorage.getItem('cairn-draft-generation:member')).toMatch(/^\d+$/)
+  }
+
+  expect(localStorage.getItem(oldBatch)).toBeNull()
+  expect(localStorage.getItem(newBatch)).toBeNull()
+  expect(localStorage.getItem(oldTombstone)).toBeNull()
+  expect(localStorage.getItem(newTombstone)).not.toBeNull()
+  expect(localStorage.getItem('external-data')).toBe('untouched')
+})
+
+it('reconciles UUID and slug drafts against confirmed absence even when external storage takes the quota', async () => {
+  const trashed = workspaceDraftKey(scope, 'trashed-chat', '', '')
+  const otherInstallation = workspaceDraftKey({ ...scope, installationId: 'elsewhere' }, 'chat-id', '', '')
+  for (const key of [chat, slug, otherChat, trashed, provisional, otherInstallation])
+    saveWorkspaceDraft(key, key, 'true', { scope: key === otherInstallation ? { ...scope, installationId: 'elsewhere' } : scope })
+  const legacy = 'cairn-chat-draft:installation:legacy-slug'
+  sessionStorage.setItem(legacy, 'legacy text')
+
+  localStorage.setItem('external-data', 'untouched')
+  vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
+    throw new DOMException('Storage full', 'QuotaExceededError')
+  })
+  const awayTab = sessionStorage
+  vi.stubGlobal('sessionStorage', storage())
+  forgetConversationDrafts(scope.installationId, 'chat-id', 'chat-slug')
+  vi.stubGlobal('sessionStorage', awayTab)
+  expect(localStorage.length).toBe(1)
+  const confirmed = vi.fn(async (id: string) => ['chat-id', 'chat-slug', 'legacy-slug'].includes(id))
+  await reconcileMissingConversationDrafts(scope, [{ id: 'chat-id-other' }], confirmed, new AbortController().signal)
+
+  expect(confirmed.mock.calls.flat().sort()).toEqual(['chat-id', 'chat-slug', 'legacy-slug', 'trashed-chat'])
+  for (const key of [chat, slug])
+    expect(readWorkspaceDraft(key)).toEqual({ text: null, plan: null })
+  expect(sessionStorage.getItem(legacy)).toBeNull()
+  for (const key of [otherChat, trashed, provisional, otherInstallation])
+    expect(readWorkspaceDraft(key)).toEqual({ text: key, plan: 'true' })
 })

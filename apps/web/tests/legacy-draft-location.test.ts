@@ -95,6 +95,39 @@ it('only sends the origin as the referrer for Beacon account requests', async ()
   })
 })
 
+it.each([false, true])('recovers the sign-in handoff from the departing history entry after Back and reload (session quota: %s)', async (full) => {
+  const path = '/installations/quiet-cedar/chats'
+  const url = new URL(`https://cairn.test${path}?draft=sample`)
+  const history = {
+    state: { position: 2 },
+    replaceState(state: { position: number }, _title: string, href?: string) {
+      this.state = state
+      if (href)
+        url.href = href
+    },
+  }
+  vi.stubGlobal('window', { location: url, history })
+  vi.stubGlobal('sessionStorage', storage())
+  vi.stubGlobal('localStorage', storage())
+  if (full)
+    vi.spyOn(sessionStorage, 'setItem').mockImplementation(() => { throw new DOMException('Storage full', 'QuotaExceededError') })
+
+  captureLegacyDraft()
+  const callback = legacyDraftSignInReturnPath(new URL(url))
+  const id = new URL(callback, url.origin).searchParams.get(legacyDraftHandoffParam)
+  expect(id).toMatch(/^[a-f0-9-]{36}$/)
+  expect(history.state).toEqual({ position: 2, cairnLegacyDraftHandoffId: id })
+  expect(url.search).toBe('')
+
+  vi.resetModules()
+  const reloaded = await import('../src/legacy-draft-location')
+  reloaded.captureLegacyDraft()
+  reloaded.forgetLegacyAccountDrafts(undefined, { preserveIncoming: true })
+  expect(reloaded.legacyDraftSignInReturnPath(new URL(url))).toBe(callback)
+  reloaded.restoreLegacyDraft('account-id')
+  expect(reloaded.takeLegacyDraft(path)).toBe('sample')
+})
+
 function storage() {
   const entries = new Map<string, string>()
   return {

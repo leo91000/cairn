@@ -98,6 +98,10 @@ test('Back to Cairn recovers the first quota-limited draft after ten more Accoun
   await runInstallationSubdomainJourney(page, browser, testInfo, 'concurrent-drafts')
 })
 
+test('keyboard shortcuts from central Account focus the destination and preserve a quota-limited draft', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'account-shortcuts')
+})
+
 for (const storage of ['session', 'quota'] as const) {
   test(`subdomain Account returns a member's provisional Plan draft (${storage})`, async ({ page, browser }, testInfo) => {
     await runInstallationSubdomainJourney(page, browser, testInfo, `provisional-${storage}`)
@@ -108,7 +112,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-quota' | 'legacy-session-error' | 'legacy-transfer-deletion' | 'legacy-sign-in' | 'legacy-oauth' | 'concurrent-oauth' | 'newer-slug-transfer' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
+  scenario: 'account-access' | 'account-shortcuts' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-quota' | 'legacy-session-error' | 'legacy-transfer-deletion' | 'legacy-sign-in' | 'legacy-oauth' | 'concurrent-oauth' | 'newer-slug-transfer' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -619,6 +623,38 @@ async function runInstallationSubdomainJourney(
         for (const value of [request.url(), await request.headerValue('referer'), await page.evaluate(() => document.referrer)])
           expect(decodeURIComponent(value ?? '').replaceAll('+', ' ')).not.toContain(text)
       }
+    }
+
+    if (scenario === 'account-shortcuts') {
+      const workspace = `${hostedOrigin}/chats`
+      const text = 'Continue this draft after leaving Account with a shortcut'
+      await page.goto(workspace)
+      await expect(composer).toBeEditable()
+      await fillSessionStorage(page)
+      await composer.fill(text)
+      expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
+
+      const destinations = [
+        ['r', '/rules', page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })],
+        ['f', '/', page.locator('.fil [data-responsive-nav="fil-filter"]:visible')],
+        ['u', '/runs', page.getByRole('heading', { name: 'Run history', exact: true, level: 1 })],
+      ] as const
+      for (const [key, path, focus] of destinations) {
+        const draftId = await openAccountWithDraft(text, workspace)
+        const arrival = page.waitForRequest(request => request.isNavigationRequest() && request.url().startsWith(`${hostedOrigin}${path}?`))
+        await page.keyboard.press('g')
+        await page.keyboard.press(key)
+        const url = new URL((await arrival).url())
+        expect(url.searchParams.get(opaqueDraftId)).toBe(draftId)
+        expect(url.searchParams.get('cairn_workspace_keyboard')).toBe('destination')
+        await expect(page).toHaveURL(`${hostedOrigin}${path}`)
+        await expect(focus).toBeFocused()
+
+        await page.getByRole('complementary', { name: 'Sidebar' }).getByRole('link', { name: 'New conversation', exact: true }).click()
+        await expect(composer).toHaveValue(text)
+      }
+
+      return
     }
 
     if (scenario === 'isolated-send' || scenario === 'edited-send') {

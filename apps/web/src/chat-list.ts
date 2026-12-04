@@ -1,6 +1,8 @@
 import type { ChatView } from '../../../packages/contracts/chats'
 import { onScopeDispose, ref, watch } from 'vue'
-import { state } from './api'
+import { getChat } from '../../../packages/contracts/generated/getChat'
+import { api, ApiError, state } from './api'
+import { documentLifetime } from './document-lifetime'
 import {
   cacheScope,
   forgetHistory,
@@ -9,6 +11,7 @@ import {
   writeChatList,
 } from './history-cache'
 import { cacheSession, useLiveRun } from './use-live-run'
+import { captureWorkspaceDraftScope, reconcileMissingConversationDrafts } from './workspace-drafts'
 
 // Active conversations known to the shell: the Fil, search and badges.
 export const chatList = ref<ChatView[]>([])
@@ -19,6 +22,7 @@ export const chatPlanEnabled = ref(false)
 let known = false
 // The list shown came from a server stream, not from storage.
 let served = false
+let draftCheck: { session: string, signal: AbortSignal } | undefined
 /** The server's list waiting to be saved: saving serializes it, at most every few seconds. */
 let unsaved: { session: string, chats: ChatView[], planTurnsEnabled: boolean } | undefined
 let saveTimer: ReturnType<typeof setTimeout> | undefined
@@ -61,6 +65,34 @@ function forgetRemoved(previous: ChatView[], chats: ChatView[], spareRecent = fa
   }).catch(() => {})
 }
 
+function checkConversationDrafts(chats: ChatView[]) {
+  if (!state.authenticated || state.signingOut || !state.csrf)
+    return
+
+  const session = cacheSession()
+  const { signal } = documentLifetime.value
+  if (draftCheck?.session === session && draftCheck.signal === signal)
+    return
+
+  draftCheck = { session, signal }
+  const scope = captureWorkspaceDraftScope(state.accountId, state.installationId)
+  const current = () => !signal.aborted && state.authenticated && !state.signingOut && state.accountId === scope.accountId && cacheSession() === session
+  void reconcileMissingConversationDrafts(scope, chats, async (id) => {
+    if (!current())
+      return false
+
+    try {
+      await getChat((path, options) => api(path, { ...options, signal }), { chatId: id })
+      return false
+    }
+    catch (error) {
+      // The active list omits trash. The detail route resolves UUIDs and
+      // slugs across lifecycle states, and reports a missing record explicitly.
+      return current() && error instanceof ApiError && error.status === 404 && error.message === 'Chat not found'
+    }
+  }, signal)
+}
+
 /** Shows a list from a stream; a saved one only until the server's list arrives. */
 export function publishChats(chats: ChatView[], options: { saved?: boolean, planTurnsEnabled?: boolean } = {}) {
   if (options.saved && known)
@@ -72,6 +104,8 @@ export function publishChats(chats: ChatView[], options: { saved?: boolean, plan
   chatList.value = chats
   chatPlanEnabled.value = options.planTurnsEnabled === true
   known = true
+  if (!options.saved)
+    checkConversationDrafts(chats)
   // A snapshot that keeps the same list and Plan setting saves nothing again.
   const planTurnsEnabled = options.planTurnsEnabled === true
   const pending = unsaved ?? lastSaved
@@ -86,6 +120,7 @@ function reset() {
   chatPlanEnabled.value = false
   known = false
   served = false
+  draftCheck = undefined
   unsaved = undefined
   lastSaved = undefined
   clearTimeout(saveTimer)

@@ -1,3 +1,4 @@
+import type { RouteLocationResolved } from 'vue-router'
 import { createRouter, createWebHistory } from 'vue-router'
 import {
   installationRoute,
@@ -15,9 +16,27 @@ import {
   installationUrl,
   rememberAccountDraftReturn,
   rememberWorkingDraft,
+  workspaceKeyboardDestination,
+  workspaceKeyboardReturnParam,
 } from './beacon-location'
 
 import { accountDraftReturnParam, activeWorkingDraftId, stashAccountDrafts } from './workspace-drafts'
+
+function leavesCentralAccount(path: string) {
+  return installationSubdomains && installationRoute && state.ready && state.authenticated && centralAccount && path !== '/settings/account'
+}
+
+export function workspaceNavigationTarget(to: RouteLocationResolved, keyboard: boolean) {
+  if (keyboard && leavesCentralAccount(to.path)) {
+    return {
+      path: to.path,
+      query: { ...to.query, [workspaceKeyboardReturnParam]: workspaceKeyboardDestination },
+      hash: to.hash,
+    }
+  }
+
+  return to.fullPath
+}
 
 export function workspaceRouter(base = '/') {
   const router = createRouter({
@@ -96,18 +115,17 @@ export function workspaceRouter(base = '/') {
     if (to.path === '/' && typeof to.query.rule === 'string')
       return { path: '/rules', query: to.query }
 
-    if (installationSubdomains && installationRoute && state.ready && state.authenticated) {
-      if (!centralAccount && to.path === '/settings/account') {
-        const keyboard = to.query[accountKeyboardFocusParam] === '1'
-        redirect(accountSettingsUrl(installationRoute, false, state.accountId, state.installationId, keyboard))
-        return false
-      }
+    if (installationSubdomains && installationRoute && state.ready && state.authenticated
+      && !centralAccount && to.path === '/settings/account') {
+      const keyboard = to.query[accountKeyboardFocusParam] === '1'
+      redirect(accountSettingsUrl(installationRoute, false, state.accountId, state.installationId, keyboard))
+      return false
+    }
 
-      if (centralAccount && to.path !== '/settings/account') {
-        const destination = forwardWorkspaceReturn(new URL(installationUrl(installationRoute, to.fullPath)), installationRoute)
-        redirect(destination.href)
-        return false
-      }
+    if (leavesCentralAccount(to.path)) {
+      const destination = forwardWorkspaceReturn(new URL(installationUrl(installationRoute, to.fullPath)), installationRoute)
+      redirect(destination.href)
+      return false
     }
 
     if (!installationSubdomains && state.accountId && state.installationId

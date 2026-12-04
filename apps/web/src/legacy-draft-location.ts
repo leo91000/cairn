@@ -103,7 +103,7 @@ export function forwardLegacyDraft(target: URL, accountId?: string) {
       globalThis[storage].setItem(key, saved)
       target.searchParams.set(legacyDraftHandoffParam, id)
       incomingDraft = undefined
-      return
+      return id
     }
     catch {}
   }
@@ -113,10 +113,19 @@ export function legacyDraftSignInReturnPath(destination: URL) {
   if (chatPath(destination.pathname))
     destination.searchParams.delete('draft')
 
-  forwardLegacyDraft(destination)
-  if (pendingHandoff && !destination.searchParams.has(legacyDraftHandoffParam)
-    && destination.origin === window.location.origin && destination.pathname === window.location.pathname) {
-    destination.searchParams.set(legacyDraftHandoffParam, pendingHandoff)
+  const handoff = forwardLegacyDraft(destination)
+  if (destination.origin === window.location.origin && destination.pathname === window.location.pathname) {
+    if (handoff) {
+      // Browser Back from the provider can reload this same history entry.
+      pendingHandoff = handoff
+      try {
+        window.history.replaceState({ ...window.history.state, [handoffHistoryKey]: handoff }, '')
+      }
+      catch {}
+    }
+
+    if (pendingHandoff && !destination.searchParams.has(legacyDraftHandoffParam))
+      destination.searchParams.set(legacyDraftHandoffParam, pendingHandoff)
   }
 
   return `${destination.pathname}${destination.search}${destination.hash}`

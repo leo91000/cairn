@@ -899,7 +899,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   const target = detail.value ?? createdChat
   const targetAgent = agentId.value
   const targetProject = projectId.value || null
-  const originDraftKey = draftKey
+  const acceptDraftSend = prepareWorkspaceDraftSend(draftScope, draftKey, { text: originalDraft, plan: originalPlan }, target?.id, target?.slug)
   submitting.value = true
   const origin = chatId.value
   const generation = compositionGeneration
@@ -980,7 +980,6 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       }
     }
 
-    const acceptDraftSend = prepareWorkspaceDraftSend(draftScope, originDraftKey, { text: originalDraft, plan: originalPlan }, chat.id, chat.slug)
     if (editingMessage)
       await editChatMessage(api, { chatId: chat.id, messageId: editingMessage, message: submission.message })
     else

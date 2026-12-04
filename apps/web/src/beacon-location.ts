@@ -34,6 +34,7 @@ export function installationUrl(slug: string, path = '/') {
 
 export const workspaceReturnParam = 'cairn_workspace_return'
 export const workspaceKeyboardReturnParam = 'cairn_workspace_keyboard'
+export const workspaceKeyboardDestination = 'destination'
 export const accountKeyboardFocusParam = 'cairn_account_focus'
 const workspaceReturnStoragePrefix = 'cairn-workspace-return:'
 let lastWorkspacePath = '/'
@@ -189,14 +190,15 @@ export function installationReturnPath(slug: string, candidate: string | null): 
 }
 
 export function forwardWorkspaceReturn(destination: URL, slug: string): URL {
-  if (!settingsPage(destination.pathname))
-    return destination
   const params = new URL(window.location.href).searchParams
-  const returnPath = installationReturnPath(slug, params.get('workspace_return') ?? params.get('return_to'))
-    ?? normalizeWorkspacePath(destination.searchParams.get(workspaceReturnParam))
-  destination.searchParams.delete(workspaceReturnParam)
-  if (returnPath && !settingsPage(new URL(returnPath, destination.origin).pathname))
-    destination.searchParams.set(workspaceReturnParam, returnPath)
+  if (settingsPage(destination.pathname)) {
+    const returnPath = installationReturnPath(slug, params.get('workspace_return') ?? params.get('return_to'))
+      ?? normalizeWorkspacePath(destination.searchParams.get(workspaceReturnParam))
+    destination.searchParams.delete(workspaceReturnParam)
+    if (returnPath && !settingsPage(new URL(returnPath, destination.origin).pathname))
+      destination.searchParams.set(workspaceReturnParam, returnPath)
+  }
+
   const draftReturn = params.get(accountDraftReturnParam)
   if (installationSubdomains && destination.origin === new URL(installationUrl(slug)).origin && validAccountDraftReturn(draftReturn))
     destination.searchParams.set(accountDraftReturnParam, draftReturn)

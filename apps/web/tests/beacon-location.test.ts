@@ -53,6 +53,22 @@ it('keeps path routing available before wildcard DNS and TLS are enabled', async
   expect(links.installationUrl('quiet-cedar-1234abcd', '/chats/test')).toBe('https://cairn.test/installations/quiet-cedar-1234abcd/chats/test')
 })
 
+it.each(['/', '/rules', '/runs', '/settings'])('forwards the Account snapshot with keyboard navigation to %s', async (path) => {
+  const slug = 'quiet-cedar-1234abcd'
+  const id = crypto.randomUUID()
+  const origin = 'https://cairn.test'
+  const workspace = `https://${slug}.cairn.test`
+  const links = await location(origin, `${origin}/installations/${slug}/settings/account?cairn_account_drafts=${id}&workspace_return=${workspace}/chats`)
+  const target = new URL(links.installationUrl(slug, path))
+  target.searchParams.set(links.workspaceKeyboardReturnParam, links.workspaceKeyboardDestination)
+
+  links.forwardWorkspaceReturn(target, slug)
+  expect(target.searchParams.get('cairn_account_drafts')).toBe(id)
+  expect(target.searchParams.get(links.workspaceKeyboardReturnParam)).toBe(links.workspaceKeyboardDestination)
+  expect(target.searchParams.get(links.workspaceReturnParam)).toBe(path === '/settings' ? '/chats' : null)
+  expect(links.forwardWorkspaceReturn(new URL('https://another.cairn.test/rules'), slug).searchParams.has('cairn_account_drafts')).toBe(false)
+})
+
 it('only restores account return links to accessible installations', async () => {
   const links = await location('https://cairn.test', 'https://cairn.test/')
   const installations = [{ id: 'uuid', slug: 'quiet-cedar-1234abcd' }]

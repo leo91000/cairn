@@ -4,12 +4,17 @@ import { expect, useRelayForHttpMocks } from './fixtures'
 import { sidebar } from './navigation'
 
 export async function fillSessionStorage(page: Page) {
-  await page.evaluate(() => {
+  await fillBrowserStorage(page, 'sessionStorage')
+}
+
+export async function fillBrowserStorage(page: Page, name: 'sessionStorage' | 'localStorage') {
+  await page.evaluate((name) => {
+    const storage = window[name]
     let length = 0
     for (let step = 1024 * 1024; step >= 1; step /= 2) {
       while (true) {
         try {
-          sessionStorage.setItem('test-quota-padding', 'x'.repeat(length + step))
+          storage.setItem('test-quota-padding', 'x'.repeat(length + step))
           length += step
         }
         catch (error) {
@@ -19,7 +24,7 @@ export async function fillSessionStorage(page: Page) {
         }
       }
     }
-  })
+  }, name)
 }
 
 export async function expectNewerProvisionalDraftSurvives(page: Page, workspaceUrl: string, agentName: string) {
