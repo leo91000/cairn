@@ -2,9 +2,10 @@
 use super::{Attempt, Db, FRESH_HEARTBEAT_MS, Result, Service, Value, native_default_disk_mib};
 use crate::{
     environment_expiration::{
-        ReclaimState, ScheduledRetirement, expire_capacity_victim, pressure_reclaim_state,
+        ReclaimState, ScheduledRetirement, pressure_reclaim_state, reclaim_under_pressure,
         scheduled_retirement, usable_capacity_sample,
     },
+    native::policy::{self, AuthorityProof},
     nodes::{self, disk_capacity},
     validation::text,
 };
@@ -25,6 +26,30 @@ enum Plan {
     Expire(String),
 }
 
+fn has_eligible_agent(db: &Db<'_>, node: &Value) -> Result<bool> {
+    let Some(accounts) = node["nativeAccounts"]
+        .as_array()
+        .filter(|accounts| !accounts.is_empty())
+    else {
+        return Ok(false);
+    };
+    let authority = AuthorityProof::load(db)?;
+    let id = text(node, "id");
+    for agent in db.agent_snapshots()? {
+        if policy::supports(&agent, "native")
+            && nodes::agent_allows(&agent, id)
+            && nodes::native_mode::reviewed(node, &agent)
+        {
+            for account in accounts.iter().filter_map(Value::as_str) {
+                if authority.account_can_use_agent(db, account, text(&agent, "id"))? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn select(
     db: &Db<'_>,
     node: &Value,
@@ -42,7 +67,7 @@ fn select(
         || node["pressure"].is_string()
         || node["maintenance"].is_string()
         || node["exclusiveReservation"].is_object()
-        || !crate::native::policy::node_native(node)
+        || !policy::node_native(node)
         || !nodes::native_mode::applied(node)
         || !nodes::seen_within(node, FRESH_HEARTBEAT_MS)
     {
@@ -94,12 +119,7 @@ fn select(
     }
 
     let model = pressure.model(node, attempts);
-    let proof = if pressure.reflink_pool_verified {
-        model.reflink_pressure_floor(free)
-    } else {
-        None
-    }
-    .unwrap_or_else(|| disk_capacity::Model::pressure_floor(free));
+    let proof = model.reserve_pressure_floor(free, pressure.reflink_pool_verified);
     // Work towards the next attainable start. A small pool may be unable to
     // reach the whole requested reserve even after reclaiming every idle disk.
     let required = (1..=starts).find_map(|count| {
@@ -114,6 +134,10 @@ fn select(
     let Some(required) = required else {
         return Ok(None);
     };
+
+    if !has_eligible_agent(db, node)? {
+        return Ok(None);
+    }
 
     let mut by_run = HashMap::<&str, Vec<&Attempt>>::new();
     for attempt in attempts {
@@ -188,20 +212,8 @@ fn select(
     Ok(Some(Plan::Measure(prefix)))
 }
 
+/// Run inside the conversation cleanup pass with its storage locks held.
 pub(crate) async fn maintain(s: &Service) -> Result<()> {
-    if s.store.read(|db| target(db)).await? == 0 {
-        return Ok(());
-    }
-
-    let _process_lock = match crate::conversation_lifecycle::storage_lock(&s.config.data_dir) {
-        Ok(lock) => lock,
-        Err(error) if error.is_conflict() => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let Ok(_storage) = s.conversation_storage_lock.try_lock() else {
-        return Ok(());
-    };
-
     let excluded: HashSet<_> = s.worker.active.lock().await.keys().cloned().collect();
     let selected = s
         .store
@@ -249,7 +261,7 @@ pub(crate) async fn maintain(s: &Service) -> Result<()> {
             {
                 return Ok(false);
             }
-            expire_capacity_victim(db, &node, &run)?;
+            reclaim_under_pressure(db, &node, &run, None)?;
             Ok(true)
         })
         .await?;
@@ -266,7 +278,7 @@ mod tests {
     use crate::{
         attempt_fixture::DbAttemptFixture,
         common::run_fixture::DbRunFixture,
-        config::{id, now},
+        config::{MAIN_AGENT_ID, id, now},
         node_fixture::DbNodeFixture,
     };
     use serde_json::json;
@@ -277,16 +289,19 @@ mod tests {
         let service = Service::new(crate::common::config(directory.path()))
             .await
             .unwrap();
-        let (node_id, victim, busy) = service.store.transaction(|db| {
+        let (node_id, victim, busy, due) = service.store.transaction(|db| {
             let gib = 1024 * disk_capacity::MIB;
             let at = now();
             let node_id = id();
+            let account = id();
             let victim = id();
             let attempt = id();
             let busy = id();
             let busy_attempt = id();
+            let due = id();
             let mut node = json!({
                     "id": node_id, "accepting": true, "lastSeen": at, "nativeEnabled": true,
+                    "nativeAccounts": [account],
                 "executionReady": true, "runtimeId": nodes::component_runtime(),
                     "capabilities": { "backend": "native", "nativeModeProtocol": 1 },
                     "nativeModeObserved": { "mode": "protected", "status": "applied" },
@@ -294,6 +309,9 @@ mod tests {
                 "slots": 4, "diskGrowthProtocol": 1,
             });
             db.put_node_fixture(&node)?;
+            db.save_conversation_boundary(&json!({
+                "id": due, "lastActivityAt": at - 8 * crate::conversation_lifecycle::DAY,
+            }))?;
             for (run, attempt_id, age, status) in [
                 (&victim, &attempt, 1, "succeeded"),
                 (&busy, &busy_attempt, 2, "waiting"),
@@ -352,6 +370,21 @@ mod tests {
 
             publish(&mut node, report(90, Value::Null))?;
             assert_eq!(select(db, &node, &attempts, 2, &excluded)?, None);
+            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None, "no live native authority");
+            let mut agent = db.agent(MAIN_AGENT_ID)?.unwrap();
+            agent.settings.access.backend = "native".into();
+            agent.settings.access.nodes = Some(vec![node_id.clone()]);
+            db.save_agent(&agent)?;
+            db.set("native-authority", &json!({
+                "observedAt": at, "accounts": { (&account): { "accessId": id() } },
+            }), None)?;
+            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None, "no matching member grant");
+            db.set("native-authority", &json!({
+                "observedAt": at, "accounts": { (&account): { "accessId": format!("owner:{}:{account}", id()) } },
+            }), None)?;
+            node["nativeAccounts"] = json!([]);
+            assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None, "no trusted native account");
+            node["nativeAccounts"] = json!([account]);
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, Some(Plan::Measure(vec![victim.clone()])));
             disk_capacity::request_headroom_measurement(db, &node_id, std::slice::from_ref(&victim))?;
             assert_eq!(
@@ -365,6 +398,29 @@ mod tests {
             assert_eq!(select(db, &node, &attempts, 3, &HashSet::from([victim.clone()]))?, None);
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, Some(Plan::Expire(victim.clone())));
 
+            db.0.execute_batch("SAVEPOINT distinct_pool")?;
+            let mut distinct = node.clone();
+            distinct["limits"]["diskMiB"] = (128 * 1024).into();
+            let active = id();
+            db.put_attempt_fixture(&json!({
+                "id": active, "runId": busy, "nodeId": node_id, "createdAt": at - 1,
+                "resources": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 },
+            }))?;
+            let mut sample = report(180, json!(20 * gib));
+            sample["usedBytes"] = (20 * gib).into();
+            sample["retainedBytes"] = json!({ (&victim): 20 * gib });
+            sample["exclusivePoolUsage"] = json!({
+                "unownedPoolBytes": 20 * gib, "outsidePoolBytes": 0,
+                "usablePoolBytes": 200 * gib, "matchedAttempts": [active],
+            });
+            publish(&mut distinct, sample)?;
+            assert_eq!(
+                select(db, &distinct, &db.attempts()?, 3, &excluded)?,
+                Some(Plan::Expire(victim.clone())),
+                "measured ext4 ownership leaves room for three starts after expiration",
+            );
+            db.0.execute_batch("ROLLBACK TO distinct_pool; RELEASE distinct_pool")?;
+
             node["runtimeSlots"] = 2.into();
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None);
             node["runtimeSlots"] = 4.into();
@@ -373,10 +429,10 @@ mod tests {
                 inactivity_days: 0,
                 native_start_reserve: Some(3),
             })?;
-            Ok((node_id, victim, busy))
+            Ok((node_id, victim, busy, due))
         }).await.unwrap();
 
-        maintain(&service).await.unwrap();
+        service.cleanup_conversations().await.unwrap();
         assert!(service.store.run(&victim).await.unwrap()["environmentState"].is_null());
 
         service
@@ -389,7 +445,18 @@ mod tests {
             })
             .await
             .unwrap();
-        maintain(&service).await.unwrap();
+        service.cleanup_conversations().await.unwrap();
+        assert!(service.store.run(&victim).await.unwrap()["environmentState"].is_null());
+        assert_eq!(
+            service
+                .store
+                .conversation_boundary(&due)
+                .await
+                .unwrap()
+                .unwrap()["environmentState"],
+            "expired",
+        );
+        service.cleanup_conversations().await.unwrap();
         assert_eq!(
             service.store.run(&victim).await.unwrap()["environmentState"],
             "expired"

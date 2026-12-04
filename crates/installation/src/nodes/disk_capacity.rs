@@ -550,6 +550,7 @@ pub(super) enum Model {
         unowned: u64,
         outside: u64,
         usable: u64,
+        observed_free_bytes: Option<u64>,
     },
     VerifiedPressure {
         preparations: PreparationCharges,
@@ -606,11 +607,13 @@ impl Model {
                 unowned,
                 outside,
                 usable,
+                observed_free_bytes,
             } => Self::Partitioned {
                 preparations: charge(preparations),
                 unowned,
                 outside,
                 usable,
+                observed_free_bytes,
             },
             Self::VerifiedPressure {
                 preparations,
@@ -654,6 +657,29 @@ impl Model {
         })
     }
 
+    /// Honor active allowances when the controller measured distinct ownership.
+    /// A physical-only floor is safer when that attribution is missing.
+    pub(super) fn reserve_pressure_floor(self, free_bytes: u64, reflink_verified: bool) -> Self {
+        match self {
+            Self::Partitioned {
+                unowned,
+                outside,
+                usable,
+                ..
+            } => Self::Partitioned {
+                preparations: PreparationCharges::default(),
+                unowned,
+                outside,
+                usable,
+                observed_free_bytes: Some(free_bytes),
+            },
+            _ if reflink_verified => self
+                .reflink_pressure_floor(free_bytes)
+                .unwrap_or_else(|| Self::pressure_floor(free_bytes)),
+            _ => Self::pressure_floor(free_bytes),
+        }
+    }
+
     fn with_distinct_usage(
         self,
         basis: Option<&ExclusivePoolUsage>,
@@ -678,6 +704,7 @@ impl Model {
             unowned: basis.unowned_pool_bytes,
             outside: basis.outside_pool_bytes,
             usable: basis.usable_pool_bytes,
+            observed_free_bytes: None,
         }
     }
 
@@ -1603,6 +1630,7 @@ fn shortfall(
         unowned,
         outside,
         usable,
+        observed_free_bytes,
     } = model
     {
         let staging = preparations.pool.saturating_add(preparations.pending_pool);
@@ -1614,7 +1642,7 @@ fn shortfall(
             .saturating_add(preparations.pending_other)
             .saturating_sub(limit)
             .max(work.saturating_sub(usable))
-            .max(incoming.saturating_sub(sample.free_bytes));
+            .max(incoming.saturating_sub(observed_free_bytes.unwrap_or(sample.free_bytes)));
     }
     let (used, physical) = match model {
         Model::Legacy => (

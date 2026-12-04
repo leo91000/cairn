@@ -606,7 +606,7 @@ async fn reserve_with_preparation(
                     db,
                     &selected.0,
                     &selected.1,
-                    &current,
+                    Some(&current),
                 )?;
                 if matches!(proof, PreparationProof::Measured(_)) {
                     db.update_run_boundary(
@@ -4244,7 +4244,15 @@ mod tests {
                         ..Default::default()
                     },
                 )?;
-                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, &run)?;
+                db.0.execute_batch("SAVEPOINT background_retirement")?;
+                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, None)?;
+                assert!(
+                    snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?.is_none(),
+                    "background retirement does not delay a ready fallback"
+                );
+                db.0.execute_batch("ROLLBACK TO background_retirement; RELEASE background_retirement")?;
+
+                crate::environment_expiration::reclaim_under_pressure(db, &primary, &oldest, Some(&run))?;
                 assert_eq!(db.run(&oldest)?.unwrap()["pinnedNodeId"], primary);
                 assert_eq!(
                     crate::environment_expiration::retiring_nodes(db, &oldest)?,

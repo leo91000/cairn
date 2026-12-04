@@ -586,21 +586,23 @@ impl Service {
         let Ok(_guard) = self.conversation_storage_lock.try_lock() else {
             return Ok(());
         };
-        let mut chats = self
+        let (mut chats, reserve_enabled) = self
             .store
             .read(|db| {
-                let cutoff = cutoff(&retention(db)?);
+                let policy = retention(db)?;
+                let cutoff = cutoff(&policy);
+                let reserve =
+                    cutoff.is_some() && policy.native_start_reserve.unwrap_or_default() > 0;
                 let mut due = Vec::new();
                 for chat in db.conversations()? {
                     if purge_due(&chat) || expiration_due(db, &chat, cutoff)? {
                         due.push(chat);
                     }
                 }
-                Ok(due)
+                Ok((due, reserve))
             })
             .await?;
         chats.sort_by_key(|chat| chat.retry_after.unwrap_or(0));
-        let mut expired = false;
         for chat in &chats {
             // Preparation can create run files before execution is registered as active.
             let preparation = self
@@ -630,8 +632,8 @@ impl Service {
             let chat = match claim {
                 (Some(chat), _) => chat,
                 (None, true) => {
-                    expired = true;
-                    break;
+                    self.worker.notify_retirement();
+                    return Ok(());
                 }
                 (None, false) => continue,
             };
@@ -642,10 +644,10 @@ impl Service {
                 self.worker.notify();
             }
             // One deletion per pass bounds cleanup load, including backlog.
-            break;
+            return Ok(());
         }
-        if expired {
-            self.worker.notify_retirement();
+        if reserve_enabled {
+            crate::nodes::placement::headroom::maintain(self).await?;
         }
         Ok(())
     }

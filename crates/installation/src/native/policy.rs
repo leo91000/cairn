@@ -112,6 +112,29 @@ impl AuthorityProof {
             && self.0["accounts"].get(account).is_some()
     }
 
+    pub(crate) fn account_can_use_agent(
+        &self,
+        db: &Db<'_>,
+        account: &str,
+        agent: &str,
+    ) -> Result<bool> {
+        if !self.current_account(account) {
+            return Ok(false);
+        }
+        let Some(access) = self.0["accounts"][account]["accessId"].as_str() else {
+            return Ok(false);
+        };
+        // Beacon identifies owner access separately from a member's grant generation.
+        if access
+            .strip_prefix("owner:")
+            .and_then(|owner| owner.split_once(':'))
+            .is_some_and(|(_, owner)| owner == account)
+        {
+            return Ok(true);
+        }
+        db.membership_uses_agent(account, access, agent)
+    }
+
     pub(crate) fn lease_remaining_ms(&self, now: i64) -> u64 {
         self.age_at(now)
             .map_or(0, |age| (AUTHORITY_TTL_MS - age).max(0) as u64)

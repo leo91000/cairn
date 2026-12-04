@@ -35,14 +35,16 @@ Set **Reserved starts per native node** in the same section on web or
 **Démarrages en réserve par nœud natif** on Android. The default is 0. Values
 from 1 to 4 reclaim space in the background for that many standard conversation
 disk allowances per eligible native node, even when no conversation is waiting.
-The target is limited
-by the node's available slots. It covers disk allowances for standard starts
+The target is limited by the node's available slots and applies to nodes where
+a currently authorized account can start a conversation with an eligible agent.
+It covers disk allowances for standard starts
 (up to 32 GiB each), while project and home staging still need their own space.
 Every 15 seconds, the background pass can schedule one early expiration. It
 uses the same oldest-first eligibility checks and measured exclusive backing as
 admission, and waits for each disk retirement and a fresh observation before
-expiring another environment on that node. The inactivity setting of zero also
-disables this reserve.
+expiring another environment on that node. A new conversation can use a ready
+fallback while the reserve is replenished. The inactivity setting of zero also
+disables the reserve.
 
 Expiration removes the conversation's working environment: local run files,
 managed worktrees (including unpushed changes), tools stored in the environment, native provider

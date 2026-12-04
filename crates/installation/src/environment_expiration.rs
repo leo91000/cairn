@@ -74,7 +74,8 @@ impl BeforeRetirement {
 }
 
 fn pressure_requested_by(record: &Value, run: &Value) -> bool {
-    record["requestingRun"] == run["id"]
+    record["requestingRun"].is_string()
+        && record["requestingRun"] == run["id"]
         && record["requestingExecution"] == *crate::waits::execution_id(run)
         && record["requestingRevision"] == run["environmentAdmissionRevision"]
 }
@@ -462,31 +463,28 @@ pub(crate) fn reclaim_under_pressure(
     db: &Db<'_>,
     node: &str,
     victim: &str,
-    requester: &Value,
+    requester: Option<&Value>,
 ) -> Result<()> {
     let before = crate::nodes::disk_capacity::retirement_baseline(db, node)?;
-    expire_capacity_victim(db, node, victim)?;
-    db.put(
-        PRESSURE_RECLAIMS,
-        &json!({
-            "id": pressure_reclaim_key(node),
-            "victim": victim,
-            "requestingRun": requester["id"],
-            "requestingExecution": crate::waits::execution_id(requester),
-            "requestingRevision": requester["environmentAdmissionRevision"],
-            "fallbackAfter": now().saturating_add(RETRY_MS),
-            "before": before,
-        }),
-    )?;
-    Ok(())
-}
-
-pub(crate) fn expire_capacity_victim(db: &Db<'_>, node: &str, victim: &str) -> Result<()> {
     let expiration = Expiration {
         preserve_pins: true,
         ..Expiration::new(Cause::Inactivity)
     };
     request_in(db, victim, &expiration, false)?;
+    // A background cleanup fences stale capacity without delaying a ready fallback.
+    let fallback_after = requester.map_or(0, |_| now().saturating_add(RETRY_MS));
+    db.put(
+        PRESSURE_RECLAIMS,
+        &json!({
+            "id": pressure_reclaim_key(node),
+            "victim": victim,
+            "requestingRun": requester.map(|run| &run["id"]),
+            "requestingExecution": requester.map(crate::waits::execution_id),
+            "requestingRevision": requester.map(|run| &run["environmentAdmissionRevision"]),
+            "fallbackAfter": fallback_after,
+            "before": before,
+        }),
+    )?;
     db.audit(
         "chat.environment.capacity_reclaimed",
         &json!({

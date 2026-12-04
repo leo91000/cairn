@@ -400,10 +400,7 @@ async fn clean_conversations(s: Arc<Service>) {
         }
         tokio::select! {
             () = s.shutdown.cancelled() => break,
-            result = async {
-                s.cleanup_conversations().await?;
-                crate::nodes::placement::headroom::maintain(&s).await
-            } => {
+            result = s.cleanup_conversations() => {
                 if let Err(error) = result {
                     let detail = json!({ "message": error.message });
                     audit(&s.store, "conversation.cleanup_failed", detail).await;
