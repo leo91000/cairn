@@ -269,10 +269,10 @@ export function accountWorkspaceDestination(
 }
 
 export function captureAccountDraftReturn() {
-  if (!installationHost)
+  const url = new URL(window.location.href)
+  if (!installationHost && (installationSubdomains || !/^\/installations\/[\w-]+(?:\/|$)/.test(url.pathname)))
     return
 
-  const url = new URL(window.location.href)
   const urlId = url.searchParams.get(accountDraftReturnParam)
   const state = window.history.state
   const historyId = state?.cairnDraftReturnId
@@ -286,8 +286,11 @@ export function captureAccountDraftReturn() {
 }
 
 export function rememberAccountDraftReturn(id: string) {
-  if (window.history.state?.cairnDraftReturnId !== id)
-    window.history.replaceState({ ...window.history.state, cairnDraftReturnId: id }, '')
+  try {
+    if (window.history.state?.cairnDraftReturnId !== id)
+      window.history.replaceState({ ...window.history.state, cairnDraftReturnId: id }, '')
+  }
+  catch {}
 }
 
 export function sharedPreference(name: string) {

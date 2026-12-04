@@ -1,5 +1,6 @@
 const tabGroup = '[data-rule-detail-tabs]'
 const selectedTab = `${tabGroup} button[aria-pressed="true"]`
+const detailControl = 'data-rule-detail-control'
 
 export interface RuleDetailFocus {
   ruleId: string
@@ -14,8 +15,9 @@ export function captureRuleDetailFocus(detail: HTMLElement | null, focused: Elem
   if (tab)
     return { ruleId, selector: `${tabGroup} button[value="${CSS.escape(tab.value)}"]` }
 
-  const control = focused.getAttribute('data-rule-detail-control')
-  return { ruleId, selector: control ? `[data-rule-detail-control="${CSS.escape(control)}"]` : selectedTab }
+  const control = focused.closest(`[${detailControl}]`)
+  const key = control && detail.contains(control) ? control.getAttribute(detailControl) : null
+  return { ruleId, selector: key ? `[${detailControl}="${CSS.escape(key)}"]` : selectedTab }
 }
 
 export function findRuleDetailFocus(detail: HTMLElement | null, focus: RuleDetailFocus | undefined, ruleId: string | undefined) {

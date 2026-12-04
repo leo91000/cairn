@@ -234,7 +234,7 @@ watch(session, (value) => {
   state.installationRole = installation.value?.role || 'owner'
 
   if (installation.value) {
-    if (installationHost && state.accountId) {
+    if (state.accountId) {
       restoreAccountDrafts(pendingAccountDraftReturn, state.accountId, installation.value.id)
       pendingAccountDraftReturn = undefined
     }

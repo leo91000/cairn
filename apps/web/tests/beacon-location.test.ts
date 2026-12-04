@@ -4,6 +4,7 @@ import {
   it,
   vi,
 } from 'vitest'
+import { defaultAgent } from '../src/agent-use'
 import { phoneSettingsFocusParam, phoneSettingsReturnSection } from '../src/settings-paths'
 
 async function location(origin: string, current: string, enabled = true) {
@@ -317,6 +318,61 @@ it.each(['link', 'history'])('returns a quota-limited draft from installation-on
 
 const quotaDraftKey = 'cairn-chat-draft:installation:new:agent:'
 
+it.each(['path', 'subdomain'])('restores a quota-limited ordinary composer from history on a %s installation', async (topology) => {
+  const origin = 'https://cairn.test'
+  const url = topology === 'path' ? `${origin}/installations/quiet-cedar/chats` : 'https://quiet-cedar.cairn.test/chats'
+  const scope = { accountId: 'account', installationId: 'installation' }
+  fullSessionStorage()
+  const storage = useLocalStorage()
+  const links = await location(origin, url, topology === 'subdomain')
+  const history = {
+    state: { position: 1 },
+    replaceState(state: { position: number }) {
+      this.state = state
+    },
+  }
+  vi.stubGlobal('window', { location: new URL(url), history })
+
+  const leaving = await import('../src/workspace-drafts')
+  const id = leaving.saveWorkspaceDraft(quotaDraftKey, 'Draft before navigation', 'true', { scope })
+  expect(id).toBeTruthy()
+  links.rememberAccountDraftReturn(id!)
+  expect(storage.size).toBe(1)
+
+  vi.resetModules()
+  const reloading = await import('../src/beacon-location')
+  const restored = await import('../src/workspace-drafts')
+  restored.restoreAccountDrafts(reloading.captureAccountDraftReturn(), scope.accountId, scope.installationId)
+  expect(restored.readWorkspaceDraft(quotaDraftKey)).toEqual({ text: 'Draft before navigation', plan: 'true', accountFallback: true })
+  restored.saveWorkspaceDraft(quotaDraftKey, '', 'false', { scope })
+  expect(storage.size).toBe(0)
+})
+
+it.each(['session', 'Account return'])('loads the permitted agent’s text and Plan from %s after Main is ruled out', async (source) => {
+  vi.resetModules()
+  useLocalStorage()
+  const session = new Map<string, string>()
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => session.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      if (source === 'Account return')
+        throw new DOMException('Storage full', 'QuotaExceededError')
+      session.set(key, value)
+    },
+  })
+  const agents = [{ id: 'main' }, { id: 'research' }]
+  const scope = { accountId: 'member', installationId: 'installation' }
+  const leaving = await import('../src/workspace-drafts')
+  const draftKey = (agentId: string) => leaving.workspaceDraftKey(scope.installationId, undefined, agentId, '')
+  const id = leaving.saveWorkspaceDraft(draftKey('research'), 'Collect the sources', 'true', { scope })
+
+  vi.resetModules()
+  const returning = await import('../src/workspace-drafts')
+  returning.restoreAccountDrafts(id, scope.accountId, scope.installationId)
+  expect(returning.readWorkspaceDraft(draftKey(defaultAgent(null, agents)))).toEqual({ text: null, plan: null })
+  expect(returning.readWorkspaceDraft(draftKey(defaultAgent(['research'], agents)))).toMatchObject({ text: 'Collect the sources', plan: 'true' })
+})
+
 async function stashQuotaLimitedDraft(text: string) {
   // A fresh tab shares local storage and starts with its own in-memory draft.
   vi.resetModules()
@@ -424,6 +480,7 @@ it('drops a sent Plan draft fallback and clears stale session text when storage 
 
   saveWorkspaceDraft(key, '', 'true', { sent: true })
   expect(storage.size).toBe(0)
+  expect(stashAccountDrafts('account', 'installation')).toBeUndefined()
   expect(session.has(key)).toBe(false)
   expect(readWorkspaceDraft(key)).toEqual({ text: '', plan: 'true' })
 })

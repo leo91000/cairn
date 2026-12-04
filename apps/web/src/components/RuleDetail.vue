@@ -2,17 +2,11 @@
 import type { HookRule } from '../../../../packages/contracts/generated/typescript/HookRule'
 import type { HookRuleCatalog } from '../../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleVersion } from '../../../../packages/contracts/generated/typescript/HookRuleVersion'
-import {
-  computed,
-  onBeforeUnmount,
-  ref,
-  watch,
-} from 'vue'
+import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { deleteHookRule } from '../../../../packages/contracts/generated/deleteHookRule'
 import { duplicateHookRule } from '../../../../packages/contracts/generated/duplicateHookRule'
 import { liftHookRuleBudget } from '../../../../packages/contracts/generated/liftHookRuleBudget'
-import { listHookRuleVersions } from '../../../../packages/contracts/generated/listHookRuleVersions'
 import { runHookRule } from '../../../../packages/contracts/generated/runHookRule'
 import { setHookRuleEmergencyPause } from '../../../../packages/contracts/generated/setHookRuleEmergencyPause'
 import { setHookRuleEnabled } from '../../../../packages/contracts/generated/setHookRuleEnabled'
@@ -47,6 +41,8 @@ import UiSegments from './UiSegments.vue'
 const props = defineProps<{
   rule: HookRule
   catalog: HookRuleCatalog | null
+  versions: HookRuleVersion[] | null
+  versionsError: string
   sheet?: boolean
   creatorName?: string
 }>()
@@ -54,18 +50,12 @@ const emit = defineEmits<{ changed: [rule: HookRule | null], close: [] }>()
 const router = useRouter()
 
 const tab = defineModel<'flow' | 'history' | 'versions'>('tab', { required: true })
+const expandedVersions = defineModel<number[]>('expandedVersions', { required: true })
 const latestTriggering = ref('')
 const busy = ref(false)
 const error = ref('')
 const deleting = ref(false)
-const versions = ref<HookRuleVersion[] | null>(null)
-let versionsGeneration = 0
-let disposed = false
 let duplicateId = crypto.randomUUID()
-onBeforeUnmount(() => {
-  disposed = true
-  versionsGeneration++
-})
 
 const agentName = (id: string) => props.catalog?.agents.find(agent => agent.agentId === id)?.name ?? state.agents.find(agent => agent.id === id)?.name ?? 'Unknown agent'
 const trigger = computed(() => describeTrigger(props.rule.definition.trigger, props.catalog))
@@ -118,20 +108,11 @@ async function remove() {
   }, 'Rule deleted')
 }
 
-watch(() => [props.rule.id, tab.value], async () => {
-  if (tab.value !== 'versions')
-    return
-  versions.value = null
-  const generation = ++versionsGeneration
-  try {
-    const output = await listHookRuleVersions(api, { ruleId: props.rule.id })
-    if (!disposed && generation === versionsGeneration)
-      versions.value = output.versions
-  }
-  catch (e) {
-    error.value = (e as Error).message
-  }
-}, { immediate: true })
+function toggleVersion(version: number) {
+  expandedVersions.value = expandedVersions.value.includes(version)
+    ? expandedVersions.value.filter(expanded => expanded !== version)
+    : [...expandedVersions.value, version]
+}
 
 const sources: Record<string, string> = {
   app: 'from the apps',
@@ -340,7 +321,10 @@ const sources: Record<string, string> = {
       :agent-name="agentName"
     />
     <section v-else class="grid gap-2" aria-label="Versions">
-      <p v-if="!versions" class="m-0! text-sm text-muted">
+      <p v-if="versionsError" role="alert" class="m-0! text-sm text-danger">
+        {{ versionsError }}
+      </p>
+      <p v-else-if="!versions" class="m-0! text-sm text-muted">
         Loading…
       </p>
       <article v-for="version in versions ?? []" :key="version.version" class="rounded-2xl border border-line bg-raised p-3.5">
@@ -350,12 +334,21 @@ const sources: Record<string, string> = {
         <p class="m-0! mt-1! text-xs text-muted">
           {{ version.definition.steps.length }} {{ version.definition.steps.length === 1 ? 'step' : 'steps' }}{{ version.nativeAuthority ? ' · may reach native agents' : '' }}
         </p>
-        <RouterLink v-if="version.conversationId" :to="`/chats/${version.conversationId}`" class="mt-2 inline-block text-xs font-semibold text-accent">
+        <RouterLink
+          v-if="version.conversationId"
+          :to="`/chats/${version.conversationId}`"
+          :data-rule-detail-control="`version-${version.version}-conversation`"
+          class="mt-2 inline-block text-xs font-semibold text-accent"
+        >
           Open the conversation where this version was written
         </RouterLink>
-        <details class="mt-3">
-          <summary class="cursor-pointer text-xs font-semibold text-muted">
-            View this version’s flow
+        <details class="mt-3" :open="expandedVersions.includes(version.version)">
+          <summary
+            :data-rule-detail-control="`version-${version.version}-flow`"
+            class="cursor-pointer text-xs font-semibold text-muted"
+            @click.prevent="toggleVersion(version.version)"
+          >
+            {{ expandedVersions.includes(version.version) ? 'Hide this version’s flow' : 'View this version’s flow' }}
           </summary>
           <div class="mt-3">
             <RuleFlow

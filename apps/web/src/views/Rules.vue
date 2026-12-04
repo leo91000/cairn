@@ -2,6 +2,7 @@
 import type { HookRule } from '../../../../packages/contracts/generated/typescript/HookRule'
 import type { HookRuleCatalog } from '../../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleSummary } from '../../../../packages/contracts/generated/typescript/HookRuleSummary'
+import type { HookRuleVersion } from '../../../../packages/contracts/generated/typescript/HookRuleVersion'
 import type { RuleDetailFocus } from '../rule-detail-focus'
 import {
   computed,
@@ -16,6 +17,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { getHookRule } from '../../../../packages/contracts/generated/getHookRule'
 import { getHookRuleCatalog } from '../../../../packages/contracts/generated/getHookRuleCatalog'
 import { listHookRules } from '../../../../packages/contracts/generated/listHookRules'
+import { listHookRuleVersions } from '../../../../packages/contracts/generated/listHookRuleVersions'
 import { api, state } from '../api'
 import AgentAvatar from '../components/AgentAvatar.vue'
 import Empty from '../components/Empty.vue'
@@ -46,6 +48,9 @@ const filter = ref<'all' | 'mine' | 'blocked'>('all')
 const wideQuery = window.matchMedia('(width > 1180px)')
 const wide = ref(wideQuery.matches)
 const tab = ref<'flow' | 'history' | 'versions'>('flow')
+const versions = ref<HookRuleVersion[] | null>(null)
+const versionsError = ref('')
+const expandedVersions = ref<number[]>([])
 const inlineDetail = useTemplateRef<HTMLElement>('inlineDetail')
 const sheetDetail = useTemplateRef<HTMLElement>('sheetDetail')
 const autoSheetId = ref<string | null>(null)
@@ -217,6 +222,7 @@ watch(listScope, () => {
 
 watch([selectedId, listScope], () => {
   tab.value = 'flow'
+  expandedVersions.value = []
   autoSheetId.value = null
 }, { immediate: true })
 
@@ -224,6 +230,28 @@ watch([shownId, listScope], () => {
   shownRule.value = null
   void loadShown()
 }, { immediate: true })
+
+// Both detail layouts need the same version controls as soon as they mount.
+watch([shownId, tab, listScope], async ([id, section], _previous, onCleanup) => {
+  versions.value = null
+  versionsError.value = ''
+  if (!id || section !== 'versions')
+    return
+
+  let current = true
+  onCleanup(() => {
+    current = false
+  })
+  try {
+    const output = await listHookRuleVersions(api, { ruleId: id })
+    if (current)
+      versions.value = output.versions
+  }
+  catch (e) {
+    if (current)
+      versionsError.value = (e as Error).message
+  }
+})
 
 watch([legacyMission, listScope, () => state.authenticated], async ([mission, scope, authenticated]) => {
   legacyLinkError.value = ''
@@ -413,8 +441,11 @@ onBeforeUnmount(() => {
         v-if="shownRule"
         :key="shownRule.id"
         v-model:tab="tab"
+        v-model:expanded-versions="expandedVersions"
         class="max-w-200"
         :rule="shownRule"
+        :versions="versions"
+        :versions-error="versionsError"
         :catalog="catalog"
         :creator-name="creatorName(shownRule.creatorAccountId)"
         @changed="changed"
@@ -434,7 +465,10 @@ onBeforeUnmount(() => {
       <RuleDetail
         :key="shownRule.id"
         v-model:tab="tab"
+        v-model:expanded-versions="expandedVersions"
         :rule="shownRule"
+        :versions="versions"
+        :versions-error="versionsError"
         :catalog="catalog"
         :creator-name="creatorName(shownRule.creatorAccountId)"
         sheet

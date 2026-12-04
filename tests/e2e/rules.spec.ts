@@ -10,6 +10,38 @@ import {
 import { rulesFixture } from './rules-fixture'
 
 for (const selection of ['manual', 'automatic'] as const) {
+  test(`the ${selection} rule selection preserves an expanded version and its disclosure focus across layouts`, async ({ page, workspace }) => {
+    await page.setViewportSize({ width: 1181, height: 900 })
+    const fixture = await rulesFixture(workspace)
+    const rule = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
+    await workspace.api(`/api/hook-rules/${rule.id}`, 'PUT', {
+      ruleId: rule.id,
+      revision: rule.revision,
+      definition: { ...rule.definition, description: 'A new version with the same flow' },
+    })
+    const url = workspacePath(selection === 'manual' ? `/rules?rule=${rule.id}` : '/rules')
+    await page.goto(url)
+    await signIn(page)
+
+    const inline = page.getByRole('region', { name: 'Selected rule', exact: true })
+    const sheet = page.getByRole('dialog', { name: rule.definition.name, exact: true })
+    const versions = (detail: typeof inline, number: number) => detail.getByRole('region', { name: 'Versions', exact: true })
+      .locator(':scope > article')
+      .filter({ hasText: `Version ${number} ·` })
+    await inline.getByRole('button', { name: 'Versions', exact: true }).press('Enter')
+    await versions(inline, 1).getByText('View this version’s flow', { exact: true }).press('Enter')
+    await expect(versions(inline, 1).getByText('Acknowledge the message', { exact: true })).toBeVisible()
+
+    for (const [width, detail] of [[1180, sheet], [1181, inline]] as const) {
+      await page.setViewportSize({ width, height: 900 })
+      const original = versions(detail, 1)
+      await expect(original.getByText('Acknowledge the message', { exact: true })).toBeVisible()
+      await expect(original.getByText('Hide this version’s flow', { exact: true })).toBeFocused()
+      await expect(versions(detail, 2).getByText('View this version’s flow', { exact: true })).toBeVisible()
+      await expect(page).toHaveURL(url)
+    }
+  })
+
   test(`the ${selection} rule selection keeps keyboard focus across both detail layouts`, async ({ page, workspace }) => {
     await page.setViewportSize({ width: 1440, height: 900 })
     const fixture = await rulesFixture(workspace)

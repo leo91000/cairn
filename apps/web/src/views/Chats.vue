@@ -55,6 +55,7 @@ import {
   MAX_MESSAGE_SIZE,
   validateSelection,
 } from '../attachments'
+import { rememberAccountDraftReturn } from '../beacon-location'
 import {
   chatDelivery,
   chatWaitNotice,
@@ -158,7 +159,7 @@ import { delegatedChatsKey, openSubagentKey, subagentState } from '../subagents'
 import { iconButton } from '../ui'
 import { useLiveRun } from '../use-live-run'
 import { workspaceActionsKey } from '../workspace-actions'
-import { readWorkspaceDraft, saveWorkspaceDraft } from '../workspace-drafts'
+import { readWorkspaceDraft, saveWorkspaceDraft, workspaceDraftKey } from '../workspace-drafts'
 import { chatPath } from '../workspace-links'
 
 const router = useRouter()
@@ -605,10 +606,6 @@ const phoneDescription = computed(() => [
   connectionDescription.value,
 ].filter(Boolean).join(' · '))
 const agents = computed(() => state.agents.filter(agent => canUseAgent(state.usableAgents, agent.id)))
-watch(() => state.usableAgents, (usable) => {
-  if (!route.params.id && !canUseAgent(usable, agentId.value))
-    agentId.value = defaultAgent(usable, state.agents)
-})
 const currentProvider = computed(() => detail.value?.run?.snapshot.agent.provider || selectedAgent.value?.provider || 'codex')
 const savedAssistant = computed(() => {
   const message = editing.value && detail.value?.messages.find(message => message.id === editing.value)
@@ -685,29 +682,38 @@ const projects = computed(() => [{
   value: '',
   label: 'All authorized projects',
 }, ...state.projects.filter(project => selectedAgent.value?.access.projects === null || selectedAgent.value?.access.projects.includes(project.id)).map(project => ({ value: project.id, label: project.name }))])
-const draftScope = state.installationId ? `${state.installationId}:` : ''
+const draftScope = { accountId: state.accountId, installationId: state.installationId }
 let createdChat: Chat | undefined
 let draftKey = ''
 let restoringDraft = false
+let draftEdited = false
+let waitingForDraftAgent = state.usableAgents === null
+
+function persistDraft(key: string, text: string | null, plan: string | null, options?: { previousKey?: string, sent?: boolean }) {
+  const id = saveWorkspaceDraft(key, text, plan, { scope: draftScope, ...options })
+  if (id)
+    rememberAccountDraftReturn(id)
+}
 
 function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
   if (key)
-    saveWorkspaceDraft(key, text, String(plan))
+    persistDraft(key, text, String(plan))
 }
 
 function loadDraft(keepPlanning = false) {
   restoringDraft = true
   try {
-    draftKey = `cairn-chat-draft:${draftScope}${selectedChatId.value || `new:${agentId.value}:${projectId.value}`}`
+    draftKey = workspaceDraftKey(draftScope.installationId, selectedChatId.value, agentId.value, projectId.value)
+    draftEdited = false
     const saved = readWorkspaceDraft(draftKey)
     const incomingText = typeof route.query.draft === 'string' ? route.query.draft : undefined
     draft.value = saved.text ?? incomingText ?? ''
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
     if (saved.accountFallback)
-      saveWorkspaceDraft(draftKey, saved.text, saved.plan)
+      persistDraft(draftKey, saved.text, saved.plan)
     else if (saved.text === null && incomingText)
-      saveWorkspaceDraft(draftKey, incomingText, saved.plan)
+      persistDraft(draftKey, incomingText, saved.plan)
   }
   finally {
     restoringDraft = false
@@ -715,25 +721,51 @@ function loadDraft(keepPlanning = false) {
 }
 
 loadDraft()
+watch([() => state.usableAgents, agents], ([usable]) => {
+  if (route.params.id || usable === null)
+    return
+
+  if (canUseAgent(usable, agentId.value)) {
+    waitingForDraftAgent = false
+    return
+  }
+
+  const agent = requestedAgent()
+  if (agent === agentId.value)
+    return
+
+  agentId.value = agent
+  // The initial agent can be a placeholder while a member's access is loading.
+  if (waitingForDraftAgent && agent && !draftEdited && !attachments.value.length) {
+    if (!projects.value.some(project => project.value === projectId.value))
+      projectId.value = ''
+    loadDraft()
+  }
+
+  if (agent)
+    waitingForDraftAgent = false
+})
 watch(selectedChatId, (id, previous) => {
   // Text or an explicit Plan choice can arrive before a slug resolves to its UUID.
   if (id && previous === chatId.value && id !== previous) {
-    const previousKey = `cairn-chat-draft:${draftScope}${previous}`
-    const destinationKey = `cairn-chat-draft:${draftScope}${id}`
+    const previousKey = workspaceDraftKey(draftScope.installationId, previous, agentId.value, projectId.value)
+    const destinationKey = workspaceDraftKey(draftScope.installationId, id, agentId.value, projectId.value)
     const previousDraft = readWorkspaceDraft(previousKey)
     const text = previousDraft.text ?? draft.value
     if (text)
-      saveWorkspaceDraft(destinationKey, text, String(previousDraft.plan === 'true'), { previousKey })
+      persistDraft(destinationKey, text, String(previousDraft.plan === 'true'), { previousKey })
     else if (previousDraft.plan !== null)
-      saveWorkspaceDraft(destinationKey, readWorkspaceDraft(destinationKey).text, previousDraft.plan, { previousKey })
+      persistDraft(destinationKey, readWorkspaceDraft(destinationKey).text, previousDraft.plan, { previousKey })
   }
 
   loadDraft(!!createdChat && (id === createdChat.id || chatId.value === createdChat.slug))
 })
 watch([draft, planning], () => {
   // Save user changes before a navigation can change the destination key.
-  if (!restoringDraft)
+  if (!restoringDraft) {
+    draftEdited = true
     saveDraft()
+  }
 }, { flush: 'sync' })
 watch(agentId, () => {
   if (!projects.value.some(project => project.value === projectId.value))
@@ -936,18 +968,20 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     if (!currentComposition())
       return
 
-    if (draft.value === originalDraft) {
+    const sentDraft = draft.value === originalDraft
+    if (sentDraft) {
       draft.value = ''
       // A manual clear keeps the Plan draft. A successful send retires its backup.
       if (draftKey && planning.value)
-        saveWorkspaceDraft(draftKey, '', 'true', { sent: true })
+        persistDraft(draftKey, '', 'true', { sent: true })
     }
 
     editing.value = null
     clearAttachments()
     submission = undefined
     if (!detail.value) {
-      saveDraft(`cairn-chat-draft:${draftScope}${chat.id}`)
+      const key = workspaceDraftKey(draftScope.installationId, chat.id, agentId.value, projectId.value)
+      persistDraft(key, draft.value, String(planning.value), { sent: sentDraft })
       await router.push(chatPath(chat))
     }
 

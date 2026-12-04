@@ -3,21 +3,29 @@ interface WorkspaceDraft {
   plan: string | null
 }
 
-interface AccountDraftReturn {
+interface DraftScope {
   accountId: string
   installationId: string
+}
+
+interface AccountDraftReturn extends DraftScope {
   expiresAt: number
   entries: [string, WorkspaceDraft][]
 }
 
-const pendingDrafts = new Map<string, WorkspaceDraft>()
+const pendingDrafts = new Map<string, { draft: WorkspaceDraft, sent: boolean }>()
 const returnPrefix = 'cairn-account-drafts:'
 const lifetime = 7 * 24 * 60 * 60 * 1000
 export const accountDraftReturnParam = 'cairn_account_drafts'
-let activeReturn: { id: string, accountId: string, installationId: string } | undefined
+let activeReturn: (DraftScope & { id: string }) | undefined
+
+export function workspaceDraftKey(installationId: string, chatId: string | undefined, agentId: string, projectId: string) {
+  const scope = installationId ? `${installationId}:` : ''
+  return `cairn-chat-draft:${scope}${chatId || `new:${agentId}:${projectId}`}`
+}
 
 export function readWorkspaceDraft(key: string): WorkspaceDraft & { accountFallback?: true } {
-  const pending = pendingDrafts.get(key)
+  const pending = pendingDrafts.get(key)?.draft
   const fallback = activeAccountDrafts()?.entries.find(([draftKey]) => draftKey === key)?.[1]
   if (fallback)
     return { ...(pending ?? fallback), accountFallback: true }
@@ -33,9 +41,15 @@ function hasDraftContent(draft: WorkspaceDraft) {
   return !!draft.text || draft.plan === 'true'
 }
 
-export function saveWorkspaceDraft(key: string, text: string | null, plan: string | null, { previousKey, sent = false }: { previousKey?: string, sent?: boolean } = {}) {
+export function saveWorkspaceDraft(
+  key: string,
+  text: string | null,
+  plan: string | null,
+  { scope, previousKey, sent = false }: { scope?: DraftScope, previousKey?: string, sent?: boolean } = {},
+) {
   const draft = { text, plan }
   let saved = false
+  let quotaExceeded = false
   try {
     if (text !== null)
       sessionStorage.setItem(key, text)
@@ -44,9 +58,10 @@ export function saveWorkspaceDraft(key: string, text: string | null, plan: strin
     pendingDrafts.delete(key)
     saved = true
   }
-  catch {
+  catch (error) {
+    quotaExceeded = error instanceof DOMException && error.name === 'QuotaExceededError'
     // Keep edits available within this document even if both storage areas are unavailable.
-    pendingDrafts.set(key, draft)
+    pendingDrafts.set(key, { draft, sent })
     // A failed write of a default value must not leave a stale value for reload.
     try {
       if (text === '')
@@ -60,21 +75,25 @@ export function saveWorkspaceDraft(key: string, text: string | null, plan: strin
   if (previousKey)
     pendingDrafts.delete(previousKey)
 
-  const batch = activeAccountDrafts()
-  const sameDraft = ([draftKey]: [string, WorkspaceDraft]) => draftKey === key || draftKey === previousKey
+  const backupScope = scope ?? activeReturn
+  const batch = activeAccountDrafts(backupScope)
+  const keepBackup = !saved && !sent && hasDraftContent(draft)
   let backedUp = false
-  if (activeReturn && batch?.entries.some(sameDraft)) {
+  const hadBackup = batch?.entries.some(([draftKey]) => draftKey === key || draftKey === previousKey)
+  if (backupScope && (hadBackup || (quotaExceeded && keepBackup))) {
     try {
-      const storageKey = `${returnPrefix}${activeReturn.id}`
-      batch.entries = batch.entries.filter(entry => !sameDraft(entry))
-      if (!saved && !sent && hasDraftContent(draft))
-        batch.entries.push([key, draft])
+      const entries = new Map(batch?.entries)
+      entries.delete(key)
+      if (previousKey)
+        entries.delete(previousKey)
+      if (keepBackup)
+        entries.set(key, draft)
 
-      if (batch.entries.length) {
-        writeAccountDrafts(storageKey, batch)
+      if (entries.size) {
+        persistAccountDrafts(backupScope, entries, batch ? activeReturn?.id : undefined)
       }
-      else {
-        localStorage.removeItem(storageKey)
+      else if (activeReturn) {
+        localStorage.removeItem(`${returnPrefix}${activeReturn.id}`)
         activeReturn = undefined
       }
 
@@ -91,6 +110,8 @@ export function saveWorkspaceDraft(key: string, text: string | null, plan: strin
     }
     catch {}
   }
+
+  return activeReturn?.id
 }
 
 export function clearPendingWorkspaceDrafts() {
@@ -176,42 +197,48 @@ function writeAccountDrafts(key: string, batch: AccountDraftReturn) {
   }
 }
 
-function activeAccountDrafts() {
+function activeAccountDrafts(scope: DraftScope | undefined = activeReturn) {
   if (!activeReturn)
     return
   const batch = storedAccountDrafts(`${returnPrefix}${activeReturn.id}`)
-  return batch?.accountId === activeReturn.accountId && batch.installationId === activeReturn.installationId ? batch : undefined
+  return batch && batch.accountId === scope?.accountId && batch.installationId === scope.installationId ? batch : undefined
 }
 
 export function activeAccountDraftReturnId() {
   return activeReturn?.id
 }
 
-// Put only an opaque ID on the Account link. Local storage stays on the installation
-// origin, and the ID keeps other tabs from loading drafts during ordinary navigation.
+function persistAccountDrafts(scope: DraftScope, entries: Map<string, WorkspaceDraft>, reuseId?: string) {
+  const id = reuseId ?? crypto.randomUUID()
+  const key = `${returnPrefix}${id}`
+  if (!reuseId)
+    pruneAccountDrafts(key)
+
+  const { accountId, installationId } = scope
+  writeAccountDrafts(key, {
+    accountId,
+    installationId,
+    expiresAt: Date.now() + lifetime,
+    entries: [...entries],
+  })
+  activeReturn = { id, accountId, installationId }
+  return id
+}
+
+// The opaque ID keeps backups on the installation origin and separate between tabs.
 export function stashAccountDrafts(accountId: string, installationId: string) {
-  const current = activeAccountDrafts()
-  const reuse = current?.accountId === accountId && current.installationId === installationId
-  const entries = new Map(reuse ? current.entries : [])
-  for (const [key, draft] of pendingDrafts) {
-    if (key.startsWith(`cairn-chat-draft:${installationId}:`) && hasDraftContent(draft))
+  const scope = { accountId, installationId }
+  const current = activeAccountDrafts(scope)
+  const entries = new Map(current?.entries)
+  for (const [key, { draft, sent }] of pendingDrafts) {
+    if (!sent && key.startsWith(`cairn-chat-draft:${installationId}:`) && hasDraftContent(draft))
       entries.set(key, draft)
   }
 
   if (!entries.size)
     return
   try {
-    const id = (reuse && activeReturn?.id) || crypto.randomUUID()
-    const key = `${returnPrefix}${id}`
-    pruneAccountDrafts(key)
-    writeAccountDrafts(key, {
-      accountId,
-      installationId,
-      expiresAt: Date.now() + lifetime,
-      entries: [...entries],
-    })
-    activeReturn = { id, accountId, installationId }
-    return id
+    return persistAccountDrafts(scope, entries, current ? activeReturn?.id : undefined)
   }
   catch {}
 }

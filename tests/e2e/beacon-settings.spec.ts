@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test'
 import { renderedOutlineContrast, renderedPlaceholderContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import {
   expect,
@@ -10,6 +11,120 @@ import {
   workspacePath,
 } from './fixtures'
 import { openSettings, sidebar } from './navigation'
+
+async function fillSessionStorage(page: Page) {
+  await page.evaluate(() => {
+    let length = 0
+    for (let step = 1024 * 1024; step >= 1; step /= 2) {
+      while (true) {
+        try {
+          sessionStorage.setItem('test-quota-padding', 'x'.repeat(length + step))
+          length += step
+        }
+        catch (error) {
+          if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError')
+            throw error
+          break
+        }
+      }
+    }
+  })
+}
+
+for (const role of ['owner', 'member'] as const) {
+  isolatedWorkspaceTest(`path-based Account returns a quota-limited Plan draft for the ${role}`, async ({ page, browser, workspace }) => {
+    const planSettings = await workspace.api('/api/settings/chat-plan')
+    await workspace.api('/api/settings/chat-plan', 'PUT', { ...planSettings, enabled: true })
+    await page.goto(workspacePath('/chats'))
+    await signIn(page)
+
+    const memberContext = role === 'member' ? await browser.newContext() : undefined
+    const tab = memberContext ? await memberContext.newPage() : page
+    await tab.setViewportSize({ width: 1440, height: 900 })
+    let releasePermissions: (() => void) | undefined
+    try {
+      const workspaceUrl = new URL(workspacePath('/chats'), workspace.url).href
+      let permittedAgent: string | undefined
+      if (memberContext) {
+        const agent = workspace.service.agent({ name: 'Research agent' })
+        permittedAgent = agent.id
+        const owner = await (await page.request.get(`${workspace.url}/api/account/session`)).json()
+        const email = `draft-member-${crypto.randomUUID()}@example.test`
+        const invitation = await page.request.post(`${workspace.url}/api/installations/${workspace.installationId}/sharing/invitations`, {
+          headers: { 'origin': workspace.url, 'x-csrf-token': owner.csrf },
+          data: { email },
+        })
+        expect(invitation.ok()).toBe(true)
+        await tab.goto(workspace.url)
+        await tab.getByLabel('Email address', { exact: true }).fill(email)
+        await tab.getByRole('button', { name: 'Send code', exact: true }).click()
+        await expect.poll(() => workspace.emailProof().code).not.toBe('')
+        await tab.getByLabel('Email code', { exact: true }).fill(workspace.emailProof().code)
+        await tab.getByRole('button', { name: 'Sign in', exact: true }).click()
+        await tab.getByRole('button', { name: 'Accept invitation', exact: true }).click()
+        await expect(tab).toHaveURL(new URL(workspacePath('/'), workspace.url).href)
+        await expect(tab.getByRole('status', { name: 'Installation availability', exact: true })).toBeVisible()
+        const session = await (await tab.request.get(`${workspace.url}/api/account/session`)).json()
+        const accountId = session.account.id
+        await workspace.api(`/api/agents/${agent.id}/accounts/${accountId}`, 'PUT', { agentId: agent.id, accountId })
+        const usable = await tab.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/usable-agents`)
+        expect(await usable.json()).toEqual({ agentIds: [agent.id] })
+        await tab.goto(workspaceUrl)
+        await expect(tab.getByRole('radio', { name: agent.name, exact: true })).toBeChecked()
+      }
+
+      const text = 'Plan a rehearsal at the old harbor'
+      const composer = tab.getByRole('textbox', { name: 'Message', exact: true })
+      const plan = tab.getByRole('button', { name: 'Plan first', exact: true })
+      await expect(plan).toBeEnabled()
+      await fillSessionStorage(tab)
+      await composer.fill(text)
+      await plan.click()
+      await expect(plan).toHaveAttribute('aria-pressed', 'true')
+      expect(await tab.evaluate(value => Object.values(sessionStorage).includes(value), text)).toBe(false)
+
+      await sidebar(tab).getByRole('button', { name: /^Account:/ }).click()
+      await tab.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+      await expect(tab.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      expect(new URL(tab.url()).origin).toBe(new URL(workspaceUrl).origin)
+      expect(decodeURIComponent(tab.url())).not.toContain(text)
+
+      if (permittedAgent) {
+        // A fresh document returning from Account can mount the composer before access arrives.
+        await useRelayForHttpMocks(tab)
+        const holdPermissions = new Promise<void>(resolve => releasePermissions = resolve)
+        await tab.route('**/api/usable-agents', async (route) => {
+          await holdPermissions
+          await route.continue()
+        })
+        const permissions = tab.waitForRequest('**/api/usable-agents')
+        await tab.reload()
+        await permissions
+      }
+
+      await tab.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+      await expect(tab).toHaveURL(workspaceUrl)
+      if (permittedAgent) {
+        await expect(composer).toHaveValue('')
+        releasePermissions?.()
+        await expect(tab.getByRole('radio', { name: 'Research agent', exact: true })).toBeChecked()
+      }
+
+      await expect(composer).toHaveValue(text)
+      await expect(plan).toHaveAttribute('aria-pressed', 'true')
+      await tab.reload()
+      await expect(composer).toHaveValue(text)
+      await expect(plan).toHaveAttribute('aria-pressed', 'true')
+    }
+    finally {
+      releasePermissions?.()
+      if (memberContext) {
+        await tab.unrouteAll({ behavior: 'wait' })
+        await memberContext.close()
+      }
+    }
+  })
+}
 
 test('a long Account email reflows inside the phone and narrow desktop panes', async ({ page, workspace }) => {
   const { email } = workspace.emailProof()

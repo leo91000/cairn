@@ -11,14 +11,18 @@ afterEach(() => vi.unstubAllGlobals())
 const ruleId = 'displayed-rule'
 
 it.each([
-  ['tab', '[data-rule-detail-tabs] button[value="versions"]'],
-  ['action', '[data-rule-detail-control="edit"]'],
-])('transfers focus to the matching rule detail %s', (kind, selector) => {
+  ['tab', null, '[data-rule-detail-tabs] button[value="versions"]'],
+  ['action', 'edit', '[data-rule-detail-control="edit"]'],
+  ['version disclosure', 'version-2-flow', '[data-rule-detail-control="version-2-flow"]'],
+])('transfers focus to the matching rule detail %s', (kind, control, selector) => {
   vi.stubGlobal('CSS', { escape: (value: string) => value })
   const source = { contains: vi.fn().mockReturnValue(true) } as unknown as HTMLElement
   const focused = {
-    closest: () => kind === 'tab' ? { value: 'versions' } : null,
-    getAttribute: () => kind === 'action' ? 'edit' : null,
+    closest: (candidate: string) => {
+      if (candidate.includes('button'))
+        return kind === 'tab' ? { value: 'versions' } : null
+      return control ? { getAttribute: () => control } : null
+    },
   } as unknown as Element
   const counterpart = { matches: vi.fn().mockReturnValue(false) }
   const destination = {
