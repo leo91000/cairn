@@ -248,8 +248,8 @@ local function read(state: any): number?
             .. (if token then "&pageToken=" .. encode(token) else "")
         local answer, status = get(path)
         if status == 404 then
-            -- Gmail keeps about a week of history: start again from now.
-            state.historyId = nil
+            -- Keep the expired cursor until the profile provides a replacement.
+            -- A restart must still know it has an unfinished reconciliation.
             state.historyGap = true
             return baseline(state)
         elseif type(answer) ~= "table" then

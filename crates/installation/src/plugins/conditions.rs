@@ -575,13 +575,18 @@ pub(super) fn github_webhook(
                                 .as_deref()
                                 == Some(&repository)
                     });
-            if project_matches && let Some(progress) = progress_of(wakeup, slot) {
-                if progress.next_check_at.is_none_or(|at| at <= now) {
-                    changed = true;
-                } else if progress.next_check_at.is_some_and(|at| at <= now + POLL_MS) {
-                    progress.next_check_at = Some(now);
-                    dirty = true;
-                }
+            if project_matches
+                && let Some(progress) = progress_of(wakeup, slot)
+                && progress.next_check_at.is_none_or(|at| at <= now + POLL_MS)
+            {
+                // Move even an already-due marker. A probe that started under the
+                // previous marker cannot postpone this hint with a pending result.
+                progress.next_check_at = match progress.next_check_at {
+                    Some(0) => None,
+                    Some(at) if at <= now => Some(at - 1),
+                    _ => Some(now),
+                };
+                dirty = true;
             }
         }
         if dirty {

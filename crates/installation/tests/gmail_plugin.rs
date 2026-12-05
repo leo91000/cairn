@@ -38,6 +38,7 @@ struct Google {
     broken_send: Mutex<bool>,
     pause_refresh: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     broken_watch: std::sync::atomic::AtomicBool,
+    broken_profile: std::sync::atomic::AtomicBool,
     /// What users.history.list answers; null answers 404, as for an expired position.
     history: Mutex<Value>,
 }
@@ -88,6 +89,12 @@ async fn answer(google: Arc<Google>, request: Request<Body>) -> Response {
         .strip_prefix("Bearer access-")
         .unwrap_or("invalid");
     if path.ends_with("/profile") {
+        if google
+            .broken_profile
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         return axum::Json(json!({
             "emailAddress": format!("{account}@example.test"),
             "historyId": "18446744073709551610",
@@ -1568,9 +1575,28 @@ async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
     );
     assert_eq!(hook("deleted:m-old")["payload"]["threadId"], "t0");
 
-    // The next read starts after the last change; an expired position starts over.
+    // A profile failure during recovery retains the previous cursor through restart.
     *f.google.history.lock().unwrap() = Value::Null;
+    f.google
+        .broken_profile
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     signal(&f, &account, &mut session, "provider-webhook").await;
+    tick(&f, &account, &mut session).await;
+    let instance = account.id.clone();
+    let expired =
+        f.s.store
+            .read(move |db| db.plugin_storage(&instance, "history"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(expired["historyId"], "18446744073709551615");
+    assert_eq!(expired["historyGap"], true);
+    f.google
+        .broken_profile
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    cairn_installation::plugins::runtime::begin(&f.s, &account, &mut session)
+        .await
+        .unwrap();
     tick(&f, &account, &mut session).await;
     assert_eq!(
         history_calls(&f).last().unwrap(),
