@@ -406,14 +406,12 @@ fun RunScreen(
                                     item(key = "agent-working") {
                                         WorkingIndicator(
                                             remember(events, current.status, current.startedAt) {
-                                                if (current.status == "queued")
-                                                    WorkingStep("En attente de l’agent", "", null)
-                                                else
-                                                    workingStep(
-                                                        events,
-                                                        current.snapshot?.agent?.name.orEmpty(),
-                                                        current.startedAt,
-                                                    )
+                                                workingStep(
+                                                    events,
+                                                    current.snapshot?.agent?.name.orEmpty(),
+                                                    current.startedAt,
+                                                    queued = current.status == "queued",
+                                                )
                                             }
                                         )
                                     }

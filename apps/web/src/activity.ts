@@ -85,6 +85,8 @@ export type ActivityEntry
     attachments?: import('../../../packages/contracts/chats').ChatAttachment[]
     /** A user request for a plan turn, which explores without changing anything. */
     plan?: boolean
+    /** The agent is still writing this reply. */
+    streaming?: boolean
   }
   /** The approach a plan turn proposed; the user decides whether to implement it. */
   | {
@@ -300,6 +302,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
             itemId: content.itemId,
             replyEventIds: [card.position, card.source],
             ...(content.via ? { via: content.via } : {}),
+            ...(content.state === 'running' ? { streaming: true } : {}),
           })
         }
 

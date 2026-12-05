@@ -112,30 +112,30 @@ describe('chat delivery presentation', () => {
       accountRequired: 'claude',
     })
     expect(chatWaitNotice(detail.run)).toEqual({ account: 'Claude Code', message: 'Reconnect your Claude Code account in Connections to continue. Your message is saved and will be sent then.' })
-    expect(chatDelivery(detail, []).sending[0].label).toBe('Waiting for a Claude Code account')
+    expect(chatDelivery(detail, []).sending[0]).toMatchObject({ label: 'Waiting for a Claude Code account', held: true })
     detail.run!.status = 'running'
     expect(chatWaitNotice(detail.run)).toBeNull()
-    expect(chatDelivery(detail, []).sending[0].label).toBe('Starting agent…')
+    expect(chatDelivery(detail, []).sending[0]).toEqual({ message: detail.messages[0], label: '' })
   })
   it('preserves other waiting reasons without offering an unrelated reconnection', () => {
     const detail = chat([message('first')], { ...running, status: 'queued', accountWaitReason: 'Waiting for the previous execution to stop before recovery.' })
     expect(chatWaitNotice(detail.run)).toEqual({ account: null, message: detail.run!.accountWaitReason })
-    expect(chatDelivery(detail, []).sending[0].label).toBe('Waiting for the agent…')
+    expect(chatDelivery(detail, []).sending[0]).toEqual({ message: detail.messages[0], label: '', held: true })
     expect(chatWaitNotice({ ...detail.run!, accountWaitReason: '' })).toBeNull()
   })
   it('puts the first idle send in the transcript while later messages wait', () => {
     const result = chatDelivery(chat([message('first'), message('next')]), [])
-    expect(result.sending.map(item => [item.message.id, item.label])).toEqual([['first', 'Sending…']])
+    expect(result.sending.map(item => [item.message.id, item.label])).toEqual([['first', '']])
     expect(result.queued.map(item => item.id)).toEqual(['next'])
   })
   it('keeps a dispatched initial message out of the queue while starting the agent', () => {
     const result = chatDelivery(chat([message('first', { status: 'sending' }), message('next')], running), [])
-    expect(result.sending[0].label).toBe('Starting agent…')
+    expect(result.sending[0].label).toBe('')
     expect(result.queued.map(item => item.id)).toEqual(['next'])
   })
   it('keeps normal follow-ups queued but shows steering delivery in the transcript', () => {
     const result = chatDelivery(chat([message('first', { status: 'delivered' }), message('next'), message('steer', { mode: 'steer', status: 'sending' })], running), [])
-    expect(result.sending.map(item => [item.message.id, item.label])).toEqual([['steer', 'Sending to agent…']])
+    expect(result.sending.map(item => [item.message.id, item.label])).toEqual([['steer', '']])
     expect(result.queued.map(item => item.id)).toEqual(['next'])
   })
   it('does not present paused messages as an ongoing send', () => {
