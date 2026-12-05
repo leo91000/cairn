@@ -1372,6 +1372,9 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
     let head = snapshot_git(&live, &["rev-parse", "HEAD"]);
     fs::write(live.join("work"), "working edits").unwrap();
     fs::write(live.join("fixture ' chosen"), "selected extra").unwrap();
+    let sample = "docs/sample.codex/auth.json";
+    fs::create_dir_all(live.join("docs/sample.codex")).unwrap();
+    fs::write(live.join(sample), "project example").unwrap();
 
     let attempt = id();
     let plans = f.s.config.data_dir.join("runner-plans");
@@ -1395,7 +1398,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
         json!({
             "task": "Review this exact checkout",
             "project": { "type": "selected", "projectId": project },
-            "workspace": { "type": "parent_project", "includeUntracked": ["fixture ' chosen"] },
+            "workspace": { "type": "parent_project", "includeUntracked": ["fixture ' chosen", sample] },
             "requestId": request_id,
         })
     };
@@ -1470,12 +1473,13 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
         .unwrap();
 
     runner.corrupt_export.store(true, Ordering::SeqCst);
+    runner.failed_cleanup.store(true, Ordering::SeqCst);
+    let failure = f.delegate(&turn, input(id())).await.unwrap_err();
+    assert!(failure.message.contains("changed during transfer"));
     assert!(
-        f.delegate(&turn, input(id()))
-            .await
-            .unwrap_err()
+        failure
             .message
-            .contains("changed during transfer")
+            .contains("Temporary capture cleanup could not be confirmed")
     );
     assert_eq!(
         delegation::status(&f.s, &turn.token, &json!({}))
@@ -1484,7 +1488,6 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
         json!([])
     );
     runner.corrupt_export.store(false, Ordering::SeqCst);
-    runner.failed_cleanup.store(true, Ordering::SeqCst);
     assert!(
         f.delegate(&turn, input(id()))
             .await
@@ -1568,4 +1571,19 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
         fs::read_to_string(live.join("work")).unwrap(),
         "more parent edits"
     );
+
+    let mut seed = Vec::new();
+    cairn_installation::nodes::files::send(child, &mut seed)
+        .await
+        .unwrap();
+    let received = f._root.path().join("received-child");
+    let mut stream = tokio::io::BufReader::new(seed.as_slice());
+    cairn_installation::nodes::files::receive(&mut stream, &received, 128 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(received.join(sample)).unwrap(),
+        "project example"
+    );
+    assert_eq!(snapshot_git(&received, &["rev-parse", "HEAD"]), head);
 }

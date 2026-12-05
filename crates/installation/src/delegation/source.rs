@@ -203,11 +203,14 @@ impl Source {
                 (Ok(_), Err(_)) => Err(Error::unavailable(
                     "The execution node did not confirm project capture cleanup.",
                 )),
-                (Err(error), cleanup) => {
+                (Err(mut error), cleanup) => {
                     if let Err(cleanup) = cleanup {
                         tracing::debug!(
                             status = cleanup.status,
                             "Snapshot temporary file will expire with the parent environment"
+                        );
+                        error.message.push_str(
+                            " Temporary capture cleanup could not be confirmed. Any remaining file expires with the parent environment.",
                         );
                     }
                     Err(error)
