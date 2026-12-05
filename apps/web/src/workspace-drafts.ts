@@ -258,21 +258,35 @@ function writeWithDraftEviction(key: string, value: string, { evictTombstones = 
     if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError')
       throw error
 
+    const rank = (candidateKey: string) => candidateKey.startsWith(workingPrefix) ? 1 : 0
     const oldestFirst = (a: { expiresAt: number }, b: { expiresAt: number }) => a.expiresAt - b.expiresAt
-    const candidates = pruneDraftBatches(key).sort(oldestFirst)
+    const candidates = pruneDraftBatches(key).sort((a, b) => rank(a.key) - rank(b.key) || oldestFirst(a, b))
     if (evictTombstones) {
       for (const { key: candidate, draft } of storedTombstones(true, key).sort((a, b) => oldestFirst(a.draft, b.draft)))
         candidates.push({ key: candidate, expiresAt: draft.expiresAt })
     }
 
+    const removed: Array<[string, string]> = []
     for (const candidate of [...candidates, undefined]) {
       try {
         localStorage.setItem(key, value)
         return
       }
-      catch (error) {
-        if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError' || !candidate)
-          throw error
+      catch (writeError) {
+        if (!(writeError instanceof DOMException) || writeError.name !== 'QuotaExceededError' || !candidate) {
+          for (let index = removed.length - 1; index >= 0; index--) {
+            try {
+              localStorage.setItem(removed[index]![0], removed[index]![1])
+            }
+            catch {}
+          }
+
+          throw writeError
+        }
+
+        const existing = localStorage.getItem(candidate.key)
+        if (existing !== null)
+          removed.push([candidate.key, existing])
         localStorage.removeItem(candidate.key)
       }
     }

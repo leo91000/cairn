@@ -1414,20 +1414,6 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
       if (readTrash) {
         expect((await readTrash).status()).toBe(200)
         expect(await page.evaluate(() => Object.values(sessionStorage))).toContain('Keep the recoverable trash draft')
-
-        if (limited && trashed) {
-          await page.route(`**/api/chats/${trashed.slug}`, route => route.fulfill({
-            status: 404,
-            json: { error: 'Chat not found' },
-          }), { times: 1 })
-          const now = await page.evaluate(() => Date.now())
-          await page.clock.setFixedTime(new Date(now + 61_000))
-          const purged = page.waitForResponse(response => response.status() === 404
-            && new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.slug}`))
-          await workspace.api('/api/chats', 'POST', {})
-          await purged
-          await expect.poll(() => page.evaluate(() => Object.values(sessionStorage))).not.toContain('Keep the recoverable trash draft')
-        }
       }
     }
     finally {
@@ -1435,6 +1421,40 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
     }
   })
 }
+
+test('an idle tab clears a trashed conversation draft after its purge deadline without new snapshots', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const trashed = await workspace.api('/api/chats', 'POST', {})
+  await page.goto(workspacePath(`/chats/${trashed.id}`))
+  await authenticateWorkspace(page)
+
+  const draft = 'Clear this draft once the trashed conversation purges'
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill(draft)
+  await page.goto(workspacePath('/chats'))
+  await expect(page.evaluate(text => Object.values(sessionStorage).includes(text), draft)).resolves.toBe(true)
+
+  workspace.service.store.put('chats', {
+    ...trashed,
+    lifecycle: 'trash',
+    trashedAt: Date.now() - 86400000,
+    purgeAt: Date.now() + 5000,
+  })
+  const firstLookup = page.waitForResponse(response => response.status() === 200
+    && new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.id}`))
+  await page.reload()
+  await firstLookup
+  expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), draft)).toBe(true)
+
+  await page.route(`**/api/chats/${trashed.id}`, route => route.fulfill({
+    status: 404,
+    json: { error: 'Chat not found' },
+  }), { times: 1 })
+  const purged = page.waitForResponse(response => response.status() === 404
+    && new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.id}`))
+  // Keep the workspace idle: no new conversation snapshot and no reload.
+  await purged
+  await expect.poll(() => page.evaluate(text => Object.values(sessionStorage).includes(text), draft)).toBe(false)
+})
 
 test('returning from Account reconciles a provisional slug draft and reload keeps the newer UUID draft', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})

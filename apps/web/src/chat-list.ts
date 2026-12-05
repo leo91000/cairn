@@ -32,6 +32,7 @@ interface DraftCheck {
   signal: AbortSignal
   running: boolean
   queued?: ChatView[]
+  timer?: ReturnType<typeof setTimeout>
   confirmations: Map<string, DraftConfirmation>
 }
 
@@ -45,6 +46,14 @@ const RECENT = 10_000
 const SAVE_DELAY = 2000
 const DRAFT_RETRY_DELAY = 1000
 const MAX_DRAFT_RETRY_DELAY = 60_000
+const MAX_TIMER_DELAY = 2_147_483_647
+
+function clearDraftCheckTimer(check: DraftCheck | undefined) {
+  if (!check || check.timer === undefined)
+    return
+  clearTimeout(check.timer)
+  check.timer = undefined
+}
 
 function saveList() {
   saveTimer = undefined
@@ -95,12 +104,15 @@ async function checkConversationDrafts(chats: ChatView[]) {
   const session = cacheSession()
   const { signal } = documentLifetime.value
   if (draftCheck?.session !== session || draftCheck.signal !== signal) {
-    draftCheck = {
+    clearDraftCheckTimer(draftCheck)
+    const nextCheck: DraftCheck = {
       session,
       signal,
       running: false,
       confirmations: new Map(),
     }
+    signal.addEventListener('abort', () => clearDraftCheckTimer(nextCheck), { once: true })
+    draftCheck = nextCheck
   }
 
   const check = draftCheck
@@ -108,6 +120,8 @@ async function checkConversationDrafts(chats: ChatView[]) {
     check.queued = chats
     return
   }
+
+  clearDraftCheckTimer(check)
 
   for (const { id, slug } of chats) {
     check.confirmations.delete(id)
@@ -117,9 +131,11 @@ async function checkConversationDrafts(chats: ChatView[]) {
 
   const scope = captureWorkspaceDraftScope(state.accountId, state.installationId)
   const current = () => draftCheck === check && !signal.aborted && state.authenticated && !state.signingOut && state.accountId === scope.accountId && cacheSession() === session
+  const seen = new Set<string>()
   check.running = true
   try {
     await reconcileMissingConversationDrafts(scope, chats, async (id) => {
+      seen.add(id)
       const previous = check.confirmations.get(id)
       if (!current() || previous === 'resolved' || (previous && previous.retryAt > Date.now()))
         return false
@@ -170,13 +186,37 @@ async function checkConversationDrafts(chats: ChatView[]) {
         return false
       }
     }, signal)
+
+    if (current()) {
+      for (const id of [...check.confirmations.keys()]) {
+        if (!seen.has(id))
+          check.confirmations.delete(id)
+      }
+    }
   }
   finally {
     check.running = false
     const queued = check.queued
     check.queued = undefined
-    if (queued && current())
+    if (queued && current()) {
       void checkConversationDrafts(queued)
+    }
+    else if (current()) {
+      let nextRetryAt: number | undefined
+      for (const confirmation of check.confirmations.values()) {
+        if (confirmation !== 'resolved' && (nextRetryAt === undefined || confirmation.retryAt < nextRetryAt))
+          nextRetryAt = confirmation.retryAt
+      }
+
+      if (nextRetryAt !== undefined) {
+        const wait = Math.min(Math.max(0, nextRetryAt - Date.now()), MAX_TIMER_DELAY)
+        check.timer = setTimeout(() => {
+          check.timer = undefined
+          if (current())
+            void checkConversationDrafts(chatList.value)
+        }, wait)
+      }
+    }
   }
 }
 
@@ -207,6 +247,7 @@ function reset() {
   chatPlanEnabled.value = false
   known = false
   served = false
+  clearDraftCheckTimer(draftCheck)
   draftCheck = undefined
   unsaved = undefined
   lastSaved = undefined

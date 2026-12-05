@@ -256,40 +256,30 @@ it('rechecks trashed drafts after their purge deadline or recheck cap and clears
     expect(entries.get(earlyPurge)).toBe('Draft deleted early on another device')
 
     await vi.advanceTimersByTimeAsync(4999)
-    publishChats([])
-    await vi.advanceTimersByTimeAsync(0)
     expect(calls('expiring')).toBe(1)
     expect(calls('early-purge')).toBe(1)
 
-    // At the purge deadline the server may still be sweeping; back off and keep the draft until confirmed gone.
+    // Without any new Fil snapshot, the idle timer fires at the purge deadline; if the server
+    // is still sweeping, keep the draft and back off before rechecking automatically.
     await vi.advanceTimersByTimeAsync(1)
-    publishChats([])
-    await vi.advanceTimersByTimeAsync(0)
     expect(calls('expiring')).toBe(2)
     expect(entries.get(expiring)).toBe('Draft waiting for purge deadline')
 
     expiringGone = true
     await vi.advanceTimersByTimeAsync(999)
-    publishChats([])
-    await vi.advanceTimersByTimeAsync(0)
     expect(calls('expiring')).toBe(2)
 
     await vi.advanceTimersByTimeAsync(1)
-    publishChats([])
-    await vi.advanceTimersByTimeAsync(0)
     expect(calls('expiring')).toBe(3)
     expect(entries.has(expiring)).toBe(false)
 
-    // Even with a distant purge deadline, another device's early Delete now is observed after the recheck cap.
+    // Even with a distant purge deadline and an idle stream, another device's early Delete now
+    // is observed automatically at the recheck cap.
     earlyPurgeGone = true
     await vi.advanceTimersByTimeAsync(53_999)
-    publishChats([])
-    await vi.advanceTimersByTimeAsync(0)
     expect(calls('early-purge')).toBe(1)
 
     await vi.advanceTimersByTimeAsync(1)
-    publishChats([])
-    await vi.advanceTimersByTimeAsync(0)
     expect(calls('early-purge')).toBe(2)
     expect(entries.has(earlyPurge)).toBe(false)
   }

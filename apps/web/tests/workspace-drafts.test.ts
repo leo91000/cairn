@@ -809,3 +809,38 @@ it('reconciles UUID and slug drafts against confirmed absence even when external
   for (const key of [otherChat, trashed, provisional, otherInstallation])
     expect(readWorkspaceDraft(key)).toEqual({ text: key, plan: 'true' })
 })
+
+it('preserves another tab’s sole working backup when a quota-limited write fails even after eviction', () => {
+  const local = new Map<string, string>()
+  const limit = 400
+  const used = () => [...local.entries()].reduce((sum, [key, value]) => sum + key.length + value.length, 0)
+  vi.stubGlobal('sessionStorage', storage(true))
+  vi.stubGlobal('localStorage', {
+    get length() { return local.size },
+    getItem: (key: string) => local.get(key) ?? null,
+    key: (index: number) => [...local.keys()][index] ?? null,
+    removeItem: (key: string) => local.delete(key),
+    setItem(key: string, value: string) {
+      const next = used() - (local.has(key) ? key.length + local.get(key)!.length : 0) + key.length + value.length
+      if (next > limit)
+        throw new DOMException('Storage full', 'QuotaExceededError')
+      local.set(key, value)
+    },
+  })
+
+  // Tab 1 writes its only saved draft copy into localStorage while sessionStorage is full.
+  saveWorkspaceDraft(chat, 'Tab 1 unsent draft', 'true', { scope })
+  const tab1WorkingId = activeWorkingDraftId()!
+  expect(tab1WorkingId).toBeTruthy()
+  const snapshotBeforeTab2 = new Map(local)
+
+  // Tab 2 starts fresh and tries to save a draft larger than the whole localStorage quota.
+  clearPendingWorkspaceDrafts()
+  saveWorkspaceDraft(otherChat, 'x'.repeat(limit), 'false', { scope })
+
+  // Tab 2's failed write must roll back every evicted unexpired backup so Tab 1 reloads intact.
+  expect(local).toEqual(snapshotBeforeTab2)
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, tab1WorkingId, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: 'Tab 1 unsent draft', plan: 'true' })
+})
