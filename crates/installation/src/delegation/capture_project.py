@@ -195,8 +195,9 @@ def resolved_index(head):
     # A stage record has no intent-to-add bit. Git's two raw diff views differ
     # when an index entry is an intent, even for an empty working file.
     diff = ["diff", "--cached", "--raw", "--no-ext-diff", "--no-renames", "-z"]
-    visible = git([*diff, "--ita-visible-in-index", head.decode("ascii")])
-    invisible = git([*diff, "--ita-invisible-in-index", head.decode("ascii")])
+    revision = [head.decode("ascii"), "--"]
+    visible = git([*diff, "--ita-visible-in-index", *revision])
+    invisible = git([*diff, "--ita-invisible-in-index", *revision])
     if visible != invisible:
         fail(26)
     return git(["ls-files", "--stage", "-z"])

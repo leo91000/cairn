@@ -464,3 +464,30 @@ fn rejects_an_invalid_archive_directory_before_parsing_entries() {
     file.write_all(&end).unwrap();
     assert!(archive_entries(&mut file).is_err());
 }
+
+#[test]
+fn head_named_files_keep_their_literal_untracked_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("parent");
+    seed(&parent, "sha1");
+    let head = git(&parent, &["rev-parse", "HEAD"]);
+    fs::write(parent.join(&head), "untracked contents").unwrap();
+    let omitted = directory.path().join("omitted");
+    let selected = directory.path().join("selected");
+
+    assert_eq!(capture(&parent, &omitted, &[]), 0);
+    assert_eq!(capture(&parent, &selected, &[&head]), 0);
+    let name = format!("files/{head}");
+    assert!(
+        zip::ZipArchive::new(File::open(omitted).unwrap())
+            .unwrap()
+            .by_name(&name)
+            .is_err()
+    );
+    assert!(
+        zip::ZipArchive::new(File::open(selected).unwrap())
+            .unwrap()
+            .by_name(&name)
+            .is_ok()
+    );
+}
