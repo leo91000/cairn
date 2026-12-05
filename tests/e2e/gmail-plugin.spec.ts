@@ -317,7 +317,11 @@ test('central OAuth callback resumes after Cairn provider sign-in instead of a r
   await page.route('**/api/account/options', route => route.fulfill({ json: { google: true, github: false, passkeys: false } }))
   await page.route('**/api/account/oauth/google/start', async (route) => {
     authenticated = true
-    await route.fulfill({ json: { url: `${new URL(route.request().url()).origin}/?signed-in=1` } })
+    const returnId = route.request().postDataJSON()?.returnId
+    expect(returnId).toMatch(/^[a-f0-9-]{36}$/)
+    const returned = new URL('/', route.request().url())
+    returned.searchParams.set('cairn_oauth_return', returnId)
+    await route.fulfill({ json: { url: returned.href } })
   })
   const callbacks: Record<string, unknown>[] = []
   await page.route('**/api/plugins/oauth/callback', async (route) => {

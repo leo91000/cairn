@@ -19,7 +19,9 @@ export async function beaconRelayFixture(port = 4395, listen = '127.0.0.1', dire
     for await (const chunk of request)
       body += chunk
     messages.push(JSON.parse(body).text)
-    response.writeHead(200, { 'content-type': 'application/json' }).end('{}')
+    // Each synthetic delivery completes on its own connection. Beacon only
+    // needs the HTTP status, so it can release the response without reading a body.
+    response.writeHead(204, { connection: 'close' }).end()
   })
   mail.listen(0, '127.0.0.1')
   await once(mail, 'listening')

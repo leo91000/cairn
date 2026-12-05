@@ -14,6 +14,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { filList, showWholeFil } from './navigation'
 import { startConversation } from './schedule-fixture'
 
 let existingAccountIds: Set<string>
@@ -649,18 +650,18 @@ test('plan drafts keep their mode across conversation switches and reloads', asy
   await authenticateWorkspace(page)
   const message = page.getByRole('textbox', { name: 'Message' })
   const toggle = page.getByRole('button', { name: 'Plan first' })
-  const fil = page.getByRole('complementary', { name: 'Fil' })
+  const fil = filList(page)
   await expect(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })).toHaveAccessibleName('Agent, model, reasoning and speed: Claude Code · Opus Fixture (1M context) · Medium reasoning')
   await toggle.click()
   await expect(toggle).toHaveAttribute('aria-pressed', 'true')
   await message.fill('Inspect the saved Plan draft')
-  await fil.getByRole('tab', { name: 'Tout', exact: true }).click()
+  await showWholeFil(page)
   await fil.locator(`[data-fil-key="chat:${second.id}"]`).getByRole('button', { name: /^Open “/ }).click()
   await expect(page).toHaveURL(workspacePath(`/chats/${second.slug}`))
   await expect(message).toHaveValue('')
   await expect(toggle).toHaveAttribute('aria-pressed', 'false')
   await message.fill('Implement the separate ordinary draft')
-  await fil.getByRole('tab', { name: 'Tout', exact: true }).click()
+  await showWholeFil(page)
   await fil.locator(`[data-fil-key="chat:${first.id}"]`).getByRole('button', { name: /^Open “/ }).click()
   await expect(page).toHaveURL(workspacePath(`/chats/${first.slug}`))
   await expect(message).toHaveValue('Inspect the saved Plan draft')
@@ -675,8 +676,8 @@ test('plan drafts keep their mode across conversation switches and reloads', asy
   await expect(page.getByTestId('queued-message')).toContainText('Inspect the saved Plan draft')
   await expect(message).toHaveValue('')
 
-  await fil.getByRole('tab', { name: 'Tout', exact: true }).click()
-  await expect(fil.locator('[data-fil-key]').first()).toHaveAttribute('data-fil-key', `chat:${first.id}`)
+  await showWholeFil(page)
+  await expect(fil.getByRole('region', { name: 'Recent', exact: true }).locator('[data-fil-key]').first()).toHaveAttribute('data-fil-key', `chat:${first.id}`)
   await fil.locator(`[data-fil-key="chat:${second.id}"]`).getByRole('button', { name: /^Open “/ }).click()
   await expect(page).toHaveURL(workspacePath(`/chats/${second.slug}`))
   await expect(message).toHaveValue('Implement the separate ordinary draft')
@@ -1066,12 +1067,12 @@ for (const [fromPlan, toPlan] of [[true, false], [false, true]] as const) {
     await authenticateWorkspace(page)
     const toggle = page.getByRole('button', { name: 'Plan first', exact: true })
     const message = page.getByRole('textbox', { name: 'Message', exact: true })
-    const fil = page.getByRole('complementary', { name: 'Fil' })
+    const fil = filList(page)
     await expect(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })).toHaveAccessibleName(/Claude Code.*Opus Fixture/)
     if (toPlan)
       await toggle.click()
     await message.fill('Destination draft must remain unchanged')
-    await fil.getByRole('tab', { name: 'Tout', exact: true }).click()
+    await showWholeFil(page)
     await fil.locator(`[data-fil-key="chat:${first.id}"]`).click()
     await expect(message).toHaveValue('')
     await expect(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })).toHaveAccessibleName(/Claude Code.*Opus Fixture/)
@@ -1112,7 +1113,7 @@ for (const [fromPlan, toPlan] of [[true, false], [false, true]] as const) {
     try {
       await page.getByRole('button', { name: 'Queue', exact: true }).click()
       await uploadStarted
-      await fil.getByRole('tab', { name: 'Tout', exact: true }).click()
+      await showWholeFil(page)
       await fil.locator(`[data-fil-key="chat:${second.id}"]`).click()
       await expect(message).toHaveValue('Destination draft must remain unchanged')
       await expect(toggle).toHaveAttribute('aria-pressed', String(toPlan))

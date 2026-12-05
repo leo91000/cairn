@@ -2,6 +2,7 @@ import type { Router } from 'vue-router'
 import type { PerformanceScreen, WebBuild } from './client-performance'
 import { ref, watch } from 'vue'
 import { state } from './api'
+import { beaconAccountFetch } from './beacon-account-fetch'
 import { rememberPreference, sharedPreference } from './beacon-location'
 import { clientPerformance } from './client-performance'
 import { monitorPerformance } from './client-performance-monitor'
@@ -94,7 +95,7 @@ export function startClientPerformance(router: Router) {
       const body = JSON.stringify(report)
       if (new TextEncoder().encode(body).byteLength > 65_536)
         return false
-      const response = await fetch('/api/account/telemetry/performance', {
+      const response = await beaconAccountFetch('/api/account/telemetry/performance', {
         method: 'POST',
         credentials: 'same-origin',
         redirect: 'error',

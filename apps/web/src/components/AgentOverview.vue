@@ -39,6 +39,7 @@ const emit = defineEmits<{ open: [section: SectionId] }>()
           v-for="card in group.cards"
           :key="card.id"
           type="button"
+          :data-editor-overview-section="card.section"
           class="group grid min-w-0 content-start gap-1.5 rounded-xl border p-4.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
           :class="card.power ? 'border-power/30 bg-power-surface/40 hover:bg-power-surface/70' : 'border-line bg-surface hover:bg-hover/40'"
           @click="emit('open', card.section)"

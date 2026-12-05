@@ -11,7 +11,14 @@ import { listMcps } from '../../../packages/contracts/generated/listMcps'
 import { listProjects } from '../../../packages/contracts/generated/listProjects'
 import { listSkills } from '../../../packages/contracts/generated/listSkills'
 import { listUsableAgents } from '../../../packages/contracts/generated/listUsableAgents'
-import { beaconOrigin, installationHost } from './beacon-location'
+import { beaconAccountFetch } from './beacon-account-fetch'
+import {
+  beaconOrigin,
+  clearTabWorkingDrafts,
+  installationHost,
+  installationSubdomains,
+} from './beacon-location'
+import { clearBeaconOAuthReturns, pruneBeaconOAuthReturns } from './beacon-oauth-return'
 import { clientPerformance } from './client-performance'
 import { ProtocolMismatch } from './direct-channel'
 import {
@@ -22,7 +29,9 @@ import {
 } from './document-lifetime'
 import { clearEarlierHistory, clearHistoryCache } from './history-cache'
 import { InstallationTransport } from './installation-transport'
+import { forgetLegacyAccountDrafts } from './legacy-draft-location'
 import { observeTransport } from './transport-observation'
+import { forgetAccountDrafts, forgetUnauthenticatedWorkspaceDrafts, rotateDraftGeneration } from './workspace-drafts'
 
 // Resolve the beacon context before any shared view reads its local cache.
 export const beaconEntry = typeof document !== 'undefined' && document.getElementById('app')?.hasAttribute('data-beacon')
@@ -38,6 +47,7 @@ export const state = reactive({
   redirecting: false,
   csrf: '',
   installationId: '',
+  installationSlug: '',
   installationOnline: undefined as boolean | undefined,
   installationUpdateRequired: false,
   accountId: '',
@@ -62,7 +72,7 @@ watch(() => state.signingOut || (state.ready && !state.authenticated), (clear) =
   void clearHistoryCache()
   clearEarlierHistory()
 }, { flush: 'sync' })
-export const installationTransport = new InstallationTransport(state)
+export const installationTransport = new InstallationTransport(state, authenticationFailed)
 watch(() => [state.ready, state.authenticated, state.installationId, state.signingOut, state.redirecting, state.installationOnline, documentLifetime.value.signal.aborted], () => {
   installationTransport.availabilityChanged(state.installationOnline)
   if (beaconEntry && state.ready && state.authenticated && !state.signingOut && !state.redirecting && !documentLifetime.value.signal.aborted)
@@ -82,7 +92,7 @@ export function notify(message: string) {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number, readonly explained = !!message.trim()) { super(message) }
+  constructor(message: string, readonly status: number, readonly explained = !!message.trim(), readonly retryAfter: string | null = null) { super(message) }
 }
 
 class ConnectionError extends Error {
@@ -257,16 +267,18 @@ async function apiResponse(url: string, options: RequestInit) {
   const path = transportPath(url)
   const response = path
     ? await installationTransport.request(path, url, requestOptions)
-    : await fetch(url, requestOptions)
+    : url.startsWith('/api/account/')
+      ? await beaconAccountFetch(url, requestOptions)
+      : await fetch(url, requestOptions)
   requestOptions.signal.throwIfAborted()
   return response
 }
 
-function failure(status: number, data: any) {
+function failure(status: number, data: any, retryAfter: string | null = null) {
   if (status === 401)
-    state.authenticated = false
+    authenticationFailed()
   const message = typeof data?.error === 'string' ? data.error : ''
-  return new ApiError(message || 'Request failed. Please try again.', status, !!message.trim())
+  return new ApiError(message || 'Request failed. Please try again.', status, !!message.trim(), retryAfter)
 }
 
 async function requestOnce<T = any>(
@@ -304,7 +316,7 @@ async function requestOnce<T = any>(
 
   if (!response.ok) {
     if (response.status === 401)
-      state.authenticated = false
+      authenticationFailed()
     // A refused change may come from access the owner just removed: show what remains.
     const method = (options.method || 'GET').toUpperCase()
     if (response.status === 403 && method !== 'GET' && method !== 'HEAD')
@@ -437,6 +449,21 @@ export function apiUpload<T = any>(url: string, body: Blob, options: { method?: 
 
 export function api<T = any>(url: string, options: RequestInit = {}): Promise<T> {
   return requestApi<T>(apiUrl(url), options)
+}
+
+/** A background API check whose caller owns the retry policy. */
+export async function apiOnce<T>(url: string, options: RequestInit): Promise<T> {
+  const signal = documentSignal(options.signal)
+  const response = await apiResponse(apiUrl(url), { ...options, signal })
+  const data = await response.json().catch((error) => {
+    if (response.ok)
+      throw error
+  })
+  signal.throwIfAborted()
+  if (!response.ok)
+    throw failure(response.status, data, response.headers.get('Retry-After'))
+
+  return data
 }
 
 export function accountApi<T = any>(url: string, options: RequestInit = {}): Promise<T> {
@@ -678,19 +705,56 @@ export function duration(start: number | null, end: number | null) {
     : `${Math.floor(seconds / 60)}m ${seconds % 60}s`
 }
 
+export function finishAccountSignOut(accountId = state.accountId) {
+  rotateDraftGeneration(accountId, installationSubdomains ? beaconOrigin : undefined)
+  forgetAccountDrafts(accountId)
+  forgetLegacyAccountDrafts(accountId)
+  clearBeaconOAuthReturns()
+  clearTabWorkingDrafts()
+  state.authenticated = false
+  state.csrf = ''
+}
+
+export function endUnauthenticatedBeaconSession({ preserveLegacyArrival = false } = {}) {
+  const generationChanges = forgetUnauthenticatedWorkspaceDrafts(state.accountId, installationSubdomains ? beaconOrigin : undefined)
+  forgetLegacyAccountDrafts(undefined, { preserveIncoming: preserveLegacyArrival, generationChanges })
+  if (preserveLegacyArrival)
+    pruneBeaconOAuthReturns()
+  else
+    clearBeaconOAuthReturns()
+  clearTabWorkingDrafts()
+  state.authenticated = false
+  state.csrf = ''
+}
+
+function authenticationFailed() {
+  if (beaconEntry && state.authenticated)
+    endUnauthenticatedBeaconSession()
+  else
+    state.authenticated = false
+}
+
+export function accountSessionEnded() {
+  if (state.redirecting)
+    return
+
+  finishAccountSignOut()
+  redirect(`${beaconOrigin}/`)
+}
+
 export async function logoutAccount() {
+  const accountId = state.accountId
   const alreadySigningOut = state.signingOut
   state.signingOut = true
   try {
-    const response = await fetch('/api/account/logout', {
+    const response = await beaconAccountFetch('/api/account/logout', {
       method: 'POST',
       headers: { 'X-CSRF-Token': state.csrf },
     })
     if (!response.ok && response.status !== 401)
       throw new Error('Unable to sign out. Please try again.')
 
-    state.authenticated = false
-    state.csrf = ''
+    finishAccountSignOut(accountId)
   }
   finally {
     state.signingOut = alreadySigningOut

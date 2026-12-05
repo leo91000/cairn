@@ -32,6 +32,12 @@
   .run-panel-head .checkbox {
     font-size: 11px;
   }
+}
+
+@container (max-width: 760px) {
+  .run-table {
+    white-space: normal;
+  }
   .run-table thead {
     position: absolute;
     inset: 0 auto auto 0;

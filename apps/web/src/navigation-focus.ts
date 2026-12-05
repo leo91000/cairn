@@ -1,0 +1,335 @@
+import type { Ref } from 'vue'
+import type { FilSection } from './signal'
+import {
+  nextTick,
+  ref,
+  watch,
+  watchPostEffect,
+} from 'vue'
+
+export const filConversationBack = '[data-responsive-nav="fil-conversation-back"]'
+const workspaceSidebar = 'aside[aria-label="Sidebar"]'
+
+export interface FilConversationOrigin {
+  key: string
+  section?: string
+}
+
+export function conversationFilOrigin(chatId: string | undefined, sections: FilSection[], previous?: FilConversationOrigin): FilConversationOrigin | undefined {
+  const key = chatId ? `chat:${chatId}` : previous?.key
+  if (!key)
+    return undefined
+
+  const section = sections.find(section => section.items.some(item => item.key === key))
+  return { key, section: section?.key ?? (previous?.key === key ? previous.section : undefined) }
+}
+
+export type DialogReturnFocus = HTMLElement | (() => HTMLElement | undefined | false)
+
+export function restoreDialogOpener(previous: HTMLElement | null, returnFocus?: DialogReturnFocus) {
+  const target = typeof returnFocus === 'function' ? returnFocus() : returnFocus
+  if (target !== false)
+    (target ?? previous)?.focus()
+}
+
+export function plainLinkActivation(event: MouseEvent) {
+  return !event.defaultPrevented && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey
+}
+
+export function focusAndReveal(target: HTMLElement | null | undefined) {
+  if (!target?.getClientRects().length || target.matches(':disabled'))
+    return false
+
+  target.focus({ preventScroll: true })
+  target.scrollIntoView({ block: 'nearest' })
+  return true
+}
+
+export function revealClippedFocus(target: Element) {
+  if (focusIsClipped(target))
+    target.scrollIntoView({ block: 'nearest' })
+}
+
+export function focusIsClipped(target: Element) {
+  const { defaultView: view, documentElement } = target.ownerDocument
+  if (!view)
+    return false
+
+  const bounds = target.getBoundingClientRect()
+  let left = 0
+  let top = 0
+  let right = documentElement.clientWidth
+  let bottom = documentElement.clientHeight
+  for (let parent = target.parentElement; parent && parent !== documentElement; parent = parent.parentElement) {
+    const { overflowX, overflowY } = view.getComputedStyle(parent)
+    if (overflowX === 'visible' && overflowY === 'visible')
+      continue
+
+    const clip = parent.getBoundingClientRect()
+    if (overflowX !== 'visible') {
+      left = Math.max(left, clip.left + parent.clientLeft)
+      right = Math.min(right, clip.left + parent.clientLeft + parent.clientWidth)
+    }
+
+    if (overflowY !== 'visible') {
+      top = Math.max(top, clip.top + parent.clientTop)
+      bottom = Math.min(bottom, clip.top + parent.clientTop + parent.clientHeight)
+    }
+  }
+
+  return bounds.left < left || bounds.right > right || bounds.top < top || bounds.bottom > bottom
+}
+
+export function focusIsUnclaimed(document: Document) {
+  const active = document.activeElement
+  return !active || active === document.body || active === document.documentElement
+}
+
+export function restoreUnclaimedFocus(document: Document, target: HTMLElement | null | undefined) {
+  return focusIsUnclaimed(document) && focusAndReveal(target)
+}
+
+export function focusAfterAsyncAction(document: Document, opener: HTMLElement | null, destination: HTMLElement | undefined) {
+  if (document.activeElement === opener || focusIsUnclaimed(document))
+    return focusAndReveal(destination) || restoreUnclaimedFocus(document, opener)
+  return false
+}
+
+export function focusPageHeading(container: HTMLElement | undefined) {
+  return focusHeading(container, 'h1')
+}
+
+function focusHeading(container: HTMLElement | undefined, selector: string) {
+  const headings = container?.querySelectorAll<HTMLElement>(selector) ?? []
+  for (const heading of headings) {
+    if (!heading.getClientRects().length)
+      continue
+    heading.setAttribute('tabindex', '-1')
+    return focusAndReveal(heading)
+  }
+
+  return false
+}
+
+export function focusPhoneFilOrigin(fil: HTMLElement | undefined, origin: FilConversationOrigin) {
+  const row = fil?.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(origin.key)}"] [data-fil-control="open"]`)
+  if (focusAndReveal(row))
+    return true
+
+  const section = origin.section && fil?.querySelector<HTMLElement>(`[data-fil-section="${CSS.escape(origin.section)}"] [data-fil-section-control="toggle"]`)
+  return (section && focusAndReveal(section)) || focusAndReveal(fil?.querySelector<HTMLElement>('[data-responsive-nav="fil-filter"]'))
+}
+
+export function focusOpenFilRow(document: Document) {
+  return focusAndReveal(document.querySelector<HTMLElement>(`${workspaceSidebar} [data-fil-control="open"][aria-current="page"]`))
+}
+
+function focusNewConversation(document: Document) {
+  return focusAndReveal(document.querySelector<HTMLElement>(`${workspaceSidebar} [data-responsive-nav="/chats"]`))
+}
+
+export function focusWorkspaceReturn(document: Document, main: HTMLElement | undefined, existingConversation: boolean) {
+  if (!focusIsUnclaimed(document))
+    return
+
+  if (existingConversation && focusAndReveal(main?.querySelector<HTMLElement>(filConversationBack)))
+    return
+  if (focusOpenFilRow(document))
+    return
+
+  focusPageHeading(main) || focusNewConversation(document)
+  if (existingConversation)
+    return document.activeElement
+}
+
+const workspaceShortcuts = new Map([
+  ['f', '/'],
+  ['r', '/rules'],
+  ['u', '/runs'],
+  ['s', '/settings'],
+  ['a', '/settings'],
+])
+
+export function workspaceShortcutDestination(letter: string) {
+  return workspaceShortcuts.get(letter)
+}
+
+export function focusNavigationDestination(main: HTMLElement | undefined, path: string, sidebarBackLink?: HTMLAnchorElement) {
+  if (path === '/' && main) {
+    const controls = main.ownerDocument.querySelectorAll<HTMLElement>('.fil [data-responsive-nav="fil-filter"]')
+    if ([...controls].some(focusAndReveal))
+      return
+  }
+
+  // The account panel can temporarily disable navigation while loading.
+  if (path === '/settings' && sidebarBackLink?.getClientRects().length) {
+    sidebarBackLink.focus({ preventScroll: true })
+    return
+  }
+
+  if (path === '/settings/installation' && focusHeading(main, '[data-installation-panel] h2'))
+    return
+  if (path === '/settings/sensitive' && focusHeading(main, '[data-sensitive-panel] h2'))
+    return
+  if (focusAndReveal(main?.querySelector<HTMLElement>('.integration-tabs [aria-current="page"]')))
+    return
+  if (path === '/chats' && focusAndReveal(main?.querySelector<HTMLTextAreaElement>('.chat-composer textarea')))
+    return
+  if (!focusPageHeading(main))
+    main?.focus({ preventScroll: true })
+}
+
+// Keep the last focused element when layout hides it before the resize callback.
+export function trackLayoutFocus(document: Document) {
+  let focused = document.activeElement
+  let trigger = menuTrigger(focused)
+  const rememberFocus = (event: FocusEvent) => {
+    focused = event.target as Element
+    trigger = menuTrigger(focused)
+  }
+
+  const clearFocus = (event: FocusEvent) => {
+    if (event.target === focused && focused?.getClientRects().length && (!trigger || trigger.getClientRects().length))
+      focused = null
+  }
+
+  document.addEventListener('focusin', rememberFocus)
+  document.addEventListener('focusout', clearFocus)
+  return {
+    current: () => focused,
+    stop: () => {
+      document.removeEventListener('focusin', rememberFocus)
+      document.removeEventListener('focusout', clearFocus)
+    },
+  }
+}
+
+export function menuTrigger(source: Element | null) {
+  const id = source?.closest('[data-menu-trigger]')?.getAttribute('data-menu-trigger')
+  return id ? source?.ownerDocument.getElementById(id) : undefined
+}
+
+export function responsiveNavKey(source: Element | null) {
+  return source?.getAttribute('data-responsive-nav')
+    ?? menuTrigger(source)?.getAttribute('data-responsive-nav')
+    ?? source?.closest('[data-responsive-nav-fallback]')?.getAttribute('data-responsive-nav-fallback')
+}
+
+export function focusResponsiveControl(document: Document, key: string) {
+  const matches = document.querySelectorAll<HTMLElement>(`[data-responsive-nav="${CSS.escape(key)}"]`)
+  return Array.from(matches).some(focusAndReveal)
+}
+
+export function focusResponsiveNav(document: Document, source: Element, fallback: () => void, key = responsiveNavKey(source)) {
+  const trigger = menuTrigger(source)
+  if (source.getClientRects().length && (!trigger || trigger.getClientRects().length))
+    return
+
+  if (document.activeElement !== source && !focusIsUnclaimed(document))
+    return
+
+  if (!key)
+    return
+
+  if (key === 'fil-conversation-back' && (focusOpenFilRow(document) || focusNewConversation(document)))
+    return
+
+  if (!focusResponsiveControl(document, key))
+    fallback()
+}
+
+export function useEditorSectionReturn(section: Readonly<Ref<string | undefined>>) {
+  const editorRoot = ref<HTMLElement>()
+  const sectionList = ref<HTMLElement>()
+  const overviewPanel = ref<HTMLElement>()
+  const editorHeading = ref<HTMLElement>()
+  const sectionHeading = ref<HTMLElement>()
+  const sectionPanel = ref<HTMLElement>()
+  const compactReturn = ref<HTMLAnchorElement>()
+
+  function sectionControl(list: HTMLElement | undefined, id: string) {
+    return list?.querySelector<HTMLElement>(`[data-editor-section="${CSS.escape(id)}"]`)
+  }
+
+  watchPostEffect((onCleanup) => {
+    const list = sectionList.value
+    const document = list?.ownerDocument
+    if (!list || !document)
+      return
+
+    const back = compactReturn.value
+    const overview = overviewPanel.value
+    const editor = editorRoot.value ?? list
+    const id = section.value
+    const focus = trackLayoutFocus(document)
+
+    const onResize = () => {
+      const focused = focus.current()
+      if (!focused)
+        return
+      if (document.activeElement !== focused && !focusIsUnclaimed(document))
+        return
+
+      if (focused.getClientRects().length) {
+        if (document.activeElement === focused && editor.contains(focused))
+          revealClippedFocus(focused)
+        return
+      }
+
+      if (focused === back && id) {
+        focusAndReveal(sectionControl(list, id)) || focusAndReveal(editorHeading.value)
+      }
+      else if (overview?.contains(focused)) {
+        const destination = focused.getAttribute('data-editor-overview-section')
+        focusAndReveal(destination ? sectionControl(list, destination) : undefined) || focusAndReveal(editorHeading.value)
+      }
+      else if (list.contains(focused)) {
+        const destination = focused.getAttribute('data-editor-overview-section')
+        const card = destination && overview?.querySelector<HTMLElement>(`[data-editor-overview-section="${CSS.escape(destination)}"]`)
+        if (focusAndReveal(back) || (card && focusAndReveal(card)) || (!id && focusAndReveal(sectionControl(list, 'overview'))))
+          return
+        focusAndReveal(editorHeading.value)
+      }
+    }
+
+    const observer = new ResizeObserver(onResize)
+    observer.observe(list)
+    if (overview)
+      observer.observe(overview)
+    if (back)
+      observer.observe(back)
+    document.defaultView?.addEventListener('resize', onResize)
+    onCleanup(() => {
+      document.defaultView?.removeEventListener('resize', onResize)
+      observer.disconnect()
+      focus.stop()
+    })
+  })
+
+  watch(section, async (id, previous) => {
+    // Capture focus while the compact section is still mounted.
+    const back = compactReturn.value
+    const document = back?.ownerDocument
+    const active = document?.activeElement
+    const returnToControl = !id && previous && document && back.getClientRects().length
+      && (focusIsUnclaimed(document) || active === back || sectionPanel.value?.contains(active ?? null))
+
+    await nextTick()
+    if (section.value !== id)
+      return
+    if (id)
+      sectionHeading.value?.focus()
+    else if (returnToControl && (focusIsUnclaimed(document) || document.activeElement === active))
+      focusAndReveal(sectionControl(sectionList.value, previous)) || focusAndReveal(editorHeading.value)
+  })
+
+  return {
+    editorRoot,
+    sectionList,
+    overviewPanel,
+    editorHeading,
+    sectionHeading,
+    sectionPanel,
+    compactReturn,
+  }
+}

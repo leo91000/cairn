@@ -1,5 +1,7 @@
 import type { Route } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
+import { renderedBorderContrast, renderedTextContrast } from '../fixtures/text-contrast'
+import { fillBrowserStorage, fillSessionStorage } from './account-draft-journey'
 import {
   signIn as authenticateWorkspace,
   closeChatDetails,
@@ -13,6 +15,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { filList, showWholeFil, sidebar } from './navigation'
 
 test('conversation navigation uses desktop search and the phone switcher without losing drafts', async ({ page, workspace }) => {
   test.setTimeout(60000)
@@ -161,7 +164,7 @@ test('workspace search opens legacy trash and restores a conversation without lo
   const trash = page.getByRole('dialog', { name: /Conversations/ })
   for (const fromFil of [false, true]) {
     if (fromFil) {
-      await page.getByRole('navigation', { name: 'Workspace navigation', exact: true }).getByRole('link', { name: 'Fil', exact: true }).click()
+      await page.getByRole('link', { name: 'Fil', exact: true }).click()
       await expect(page).toHaveURL(workspacePath('/'))
     }
 
@@ -353,7 +356,7 @@ test('phone headers carry the installation, its route and the conversation conne
   await connection.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await expect(connection).toHaveCount(0)
 
-  // Desktop starts conversations from the navigation rail, and keeps its installation bar on the Fil.
+  // Desktop puts the installation in the sidebar instead of a separate topbar.
   await page.setViewportSize({ width: 1280, height: 800 })
   await expect(header.getByRole('heading', { name: 'Check the phone header.', exact: true })).toBeVisible()
   await expect(header.getByRole('img', { name: 'Latest harness: Codex', exact: true })).toBeVisible()
@@ -361,8 +364,8 @@ test('phone headers carry the installation, its route and the conversation conne
   await expect(header.getByRole('button', { name: /^Files: / })).toBeHidden()
   await page.goto(workspacePath('/'))
   await expect(page.locator('.installation-header')).toHaveCount(1)
-  await expect(installation).toBeHidden()
-  await expect(banner).toBeVisible()
+  await expect(installation).toBeVisible()
+  await expect(banner).toBeHidden()
 
   // The phone account menu still reaches sign-out. Not clicked: the worker's session is shared with later tests.
   await page.setViewportSize({ width: 390, height: 844 })
@@ -584,9 +587,14 @@ test('failed replies show the current error instead of an old answer and can be 
   // The failure card gives the reason once; the banner above the composer does not repeat it.
   await expect(page.getByRole('note').filter({ hasText: 'Codex' })).toHaveCount(1)
   // The header names the failure in the error tone: under the title on phones, beside it on desktop.
-  await expect(headerStatus(page, /^Failed$/).locator('..')).toHaveClass(/text-coral/)
+  await expect(headerStatus(page, /^Failed$/)).toBeVisible()
   await page.setViewportSize({ width: 1280, height: 800 })
-  await expect(headerStatus(page, /^Failed$/)).toHaveClass(/text-coral/)
+  const badge = headerStatus(page, /^Failed$/)
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    await expect.poll(() => renderedTextContrast(badge), { message: `Failed badge contrast in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+  }
+
   // Opening a failed conversation is not news: the live region waits for a change.
   await page.waitForTimeout(1500)
   await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('')
@@ -607,6 +615,35 @@ test('failed replies show the current error instead of an old answer and can be 
   await expect(page.getByRole('alert')).toHaveCount(0)
   await page.reload()
   await expect(page.getByRole('alert')).toContainText('The response stopped before finishing')
+})
+
+test('the keyboard-focused composer border contrasts with both adjacent surfaces in both themes', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const badge = headerStatus(page, /^Paused$/)
+  await expect(badge).toBeVisible()
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    await expect.poll(() => renderedTextContrast(badge), { message: `Paused badge contrast in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+  }
+
+  const newConversation = sidebar(page).getByRole('link', { name: 'New conversation', exact: true })
+  await newConversation.press('Enter')
+
+  const message = page.getByRole('textbox', { name: 'Message', exact: true })
+  const composer = page.locator('.chat-composer').filter({ has: message })
+  await expect(page).toHaveURL(workspacePath('/chats'))
+  await expect(message).toBeFocused()
+  await expect(composer).toHaveCSS('border-top-style', 'solid')
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    for (const surface of ['fill', 'adjacent'] as const) {
+      await expect.poll(() => renderedBorderContrast(composer, surface), { message: `Composer border against ${surface} in ${colorScheme} mode` }).toBeGreaterThanOrEqual(3.5)
+    }
+  }
 })
 
 test('withdraws an obsolete question without sending an answer on desktop and mobile', async ({ page, workspace }) => {
@@ -785,8 +822,8 @@ test('a renamed conversation keeps its title and Cairn stops naming it', async (
   await expect(dialog).toHaveCount(0)
   await expect(details).toBeFocused()
   await expect(page.locator('.chat-header').getByRole('heading', { name: 'Release notes', exact: true })).toBeVisible()
-  const fil = page.getByRole('complementary', { name: 'Fil' })
-  await fil.getByRole('tab', { name: /^Tout/ }).click()
+  await showWholeFil(page)
+  const fil = filList(page)
   await expect(fil.locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('Release notes')
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).title).toBe('Release notes')
 
@@ -970,6 +1007,30 @@ test('conversation deletion is visible, confirmed and permanent on desktop and m
   await expect.poll(() => workspace.service.store.get('chats', chat.id)).toBeUndefined()
   await openConversations()
   await expect(dialog.getByRole('link', { name: /Finalize the October release/ })).toHaveCount(0)
+})
+
+test('permanently deleting a chat removes its quota-limited unsent draft from browser storage', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await expect(composer).toBeEditable()
+  await fillSessionStorage(page)
+
+  const text = 'Private unsent text to delete along with the conversation'
+  const backups = () => page.evaluate(text => Object.keys(localStorage)
+    .filter(key => key.startsWith('cairn-working-drafts:') && localStorage.getItem(key)?.includes(text)), text)
+  await composer.fill(text)
+  expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), text)).toBe(false)
+  await expect.poll(backups).toHaveLength(1)
+
+  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
+  await page.getByRole('button', { name: 'Delete now', exact: true }).click()
+  await expect(page).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
+  await expect(composer).toHaveValue('')
+  await expect.poll(() => workspace.service.store.get('chats', chat.id)).toBeUndefined()
+  expect(await backups()).toEqual([])
 })
 
 test('deletion from another client removes the open transcript', async ({ page, workspace }) => {
@@ -1248,4 +1309,227 @@ test('compaction is unavailable while a turn runs and explains why', async ({ pa
   await expect(page.getByRole('menu', { name: 'Chat details', exact: true })).toHaveAccessibleDescription(/Wait for the current turn to finish before compacting\.$/)
   await expect(workspace.api(`/api/chats/${chat.id}/compact`, 'POST', {})).rejects.toThrow(/Wait for the current turn to finish/)
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
+})
+
+for (const state of ['open', 'away from Cairn', 'away with local storage at quota', 'away with local storage at quota and a rate-limited confirmation'] as const) {
+  test(`deleting a conversation clears its UUID and slug drafts from a tab that is ${state}`, async ({ page, workspace }) => {
+    const limited = state === 'away with local storage at quota and a rate-limited confirmation'
+    const quota = state === 'away with local storage at quota' || limited
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    const trashed = quota ? await workspace.api('/api/chats', 'POST', {}) : undefined
+    if (trashed) {
+      await useRelayForHttpMocks(page)
+      workspace.service.store.put('chats', {
+        ...trashed,
+        lifecycle: 'trash',
+        trashedAt: Date.now() - 86400000,
+        purgeAt: Date.now() + 86400000,
+      })
+    }
+
+    const conversation = workspacePath(`/chats/${chat.slug}`)
+    await page.goto(workspacePath(`/chats/${chat.id}`))
+    await authenticateWorkspace(page)
+
+    const uidDraft = 'Unsent text in the first tab'
+    const slugDraft = 'Unsent text stored before the slug resolved'
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    await composer.fill(uidDraft)
+    // Seed the provisional slug copy left by editing before the first stream resolves.
+    await page.evaluate(({
+      id,
+      slug,
+      uidDraft,
+      slugDraft,
+      trashedSlug,
+    }) => {
+      const key = Object.keys(sessionStorage).find(key => key.endsWith(`:${id}`) && sessionStorage.getItem(key) === uidDraft)
+      if (!key)
+        throw new Error('Expected the resolved UUID draft')
+      sessionStorage.setItem(key.slice(0, -id.length) + slug, slugDraft)
+      if (trashedSlug)
+        sessionStorage.setItem(key.slice(0, -id.length) + trashedSlug, 'Keep the recoverable trash draft')
+    }, {
+      id: chat.id,
+      slug: chat.slug,
+      uidDraft,
+      slugDraft,
+      trashedSlug: trashed?.slug,
+    })
+
+    if (state !== 'open')
+      await page.goto('about:blank')
+
+    const tab = await page.context().newPage()
+    try {
+      await tab.goto(new URL(conversation, workspace.url).href)
+      await tab.getByRole('button', { name: 'Chat details', exact: true }).click()
+      if (quota)
+        await fillBrowserStorage(tab, 'localStorage')
+
+      await tab.getByRole('menuitem', { name: 'Delete conversation', exact: true }).click()
+      await tab.getByRole('button', { name: 'Delete now', exact: true }).click()
+      await expect(tab).toHaveURL(new RegExp(`${workspacePath('/chats')}$`))
+      if (quota) {
+        await expect.poll(() => workspace.service.store.get('chats', chat.id)).toBeUndefined()
+        expect(await tab.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-draft-deleted:')))).toEqual([])
+      }
+
+      const readDeleted = (status: number) => page.waitForResponse(response => response.status() === status
+        && new URL(response.url()).pathname.endsWith(`/api/chats/${chat.id}`))
+      if (limited) {
+        await page.route(`**/api/chats/${chat.id}`, route => route.fulfill({
+          status: 429,
+          headers: { 'Retry-After': '2' },
+          json: { error: 'Too many requests' },
+        }), { times: 1 })
+      }
+
+      const rateLimited = limited && readDeleted(429)
+      const readTrash = trashed && page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.slug}`))
+      if (state !== 'open')
+        await page.goto(new URL(workspacePath('/chats'), workspace.url).href)
+      await expect(composer).toHaveValue('')
+      if (rateLimited) {
+        await rateLimited
+        expect((await readTrash!).status()).toBe(200)
+        expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), uidDraft)).toBe(true)
+
+        const now = await page.evaluate(() => Date.now())
+        await page.clock.setFixedTime(new Date(now + 2100))
+        const retried = readDeleted(404)
+        const navigationRequests: string[] = []
+        page.on('request', (request) => {
+          if (request.isNavigationRequest())
+            navigationRequests.push(request.url())
+        })
+        // A new conversation publishes another active list on the live Fil stream.
+        await workspace.api('/api/chats', 'POST', {})
+        await retried
+        expect(navigationRequests).toEqual([])
+      }
+
+      await expect.poll(() => page.evaluate(({ id, slug }) => Object.keys(sessionStorage)
+        .filter(key => key.startsWith('cairn-chat-draft') && [id, slug].some(chat => key.endsWith(`:${chat}`) || key.endsWith(`:${chat}:plan`))), { id: chat.id, slug: chat.slug })).toEqual([])
+      if (readTrash) {
+        expect((await readTrash).status()).toBe(200)
+        expect(await page.evaluate(() => Object.values(sessionStorage))).toContain('Keep the recoverable trash draft')
+      }
+    }
+    finally {
+      await tab.close()
+    }
+  })
+}
+
+test('an idle tab clears a trashed conversation draft after its purge deadline without new snapshots', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const trashed = await workspace.api('/api/chats', 'POST', {})
+  await page.goto(workspacePath(`/chats/${trashed.id}`))
+  await authenticateWorkspace(page)
+
+  const draft = 'Clear this draft once the trashed conversation purges'
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill(draft)
+  await page.goto(workspacePath('/chats'))
+  await expect(page.evaluate(text => Object.values(sessionStorage).includes(text), draft)).resolves.toBe(true)
+
+  workspace.service.store.put('chats', {
+    ...trashed,
+    lifecycle: 'trash',
+    trashedAt: Date.now() - 86400000,
+    purgeAt: Date.now() + 86400000,
+  })
+  let lookups = 0
+  await page.route(`**/api/chats/${trashed.id}`, async (route) => {
+    if (route.request().method() !== 'GET')
+      return route.continue()
+
+    lookups += 1
+    if (lookups === 1) {
+      const response = await route.fetch()
+      const body = await response.json()
+      await route.fulfill({
+        response,
+        json: { ...body, purgeAt: Date.now() + 3000 },
+      })
+      return
+    }
+
+    await route.fulfill({
+      status: 404,
+      json: { error: 'Chat not found' },
+    })
+  })
+  const firstLookup = page.waitForResponse(response => response.status() === 200
+    && new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.id}`))
+  const purged = page.waitForResponse(response => response.status() === 404
+    && new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.id}`))
+  // Bump the installation store revision so the active list stream rebuilds without waiting for the 15s external-write sweep.
+  await workspace.api('/api/chats', 'POST', {})
+  await firstLookup
+  expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), draft)).toBe(true)
+
+  // Keep the workspace idle: no new conversation snapshot and no reload.
+  await purged
+  await expect.poll(() => page.evaluate(text => Object.values(sessionStorage).includes(text), draft)).toBe(false)
+  expect(lookups).toBe(2)
+})
+
+test('returning from Account reconciles a provisional slug draft and reload keeps the newer UUID draft', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const title = 'Conversation resolved while Account is open'
+  workspace.service.store.put('chats', { ...chat, title })
+  const path = workspacePath(`/chats/${chat.slug}`)
+  const streams = /\/api\/chats(?:\/[^/?]+)?\/stream(?:\?|$)/
+  const hold = Promise.withResolvers<void>()
+  const delay = async (route: Route) => {
+    await hold.promise
+    await route.continue()
+  }
+
+  await useRelayForHttpMocks(page)
+  await page.route(streams, delay)
+  try {
+    await page.goto(path)
+    await authenticateWorkspace(page)
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    const original = 'Written on the slug URL before resolution'
+    await composer.fill(original)
+    const provisional = await page.evaluate((text) => {
+      const key = Object.keys(sessionStorage).find(key => sessionStorage.getItem(key) === text)
+      if (!key)
+        throw new Error('Expected the provisional draft in sessionStorage')
+      return { key, meta: sessionStorage.getItem(key.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'))! }
+    }, original)
+    expect(provisional.key).toMatch(new RegExp(`:${chat.slug}$`))
+
+    await sidebar(page).getByRole('button', { name: /^Account:/ }).click()
+    await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
+    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    const list = page.waitForResponse(response => /\/api\/chats\/stream(?:\?|$)/.test(response.url()) && response.ok())
+    hold.resolve()
+    await list
+    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible()
+    await expect(composer).toHaveValue(original)
+    expect(await page.evaluate(key => sessionStorage.getItem(key), provisional.key)).toBeNull()
+
+    const replacement = 'Newer text written under the UUID'
+    await composer.fill(replacement)
+    await page.evaluate(({ key, meta, text }) => {
+      // Re-create a stale alias left by a previous build after the UUID edit.
+      sessionStorage.setItem(key, text)
+      sessionStorage.setItem(`${key}:plan`, 'true')
+      sessionStorage.setItem(key.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'), meta)
+    }, { ...provisional, text: original })
+
+    await page.reload()
+    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible()
+    await expect(composer).toHaveValue(replacement)
+    expect(await page.evaluate(key => sessionStorage.getItem(key), provisional.key)).toBeNull()
+  }
+  finally {
+    hold.resolve()
+    await page.unroute(streams, delay)
+  }
 })

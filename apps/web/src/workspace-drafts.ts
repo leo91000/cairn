@@ -1,0 +1,1353 @@
+interface WorkspaceDraft {
+  text: string | null
+  plan: string | null
+  updatedAt?: number
+  sent?: boolean
+  rev?: string
+  snapshots?: SnapshotEntry[]
+}
+
+interface SnapshotEntry {
+  id: string
+  key: string
+}
+
+interface InheritedWorkingDraft {
+  batchId: string
+  key: string
+  rev: string
+}
+
+interface DraftScope {
+  accountId: string
+  installationId: string
+  installationSlug?: string
+  generation?: string
+}
+
+interface DraftBatch {
+  expiresAt: number
+  entries: [string, WorkspaceDraft][]
+  inherited?: InheritedWorkingDraft[]
+}
+
+interface WorkingDrafts {
+  scope: DraftScope
+  id: string
+  owned: boolean
+  inherited?: InheritedWorkingDraft[]
+}
+
+interface DeletedConversation {
+  installationId: string
+  installationSlug?: string
+  ids: string[]
+}
+
+interface DraftTombstone extends DeletedConversation {
+  expiresAt: number
+}
+
+type DraftCleanup = { deleted: DeletedConversation } | { accountId: string }
+
+const cleanupListeners = new Set<(matches: (key: string) => boolean) => void>()
+const pendingDrafts = new Map<string, WorkspaceDraft>()
+const draftPrefix = 'cairn-chat-draft:'
+const metaPrefix = 'cairn-chat-draft-meta:'
+const snapshotPrefix = 'cairn-account-drafts:'
+const workingPrefix = 'cairn-working-drafts:'
+const transferPrefix = 'cairn-draft-transfer:'
+const legacyHandoffKey = 'cairn-legacy-draft-handoff'
+const legacyHandoffPrefix = 'cairn-legacy-draft-handoff:'
+const generationPrefix = 'cairn-draft-generation:'
+const accountSessionKey = 'cairn-draft-session'
+const logoutCookiePrefix = 'cairn_draft_generation_'
+const deletionPrefix = 'cairn-draft-deleted:'
+const lifetime = 7 * 24 * 60 * 60 * 1000
+const maxTombstones = 512
+export const accountDraftReturnParam = 'cairn_account_drafts'
+let working: WorkingDrafts | undefined
+let lastEditAt = 0
+let channel: BroadcastChannel | undefined
+
+function accountPrefix(accountId: string) {
+  return accountId ? `account:${encodeURIComponent(accountId)}:` : 'local::'
+}
+
+function logoutCookies() {
+  try {
+    return (document.cookie || '').split(';').map(part => part.trim())
+  }
+  catch { return [] }
+}
+
+function accountGeneration(accountId: string) {
+  if (!accountId)
+    return '-'
+
+  const name = `${logoutCookiePrefix}${encodeURIComponent(accountId)}=`
+  const shared = logoutCookies().find(part => part.startsWith(name))?.slice(name.length)
+  let local = 0
+  try {
+    local = Number(localStorage.getItem(generationPrefix + encodeURIComponent(accountId))) || 0
+  }
+  catch {}
+
+  const latest = Math.max(local, Number(shared) || 0)
+  return latest ? String(latest) : validAccountDraftReturn(shared) ? shared : '-'
+}
+
+export function captureWorkspaceDraftScope(accountId: string, installationId: string, installationSlug?: string): DraftScope {
+  return {
+    accountId,
+    installationId,
+    ...(installationSlug ? { installationSlug } : {}),
+    generation: accountGeneration(accountId),
+  }
+}
+
+export function workspaceDraftStorageScope(scope: DraftScope) {
+  const generation = scope.generation ?? accountGeneration(scope.accountId)
+  return `${accountPrefix(scope.accountId)}${generation}:${encodeURIComponent(scope.installationId)}:`
+}
+
+export function rotateDraftGeneration(accountId: string, beaconOrigin?: string) {
+  const generation = Math.max(Date.now(), (Number(accountGeneration(accountId)) || 0) + 1)
+  try {
+    writeWithDraftEviction(generationPrefix + encodeURIComponent(accountId), String(generation), { evictTombstones: true })
+  }
+  catch {}
+
+  if (!accountId)
+    return
+  try {
+    const origin = new URL(beaconOrigin ?? window.location.origin)
+    const secure = origin.protocol === 'https:' ? '; Secure' : ''
+    const name = logoutCookiePrefix + encodeURIComponent(accountId)
+    // The cookie also covers storage quota failures. Subdomain deployments
+    // share it between the central Beacon and its installation origins.
+    const domain = beaconOrigin ? `; Domain=${origin.hostname}` : ''
+    document.cookie = `${name}=${generation}${domain}; Path=/; SameSite=Lax; Max-Age=31536000${secure}`
+  }
+  catch {}
+}
+
+export function rememberDraftAccount(accountId: string) {
+  try {
+    localStorage.setItem(accountSessionKey, accountPrefix(accountId) + accountGeneration(accountId))
+  }
+  catch {}
+}
+
+export function workspaceDraftPrefix(scope: DraftScope) {
+  return draftPrefix + workspaceDraftStorageScope(scope)
+}
+
+export function workspaceDraftKey(scope: DraftScope, chatId: string | undefined, agentId: string, projectId: string) {
+  return workspaceDraftPrefix(scope) + (chatId ? encodeURIComponent(chatId) : `new:${encodeURIComponent(agentId)}:${encodeURIComponent(projectId)}`)
+}
+
+export function legacyWorkspaceDraftPrefix(installationId: string) {
+  return `${draftPrefix}${installationId}:`
+}
+
+function storageKeys(storage: Storage) {
+  return Array.from({ length: storage.length }, (_, index) => storage.key(index)!).filter(Boolean)
+}
+
+function draftTimestampKey(key: string) {
+  return metaPrefix + key.slice(draftPrefix.length)
+}
+
+function readSessionDraft(key: string): WorkspaceDraft {
+  try {
+    const raw = sessionStorage.getItem(draftTimestampKey(key))
+    const [timestamp, status] = raw?.split(':', 2) ?? []
+    const metadata: Pick<WorkspaceDraft, 'updatedAt' | 'sent' | 'snapshots'> = raw?.startsWith('{')
+      ? JSON.parse(raw)
+      : { updatedAt: timestamp === undefined ? undefined : Number(timestamp), sent: status === 'sent' }
+    return {
+      text: sessionStorage.getItem(key),
+      plan: sessionStorage.getItem(`${key}:plan`),
+      ...metadata,
+    }
+  }
+  catch { return { text: null, plan: null } }
+}
+
+function removeSessionDraftFields(key: string) {
+  try {
+    sessionStorage.removeItem(key)
+    sessionStorage.removeItem(`${key}:plan`)
+    sessionStorage.removeItem(draftTimestampKey(key))
+  }
+  catch {}
+}
+
+function writeSessionDraft(key: string, {
+  text,
+  plan,
+  updatedAt,
+  sent,
+  snapshots,
+}: WorkspaceDraft) {
+  const metadata = snapshots?.length
+    ? JSON.stringify({ updatedAt, sent, snapshots })
+    : updatedAt === undefined ? null : `${updatedAt}${sent ? ':sent' : ''}`
+  const fields = [
+    [key, text],
+    [`${key}:plan`, plan],
+    [draftTimestampKey(key), metadata],
+  ] as const
+  const previous = fields.map(([field]) => [field, sessionStorage.getItem(field)] as const)
+  try {
+    for (const [field, value] of fields) {
+      if (value === null)
+        sessionStorage.removeItem(field)
+      else
+        sessionStorage.setItem(field, value)
+    }
+  }
+  catch (error) {
+    for (const [field] of previous) {
+      try {
+        sessionStorage.removeItem(field)
+      }
+      catch {}
+    }
+
+    for (const [field, value] of previous) {
+      if (value !== null) {
+        try {
+          sessionStorage.setItem(field, value)
+        }
+        catch {}
+      }
+    }
+
+    throw error
+  }
+}
+
+function forgetSessionDraft(key: string) {
+  pendingDrafts.delete(key)
+  removeSessionDraftFields(key)
+}
+
+export function validAccountDraftReturn(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/.test(value)
+}
+
+function batchKey(prefix: string, scope: DraftScope, id: string) {
+  return prefix + workspaceDraftStorageScope(scope) + id
+}
+
+function isDraftBatchKey(key: string) {
+  return key.startsWith(snapshotPrefix) || key.startsWith(workingPrefix)
+}
+
+function parseInheritedWorkingDrafts(value: unknown): InheritedWorkingDraft[] | undefined {
+  if (!Array.isArray(value))
+    return undefined
+
+  const parsed: InheritedWorkingDraft[] = []
+  for (const entry of value) {
+    if (entry && typeof entry === 'object'
+      && validAccountDraftReturn((entry as Partial<InheritedWorkingDraft>).batchId)
+      && typeof (entry as Partial<InheritedWorkingDraft>).key === 'string'
+      && validAccountDraftReturn((entry as Partial<InheritedWorkingDraft>).rev)) {
+      parsed.push({
+        batchId: (entry as InheritedWorkingDraft).batchId,
+        key: (entry as InheritedWorkingDraft).key,
+        rev: (entry as InheritedWorkingDraft).rev,
+      })
+    }
+  }
+
+  return parsed.length ? parsed : undefined
+}
+
+function mergeInheritedWorkingDrafts(...groups: (InheritedWorkingDraft[] | undefined)[]) {
+  const merged = new Map<string, InheritedWorkingDraft>()
+  for (const group of groups) {
+    for (const entry of group ?? [])
+      merged.set(`${entry.batchId}:${entry.key}:${entry.rev}`, entry)
+  }
+
+  const entries = [...merged.values()]
+  return entries.length ? entries.slice(-64) : undefined
+}
+
+function readBatch(key: string): DraftBatch | undefined {
+  try {
+    const batch = JSON.parse(localStorage.getItem(key) || 'null')
+    if (typeof batch?.expiresAt === 'number' && Array.isArray(batch.entries)) {
+      return {
+        expiresAt: batch.expiresAt,
+        entries: batch.entries,
+        inherited: parseInheritedWorkingDrafts(batch.inherited),
+      }
+    }
+  }
+  catch {}
+}
+
+function readEntries(prefix: string, scope: DraftScope, id: string | undefined) {
+  const entries = new Map<string, WorkspaceDraft>()
+  if (validAccountDraftReturn(id)) {
+    const batch = readBatch(batchKey(prefix, scope, id))
+    if (batch && batch.expiresAt > Date.now()) {
+      const prefix = workspaceDraftPrefix(scope)
+      for (const entry of batch.entries) {
+        if (!Array.isArray(entry))
+          continue
+        const [key, draft] = entry
+        if (typeof key === 'string' && key.startsWith(prefix) && draft)
+          entries.set(key, draft)
+      }
+    }
+  }
+
+  return entries
+}
+
+function pruneDraftBatches(keepKey?: string) {
+  const others: { key: string, expiresAt: number }[] = []
+  for (const key of storageKeys(localStorage)) {
+    if (!isDraftBatchKey(key) || key === keepKey)
+      continue
+    const expiresAt = readBatch(key)?.expiresAt
+    if (expiresAt === undefined || expiresAt <= Date.now())
+      localStorage.removeItem(key)
+    else
+      others.push({ key, expiresAt })
+  }
+
+  return others
+}
+
+function writeBatch(key: string, entries: Map<string, WorkspaceDraft>, inherited?: InheritedWorkingDraft[]) {
+  const value = JSON.stringify({
+    expiresAt: Date.now() + lifetime,
+    entries: [...entries],
+    ...(inherited?.length ? { inherited } : {}),
+  })
+  writeWithDraftEviction(key, value)
+}
+
+function writeWithDraftEviction(key: string, value: string, { evictTombstones = false } = {}) {
+  try {
+    localStorage.setItem(key, value)
+  }
+  catch (error) {
+    if (!(error instanceof DOMException) || error.name !== 'QuotaExceededError')
+      throw error
+
+    const rank = (candidateKey: string) => candidateKey.startsWith(workingPrefix) ? 1 : 0
+    const oldestFirst = (a: { expiresAt: number }, b: { expiresAt: number }) => a.expiresAt - b.expiresAt
+    const candidates = pruneDraftBatches(key).sort((a, b) => rank(a.key) - rank(b.key) || oldestFirst(a, b))
+    if (evictTombstones) {
+      for (const { key: candidate, draft } of storedTombstones(true, key).sort((a, b) => oldestFirst(a.draft, b.draft)))
+        candidates.push({ key: candidate, expiresAt: draft.expiresAt })
+    }
+
+    const removed: Array<[string, string]> = []
+    for (const candidate of [...candidates, undefined]) {
+      try {
+        localStorage.setItem(key, value)
+        return
+      }
+      catch (writeError) {
+        if (!(writeError instanceof DOMException) || writeError.name !== 'QuotaExceededError' || !candidate) {
+          for (let index = removed.length - 1; index >= 0; index--) {
+            try {
+              localStorage.setItem(removed[index]![0], removed[index]![1])
+            }
+            catch {}
+          }
+
+          throw writeError
+        }
+
+        const existing = localStorage.getItem(candidate.key)
+        if (existing !== null)
+          removed.push([candidate.key, existing])
+        localStorage.removeItem(candidate.key)
+      }
+    }
+  }
+}
+
+function workingEntries() {
+  return working ? readEntries(workingPrefix, working.scope, working.id) : new Map<string, WorkspaceDraft>()
+}
+
+function writeWorkingDrafts(scope: DraftScope, entries: Map<string, WorkspaceDraft>) {
+  const current = working && workspaceDraftStorageScope(working.scope) === workspaceDraftStorageScope(scope) ? working : undefined
+  if (!entries.size) {
+    if (current?.owned)
+      localStorage.removeItem(batchKey(workingPrefix, scope, current.id))
+    working = undefined
+    return
+  }
+
+  // A duplicated history entry may still read the old copy. The first write in
+  // this document gets a fresh ID before any later edits can reuse it, and
+  // keeps only the exact revisions inherited at attach time so Send never
+  // erases an independent edit made in the original tab after duplication.
+  const normalized = new Map<string, WorkspaceDraft>()
+  for (const [entryKey, entry] of entries)
+    normalized.set(entryKey, entry.rev ? entry : { ...entry, rev: crypto.randomUUID() })
+
+  const id = current?.owned ? current.id : crypto.randomUUID()
+  const inherited = current?.inherited
+  writeBatch(batchKey(workingPrefix, scope, id), normalized, inherited)
+  working = {
+    scope,
+    id,
+    owned: true,
+    inherited,
+  }
+}
+
+function readDraftRecord(key: string, entries = workingEntries()) {
+  if (revokedScope(key.slice(draftPrefix.length)) || deletedConversations().some(deleted => conversationDraftMatches(key, deleted))) {
+    forgetSessionDraft(key)
+    return { text: null, plan: null }
+  }
+
+  const pending = pendingDrafts.get(key)
+  if (pending)
+    return pending
+
+  const saved = readSessionDraft(key)
+  const fallback = entries.get(key)
+  const hasSaved = saved.text !== null || saved.plan !== null || saved.updatedAt !== undefined
+  if (fallback && (!hasSaved || (fallback.updatedAt ?? 0) > (saved.updatedAt ?? 0)))
+    return fallback
+  if (hasSaved)
+    return saved
+
+  const [kind, account, generation, installation, ...target] = key.slice(draftPrefix.length).split(':')
+  if (kind !== 'account' || !account || !installation || !target.length)
+    return saved
+
+  const legacyKey = legacyWorkspaceDraftPrefix(decodeURIComponent(installation)) + target.map(decodeURIComponent).join(':')
+  if (legacyDraftsRevoked()) {
+    forgetSessionDraft(legacyKey)
+    return saved
+  }
+
+  const legacy = readSessionDraft(legacyKey)
+  if (legacy.text !== null || legacy.plan !== null) {
+    const scope = { accountId: decodeURIComponent(account), installationId: decodeURIComponent(installation), generation }
+    storeDraft(key, { ...legacy, updatedAt: legacy.updatedAt ?? 0 }, scope, entries, { previousKey: legacyKey })
+    return legacy
+  }
+
+  return saved
+}
+
+export function readWorkspaceDraft(key: string) {
+  const { text, plan } = readDraftRecord(key)
+  return { text, plan }
+}
+
+function hasDraftContent(draft: WorkspaceDraft) {
+  return !!draft.text || draft.plan === 'true'
+}
+
+function mergeSnapshotEntries(...groups: (SnapshotEntry[] | undefined)[]) {
+  const entries = new Map<string, SnapshotEntry>()
+  for (const group of groups) {
+    for (const entry of group ?? [])
+      entries.set(`${entry.id}:${entry.key}`, entry)
+  }
+
+  return entries.size ? [...entries.values()] : undefined
+}
+
+export function migrateWorkspaceDraft(previousKey: string, key: string, scope: DraftScope, draftEdited = false) {
+  if (previousKey === key)
+    return
+
+  const previous = readDraftRecord(previousKey)
+  const destination = readDraftRecord(key)
+  const newer = (previous.updatedAt ?? 0) > (destination.updatedAt ?? 0)
+  if (draftEdited || newer || (hasDraftContent(previous) && !hasDraftContent(destination) && !destination.updatedAt))
+    saveWorkspaceDraft(key, previous.text, previous.plan, { scope, previousKey, sent: previous.sent })
+}
+
+export function reconcileConversationDraft(slugKey: string, key: string, scope: DraftScope) {
+  if (slugKey === key)
+    return
+
+  // Read both aliases before taking the working batch. Reading can adopt a
+  // merge-base draft into that batch if sessionStorage is full.
+  const previous = readDraftRecord(slugKey)
+  const destination = readDraftRecord(key)
+  const entries = workingEntries()
+  const newer = (previous.updatedAt ?? 0) > (destination.updatedAt ?? 0)
+  const hasPrevious = previous.text !== null || previous.plan !== null || previous.updatedAt !== undefined
+  const hasDestination = destination.text !== null || destination.plan !== null || destination.updatedAt !== undefined
+  if (newer || (hasPrevious && !hasDestination) || previous.snapshots?.length) {
+    const winner = newer || !hasDestination ? previous : destination
+    const snapshots = mergeSnapshotEntries(previous.snapshots, destination.snapshots)
+    storeDraft(key, { ...winner, snapshots }, scope, entries, { previousKey: slugKey })
+    return
+  }
+
+  if (entries.delete(slugKey)) {
+    try {
+      writeWorkingDrafts(scope, entries)
+    }
+    catch {}
+  }
+
+  forgetSessionDraft(slugKey)
+}
+
+export function saveWorkspaceDraft(
+  key: string,
+  text: string | null,
+  plan: string | null,
+  {
+    scope,
+    previousKey,
+    sent = false,
+  }: {
+    scope: DraftScope
+    previousKey?: string
+    sent?: boolean
+  },
+) {
+  const prefix = workspaceDraftPrefix(scope)
+  if (!key.startsWith(prefix) || (previousKey && !previousKey.startsWith(prefix))
+    || revokedScope(key.slice(draftPrefix.length))
+    || deletedConversations().some(deleted => conversationDraftMatches(key, deleted))) {
+    return
+  }
+
+  // Keep the edit newer than the existing drafts when the wall clock changes.
+  const current = readDraftRecord(key)
+  const previous = previousKey ? readDraftRecord(previousKey) : undefined
+  const savedAt = current.updatedAt ?? 0
+  const previousAt = previous?.updatedAt ?? 0
+  lastEditAt = Math.max(Date.now(), lastEditAt + 1, savedAt + 1, previousAt + 1)
+  const draft = {
+    text,
+    plan,
+    updatedAt: lastEditAt,
+    sent: sent && plan !== 'true',
+    snapshots: mergeSnapshotEntries(current.snapshots, previous?.snapshots),
+  }
+  if (!previousKey && (sent || !hasDraftContent(draft))) {
+    updateSnapshotEntries(scope, draft.snapshots, undefined, sent ? current : undefined)
+    draft.snapshots = undefined
+  }
+  else if (!previousKey && text?.trim() === '' && plan === 'true') {
+    updateSnapshotEntries(scope, draft.snapshots, snapshot => ({ ...snapshot, text: '', plan: 'true' }))
+  }
+
+  storeDraft(key, draft, scope, workingEntries(), { previousKey })
+}
+
+export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, revision: { text: string, plan: boolean }, chatId?: string, slug?: string | null) {
+  const keys = new Set<string>()
+  if (chatId)
+    keys.add(workspaceDraftKey(scope, chatId, '', ''))
+  if (slug)
+    keys.add(workspaceDraftKey(scope, slug, '', ''))
+  if (originKey)
+    keys.add(originKey)
+
+  const matchesSubmission = (draft: WorkspaceDraft) =>
+    (draft.text ?? '') === revision.text && (draft.plan === 'true') === revision.plan
+  const submitted = new Map<string, WorkspaceDraft>()
+  for (const key of keys) {
+    const draft = readDraftRecord(key)
+    const sameText = (draft.text ?? '') === revision.text
+    const samePlan = (draft.plan === 'true') === revision.plan
+    if (key === originKey ? sameText && samePlan : hasDraftContent(draft) && (!sameText || samePlan))
+      submitted.set(key, draft)
+  }
+
+  const workingId = activeWorkingDraftId()
+  const workingTargets: Array<{
+    batchId: string
+    key: string
+    draft: WorkspaceDraft
+    keepPlan: boolean
+  }> = []
+  if (workingId) {
+    const activeBatch = readBatch(batchKey(workingPrefix, scope, workingId))
+    if (activeBatch && activeBatch.expiresAt > Date.now()) {
+      const activeEntries = new Map<string, WorkspaceDraft>()
+      for (const entry of activeBatch.entries) {
+        if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[1])
+          activeEntries.set(entry[0], entry[1])
+      }
+
+      for (const [key, original] of submitted) {
+        const stored = activeEntries.get(key)
+        if (stored && stored.updatedAt === original.updatedAt && stored.text === original.text && stored.plan === original.plan) {
+          workingTargets.push({
+            batchId: workingId,
+            key,
+            draft: stored,
+            keepPlan: original.plan === 'true',
+          })
+        }
+      }
+    }
+
+    const inherited = mergeInheritedWorkingDrafts(
+      working?.id === workingId ? working.inherited : undefined,
+      activeBatch?.inherited,
+    ) ?? []
+    const batchCache = new Map<string, Map<string, WorkspaceDraft>>()
+    for (const { batchId, key, rev } of inherited) {
+      if (batchId === workingId)
+        continue
+      const original = submitted.get(key)
+      if (!original)
+        continue
+
+      let entries = batchCache.get(batchId)
+      if (!entries) {
+        entries = new Map<string, WorkspaceDraft>()
+        const batch = readBatch(batchKey(workingPrefix, scope, batchId))
+        if (batch && batch.expiresAt > Date.now()) {
+          for (const entry of batch.entries) {
+            if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[1])
+              entries.set(entry[0], entry[1])
+          }
+        }
+
+        batchCache.set(batchId, entries)
+      }
+
+      const stored = entries.get(key)
+      if (stored && stored.rev === rev) {
+        workingTargets.push({
+          batchId,
+          key,
+          draft: stored,
+          keepPlan: original.plan === 'true',
+        })
+      }
+    }
+  }
+
+  return () => {
+    if (revokedScope(workspaceDraftStorageScope(scope)))
+      return
+
+    const deleted = deletedConversations()
+    for (const [key, original] of submitted) {
+      if (deleted.some(conversation => conversationDraftMatches(key, conversation)))
+        continue
+
+      const current = readDraftRecord(key)
+      const unchanged = matchesSubmission(current)
+        || (current.updatedAt === original.updatedAt && current.text === original.text && current.plan === original.plan)
+      const cleared: WorkspaceDraft = {
+        text: '',
+        plan: current.plan,
+        updatedAt: current.updatedAt ?? 0,
+        sent: current.plan !== 'true',
+      }
+      // Only consume the content this revision recovered. A different edit in a
+      // second tab can still carry references to the original Account draft.
+      updateSnapshotEntries(scope, mergeSnapshotEntries(original.snapshots, unchanged ? current.snapshots : undefined), undefined, original)
+      if (unchanged) {
+        // A newer edit under another alias can still win when the route
+        // resolves to the conversation UUID.
+        storeDraft(key, cleared, scope, workingEntries())
+      }
+    }
+
+    for (const {
+      batchId,
+      key,
+      draft,
+      keepPlan,
+    } of workingTargets) {
+      if (deleted.some(conversation => conversationDraftMatches(key, conversation)))
+        continue
+      try {
+        // Retire only exact inherited revisions across this tab's forked
+        // history batches while leaving independent edits in other tabs intact.
+        updateDraftBatch(batchKey(workingPrefix, scope, batchId), (candidate, entry) =>
+          candidate === key && entry?.rev === draft.rev && entry?.updatedAt === draft.updatedAt && entry?.text === draft.text && entry?.plan === draft.plan, keepPlan
+          ? entry => ({
+            text: '',
+            plan: 'true',
+            updatedAt: entry.updatedAt,
+            rev: crypto.randomUUID(),
+          })
+          : undefined)
+      }
+      catch {}
+    }
+  }
+}
+
+function storeDraft(
+  key: string,
+  draft: WorkspaceDraft,
+  scope: DraftScope,
+  entries: Map<string, WorkspaceDraft>,
+  { previousKey, allowEmptyBackup = false }: { previousKey?: string, allowEmptyBackup?: boolean } = {},
+) {
+  let saved = false
+  let quotaExceeded = false
+  try {
+    writeSessionDraft(key, draft)
+    pendingDrafts.delete(key)
+    saved = true
+  }
+  catch (error) {
+    quotaExceeded = error instanceof DOMException && error.name === 'QuotaExceededError'
+    pendingDrafts.set(key, draft)
+  }
+
+  const hadBackup = entries.delete(key) || (previousKey !== undefined && entries.has(previousKey))
+  const needsBackup = quotaExceeded && !draft.sent && (allowEmptyBackup || hasDraftContent(draft))
+  if (hadBackup || needsBackup) {
+    if (needsBackup)
+      entries.set(key, { ...draft, rev: crypto.randomUUID() })
+    if (previousKey)
+      entries.delete(previousKey)
+
+    try {
+      writeWorkingDrafts(scope, entries)
+      saved = true
+    }
+    catch {}
+  }
+
+  if (quotaExceeded && (saved || draft.sent || !hasDraftContent(draft)))
+    removeSessionDraftFields(key)
+
+  if (previousKey && saved)
+    forgetSessionDraft(previousKey)
+  return saved
+}
+
+export function importWorkspaceDrafts(scope: DraftScope, drafts: Map<string, WorkspaceDraft>) {
+  const deleted = deletedConversations()
+  for (const [key, draft] of drafts) {
+    if (deleted.some(conversation => conversationDraftMatches(key, conversation)))
+      continue
+
+    const saved = readSessionDraft(key)
+    const entries = workingEntries()
+    // Any destination revision, including an explicit clear, takes precedence.
+    if (saved.text !== null || saved.plan !== null || entries.has(key) || pendingDrafts.has(key))
+      continue
+
+    if (!storeDraft(key, draft, scope, entries, { allowEmptyBackup: true })) {
+      pendingDrafts.delete(key)
+      return false
+    }
+  }
+
+  return true
+}
+
+export function clearPendingWorkspaceDrafts() {
+  pendingDrafts.clear()
+  working = undefined
+}
+
+export function activeWorkingDraftId() {
+  return working?.id
+}
+
+export function activeWorkingDraftScope() {
+  return working ? workspaceDraftStorageScope(working.scope) : undefined
+}
+
+function sessionDraftKeys() {
+  try {
+    return storageKeys(sessionStorage).flatMap((key) => {
+      if (key.startsWith(draftPrefix))
+        return [key.endsWith(':plan') ? key.slice(0, -5) : key]
+      if (key.startsWith(metaPrefix))
+        return [draftPrefix + key.slice(metaPrefix.length)]
+      return []
+    })
+  }
+  catch { return [] }
+}
+
+export function workspaceSessionDraftTimestamp(key: string) {
+  const { updatedAt } = readSessionDraft(key)
+  if (updatedAt !== undefined && Number.isSafeInteger(updatedAt) && updatedAt >= 0)
+    return updatedAt
+}
+
+export function stashAccountDrafts(accountId: string, installationId: string, { linkToWorkspace = false } = {}) {
+  const scope = { accountId, installationId }
+  const prefix = workspaceDraftPrefix(scope)
+  try {
+    const fallback = workingEntries()
+    const keys = new Set([...sessionDraftKeys(), ...fallback.keys(), ...pendingDrafts.keys()])
+    const entries = new Map<string, WorkspaceDraft>()
+    for (const key of keys) {
+      if (!key.startsWith(prefix))
+        continue
+      const draft = readDraftRecord(key, fallback)
+      if (!draft.sent && hasDraftContent(draft))
+        entries.set(key, draft)
+    }
+
+    if (entries.size) {
+      pruneDraftBatches()
+      const id = crypto.randomUUID()
+      writeBatch(batchKey(snapshotPrefix, scope, id), entries)
+      if (linkToWorkspace)
+        restoreAccountDrafts(id, activeWorkingDraftId(), scope)
+
+      return id
+    }
+  }
+  catch {}
+}
+
+export function restoreAccountDrafts(id: string | undefined, workingId: string | undefined, scope: DraftScope) {
+  try {
+    reconcileWorkspaceDrafts()
+    pruneDraftBatches()
+    const savedBatch = validAccountDraftReturn(workingId) ? readBatch(batchKey(workingPrefix, scope, workingId)) : undefined
+    const savedWorking = readEntries(workingPrefix, scope, workingId)
+    const fallback = new Map(savedWorking)
+    // Stashing from the live workspace must link the snapshot on the same
+    // working record already referenced by that workspace's history entry.
+    const owned = working?.id === workingId && working?.owned === true
+    const inherited = owned
+      ? working?.inherited
+      : mergeInheritedWorkingDrafts(
+          savedBatch?.inherited,
+          workingId
+            ? [...savedWorking].flatMap(([entryKey, entry]) => entry.rev ? [{ batchId: workingId, key: entryKey, rev: entry.rev }] : [])
+            : undefined,
+        )
+    working = fallback.size && workingId
+      ? {
+          scope,
+          id: workingId,
+          owned,
+          inherited,
+        }
+      : undefined
+    const snapshot = readEntries(snapshotPrefix, scope, id)
+    for (const [key, draft] of snapshot) {
+      const current = readDraftRecord(key, fallback)
+      const winner = current.updatedAt === undefined || (draft.updatedAt ?? 0) > current.updatedAt ? draft : current
+      if (id && !winner.sent && hasDraftContent(winner)) {
+        const snapshots = mergeSnapshotEntries(winner.snapshots, draft.snapshots, [{ id, key }])
+        if (winner !== fallback.get(key) || snapshots?.length !== winner.snapshots?.length)
+          fallback.set(key, { ...winner, snapshots })
+      }
+    }
+
+    const remaining = new Map<string, WorkspaceDraft>()
+    for (const [key, draft] of fallback) {
+      try {
+        const saved = readSessionDraft(key)
+        if (saved.updatedAt === undefined || (draft.updatedAt ?? 0) > saved.updatedAt
+          || (draft.updatedAt === saved.updatedAt && draft.snapshots?.length !== saved.snapshots?.length)) {
+          writeSessionDraft(key, draft)
+          pendingDrafts.delete(key)
+        }
+      }
+      catch {
+        remaining.set(key, draft)
+        pendingDrafts.set(key, draft)
+      }
+    }
+
+    // Reloading a history entry with the same linked drafts must not fork a
+    // second working batch that could outlive Send in another history entry.
+    if (remaining.size !== savedWorking.size || [...remaining].some(([key, draft]) => draft !== savedWorking.get(key)))
+      writeWorkingDrafts(scope, remaining)
+    for (const key of remaining.keys())
+      removeSessionDraftFields(key)
+    return true
+  }
+  catch { return false }
+}
+
+function conversationDraftTarget(key: string) {
+  const raw = key.slice(draftPrefix.length)
+  const parts = raw.split(':')
+  const target = parts[0] === 'account' || parts[0] === 'local' ? parts.slice(3) : parts
+  if (target.length === 2 && target[1])
+    return target
+}
+
+function conversationDraftMatches(key: string, { installationId, ids }: DeletedConversation) {
+  const target = key.startsWith(draftPrefix) && conversationDraftTarget(key)
+  return !!target && target[0] === encodeURIComponent(installationId) && ids.some(id => target[1] === encodeURIComponent(id))
+}
+
+function legacySessionDraft(key: string) {
+  const scope = key.slice(draftPrefix.length)
+  return !scope.startsWith('account:') && !scope.startsWith('local:')
+}
+
+export function legacyDraftsRevoked() {
+  if (logoutCookies().some(cookie => cookie.startsWith(logoutCookiePrefix)))
+    return true
+  try {
+    return storageKeys(localStorage).some(key => key.startsWith(generationPrefix))
+  }
+  catch { return false }
+}
+
+function storedTombstones(prune = false, keepKey?: string) {
+  const tombstones: { key: string, draft: DraftTombstone }[] = []
+  try {
+    for (const key of storageKeys(localStorage)) {
+      if (!key.startsWith(deletionPrefix) || key === keepKey)
+        continue
+
+      let draft: DraftTombstone | undefined
+      try {
+        draft = JSON.parse(localStorage.getItem(key) || 'null')
+      }
+      catch {}
+
+      if (draft && draft.expiresAt > Date.now() && typeof draft.installationId === 'string' && Array.isArray(draft.ids))
+        tombstones.push({ key, draft })
+      else if (prune)
+        localStorage.removeItem(key)
+    }
+
+    if (prune && tombstones.length > maxTombstones) {
+      tombstones.sort((a, b) => b.draft.expiresAt - a.draft.expiresAt)
+      for (const { key } of tombstones.splice(maxTombstones))
+        localStorage.removeItem(key)
+    }
+  }
+  catch {}
+
+  return tombstones
+}
+
+function deletedConversations(prune = false) {
+  return storedTombstones(prune).map(({ draft }) => draft)
+}
+
+function updateDraftBatch(
+  key: string,
+  matches: (key: string, draft: WorkspaceDraft) => boolean,
+  replace?: (draft: WorkspaceDraft) => WorkspaceDraft,
+) {
+  const batch = readBatch(key)
+  if (!batch)
+    return
+
+  let changed = false
+  const entries = batch.entries.flatMap((entry) => {
+    if (!Array.isArray(entry) || !matches(entry[0], entry[1]))
+      return [entry]
+
+    changed = true
+    return replace ? [[entry[0], replace(entry[1])]] : []
+  })
+  if (entries.length === 0)
+    localStorage.removeItem(key)
+  else if (changed)
+    localStorage.setItem(key, JSON.stringify({ ...batch, entries }))
+}
+
+function updateSnapshotEntries(
+  scope: DraftScope,
+  entries: SnapshotEntry[] | undefined,
+  replace?: (draft: WorkspaceDraft) => WorkspaceDraft,
+  revision?: WorkspaceDraft,
+) {
+  const prefix = workspaceDraftPrefix(scope)
+  for (const { id, key } of entries ?? []) {
+    if (validAccountDraftReturn(id) && key.startsWith(prefix)) {
+      try {
+        updateDraftBatch(batchKey(snapshotPrefix, scope, id), (candidate, draft) =>
+          candidate === key && (!revision || (draft?.text === revision.text && (draft.plan === 'true') === (revision.plan === 'true'))), replace)
+      }
+      catch {}
+    }
+  }
+}
+
+function removeDraftBatchEntries(matches: (key: string) => boolean) {
+  try {
+    for (const key of storageKeys(localStorage)) {
+      if (isDraftBatchKey(key))
+        updateDraftBatch(key, matches)
+    }
+  }
+  catch {}
+}
+
+function removeTransferDrafts(key: string, matches: (key: string) => boolean) {
+  const batch = JSON.parse(localStorage.getItem(key) || 'null')
+  if (!batch)
+    return
+
+  const drafts = Object.entries(batch.drafts ?? {})
+  const remaining = drafts.filter(([field]) => !matches(field.endsWith(':plan') ? field.slice(0, -5) : field))
+  const chat = typeof batch.legacyDraft?.path === 'string'
+    ? /^\/chats\/([^/?#]+)\/?$/.exec(batch.legacyDraft.path)?.[1]
+    : undefined
+  const deletedLegacy = chat && typeof batch.id === 'string' && matches(legacyWorkspaceDraftPrefix(batch.id) + chat)
+  const legacyDraft = deletedLegacy ? undefined : batch.legacyDraft
+
+  if (!remaining.length && !legacyDraft && !batch.conversationText) {
+    localStorage.removeItem(key)
+  }
+  else if (remaining.length !== drafts.length || deletedLegacy) {
+    const timestamps = batch.timestamps && Object.fromEntries(Object.entries(batch.timestamps).filter(([draftKey]) => !matches(draftKey)))
+    localStorage.setItem(key, JSON.stringify({
+      ...batch,
+      drafts: Object.fromEntries(remaining),
+      timestamps,
+      legacyDraft,
+    }))
+  }
+}
+
+function legacyHandoffTarget(path: unknown): { installation?: string, chatId: string } | undefined {
+  if (typeof path !== 'string')
+    return undefined
+  const match = /^(?:\/installations\/([\w-]+))?\/chats\/([^/?#]+)\/?$/.exec(path)
+  return match?.[2] ? { installation: match[1], chatId: match[2] } : undefined
+}
+
+function legacyHandoffMatchesInstallation(
+  target: { installation?: string },
+  installationId: string,
+  installationSlug?: string,
+) {
+  if (target.installation) {
+    return target.installation === installationId
+      || (!!installationSlug && target.installation === installationSlug)
+  }
+
+  return typeof window === 'undefined' || !/^\/installations\//.test(window.location.pathname)
+}
+
+export function isDeletedConversationPath(path: string, installationId?: string, installationSlug?: string) {
+  const target = legacyHandoffTarget(path)
+  if (!target)
+    return false
+  return deletedConversations(true).some((deleted) => {
+    if (target.installation) {
+      const matchesTarget = target.installation === deleted.installationId
+        || (!!deleted.installationSlug && target.installation === deleted.installationSlug)
+        || (!!installationId && !!installationSlug && deleted.installationId === installationId && target.installation === installationSlug)
+      if (!matchesTarget)
+        return false
+    }
+    else if (installationId && deleted.installationId !== installationId) {
+      return false
+    }
+
+    return deleted.ids.some(id => target.chatId === id || target.chatId === encodeURIComponent(id))
+  })
+}
+
+function removeDeletedLegacyHandoffs(deleted: DeletedConversation) {
+  const matchesId = (chatId: string) => deleted.ids.some(id => chatId === id || chatId === encodeURIComponent(id))
+  for (const storageName of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      const storage = globalThis[storageName]
+      for (const key of storageKeys(storage)) {
+        if (key !== legacyHandoffKey && !key.startsWith(legacyHandoffPrefix))
+          continue
+        try {
+          const saved = JSON.parse(storage.getItem(key) || 'null')
+          const target = legacyHandoffTarget(saved?.path)
+          if (target && legacyHandoffMatchesInstallation(target, deleted.installationId, deleted.installationSlug) && matchesId(target.chatId))
+            storage.removeItem(key)
+        }
+        catch {}
+      }
+    }
+    catch {}
+  }
+}
+
+function clearDrafts(matches: (key: string) => boolean, matchesScope?: (scope: string) => boolean, deleted?: DeletedConversation) {
+  try {
+    for (const key of new Set([...sessionDraftKeys(), ...pendingDrafts.keys()])) {
+      if (matches(key))
+        forgetSessionDraft(key)
+    }
+  }
+  catch {}
+
+  try {
+    for (const key of storageKeys(localStorage)) {
+      if (!isDraftBatchKey(key) && !key.startsWith(transferPrefix))
+        continue
+      if (matchesScope) {
+        if (matchesScope(key.slice(key.indexOf(':') + 1)))
+          localStorage.removeItem(key)
+        continue
+      }
+
+      if (key.startsWith(transferPrefix)) {
+        try {
+          removeTransferDrafts(key, matches)
+        }
+        catch {}
+      }
+    }
+  }
+  catch {}
+
+  if (!matchesScope)
+    removeDraftBatchEntries(matches)
+  if (deleted)
+    removeDeletedLegacyHandoffs(deleted)
+
+  for (const listener of cleanupListeners)
+    listener(matches)
+}
+
+function revokedScope(scope: string) {
+  const [kind, account, generation] = scope.split(':')
+  if (kind !== 'account' || !account)
+    return false
+  try {
+    return generation !== accountGeneration(decodeURIComponent(account))
+  }
+  catch { return true }
+}
+
+export function reconcileWorkspaceDrafts() {
+  const revokeLegacy = legacyDraftsRevoked()
+  clearDrafts(key => revokedScope(key.slice(draftPrefix.length)) || (revokeLegacy && legacySessionDraft(key)), revokedScope)
+  const deleted = deletedConversations(true)
+  if (deleted.length) {
+    clearDrafts(key => deleted.some(conversation => conversationDraftMatches(key, conversation)))
+    for (const conversation of deleted)
+      removeDeletedLegacyHandoffs(conversation)
+  }
+}
+
+function storedBatchDraftKeys(scope: DraftScope) {
+  const keys: string[] = []
+  const scopePrefix = workspaceDraftStorageScope(scope)
+  const draftScopePrefix = workspaceDraftPrefix(scope)
+  const legacyScopePrefix = legacyWorkspaceDraftPrefix(scope.installationId)
+  try {
+    for (const storageKey of storageKeys(localStorage)) {
+      if (storageKey.startsWith(snapshotPrefix + scopePrefix) || storageKey.startsWith(workingPrefix + scopePrefix)) {
+        const batch = readBatch(storageKey)
+        if (!batch || batch.expiresAt <= Date.now())
+          continue
+        for (const entry of batch.entries) {
+          if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[0].startsWith(draftScopePrefix))
+            keys.push(entry[0])
+        }
+      }
+      else if (storageKey.startsWith(transferPrefix + scopePrefix)) {
+        try {
+          const batch = JSON.parse(localStorage.getItem(storageKey) || 'null')
+          if (!batch || (typeof batch.expiresAt === 'number' && batch.expiresAt <= Date.now()))
+            continue
+          for (const field of Object.keys(batch.drafts ?? {})) {
+            const key = field.endsWith(':plan') ? field.slice(0, -5) : field
+            if (key.startsWith(draftScopePrefix) || key.startsWith(legacyScopePrefix))
+              keys.push(key)
+          }
+
+          const legacyChat = typeof batch.legacyDraft?.path === 'string'
+            ? /^\/chats\/([^/?#]+)\/?$/.exec(batch.legacyDraft.path)?.[1]
+            : undefined
+          if (legacyChat)
+            keys.push(`${draftScopePrefix}${legacyChat}`)
+        }
+        catch {}
+      }
+    }
+  }
+  catch {}
+
+  for (const storageName of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      const storage = globalThis[storageName]
+      for (const storageKey of storageKeys(storage)) {
+        if (storageKey !== legacyHandoffKey && !storageKey.startsWith(legacyHandoffPrefix))
+          continue
+        try {
+          const saved = JSON.parse(storage.getItem(storageKey) || 'null')
+          if (!saved || !(saved.expiresAt > Date.now()))
+            continue
+          const target = legacyHandoffTarget(saved.path)
+          if (target && legacyHandoffMatchesInstallation(target, scope.installationId, scope.installationSlug))
+            keys.push(`${draftScopePrefix}${target.chatId}`)
+        }
+        catch {}
+      }
+    }
+    catch {}
+  }
+
+  return keys
+}
+
+export async function reconcileMissingConversationDrafts(
+  scope: DraftScope,
+  chats: readonly { id: string, slug?: string | null }[],
+  confirmDeleted: (id: string) => Promise<boolean>,
+  signal: AbortSignal,
+) {
+  const prefix = workspaceDraftPrefix(scope)
+  const legacyPrefix = legacyWorkspaceDraftPrefix(scope.installationId)
+  const listed = new Set(chats.flatMap(({ id, slug }) => slug ? [id, slug] : [id]))
+  const absent = new Set<string>()
+  for (const key of [...sessionDraftKeys(), ...pendingDrafts.keys(), ...workingEntries().keys(), ...storedBatchDraftKeys(scope)]) {
+    if (!key.startsWith(prefix) && !key.startsWith(legacyPrefix))
+      continue
+
+    const target = conversationDraftTarget(key)
+    // Both UUIDs and the readable slugs are URL path segments. A new draft
+    // has an agent and project in its key instead of a conversation target.
+    const id = target?.[1]
+    if (id && /^[\w-]+$/.test(id) && !listed.has(id))
+      absent.add(id)
+  }
+
+  for (const id of absent) {
+    if (signal.aborted || revokedScope(workspaceDraftStorageScope(scope)))
+      return
+
+    if (await confirmDeleted(id) && !signal.aborted && !revokedScope(workspaceDraftStorageScope(scope))) {
+      applyCleanup({
+        deleted: {
+          installationId: scope.installationId,
+          ...(scope.installationSlug ? { installationSlug: scope.installationSlug } : {}),
+          ids: [id],
+        },
+      })
+    }
+  }
+}
+
+function applyCleanup(cleanup: DraftCleanup) {
+  if ('deleted' in cleanup) {
+    clearDrafts(key => conversationDraftMatches(key, cleanup.deleted), undefined, cleanup.deleted)
+  }
+  else {
+    const prefix = accountPrefix(cleanup.accountId)
+    clearDrafts(key => legacySessionDraft(key) || (!!cleanup.accountId && key.startsWith(draftPrefix + prefix)), scope => !!cleanup.accountId && scope.startsWith(prefix))
+  }
+}
+
+export function listenForDraftCleanup() {
+  if (typeof BroadcastChannel !== 'undefined') {
+    channel = new BroadcastChannel('cairn-draft-cleanup')
+    channel.onmessage = event => applyCleanup(event.data)
+  }
+
+  globalThis.window?.addEventListener('storage', (event) => {
+    if (event.storageArea === localStorage && (event.key === null || event.key.startsWith(generationPrefix) || event.key.startsWith(deletionPrefix)))
+      reconcileWorkspaceDrafts()
+  })
+}
+
+export function onDraftCleanup(listener: (matches: (key: string) => boolean) => void) {
+  cleanupListeners.add(listener)
+  return () => {
+    cleanupListeners.delete(listener)
+  }
+}
+
+export function forgetConversationDrafts(installationId: string, chatId: string, slug?: string | null, installationSlug?: string) {
+  const cleanup = {
+    deleted: {
+      installationId,
+      ...(installationSlug ? { installationSlug } : {}),
+      ids: slug ? [chatId, slug] : [chatId],
+    },
+  }
+  applyCleanup(cleanup)
+  try {
+    const key = `${deletionPrefix + encodeURIComponent(installationId)}:${encodeURIComponent(chatId)}`
+    writeWithDraftEviction(key, JSON.stringify({ ...cleanup.deleted, expiresAt: Date.now() + lifetime }), { evictTombstones: true })
+    deletedConversations(true)
+  }
+  catch {}
+
+  channel?.postMessage(cleanup)
+}
+
+export function forgetAccountDrafts(accountId: string) {
+  const cleanup = { accountId }
+  applyCleanup(cleanup)
+  channel?.postMessage(cleanup)
+}
+
+export interface DraftGenerationChange {
+  accountId: string
+  before: number
+  after: number
+}
+
+export function forgetUnauthenticatedWorkspaceDrafts(accountId?: string, beaconOrigin?: string) {
+  const accounts = new Set(accountId ? [accountId] : [])
+
+  function collect(scope: string) {
+    const [kind, owner] = scope.split(':')
+    if (kind === 'account' && owner && !revokedScope(scope)) {
+      try {
+        accounts.add(decodeURIComponent(owner))
+      }
+      catch {}
+    }
+  }
+
+  const sessionKeys = [...sessionDraftKeys(), ...pendingDrafts.keys()]
+  for (const key of sessionKeys)
+    collect(key.slice(draftPrefix.length))
+
+  try {
+    collect(localStorage.getItem(accountSessionKey) ?? '')
+    localStorage.removeItem(accountSessionKey)
+    for (const key of storageKeys(localStorage)) {
+      if (isDraftBatchKey(key) || key.startsWith(transferPrefix)) {
+        collect(key.slice(key.indexOf(':') + 1))
+      }
+      else if (key.startsWith('cairn-current-installation:')) {
+        // Account pages opened before this client recorded the draft session
+        // can still invalidate first-generation drafts on installation origins.
+        const owner = key.slice('cairn-current-installation:'.length)
+        if (owner && accountGeneration(owner) === '-')
+          accounts.add(owner)
+      }
+    }
+  }
+  catch {}
+
+  if (!accounts.size && sessionKeys.some(legacySessionDraft))
+    rotateDraftGeneration('')
+  const changes: DraftGenerationChange[] = []
+  for (const owner of accounts) {
+    const before = Number(accountGeneration(owner)) || 0
+    rotateDraftGeneration(owner, beaconOrigin)
+    changes.push({ accountId: owner, before, after: Number(accountGeneration(owner)) || 0 })
+  }
+
+  // Old Account snapshots and transfer mailboxes used the opaque ID alone.
+  const beaconDraftScope = (scope: string) => !scope.startsWith('local:')
+  clearDrafts(key => beaconDraftScope(key.slice(draftPrefix.length)), beaconDraftScope)
+  for (const owner of accounts)
+    channel?.postMessage({ accountId: owner })
+
+  return changes
+}

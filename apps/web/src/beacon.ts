@@ -1,19 +1,37 @@
 import { createApp } from 'vue'
 import { installationRoute } from './api'
-import { installationHost } from './beacon-location'
+import {
+  captureAccountDraftReturn,
+  installationHost,
+  rememberAccountDraftReturn,
+} from './beacon-location'
 import BeaconApp from './BeaconApp.vue'
 import { prepareDraftTransfer } from './draft-transfer'
+import { captureLegacyDraft } from './legacy-draft-location'
 import { workspaceRouter } from './router'
 import DraftTransfer from './views/DraftTransfer.vue'
 import { startWebUpdates } from './web-update'
+import { listenForDraftCleanup, reconcileWorkspaceDrafts } from './workspace-drafts'
 import '@fontsource-variable/dm-sans/wght.css'
 import '@fontsource-variable/manrope/wght.css'
 import './styles/index.css'
 
+captureLegacyDraft()
+listenForDraftCleanup()
+reconcileWorkspaceDrafts()
+window.addEventListener('pageshow', reconcileWorkspaceDrafts)
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible')
+    reconcileWorkspaceDrafts()
+})
 prepareDraftTransfer()
+const accountDraftReturn = captureAccountDraftReturn()
 
 const base = installationRoute && !installationHost ? `/installations/${installationRoute}/` : '/'
 const router = workspaceRouter(base)
+// Wait for Vue Router to initialize the entry, then keep the lookup across an early reload.
+if (accountDraftReturn)
+  rememberAccountDraftReturn(accountDraftReturn)
 
 // The beacon account shell renders these pages outside the workspace.
 if (!installationRoute) {
@@ -26,7 +44,7 @@ if (window.location.pathname === '/browser/drafts' && installationHost) {
 }
 else {
   startWebUpdates(router)
-  const app = createApp(BeaconApp).use(router)
+  const app = createApp(BeaconApp, { accountDraftReturn }).use(router)
   // A failed initial lazy import still needs the shell and its recovery notice.
   const mount = () => {
     app.mount('#app')

@@ -302,11 +302,11 @@ class WorkspaceJourneyTest {
             compose.onNodeWithText("Se connecter").performClick()
             compose.waitUntil(10000) {
                 compose
-                    .onAllNodesWithContentDescription("Atelier")
+                    .onAllNodesWithContentDescription("Réglages")
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithContentDescription("Atelier").performClick()
+            compose.onNodeWithContentDescription("Réglages").performClick()
             compose.onNodeWithText("Paramètres et accès").performScrollTo().performClick()
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("Système").fetchSemanticsNodes().isNotEmpty()

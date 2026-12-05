@@ -38,8 +38,9 @@ const props = withDefaults(defineProps<{
   variant?: 'default' | 'ghost'
   hideLabel?: boolean
   actionLabel?: string
+  responsiveNav?: string
 }>(), { placeholder: 'Select an option', emptyText: 'No options available' })
-const emit = defineEmits<{ action: [] }>()
+const emit = defineEmits<{ action: [event: MouseEvent] }>()
 const model = defineModel<string>({ default: '' })
 const id = useId()
 const root = ref<HTMLElement>()
@@ -67,6 +68,11 @@ let resize: ResizeObserver | undefined
 function positionPopup() {
   if (!open.value || !input.value)
     return
+  if (!input.value.getClientRects().length) {
+    close()
+    return
+  }
+
   const anchor = input.value.parentElement!.getBoundingClientRect()
   const visual = window.visualViewport
   const left = visual?.offsetLeft ?? 0
@@ -119,8 +125,11 @@ async function show(initialQuery = '') {
   await nextTick()
   if (!open.value || !popup.value?.isConnected)
     return
-  popup.value?.showPopover()
   positionPopup()
+  if (!open.value)
+    return
+
+  popup.value.showPopover()
   const index = layout.value.options.findIndex(option => option.value === model.value && !option.disabled)
   active.value = index >= 0 ? index : firstEnabled()
   await nextTick()
@@ -247,6 +256,8 @@ onMounted(() => {
   resize = new ResizeObserver(positionPopup)
   if (root.value)
     resize.observe(root.value)
+  if (input.value)
+    resize.observe(input.value)
 })
 onBeforeUnmount(() => {
   close()
@@ -261,7 +272,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="root" class="virtual-select min-w-0 w-full relative" :class="{ 'vs-ghost': variant === 'ghost', 'vs-compact': compact, 'vs-open': open, 'vs-disabled': disabled, 'vs-invalid': invalid }">
+  <div ref="root" class="virtual-select group/select min-w-0 w-full relative" :class="{ 'vs-ghost': variant === 'ghost', 'vs-compact': compact, 'vs-open': open, 'vs-disabled': disabled, 'vs-invalid': invalid }">
     <label v-if="!hideLabel" :for="`${id}-input`" class="vs-label block mb-2 text-xs font-medium text-muted">{{ label }}</label>
     <div class="vs-control flex items-center gap-2.5 min-h-12 w-full pr-2.5 pl-[13px] bg-raised border border-control rounded-[10px] [transition:border-color_.15s,_box-shadow_.15s] phone:min-h-12 phone:gap-2 [@media(prefers-reduced-motion:_reduce)]:[transition:none] py-0">
       <span v-if="leadingIcon" class="vs-leading grid place-items-center w-[29px] h-[29px] rounded-lg text-muted bg-surface shrink-0"><Icon :name="leadingIcon" :size="17" /></span>
@@ -287,6 +298,7 @@ onBeforeUnmount(() => {
         :aria-required="required"
         :aria-invalid="invalid || undefined"
         :aria-describedby="invalid ? `${id}-error` : undefined"
+        :data-responsive-nav="responsiveNav"
         :disabled="disabled"
         :placeholder="open ? searchPlaceholder || `Search ${label.toLowerCase()}…` : placeholder"
         autocomplete="off"
@@ -338,6 +350,7 @@ onBeforeUnmount(() => {
     <div
       ref="popup"
       popover="manual"
+      :data-menu-trigger="responsiveNav ? `${id}-input` : undefined"
       class="vs-popup fixed inset-auto border border-line rounded-card bg-raised text-ink [box-shadow:0_16px_45px_light-dark(#26243c20,_#00000020),_0_3px_10px_light-dark(#26243c10,_#00000010)] overflow-hidden font-sans p-0 m-0"
       :style="position"
       @keydown.esc.prevent.stop="close(); input?.focus({ preventScroll: true })"
@@ -382,7 +395,7 @@ onBeforeUnmount(() => {
               :aria-disabled="row.option.disabled || undefined"
               :aria-label="row.option.label"
               :aria-description="[row.option.group, row.option.description, row.option.status?.label].filter(Boolean).join(' · ')"
-              :class="{ 'is-active': active === row.optionIndex, 'is-selected': row.option.value === model, 'is-disabled': row.option.disabled }"
+              :class="{ 'is-active group-has-[input:focus]/select:inset-focus-ring': active === row.optionIndex, 'is-selected': row.option.value === model, 'is-disabled': row.option.disabled }"
               :style="{ top: `${row.top}px`, height: `${row.height}px` }"
               @pointermove="!row.option.disabled && (active = row.optionIndex!)"
               @mousedown.prevent
@@ -410,6 +423,7 @@ onBeforeUnmount(() => {
         <span><kbd>↑</kbd><kbd>↓</kbd> Navigate <kbd>↵</kbd> Choose</span><button
           v-if="query"
           type="button"
+          class="focus-visible:inset-focus-ring"
           @mousedown.prevent
           @click="query = ''; input?.focus({ preventScroll: true })"
         >
@@ -418,6 +432,7 @@ onBeforeUnmount(() => {
           v-else
           type="button"
           aria-label="Close options"
+          class="focus-visible:inset-focus-ring"
           @mousedown.prevent
           @click="close(); input?.focus({ preventScroll: true })"
         >
@@ -429,9 +444,9 @@ onBeforeUnmount(() => {
           ref="action"
           type="button"
           :disabled="disabled || loading"
-          class="flex min-h-11 w-full items-center gap-2.5 rounded-lg px-3 text-sm text-accent hover:bg-soft focus-visible:bg-soft focus-visible:outline-none"
+          class="flex min-h-11 w-full items-center gap-2.5 rounded-lg px-3 text-sm text-accent hover:bg-soft focus-visible:bg-soft focus-visible:inset-focus-ring"
           @keydown.tab="close()"
-          @click="close(); input?.focus({ preventScroll: true }); emit('action')"
+          @click="close(); input?.focus({ preventScroll: true }); emit('action', $event)"
         >
           <Icon :name="Plus" :size="17" />{{ actionLabel }}
         </button>

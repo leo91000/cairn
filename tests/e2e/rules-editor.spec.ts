@@ -7,6 +7,7 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectNewConversationFocusHandoff } from './navigation'
 import {
   nullableOptionsRulesFixture,
   referencedToolRulesFixture,
@@ -466,6 +467,64 @@ test('formula conditions insert a variable at the caret and keep surrounding exp
   await page.getByRole('button', { name: 'Save version', exact: true }).click()
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).version).toBe(2)
   expect((await workspace.api(`/api/hook-rules/${rule.id}`)).definition.steps[0].condition.expression).toBe('payload.count > payload.count && true')
+})
+
+test('New conversation returns focus to an unsaved Rule field or opens the composer', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 844 })
+  await page.goto(workspacePath('/rules/new'))
+  await signIn(page)
+  const name = page.getByRole('textbox', { name: 'Rule name', exact: true })
+  await name.fill('Unsaved rule')
+  await expectNewConversationFocusHandoff(page, name)
+})
+
+test('discarding a new Rule draft continues the keyboard navigation', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 844 })
+  await page.goto(workspacePath('/rules/new'))
+  await signIn(page)
+  await page.getByRole('textbox', { name: 'Rule name', exact: true }).fill('Unsaved rule')
+
+  await page.keyboard.press('Control+k')
+  const palette = page.getByRole('dialog', { name: 'Search and commands' })
+  await palette.getByRole('combobox').fill('rules')
+  await expect(palette.getByRole('option', { selected: true })).toContainText('Go to Rules')
+  await page.keyboard.press('Enter')
+
+  const discard = page.getByRole('dialog', { name: 'Discard your unsaved changes?' })
+  await discard.getByRole('button', { name: 'Discard changes', exact: true }).press('Enter')
+  await expect(page).toHaveURL(workspacePath('/rules'))
+  await expect(page.getByRole('heading', { name: 'Rules', level: 1, exact: true })).toBeFocused()
+})
+
+test('browser history between Rule editors keeps the draft or focuses the earlier editor', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 844 })
+  const { definition } = await rulesFixture(workspace)
+  const first = await workspace.api('/api/hook-rules', 'POST', { definition: { ...definition, name: 'Earlier rule' }, enabled: false })
+  await workspace.api('/api/hook-rules', 'POST', { definition: { ...definition, name: 'Later rule' }, enabled: false })
+  const firstUrl = workspacePath(`/rules/${first.id}/edit`)
+  await page.goto(firstUrl)
+  await signIn(page)
+  const name = page.getByRole('textbox', { name: 'Rule name', exact: true })
+  await expect(name).toHaveValue('Earlier rule')
+  const back = page.getByRole('link', { name: 'Back to the rules', exact: true })
+  await back.click()
+
+  await page.getByRole('button', { name: 'Open Later rule', exact: true }).click()
+  await expect(page.getByRole('region', { name: 'Selected rule' }).getByRole('heading', { name: 'Later rule', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect(name).toHaveValue('Later rule')
+  await name.fill('Unsaved version')
+  const dialog = page.getByRole('dialog', { name: 'Discard your unsaved changes?' })
+
+  await page.evaluate(() => history.go(-2))
+  await dialog.getByRole('button', { name: 'Keep editing' }).press('Enter')
+  await expect(name).toHaveValue('Unsaved version')
+  await expect(name).toBeFocused()
+
+  await page.evaluate(() => history.go(-2))
+  await dialog.getByRole('button', { name: 'Discard changes' }).press('Enter')
+  await expect(page).toHaveURL(firstUrl)
+  await expect(back).toBeFocused()
 })
 
 test('new rules keep the agent whose page requested them', async ({ page, workspace }) => {

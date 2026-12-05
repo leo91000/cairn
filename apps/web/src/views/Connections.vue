@@ -64,7 +64,7 @@ function closeSignIn() {
 </script>
 
 <template>
-  <div class="page-heading mb-7 flex items-end justify-between gap-5 phone:mb-5 phone:items-center">
+  <div class="page-heading mb-7 flex flex-wrap items-end justify-between gap-4 phone:mb-5 phone:items-center">
     <div>
       <h1>Connections</h1>
       <p class="mt-2 text-[13px] text-muted phone:hidden">
@@ -89,7 +89,7 @@ function closeSignIn() {
       <h2 id="coding-agents" class="eyebrow">
         Coding agents
       </h2>
-      <span class="flex items-center gap-2 text-xs text-subtle">
+      <span class="flex items-center gap-2 text-xs text-muted">
         <span class="phone:hidden">New runs use the account with the most capacity left</span>
         <button
           type="button"
@@ -142,12 +142,13 @@ function closeSignIn() {
           :key="account.id"
           class="flex items-stretch"
         >
-          <AccountRow
-            class="min-w-0 flex-1"
-            :account="account"
-            :selected="account.id === opened"
-            @open="opened = account.id"
-          />
+          <div class="@container min-w-0 flex-1">
+            <AccountRow
+              :account="account"
+              :selected="account.id === opened"
+              @open="opened = account.id"
+            />
+          </div>
           <div v-if="providers[group.provider].ordered && group.items.length > 1" class="flex shrink-0 flex-col justify-center gap-0.5 border-t border-line pr-3">
             <button
               type="button"

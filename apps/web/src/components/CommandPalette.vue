@@ -10,11 +10,11 @@ import {
   shallowRef,
   watch,
 } from 'vue'
-import { useRouter } from 'vue-router'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { canUseAgent, defaultAgent } from '../agent-use'
 import { state } from '../api'
 import { chatList } from '../chat-list'
+import { paletteRunsHighlightedCommand } from '../command-palette-keys'
 import {
   Activity,
   BookOpen,
@@ -23,7 +23,6 @@ import {
   FolderGit2,
   Inbox,
   Keyboard,
-  Layers,
   Moon,
   Plug,
   Plus,
@@ -33,6 +32,14 @@ import {
   Trash2,
   X,
 } from '../icons'
+import {
+  filConversationBack,
+  focusAndReveal,
+  focusIsUnclaimed,
+  focusResponsiveControl,
+  menuTrigger,
+  responsiveNavKey,
+} from '../navigation-focus'
 import { localReads } from '../reads'
 import { modifier } from '../shortcuts'
 import { filOf, filViews } from '../signal'
@@ -45,17 +52,17 @@ import Icon from './Icon.vue'
 const emit = defineEmits<{
   close: []
   shortcuts: []
-  create: [text?: string]
-  trash: []
+  navigate: [to: string, keyboard: boolean, opener: HTMLElement | null]
+  create: [text: string, keyboard: boolean, opener: HTMLElement | null]
+  trash: [keyboard: boolean, opener: HTMLElement | null]
 }>()
-const router = useRouter()
 const dialog = ref<HTMLDialogElement>()
 const input = ref<HTMLInputElement>()
 const list = ref<HTMLElement>()
 const query = ref('')
 const active = ref(0)
 
-interface Command {
+type Command = {
   id: string
   group: string
   label: string
@@ -64,10 +71,7 @@ interface Command {
   avatar?: { name: string, key: string }
   keys?: string[]
   keywords?: string
-  run: () => unknown
-}
-
-const go = (to: string) => () => router.push(to)
+} & ({ to: string } | { create: string } | { trash: true } | { run: () => void })
 
 const commands = computed<Command[]>(() => {
   const items: Command[] = [
@@ -77,7 +81,7 @@ const commands = computed<Command[]>(() => {
       label: 'New conversation',
       icon: Plus,
       keys: ['C'],
-      run: () => emit('create'),
+      create: '',
     },
     {
       id: 'trash',
@@ -85,7 +89,7 @@ const commands = computed<Command[]>(() => {
       label: 'Conversation trash',
       icon: Trash2,
       keywords: 'deleted conversations restore recovery',
-      run: () => emit('trash'),
+      trash: true,
     },
     {
       id: 'fil',
@@ -93,7 +97,7 @@ const commands = computed<Command[]>(() => {
       label: 'Go to the Fil',
       icon: Inbox,
       keys: ['G', 'F'],
-      run: go('/'),
+      to: '/',
     },
     {
       id: 'rules',
@@ -101,15 +105,16 @@ const commands = computed<Command[]>(() => {
       label: 'Go to Rules',
       icon: CalendarClock,
       keys: ['G', 'R'],
-      run: go('/rules'),
+      to: '/rules',
     },
     {
-      id: 'atelier',
+      id: 'settings',
       group: 'Actions',
-      label: 'Go to the Atelier',
-      icon: Layers,
-      keys: ['G', 'A'],
-      run: go('/atelier'),
+      label: 'Go to Settings',
+      icon: Settings,
+      keys: ['G', 'S'],
+      keywords: 'atelier notifications appearance password account agents projects skills',
+      to: '/settings',
     },
     {
       id: 'journal',
@@ -117,7 +122,7 @@ const commands = computed<Command[]>(() => {
       label: 'Open the run journal',
       icon: Activity,
       keywords: 'runs history activity',
-      run: go('/runs'),
+      to: '/runs',
     },
     {
       id: 'schedule-agent',
@@ -125,7 +130,7 @@ const commands = computed<Command[]>(() => {
       label: 'Schedule an agent',
       icon: CalendarClock,
       keywords: 'task schedule',
-      run: go('/rules?schedule=1'),
+      to: '/rules?schedule=1',
     },
     {
       id: 'theme',
@@ -141,7 +146,7 @@ const commands = computed<Command[]>(() => {
       label: 'Connections',
       icon: Plug,
       keywords: 'codex claude opencode antigravity gemini google accounts',
-      run: go('/connections'),
+      to: '/connections',
     },
     {
       id: 'plugins',
@@ -149,15 +154,7 @@ const commands = computed<Command[]>(() => {
       label: 'Plugins',
       icon: Puzzle,
       keywords: '1password secrets discord github bots packages',
-      run: go('/plugins'),
-    },
-    {
-      id: 'settings',
-      group: 'Actions',
-      label: 'Settings',
-      icon: Settings,
-      keywords: 'notifications appearance password',
-      run: go('/settings'),
+      to: '/plugins',
     },
     {
       id: 'keys',
@@ -170,7 +167,7 @@ const commands = computed<Command[]>(() => {
   ]
   if (state.installationRole === 'member') {
     for (let index = items.length - 1; index >= 0; index--) {
-      if (['connections', 'plugins', 'settings'].includes(items[index]!.id))
+      if (['connections', 'plugins'].includes(items[index]!.id))
         items.splice(index, 1)
     }
   }
@@ -183,7 +180,7 @@ const commands = computed<Command[]>(() => {
       label: item.title,
       hint: item.preview || item.subtitle,
       avatar: { name: item.agent, key: item.agentKey },
-      run: go(item.to),
+      to: item.to,
     })
   }
 
@@ -196,7 +193,7 @@ const commands = computed<Command[]>(() => {
         label: chat.title || 'New conversation',
         hint: [chat.agentName, chat.projectName].filter(Boolean).join(' · '),
         avatar: { name: chat.agentName, key: chat.agentId },
-        run: go(chatPath(chat)),
+        to: chatPath(chat),
       })
     }
   }
@@ -209,7 +206,7 @@ const commands = computed<Command[]>(() => {
       label: `New conversation with ${agent.name}`,
       hint: agent.description,
       avatar: { name: agent.name, key: agent.id },
-      run: go(`/chats?agent=${agent.id}`),
+      to: `/chats?agent=${agent.id}`,
     })
   }
 
@@ -220,7 +217,7 @@ const commands = computed<Command[]>(() => {
       label: project.name,
       hint: 'Project',
       icon: FolderGit2,
-      run: go('/projects'),
+      to: '/projects',
     })
   }
 
@@ -231,7 +228,7 @@ const commands = computed<Command[]>(() => {
       label: skill.name,
       hint: skill.description,
       icon: BookOpen,
-      run: go('/skills'),
+      to: '/skills',
     })
   }
 
@@ -272,7 +269,7 @@ const results = computed(() => {
     label: `Start a conversation: “${query.value.trim()}”`,
     icon: Plus,
     hint: starting === MAIN_AGENT_ID ? 'With the main agent' : `With ${state.agents.find(agent => agent.id === starting)?.name ?? 'your agent'}`,
-    run: () => emit('create', query.value.trim()),
+    create: query.value.trim(),
   }
   return [...ranked, ask]
 })
@@ -323,17 +320,41 @@ watch(active, async () => {
   await nextTick()
   list.value?.querySelector('[data-active="true"]')?.scrollIntoView({ block: 'nearest' })
 })
-// Closing returns focus to the control that opened the palette.
-const previous = document.activeElement as HTMLElement | null
+const activeBeforePalette = document.activeElement
+const previous = (menuTrigger(activeBeforePalette) ?? activeBeforePalette) as HTMLElement | null
+// An opener can be remounted while the palette is open.
+const openerKey = responsiveNavKey(activeBeforePalette)
+const filOpener = !!previous?.closest('.fil')
+let handOffFocus = false
 onBeforeUnmount(() => {
-  // A modal dialog keeps the page inert until it closes.
   window.removeEventListener('pointerup', finishPointer)
   window.removeEventListener('click', releaseResults)
   window.removeEventListener('contextmenu', releaseResults)
   window.removeEventListener('pointercancel', releaseResults)
   window.removeEventListener('blur', releaseResults)
-  dialog.value?.close()
-  previous?.focus()
+  // Closing a native modal restores its opener. During a keyboard handoff,
+  // removing the dialog gives the destination ownership of focus.
+  if (!handOffFocus) {
+    dialog.value?.close()
+    if (!focusAndReveal(previous) && openerKey) {
+      const restoreOpener = () => {
+        if (document.activeElement !== previous && !focusIsUnclaimed(document))
+          return true
+
+        return focusResponsiveControl(document, openerKey)
+          || (filOpener && focusAndReveal(document.querySelector<HTMLElement>(filConversationBack)))
+      }
+
+      void nextTick(() => {
+        // The media-query change can mount the counterpart after this Vue update.
+        if (!restoreOpener()) {
+          requestAnimationFrame(() => {
+            void nextTick(restoreOpener)
+          })
+        }
+      })
+    }
+  }
 })
 onMounted(() => {
   window.addEventListener('pointerup', finishPointer)
@@ -345,9 +366,17 @@ onMounted(() => {
   input.value?.focus()
 })
 
-function run(command: Command) {
+function run(command: Command, keyboard = false) {
+  handOffFocus = keyboard && !('run' in command)
   emit('close')
-  void command.run()
+  if ('to' in command)
+    emit('navigate', command.to, keyboard, previous)
+  else if ('create' in command)
+    emit('create', command.create, keyboard, previous)
+  else if ('trash' in command)
+    emit('trash', keyboard, previous)
+  else
+    command.run()
 }
 
 function keydown(event: KeyboardEvent) {
@@ -360,11 +389,11 @@ function keydown(event: KeyboardEvent) {
     event.preventDefault()
     active.value = (active.value - 1 + total) % total
   }
-  else if (event.key === 'Enter' && !event.isComposing) {
+  else if (paletteRunsHighlightedCommand(event)) {
     event.preventDefault()
     const command = displayedResults.value[active.value]
     if (command)
-      run(command)
+      run(command, true)
   }
 }
 
@@ -380,8 +409,9 @@ function cancel() {
   <Teleport to="body">
     <dialog
       ref="dialog"
-      class="command-palette m-0 mx-auto mt-[12vh] flex max-h-[min(560px,80dvh)] w-[calc(100%_-_24px)] max-w-[640px] flex-col overflow-hidden rounded-[22px] border border-line bg-surface p-0 text-ink shadow-pop open:flex phone:mt-[max(12px,env(safe-area-inset-top))]"
+      class="command-palette group/palette m-0 mx-auto mt-[12vh] flex max-h-[min(560px,80dvh)] w-[calc(100%_-_24px)] max-w-[640px] flex-col overflow-hidden rounded-[22px] border border-line bg-surface p-0 text-ink shadow-pop open:flex phone:mt-[max(12px,env(safe-area-inset-top))]"
       aria-label="Search and commands"
+      data-command-palette
       @cancel.prevent="cancel"
       @click="event => { if (event.target === dialog) emit('close') }"
       @keydown="keydown"
@@ -391,7 +421,7 @@ function cancel() {
         <input
           ref="input"
           v-model="query"
-          class="min-h-0! min-w-0 flex-1 border-0! bg-transparent! p-0! text-[16px] text-ink shadow-none! outline-none placeholder:text-subtle"
+          class="min-h-0! min-w-0 flex-1 border-0! bg-transparent! p-0! text-[16px] text-ink shadow-none! outline-none"
           placeholder="Search conversations or type a command…"
           aria-label="Search"
           role="combobox"
@@ -428,10 +458,10 @@ function cancel() {
             role="option"
             :aria-selected="active === index"
             :data-active="active === index"
-            class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors duration-100"
-            :class="active === index ? 'bg-soft' : ''"
+            class="flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-colors duration-100 focus-visible:inset-focus-ring"
+            :class="active === index ? 'bg-soft group-has-[input:focus]/palette:inset-focus-ring' : ''"
             @mousemove="active = index"
-            @click="run(command)"
+            @click="run(command, $event.detail === 0)"
           >
             <AgentAvatar
               v-if="command.avatar"

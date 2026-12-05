@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { expect, test } from '@playwright/test'
 import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
+import { signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
 
 test('Beacon startup preserves a caller deadline while Postgres is unresponsive', async () => {
@@ -176,7 +177,7 @@ test('claims an installation and sends after relay restarts and beacon session r
         automaticPresenceSimulation: true,
       },
     })
-    await page.getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('button', { name: /^Account(?::|$)/ }).click()
     await page.getByRole('menuitem', { name: 'Account settings', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Sign-in methods', exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Add passkey', exact: true }).click()
@@ -235,7 +236,7 @@ test('claims an installation and sends after relay restarts and beacon session r
     expect(liveRequests).toEqual([])
     page.off('request', collectReads)
 
-    await page.getByRole('navigation', { name: 'Workspace navigation', exact: true }).getByRole('button', { name: 'Sign out', exact: true }).click()
+    await signOutFromMenu(page)
     await expect(page).toHaveURL(`${url}/`)
     await expect(page.getByLabel('Email address')).toBeVisible()
     await page.goto(conversationUrl)

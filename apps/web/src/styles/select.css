@@ -36,7 +36,6 @@
 }
 
 .vs-control > input::placeholder {
-  color: light-dark(#8684a2, var(--dark-subtle));
   font-weight: 400;
 }
 
@@ -102,7 +101,7 @@
   display: block;
   margin-top: 4px;
   font-size: 10px;
-  color: light-dark(#7b7897, var(--dark-muted));
+  color: light-dark(#5c5980, var(--dark-muted));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

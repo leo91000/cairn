@@ -1,6 +1,8 @@
 package build.cairn.app.ui
 
 import build.cairn.app.data.*
+import build.cairn.app.diagnostics.PerfScreen
+import build.cairn.contracts.ChatRequester
 import build.cairn.contracts.ConversationRequester
 import org.junit.Assert.*
 import org.junit.Test
@@ -28,11 +30,13 @@ class CompactFilTest {
                 mapOf("chat:question" to 10L, "chat:error" to 20L),
             )
         assertTrue(after.unread.isEmpty())
-        assertEquals(setOf("question", "working"), after.ongoing.map { it.chatId }.toSet())
+        val attention = after.sections.first { it.kind == FeedSectionKind.NEEDS_YOU }
+        assertEquals(setOf("question", "error"), attention.items.map { it.chatId }.toSet())
+        assertEquals(listOf("working"), after.running.map { it.chatId })
         assertEquals(FeedKind.FAILED_CHAT, after.all.first { it.chatId == "error" }.kind)
         assertEquals(0, filAttention(after).count)
-        assertEquals("En cours", after.ongoing.first { it.chatId == "working" }.statusLabel)
-        assertEquals("Répondre", after.ongoing.first { it.chatId == "question" }.statusLabel)
+        assertEquals("En cours", after.running.single().statusLabel)
+        assertEquals("Répondre", attention.items.first { it.chatId == "question" }.statusLabel)
         val newer =
             buildFeed(
                 listOf(chats.first().copy(readAt = 30)),
@@ -40,6 +44,61 @@ class CompactFilTest {
             )
         assertEquals(1, newer.unread.size)
         assertEquals("chat:question" to 30L, newer.unread.single().read)
+    }
+
+    @Test
+    fun `sections keep feed order and hide empty groups with only recent collapsed by default`() {
+        val chats =
+            listOf(
+                Chat(id = "result", status = "succeeded", unread = true),
+                Chat(id = "future", status = "succeeded", snoozedUntil = 500),
+                Chat(id = "failure", status = "failed", unread = true, updatedAt = 50),
+                Chat(id = "running", status = "running", updatedAt = 30),
+                Chat(id = "done", status = "succeeded", updatedAt = 10),
+                Chat(id = "question", pendingQuestions = 1, updatedAt = 100),
+                Chat(id = "latest-result", status = "succeeded", unread = true, finishedAt = 70),
+            )
+        val sections = buildFeed(chats, now = 100).sections
+        assertEquals(FeedSectionKind.entries.toList(), sections.map { it.kind })
+        assertEquals(
+            listOf(
+                listOf("question", "failure"),
+                listOf("latest-result", "result"),
+                listOf("running"),
+                listOf("future"),
+                listOf("done"),
+            ),
+            sections.map { section -> section.items.map { it.chatId } },
+        )
+        assertEquals(
+            listOf(FeedSectionKind.RECENT),
+            sections.filter { it.kind.collapsedByDefault }.map { it.kind },
+        )
+        assertEquals(
+            listOf(FeedSectionKind.LIVE),
+            buildFeed(chats.filter { it.id == "running" }).sections.map { it.kind },
+        )
+        assertTrue(buildFeed(emptyList()).sections.isEmpty())
+    }
+
+    @Test
+    fun `delegated rows nest with their requester only within a section`() {
+        val requester = ChatRequester(chatId = "parent", title = "Requester")
+        val chats =
+            listOf(
+                Chat(id = "parent", status = "running"),
+                Chat(id = "live-child", status = "running", requester = requester, updatedAt = 20),
+                Chat(id = "recent-child", status = "succeeded", requester = requester),
+            )
+        val (live, recent) = buildFeed(chats).sections
+        assertEquals(
+            listOf("parent" to false, "live-child" to true),
+            threadFeed(live.items).map { (item, nested) -> item.chatId to nested },
+        )
+        val (item, nested) = threadFeed(recent.items).single()
+        assertEquals("recent-child", item.chatId)
+        assertFalse(nested)
+        assertEquals("parent", item.requester?.chatId)
     }
 
     @Test
@@ -56,5 +115,41 @@ class CompactFilTest {
         val feed = buildFeed(listOf(delegated))
         assertTrue(feed.unread.isEmpty())
         assertEquals("child", feed.all.single().chatId)
+    }
+
+    @Test
+    fun `swipe order follows displayed sections and requester nesting`() {
+        val requester = ChatRequester(chatId = "running", title = "En cours")
+        val chats =
+            listOf(
+                Chat(id = "older-failed", status = "failed", updatedAt = 10),
+                Chat(id = "newer-running", status = "running", updatedAt = 90),
+                Chat(id = "question", pendingQuestions = 1, updatedAt = 50),
+                Chat(id = "running", status = "running", updatedAt = 80),
+                Chat(
+                    id = "running-child",
+                    status = "running",
+                    requester = requester,
+                    updatedAt = 20,
+                ),
+            )
+        assertEquals(
+            listOf(
+                "chat:question",
+                "chat:older-failed",
+                "chat:newer-running",
+                "chat:running",
+                "chat:running-child",
+            ),
+            buildFeed(chats).keys(),
+        )
+    }
+
+    @Test
+    fun `direct settings destinations keep settings diagnostic classification`() {
+        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("atelier"))
+        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/notifications"))
+        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/account"))
+        assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/appearance"))
     }
 }

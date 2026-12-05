@@ -129,8 +129,8 @@ onBeforeUnmount(() => clearInterval(timer))
   <UiAlert v-if="error">
     {{ error }}
   </UiAlert>
-  <div v-if="runs.length" class="panel border-t border-line overflow-hidden table-wrap overflow-auto relative">
-    <table class="run-table phone:whitespace-normal">
+  <div v-if="runs.length" class="panel table-wrap relative overflow-x-auto border-t border-line [container-type:inline-size]">
+    <table class="run-table">
       <thead>
         <tr>
           <th>Task</th>
@@ -151,10 +151,10 @@ onBeforeUnmount(() => clearInterval(timer))
           <td data-label="Outcome">
             <Status :status="runDisplayStatus(run)" /><Outcome :outcome="run.outcome" :status="run.status" />
           </td>
-          <td data-label="Started">
+          <td data-label="Started" class="text-muted">
             {{ date(run.createdAt) }}
           </td>
-          <td data-label="Duration">
+          <td data-label="Duration" class="text-muted">
             {{ duration(run.startedAt, run.finishedAt) }}
           </td>
           <td data-label="Trigger">

@@ -137,6 +137,13 @@ test('shows disk accounting and keeps the storage draft revision through invento
   })
   await page.goto(workspacePath('/nodes'))
   await workspace.signIn(page)
+  // Narrow desktop widths beside the sidebar switch the Machines table to its compact layout so names keep usable width.
+  await page.setViewportSize({ width: 680, height: 900 })
+  const machineName = nodeRow(page, 'Disk capacity fixture').locator('[title="Disk capacity fixture"]')
+  await expect(machineName).toBeVisible()
+  expect((await machineName.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(80)
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+  await page.setViewportSize({ width: 1280, height: 800 })
   const panel = await openNode(page, 'Disk capacity fixture')
   // A failed action is reported inside the panel, above the page it covers.
   await panel.getByRole('button', { name: 'Release reservation', exact: true }).click()
@@ -265,10 +272,27 @@ test('registers, configures and revokes a node through the owner interface', asy
   // Laptop widths keep usage and agents; narrower windows drop them for the name.
   await page.setViewportSize({ width: 1100, height: 844 })
   await expect(row.getByText('Usage unavailable')).toBeVisible()
+  await expect(row.locator('.node-agents')).toBeVisible()
+  const machines = page.getByRole('region', { name: 'Machines', exact: true })
+  await expect(machines.getByText('Usage', { exact: true })).toBeVisible()
+  const horizontalOverflow = () => row.evaluate((element) => {
+    const bounds = element.getBoundingClientRect()
+    const clipped = [...element.children].filter(child => child.getClientRects().length).some((child) => {
+      const cell = child.getBoundingClientRect()
+      return cell.left < bounds.left || cell.right > bounds.right
+    })
+    const main = element.closest('main')!
+    return clipped || element.scrollWidth > element.clientWidth || main.scrollWidth > main.clientWidth
+  })
+  await expect.poll(horizontalOverflow).toBe(false)
   await page.setViewportSize({ width: 800, height: 844 })
   await expect(row.getByText('Usage unavailable')).toBeHidden()
+  await expect(machines.getByText('Usage', { exact: true })).toBeHidden()
   await expect(row.getByText('VM', { exact: true })).toBeVisible()
+  await expect.poll(horizontalOverflow).toBe(false)
   await page.setViewportSize({ width: 390, height: 844 })
+  await expect(row.getByText('VM', { exact: true })).toBeHidden()
+  await expect.poll(horizontalOverflow).toBe(false)
   await page.screenshot({ path: 'test-results/nodes-phone.png', fullPage: true })
   // On phones a row keeps the name and the free slots; the name gets the width.
   const name = (await row.getByText('Browser Linux', { exact: true }).boundingBox())!

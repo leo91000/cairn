@@ -71,14 +71,18 @@ fun ChatScreen(
 }
 
 /**
- * The pages a swipe moves through, in the Fil's order. Once opened, the current page keeps its
- * position while read acknowledgements reorder the feed; one opened from elsewhere stays alone.
+ * The pages a swipe moves through, initially in the Fil's order. Preserve their relative order
+ * while read acknowledgements reorder the feed; a page opened from elsewhere stays alone.
  */
 internal fun pagerKeys(fil: List<String>, keys: List<String>, page: Int): List<String> {
     val current = keys[page]
     return when {
-        keys.size > 1 ->
-            (fil - current).toMutableList().apply { add(page.coerceAtMost(size), current) }
+        keys.size > 1 -> {
+            val available = fil.toSet()
+            val retained = keys.filter { it == current || it in available }
+            val retainedSet = retained.toSet()
+            retained + fil.filter { it !in retainedSet }
+        }
         current in fil -> fil
         else -> listOf(current)
     }
@@ -113,13 +117,15 @@ private fun FilPager(
                 Performance.swiping = false
             }
         }
+        val reads = vm.localReads.toMap()
         val filKeys =
-            remember(conversations.state?.chats, state.usableAgents) {
+            remember(conversations.state?.chats, reads, state.usableAgents) {
                 val chats = conversations.state?.chats
                 if (chats == null) null
                 else
                     buildFeed(
                             chats.filter { it.lifecycle == "active" },
+                            read = reads,
                             usable = state.usableAgents,
                         )
                         .keys()

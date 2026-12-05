@@ -59,6 +59,10 @@
   color: var(--color-muted);
 }
 
+.theme-choice.selected > small {
+  color: light-dark(#524f63, var(--dark-text));
+}
+
 .theme-preview > i {
   width: 22%;
   background: #27253e;

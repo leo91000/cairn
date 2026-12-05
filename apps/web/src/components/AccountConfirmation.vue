@@ -1,6 +1,11 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { accountApi, redirect } from '../api'
+import {
+  accountApi,
+  accountSessionEnded,
+  redirect,
+  state,
+} from '../api'
 import { accountSettingsUrl, installationHost } from '../beacon-location'
 import AccountSecurity from './AccountSecurity.vue'
 import UiAlert from './UiAlert.vue'
@@ -14,7 +19,7 @@ const error = ref('')
 
 async function load() {
   if (installationHost) {
-    redirect(accountSettingsUrl(installationHost, true))
+    redirect(accountSettingsUrl(installationHost, true, state.accountId, state.installationId))
     return
   }
 
@@ -22,7 +27,7 @@ async function load() {
   try {
     const [session, options] = await Promise.all([accountApi('/session'), accountApi('/options')])
     if (!session.authenticated) {
-      redirect('/')
+      accountSessionEnded()
       return
     }
 
@@ -47,7 +52,7 @@ onMounted(load)
     :return-label="props.returnLabel"
     @close="emit('close')"
     @confirmed="emit('confirmed')"
-    @signed-out="redirect('/')"
+    @signed-out="accountSessionEnded"
   />
   <div v-else class="grid gap-3">
     <UiAlert v-if="error">

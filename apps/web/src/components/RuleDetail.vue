@@ -2,17 +2,11 @@
 import type { HookRule } from '../../../../packages/contracts/generated/typescript/HookRule'
 import type { HookRuleCatalog } from '../../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleVersion } from '../../../../packages/contracts/generated/typescript/HookRuleVersion'
-import {
-  computed,
-  onBeforeUnmount,
-  ref,
-  watch,
-} from 'vue'
+import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { deleteHookRule } from '../../../../packages/contracts/generated/deleteHookRule'
 import { duplicateHookRule } from '../../../../packages/contracts/generated/duplicateHookRule'
 import { liftHookRuleBudget } from '../../../../packages/contracts/generated/liftHookRuleBudget'
-import { listHookRuleVersions } from '../../../../packages/contracts/generated/listHookRuleVersions'
 import { runHookRule } from '../../../../packages/contracts/generated/runHookRule'
 import { setHookRuleEmergencyPause } from '../../../../packages/contracts/generated/setHookRuleEmergencyPause'
 import { setHookRuleEnabled } from '../../../../packages/contracts/generated/setHookRuleEnabled'
@@ -47,25 +41,21 @@ import UiSegments from './UiSegments.vue'
 const props = defineProps<{
   rule: HookRule
   catalog: HookRuleCatalog | null
+  versions: HookRuleVersion[] | null
+  versionsError: string
   sheet?: boolean
   creatorName?: string
 }>()
 const emit = defineEmits<{ changed: [rule: HookRule | null], close: [] }>()
 const router = useRouter()
 
-const tab = ref<'flow' | 'history' | 'versions'>('flow')
+const tab = defineModel<'flow' | 'history' | 'versions'>('tab', { required: true })
+const expandedVersions = defineModel<number[]>('expandedVersions', { required: true })
+const deleting = defineModel<boolean>('deleting', { required: true })
 const latestTriggering = ref('')
 const busy = ref(false)
 const error = ref('')
-const deleting = ref(false)
-const versions = ref<HookRuleVersion[] | null>(null)
-let versionsGeneration = 0
-let disposed = false
 let duplicateId = crypto.randomUUID()
-onBeforeUnmount(() => {
-  disposed = true
-  versionsGeneration++
-})
 
 const agentName = (id: string) => props.catalog?.agents.find(agent => agent.agentId === id)?.name ?? state.agents.find(agent => agent.id === id)?.name ?? 'Unknown agent'
 const trigger = computed(() => describeTrigger(props.rule.definition.trigger, props.catalog))
@@ -118,20 +108,11 @@ async function remove() {
   }, 'Rule deleted')
 }
 
-watch(() => [props.rule.id, tab.value], async () => {
-  if (tab.value !== 'versions')
-    return
-  versions.value = null
-  const generation = ++versionsGeneration
-  try {
-    const output = await listHookRuleVersions(api, { ruleId: props.rule.id })
-    if (!disposed && generation === versionsGeneration)
-      versions.value = output.versions
-  }
-  catch (e) {
-    error.value = (e as Error).message
-  }
-}, { immediate: true })
+function toggleVersion(version: number) {
+  expandedVersions.value = expandedVersions.value.includes(version)
+    ? expandedVersions.value.filter(expanded => expanded !== version)
+    : [...expandedVersions.value, version]
+}
 
 const sources: Record<string, string> = {
   app: 'from the apps',
@@ -148,7 +129,7 @@ const sources: Record<string, string> = {
     <header class="flex items-start gap-3">
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-2">
-          <span class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold" :class="active ? 'bg-success/12 text-success' : 'bg-coral/12 text-coral'">
+          <span class="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold" :class="active ? 'bg-success/12 text-success' : 'bg-danger-surface text-danger'">
             <span class="size-1.5 rounded-full" :class="active ? 'bg-success' : 'bg-coral'" />{{ active ? 'Active' : blockTitles[rule.blocks[0].kind] }}
           </span>
           <span class="text-xs text-muted">Version {{ rule.version }} · by {{ creator }} · {{ relativeTime(rule.updatedAt) }}</span>
@@ -231,7 +212,11 @@ const sources: Record<string, string> = {
       >
         Resume
       </UiButton>
-      <UiButton v-else-if="block.kind === 'rightsLost' && rule.allowed.edit" size="small" @click="router.push(`/rules/${rule.id}/edit`)">
+      <UiButton
+        v-else-if="block.kind === 'rightsLost' && rule.allowed.edit"
+        size="small"
+        @click="router.push(`/rules/${rule.id}/edit`)"
+      >
         Edit
       </UiButton>
     </div>
@@ -246,19 +231,39 @@ const sources: Record<string, string> = {
     </p>
 
     <div class="flex flex-wrap gap-2">
-      <UiButton v-if="rule.allowed.runNow" :disabled="busy" @click="runNow">
+      <UiButton
+        v-if="rule.allowed.runNow"
+        :disabled="busy"
+        @click="runNow"
+      >
         <Icon :name="Play" :size="15" />Run now
       </UiButton>
-      <UiButton v-if="rule.allowed.edit" variant="primary" @click="router.push(`/rules/${rule.id}/edit`)">
+      <UiButton
+        v-if="rule.allowed.edit"
+        variant="primary"
+        @click="router.push(`/rules/${rule.id}/edit`)"
+      >
         <Icon :name="Pencil" :size="15" />Edit
       </UiButton>
-      <UiButton v-if="rule.allowed.disable" :disabled="busy" @click="toggle">
+      <UiButton
+        v-if="rule.allowed.disable"
+        :disabled="busy"
+        @click="toggle"
+      >
         <Icon :name="CirclePause" :size="15" />Disable
       </UiButton>
-      <UiButton v-else-if="rule.allowed.enable && !rule.blocks.some(block => block.kind === 'disabled')" :disabled="busy" @click="toggle">
+      <UiButton
+        v-else-if="rule.allowed.enable && !rule.blocks.some(block => block.kind === 'disabled')"
+        :disabled="busy"
+        @click="toggle"
+      >
         <Icon :name="Play" :size="15" />Enable
       </UiButton>
-      <UiButton v-if="rule.allowed.duplicate" :disabled="busy" @click="duplicate">
+      <UiButton
+        v-if="rule.allowed.duplicate"
+        :disabled="busy"
+        @click="duplicate"
+      >
         <Icon :name="Copy" :size="15" />Duplicate
       </UiButton>
       <UiButton
@@ -272,18 +277,20 @@ const sources: Record<string, string> = {
       <UiButton
         v-if="rule.allowed.delete"
         variant="danger-outline"
+        data-rule-delete
         :disabled="busy"
         @click="deleting = true"
       >
         <Icon :name="Trash2" :size="15" />Delete
       </UiButton>
     </div>
-    <p v-if="error" class="m-0! text-sm text-coral" role="alert">
+    <p v-if="error" class="m-0! text-sm text-danger" role="alert">
       {{ error }}
     </p>
 
     <UiSegments
       v-model="tab"
+      data-rule-detail-tabs
       label="Rule sections"
       :options="[{ value: 'history', label: 'History', icon: History }, { value: 'flow', label: 'Flow' }, { value: 'versions', label: 'Versions' }]"
     />
@@ -304,7 +311,10 @@ const sources: Record<string, string> = {
       :agent-name="agentName"
     />
     <section v-else class="grid gap-2" aria-label="Versions">
-      <p v-if="!versions" class="m-0! text-sm text-muted">
+      <p v-if="versionsError" role="alert" class="m-0! text-sm text-danger">
+        {{ versionsError }}
+      </p>
+      <p v-else-if="!versions" class="m-0! text-sm text-muted">
         Loading…
       </p>
       <article v-for="version in versions ?? []" :key="version.version" class="rounded-2xl border border-line bg-raised p-3.5">
@@ -314,12 +324,19 @@ const sources: Record<string, string> = {
         <p class="m-0! mt-1! text-xs text-muted">
           {{ version.definition.steps.length }} {{ version.definition.steps.length === 1 ? 'step' : 'steps' }}{{ version.nativeAuthority ? ' · may reach native agents' : '' }}
         </p>
-        <RouterLink v-if="version.conversationId" :to="`/chats/${version.conversationId}`" class="mt-2 inline-block text-xs font-semibold text-accent">
+        <RouterLink
+          v-if="version.conversationId"
+          :to="`/chats/${version.conversationId}`"
+          class="mt-2 inline-block text-xs font-semibold text-accent"
+        >
           Open the conversation where this version was written
         </RouterLink>
-        <details class="mt-3">
-          <summary class="cursor-pointer text-xs font-semibold text-muted">
-            View this version’s flow
+        <details class="mt-3" :open="expandedVersions.includes(version.version)">
+          <summary
+            class="cursor-pointer text-xs font-semibold text-muted"
+            @click.prevent="toggleVersion(version.version)"
+          >
+            {{ expandedVersions.includes(version.version) ? 'Hide this version’s flow' : 'View this version’s flow' }}
           </summary>
           <div class="mt-3">
             <RuleFlow

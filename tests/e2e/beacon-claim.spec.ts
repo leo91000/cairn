@@ -14,6 +14,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { expect, test } from '@playwright/test'
+import { openSettings } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
 
 // Claim journeys must leave the automatic claim variable absent, even when inherited.
@@ -300,13 +301,13 @@ test('claims, detaches and reclaims the same private installation through the ap
     const refused = start('target/debug/cairn', ['claim'], managerEnv)
     await expect.poll(() => refused.exitCode).toBe(1)
     expect(JSON.stringify(JSON.parse(await readFile(join(root, 'data/installation-relay/identity.json'), 'utf8'))) === JSON.stringify(old)).toBe(true)
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
     await page.getByRole('button', { name: 'Detach installation', exact: true }).click()
     await page.getByRole('button', { name: 'Cancel detachment', exact: true }).click()
     await page.goto(conversationUrl)
     await expect(page.getByRole('heading', { name: 'Data survives detachment', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
     await page.getByRole('button', { name: 'Detach installation', exact: true }).click()
     await page.getByRole('button', { name: 'Confirm identity', exact: true }).click()
@@ -330,7 +331,7 @@ test('claims, detaches and reclaims the same private installation through the ap
       await page.goto(conversationUrl)
       await expect(page.getByRole('heading', { name: 'Data survives detachment', exact: true })).toBeVisible()
     }).toPass()
-    await page.getByRole('button', { name: 'Installation settings', exact: true }).click()
+    await openSettings(page, 'Installation')
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
     await page.getByRole('button', { name: 'Revoke and forget installation', exact: true }).click()
     await page.getByRole('button', { name: 'Confirm identity', exact: true }).click()

@@ -27,8 +27,8 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
 /**
- * Finished work waits in Pour vous until it is read, then leaves it for every device. The same
- * journey also renders review captures using Robolectric native graphics.
+ * Finished work stays under unread until it is read, then moves to recent for every device. The
+ * same journey also renders review captures using Robolectric native graphics.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36], qualifiers = "w412dp-h915dp-xhdpi")
@@ -73,6 +73,7 @@ class FilUnreadJourneyTest {
                 title = "Choisir la pagination",
                 agentName = "Rédacteur",
                 pendingQuestions = 1,
+                unread = true,
                 updatedAt = now - 60_000,
                 provider = "claude",
             ),
@@ -135,7 +136,7 @@ class FilUnreadJourneyTest {
     }
 
     @Test
-    fun `finished work waits in Pour vous until it is read`() {
+    fun `finished work stays under unread until read and then moves to recent`() {
         val reads = Collections.synchronizedList(mutableListOf<String>())
         MockWebServer().use { server ->
             server.dispatcher =
@@ -207,12 +208,16 @@ class FilUnreadJourneyTest {
             }
             try {
                 compose.waitUntil(20000) {
-                    compose.onAllNodesWithText("À lire 2").fetchSemanticsNodes().isNotEmpty()
+                    compose
+                        .onAllNodesWithTag("fil-section-unread")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
                 }
                 compose
                     .onNodeWithText("Le changelog est prêt", substring = true)
                     .assertDoesNotExist()
                 compose.onNodeWithText("Trois nouveautés", substring = true).assertDoesNotExist()
+                compose.onNodeWithTag("fil-section-unread").assertTextContains("2")
                 capture("fil-unread-dark")
                 theme = "light"
                 capture("fil-unread-light")
@@ -232,8 +237,8 @@ class FilUnreadJourneyTest {
                     reads.first(),
                 )
                 compose.onNodeWithText("Rédiger le changelog 0.53").assertDoesNotExist()
-                compose.onNodeWithText("À lire 1").assertExists()
-                compose.onNodeWithText("Tout").performClick()
+                compose.onNodeWithTag("fil-section-unread").assertTextContains("1")
+                compose.onNodeWithTag("fil-section-recent").performClick()
                 compose.onNodeWithText("Rédiger le changelog 0.53").assertExists()
                 compose
                     .onNodeWithContentDescription("Marquer comme lu : Rédiger le changelog 0.53")
@@ -241,10 +246,8 @@ class FilUnreadJourneyTest {
                 compose
                     .onNodeWithContentDescription("Autres actions pour Rédiger le changelog 0.53")
                     .assertExists()
-                compose.onNodeWithText("En cours 1").performClick()
                 compose.onNodeWithText("Répondre").assertExists()
-                compose.onNodeWithText("À lire 1").performClick()
-                compose.onNodeWithTag("read-all").performClick()
+                compose.onNodeWithText("Tout marquer lu").performClick()
                 compose.waitUntil(10000) {
                     compose.onAllNodes(isRoot()).fetchSemanticsNodes()
                     reads.size == 2
@@ -253,8 +256,21 @@ class FilUnreadJourneyTest {
                     "{\"items\":[{\"finishedAt\":${chats[2].finishedAt},\"target\":{\"kind\":\"chat\",\"chatId\":\"348988cc-0279-5ed4-801b-ac44d6987c6e\"}}]}",
                     reads[1],
                 )
-                compose.onAllNodesWithTag("unread").assertCountEquals(0)
-                compose.onNodeWithText("Tout est lu.").assertExists()
+                compose.onNodeWithTag("fil-section-unread").assertDoesNotExist()
+                compose.onNodeWithText("Répondre").assertExists()
+                compose.onNodeWithText("Notes de version hebdomadaires").assertExists()
+                // The global header bulk-read action stays available for unread items in Besoin de
+                // vous.
+                compose.onNodeWithContentDescription("Tout marquer comme lu").performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
+                    reads.size == 3
+                }
+                assertEquals(
+                    "{\"items\":[{\"finishedAt\":${chats[1].updatedAt},\"target\":{\"kind\":\"chat\",\"chatId\":\"${chats[1].id}\"}}]}",
+                    reads[2],
+                )
+                compose.onNodeWithContentDescription("Tout marquer comme lu").assertDoesNotExist()
                 capture("fil-read-dark")
             } finally {
                 vm.api.closeStreams()
@@ -498,6 +514,229 @@ class FilUnreadJourneyTest {
                 )
             } finally {
                 release.countDown()
+                vm.api.closeStreams()
+            }
+        }
+    }
+
+    @Test
+    fun `pager follows local read marks immediately before the stream echoes them`() {
+        val unreadResult =
+            Chat(
+                id = "a2b21257-b699-5665-82a6-6ee68c85fe62",
+                title = "Résultat terminé",
+                agentName = "Rédacteur",
+                status = "succeeded",
+                updatedAt = now - 60_000,
+                finishedAt = now - 60_000,
+                unread = true,
+            )
+        val runningChat =
+            Chat(
+                id = "451f26a2-b83b-5559-b07e-9a031e6de7cb",
+                title = "Travail en cours",
+                agentName = "Rédacteur",
+                status = "running",
+                updatedAt = now - 120_000,
+            )
+        val streamChats = listOf(unreadResult, runningChat)
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val path = request.path!!.substringBefore('?')
+                        val json = { body: String ->
+                            MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody(body)
+                        }
+                        return when {
+                            path == "/api/installations" -> json(beaconInstallationsFixture())
+                            path == "/api/account/session" -> json(beaconAccountFixture("fixture"))
+                            path == "/api/installations/fixture/api/agents" ->
+                                json(
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.ListAgentsOutput(listOf(main))
+                                    )
+                                )
+                            path == "/api/installations/fixture/api/chats/stream" ->
+                                stream(LiveState(chats = streamChats))
+                            path.startsWith("/api/installations/fixture/api/chats/") &&
+                                path.endsWith("/stream") ->
+                                stream(
+                                    LiveState(
+                                        chat =
+                                            streamChats.first {
+                                                path.endsWith("/chats/${it.id}/stream")
+                                            }
+                                    )
+                                )
+                            path == "/api/installations/fixture/api/reads" ->
+                                json("{\"read\":1,\"readAt\":1}")
+                            path == "/api/installations/fixture/api/overview" ||
+                                path.endsWith("/models") ||
+                                path == "/api/installations/fixture/api/accounts" -> json("{}")
+                            else ->
+                                json(
+                                    when {
+                                        path.endsWith("/api/usable-agents") ->
+                                            wireJson.encodeToString(
+                                                build.cairn.contracts.UsableAgentsOutput(
+                                                    listOf(MAIN_AGENT_ID)
+                                                )
+                                            )
+                                        path.endsWith("/api/projects") -> """{"projects":[]}"""
+                                        path.endsWith("/api/agents") -> """{"agents":[]}"""
+                                        path.endsWith("/api/tasks") -> """{"tasks":[]}"""
+                                        path.endsWith("/api/mcps") -> """{"mcps":[]}"""
+                                        else -> "[]"
+                                    }
+                                )
+                        }
+                    }
+                }
+            val origin = server.url("/").toString()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
+            compose.setContent {
+                LaunchedEffect(Unit) {
+                    vm.state.first { it.ready }
+                    vm.connect(origin)
+                }
+                CairnTheme("light") { CairnApp(vm = vm) }
+            }
+            try {
+                compose.waitUntil(20000) {
+                    compose
+                        .onAllNodesWithTag("fil-section-unread")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                // Mark the unread result read locally; the mock stream never re-emits unread=false.
+                compose
+                    .onNodeWithContentDescription("Marquer comme lu : Résultat terminé")
+                    .performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithTag("fil-section-unread").fetchSemanticsNodes().isEmpty()
+                }
+                // Open the running conversation; the locally read result must sit AFTER it (in
+                // Récent),
+                // so swiping left reveals the read result rather than swiping right.
+                compose.onNodeWithText("Travail en cours").performClick()
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(hasTestTag("chat-page:${runningChat.id}") and isSelected())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithTag("conversation-pager").performTouchInput { swipeLeft() }
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(hasTestTag("chat-page:${unreadResult.id}") and isSelected())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+            } finally {
+                vm.api.closeStreams()
+            }
+        }
+    }
+
+    @Test
+    fun `member tapping an account-blocked Fil row opens the conversation instead of Connections`() {
+        val blockedChat =
+            Chat(
+                id = "a2b21257-b699-5665-82a6-6ee68c85fe62",
+                title = "Attente Claude membre",
+                agentName = "Rédacteur",
+                status = "queued",
+                accountRequired = "claude",
+                accountWaitReason =
+                    "Connect a Claude Code account in Connections before running this agent.",
+                updatedAt = now - 60_000,
+            )
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val path = request.path!!.substringBefore('?')
+                        val json = { body: String ->
+                            MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody(body)
+                        }
+                        return when {
+                            path == "/api/installations" ->
+                                json(
+                                    beaconInstallationsFixture()
+                                        .replace("\"role\":\"owner\"", "\"role\":\"member\"")
+                                )
+                            path == "/api/account/session" ->
+                                json(
+                                    beaconAccountFixture("fixture")
+                                        .replace("\"role\":\"owner\"", "\"role\":\"member\"")
+                                )
+                            path == "/api/installations/fixture/api/agents" ->
+                                json(
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.ListAgentsOutput(listOf(main))
+                                    )
+                                )
+                            path == "/api/installations/fixture/api/chats/stream" ->
+                                stream(LiveState(chats = listOf(blockedChat)))
+                            path ==
+                                "/api/installations/fixture/api/chats/${blockedChat.id}/stream" ->
+                                stream(LiveState(chat = blockedChat))
+                            path == "/api/installations/fixture/api/overview" ||
+                                path.endsWith("/models") ||
+                                path == "/api/installations/fixture/api/accounts" -> json("{}")
+                            else ->
+                                json(
+                                    when {
+                                        path.endsWith("/api/usable-agents") ->
+                                            wireJson.encodeToString(
+                                                build.cairn.contracts.UsableAgentsOutput(
+                                                    listOf(MAIN_AGENT_ID)
+                                                )
+                                            )
+                                        path.endsWith("/api/projects") -> """{"projects":[]}"""
+                                        path.endsWith("/api/agents") -> """{"agents":[]}"""
+                                        path.endsWith("/api/tasks") -> """{"tasks":[]}"""
+                                        path.endsWith("/api/mcps") -> """{"mcps":[]}"""
+                                        else -> "[]"
+                                    }
+                                )
+                        }
+                    }
+                }
+            val origin = server.url("/").toString()
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            val vm = CairnViewModel(app, MemoryVault(), beaconOrigin = "")
+            compose.setContent {
+                LaunchedEffect(Unit) {
+                    vm.state.first { it.ready }
+                    vm.connect(origin)
+                }
+                CairnTheme("light") { CairnApp(vm = vm) }
+            }
+            try {
+                compose.waitUntil(20000) {
+                    compose
+                        .onAllNodesWithText("Attente Claude membre")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithText("Attente Claude membre").performClick()
+                compose.waitUntil(15000) {
+                    compose
+                        .onAllNodes(hasTestTag("chat-page:${blockedChat.id}") and isSelected())
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose
+                    .onNodeWithText("Demandez au propriétaire de reconnecter le compte.")
+                    .assertDoesNotExist()
+            } finally {
                 vm.api.closeStreams()
             }
         }

@@ -1,10 +1,12 @@
 import { writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { renderedTextContrast } from '../fixtures/text-contrast'
 import { codexSignInMode, limits, seedCodexAccount } from './accounts'
 import {
   signIn as authenticateWorkspace,
   expect,
   expectSingleScroll,
+  isolatedWorkspaceTest,
   test,
   useRelayForHttpMocks,
   workspacePath,
@@ -15,6 +17,24 @@ async function signIn(page: import('@playwright/test').Page) {
   await page.goto(workspacePath('/connections'))
   await authenticateWorkspace(page)
 }
+
+isolatedWorkspaceTest('paused account quota-window labels meet AA contrast in both themes', async ({ page, workspace }) => {
+  await seedCodexAccount(workspace, 'Travel', limits(20, 50), { enabled: false })
+  await workspace.api('/api/accounts/refresh', 'POST')
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await signIn(page)
+
+  const paused = page.getByRole('region', { name: 'Codex accounts' }).getByRole('button', { name: /^Travel,/ })
+  await expect(paused).toContainText('Paused')
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    for (const window of ['5 h', 'Week']) {
+      const label = paused.getByText(window, { exact: true })
+      await expect(label).toBeVisible()
+      await expect.poll(() => renderedTextContrast(label), { message: `${window} quota in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+    }
+  }
+})
 
 test('both coding agents share one account list, detail panel and sign-in', async ({ page, workspace }, testInfo) => {
   test.setTimeout(120000)
@@ -64,6 +84,7 @@ test('both coding agents share one account list, detail panel and sign-in', asyn
   await expect(codex.getByRole('button', { name: /^Work,/ }).locator('.avatar-orbit')).toBeVisible()
   await expect(codex.getByRole('button', { name: /^Almost empty,/ })).toContainText('Low')
   await expect(codex.getByRole('button', { name: /^Travel,/ })).toContainText('Paused')
+
   await expect(codex.getByRole('progressbar', { name: 'Work Weekly remaining' })).toHaveAttribute('aria-valuenow', '82')
   for (const theme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme: theme })
@@ -72,6 +93,15 @@ test('both coding agents share one account list, detail panel and sign-in', asyn
       await expectSingleScroll(page)
       await page.screenshot({ path: testInfo.outputPath(`connections-${theme}-${width}.png`), fullPage: true, animations: 'disabled' })
     }
+  }
+
+  // Narrow desktop widths beside the sidebar switch account rows to their compact layout so names stay legible.
+  await page.setViewportSize({ width: 768, height: 900 })
+  await expectSingleScroll(page)
+  for (const accountName of ['Work', 'Personal']) {
+    const label = codex.getByRole('button', { name: new RegExp(`^${accountName},`) }).getByText(accountName, { exact: true })
+    await expect(label).toBeVisible()
+    expect((await label.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(30)
   }
 
   await workspace.api(`/api/runs/${run.id}/cancel`, 'POST')
