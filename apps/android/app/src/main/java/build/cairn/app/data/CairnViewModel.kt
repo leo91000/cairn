@@ -143,6 +143,13 @@ internal constructor(
     val files = Files(application)
     val chatDrafts = mutableMapOf<String, ChatDraft>()
 
+    /**
+     * The first message of a conversation this device just created, handed to its screen so the
+     * conversation opens on it rather than on a loading outline, even when the screen is composed
+     * again while it opens.
+     */
+    val firstMessages = mutableMapOf<String, FirstMessage>()
+
     private fun clearDrafts() {
         chatDrafts.values.forEach { files.discard(it.attachments) }
         chatDrafts.clear()
@@ -1134,3 +1141,6 @@ data class ChatDraft(
     val plan: Boolean = false,
     val speed: String = "",
 )
+
+/** A conversation's first message, sent from this device when it opened the conversation. */
+data class FirstMessage(val message: ChatMessage, val openedAt: Long)

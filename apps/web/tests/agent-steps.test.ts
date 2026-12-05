@@ -54,6 +54,11 @@ describe('agent steps', () => {
     expect(actionSentence([])).toBe('Followed the run')
   })
 
+  it('tells browsing files apart from searching them', () => {
+    expect(actionSentence(artifacts([command('rg --files src/components', 0)]))).toBe('Browsed files')
+    expect(actionSentence(artifacts([command('ls src', 0), command('rg --files src', 0), command('rg -n cart src', 0)]))).toBe('Browsed files 2 times, searched once')
+  })
+
   it('folds consecutive reads and keeps failures and running steps apart', () => {
     const steps = agentSteps(artifacts([command('sed -n 1,80p src/cart.ts', 0), command('cat src/cart.test.ts', 0), edit('src/cart.ts'), command('pnpm test', 1), command('cat README.md', null, 'item.started')]))
     expect(steps.map(({

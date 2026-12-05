@@ -60,7 +60,10 @@ export function actionSentence(artifacts: ActivityArtifact[]): string {
   const reads = artifacts.filter(item => item.kind === 'read').reduce((total, item) => total + Math.max(1, item.files.length), 0)
   if (reads)
     parts.push(count(reads, 'read 1 file', 'read # files'))
-  const searches = artifacts.filter(item => item.kind === 'search' || item.kind === 'browse').length
+  const browses = artifacts.filter(item => item.kind === 'browse').length
+  if (browses)
+    parts.push(count(browses, 'browsed files', 'browsed files # times'))
+  const searches = artifacts.filter(item => item.kind === 'search').length
   if (searches)
     parts.push(count(searches, 'searched once', 'searched # times'))
   const edits = artifacts.filter(item => item.kind === 'files').reduce((total, item) => total + Math.max(1, item.files.length), 0)
