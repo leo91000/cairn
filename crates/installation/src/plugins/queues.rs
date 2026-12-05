@@ -208,6 +208,14 @@ impl Db<'_> {
         Ok(())
     }
 
+    pub(super) fn retry_plugin_event(&self, value: &Event) -> Result<()> {
+        self.0.execute(
+            "UPDATE plugin_events SET revision=?2, attempts=?3, next_attempt_at=?4 WHERE id=?1 AND instance_id=?5",
+            params![value.id, value.revision, value.attempts, value.next_attempt_at, value.instance_id],
+        )?;
+        Ok(())
+    }
+
     pub fn remove_plugin_event(&self, id: &str) -> Result<()> {
         self.0
             .execute("DELETE FROM plugin_events WHERE id=?1", [id])?;

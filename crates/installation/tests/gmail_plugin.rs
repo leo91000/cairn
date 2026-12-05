@@ -1938,3 +1938,63 @@ async fn turning_rules_off_on_a_disabled_mailbox_clears_its_cursor() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_stale_mail_worker_cannot_remove_current_revision_readiness_or_timers() {
+    let f = fixture().await;
+    let previous = connect(&f, "alice").await;
+    let package = registry::active(&f.s, "gmail").await.unwrap();
+    let worker = PathBuf::from(env!("CARGO_BIN_EXE_cairn"));
+    let mut session =
+        f.s.plugins
+            .host
+            .start(&worker, &package.manifest, &package.source)
+            .await
+            .unwrap();
+    cairn_installation::plugins::runtime::begin(&f.s, &previous, &mut session)
+        .await
+        .unwrap();
+
+    let mut current = previous.clone();
+    current.revision = uuid::Uuid::new_v4().to_string();
+    current.settings["watchMail"] = json!(true);
+    let current_snapshot = current.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.save_plugin_instance(&current_snapshot)?;
+            db.save_plugin_timer(&cairn_installation::plugins::state::Timer {
+                id: uuid::Uuid::new_v4().to_string(),
+                instance_id: current_snapshot.id.clone(),
+                revision: current_snapshot.revision.clone(),
+                name: "renew-watch".into(),
+                payload: json!({"generation":2}),
+                at: 0,
+            })
+        })
+        .await
+        .unwrap();
+    common::provider_event(
+        &f.s.store,
+        &current,
+        "provider-ready",
+        json!({"sourceId":current.id,"configurationDigest":"current"}),
+    )
+    .await;
+
+    let stale = cairn_installation::plugins::runtime::pump(&f.s, &previous, &mut session)
+        .await
+        .unwrap_err();
+    assert_eq!(stale.status, 409);
+    let events =
+        f.s.store
+            .plugin_events(&current.id, i64::MAX)
+            .await
+            .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].name, "provider-ready");
+    assert_eq!(events[0].revision, current.revision);
+    let timers = common::plugin_timers(&f.s.store).await.unwrap();
+    assert_eq!(timers.len(), 1);
+    assert_eq!(timers[0]["revision"], current.revision);
+    session.stop().await;
+}

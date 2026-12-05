@@ -228,7 +228,14 @@ pub async fn begin(s: &Service, connection: &Connection, session: &mut Session) 
 /// worker must be replaced; individual handler failures are retried with backoff.
 pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -> Result<()> {
     release_timers(s, connection).await?;
-    let events = s.store.plugin_events(&connection.id, now()).await?;
+    let expected = connection.clone();
+    let events = s
+        .store
+        .read(move |db| {
+            connections::check_revision(db, &expected)?;
+            db.plugin_events(&expected.id, now())
+        })
+        .await?;
     for mut event in events {
         let provider_event = matches!(event.name.as_str(), "provider-ready" | "provider-webhook");
         if event.revision != connection.revision {
@@ -236,8 +243,10 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
                 || !super::provider_webhooks::still_configured(s, connection, &event.payload)
                     .await?
             {
+                let expected = connection.clone();
                 s.store
                     .transaction(move |db| {
+                        connections::check_revision(db, &expected)?;
                         if provider_event {
                             super::provider_webhooks::release_receipt(db, &event.payload)?;
                         }
@@ -268,7 +277,7 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
         )
         .await;
         match result {
-            Ok(_) => remove_event(s, &event.id).await?,
+            Ok(_) => remove_event(s, connection, &event.id).await?,
             Err(_) => {
                 let webhook = provider_event;
                 let gmail_watch_timer = name == "timer"
@@ -282,8 +291,10 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
                 if (webhook && now() - event.created_at > 86_400_000)
                     || (!webhook && !gmail_watch_timer && event.attempts + 1 >= ATTEMPTS)
                 {
+                    let expected = connection.clone();
                     s.store
                         .transaction(move |db| {
+                            connections::check_revision(db, &expected)?;
                             if webhook {
                                 super::provider_webhooks::release_receipt(db, &event.payload)?;
                             }
@@ -302,8 +313,12 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
                         5_000 * i64::from(event.attempts)
                     };
                     event.next_attempt_at = now() + delay;
+                    let expected = connection.clone();
                     s.store
-                        .transaction(move |db| db.save_plugin_event(&event))
+                        .transaction(move |db| {
+                            connections::check_revision(db, &expected)?;
+                            db.retry_plugin_event(&event)
+                        })
                         .await?;
                 }
             }
@@ -492,10 +507,13 @@ async fn dispatch(
         .await
 }
 
-async fn remove_event(s: &Service, id: &str) -> Result<()> {
-    let id = id.to_owned();
+async fn remove_event(s: &Service, connection: &Connection, id: &str) -> Result<()> {
+    let (connection, id) = (connection.clone(), id.to_owned());
     s.store
-        .transaction(move |db| db.remove_plugin_event(&id))
+        .transaction(move |db| {
+            connections::check_revision(db, &connection)?;
+            db.remove_plugin_event(&id)
+        })
         .await
 }
 
@@ -514,6 +532,7 @@ async fn release_timers(s: &Service, connection: &Connection) -> Result<()> {
     let connection = connection.clone();
     s.store
         .transaction(move |db| {
+            connections::check_revision(db, &connection)?;
             for timer in db.plugin_timers(&connection.id, now())? {
                 db.remove_plugin_timer(&timer.id)?;
                 if timer.revision == connection.revision {

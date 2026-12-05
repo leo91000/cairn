@@ -314,9 +314,11 @@ pub(super) async fn receive(
             }
             _ => return Err(absent()),
         };
+        let expires_at = i64::try_from(cairn_protocol::direct::unix_time()).map_err(|_| unavailable())?
+            .saturating_mul(1_000).saturating_add(86_400_000);
         let deliveries = events.into_iter().map(|event| {
             let id = if matches!(event, Event::GithubHint { .. }) { format!("{id}:ci") } else { id.clone() };
-            Delivery { source_id: connection.clone(), connection_id: source.connection_id.clone(), id, configuration_digest: configuration_digest.clone(), event }
+            Delivery { source_id: connection.clone(), connection_id: source.connection_id.clone(), id, configuration_digest: configuration_digest.clone(), expires_at, event }
         });
         let all_saved = accept(&service, &installation, &connection, &configuration_digest, &scope, deliveries).await?;
         if let Some(ready) = service.relay.webhook_ready(&installation) {

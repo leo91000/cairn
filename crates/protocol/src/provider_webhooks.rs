@@ -40,6 +40,7 @@ pub struct Delivery {
     pub connection_id: String,
     pub id: String,
     pub configuration_digest: String,
+    pub expires_at: i64,
     #[serde(flatten)]
     pub event: Event,
 }

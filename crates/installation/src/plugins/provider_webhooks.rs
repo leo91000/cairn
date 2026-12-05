@@ -322,10 +322,11 @@ pub(super) async fn dashboard(
         children.push(json!({"type":"list","empty":"Select repositories for rules in the connection settings.","items":repositories(connection).into_iter().map(|name| {
             let source_id = github_source_id(&connection.id, &name);
             let active = configured.iter().find(|source| source.source_id == source_id).is_some_and(|source| verified(source, &name));
-            let (label, tone) = if active { ("Signed delivery received", "success") }
+            let (label, tone) = if !connection.enabled { ("Paused", "neutral") }
+                else if active { ("Signed delivery received", "success") }
                 else if state[&source_id]["invalid"] == true { ("Invalid source configuration", "danger") }
                 else { ("Awaiting signed delivery", "warning") };
-            let actions = if owner_browser { json!([{"type":"button","action":"show-webhook-secret","label":"Webhook URL and secret","payload":{"repository":name}}]) } else { json!([]) };
+            let actions = if owner_browser && connection.enabled { json!([{"type":"button","action":"show-webhook-secret","label":"Webhook URL and secret","payload":{"repository":name}}]) } else { json!([]) };
             json!({"title":name,"badge":{"label":label,"tone":tone},"actions":actions})
         }).collect::<Vec<_>>()}));
     } else {
@@ -365,6 +366,11 @@ pub(super) async fn action(
 ) -> Result<Option<Value>> {
     match (connection.plugin_id.as_str(), action) {
         ("github", "show-webhook-secret") if owner_browser => {
+            if !connection.enabled {
+                return Err(Error::conflict(
+                    "Resume this connection before setting up its webhook.",
+                ));
+            }
             let repository = payload["repository"]
                 .as_str()
                 .filter(|name| repositories(connection).iter().any(|repo| repo == name))
@@ -444,6 +450,9 @@ pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
         ));
     }
     let delivery: Delivery = serde_json::from_value(input.body.clone())?;
+    if delivery.expires_at <= now() {
+        return Ok(Value::Null);
+    }
     let Some(connection) = s.store.plugin_instance(&delivery.connection_id).await? else {
         return Ok(Value::Null);
     };
@@ -459,6 +468,9 @@ pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
     }
     let receipt = receipt_key(&delivery.source_id, &delivery.id);
     let changed = s.store.transaction(move |db| {
+        if delivery.expires_at <= now() {
+            return Ok(false);
+        }
         if !db.plugin_instance(&connection.id)?.is_some_and(|latest| latest.revision == connection.revision) {
             return Err(Error::unavailable("Webhook source changed during admission. Retry against the current configuration."));
         }

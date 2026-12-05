@@ -53,6 +53,19 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
             Vec::new(),
         )
     };
+    let mut paused = connection.clone();
+    paused.enabled = false;
+    relay
+        .installation
+        .store
+        .transaction(move |db| db.save_plugin_instance(&paused))
+        .await
+        .unwrap();
+    let unavailable = action(&connection.id, "show-webhook-secret", "octo/app")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status(), StatusCode::CONFLICT);
     let saved = connection.clone();
     relay
         .installation

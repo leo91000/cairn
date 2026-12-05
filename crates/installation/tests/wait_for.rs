@@ -393,13 +393,28 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
     assert!(waiting["nextCheckAt"].as_i64().is_some_and(|at| at > now()));
     assert!(waiting["observation"].is_null());
     let router = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let request = |name: &str, id: &str, payload: Value| {
+    let request = |name: &str, id: &str, payload: Value, expires_at: i64| {
         Request::post(DELIVERY_PATH).header("host", "localhost").header("content-type", "application/json")
             .extension(ConnectInfo("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()))
             .extension(InstallationIdentity::trusted(InstallationRole::Owner, ""))
             .body(Body::from(json!({"provider":"github_hint","sourceId":source.source_id,"connectionId":f.instance,
-                "configurationDigest":fingerprint,"id":id,"name":name,"repository":repo,"payload":payload}).to_string())).unwrap()
+                "configurationDigest":fingerprint,"expiresAt":expires_at,"id":id,"name":name,"repository":repo,"payload":payload}).to_string())).unwrap()
     };
+    let expired = request(
+        "workflow_run",
+        "github:expired",
+        json!({"workflow_run":{"id":42,"head_sha":SHA}}),
+        now() - 1,
+    );
+    assert_eq!(
+        router.clone().oneshot(expired).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["nextCheckAt"],
+        waiting["nextCheckAt"]
+    );
+    let expires_at = now() + 600_000;
     let instance = f.instance.clone();
     let revision =
         f.s.store
@@ -433,7 +448,8 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
             .oneshot(request(
                 "check_suite",
                 "github:checks",
-                json!({"check_suite":{"head_sha":SHA}})
+                json!({"check_suite":{"head_sha":SHA}}),
+                expires_at
             ))
             .await
             .unwrap()
@@ -444,6 +460,7 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
         "workflow_run",
         "github:fixture",
         json!({"workflow_run":{"id":42,"head_sha":SHA,"conclusion":"success"}}),
+        expires_at,
     );
     assert_eq!(
         router.clone().oneshot(workflow).await.unwrap().status(),
@@ -471,6 +488,7 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
         "workflow_run",
         "github:in-flight",
         json!({"workflow_run":{"id":42,"head_sha":SHA}}),
+        expires_at,
     );
     assert_eq!(
         router.clone().oneshot(later).await.unwrap().status(),
@@ -504,6 +522,7 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
         "workflow_run",
         "github:in-flight-terminal",
         json!({"workflow_run":{"id":42,"head_sha":SHA,"conclusion":"success"}}),
+        expires_at,
     );
     assert_eq!(
         router.oneshot(later).await.unwrap().status(),
