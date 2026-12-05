@@ -327,3 +327,72 @@ fn repository_ignore_rules_check_exact_paths_even_for_a_large_selection() {
         23,
     );
 }
+
+#[test]
+fn rejects_an_extra_that_becomes_ignored_during_capture() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("parent");
+    seed(&parent, "sha1");
+    fs::write(parent.join("extra"), "initially eligible").unwrap();
+    let harness = r#"
+import runpy
+import sys
+
+script, project, archive = sys.argv[1:]
+module = runpy.run_path(script)
+copy = module["Snapshot"].file
+def change_ignore_rule(snapshot, root, path):
+    if path == b".gitignore":
+        with open(".gitignore", "a", encoding="utf-8") as file:
+            file.write("extra\n")
+    return copy(snapshot, root, path)
+module["Snapshot"].file = change_ignore_rule
+sys.argv[:] = [script, project, archive, "ZXh0cmE="]
+try:
+    module["main"]()
+except module["Refused"] as error:
+    raise SystemExit(error.args[0])
+"#;
+    let result = Command::new("python3")
+        .args(["-I", "-c", harness])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/delegation/capture_project.py"))
+        .arg(&parent)
+        .arg(directory.path().join("changed-ignore"))
+        .status()
+        .unwrap();
+    assert_eq!(result.code(), Some(24));
+}
+
+#[test]
+fn distinguishes_git_listing_size_from_encoded_capture_size() {
+    use std::process::Stdio;
+
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("parent");
+    seed(&parent, "sha1");
+    let blob = git(&parent, &["rev-parse", "HEAD:edit"]);
+    let mut indexing = Command::new("git")
+        .current_dir(&parent)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["update-index", "-z", "--index-info"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = indexing.stdin.take().unwrap();
+    let part = "a".repeat(249);
+    for index in 0..4200 {
+        write!(
+            input,
+            "100644 {blob}\t{part}/{part}/{part}/{part}/{index}\0"
+        )
+        .unwrap();
+    }
+    drop(input);
+    assert!(indexing.wait().unwrap().success());
+
+    let archive = directory.path().join("metadata-limit");
+    assert_eq!(capture(&parent, &archive, &[]), 28);
+    assert!(!archive.exists());
+}

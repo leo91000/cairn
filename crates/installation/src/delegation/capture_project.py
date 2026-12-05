@@ -13,6 +13,7 @@ import zipfile
 
 MAX_BYTES = 128 * 1024 * 1024
 MAX_FILES = 20_000
+MAX_GIT_OUTPUT = 4 * 1024 * 1024
 BLOCK = 65536
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW
 GIT_ENV = {
@@ -50,10 +51,10 @@ def git(args):
         git_args(args), env=GIT_ENV, stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ) as child:
-        result = child.stdout.read(4 * 1024 * 1024 + 1)
-        if len(result) > 4 * 1024 * 1024:
+        result = child.stdout.read(MAX_GIT_OUTPUT + 1)
+        if len(result) > MAX_GIT_OUTPUT:
             child.kill()
-            fail(21)
+            fail(28)
         if child.wait() != 0:
             fail(22)
         return result
@@ -188,6 +189,19 @@ def resolved_index(head):
     return git(["ls-files", "--stage", "-z"])
 
 
+def refuses_extras(paths):
+    # A leading ./ makes every filename literal to Git, including names
+    # beginning with colon. We only need the exit code, so stdout cannot
+    # fill its pipe while Git is still consuming the selection.
+    selected = b"".join(b"./" + path + b"\0" for path in sorted(paths))
+    ignored = subprocess.run(
+        git_args(["check-ignore", "--no-index", "-z", "--stdin"]),
+        env=GIT_ENV, input=selected, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, check=False,
+    )
+    return ignored.returncode != 1
+
+
 def capture(root, destination, selected):
     if git(["rev-parse", "--git-common-dir"]).strip() != b".git":
         fail(22)
@@ -216,18 +230,8 @@ def capture(root, destination, selected):
         relative(path)
         if not allowed(path) or path in paths:
             fail(23)
-    if extras:
-        # A leading ./ makes every filename literal to Git, including names
-        # beginning with colon. We only need the exit code, so stdout cannot
-        # fill its pipe while Git is still consuming the selection.
-        selected = b"".join(b"./" + path + b"\0" for path in sorted(extras))
-        ignored = subprocess.run(
-            git_args(["check-ignore", "--no-index", "-z", "--stdin"]),
-            env=GIT_ENV, input=selected, stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL, check=False,
-        )
-        if ignored.returncode != 1:
-            fail(23)
+    if extras and refuses_extras(extras):
+        fail(23)
     files = paths | extras
     if len(files) > MAX_FILES:
         fail(21)
@@ -260,11 +264,15 @@ def capture(root, destination, selected):
             observed = {path: snapshot.file(root, path) for path in sorted(files)}
             if any(observed[path] is None for path in extras):
                 fail(23)
-            if any(verify_file(root, path) != info for path, info in observed.items()):
-                fail(24)
             if git(["rev-parse", "--verify", "HEAD^{commit}"]).strip() != head:
                 fail(24)
             if resolved_index(head) != index:
+                fail(24)
+            # Ignore rules can change independently of the Git index. Verify
+            # them after collection and before comparing captured file metadata.
+            if extras and refuses_extras(extras):
+                fail(24)
+            if any(verify_file(root, path) != info for path, info in observed.items()):
                 fail(24)
         if output.tell() > MAX_BYTES:
             fail(21)

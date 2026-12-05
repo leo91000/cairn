@@ -194,8 +194,9 @@ checkouts with locally available objects and a resolved index. Shallow or sparse
 checkouts, linked worktrees, submodules and intent-to-add index entries
 (`git add -N`) are refused. The capture and its cleanup reserve two managed job
 slots in the parent. The capture accepts up to 64 extra paths, 20,000 files
-and 128 MiB of encoded data. Each path is at
-most 1,024 UTF-8 bytes. The local capture has a 50-second limit. An installation
+and 128 MiB of encoded data. Each path is at most 1,024 UTF-8 bytes, and Git
+index and diff listings are limited to 4 MiB each. The local capture has a
+50-second limit. An installation
 retains up to 128 snapshots and 2 GiB across delegated conversations.
 
 The capture selects repository files and Git objects. It excludes the parent

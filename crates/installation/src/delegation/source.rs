@@ -292,6 +292,9 @@ fn capture_digest(receipt: &Receipt) -> Result<&str> {
             "The project has intent-to-add index entries. Stage them or remove the intent and explicitly select those files.",
         )),
         Some(27) => Err(Error::conflict("The project capture was already closed.")),
+        Some(28) => Err(Error::too_large(
+            "A Git index or diff listing exceeds the 4 MiB capture limit.",
+        )),
         Some(124 | 137) => Err(Error::gateway_timeout(
             "Project capture exceeded 50 seconds.",
         )),
