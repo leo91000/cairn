@@ -39,7 +39,7 @@ pub(super) fn observation_ended(error: &Error) -> bool {
     )
 }
 
-fn observation_transport_failed(error: &Error) -> bool {
+pub(super) fn observation_transport_failed(error: &Error) -> bool {
     error.code.as_deref() == Some(OBSERVATION_TRANSPORT_INTERRUPTED)
 }
 

@@ -1467,6 +1467,11 @@ impl Execution<'_> {
                         if error.code.as_deref() == Some(OBSERVATION_HANDED_OFF) {
                             continue;
                         }
+                        if super::held::observation_transport_failed(&error)
+                            && self.held_observation_handed_off(&expected_execution, &error).await?
+                        {
+                            continue;
+                        }
                         return Err(error);
                     }
                 }
