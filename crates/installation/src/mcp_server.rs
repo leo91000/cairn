@@ -1190,9 +1190,11 @@ async fn proxy(
     if method == "tools/call" && !scope.allows(text(&params, "name")) {
         return Err(Error::forbidden("This tool is unavailable to this agent."));
     }
+    let mut connected = false;
     let result = async {
         let mut client =
             crate::mcp_client::Client::connect_server_live(s, &server, authority.clone()).await?;
+        connected = true;
         let unsupported = match method {
             "resources/list" | "resources/templates/list" => {
                 client.capabilities.get("resources").is_none()
@@ -1221,7 +1223,14 @@ async fn proxy(
             move |db| authorize.authorize(db)
         })
         .await?;
-    if let Err(error) = &result {
+    // Once the upstream session is open, a failed request is the request's outcome,
+    // not the connection's, unless the server withdrew access.
+    let connection_failed = result.as_ref().err().is_some_and(|error| {
+        !connected || error.is_unauthorized() || crate::mcp_client::upstream_access_denied(error)
+    });
+    if let Err(error) = &result
+        && connection_failed
+    {
         // Recheck the same gateway grant before publishing a failure after network work.
         s.mcps
             .record_discovery_live(s, server, Err(error.clone()), authorize)
