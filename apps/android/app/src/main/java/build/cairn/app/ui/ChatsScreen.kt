@@ -50,6 +50,8 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.withResumed
 import build.cairn.app.data.*
 import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatMessageInput
@@ -117,6 +119,7 @@ internal fun ChatPage(
     selected: Boolean = true,
     initialAgent: String = MAIN_AGENT_ID,
     initialProject: String = "",
+    composerFocusRequest: Int = 0,
     openChat: (String) -> Unit,
     openRun: (String) -> Unit,
     back: () -> Unit = {},
@@ -303,6 +306,9 @@ internal fun ChatPage(
 
     // A member the owner has not yet given any agent cannot start a conversation.
     val noAgent = id == null && state.usableAgents?.isEmpty() == true
+    val composerEnabled = !state.busy && !readOnly && !noAgent
+    val composerFocus = remember { FocusRequester() }
+    var focusedComposerRequest by rememberSaveable(id) { mutableIntStateOf(-1) }
     val timeline = remember(history, chats) { history.followingDelegations(chats) }
     // Approval uses the latest durable source, not the row chosen for reading.
     val implementable =
@@ -1940,9 +1946,30 @@ internal fun ChatPage(
                                                 selection = inserted.selection
                                             }
                                         }
+                                    val lifecycle = LocalLifecycleOwner.current.lifecycle
+                                    LaunchedEffect(
+                                        lifecycle,
+                                        composerEnabled,
+                                        composerFocusRequest,
+                                    ) {
+                                        if (
+                                            id == null &&
+                                                composerEnabled &&
+                                                focusedComposerRequest != composerFocusRequest
+                                        ) {
+                                            // Wait for the outgoing screen or dialog to release
+                                            // focus.
+                                            lifecycle.withResumed {
+                                                if (composerFocus.requestFocus()) {
+                                                    focusedComposerRequest = composerFocusRequest
+                                                }
+                                            }
+                                        }
+                                    }
                                     BasicTextField(
                                         composer,
                                         Modifier.fillMaxWidth()
+                                            .focusRequester(composerFocus)
                                             // Images pasted or inserted from the keyboard join the
                                             // attachments.
                                             .contentReceiver { content ->
@@ -1971,7 +1998,7 @@ internal fun ChatPage(
                                             SkillMentionHighlight(skillNames, skillMentionStyle()),
                                         lineLimits =
                                             TextFieldLineLimits.MultiLine(maxHeightInLines = 4),
-                                        enabled = !state.busy && !readOnly && !noAgent,
+                                        enabled = composerEnabled,
                                         decorator = { inner ->
                                             Box {
                                                 if (draft.isEmpty())

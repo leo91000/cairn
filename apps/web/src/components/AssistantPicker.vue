@@ -293,6 +293,8 @@ function close() {
   trigger.value?.focus({ preventScroll: true })
 }
 
+defineExpose({ close })
+
 // The trigger names the model and effort in use, so it needs a catalog checked this session.
 // Later refreshes wait for the menu to open.
 watch(provider, () => {
