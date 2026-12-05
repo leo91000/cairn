@@ -1,7 +1,7 @@
 """Runs as the parent workload inside its admitted environment."""
+import base64
 import contextlib
 import hashlib
-import json
 import os
 import re
 import stat
@@ -19,6 +19,11 @@ GIT_ENV = {
     "LC_ALL": "C",
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_COUNT": "2",
+    "GIT_CONFIG_KEY_0": "core.fsmonitor",
+    "GIT_CONFIG_VALUE_0": "false",
+    "GIT_CONFIG_KEY_1": "core.hooksPath",
+    "GIT_CONFIG_VALUE_1": "/dev/null",
     "GIT_OPTIONAL_LOCKS": "0",
     "GIT_NO_REPLACE_OBJECTS": "1",
     "GIT_NO_LAZY_FETCH": "1",
@@ -80,9 +85,11 @@ def allowed(path):
     private = {
         b".git", b".codex", b".claude", b".agents", b".config", b".ssh",
         b".gnupg", b".aws", b".cache", b".local", b"node_modules", b".git-credentials",
-        b".netrc", b".npmrc", b".pypirc", b".env",
+        b".netrc", b".npmrc", b".pypirc", b".env", b".gitconfig", b".opencode",
+        b".gemini", b".antigravity", b".kube", b".docker", b".gcloud", b".secrets",
+        b".password-store",
     }
-    return not any(part.lower() in private for part in parts)
+    return not any(part.lower() in private or part.lower().startswith(b".env.") for part in parts)
 
 
 def relative(path):
@@ -167,6 +174,19 @@ def verify_file(root, path):
         return None
 
 
+def resolved_index(head):
+    if any(record.startswith(b"S ") for record in entries(git(["ls-files", "-t", "-z"])[1])):
+        fail(22)
+    # A stage record has no intent-to-add bit. Git's two raw diff views differ
+    # when an index entry is an intent, even for an empty working file.
+    diff = ["diff", "--cached", "--raw", "--no-ext-diff", "--no-renames", "-z"]
+    visible = git([*diff, "--ita-visible-in-index", head.decode("ascii")])[1]
+    invisible = git([*diff, "--ita-invisible-in-index", head.decode("ascii")])[1]
+    if visible != invisible:
+        fail(26)
+    return git(["ls-files", "--stage", "-z"])[1]
+
+
 def capture(root, destination, selected):
     if git(["rev-parse", "--git-common-dir"])[1].strip() != b".git":
         fail(22)
@@ -175,9 +195,7 @@ def capture(root, destination, selected):
     head = git(["rev-parse", "--verify", "HEAD^{commit}"])[1].strip()
     if not re.fullmatch(rb"(?:[a-f0-9]{40}|[a-f0-9]{64})", head):
         fail(22)
-    if any(record.startswith(b"S ") for record in entries(git(["ls-files", "-t", "-z"])[1])):
-        fail(22)
-    index = git(["ls-files", "--stage", "-z"])[1]
+    index = resolved_index(head)
     paths = set()
     objects = {head}
     kept = []
@@ -192,7 +210,7 @@ def capture(root, destination, selected):
         paths.add(path)
         objects.add(digest)
         kept.append(record)
-    extras = {path.encode("utf-8") for path in selected}
+    extras = set(selected)
     for path in extras:
         relative(path)
         if not allowed(path) or path in paths:
@@ -236,7 +254,7 @@ def capture(root, destination, selected):
                 fail(24)
             if git(["rev-parse", "--verify", "HEAD^{commit}"])[1].strip() != head:
                 fail(24)
-            if git(["ls-files", "--stage", "-z"])[1] != index:
+            if resolved_index(head) != index:
                 fail(24)
         if output.tell() > MAX_BYTES:
             fail(21)
@@ -255,7 +273,8 @@ def main():
             os.fchdir(project)
             if not stat.S_ISDIR(os.stat(".git", follow_symlinks=False).st_mode):
                 fail(22)
-            capture(project, destination, json.loads(selection))
+            paths = base64.b64decode(selection, validate=True)
+            capture(project, destination, paths.split(b"\0") if paths else [])
     finally:
         os.close(root)
 

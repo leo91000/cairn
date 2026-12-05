@@ -31,11 +31,14 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn capture(source: &Path, output: &Path, includes: &[&str]) -> i32 {
-    Command::new("python3")
-        .args(["-I", "-c", include_str!("capture_project.py")])
-        .arg(source)
-        .arg(output)
-        .arg(serde_json::to_string(includes).unwrap())
+    let paths = includes
+        .iter()
+        .map(|path| (*path).to_owned())
+        .collect::<Vec<_>>();
+    let command =
+        super::source::capture_command(source.to_str().unwrap(), output.to_str().unwrap(), &paths);
+    Command::new("/bin/sh")
+        .args(["-c", &command])
         .output()
         .unwrap()
         .status
@@ -91,6 +94,10 @@ async fn copies_exact_unpushed_history_index_and_working_tree_in_both_object_for
         fs::write(parent.join("ignored"), "excluded").unwrap();
         fs::create_dir(parent.join(".codex")).unwrap();
         fs::write(parent.join(".codex/config.toml"), "synthetic config").unwrap();
+        fs::write(parent.join(".env.local"), "synthetic private state").unwrap();
+        fs::write(parent.join(".gitconfig"), "synthetic private config").unwrap();
+        git(&parent, &["add", ".env.local", ".gitconfig"]);
+
         symlink("local", parent.join("link")).unwrap();
 
         let archive = directory.path().join("capture");
@@ -133,6 +140,19 @@ async fn copies_exact_unpushed_history_index_and_working_tree_in_both_object_for
         for omitted in ["remove", "remove-staged", "other", "ignored", ".codex"] {
             assert!(!child.join(omitted).exists(), "{omitted}");
         }
+        for omitted in [".env.local", ".gitconfig"] {
+            assert!(!child.join(omitted).exists());
+            assert_eq!(git(&child, &["ls-files", "--", omitted]), "");
+        }
+        let private_blob = git(&parent, &["rev-parse", ":.env.local"]);
+        assert!(
+            !Command::new("git")
+                .current_dir(&child)
+                .args(["cat-file", "-e", &private_blob])
+                .status()
+                .unwrap()
+                .success()
+        );
         assert_eq!(git(&child, &["remote"]), "");
         assert_eq!(git(&child, &["for-each-ref"]), "");
         assert!(
@@ -197,4 +217,59 @@ async fn rejects_invalid_archive_before_creating_checkout() {
     assert!(restore(file, &target, vec![]).await.is_err());
     assert!(!target.exists());
     assert!(!directory.path().join("escape").exists());
+}
+
+#[test]
+fn rejects_intent_to_add_and_accepts_the_full_path_selection_envelope() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("parent");
+    seed(&parent, "sha1");
+    fs::write(parent.join("intent"), "left unstaged").unwrap();
+    git(&parent, &["add", "-N", "intent"]);
+    assert_eq!(capture(&parent, &directory.path().join("intent"), &[]), 26);
+
+    let quoted = "'".repeat(250);
+    let paths = (0..64)
+        .map(|i| format!("{quoted}/{quoted}/{quoted}/{quoted}/{i}.txt"))
+        .collect::<Vec<_>>();
+    validate_selection(&paths).unwrap();
+    assert!(
+        super::source::capture_command("/fixture/repo", "/tmp/file", &paths).len() < 128 * 1024
+    );
+    assert!(validate_selection(&[".ENV.local".into(), ".gemini/credentials".into()]).is_err());
+}
+
+#[tokio::test]
+async fn reconciles_a_rolled_back_publication_without_removing_inflight_files() {
+    use super::snapshot::Pending;
+    use crate::{error::Error, store::Store};
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    let directory = root.path().join("delegated-projects");
+    fs::create_dir(&directory).unwrap();
+    let seed = tempfile::NamedTempFile::new_in(&directory).unwrap();
+    let other_download = tempfile::NamedTempFile::new_in(&directory).unwrap();
+    let abandoned = crate::config::id();
+    let abandoned_id = abandoned.clone();
+    store
+        .transaction(move |db| {
+            Pending::new(seed, "project", "revision", &[])?.commit(db, &abandoned_id)?;
+            Err::<(), _>(Error::conflict("Test: rollback after file publication."))
+        })
+        .await
+        .unwrap_err();
+    assert!(directory.join(&abandoned).exists());
+
+    let seed = tempfile::NamedTempFile::new_in(&directory).unwrap();
+    let retained = crate::config::id();
+    let retained_id = retained.clone();
+    store
+        .transaction(move |db| {
+            Pending::new(seed, "project", "revision", &[])?.commit(db, &retained_id)
+        })
+        .await
+        .unwrap();
+    assert!(!directory.join(abandoned).exists());
+    assert!(directory.join(retained).exists());
+    assert!(other_download.path().exists());
 }

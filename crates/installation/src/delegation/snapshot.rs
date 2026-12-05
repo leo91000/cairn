@@ -57,7 +57,25 @@ impl Pending {
     }
 
     pub(super) fn commit(self, db: &Db<'_>, chat: &str) -> Result<()> {
+        let parent = self.file.path().parent().ok_or_else(invalid)?.to_owned();
         let existing = db.keys(PREFIX)?;
+        // A filesystem publication can precede a failed SQLite commit. Every
+        // subsequent writer can safely reconcile it after that transaction has
+        // settled. UUID names are installed snapshots, never in-flight downloads.
+        let retained = existing
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<HashSet<_>>();
+        for entry in fs::read_dir(&parent)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(name) = name.to_str()
+                && uuid(name).is_ok()
+                && !retained.contains(key(name).as_str())
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
         let bytes = existing
             .iter()
             .map(|(_, seed)| seed["bytes"].as_u64().unwrap_or(MAX_BYTES))
@@ -67,7 +85,6 @@ impl Pending {
                 "This installation has reached its retained project snapshot limit (128 snapshots or 2 GiB).",
             ));
         }
-        let parent = self.file.path().parent().ok_or_else(invalid)?.to_owned();
         self.file
             .persist_noclobber(parent.join(chat))
             .map_err(|error| Error::from(error.error))?;
@@ -132,25 +149,36 @@ pub(super) fn validate_selection(paths: &[String]) -> Result<()> {
 
 fn private_component(part: &str) -> bool {
     // Shared with the capture-side path filter in capture_project.py.
-    matches!(
-        part.to_ascii_lowercase().as_str(),
-        ".git"
-            | ".codex"
-            | ".claude"
-            | ".agents"
-            | ".config"
-            | ".ssh"
-            | ".gnupg"
-            | ".aws"
-            | ".cache"
-            | ".local"
-            | "node_modules"
-            | ".git-credentials"
-            | ".netrc"
-            | ".npmrc"
-            | ".pypirc"
-            | ".env"
-    )
+    let part = part.to_ascii_lowercase();
+    part.starts_with(".env.")
+        || matches!(
+            part.as_str(),
+            ".git"
+                | ".codex"
+                | ".claude"
+                | ".agents"
+                | ".config"
+                | ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".cache"
+                | ".local"
+                | "node_modules"
+                | ".git-credentials"
+                | ".netrc"
+                | ".npmrc"
+                | ".pypirc"
+                | ".env"
+                | ".gitconfig"
+                | ".opencode"
+                | ".gemini"
+                | ".antigravity"
+                | ".kube"
+                | ".docker"
+                | ".gcloud"
+                | ".secrets"
+                | ".password-store"
+        )
 }
 
 fn valid_path(path: &str) -> bool {

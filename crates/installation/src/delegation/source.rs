@@ -1,7 +1,7 @@
 //! Captures an opened project through the existing managed job and private file channels.
 use super::snapshot::{self, Pending};
 use crate::{
-    background_jobs::{Outcome, protocol::Event},
+    background_jobs::{Outcome, Receipt, protocol::Event},
     config::id,
     error::{Error, Result},
     project_workspaces,
@@ -10,6 +10,7 @@ use crate::{
     validation::{text, uuid},
     worker::held,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -107,12 +108,16 @@ impl Source {
         guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(Pending, tokio::sync::OwnedMutexGuard<()>)> {
         let path = format!("/tmp/cairn-delegation-{}.zip", id());
-        let script = quote(include_str!("capture_project.py"));
-        let project_path = quote(&self.path);
-        let selection = quote(&serde_json::to_string(extra)?);
-        let command = format!(
-            "/usr/bin/timeout --kill-after=2s 50s /usr/bin/python3 -I -c {script} {project_path} {path} {selection}"
-        );
+        let capture_call = json!(id());
+        let capture_args = json!({
+            "name": "Capture delegated project",
+            "command": capture_command(&self.path, &path, extra),
+        });
+        let cleanup_call = json!(id());
+        let cleanup_args = json!({
+            "name": "Remove delegated project capture",
+            "command": format!("/usr/bin/rm -f -- {path}"),
+        });
         // Cleanup is part of the same owned operation, even if the caller disconnects.
         // The parent execution still owns both jobs and can revoke them at any time.
         let (s, bearer, caller, source) =
@@ -123,9 +128,24 @@ impl Source {
                     "Project capture is busy. Retry when another project transfer completes.",
                 )
             })?;
+            held::reserve_job_pair(
+                &s,
+                &bearer,
+                &source.attempt,
+                [
+                    (&capture_call, &capture_args),
+                    (&cleanup_call, &cleanup_args),
+                ],
+            )
+            .await?;
             let result = async {
-                let job = start_job(&s, &bearer, "Capture delegated project", command).await?;
-                let captured = source.wait(&s, &caller, &job).await?;
+                let job = source
+                    .start_job(&s, &bearer, capture_call, &capture_args)
+                    .await?;
+                let receipt = source
+                    .wait(&s, &caller, &job, Duration::from_secs(60))
+                    .await?;
+                let captured = capture_digest(&receipt)?;
                 project_workspaces::authorize(&s, &bearer).await?;
                 let (file, received) = crate::artifacts::download_private(
                     &s,
@@ -135,7 +155,12 @@ impl Source {
                     &snapshot::directory(&s.config),
                     snapshot::MAX_BYTES,
                 )
-                .await?;
+                .await
+                .map_err(|mut error| {
+                    error.message =
+                        format!("Parent project snapshot transfer failed. {}", error.message);
+                    error
+                })?;
                 if captured != received {
                     return Err(Error::conflict(
                         "The project capture changed during transfer. Retry delegation.",
@@ -144,20 +169,36 @@ impl Source {
                 Ok(file)
             }
             .await;
-            if let Err(error) = start_job(
-                &s,
-                &bearer,
-                "Remove delegated project capture",
-                format!("/usr/bin/rm -f -- {path}"),
-            )
-            .await
-            {
-                tracing::debug!(
-                    status = error.status,
-                    "Snapshot temporary file will expire with the parent environment"
-                );
+            let cleanup = async {
+                let job = source
+                    .start_job(&s, &bearer, cleanup_call, &cleanup_args)
+                    .await?;
+                let receipt = source
+                    .wait(&s, &caller, &job, Duration::from_secs(10))
+                    .await?;
+                if receipt.exit_code != Some(0) || receipt.stopped || receipt.timed_out {
+                    return Err(Error::unavailable(
+                        "Could not remove the temporary parent project snapshot.",
+                    ));
+                }
+                Ok(())
             }
-            result.map(|download| (download, guard))
+            .await;
+            match (result, cleanup) {
+                (Ok(download), Ok(())) => Ok((download, guard)),
+                (Ok(_), Err(_)) => Err(Error::unavailable(
+                    "The execution node did not confirm project capture cleanup.",
+                )),
+                (Err(error), cleanup) => {
+                    if let Err(cleanup) = cleanup {
+                        tracing::debug!(
+                            status = cleanup.status,
+                            "Snapshot temporary file will expire with the parent environment"
+                        );
+                    }
+                    Err(error)
+                }
+            }
         })
         .await
         .map_err(Error::internal)??;
@@ -167,7 +208,31 @@ impl Source {
         ))
     }
 
-    async fn wait(&self, s: &Service, caller: &Value, job: &str) -> Result<String> {
+    async fn start_job(
+        &self,
+        s: &Service,
+        bearer: &str,
+        call: Value,
+        args: &Value,
+    ) -> Result<String> {
+        let job = held::CALL_ID
+            .scope(
+                call,
+                held::start_job_bound(s, bearer, args, Some(&self.attempt)),
+            )
+            .await?;
+        let job = text(&job, "jobId");
+        uuid(job)?;
+        Ok(job.to_owned())
+    }
+
+    async fn wait(
+        &self,
+        s: &Service,
+        caller: &Value,
+        job: &str,
+        timeout: Duration,
+    ) -> Result<Receipt> {
         let operation = async {
             loop {
                 match held::observe_job_status(s, caller, &self.attempt, job).await? {
@@ -180,63 +245,71 @@ impl Source {
                     Event::JobStatus {
                         outcome: Outcome::Finished { receipt },
                         ..
-                    } => {
-                        if receipt.stopped || receipt.timed_out {
-                            return Err(Error::conflict(
-                                "The parent environment stopped during project capture.",
-                            ));
-                        }
-                        return match receipt.exit_code {
-                            Some(0) if snapshot::digest(receipt.log_tail.trim(), 64) => {
-                                Ok(receipt.log_tail.trim().to_owned())
-                            }
-                            Some(0) => Err(Error::conflict(
-                                "The execution node returned no verified project capture.",
-                            )),
-                            Some(21) => Err(Error::too_large(
-                                "Project capture exceeds 128 MiB or 20,000 files.",
-                            )),
-                            Some(22) => Err(Error::bad(
-                                "Project capture requires a complete Git checkout with a resolved index, no sparse paths or submodules, and all required objects available locally.",
-                            )),
-                            Some(23) => Err(Error::bad(
-                                "Project capture encountered an unsupported path, link or untracked file. Select existing, non-ignored untracked files inside the project.",
-                            )),
-                            Some(24) => Err(Error::conflict(
-                                "The project changed during capture. Pause edits and retry.",
-                            )),
-                            Some(124 | 137) => Err(Error::gateway_timeout(
-                                "Project capture exceeded 50 seconds.",
-                            )),
-                            _ => Err(Error::bad(
-                                "Could not read the open project. Check file permissions and that Python 3 and Git are installed in the workspace.",
-                            )),
-                        };
-                    }
+                    } => return Ok(receipt),
                     _ => {
                         return Err(Error::unavailable(
-                            "The execution node could not confirm the project capture.",
+                            "The execution node could not confirm the project snapshot job.",
                         ));
                     }
                 }
             }
         };
-        tokio::time::timeout(Duration::from_secs(60), operation)
+        tokio::time::timeout(timeout, operation)
             .await
             .map_err(|_| {
-                Error::gateway_timeout("The execution node did not finish project capture in time.")
+                Error::gateway_timeout(
+                    "The execution node did not finish the project snapshot job in time.",
+                )
             })?
     }
 }
 
-async fn start_job(s: &Service, bearer: &str, name: &str, command: String) -> Result<String> {
-    let args = json!({ "name": name, "command": command });
-    let job = held::CALL_ID
-        .scope(json!(id()), held::start_job(s, bearer, &args))
-        .await?;
-    let job = text(&job, "jobId");
-    uuid(job)?;
-    Ok(job.to_owned())
+fn capture_digest(receipt: &Receipt) -> Result<&str> {
+    if receipt.stopped || receipt.timed_out {
+        return Err(Error::conflict(
+            "The parent environment stopped during project capture.",
+        ));
+    }
+    let digest = receipt.log_tail.trim();
+    match receipt.exit_code {
+        Some(0) if snapshot::digest(digest, 64) => Ok(digest),
+        Some(0) => Err(Error::conflict(
+            "The execution node returned no verified project capture.",
+        )),
+        Some(21) => Err(Error::too_large(
+            "Project capture exceeds 128 MiB or 20,000 files.",
+        )),
+        Some(22) => Err(Error::bad(
+            "Project capture requires a complete Git checkout with a resolved index, no sparse paths or submodules, and all required objects available locally.",
+        )),
+        Some(23) => Err(Error::bad(
+            "Project capture encountered an unsupported path, link or untracked file. Select existing, non-ignored untracked files inside the project.",
+        )),
+        Some(24) => Err(Error::conflict(
+            "The project changed during capture. Pause edits and retry.",
+        )),
+        Some(26) => Err(Error::bad(
+            "The project has intent-to-add index entries. Stage them or remove the intent and explicitly select those files.",
+        )),
+        Some(124 | 137) => Err(Error::gateway_timeout(
+            "Project capture exceeded 50 seconds.",
+        )),
+        _ => Err(Error::bad(
+            "Could not read the open project. Check file permissions and that Python 3 and Git are installed in the workspace.",
+        )),
+    }
+}
+
+pub(super) fn capture_command(project: &str, destination: &str, paths: &[String]) -> String {
+    // The paths contain no NUL. The delimiter and base64 keep shell expansion
+    // below the runner's command ceiling even when all paths contain quotes.
+    let selection = STANDARD.encode(paths.join("\0"));
+    let script = quote(include_str!("capture_project.py"));
+    let project = quote(project);
+    let destination = quote(destination);
+    format!(
+        "/usr/bin/timeout --kill-after=2s 50s /usr/bin/python3 -I -c {script} {project} {destination} '{selection}'"
+    )
 }
 
 fn quote(value: &str) -> String {

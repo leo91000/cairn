@@ -839,17 +839,21 @@ async fn record_job_control_failure(
     }
 }
 
-pub(crate) async fn start_job(
+fn job_request_id(bearer: &str, run: &serde_json::Value, call: &serde_json::Value) -> String {
+    crate::auth::digest(&format!(
+        "{}:{}:{}",
+        crate::mcps::grant_key(bearer),
+        crate::waits::execution_id(run),
+        call
+    ))
+}
+
+async fn job_attempt(
     s: &crate::service::Service,
-    bearer: &str,
-    args: &serde_json::Value,
-) -> crate::error::Result<serde_json::Value> {
-    use crate::{
-        background_jobs::protocol::{Event, Request},
-        error::Error,
-    };
-    let run = crate::project_workspaces::authorize(s, bearer).await?;
-    if crate::chats::planning(&run)
+    run: &serde_json::Value,
+    expected_attempt: Option<&str>,
+) -> Result<String> {
+    if crate::chats::planning(run)
         || crate::execution::Sandbox::is_read_only(
             &crate::service::policy(&run["snapshot"]["agent"])["sandbox"],
         )
@@ -858,9 +862,10 @@ pub(crate) async fn start_job(
             "Background jobs require a writable execution turn.",
         ));
     }
-    let checkpoint = RunCheckpoint::load(&s.store, text(&run, "id"))
+    let checkpoint = RunCheckpoint::load(&s.store, text(run, "id"))
         .await?
         .ok_or_else(|| Error::conflict("No active environment."))?;
+    require_attempt(&checkpoint, expected_attempt)?;
     let attempt = checkpoint
         .runner_id()
         .ok_or_else(|| Error::conflict("No active environment."))?;
@@ -878,6 +883,48 @@ pub(crate) async fn start_job(
             "This environment predates managed background jobs. Start a new environment to use start_job.",
         ));
     }
+    Ok(attempt.to_owned())
+}
+
+/// Reserve the capture and its cleanup together before either can start.
+pub(crate) async fn reserve_job_pair(
+    s: &crate::service::Service,
+    bearer: &str,
+    attempt: &str,
+    jobs: [(&serde_json::Value, &serde_json::Value); 2],
+) -> Result<()> {
+    let run = crate::project_workspaces::authorize(s, bearer).await?;
+    job_attempt(s, &run, Some(attempt)).await?;
+    let jobs = jobs
+        .into_iter()
+        .map(|(call, args)| {
+            (
+                job_request_id(bearer, &run, call),
+                crate::auth::digest(&args.to_string()),
+            )
+        })
+        .collect();
+    super::jobs::reserve_many(s, bearer, &run, attempt, jobs).await
+}
+
+pub(crate) async fn start_job(
+    s: &crate::service::Service,
+    bearer: &str,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    start_job_bound(s, bearer, args, None).await
+}
+
+pub(crate) async fn start_job_bound(
+    s: &crate::service::Service,
+    bearer: &str,
+    args: &serde_json::Value,
+    expected_attempt: Option<&str>,
+) -> Result<serde_json::Value> {
+    use crate::background_jobs::protocol::{Event, Request};
+
+    let run = crate::project_workspaces::authorize(s, bearer).await?;
+    let attempt = job_attempt(s, &run, expected_attempt).await?;
     let call = CALL_ID
         .try_with(Clone::clone)
         .map_err(|_| Error::bad("A JSON-RPC request identity is required."))?;
@@ -893,17 +940,12 @@ pub(crate) async fn start_job(
     if args.as_object().is_none_or(|object| object.len() != 2) {
         return Err(Error::bad("Provide only name and command."));
     }
-    let key = crate::auth::digest(&format!(
-        "{}:{}:{}",
-        crate::mcps::grant_key(bearer),
-        crate::waits::execution_id(&run),
-        call
-    ));
+    let key = job_request_id(bearer, &run, &call);
     super::jobs::reserve(
         s,
         bearer,
         &run,
-        attempt,
+        &attempt,
         &key,
         &crate::auth::digest(&args.to_string()),
     )
@@ -911,7 +953,7 @@ pub(crate) async fn start_job(
     let result = request_bound(
         s,
         &run,
-        Some(attempt),
+        Some(&attempt),
         &Request::StartJob {
             request_id: key.clone(),
             name: name.into(),
@@ -921,11 +963,11 @@ pub(crate) async fn start_job(
     .await?;
     match result {
         Event::JobStarted { job_id, .. } => {
-            super::jobs::track(s, &run, attempt, &key, &job_id).await?;
+            super::jobs::track(s, &run, &attempt, &key, &job_id).await?;
             Ok(serde_json::json!({ "jobId": job_id }))
         }
         Event::Refused { message, .. } => {
-            super::jobs::refused(s, &run, attempt, &key).await?;
+            super::jobs::refused(s, &run, &attempt, &key).await?;
             Err(Error::conflict(message))
         }
         _ => Err(Error::unavailable("Invalid job acknowledgement.")),

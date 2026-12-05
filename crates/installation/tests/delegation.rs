@@ -1215,6 +1215,7 @@ struct SnapshotRunner {
     >,
     captures: Arc<std::sync::atomic::AtomicUsize>,
     corrupt_export: Arc<std::sync::atomic::AtomicBool>,
+    failed_cleanup: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SnapshotRunner {
@@ -1243,11 +1244,20 @@ impl SnapshotRunner {
                     .await
                     .unwrap();
                 let job_id = id();
+                let exit_code = if name == "Remove delegated project capture"
+                    && runner
+                        .failed_cleanup
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    Some(1)
+                } else {
+                    output.status.code()
+                };
                 runner.jobs.lock().await.insert(
                     job_id.clone(),
                     Outcome::Finished {
                         receipt: Receipt {
-                            exit_code: output.status.code(),
+                            exit_code,
                             signal: None,
                             elapsed_ms: 0,
                             stopped: false,
@@ -1419,6 +1429,39 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
         403
     );
     assert_eq!(runner.captures.load(Ordering::SeqCst), 0);
+    let (parent, runner_attempt) = (turn.run.clone(), attempt.clone());
+    f.s.store.transaction(move |db| {
+        for index in 0..63 {
+            db.0.execute(
+                "INSERT INTO background_jobs(request_id,run_id,attempt_id,payload_hash) VALUES(?,?,?,'fixture')",
+                rusqlite::params![format!("snapshot-quota-{index}"), parent, runner_attempt],
+            )?;
+        }
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(
+        f.delegate(&turn, input(id())).await.unwrap_err().status,
+        429
+    );
+    assert_eq!(runner.captures.load(Ordering::SeqCst), 0);
+    let parent = turn.run.clone();
+    f.s.store
+        .transaction(move |db| {
+            let count = db.0.query_row(
+                "SELECT count(*) FROM background_jobs WHERE run_id=?",
+                [&parent],
+                |row| row.get::<_, i64>(0),
+            )?;
+            assert_eq!(
+                count, 63,
+                "compound admission leaves no partial reservation"
+            );
+            db.0.execute("DELETE FROM background_jobs WHERE run_id=?", [&parent])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
     runner.corrupt_export.store(true, Ordering::SeqCst);
     assert!(
         f.delegate(&turn, input(id()))
@@ -1434,6 +1477,15 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
         json!([])
     );
     runner.corrupt_export.store(false, Ordering::SeqCst);
+    runner.failed_cleanup.store(true, Ordering::SeqCst);
+    assert!(
+        f.delegate(&turn, input(id()))
+            .await
+            .unwrap_err()
+            .message
+            .contains("capture cleanup")
+    );
+    runner.failed_cleanup.store(false, Ordering::SeqCst);
 
     let request = input(id());
     let (a, b) = tokio::join!(
@@ -1442,7 +1494,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
     );
     let child = a.unwrap()["chatId"].clone();
     assert_eq!(b.unwrap()["chatId"], child);
-    assert_eq!(runner.captures.load(Ordering::SeqCst), 2);
+    assert_eq!(runner.captures.load(Ordering::SeqCst), 3);
     assert_eq!(f.s.store.artifacts(Some(&turn.run)).await.unwrap().len(), 0);
 
     let ordinary = f
@@ -1455,7 +1507,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
         )
         .await
         .unwrap();
-    assert_eq!(runner.captures.load(Ordering::SeqCst), 2);
+    assert_eq!(runner.captures.load(Ordering::SeqCst), 3);
 
     fs::write(live.join("work"), "more parent edits").unwrap();
     f.s.chat_tick(&HashSet::new()).await.unwrap();
