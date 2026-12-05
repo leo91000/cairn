@@ -848,7 +848,7 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
     f.s.vault
         .set(
             &format!("github-webhook-secret:{}", connection.id),
-            &json!({"octo/app":secret}),
+            &json!({"ownerAccessId":connection.owner_access_id,"secrets":{"octo/app":secret}}),
         )
         .await
         .unwrap();
@@ -860,6 +860,7 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
             .into_uuid()
             .to_string(),
         connection_id: connection.id.clone(),
+        owner_access_id: connection.owner_access_id.clone().unwrap(),
         provider: Provider::Github {
             secret: secret.into(),
             repository: "octo/app".into(),

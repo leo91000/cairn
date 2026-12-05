@@ -1013,11 +1013,17 @@ where
                 if current.plugin_id != connection.plugin_id {
                     return Err(Error::not_found("Plugin connection not found."));
                 }
-                if current.plugin_id == "gmail"
-                    && current.settings["watchMail"] == true
-                    && connection.settings["watchMail"] != true
-                {
-                    super::provider_webhooks::reset_gmail_watch(db, &connection.id)?;
+                if current.plugin_id == "gmail" && current.settings["watchMail"] == true {
+                    if previous_settings.is_some() {
+                        connection
+                            .owner_access_id
+                            .clone_from(&current.owner_access_id);
+                    }
+                    if connection.settings["watchMail"] != true
+                        || current.owner_access_id != connection.owner_access_id
+                    {
+                        super::provider_webhooks::reset_gmail_watch(db, &connection.id)?;
+                    }
                 }
             } else if updating {
                 return Err(Error::not_found("Plugin connection not found."));

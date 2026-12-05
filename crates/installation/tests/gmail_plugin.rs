@@ -1645,12 +1645,22 @@ async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
     *f.google.history.lock().unwrap() = json!({ "historyId": "18446744073709551610" });
     tick(&f, &account, &mut session).await;
 
+    let instance = account.id.clone();
+    let saved =
+        f.s.store
+            .read(move |db| db.plugin_storage(&instance, "history"))
+            .await
+            .unwrap()
+            .unwrap();
     let before = history_calls(&f).len();
     tick_timer(&f, &account, &mut session, "renew-watch").await;
     tick(&f, &account, &mut session).await;
     assert_eq!(
         &history_calls(&f)[before..],
-        ["maxResults=100&startHistoryId=18446744073709551610"],
+        [format!(
+            "maxResults=100&startHistoryId={}",
+            text(&saved, "historyId")
+        )],
         "successful watch renewal must catch up from the saved cursor without a push or daily timer"
     );
 

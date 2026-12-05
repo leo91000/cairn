@@ -173,6 +173,25 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
         StatusCode::NO_CONTENT
     );
     sqlx_core::query::query(
+        "UPDATE provider_webhook_deliveries SET accepted_at = now() - interval '23 hours 59 minutes 10 seconds'",
+    )
+    .execute(&relay.app.pool)
+    .await
+    .unwrap();
+    cairn_beacon::cleanup_provider_webhooks(&relay.app.pool)
+        .await
+        .unwrap();
+    let (still_pending,): (bool,) = query_as(
+        "SELECT EXISTS (SELECT 1 FROM provider_webhook_deliveries WHERE payload IS NOT NULL)",
+    )
+    .fetch_one(&relay.app.pool)
+    .await
+    .unwrap();
+    assert!(
+        still_pending,
+        "cleanup must leave a pending event deliverable during its last minute"
+    );
+    sqlx_core::query::query(
         "UPDATE provider_webhook_deliveries SET accepted_at = now() - interval '25 hours'",
     )
     .execute(&relay.app.pool)
@@ -412,6 +431,73 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
 }
 
 #[tokio::test]
+async fn a_reclaimed_installation_cannot_register_a_previous_owners_webhook() {
+    use cairn_protocol::provider_webhooks::{Provider, Source};
+
+    let app = Fixture::with_webhooks(cairn_beacon::OAuthProviders::default()).await;
+    let relay = RelayedInstallation::with_app(axum::Router::new(), String::new(), app).await;
+    let installation = relay.session["installations"][0]["id"].as_str().unwrap();
+    let previous_owner = relay.session["account"]["id"].as_str().unwrap();
+    let (_, account) = common::login(&relay.app, "new-webhook-owner@example.test").await;
+    let new_owner = account["account"]["id"].as_str().unwrap();
+    let token = "b".repeat(64);
+    // Model the row written by a completed device reclaim while the installation
+    // still has its previous owner's plugin settings and encrypted secrets.
+    sqlx_core::query::query(
+        "UPDATE installations SET owner_id = $1, token_digest = $2 WHERE id = $3",
+    )
+    .bind(new_owner)
+    .bind(cairn_installation::auth::hex_digest(&token))
+    .bind(installation)
+    .execute(&relay.app.pool)
+    .await
+    .unwrap();
+    let sync = format!(
+        "{}/api/relay/{installation}/provider-webhooks",
+        relay.app.url
+    );
+    let source_id = uuid::Uuid::new_v4().to_string();
+    let mut source = Source {
+        source_id: source_id.clone(),
+        connection_id: uuid::Uuid::new_v4().to_string(),
+        owner_access_id: format!("owner:{installation}:{previous_owner}"),
+        provider: Provider::Github {
+            secret: "s".repeat(43),
+            repository: "octo/app".into(),
+        },
+    };
+    let register = |source: &Source| {
+        relay
+            .app
+            .client
+            .put(&sync)
+            .bearer_auth(&token)
+            .json(&[source])
+    };
+    let response = register(&source).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response: Value = response.json().await.unwrap();
+    assert_eq!(response[&source_id]["invalid"], true);
+    let (registered,): (i64,) =
+        query_as("SELECT count(*) FROM provider_webhook_sources WHERE installation_id = $1")
+            .bind(installation)
+            .fetch_one(&relay.app.pool)
+            .await
+            .unwrap();
+    assert_eq!(registered, 0);
+    source.owner_access_id = format!("owner:{installation}:{new_owner}");
+    source.provider = Provider::Github {
+        secret: "n".repeat(43),
+        repository: "octo/app".into(),
+    };
+    let response = register(&source).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let response: Value = response.json().await.unwrap();
+    assert_eq!(response[&source_id]["invalid"], false);
+    relay.close().await;
+}
+
+#[tokio::test]
 async fn pubsub_binds_the_google_identity_audience_subscription_and_mailbox() {
     use axum::{Json, Router, routing::get};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -448,8 +534,19 @@ async fn pubsub_binds_the_google_identity_audience_subscription_and_mailbox() {
     use_plugin_worker(&relay);
     let subscription = "projects/fixture/subscriptions/mail";
     let account = "push@fixture.iam.gserviceaccount.com";
+    let (_, installation) =
+        cairn_installation::relay::beacon_address(&relay.installation.config.data_dir)
+            .await
+            .unwrap()
+            .unwrap();
+    let (owner,): (String,) = query_as("SELECT owner_id FROM installations WHERE id = $1")
+        .bind(&installation)
+        .fetch_one(&relay.app.pool)
+        .await
+        .unwrap();
     let connection = Connection {
         enabled: true,
+        owner_access_id: Some(format!("owner:{installation}:{owner}")),
         name: "Webhook fixture".into(),
         revision: uuid::Uuid::new_v4().to_string(),
         ..Connection::draft(
@@ -493,15 +590,13 @@ async fn pubsub_binds_the_google_identity_audience_subscription_and_mailbox() {
         .unwrap();
     assert_eq!(section["children"][0]["text"], "Webhook URL");
     assert_eq!(section["children"][1]["type"], "code");
-    let (_, installation) =
-        cairn_installation::relay::beacon_address(&relay.installation.config.data_dir)
-            .await
-            .unwrap()
-            .unwrap();
-    let url = format!(
-        "{}/api/provider-webhooks/{installation}/{}/gmail",
-        relay.app.url, connection.id
+    let endpoint = reqwest::Url::parse(section["children"][1]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        endpoint
+            .path()
+            .starts_with(&format!("/api/provider-webhooks/{installation}/"))
     );
+    let url = format!("{}{}", relay.app.url, endpoint.path());
     let sign = |email: &str, audience: &str| {
         key.sign(
             Claims::with_custom_claims(

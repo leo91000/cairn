@@ -194,6 +194,20 @@ pub(super) async fn synchronize(
     let owner: Option<(String,)> = query_as("SELECT owner_id FROM installations WHERE id = $1 AND token_digest = $2 AND owner_id IS NOT NULL FOR UPDATE")
         .bind(&installation).bind(digest(token)).fetch_optional(&mut *transaction).await?;
     let (owner,) = owner.ok_or_else(refused)?;
+    let owner_access_id = super::sharing::owner_access_id(&installation, &owner);
+    valid.retain(|source| {
+        if source.owner_access_id == owner_access_id {
+            return true;
+        }
+        status.insert(
+            source.source_id.clone(),
+            SourceStatus {
+                verified_scopes: Vec::new(),
+                invalid: true,
+            },
+        );
+        false
+    });
     let wanted = valid
         .iter()
         .map(|source| source.source_id.clone())

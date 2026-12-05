@@ -913,10 +913,10 @@ async fn consume_limit_on(
     Ok(())
 }
 
-/// Delete a minute before the delivery cutoff to allow two cleanup ticks.
+/// Reclaim events and receipts after the full delivery and deduplication window.
 pub async fn cleanup_provider_webhooks(pool: &PgPool) -> Result<(), sqlx_core::error::Error> {
     query(
-        "DELETE FROM provider_webhook_deliveries WHERE accepted_at <= now() - interval '23 hours 59 minutes'",
+        "DELETE FROM provider_webhook_deliveries WHERE accepted_at <= now() - interval '24 hours'",
     )
     .execute(pool)
     .await?;

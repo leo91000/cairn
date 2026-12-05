@@ -358,8 +358,11 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
     let f = Fixture::new().await;
     let repo = "fixture/repo";
     let secret = "fixture-signing-secret";
+    common::relay_fixture::claimed(&f.s).await.unwrap();
     let mut instance = connections::get(&f.s, "github", &f.instance).await.unwrap();
     instance.settings["watchRepositories"] = json!([repo]);
+    let owner_access_id = "fixture-owner".to_owned();
+    instance.owner_access_id = Some(owner_access_id.clone());
     f.s.store
         .transaction(move |db| db.save_plugin_instance(&instance))
         .await
@@ -367,7 +370,7 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
     f.s.vault
         .set(
             &format!("github-webhook-secret:{}", f.instance),
-            &json!({repo:secret}),
+            &json!({"ownerAccessId":owner_access_id,"secrets":{repo:secret}}),
         )
         .await
         .unwrap();
@@ -379,6 +382,7 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
             .into_uuid()
             .to_string(),
         connection_id: f.instance.clone(),
+        owner_access_id,
         provider: Provider::Github {
             secret: secret.into(),
             repository: repo.into(),

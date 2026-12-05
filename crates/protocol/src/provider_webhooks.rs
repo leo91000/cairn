@@ -10,6 +10,7 @@ pub const DELIVERY_PATH: &str = "/api/provider-webhooks/deliver";
 pub struct Source {
     pub source_id: String,
     pub connection_id: String,
+    pub owner_access_id: String,
     #[serde(flatten)]
     pub provider: Provider,
 }

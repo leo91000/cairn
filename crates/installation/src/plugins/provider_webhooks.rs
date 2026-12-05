@@ -78,13 +78,23 @@ pub(super) fn repositories(connection: &Connection) -> Vec<String> {
     repositories
 }
 
-fn github_source_id(connection: &str, repository: &str) -> String {
+fn source_id(namespace: &str, connection: &str, scope: &str) -> String {
     let mut bytes = [0; 16];
-    let digest = Sha256::digest(format!("github-webhook:{connection}:{repository}"));
+    let digest = Sha256::digest(format!("{namespace}:{connection}:{scope}"));
     bytes.copy_from_slice(&digest[..16]);
     uuid::Builder::from_custom_bytes(bytes)
         .into_uuid()
         .to_string()
+}
+
+async fn owner_access(s: &Service) -> Result<Option<String>> {
+    Ok(crate::relay::task_author_policy(s)
+        .await?
+        .map(|policy| policy.owner.access_id))
+}
+
+pub(super) async fn owns_gmail_watch(s: &Service, connection: &Connection) -> Result<bool> {
+    Ok(owner_access(s).await?.as_deref() == connection.owner_access_id.as_deref())
 }
 
 async fn sources(s: &Service, connection: &Connection) -> Result<Vec<Source>> {
@@ -98,19 +108,26 @@ async fn sources(s: &Service, connection: &Connection) -> Result<Vec<Source>> {
                 .get(&secret_key(&connection.id))
                 .await?
                 .unwrap_or_default();
+            let Some(owner_access_id) = saved["ownerAccessId"].as_str() else {
+                return Ok(Vec::new());
+            };
             repositories(connection)
                 .into_iter()
                 .filter_map(|repository| {
-                    let secret = saved[&repository].as_str()?.to_owned();
+                    let secret = saved["secrets"][&repository].as_str()?.to_owned();
                     Some(Source {
-                        source_id: github_source_id(&connection.id, &repository),
+                        source_id: source_id("github-webhook", &connection.id, &repository),
                         connection_id: connection.id.clone(),
+                        owner_access_id: owner_access_id.into(),
                         provider: Provider::Github { secret, repository },
                     })
                 })
                 .collect()
         }
         "gmail" if connection.settings["watchMail"] == true => {
+            let Some(owner_access_id) = connection.owner_access_id.as_deref() else {
+                return Ok(Vec::new());
+            };
             let mailbox = setting(connection, "email").to_ascii_lowercase();
             let subscription = setting(connection, "pushSubscription");
             let topic = setting(connection, "pushTopic");
@@ -123,8 +140,9 @@ async fn sources(s: &Service, connection: &Connection) -> Result<Vec<Source>> {
                 return Ok(Vec::new());
             }
             vec![Source {
-                source_id: connection.id.clone(),
+                source_id: source_id("gmail-webhook", &connection.id, owner_access_id),
                 connection_id: connection.id.clone(),
+                owner_access_id: owner_access_id.into(),
                 provider: Provider::Gmail {
                     mailbox,
                     topic: topic.into(),
@@ -320,7 +338,7 @@ pub(super) async fn dashboard(
         children.push(json!({"type":"text","text":"A repository admin creates the JSON webhook and selects the events used by rules. For CI waits, select Workflow runs, Check runs, Check suites, Commit statuses and Pull requests. A signed delivery confirms the URL and secret."}));
         children.push(json!({"type":"link","label":"GitHub webhook event names","url":"https://docs.github.com/en/webhooks/webhook-events-and-payloads"}));
         children.push(json!({"type":"list","empty":"Select repositories for rules in the connection settings.","items":repositories(connection).into_iter().map(|name| {
-            let source_id = github_source_id(&connection.id, &name);
+            let source_id = source_id("github-webhook", &connection.id, &name);
             let active = configured.iter().find(|source| source.source_id == source_id).is_some_and(|source| verified(source, &name));
             let (label, tone) = if !connection.enabled { ("Paused", "neutral") }
                 else if active { ("Signed delivery received", "success") }
@@ -330,21 +348,27 @@ pub(super) async fn dashboard(
             json!({"title":name,"badge":{"label":label,"tone":tone},"actions":actions})
         }).collect::<Vec<_>>()}));
     } else {
-        let path = format!(
-            "{origin}/api/provider-webhooks/{installation}/{}/gmail",
-            connection.id
-        );
-        children.push(json!({"type":"text","text":"Webhook URL"}));
-        children.push(json!({"type":"code","text":path}));
-        let mailbox = setting(connection, "email").to_ascii_lowercase();
-        let message = if configured.iter().any(|source| verified(source, &mailbox)) {
-            "Push delivery verified."
-        } else if state[&connection.id]["invalid"] == true {
-            "Beacon rejected the Pub/Sub configuration. Check the subscription and service account."
-        } else if configured.iter().any(matches_config) {
-            "Awaiting authenticated Pub/Sub delivery."
+        let owner = owner_access(s).await?;
+        if let Some(owner) = owner.as_deref() {
+            let id = source_id("gmail-webhook", &connection.id, owner);
+            let path = format!("{origin}/api/provider-webhooks/{installation}/{id}/gmail");
+            children.push(json!({"type":"text","text":"Webhook URL"}));
+            children.push(json!({"type":"code","text":path}));
+        }
+        let source = configured
+            .iter()
+            .find(|source| Some(source.owner_access_id.as_str()) == owner.as_deref());
+        let message = if let Some(source) = source {
+            let mailbox = setting(connection, "email").to_ascii_lowercase();
+            if verified(source, &mailbox) {
+                "Push delivery verified."
+            } else if state[&source.source_id]["invalid"] == true {
+                "Beacon rejected the Pub/Sub configuration. Check the subscription and service account."
+            } else {
+                "Awaiting authenticated Pub/Sub delivery."
+            }
         } else {
-            "Enable Mail for rules and enter the topic, subscription and push service account in the connection settings."
+            "Enable Mail for rules and save the topic, subscription and push service account as the installation owner."
         };
         children.push(json!({"type":"text","text":message}));
         children.push(json!({"type":"text","text":"Use the webhook URL for both the push endpoint and the token audience. Set up Pub/Sub in the same Google Cloud project as the Gmail OAuth app."}));
@@ -383,13 +407,19 @@ pub(super) async fn action(
                 ));
             };
             let _guard = s.plugins.provider_synchronization.lock().await;
+            let owner = owner_access(s)
+                .await?
+                .ok_or_else(|| Error::unavailable("Connect the installation to Beacon first."))?;
             let key = secret_key(&connection.id);
-            let mut values = s.vault.get(&key).await?.unwrap_or_else(|| json!({}));
-            let secret = if let Some(value) = values[repository].as_str() {
+            let mut values = s.vault.get(&key).await?.unwrap_or_default();
+            if values["ownerAccessId"] != owner {
+                values = json!({"ownerAccessId":owner,"secrets":{}});
+            }
+            let secret = if let Some(value) = values["secrets"][repository].as_str() {
                 value.to_owned()
             } else {
                 let secret = crate::auth::token();
-                values[repository] = json!(secret);
+                values["secrets"][repository] = json!(secret);
                 let snapshot = connection.clone();
                 let vault = s.vault.clone();
                 s.store
@@ -403,7 +433,7 @@ pub(super) async fn action(
             };
             drop(_guard);
             synchronize(s, false).await?;
-            let source = github_source_id(&connection.id, repository);
+            let source = source_id("github-webhook", &connection.id, repository);
             let url = format!("{origin}/api/provider-webhooks/{installation}/{source}/github");
             Ok(Some(
                 json!({"notice":"Add this webhook in the repository’s settings.","view":[
@@ -463,7 +493,9 @@ pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
     else {
         return Ok(Value::Null);
     };
-    if fingerprint(&source)? != delivery.configuration_digest {
+    if fingerprint(&source)? != delivery.configuration_digest
+        || owner_access(s).await?.as_deref() != Some(source.owner_access_id.as_str())
+    {
         return Ok(Value::Null);
     }
     let receipt = receipt_key(&delivery.source_id, &delivery.id);
@@ -520,7 +552,8 @@ pub(super) async fn still_configured(
     };
     for source in sources(s, connection).await? {
         if source.source_id == source_id {
-            return Ok(payload["configurationDigest"] == fingerprint(&source)?);
+            return Ok(payload["configurationDigest"] == fingerprint(&source)?
+                && owner_access(s).await?.as_deref() == Some(source.owner_access_id.as_str()));
         }
     }
     Ok(false)

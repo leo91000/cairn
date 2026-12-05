@@ -238,7 +238,8 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
         .await?;
     for mut event in events {
         let provider_event = matches!(event.name.as_str(), "provider-ready" | "provider-webhook");
-        if event.revision != connection.revision {
+        let revision_changed = event.revision != connection.revision;
+        if revision_changed || (provider_event && event.payload["sourceId"].is_string()) {
             if !provider_event
                 || !super::provider_webhooks::still_configured(s, connection, &event.payload)
                     .await?
@@ -258,6 +259,16 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
             event.revision.clone_from(&connection.revision);
         }
         let name = event.name.clone();
+        let gmail_watch_timer = name == "timer"
+            && connection.plugin_id == "gmail"
+            && matches!(
+                event.payload["name"].as_str(),
+                Some("renew-watch" | "reconcile-history" | "read-history")
+            );
+        if gmail_watch_timer && !super::provider_webhooks::owns_gmail_watch(s, connection).await? {
+            remove_event(s, connection, &event.id).await?;
+            continue;
+        }
         let mut payload = event.payload.clone();
         if name == "provider-webhook" && connection.plugin_id == "github" && payload.is_object() {
             let instance = connection.id.clone();
@@ -280,12 +291,6 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
             Ok(_) => remove_event(s, connection, &event.id).await?,
             Err(_) => {
                 let webhook = provider_event;
-                let gmail_watch_timer = name == "timer"
-                    && connection.plugin_id == "gmail"
-                    && matches!(
-                        event.payload["name"].as_str(),
-                        Some("renew-watch" | "reconcile-history" | "read-history")
-                    );
                 // The timer is already consumed. Keep watch work until it can persist
                 // a successor or a configuration change invalidates this generation.
                 if (webhook && now() - event.created_at > 86_400_000)

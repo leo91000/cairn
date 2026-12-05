@@ -833,9 +833,12 @@ with that repository's secret. Pub/Sub uses a Google-signed token scoped to the
 configured service account and endpoint audience.
 
 Beacon keeps the permitted event data encrypted until the installation accepts
-it over the existing tunnel. Pending deliveries expire after 24 hours. Beacon
-retains delivery IDs for up to 24 hours after receipt. The installation uses its
+it over the existing tunnel. Pending deliveries and delivery IDs expire 24 hours
+after receipt. Beacon reclaims expired rows on its next maintenance pass with a
+working database connection. The installation uses its
 own receipts to deduplicate successful deliveries. Use the
 provider's delivery history to replay a missed GitHub delivery. For Gmail, the
 installation reconciles the mailbox history after reconnecting and when renewing
 its watch. Installation detachment deletes the registered sources and their queue.
+After another owner claims the installation, they must generate new GitHub signing
+secrets, save the Gmail webhook settings and configure Pub/Sub with the new URL.
