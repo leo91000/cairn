@@ -38,8 +38,8 @@ jobs:
           COLD_RUNS: '3'
         run: |
           set -o pipefail
-          mkdir -p "$RUNNER_TEMP/cold" report
-          TMPDIR="$RUNNER_TEMP/cold" timeout 1200 python3 -I .github/observer/probe-724.py "$RUNNER_TEMP/src/main-native-host.py" "$RUNNER_TEMP/src/pr724-native-host.py" "report/report-${{ matrix.instance }}.json" | tee report/probe-${{ matrix.instance }}.log
+          mkdir -p /tmp/c report
+          TMPDIR=/tmp/c timeout 1200 python3 -I .github/observer/probe-724.py "$RUNNER_TEMP/src/main-native-host.py" "$RUNNER_TEMP/src/pr724-native-host.py" "report/report-${{ matrix.instance }}.json" | tee report/probe-${{ matrix.instance }}.log
       - uses: actions/upload-artifact@v7.0.1
         if: always()
         with:

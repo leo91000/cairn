@@ -64,7 +64,7 @@ def load(path, install):
 
 
 def cold_prepare(path, label, root):
-    install = Path(tempfile.mkdtemp(prefix=f'{label}-', dir=root))
+    install = Path(tempfile.mkdtemp(prefix=label[:2], dir=root))
     assert not any(install.iterdir())
     host = load(path, install)
     first = len(events)
@@ -81,7 +81,7 @@ def cold_prepare(path, label, root):
         host.prepare_docker_tools()                    # warm path: manifest integrity check only
         result['warmReuseNetworkRequests'] = len(events) - warm
         # Existing installed-file integrity check: corrupt one file in a copy.
-        tampered = Path(tempfile.mkdtemp(prefix=f'{label}-tamper-', dir=root))
+        tampered = Path(tempfile.mkdtemp(prefix='t', dir=root))
         shutil.copytree(target, tampered / 'docker-tools/v2', symlinks=True)
         victim = tampered / 'docker-tools/v2/plugins/docker-compose'
         victim.chmod(0o644); victim.write_bytes(victim.read_bytes() + b'\0')
@@ -103,7 +103,7 @@ def cold_prepare(path, label, root):
 def negative_checks(path, root):
     """Existing pinned digest and extraction checks against real downloads."""
     out = {}
-    host = load(path, Path(tempfile.mkdtemp(prefix='neg-digest-', dir=root)))
+    host = load(path, Path(tempfile.mkdtemp(prefix='nd', dir=root)))
     slirp = next(t for t in host.DOCKER_TOOLS if 'slirp4netns' in t[0])
     host.DOCKER_TOOLS = ((slirp[0], '0' * 64, slirp[2]),)
     try:
@@ -111,7 +111,7 @@ def negative_checks(path, root):
     except ValueError as error:
         out['wrongDigestRejected'] = str(error)
     out['wrongDigestPublished'] = (host.INSTALL / 'docker-tools/v2').exists()
-    host = load(path, Path(tempfile.mkdtemp(prefix='neg-extract-', dir=root)))
+    host = load(path, Path(tempfile.mkdtemp(prefix='ne', dir=root)))
     kit = next(t for t in host.DOCKER_TOOLS if 'rootlesskit' in t[0])
     host.DOCKER_TOOLS = ((kit[0], kit[1], {'not-in-archive': 'bin/rootlesskit'}),)
     try:
@@ -177,7 +177,7 @@ def routes(host, pr_assets):
 def main():
     main_source, pr_source, report_path = sys.argv[1], sys.argv[2], sys.argv[3]
     cold_runs = int(os.environ.get('COLD_RUNS', '1'))
-    root = Path(tempfile.mkdtemp(prefix='verify-724-'))
+    root = Path(tempfile.mkdtemp(prefix='v'))
     report = dict(environment=dict(label=os.environ.get('PROBE_ENV', 'local'), python=platform.python_version(),
                                    kernel=platform.release(), imageOS=os.environ.get('ImageOS'),
                                    imageVersion=os.environ.get('ImageVersion'), runnerName=os.environ.get('RUNNER_NAME'),
