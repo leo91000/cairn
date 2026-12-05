@@ -249,21 +249,38 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
             event.revision.clone_from(&connection.revision);
         }
         let name = event.name.clone();
+        let mut payload = event.payload.clone();
+        if name == "provider-webhook" && connection.plugin_id == "github" && payload.is_object() {
+            let instance = connection.id.clone();
+            let listeners = s
+                .store
+                .read(move |db| db.listened_hook_names(&instance))
+                .await?;
+            payload["listeningHooks"] = json!(listeners);
+        }
         let result = dispatch(
             s,
             connection,
             session,
             &serde_json::to_value(&event)?,
             &name,
-            event.payload.clone(),
+            payload,
         )
         .await;
         match result {
             Ok(_) => remove_event(s, &event.id).await?,
             Err(_) => {
                 let webhook = provider_event;
+                let gmail_watch_timer = name == "timer"
+                    && connection.plugin_id == "gmail"
+                    && matches!(
+                        event.payload["name"].as_str(),
+                        Some("renew-watch" | "reconcile-history" | "read-history")
+                    );
+                // The timer is already consumed. Keep watch work until it can persist
+                // a successor or a configuration change invalidates this generation.
                 if (webhook && now() - event.created_at > 86_400_000)
-                    || (!webhook && event.attempts + 1 >= ATTEMPTS)
+                    || (!webhook && !gmail_watch_timer && event.attempts + 1 >= ATTEMPTS)
                 {
                     s.store
                         .transaction(move |db| {
@@ -279,7 +296,7 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
                         .await?;
                 } else {
                     event.attempts = (event.attempts + 1).min(ATTEMPTS - 1);
-                    let delay = if webhook {
+                    let delay = if webhook || gmail_watch_timer {
                         5_000 * (1 << event.attempts)
                     } else {
                         5_000 * i64::from(event.attempts)

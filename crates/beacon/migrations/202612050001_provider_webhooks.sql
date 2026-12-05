@@ -14,6 +14,7 @@ CREATE TABLE provider_webhook_deliveries (
     delivery_id text NOT NULL,
     -- A delivered receipt retains the ID only, so a provider retry is harmless.
     payload bytea,
+    ci_hint boolean NOT NULL DEFAULT false,
     receipt_token bigint GENERATED ALWAYS AS IDENTITY,
     accepted_at timestamptz NOT NULL DEFAULT now(),
     next_attempt_at timestamptz NOT NULL DEFAULT now(),
@@ -25,5 +26,5 @@ CREATE TABLE provider_webhook_deliveries (
 CREATE INDEX provider_webhook_deliveries_pending
     ON provider_webhook_deliveries (installation_id, accepted_at, delivery_id)
     WHERE payload IS NOT NULL;
-CREATE INDEX provider_webhook_deliveries_retry ON provider_webhook_deliveries (installation_id, source_id, next_attempt_at) WHERE payload IS NOT NULL;
+CREATE INDEX provider_webhook_deliveries_retry ON provider_webhook_deliveries (installation_id, source_id, ci_hint, next_attempt_at) WHERE payload IS NOT NULL;
 CREATE INDEX provider_webhook_deliveries_expiry ON provider_webhook_deliveries (accepted_at);

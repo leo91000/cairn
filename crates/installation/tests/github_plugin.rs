@@ -964,6 +964,12 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
             .iter()
             .any(|hook| hook["id"] == "removed")
     );
+    assert!(
+        f.github
+            .calls()
+            .iter()
+            .any(|call| call["path"] == "repos/octo/app" && call["ifNoneMatch"].is_string())
+    );
     session.stop().await;
 
     // Repositories and people resolve only under GitHub's own spelling, the one hooks

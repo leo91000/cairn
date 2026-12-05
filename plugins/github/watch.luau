@@ -22,6 +22,7 @@ local generation = 0
 local spent = 0
 -- When the rate limit resets, once its reserve is reached: no poll runs before.
 local slowUntil = 0
+local accessValidators: any = {}
 
 -- Whether `calls` more host calls still fit this handler's budget.
 local function spare(calls: number): boolean
@@ -69,8 +70,9 @@ local function repositories(): { string }
     return list
 end
 
--- A GET that may answer 304. GitHub's X-Poll-Interval sets the next delay.
-local function poll(path: string, validators: any): (any, number)
+-- Account-wide rate information applies to both the notifications feed and the
+-- repository access checks that protect webhook rules.
+local function conditionalGet(path: string, validators: any): any
     local headers = table.clone(HEADERS)
     if validators.etag then
         headers["if-none-match"] = validators.etag
@@ -80,24 +82,37 @@ local function poll(path: string, validators: any): (any, number)
     spent += 1
     local ok, response = pcall(cairn.http.request, { method = "GET", url = API .. path, headers = headers, auth = true })
     if not ok then
-        return nil, INTERVAL
+        return nil
     end
-    local remaining = tonumber(response.headers and response.headers["x-ratelimit-remaining"])
-    local resets = tonumber(response.headers and response.headers["x-ratelimit-reset"])
+    local remaining = tonumber(response.headers["x-ratelimit-remaining"])
+    local resets = tonumber(response.headers["x-ratelimit-reset"])
     if remaining and resets and remaining < RESERVE then
         slowUntil = math.max(slowUntil, resets)
     end
-    local requested = tonumber(response.headers and response.headers["x-poll-interval"])
+    local retry = tonumber(response.headers["retry-after"])
+    local message = if type(response.json) == "table" and type(response.json.message) == "string" then string.lower(response.json.message) else ""
+    if response.status == 429 or (response.status == 403 and (retry or string.find(message, "rate limit", 1, true))) then
+        slowUntil = math.max(slowUntil, os.time() + (retry or 300))
+    end
+    return response
+end
+
+-- A GET that may answer 304. GitHub's X-Poll-Interval sets the next delay.
+local function poll(path: string, validators: any): (any, number)
+    local response = conditionalGet(path, validators)
+    if not response then
+        return nil, INTERVAL
+    end
+    local requested = tonumber(response.headers["x-poll-interval"])
     local delay = math.clamp(requested or INTERVAL, INTERVAL, MAX_INTERVAL)
-    if response.status == 304 or response.status ~= 200 or type(response.json) ~= "table" then
+    if response.status ~= 200 or type(response.json) ~= "table" then
         if response.status == 403 or response.status == 429 then
-            local reset = tonumber(response.headers and response.headers["x-ratelimit-reset"])
-            local wait = tonumber(response.headers and response.headers["retry-after"])
+            local reset = tonumber(response.headers["x-ratelimit-reset"])
+            local wait = tonumber(response.headers["retry-after"])
                 or (if reset then reset - os.time() else nil)
                 or 300
             delay = math.max(delay, wait)
         elseif response.status == 401 or response.status == 404 then
-            -- A revoked token or a repository gone: nothing changes minute to minute.
             delay = MAX_INTERVAL
         end
         return nil, math.min(delay, MAX_INTERVAL)
@@ -105,6 +120,25 @@ local function poll(path: string, validators: any): (any, number)
     validators.etag = response.headers.etag
     validators.modified = response.headers["last-modified"]
     return response.json, delay
+end
+
+local function ensureRepositoryAccess(repository: string)
+    if slowUntil > os.time() then
+        cairn.fail("GitHub asked Cairn to wait before checking repository access.")
+    end
+    local key = string.lower(repository)
+    local validators = accessValidators[key] or {}
+    local response = conditionalGet("/repos/" .. repository, validators)
+    if response and response.status == 304 and (validators.etag or validators.modified) then
+        return
+    end
+    if response and response.status == 200 and type(response.json) == "table"
+        and type(response.json.full_name) == "string" and string.lower(response.json.full_name) == key then
+        accessValidators[key] = { etag = response.headers.etag, modified = response.headers["last-modified"] }
+        return
+    end
+    accessValidators[key] = nil
+    cairn.fail("GitHub repository access could not be verified.")
 end
 
 local function link(repository: string, path: string?): string
@@ -221,14 +255,7 @@ local function translate(event: any, repository: string): (string?, any?)
                 values.merged = true
             elseif said.merged == false then
                 values.merged = false
-            else
-                -- The Events API trims pull requests: ask GitHub rather than guess. When it
-                -- cannot say either, merged is left out instead of claiming false.
-                spent += 1
-                local full = github.get("/repos/" .. repository .. "/pulls/" .. values.number)
-                if type(full) == "table" and type(full.merged) == "boolean" then
-                    values.merged = full.merged
-                end
+
             end
         end
         return names[action], with(common, values)
@@ -498,12 +525,13 @@ local function webhook(event: any)
         or run.status ~= "completed" or type(run.head_sha) ~= "string" or type(run.conclusion) ~= "string") then
         return
     end
-    local visible = github.get("/repos/" .. repository)
-    if not visible then
-        cairn.fail("GitHub repository access could not be verified.")
-    end
     spent = 0
+    local listeners = event.listeningHooks or {}
     if event.name == "workflow_run" then
+        if not table.find(listeners, "workflow-run-completed") then
+            return
+        end
+        ensureRepositoryAccess(repository)
         run.actor = run.actor or payload.sender
         local key = string.format("%d:%d", run.id, integer(run.run_attempt) or 1)
         if not completed(repository, run, key) then
@@ -519,7 +547,11 @@ local function webhook(event: any)
     end
     local name, hook = translate({ type = kind, repo = { name = repository }, actor = payload.sender,
         created_at = eventTime(event.name, payload), payload = payload }, repository)
-    if name and not emit(name, event.id, hook) then
+    if not name or not table.find(listeners, name) then
+        return
+    end
+    ensureRepositoryAccess(repository)
+    if not emit(name, event.id, hook) then
         cairn.fail("The repository event could not enter the hook queue.")
     end
 end
@@ -537,6 +569,7 @@ return {
 
     start = function(event: any)
         settings = event.settings or {}
+        accessValidators = {}
         spent = 0
         local previous = load("watch")
         generation = (integer(previous.generation) or 0) + 1

@@ -397,7 +397,7 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
         Request::post(DELIVERY_PATH).header("host", "localhost").header("content-type", "application/json")
             .extension(ConnectInfo("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()))
             .extension(InstallationIdentity::trusted(InstallationRole::Owner, ""))
-            .body(Body::from(json!({"provider":"github","sourceId":source.source_id,"connectionId":f.instance,
+            .body(Body::from(json!({"provider":"github_hint","sourceId":source.source_id,"connectionId":f.instance,
                 "configurationDigest":fingerprint,"id":id,"name":name,"repository":repo,"payload":payload}).to_string())).unwrap()
     };
     let instance = f.instance.clone();
@@ -440,16 +440,6 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
             .status(),
         StatusCode::OK
     );
-    let instance = f.instance.clone();
-    f.s.store
-        .transaction(move |db| {
-            for event in db.plugin_events(&instance, i64::MAX)? {
-                db.remove_plugin_event(&event.id)?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
     let workflow = request(
         "workflow_run",
         "github:fixture",

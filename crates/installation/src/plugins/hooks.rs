@@ -136,6 +136,15 @@ impl Db<'_> {
         )?)
     }
 
+    pub(super) fn listened_hook_names(&self, instance: &str) -> Result<Vec<String>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT DISTINCT u.name FROM hook_rule_uses u JOIN hook_rules r ON r.id=u.rule_id
+             WHERE u.kind='hook' AND u.instance_id=?1 AND r.disabled_at IS NULL",
+        )?;
+        let rows = statement.query_map([instance], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     fn enqueue_hook(
         &self,
         context: &Context,

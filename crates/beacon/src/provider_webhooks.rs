@@ -18,8 +18,8 @@ use serde::Serialize;
 use serde_json::Value;
 use sqlx_core::{query::query, query_as::query_as};
 use std::{
-    collections::{BTreeMap, HashSet},
-    sync::Arc,
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::sync::Semaphore;
@@ -29,6 +29,10 @@ const MAX_SOURCES: usize = 64 * 40;
 const MAX_GITHUB_BODY: usize = 25 * 1024 * 1024;
 const MAX_GMAIL_BODY: usize = 16_384;
 const MAX_PENDING: i64 = 512;
+const MAX_PENDING_HINTS: i64 = 128;
+const MEBIBYTE: usize = 1024 * 1024;
+const GITHUB_BODY_UNITS: usize = 64;
+const INSTALLATION_BODY_UNITS: usize = 32;
 const MAX_RECEIPTS: i64 = 100_000;
 const ACK_BUDGET: Duration = Duration::from_secs(8);
 
@@ -36,7 +40,8 @@ const ACK_BUDGET: Duration = Duration::from_secs(8);
 pub(super) struct Ingress {
     pub key: Option<Arc<aead::LessSafeKey>>,
     google: Arc<google::Keys>,
-    github_slots: Option<Arc<Semaphore>>,
+    github_bytes: Option<Arc<Semaphore>>,
+    github_installations: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
     gmail_slots: Option<Arc<Semaphore>>,
 }
 
@@ -46,7 +51,8 @@ impl Ingress {
         Self {
             key: Some(Arc::new(aead::LessSafeKey::new(key))),
             google: Arc::default(),
-            github_slots: Some(Arc::new(Semaphore::new(2))),
+            github_bytes: Some(Arc::new(Semaphore::new(GITHUB_BODY_UNITS))),
+            github_installations: Arc::default(),
             gmail_slots: Some(Arc::new(Semaphore::new(8))),
         }
     }
@@ -249,25 +255,38 @@ fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     values.next().is_none().then_some(value)
 }
 
+enum Proof<'a> {
+    Github(github::Headers<'a>),
+    Gmail(&'a str),
+}
+
 pub(super) async fn receive(
     State(service): State<Service>,
     Path((installation, connection, provider)): Path<(String, String, String)>,
     request: Request,
 ) -> Result<StatusCode, ApiError> {
-    let ingress = &service.relay.webhook_ingress;
-    let (limit, slots) = match provider.as_str() {
-        "github" => (MAX_GITHUB_BODY, &ingress.github_slots),
-        "gmail" => (MAX_GMAIL_BODY, &ingress.gmail_slots),
-        _ => return Err(absent()),
-    };
     if !uuid(&installation) || !uuid(&connection) {
         return Err(absent());
     }
-    let _slot = slots
-        .as_ref()
-        .ok_or_else(unavailable)?
-        .try_acquire()
-        .map_err(|_| unavailable())?;
+    let (parts, body) = request.into_parts();
+    let (proof, max_body) = match provider.as_str() {
+        "github" => (
+            Proof::Github(github::headers(&parts.headers)?),
+            MAX_GITHUB_BODY,
+        ),
+        "gmail" => (Proof::Gmail(google::token(&parts.headers)?), MAX_GMAIL_BODY),
+        _ => return Err(absent()),
+    };
+    // Bodies without a length reserve their maximum. Always enforce the reserved
+    // size when reading, independently of what the transport sends.
+    let limit = header(&parts.headers, "content-length")
+        .and_then(|length| length.parse::<usize>().ok())
+        .unwrap_or(max_body);
+    let too_large = || ApiError::Http(StatusCode::PAYLOAD_TOO_LARGE, "Webhook body is too large");
+    if limit > max_body {
+        return Err(too_large());
+    }
+    let ingress = &service.relay.webhook_ingress;
     tokio::time::timeout(ACK_BUDGET, async {
         let key = ingress.key()?;
         let data: Option<(Vec<u8>, String)> = query_as("SELECT source.configuration, source.configuration_digest FROM provider_webhook_sources source JOIN installations i ON i.id = source.installation_id AND i.owner_id = source.owner_id WHERE source.installation_id = $1 AND source.source_id = $2")
@@ -275,26 +294,33 @@ pub(super) async fn receive(
         let (mut encrypted, configuration_digest) = data.ok_or_else(absent)?;
         let source: Source = serde_json::from_slice(open(key, &source_context(&installation, &connection), &mut encrypted)?)
             .map_err(|_| unavailable())?;
-        let (parts, body) = request.into_parts();
-        let headers = parts.headers;
-        let body = to_bytes(body, limit).await.map_err(|_| ApiError::Http(StatusCode::PAYLOAD_TOO_LARGE, "Webhook body is too large"))?;
-        let (id, scope, event) = match source.provider {
-            Provider::Github { secret, repository } if provider == "github" => {
-                github::verify(&headers, &body, &secret, &repository)?
+        let (id, scope, events) = match (source.provider, proof) {
+            (Provider::Github { secret, repository }, Proof::Github(headers)) => {
+                let size = u32::try_from(limit.div_ceil(MEBIBYTE).max(1)).map_err(|_| too_large())?;
+                let local = super::relay::active_slots(&ingress.github_installations, &installation, INSTALLATION_BODY_UNITS);
+                let _local = local.acquire_many(size).await.map_err(|_| unavailable())?;
+                let _global = ingress.github_bytes.as_ref().ok_or_else(unavailable)?.acquire_many(size).await.map_err(|_| unavailable())?;
+                let body = to_bytes(body, limit).await.map_err(|_| too_large())?;
+                github::verify(headers, &body, &secret, &repository)?
             }
-            Provider::Gmail { mailbox, subscription, service_account, .. } if provider == "gmail" => {
+            (Provider::Gmail { mailbox, subscription, service_account, .. }, Proof::Gmail(token)) => {
+                let _slot = ingress.gmail_slots.as_ref().ok_or_else(unavailable)?.acquire().await.map_err(|_| unavailable())?;
                 let audience = format!("{}{}", service.origin, origin_path(&installation, &connection, "gmail"));
-                let id = google::verify(&service, &headers, &body, &audience, &mailbox, &subscription, &service_account).await?;
-                (id, digest(&mailbox), Some(Event::Gmail))
+                let body = to_bytes(body, limit).await.map_err(|_| too_large())?;
+                let id = google::verify(&service, token, &body, &audience, &mailbox, &subscription, &service_account).await?;
+                (id, digest(&mailbox), vec![Event::Gmail])
             }
             _ => return Err(absent()),
         };
-        let delivery = event.map(|event| Delivery { source_id: connection.clone(), connection_id: source.connection_id, id, configuration_digest: configuration_digest.clone(), event });
-        accept(&service, &installation, &connection, &configuration_digest, &scope, delivery).await?;
+        let deliveries = events.into_iter().map(|event| {
+            let id = if matches!(event, Event::GithubHint { .. }) { format!("{id}:ci") } else { id.clone() };
+            Delivery { source_id: connection.clone(), connection_id: source.connection_id.clone(), id, configuration_digest: configuration_digest.clone(), event }
+        });
+        let all_saved = accept(&service, &installation, &connection, &configuration_digest, &scope, deliveries).await?;
         if let Some(ready) = service.relay.webhook_ready(&installation) {
             ready.notify_one();
         }
-        Ok(StatusCode::NO_CONTENT)
+        if all_saved { Ok(StatusCode::NO_CONTENT) } else { Err(unavailable()) }
     }).await.map_err(|_| unavailable())?
 }
 
@@ -304,8 +330,8 @@ async fn accept(
     connection: &str,
     fingerprint: &str,
     scope: &str,
-    delivery: Option<Delivery>,
-) -> Result<(), ApiError> {
+    deliveries: impl Iterator<Item = Delivery>,
+) -> Result<bool, ApiError> {
     let key = service.relay.webhook_ingress.key()?;
     let mut transaction = service.pool.begin().await?;
     let owner: Option<(String,)> = query_as(
@@ -324,16 +350,20 @@ async fn accept(
             return Err(absent());
         }
     }
-    if let Some(delivery) = delivery {
+    let mut all_saved = true;
+    for delivery in deliveries {
+        let hint = matches!(delivery.event, Event::GithubHint { .. });
         query("DELETE FROM provider_webhook_deliveries WHERE installation_id = $1 AND source_id = $2 AND delivery_id = $3 AND accepted_at <= now() - interval '24 hours'")
             .bind(installation).bind(connection).bind(&delivery.id).execute(&mut *transaction).await?;
         let exists: Option<(bool,)> = query_as("SELECT true FROM provider_webhook_deliveries WHERE installation_id = $1 AND source_id = $2 AND delivery_id = $3")
             .bind(installation).bind(connection).bind(&delivery.id).fetch_optional(&mut *transaction).await?;
         if exists.is_none() {
-            let (total, pending): (i64, i64) = query_as("SELECT count(*), count(payload) FROM provider_webhook_deliveries WHERE installation_id = $1")
-                .bind(installation).fetch_one(&mut *transaction).await?;
-            if pending >= MAX_PENDING || total >= MAX_RECEIPTS {
-                return Err(unavailable());
+            let (total, pending): (i64, i64) = query_as("SELECT count(*), count(payload) FROM provider_webhook_deliveries WHERE installation_id = $1 AND ci_hint = $2")
+                .bind(installation).bind(hint).fetch_one(&mut *transaction).await?;
+            let max_pending = if hint { MAX_PENDING_HINTS } else { MAX_PENDING };
+            if pending >= max_pending || total >= MAX_RECEIPTS {
+                all_saved = false;
+                continue;
             }
             let json = serde_json::to_vec(&delivery).map_err(|_| invalid())?;
             let sealed = seal(
@@ -341,12 +371,12 @@ async fn accept(
                 &delivery_context(installation, connection, &delivery.id),
                 json,
             )?;
-            query("INSERT INTO provider_webhook_deliveries (installation_id, source_id, delivery_id, payload) VALUES ($1, $2, $3, $4)")
-                .bind(installation).bind(connection).bind(&delivery.id).bind(&sealed).execute(&mut *transaction).await?;
+            query("INSERT INTO provider_webhook_deliveries (installation_id, source_id, delivery_id, payload, ci_hint) VALUES ($1, $2, $3, $4, $5)")
+                .bind(installation).bind(connection).bind(&delivery.id).bind(&sealed).bind(hint).execute(&mut *transaction).await?;
         }
     }
     transaction.commit().await?;
-    Ok(())
+    Ok(all_saved)
 }
 
 pub(super) struct Pending {
@@ -368,14 +398,14 @@ pub(super) async fn next(service: &Service, installation: &str) -> Result<NextDe
         "SELECT source_id, delivery_id, payload, receipt_token,
                 GREATEST(0, EXTRACT(EPOCH FROM next_attempt_at - now()))::double precision
          FROM (
-             SELECT DISTINCT ON (d.source_id) d.source_id, d.delivery_id, d.payload,
+             SELECT DISTINCT ON (d.source_id, d.ci_hint) d.source_id, d.delivery_id, d.payload,
                     d.receipt_token, d.next_attempt_at
              FROM provider_webhook_deliveries d
              JOIN provider_webhook_sources s USING (installation_id, source_id)
              JOIN installations i ON i.id = d.installation_id AND i.owner_id = s.owner_id
              WHERE d.installation_id = $1 AND d.payload IS NOT NULL
                AND d.accepted_at > now() - interval '24 hours'
-             ORDER BY d.source_id, d.receipt_token
+             ORDER BY d.source_id, d.ci_hint, d.receipt_token
          ) source_heads
          ORDER BY next_attempt_at > now(), next_attempt_at, receipt_token LIMIT 1",
     )

@@ -85,19 +85,22 @@ pub(super) fn resource(value: &str, kind: &str) -> bool {
         && segments.next().is_none()
 }
 
+pub(super) fn token(headers: &HeaderMap) -> Result<&str, ApiError> {
+    header(headers, "authorization")
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|value| !value.is_empty() && value.len() <= 16_384)
+        .ok_or_else(refused)
+}
+
 pub(super) async fn verify(
     service: &Service,
-    headers: &HeaderMap,
+    token: &str,
     body: &[u8],
     audience: &str,
     mailbox: &str,
     subscription: &str,
     account: &str,
 ) -> Result<String, ApiError> {
-    let token = header(headers, "authorization")
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .filter(|value| !value.is_empty() && value.len() <= 16_384)
-        .ok_or_else(refused)?;
     let key = service
         .relay
         .webhook_ingress

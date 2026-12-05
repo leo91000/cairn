@@ -263,6 +263,54 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     })
     .await
     .expect("the full source must not hold up the other connection");
+    let hint = json!({"repository":{"full_name":"Octo/App"},"action":"completed","workflow_run":{"id":42,"head_sha":"a".repeat(40)}}).to_string();
+    let hint_signature = format!(
+        "sha256={}",
+        hex::encode(hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
+            hint.as_bytes()
+        ))
+    );
+    let hint_id = uuid::Uuid::new_v4().to_string();
+    assert_eq!(
+        relay
+            .app
+            .client
+            .post(&url)
+            .header("x-github-event", "workflow_run")
+            .header("x-github-delivery", &hint_id)
+            .header("x-hub-signature-256", hint_signature)
+            .body(hint)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let (cleared,): (bool,) = query_as(
+                "SELECT payload IS NULL FROM provider_webhook_deliveries WHERE delivery_id=$1",
+            )
+            .bind(format!("github:{hint_id}:ci"))
+            .fetch_one(&relay.app.pool)
+            .await
+            .unwrap();
+            if cleared {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a check hint must pass earlier rule events for the same repository");
+    // Remove the workflow's rule copy from this fixture so the remaining assertions
+    // still target the original push's durability and deduplication.
+    sqlx_core::query::query("DELETE FROM provider_webhook_deliveries WHERE delivery_id=$1")
+        .bind(format!("github:{hint_id}"))
+        .execute(&relay.app.pool)
+        .await
+        .unwrap();
     let first = connection.id.clone();
     relay
         .installation

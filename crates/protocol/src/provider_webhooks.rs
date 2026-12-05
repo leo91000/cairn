@@ -57,4 +57,9 @@ pub enum Event {
         repository: String,
         payload: Value,
     },
+    GithubHint {
+        name: String,
+        repository: String,
+        payload: Value,
+    },
 }

@@ -269,7 +269,7 @@ impl Relay {
     }
 }
 
-fn active_slots(
+pub(super) fn active_slots(
     registry: &Mutex<HashMap<String, Weak<Semaphore>>>,
     key: &str,
     maximum: usize,

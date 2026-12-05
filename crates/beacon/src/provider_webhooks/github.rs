@@ -19,27 +19,48 @@ pub(super) fn repository(value: &str) -> bool {
         })
 }
 
-pub(super) fn verify(
-    headers: &HeaderMap,
-    body: &[u8],
-    secret: &str,
-    authorized_repository: &str,
-) -> Result<(String, String, Option<Event>), ApiError> {
+pub(super) struct Headers<'a> {
+    signature: Vec<u8>,
+    name: &'a str,
+    id: &'a str,
+}
+
+pub(super) fn headers(headers: &HeaderMap) -> Result<Headers<'_>, ApiError> {
     let signature = header(headers, "x-hub-signature-256")
         .and_then(|header| header.strip_prefix("sha256="))
         .filter(|value| value.len() == 64)
         .and_then(|value| hex::decode(value).ok())
         .ok_or_else(refused)?;
+    let name = header(headers, "x-github-event")
+        .filter(|value| !value.is_empty() && value.len() <= 64)
+        .ok_or_else(invalid)?;
+    let id = header(headers, "x-github-delivery")
+        .filter(|value| uuid(value))
+        .ok_or_else(invalid)?;
+    Ok(Headers {
+        signature,
+        name,
+        id,
+    })
+}
+
+pub(super) fn verify(
+    headers: Headers<'_>,
+    body: &[u8],
+    secret: &str,
+    authorized_repository: &str,
+) -> Result<(String, String, Vec<Event>), ApiError> {
+    let Headers {
+        signature,
+        name,
+        id,
+    } = headers;
     hmac::verify(
         &hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
         body,
         &signature,
     )
     .map_err(|_| refused())?;
-    let name = header(headers, "x-github-event").ok_or_else(invalid)?;
-    let id = header(headers, "x-github-delivery")
-        .filter(|value| uuid(value))
-        .ok_or_else(invalid)?;
     let body: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
     let repository = body["repository"]["full_name"]
         .as_str()
@@ -49,15 +70,39 @@ pub(super) fn verify(
     if canonical != authorized_repository {
         return Err(refused());
     }
-    let event = project(name, &body).map(|mut payload| {
-        payload["receivedAt"] = json!(cairn_protocol::direct::unix_time());
-        Event::Github {
-            name: name.into(),
-            repository: repository.into(),
-            payload,
+    let mut events = Vec::new();
+    if let Some(mut payload) = project(name, &body) {
+        if let Some(payload) = hint(name, &payload) {
+            events.push(Event::GithubHint {
+                name: name.into(),
+                repository: repository.into(),
+                payload,
+            });
         }
-    });
-    Ok((format!("github:{id}"), digest(&canonical), event))
+        if !matches!(name, "status" | "check_run" | "check_suite") {
+            payload["receivedAt"] = json!(cairn_protocol::direct::unix_time());
+            events.push(Event::Github {
+                name: name.into(),
+                repository: repository.into(),
+                payload,
+            });
+        }
+    }
+    Ok((format!("github:{id}"), digest(&canonical), events))
+}
+
+fn hint(name: &str, payload: &Value) -> Option<Value> {
+    let hint = match name {
+        "pull_request" => json!({"number":payload["number"]}),
+        "workflow_run" => {
+            json!({"workflow_run":object(&payload["workflow_run"], &["id", "head_sha"])})
+        }
+        "check_run" => json!({"check_run":object(&payload["check_run"], &["head_sha"])}),
+        "check_suite" => json!({"check_suite":object(&payload["check_suite"], &["head_sha"])}),
+        "status" => json!({"sha":payload["sha"]}),
+        _ => return None,
+    };
+    Some(hint)
 }
 
 // Keep only fields consumed by rule payloads or matching an existing CI condition.

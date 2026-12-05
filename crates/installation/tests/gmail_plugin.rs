@@ -1775,6 +1775,61 @@ async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_time
             .iter()
             .any(|timer| timer["name"] == "reconcile-history")
     );
+    let instance = account.id.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.save_plugin_storage(&instance, "history", &json!("bad fixture state"))
+        })
+        .await
+        .unwrap();
+    tick_timer(&f, &account, &mut session, "reconcile-history").await;
+    for _ in 0..6 {
+        let instance = account.id.clone();
+        f.s.store
+            .transaction(move |db| {
+                let mut failed = db
+                    .plugin_events(&instance, i64::MAX)?
+                    .into_iter()
+                    .find(|event| {
+                        event.name == "timer" && event.payload["name"] == "reconcile-history"
+                    })
+                    .expect("a consumed reconciliation timer must remain retryable");
+                failed.next_attempt_at = 0;
+                db.save_plugin_event(&failed)
+            })
+            .await
+            .unwrap();
+        cairn_installation::plugins::runtime::pump(&f.s, &account, &mut session)
+            .await
+            .unwrap();
+    }
+    let instance = account.id.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.save_plugin_storage(
+                &instance,
+                "history",
+                &json!({"historyId":"18446744073709551601"}),
+            )?;
+            let mut pending = db
+                .plugin_events(&instance, i64::MAX)?
+                .into_iter()
+                .find(|event| event.name == "timer" && event.payload["name"] == "reconcile-history")
+                .unwrap();
+            pending.next_attempt_at = 0;
+            db.save_plugin_event(&pending)
+        })
+        .await
+        .unwrap();
+    cairn_installation::plugins::runtime::pump(&f.s, &account, &mut session)
+        .await
+        .unwrap();
+    let recovered = common::plugin_timers(&f.s.store).await.unwrap();
+    assert!(
+        recovered
+            .iter()
+            .any(|timer| timer["name"] == "reconcile-history")
+    );
     session.stop().await;
 }
 
