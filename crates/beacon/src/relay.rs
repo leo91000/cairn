@@ -909,8 +909,8 @@ async fn serve_socket(
     }
 }
 
-/// A tunnel drains its own queue. Idle tunnels wait for an authenticated ingress
-/// notification. Reconnect starts a new drain even if Beacon previously restarted.
+/// A tunnel drains its own queue. Ingress wakes it immediately, and an idle rescan
+/// recovers a delivery if the database committed without returning a receipt.
 async fn drain_webhooks(service: Service, installation: String, tunnel: Arc<Tunnel>) {
     use super::provider_webhooks;
     use cairn_protocol::provider_webhooks::DELIVERY_PATH;
@@ -920,7 +920,12 @@ async fn drain_webhooks(service: Service, installation: String, tunnel: Arc<Tunn
             return;
         }
         match provider_webhooks::next(&service, &installation).await {
-            Ok(provider_webhooks::NextDelivery::Empty) => tunnel.webhook_ready.notified().await,
+            Ok(provider_webhooks::NextDelivery::Empty) => {
+                tokio::select! {
+                    () = tunnel.webhook_ready.notified() => {},
+                    () = tokio::time::sleep(Duration::from_secs(30)) => {},
+                }
+            }
             Ok(provider_webhooks::NextDelivery::RetryAfter(delay)) => {
                 tokio::select! {
                     () = tunnel.webhook_ready.notified() => {},

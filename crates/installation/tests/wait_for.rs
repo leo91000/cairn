@@ -393,14 +393,70 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
     assert!(waiting["nextCheckAt"].as_i64().is_some_and(|at| at > now()));
     assert!(waiting["observation"].is_null());
     let router = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let request = Request::post(DELIVERY_PATH).header("host", "localhost").header("content-type", "application/json")
-        .extension(ConnectInfo("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()))
-        .extension(InstallationIdentity::trusted(InstallationRole::Owner, ""))
-        .body(Body::from(json!({"provider":"github","sourceId":source.source_id,"connectionId":f.instance,
-            "configurationDigest":fingerprint,"id":"github:fixture","name":"workflow_run","repository":repo,
-            "payload":{"workflow_run":{"id":42,"head_sha":SHA,"conclusion":"success"}}}).to_string())).unwrap();
+    let request = |name: &str, id: &str, payload: Value| {
+        Request::post(DELIVERY_PATH).header("host", "localhost").header("content-type", "application/json")
+            .extension(ConnectInfo("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()))
+            .extension(InstallationIdentity::trusted(InstallationRole::Owner, ""))
+            .body(Body::from(json!({"provider":"github","sourceId":source.source_id,"connectionId":f.instance,
+                "configurationDigest":fingerprint,"id":id,"name":name,"repository":repo,"payload":payload}).to_string())).unwrap()
+    };
+    let instance = f.instance.clone();
+    let revision =
+        f.s.store
+            .plugin_instance(&instance)
+            .await
+            .unwrap()
+            .unwrap()
+            .revision;
+    f.s.store
+        .transaction(move |db| {
+            for number in 0..128 {
+                db.save_plugin_event(&cairn_installation::plugins::queues::Event {
+                    id: format!("full-{number}"),
+                    instance_id: instance.clone(),
+                    revision: revision.clone(),
+                    name: "timer".into(),
+                    payload: Value::Null,
+                    author_id: None,
+                    attempts: 0,
+                    created_at: now(),
+                    next_attempt_at: now(),
+                })?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
     assert_eq!(
-        router.oneshot(request).await.unwrap().status(),
+        router
+            .clone()
+            .oneshot(request(
+                "check_suite",
+                "github:checks",
+                json!({"check_suite":{"head_sha":SHA}})
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let instance = f.instance.clone();
+    f.s.store
+        .transaction(move |db| {
+            for event in db.plugin_events(&instance, i64::MAX)? {
+                db.remove_plugin_event(&event.id)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let workflow = request(
+        "workflow_run",
+        "github:fixture",
+        json!({"workflow_run":{"id":42,"head_sha":SHA,"conclusion":"success"}}),
+    );
+    assert_eq!(
+        router.oneshot(workflow).await.unwrap().status(),
         StatusCode::OK
     );
     let hinted = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].clone();

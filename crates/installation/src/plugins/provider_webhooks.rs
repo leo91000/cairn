@@ -459,7 +459,9 @@ pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
         if db.kv(&receipt)?.is_some() {
             return Ok(false);
         }
-        if db.provider_queue_full(&connection.id)? {
+        let queues_hook = !matches!(&delivery.event, Event::Github { name, .. }
+            if matches!(name.as_str(), "status" | "check_run" | "check_suite"));
+        if queues_hook && db.provider_queue_full(&connection.id)? {
             return Err(Error::unavailable("Plugin webhook queue is full."));
         }
         let notify = match (source.provider, delivery.event) {
@@ -470,7 +472,7 @@ pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
             (Provider::Github { repository: authorized, .. }, Event::Github { name, repository, payload })
                 if authorized.eq_ignore_ascii_case(&repository) => {
                 let notify = super::conditions::github_webhook(db, &repository, &name, &payload)?;
-                if !matches!(name.as_str(), "status" | "check_run" | "check_suite") {
+                if queues_hook {
                     let event = json!({"id":delivery.id,"name":name,"repository":repository,"payload":payload,"sourceId":delivery.source_id,"configurationDigest":delivery.configuration_digest});
                     work::enqueue(db, &connection, "provider-webhook", &event, None)?;
                 }

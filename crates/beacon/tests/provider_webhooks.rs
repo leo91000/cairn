@@ -318,6 +318,28 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
             .get("email")
             .is_none()
     );
+    // A successful DB commit can outlive an HTTP acknowledgement. Inject its
+    // encrypted row without notifying the tunnel and wait for the idle rescan.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    sqlx_core::query::query("UPDATE provider_webhook_deliveries SET payload = $1, next_attempt_at = now() WHERE delivery_id = $2")
+        .bind(encrypted).bind(format!("github:{delivery_id}"))
+        .execute(&relay.app.pool).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let (pending,): (i64,) = query_as(
+                "SELECT count(*) FROM provider_webhook_deliveries WHERE payload IS NOT NULL",
+            )
+            .fetch_one(&relay.app.pool)
+            .await
+            .unwrap();
+            if pending == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("an idle tunnel must recover a committed database row without an ingress notification");
     assert_eq!(
         send(&signature).send().await.unwrap().status(),
         StatusCode::NO_CONTENT
