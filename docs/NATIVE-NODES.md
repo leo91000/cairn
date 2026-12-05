@@ -263,11 +263,18 @@ de fichiers, et un pool plein doit encore pouvoir écrire ses reçus de nettoyag
 Les historiques et artefacts conservés par le manager ne sont pas déplacés dans
 ce pool. Les cgroups bornent CPU/RAM/processus et les débits IO, pas les octets
 occupés. Le contrôleur vérifie aussi que les quotas sont effectivement actifs.
-Il borne aussi strictement les pages sales du périphérique du pool à 256 MiB
-(`/sys/class/bdi/<périphérique>/max_bytes` et `strict_limit`). Un `syncfs` du
-pool attend en effet les écritures de toutes les conversations, chacune à son débit
-plafonné. Sur une partition, dont le disque partage cet état avec ses voisines,
-le contrôleur laisse ce réglage à l’exploitant et le signale dans son journal.
+Au démarrage et à chaque changement de budget, il borne aussi strictement les
+pages sales du périphérique du pool à 256 MiB (`max_bytes` puis `strict_limit`
+dans `/sys/dev/block/<majeur:mineur>/bdi`, Linux 6.2+). Un `syncfs` du pool attend
+en effet les écritures de toutes les conversations, chacune à son débit plafonné
+de 64 MiB/s. Avec cette borne, une écriture tamponnée avance à ce débit au lieu
+d’accumuler des gigaoctets en mémoire. Le noyau convertit `max_bytes` en part du
+seuil global de pages sales ; la valeur relue varie donc avec la mémoire
+disponible. Une borne stricte existante plus basse est conservée. Sur une
+partition, dont le disque partage cet état avec ses voisines, sur un système de
+fichiers sans périphérique bloc ou sans ces réglages, le contrôleur laisse l’état
+inchangé, le signale dans son journal et démarre. Le réglage reste attaché au
+périphérique (par exemple `loopN`) après le démontage du pool.
 
 Pour une nouvelle installation, préparez un volume XFS dédié avec
 `mkfs.xfs -m crc=1,reflink=1 -i projid32bit=1` sur une cible vide, puis montez-le
