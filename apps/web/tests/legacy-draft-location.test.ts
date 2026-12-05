@@ -169,13 +169,17 @@ it.each([false, true])('recovers the sign-in handoff from the departing history 
   expect(reloaded.takeLegacyDraft(path)).toBe('sample')
 })
 
-function storage() {
+function storage(full = false) {
   const entries = new Map<string, string>()
   return {
     get length() { return entries.size },
     key: (index: number) => [...entries.keys()][index] ?? null,
     getItem: (key: string) => entries.get(key) ?? null,
-    setItem: (key: string, value: string) => entries.set(key, value),
+    setItem(key: string, value: string) {
+      if (full)
+        throw new DOMException('Storage full', 'QuotaExceededError')
+      entries.set(key, value)
+    },
     removeItem: (key: string) => entries.delete(key),
   }
 }

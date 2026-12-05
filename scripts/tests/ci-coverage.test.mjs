@@ -937,7 +937,9 @@ describe('parallel CI coverage', () => {
     const overrides = groups.filter(group => Object.hasOwn(group, 'test-timeout-minutes'))
     expect(overrides.map(group => [group.group, group['test-timeout-minutes']])).toEqual([
       ['journeys-1', 14],
+      ['journeys-3', 14],
       ['webkit-1', 14],
+      ['webkit-3', 14],
     ])
     const executionMinutes = Math.max(...groups.map(group => group['test-timeout-minutes'] ?? 10))
 

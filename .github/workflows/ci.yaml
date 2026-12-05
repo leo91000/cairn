@@ -824,6 +824,8 @@ jobs:
           - group: journeys-3
             projects: journeys*
             shard: 3/4
+            # Subdomain draft and conversation suites can push this shard past ten minutes.
+            test-timeout-minutes: 14
           - group: journeys-4
             projects: journeys*
             shard: 4/4
@@ -840,6 +842,8 @@ jobs:
           - group: webkit-3
             projects: layout-webkit-*
             shard: 3/4
+            # Subdomain draft and conversation suites can push this shard past ten minutes.
+            test-timeout-minutes: 14
           - group: webkit-4
             projects: layout-webkit-*
             shard: 4/4
