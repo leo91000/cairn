@@ -158,7 +158,7 @@ impl InitialPreparationBound {
 pub(super) fn initial_preparation_bound(run: &Value) -> InitialPreparationBound {
     let archives = crate::service::run_projects(run)
         .into_iter()
-        .filter(|project| project["sourceMode"] != "local")
+        .filter(|project| project["sourceMode"] != "local" && run.get("delegatedProject").is_none())
         .count() as u64;
     let mut bound = preparation_bound(
         SEED_BUDGET_BYTES,

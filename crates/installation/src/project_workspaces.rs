@@ -60,7 +60,7 @@ pub async fn authorize(s: &Service, bearer: &str) -> Result<Value> {
 }
 
 /// Whether the registered project still matches the one this run was granted.
-fn unchanged(current: &cairn_contracts::Project, granted: &Value) -> bool {
+pub(crate) fn unchanged(current: &cairn_contracts::Project, granted: &Value) -> bool {
     current.settings.path == granted["path"].as_str().unwrap_or("")
         && current.settings.base_branch == granted["baseBranch"].as_str().unwrap_or("")
         && (current.settings.source_mode == "local") == (granted["sourceMode"] == "local")
@@ -68,7 +68,7 @@ fn unchanged(current: &cairn_contracts::Project, granted: &Value) -> bool {
 
 impl Projects {
     /// One open at a time per run and project; entries are dropped once unused.
-    async fn lock(&self, key: String) -> Arc<Mutex<()>> {
+    pub(crate) async fn lock(&self, key: String) -> Arc<Mutex<()>> {
         let mut locks = self.locks.lock().await;
         locks.retain(|_, lock| lock.strong_count() > 0);
         let lock = locks.get(&key).and_then(Weak::upgrade).unwrap_or_default();
@@ -144,8 +144,13 @@ impl Projects {
         .await?;
         let authorization =
             crate::plugins::run_credentials::Authorization::new(s, authority, &credentials);
+        let preparation_run = if run["delegatedProject"]["project"] == project_id {
+            crate::delegation::snapshot::preparation_run(&s.store, &run).await?
+        } else {
+            std::borrow::Cow::Borrowed(&run)
+        };
         let entry = crate::execution::project_seed_authorized(
-            &run,
+            &preparation_run,
             &project,
             &s.config,
             root,
