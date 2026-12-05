@@ -25,6 +25,7 @@ use cairn_contracts::EventKind;
 
 pub(super) const DEADLINE_MESSAGE: &str = "Environment background work reached its time limit.";
 pub(super) const HELD_DEADLINE_CODE: &str = "environment_background_deadline";
+pub(super) const OBSERVATION_STOPPED: &str = "environment_observation_stopped";
 const ENVIRONMENT_UNAVAILABLE: &str = "environment_observation_unavailable";
 const OBSERVATION_TRANSPORT_INTERRUPTED: &str = "environment_observation_transport_interrupted";
 const OBSERVATION_RETRY_GRACE: Duration = Duration::from_secs(30);
@@ -39,7 +40,7 @@ pub(super) fn observation_ended(error: &Error) -> bool {
 
 /// A lost read can be retried while the same owner still holds the environment.
 /// An explicit controller fault must still go through the normal cleanup path.
-pub(super) fn retry_observation(error: &Error, retry_until: &mut Option<Instant>) -> bool {
+fn retry_observation(error: &Error, retry_until: &mut Option<Instant>) -> bool {
     error.code.as_deref() == Some(OBSERVATION_TRANSPORT_INTERRUPTED)
         && observation_request_fits(
             *retry_until.get_or_insert_with(|| Instant::now() + OBSERVATION_RETRY_GRACE),
@@ -50,18 +51,14 @@ fn observation_request_fits(retry_until: Instant) -> bool {
     Instant::now() + ENVIRONMENT_REQUEST_TIMEOUT <= retry_until
 }
 
-pub(super) fn check_observation_dispatch(
-    retry_until: Option<Instant>,
-    expires_at: i64,
-) -> Result<()> {
+fn check_observation_dispatch(retry_until: Option<Instant>, expires_at: i64) -> Result<()> {
     let Some(retry_until) = retry_until else {
         return Ok(());
     };
     if now() >= expires_at {
         return Err(Error::coded(503, HELD_DEADLINE_CODE, DEADLINE_MESSAGE));
     }
-    // Reserve the entire request timeout rather than aborting an active read:
-    // dropping a request in the native controller can close its helper channel.
+    // Reserve the entire request timeout before dispatching to the controller.
     if !observation_request_fits(retry_until) {
         return Err(observation_transport_interrupted(
             "Execution environment observation did not recover.",
@@ -360,13 +357,16 @@ pub(crate) struct Observation {
 
 impl Observation {
     pub(crate) fn capture(run: &serde_json::Value, saved: &RunCheckpoint) -> Option<Self> {
-        let held = saved.held_environment.as_ref()?;
-        Some(Self {
+        Some(Self::for_held(run, saved.held_environment.as_ref()?))
+    }
+
+    pub(super) fn for_held(run: &serde_json::Value, held: &HeldEnvironment) -> Self {
+        Self {
             run: text(run, "id").into(),
             execution: crate::waits::execution_id(run).clone(),
             attempt: held.attempt.clone(),
             generation: held.generation.clone(),
-        })
+        }
     }
 
     pub(crate) fn authorize(&self, db: &Db<'_>) -> crate::error::Result<()> {
@@ -401,6 +401,81 @@ impl Observation {
         crate::capabilities::plugin_packages::Authority::default()
             .with_guard(move |db| observation.authorize(db))
     }
+}
+
+pub(super) struct ObservationRetry<'a> {
+    pub owner: &'a Observation,
+    pub expires_at: i64,
+    pub cancel: &'a tokio_util::sync::CancellationToken,
+}
+
+pub(super) enum ObservationRequest<'a> {
+    LookupJob(&'a str),
+    JobStatus(&'a str),
+    Activity,
+}
+
+impl ObservationRequest<'_> {
+    fn request(&self) -> crate::background_jobs::protocol::Request {
+        use crate::background_jobs::protocol::Request;
+        let request_id = crate::config::id();
+        match self {
+            Self::LookupJob(call_id) => Request::LookupJob {
+                request_id,
+                call_id: (*call_id).into(),
+            },
+            Self::JobStatus(job_id) => Request::JobStatus {
+                request_id,
+                job_id: (*job_id).into(),
+            },
+            Self::Activity => Request::Activity { request_id },
+        }
+    }
+}
+
+pub(super) async fn observe(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+    request: ObservationRequest<'_>,
+    retry: Option<&ObservationRetry<'_>>,
+) -> Result<crate::background_jobs::protocol::Event> {
+    let mut result = request_bound(s, run, Some(attempt), &request.request()).await;
+    let Some(retry) = retry.filter(|retry| retry.owner.attempt == attempt) else {
+        return result;
+    };
+
+    // Each read owns its recovery window. A previous job's outage does not
+    // constrain the remaining jobs after that particular read recovers.
+    let mut retry_until = None;
+    while let Err(error) = &result
+        && retry_observation(error, &mut retry_until)
+    {
+        tokio::select! {
+            biased;
+            () = retry.cancel.cancelled() => return Err(observation_stopped()),
+            () = s.shutdown.cancelled() => return Err(observation_stopped()),
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+        let owner = retry.owner.clone();
+        s.store.read(move |db| owner.authorize(db)).await?;
+        result = request_after_preparation(s, run, Some(attempt), &request.request(), || {
+            if retry.cancel.is_cancelled() || s.shutdown.is_cancelled() {
+                return Err(observation_stopped());
+            }
+            check_observation_dispatch(retry_until, retry.expires_at)
+        })
+        .await;
+    }
+    result
+}
+
+fn observation_stopped() -> Error {
+    Error::coded(
+        503,
+        OBSERVATION_STOPPED,
+        "Execution environment observation stopped.",
+    )
 }
 
 /// A paused lease needs either a live hold or a bounded close observation.
@@ -555,7 +630,7 @@ pub(super) async fn request_tracking_dispatch(
     .await
 }
 
-pub(super) async fn request_after_preparation(
+async fn request_after_preparation(
     s: &crate::service::Service,
     run: &serde_json::Value,
     expected_attempt: Option<&str>,
@@ -617,7 +692,7 @@ pub(super) async fn request_after_preparation(
     )
     .await
     .map_err(|error| {
-        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && !error.is_internal() {
             service_unavailable_response(&[])
         } else if error.is_internal() || !status.is_success() {
             observation_transport_interrupted("Execution environment response was interrupted.")

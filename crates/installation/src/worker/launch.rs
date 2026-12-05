@@ -4,7 +4,7 @@ use super::{
         Checkpoint, PREPARED_BEFORE_PLACEMENT, RetainedCompletion, RunCheckpoint,
         antigravity_execution_id,
     },
-    held::HELD_DEADLINE_CODE,
+    held::{HELD_DEADLINE_CODE, OBSERVATION_STOPPED, ObservationRequest, ObservationRetry},
     output,
 };
 use crate::{
@@ -1330,6 +1330,7 @@ impl Execution<'_> {
             .ok_or_else(|| Error::conflict("Missing retained environment identity."))?;
         s.worker.held.lock().await.insert(self.id.clone());
         let checkpoint = self.checkpoint;
+        let cancel = self.cancel.clone();
         let expires_at = || {
             checkpoint
                 .deadline()
@@ -1343,7 +1344,6 @@ impl Execution<'_> {
             s.mcps.revoke_run(s, &self.id).await?;
             let mut timer = tokio::time::interval(Duration::from_secs(1));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut retry_until = None;
             loop {
                 tokio::select! {
                     () = self.cancel.cancelled() => return Ok(HeldTurn::Close),
@@ -1359,6 +1359,8 @@ impl Execution<'_> {
                 s.store.read(move |db| crate::conversation_lifecycle::require_active_run(db, &run_id)).await?;
                 *self.run = current;
                 let expected_execution = crate::waits::execution_id(self.run).clone();
+                let owner = super::held::Observation::for_held(self.run, &held);
+                let retry = ObservationRetry { owner: &owner, expires_at: expires_at(), cancel: &cancel };
                 let refreshed = match self.refresh_access().await {
                     Err(error) if error.code.as_deref() == Some(HELD_DEADLINE_CODE) => {
                         return Ok(HeldTurn::Expired);
@@ -1366,32 +1368,18 @@ impl Execution<'_> {
                     Err(error) => Err(error),
                     Ok(()) => {
                         if expired() { return Ok(HeldTurn::Expired); }
-                        let observed = super::jobs::refresh_redacted(s, self.run, &self.sensitive.snapshot(), || {
-                            super::held::check_observation_dispatch(retry_until, expires_at())
-                        }).await;
+                        let observed = super::jobs::refresh_redacted(s, self.run, &self.sensitive.snapshot(), Some(&retry)).await;
                         if expired() && observed.as_ref().err().is_none_or(super::held::observation_ended) {
                             return Ok(HeldTurn::Expired);
-                        }
-                        if let Err(error) = &observed
-                            && super::held::retry_observation(error, &mut retry_until)
-                        {
-                            continue;
                         }
                         observed
                     }
                 };
                 if let Err(error) = refreshed {
-                    if super::held::reported_control_failure(&error) {
-                        return Err(error);
+                    if error.code.as_deref() == Some(OBSERVATION_STOPPED) {
+                        return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close });
                     }
-                    let current = s.store.run(&self.id).await?;
-                    if crate::waits::execution_id(&current) != &expected_execution
-                        && current["status"] == RunStatus::Queued
-                        && current["cancelRequestedAt"].is_null()
-                    {
-                        // A scheduler handoff invalidates the previous turn's
-                        // observation authority. Recheck the new selection on
-                        // the next tick instead of stopping its environment.
+                    if self.held_observation_handed_off(&expected_execution, &error).await? {
                         continue;
                     }
                     return Err(error);
@@ -1439,12 +1427,12 @@ impl Execution<'_> {
                     let jobs: i64 = db.0.query_row("SELECT count(*) FROM background_jobs WHERE run_id=? AND (outcome IS NULL OR json_extract(outcome,'$.state')='running')", [id], |row| row.get(0))?;
                     Ok(jobs > 0)
                 }).await?;
-                let activity = super::held::request_after_preparation(
+                let activity = super::held::observe(
                     s,
                     self.run,
-                    Some(&held.attempt),
-                    &crate::background_jobs::protocol::Request::Activity { request_id: crate::config::id() },
-                    || super::held::check_observation_dispatch(retry_until, expires_at()),
+                    &held.attempt,
+                    ObservationRequest::Activity,
+                    Some(&retry),
                 ).await;
                 if expired()
                     && (matches!(activity, Ok(crate::background_jobs::protocol::Event::Activity { .. }))
@@ -1454,7 +1442,6 @@ impl Execution<'_> {
                 }
                 match activity {
                     Ok(crate::background_jobs::protocol::Event::Activity { jobs, containers, .. }) => {
-                        retry_until = None;
                         if !pending && !jobs && !containers {
                             if let Some(retirement) = self.close_idle_environment().await? {
                                 return Ok(retirement);
@@ -1464,8 +1451,15 @@ impl Execution<'_> {
                     }
                     Ok(crate::background_jobs::protocol::Event::Refused { message, .. }) => return Err(Error::unavailable(message)),
                     Ok(_) => return Err(Error::bad_gateway("Invalid environment activity observation.")),
-                    Err(error) if super::held::retry_observation(&error, &mut retry_until) => {}
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        if error.code.as_deref() == Some(OBSERVATION_STOPPED) {
+                            return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close });
+                        }
+                        if self.held_observation_handed_off(&expected_execution, &error).await? {
+                            continue;
+                        }
+                        return Err(error);
+                    }
                 }
             }
         }.await;
@@ -1569,6 +1563,21 @@ impl Execution<'_> {
                 .await?;
         }
         Ok(false)
+    }
+
+    async fn held_observation_handed_off(
+        &self,
+        expected_execution: &Value,
+        error: &Error,
+    ) -> Result<bool> {
+        if super::held::reported_control_failure(error) {
+            return Ok(false);
+        }
+        // A scheduler handoff supersedes the old turn's observation authority.
+        let current = self.s.store.run(&self.id).await?;
+        Ok(crate::waits::execution_id(&current) != expected_execution
+            && current["status"] == RunStatus::Queued
+            && current["cancelRequestedAt"].is_null())
     }
 
     async fn prepare_retained_turn(&mut self, workspace: &mut Workspace) -> Result<()> {
