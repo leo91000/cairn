@@ -106,6 +106,11 @@ async fn copies_exact_unpushed_history_index_and_working_tree_in_both_object_for
 
         symlink("local", parent.join("link")).unwrap();
 
+        // A local history rewrite must leave the child's actual ancestry alone.
+        let info = parent.join(".git/info");
+        fs::create_dir_all(&info).unwrap();
+        fs::write(info.join("grafts"), format!("{head}\n")).unwrap();
+
         let archive = directory.path().join("capture");
         assert_eq!(capture(&parent, &archive, &["extra ' \t", "link"]), 0);
         // Writers in separate workspaces cannot modify the captured bytes or each other.
