@@ -1437,23 +1437,42 @@ test('an idle tab clears a trashed conversation draft after its purge deadline w
     ...trashed,
     lifecycle: 'trash',
     trashedAt: Date.now() - 86400000,
-    purgeAt: Date.now() + 5000,
+    purgeAt: Date.now() + 86400000,
+  })
+  let lookups = 0
+  await page.route(`**/api/chats/${trashed.id}`, async (route) => {
+    if (route.request().method() !== 'GET')
+      return route.continue()
+
+    lookups += 1
+    if (lookups === 1) {
+      const response = await route.fetch()
+      const body = await response.json()
+      await route.fulfill({
+        response,
+        json: { ...body, purgeAt: Date.now() + 3000 },
+      })
+      return
+    }
+
+    await route.fulfill({
+      status: 404,
+      json: { error: 'Chat not found' },
+    })
   })
   const firstLookup = page.waitForResponse(response => response.status() === 200
     && new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.id}`))
-  await page.reload()
+  const purged = page.waitForResponse(response => response.status() === 404
+    && new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.id}`))
+  // Bump the installation store revision so the active list stream rebuilds without waiting for the 15s external-write sweep.
+  await workspace.api('/api/chats', 'POST', {})
   await firstLookup
   expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), draft)).toBe(true)
 
-  await page.route(`**/api/chats/${trashed.id}`, route => route.fulfill({
-    status: 404,
-    json: { error: 'Chat not found' },
-  }), { times: 1 })
-  const purged = page.waitForResponse(response => response.status() === 404
-    && new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.id}`))
   // Keep the workspace idle: no new conversation snapshot and no reload.
   await purged
   await expect.poll(() => page.evaluate(text => Object.values(sessionStorage).includes(text), draft)).toBe(false)
+  expect(lookups).toBe(2)
 })
 
 test('returning from Account reconciles a provisional slug draft and reload keeps the newer UUID draft', async ({ page, workspace }) => {
