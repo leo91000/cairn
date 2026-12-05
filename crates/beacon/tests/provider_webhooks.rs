@@ -49,7 +49,7 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
         ..Connection::draft(
             &uuid::Uuid::new_v4().to_string(),
             "github",
-            json!({"watchRepositories":["octo/app"]}),
+            json!({"watchRepositories":["octo/app","octo/other"]}),
             Vec::new(),
         )
     };
@@ -79,18 +79,7 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     assert!(panel["view"].is_array());
     assert!(!panel["view"].to_string().contains(&secret));
 
-    let mut healthy = connection.clone();
-    healthy.id = uuid::Uuid::new_v4().to_string();
-    healthy.name = "Other webhook".into();
-    healthy.settings["watchRepositories"] = json!(["octo/other"]);
-    let saved = healthy.clone();
-    relay
-        .installation
-        .store
-        .transaction(move |db| db.save_plugin_instance(&saved))
-        .await
-        .unwrap();
-    let other = action(&healthy.id, "show-webhook-secret", "octo/other")
+    let other = action(&connection.id, "show-webhook-secret", "octo/other")
         .send()
         .await
         .unwrap();
@@ -196,18 +185,19 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     let encrypted = pending.1.unwrap();
     assert!(!String::from_utf8_lossy(&encrypted).contains("private commit message"));
 
+    let blocked_source = url.rsplit('/').nth(1).unwrap().to_owned();
     let first = connection.clone();
     relay
         .installation
         .store
         .transaction(move |db| {
-            for count in 0..128 {
+            for count in 0..32 {
                 db.save_plugin_event(&cairn_installation::plugins::queues::Event {
                     id: format!("full-{count}"),
                     instance_id: first.id.clone(),
                     revision: first.revision.clone(),
-                    name: "timer".into(),
-                    payload: Value::Null,
+                    name: "provider-webhook".into(),
+                    payload: json!({"sourceId":blocked_source}),
                     author_id: None,
                     attempts: 0,
                     created_at: now(),
@@ -248,13 +238,14 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     ));
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            if !relay
+            if relay
                 .installation
                 .store
-                .plugin_events(&healthy.id, now())
+                .plugin_events(&connection.id, now())
                 .await
                 .unwrap()
-                .is_empty()
+                .iter()
+                .any(|event| event.payload["repository"] == "octo/other")
             {
                 break;
             }
@@ -262,7 +253,7 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
         }
     })
     .await
-    .expect("the full source must not hold up the other connection");
+    .expect("a backed-up repository must not hold up another repository on the same connection");
     let hint = json!({"repository":{"full_name":"Octo/App"},"action":"synchronize","number":42})
         .to_string();
     let hint_signature = format!(
@@ -350,26 +341,22 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     })
     .await
     .unwrap();
-    assert_eq!(events.len(), 1);
-    assert!(
-        events[0].payload["payload"]["receivedAt"]
-            .as_u64()
-            .is_some()
-    );
+    assert_eq!(events.len(), 2);
+    let first = events
+        .iter()
+        .find(|event| event.payload["repository"] == "Octo/App")
+        .unwrap();
+    assert!(first.payload["payload"]["receivedAt"].as_u64().is_some());
     assert_eq!(
-        events[0].payload["payload"]["commits"][0]["message"],
+        first.payload["payload"]["commits"][0]["message"],
         "private commit message"
     );
     assert!(
-        events[0].payload["payload"]["commits"][0]
+        first.payload["payload"]["commits"][0]
             .get("unknown")
             .is_none()
     );
-    assert!(
-        events[0].payload["payload"]["sender"]
-            .get("email")
-            .is_none()
-    );
+    assert!(first.payload["payload"]["sender"].get("email").is_none());
     // A successful DB commit can outlive an HTTP acknowledgement. Inject its
     // encrypted row without notifying the tunnel and wait for the idle rescan.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -404,7 +391,7 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
             .await
             .unwrap()
             .len(),
-        1
+        2
     );
     stop.cancel();
     after_reconnect.await.unwrap().unwrap();

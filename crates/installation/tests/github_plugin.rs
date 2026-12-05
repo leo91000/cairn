@@ -860,10 +860,29 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
         incoming("rename"),
     )
     .await;
+    let instance = connection.id.clone();
+    let revision = connection.revision.clone();
+    let package_digest = package.digest.clone();
+    f.s.store.transaction(move |db| {
+        let event = db.plugin_hooks(&instance, &revision, &package_digest, cairn_installation::config::now())?
+            .into_iter().find(|hook| hook.external_id == "github:delivery-1").unwrap();
+        db.0.execute(
+            "INSERT INTO hook_rule_admissions(rule_id,event_id,version,instance_id,event,fields,created_at)
+             SELECT u.rule_id,?2,r.version,?1,?3,'[]',?4 FROM hook_rule_uses u
+             JOIN hook_rules r ON r.id=u.rule_id WHERE u.instance_id=?1 AND u.name=?5 LIMIT 1",
+            rusqlite::params![instance,event.id,serde_json::to_string(&event)?,cairn_installation::config::now(),event.name],
+        )?;
+        Ok(())
+    }).await.unwrap();
+    f.github.respond("user/repos?per_page=100&sort=pushed&direction=desc&affiliation=owner,collaborator,organization_member", &json!([
+        {"full_name":"octo/app"},{"full_name":"octo/other"}
+    ]));
+    let mut settings = connection.settings.clone();
+    settings["watchRepositories"] = json!(["octo/app", "octo/other"]);
     let renamed = common::save_plugin(
         &f.s,
         "github",
-        &json!({"name":"New name","enabled":true,"settings":connection.settings}),
+        &json!({"name":"New name","enabled":true,"settings":settings}),
         Some(&connection.id),
     )
     .await
@@ -893,6 +912,12 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
             .any(|hook| hook.external_id == "github:delivery-0")
     );
     assert!(ready.iter().any(|hook| hook.external_id == "run:8:1"));
+    let instance = renamed.id.clone();
+    let revision = renamed.revision.clone();
+    let admission_revision = f.s.store.read(move |db| {
+        Ok(db.0.query_row("SELECT json_extract(event,'$.revision') FROM hook_rule_admissions WHERE instance_id=?1", [&instance], |row| row.get::<_, String>(0))?)
+    }).await.unwrap();
+    assert_eq!(admission_revision, revision);
     cairn_installation::plugins::runtime::begin(&f.s, &renamed, &mut session)
         .await
         .unwrap();

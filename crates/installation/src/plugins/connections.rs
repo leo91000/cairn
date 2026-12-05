@@ -601,8 +601,8 @@ pub async fn save(
     .await
 }
 
-/// Provider hook delivery remains authorized when only connection presentation
-/// or the separate GitHub personal notification preference changes.
+/// Provider hook authority survives connection presentation changes and GitHub
+/// watch-list edits for repositories that remain selected.
 fn same_provider_hook_authority(previous: &Connection, next: &Connection) -> bool {
     if !matches!(next.plugin_id.as_str(), "github" | "gmail") || !next.enabled {
         return false;
@@ -616,6 +616,7 @@ fn same_provider_hook_authority(previous: &Connection, next: &Connection) -> boo
         for settings in [&mut previous.settings, &mut next.settings] {
             if let Some(fields) = settings.as_object_mut() {
                 fields.remove("watchNotifications");
+                fields.remove("watchRepositories");
             }
         }
     }
@@ -1078,11 +1079,21 @@ where
                 && let Some(previous) = &previous
                 && same_provider_hook_authority(previous, &connection)
             {
+                let retained_repositories = if connection.plugin_id == "github" {
+                    let watched = super::provider_webhooks::repositories(&connection);
+                    super::provider_webhooks::repositories(previous)
+                        .into_iter()
+                        .filter(|repo| watched.binary_search(repo).is_ok())
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
                 db.retain_provider_hooks(
                     &connection.id,
                     &connection.plugin_id,
                     &previous.revision,
                     &connection.revision,
+                    &retained_repositories,
                 )?;
             }
             crate::conversation_writers::record_plugin_instruction_changes(

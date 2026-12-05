@@ -178,10 +178,28 @@ impl Db<'_> {
         )?)
     }
 
-    pub(super) fn provider_queue_full(&self, instance: &str) -> Result<bool> {
-        Ok(self.0.query_row(
+    pub(super) fn provider_queue_full(
+        &self,
+        instance: &str,
+        repository_source: Option<&str>,
+    ) -> Result<bool> {
+        let instance_full = self.0.query_row(
             "SELECT count(*) >= 128 FROM (SELECT id FROM plugin_events WHERE instance_id = ?1 LIMIT 128)",
             [instance], |row| row.get::<_, bool>(0),
+        )?;
+        if instance_full {
+            return Ok(true);
+        }
+        let Some(source) = repository_source else {
+            return Ok(false);
+        };
+        // Leave headroom for other repositories even when this repository must
+        // retry indefinitely within its delivery window.
+        Ok(self.0.query_row(
+            "SELECT count(*) >= 32 FROM (SELECT id FROM plugin_events WHERE instance_id=?1
+             AND name='provider-webhook' AND json_extract(payload,'$.sourceId')=?2 LIMIT 32)",
+            params![instance, source],
+            |row| row.get::<_, bool>(0),
         )?)
     }
 

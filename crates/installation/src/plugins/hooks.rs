@@ -113,11 +113,26 @@ impl Db<'_> {
         plugin: &str,
         from: &str,
         to: &str,
+        repositories: &[String],
     ) -> Result<()> {
+        let repositories = serde_json::to_string(repositories)?;
         self.0.execute(
             "UPDATE plugin_hook_events SET revision=?4 WHERE instance_id=?1 AND revision=?3 AND
-             (?2='gmail' OR external_id LIKE 'github:%' OR (name='workflow-run-completed' AND external_id LIKE 'run:%'))",
-            params![instance, plugin, from, to],
+             (?2='gmail' OR (
+                (external_id LIKE 'github:%' OR (name='workflow-run-completed' AND external_id LIKE 'run:%')) AND
+                lower(json_extract(payload,'$.repository')) IN (SELECT value FROM json_each(?5))
+             ))",
+            params![instance, plugin, from, to, repositories],
+        )?;
+        self.0.execute(
+            "UPDATE hook_rule_admissions SET event=json_set(event,'$.revision',?4)
+             WHERE instance_id=?1 AND json_extract(event,'$.revision')=?3 AND
+             (?2='gmail' OR (
+                (json_extract(event,'$.externalId') LIKE 'github:%' OR
+                    (json_extract(event,'$.name')='workflow-run-completed' AND json_extract(event,'$.externalId') LIKE 'run:%')) AND
+                lower(json_extract(event,'$.payload.repository')) IN (SELECT value FROM json_each(?5))
+             ))",
+            params![instance, plugin, from, to, repositories],
         )?;
         Ok(())
     }

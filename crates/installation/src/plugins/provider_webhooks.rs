@@ -64,7 +64,7 @@ fn setting<'a>(connection: &'a Connection, key: &str) -> &'a str {
     connection.settings[key].as_str().unwrap_or("")
 }
 
-fn repositories(connection: &Connection) -> Vec<String> {
+pub(super) fn repositories(connection: &Connection) -> Vec<String> {
     let mut repositories = connection.settings["watchRepositories"]
         .as_array()
         .into_iter()
@@ -466,7 +466,8 @@ pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
             return Ok(false);
         }
         let queues_hook = !matches!(&delivery.event, Event::GithubHint { .. });
-        if queues_hook && db.provider_queue_full(&connection.id)? {
+        let repository_source = matches!(&delivery.event, Event::Github { .. }).then_some(delivery.source_id.as_str());
+        if queues_hook && db.provider_queue_full(&connection.id, repository_source)? {
             return Err(Error::unavailable("Plugin webhook queue is full."));
         }
         let notify = match (source.provider, delivery.event) {
