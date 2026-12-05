@@ -180,8 +180,9 @@ workspace, or inherit it from the conversation. For example:
 The child starts at the parent's exact Git commit in a detached checkout. It
 gets the commit's reachable history, staged Git contents and the current
 working copies of tracked files, including changes in file mode and deletions.
-Optional `includeUntracked` lists individual non-ignored files by exact
-repository-relative path. Both conversations keep their own writable state.
+Optional `includeUntracked` lists individual untracked files by exact
+repository-relative path. Cairn applies repository-local ignore rules.
+Both conversations keep their own writable state.
 The capture uses no remote Git push, and the child's edits stay with the
 child. The requester and target must both be authorized for the project.
 The snapshot is private to the delegated task and follows its deletion
@@ -192,16 +193,17 @@ Python 3, and a managed Linux target. It accepts complete SHA-1 and SHA-256
 checkouts with locally available objects and a resolved index. Shallow or sparse
 checkouts, linked worktrees, submodules and intent-to-add index entries
 (`git add -N`) are refused. The capture and its cleanup reserve two managed job
-slots in the parent. The capture accepts up
-to 64 extra paths, 20,000 files and 128 MiB of encoded data. Each path is at
+slots in the parent. The capture accepts up to 64 extra paths, 20,000 files
+and 128 MiB of encoded data. Each path is at
 most 1,024 UTF-8 bytes. The local capture has a 50-second limit. An installation
 retains up to 128 snapshots and 2 GiB across delegated conversations.
 
 The capture selects repository files and Git objects. It excludes the parent
-home, Git refs and config, agent state, private directories, ignored untracked
-files, and credential and cache paths. Committed content remains part of Git
-history. Regular files and relative symbolic links are supported. Links with
-parent traversal or private targets, hardlinks and special files are refused.
+home, Git refs and config, agent state, private directories, files ignored by
+repository rules, and credential and cache paths. The Git objects reachable from
+the selected commit include the repository's committed contents. Regular files
+and relative symbolic links are supported. Links with parent traversal or
+private targets, hardlinks and special files are refused.
 Pause edits during capture. Cairn reports detected concurrent changes, capture
 errors and unsupported environments. If the child cannot prepare the saved
 checkout, its task status shows the startup error.

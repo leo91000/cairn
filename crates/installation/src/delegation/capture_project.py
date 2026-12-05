@@ -1,6 +1,7 @@
 """Runs as the parent workload inside its admitted environment."""
 import base64
 import contextlib
+import fcntl
 import hashlib
 import os
 import re
@@ -265,18 +266,44 @@ def capture(root, destination, selected):
         print(checksum.hexdigest())
 
 
+@contextlib.contextmanager
+def capture_fence(destination):
+    # The marker survives cleanup until the parent environment is retired.
+    # A late job cannot publish after cleanup has acquired and closed the lock.
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(destination + ".lock", flags, 0o600), "r+b", buffering=0) as fence:
+        metadata = os.fstat(fence.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            fail(25)
+        fcntl.flock(fence.fileno(), fcntl.LOCK_EX)
+        yield fence
+
+
+def close_capture(destination):
+    with capture_fence(destination) as fence:
+        fence.write(b"closed")
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(destination)
+
+
 def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--close":
+        close_capture(sys.argv[2])
+        return
     source, destination, selection = sys.argv[1:]
-    root = os.open("/", DIR)
-    try:
-        with directory(root, source.split("/")[1:]) as project:
-            os.fchdir(project)
-            if not stat.S_ISDIR(os.stat(".git", follow_symlinks=False).st_mode):
-                fail(22)
-            paths = base64.b64decode(selection, validate=True)
-            capture(project, destination, paths.split(b"\0") if paths else [])
-    finally:
-        os.close(root)
+    with capture_fence(destination) as fence:
+        if fence.read(1):
+            fail(27)
+        root = os.open("/", DIR)
+        try:
+            with directory(root, source.split("/")[1:]) as project:
+                os.fchdir(project)
+                if not stat.S_ISDIR(os.stat(".git", follow_symlinks=False).st_mode):
+                    fail(22)
+                paths = base64.b64decode(selection, validate=True)
+                capture(project, destination, paths.split(b"\0") if paths else [])
+        finally:
+            os.close(root)
 
 
 if __name__ == "__main__":

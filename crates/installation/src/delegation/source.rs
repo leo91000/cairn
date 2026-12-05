@@ -116,7 +116,7 @@ impl Source {
         let cleanup_call = json!(id());
         let cleanup_args = json!({
             "name": "Remove delegated project capture",
-            "command": format!("/usr/bin/rm -f -- {path}"),
+            "command": cleanup_command(&path),
         });
         // Cleanup is part of the same owned operation, even if the caller disconnects.
         // The parent execution still owns both jobs and can revoke them at any time.
@@ -174,7 +174,7 @@ impl Source {
                     .start_job(&s, &bearer, cleanup_call, &cleanup_args)
                     .await?;
                 let receipt = source
-                    .wait(&s, &caller, &job, Duration::from_secs(10))
+                    .wait(&s, &caller, &job, Duration::from_secs(60))
                     .await?;
                 if receipt.exit_code != Some(0) || receipt.stopped || receipt.timed_out {
                     return Err(Error::unavailable(
@@ -291,6 +291,7 @@ fn capture_digest(receipt: &Receipt) -> Result<&str> {
         Some(26) => Err(Error::bad(
             "The project has intent-to-add index entries. Stage them or remove the intent and explicitly select those files.",
         )),
+        Some(27) => Err(Error::conflict("The project capture was already closed.")),
         Some(124 | 137) => Err(Error::gateway_timeout(
             "Project capture exceeded 50 seconds.",
         )),
@@ -304,11 +305,19 @@ pub(super) fn capture_command(project: &str, destination: &str, paths: &[String]
     // The paths contain no NUL. The delimiter and base64 keep shell expansion
     // below the runner's command ceiling even when all paths contain quotes.
     let selection = STANDARD.encode(paths.join("\0"));
-    let script = quote(include_str!("capture_project.py"));
     let project = quote(project);
     let destination = quote(destination);
+    snapshot_command(50, &format!("{project} {destination} '{selection}'"))
+}
+
+pub(super) fn cleanup_command(destination: &str) -> String {
+    snapshot_command(55, &format!("--close {}", quote(destination)))
+}
+
+fn snapshot_command(seconds: u32, arguments: &str) -> String {
+    let script = quote(include_str!("capture_project.py"));
     format!(
-        "/usr/bin/timeout --kill-after=2s 50s /usr/bin/python3 -I -c {script} {project} {destination} '{selection}'"
+        "/usr/bin/timeout --kill-after=2s {seconds}s /usr/bin/python3 -I -c {script} {arguments}"
     )
 }
 

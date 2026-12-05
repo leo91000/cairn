@@ -273,3 +273,21 @@ async fn reconciles_a_rolled_back_publication_without_removing_inflight_files() 
     assert!(directory.join(retained).exists());
     assert!(other_download.path().exists());
 }
+
+#[test]
+fn closing_the_capture_fences_a_late_job() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("parent");
+    seed(&parent, "sha1");
+    let archive = directory.path().join("late-snapshot");
+    let cleanup = super::source::cleanup_command(archive.to_str().unwrap());
+    assert!(
+        Command::new("/bin/sh")
+            .args(["-c", &cleanup])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(capture(&parent, &archive, &[]), 27);
+    assert!(!archive.exists());
+}
