@@ -367,6 +367,13 @@ pub(crate) async fn serve_run(
     plan: &Value,
     body: &Value,
 ) -> Result<Response> {
+    // Even rejected requests can build and publish a shared archive. A
+    // delegated seed must only leave the manager through its private transfer.
+    if run.get("delegatedProject").is_some() {
+        return Err(Error::forbidden(
+            "A delegated project snapshot cannot use shared project archives.",
+        ));
+    }
     let projects = crate::service::run_projects(run);
     let project = projects
         .iter()
@@ -548,16 +555,51 @@ mod tests {
         service.shutdown.cancel();
     }
 
-    #[test]
-    fn delegated_workspaces_cannot_use_the_commit_keyed_cache() {
-        let project = crate::config::id();
-        let workspaces = json!([{ "projectId": project, "revision": "a".repeat(40) }]);
-        let mut run =
-            json!({ "snapshot": { "projects": [{ "id": project, "sourceMode": "remote" }] } });
+    #[tokio::test]
+    async fn delegated_workspaces_cannot_use_the_commit_keyed_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let config: Config = serde_json::from_value(json!({
+            "dataDir": root.path().join("data"),
+            "home": root.path().join("home"),
+            "workspaceRoots": [root.path()],
+            "publicUrl": "http://localhost:4310",
+            "host": "127.0.0.1",
+            "port": 0,
+            "codexBin": "unused",
+            "concurrency": 1,
+            "logger": false,
+            "workerEnabled": false,
+            "runnerUrl": "",
+        }))
+        .unwrap();
+        let service = Service::new(config).await.unwrap();
+        let project_id = crate::config::id();
+        let workspace = root.path().join("workspace");
+        let seed = workspace.join(&project_id);
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::write(seed.join("private.txt"), "selected file").unwrap();
+        let workspaces = json!([{ "projectId": project_id, "revision": "a".repeat(40) }]);
+        let mut run = json!({
+            "snapshot": { "projects": [{ "id": project_id, "sourceMode": "remote" }] },
+            "workspaces": workspaces,
+        });
         assert_eq!(archiveable_workspaces(&run, &workspaces), 1);
 
-        run["delegatedProject"] = json!({ "project": project });
+        run["delegatedProject"] = json!({ "project": project_id });
         assert_eq!(archiveable_workspaces(&run, &workspaces), 0);
+        let error = serve_run(
+            &service,
+            &run,
+            root.path(),
+            &json!({ "projectRoot": workspace }),
+            &json!({ "projectId": project_id, "hash": "stale" }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, 403);
+        let cache = service.config.data_dir.join("project-archives");
+        assert!(!cache.exists() || std::fs::read_dir(cache).unwrap().next().is_none());
+        service.shutdown.cancel();
     }
 
     #[tokio::test]
