@@ -351,6 +351,12 @@
     {
       "task": "Review",
       "workspace": {
+        "type": "parent_project\n"
+      }
+    },
+    {
+      "task": "Review",
+      "workspace": {
         "type": "shared"
       }
     },

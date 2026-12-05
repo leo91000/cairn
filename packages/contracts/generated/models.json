@@ -3850,7 +3850,7 @@
           ]
         },
         "type": {
-          "pattern": "^parent_project$",
+          "pattern": "^parent_project(?![\\s\\S])",
           "type": "string"
         }
       },

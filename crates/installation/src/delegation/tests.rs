@@ -438,3 +438,29 @@ except module["Refused"] as error:
         .unwrap();
     assert_eq!(result.code(), Some(29));
 }
+
+#[test]
+fn rejects_an_invalid_archive_directory_before_parsing_entries() {
+    use super::snapshot::archive_entries;
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = tempfile::tempfile().unwrap();
+    // The terminal record announces more entries than the capture format allows.
+    let mut end = [0; 22];
+    end[..4].copy_from_slice(b"PK\x05\x06");
+    let count = 20_004u16.to_le_bytes();
+    end[8..10].copy_from_slice(&count);
+    end[10..12].copy_from_slice(&count);
+    end[16..20].copy_from_slice(&4u32.to_le_bytes());
+    file.write_all(b"stub").unwrap();
+    file.write_all(&end).unwrap();
+    assert!(archive_entries(&mut file).is_err());
+
+    // Even an admissible count must match complete central-directory records.
+    let count = 3u16.to_le_bytes();
+    file.seek(SeekFrom::Start(4)).unwrap();
+    end[8..10].copy_from_slice(&count);
+    end[10..12].copy_from_slice(&count);
+    file.write_all(&end).unwrap();
+    assert!(archive_entries(&mut file).is_err());
+}

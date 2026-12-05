@@ -59,7 +59,8 @@ pub enum DelegationProject {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DelegationWorkspace {
     #[serde(rename = "type")]
-    #[schemars(with = "String", pattern("^parent_project$"))]
+    // An absolute end assertion in both JSON Schema and the JVM regex engine.
+    #[schemars(with = "String", pattern(r"^parent_project(?![\s\S])"))]
     #[ts(type = "\"parent_project\"")]
     pub kind: DelegationWorkspaceType,
     /// Exact repository-relative paths of additional untracked files.

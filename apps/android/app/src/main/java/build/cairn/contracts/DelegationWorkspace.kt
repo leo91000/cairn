@@ -12,6 +12,6 @@ data class DelegationWorkspace(
 ) {
     init {
         includeUntracked?.let { require(it.size <= 64) }
-        require(Regex("^parent_project\$").containsMatchIn(type))
+        require(Regex("^parent_project(?![\\s\\S])").containsMatchIn(type))
     }
 }

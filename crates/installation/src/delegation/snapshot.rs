@@ -9,20 +9,25 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
 use tokio::io::AsyncWriteExt;
-use zip::{CompressionMethod, ZipArchive};
+use zip::{
+    CompressionMethod, ZipArchive,
+    read::{ArchiveOffset, Config as ZipConfig},
+};
 
 const PREFIX: &str = "delegated-project:";
 pub(super) const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_INDEX: u64 = 4 * 1024 * 1024;
 const MAX_FILES: usize = 20_000;
 const MAX_DIRECTORIES: usize = 20_000;
+const MAX_PATH_BYTES: usize = 1024;
+const MAX_ENTRY_NAME: usize = MAX_PATH_BYTES + "files/".len();
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -187,7 +192,7 @@ fn private_component(part: &str) -> bool {
 }
 
 fn valid_path(path: &str) -> bool {
-    path.len() <= 1024
+    path.len() <= MAX_PATH_BYTES
         && !path.contains(['\\', '\0'])
         && path
             .split('/')
@@ -250,9 +255,69 @@ fn check_index(index: &[u8], hash_length: usize) -> Result<HashSet<&str>> {
     Ok(paths)
 }
 
-fn unpack(file: File, staging: &Path, extra: &[String]) -> Result<(String, Vec<u8>)> {
-    let mut archive = ZipArchive::new(file).map_err(zip_error)?;
-    if !(3..=MAX_FILES + 3).contains(&archive.len()) {
+/// The capture emits a single-disk, non-ZIP64 archive with plain central
+/// records and no comment. Check that envelope before the ZIP library's eager
+/// directory allocation. A valid terminal directory also prevents the parser
+/// from searching file contents for another directory after a malformed one.
+pub(super) fn archive_entries(file: &mut File) -> Result<usize> {
+    let file_length = file.metadata()?.len();
+    let mut end = [0; 22];
+    let footer = file_length
+        .checked_sub(end.len() as u64)
+        .ok_or_else(invalid)?;
+    if file_length > MAX_BYTES {
+        return Err(invalid());
+    }
+    file.seek(SeekFrom::Start(footer))?;
+    file.read_exact(&mut end).map_err(|_| invalid())?;
+
+    let count = u16::from_le_bytes(end[10..12].try_into().unwrap()) as usize;
+    let length = u32::from_le_bytes(end[12..16].try_into().unwrap()) as u64;
+    let start = u32::from_le_bytes(end[16..20].try_into().unwrap()) as u64;
+    if end[..4] != *b"PK\x05\x06"
+        || end[4..8] != [0; 4]
+        || end[8..10] != end[10..12]
+        || end[20..] != [0; 2]
+        || !(3..=MAX_FILES + 3).contains(&count)
+        || start == 0
+        || start + length != footer
+    {
+        return Err(invalid());
+    }
+
+    file.seek(SeekFrom::Start(start))?;
+    let mut directory = BufReader::new(file).take(length);
+    let mut name = [0; MAX_ENTRY_NAME];
+    for _ in 0..count {
+        let mut record = [0; 46];
+        directory.read_exact(&mut record).map_err(|_| invalid())?;
+        let name_length = u16::from_le_bytes(record[28..30].try_into().unwrap()) as usize;
+        let local_offset = u32::from_le_bytes(record[42..46].try_into().unwrap()) as u64;
+        if record[..4] != *b"PK\x01\x02"
+            || record[10..12] != [0; 2]
+            || record[30..36] != [0; 6]
+            || !(1..=MAX_ENTRY_NAME).contains(&name_length)
+            || local_offset >= start
+        {
+            return Err(invalid());
+        }
+        directory
+            .read_exact(&mut name[..name_length])
+            .map_err(|_| invalid())?;
+    }
+    if directory.limit() != 0 {
+        return Err(invalid());
+    }
+    Ok(count)
+}
+
+fn unpack(mut file: File, staging: &Path, extra: &[String]) -> Result<(String, Vec<u8>)> {
+    let count = archive_entries(&mut file)?;
+    let config = ZipConfig {
+        archive_offset: ArchiveOffset::Known(0),
+    };
+    let mut archive = ZipArchive::with_config(config, file).map_err(zip_error)?;
+    if archive.len() != count {
         return Err(invalid());
     }
 
