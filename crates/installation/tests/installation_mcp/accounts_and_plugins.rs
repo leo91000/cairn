@@ -2003,7 +2003,10 @@ async fn installation_settings_and_audit_match_and_s3_settings_are_removed_on_ev
     let (_, audit) = http(&owner, "GET", "/api/audit", Value::Null).await;
     let latest = &audit["entries"][0];
     assert_eq!(latest["action"], "conversation.retention.updated");
-    assert_eq!(latest["detail"], json!({ "inactivityDays": 9 }).to_string());
+    assert_eq!(
+        latest["detail"],
+        json!({ "inactivityDays": 9, "nativeStartReserve": 0 }).to_string()
+    );
     for internal in [false, true] {
         let settings = json!({
             "disconnectTimeoutSeconds": if internal { 40 } else { 30 },

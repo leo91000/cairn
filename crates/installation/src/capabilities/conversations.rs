@@ -68,12 +68,12 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
     ChatOperation {
         name: "get_conversation_retention",
         scope: "read",
-        description: "Read the installation inactivity policy. The default is 7 days. Inactive working environments can expire earlier when a native node needs disk space. Zero disables both forms of automatic expiration. Conversations, uploaded attachments, published artifact versions and public links are retained.",
+        description: "Read the installation inactivity delay (default 7 days) and the desired disk reserve in standard conversation starts per native node (default 0). An inactivity delay of zero disables automatic expiration. Conversations, uploaded attachments, published artifact versions and public links are retained.",
     },
     ChatOperation {
         name: "set_conversation_retention",
         scope: "manage",
-        description: "Set the installation inactivity delay, in whole days from 0 through 36500. Inactive environments can expire earlier when a native node needs disk space. Zero disables automatic environment expiration, including under disk pressure. Expiration removes working files and unpushed changes. History, uploaded attachments and published artifacts with their public links are retained. Pending work is protected. Explicit deletion still removes the entire conversation.",
+        description: "Set inactivityDays from 0 through 36500 and optionally nativeStartReserve from 0 through 4. A positive reserve can expire inactive environments in the background to make disk space for standard starts on each native node, even when no work is queued. Omit the reserve to keep its saved value. A zero inactivity delay disables all automatic expiration. A zero reserve disables the background disk reserve. Expiration removes working files and unpushed changes. History, uploaded attachments and published artifacts with their public links are retained. Pending work is protected.",
     },
     ChatOperation {
         name: "get_chat_coding_agent_options",
@@ -211,7 +211,7 @@ impl ChatOperation {
                 schema_for::<ConversationRetention>(Contract::Serialize),
             ),
             "set_conversation_retention" => (
-                schema_for::<ConversationRetention>(Contract::Deserialize),
+                schema_for::<SetConversationRetentionInput>(Contract::Deserialize),
                 schema_for::<ConversationRetention>(Contract::Serialize),
             ),
             "get_chat_coding_agent_options" => (
@@ -410,10 +410,8 @@ impl ChatOperation {
                 json!({})
             }
             "set_conversation_retention" => {
-                let policy: ConversationRetention = decode(input)?;
-                if policy.inactivity_days > 36500 {
-                    return Err(Error::bad("Choose a whole number of days from 0 to 36500."));
-                }
+                let policy: SetConversationRetentionInput = decode(input)?;
+                policy.validate().map_err(Error::bad)?;
                 serde_json::to_value(policy)?
             }
             "get_chat_coding_agent_options" => {

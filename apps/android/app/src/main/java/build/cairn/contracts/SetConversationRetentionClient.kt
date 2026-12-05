@@ -4,5 +4,7 @@ package build.cairn.contracts
 import build.cairn.app.data.CairnApi
 import kotlinx.serialization.json.encodeToJsonElement
 
-suspend fun CairnApi.setConversationRetention(input: ConversationRetention): ConversationRetention =
+suspend fun CairnApi.setConversationRetention(
+    input: SetConversationRetentionInput
+): ConversationRetention =
     send("PUT", "/settings/conversations", contractJson.encodeToJsonElement(input))
