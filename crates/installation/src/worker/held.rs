@@ -28,6 +28,7 @@ pub(super) const HELD_DEADLINE_CODE: &str = "environment_background_deadline";
 const ENVIRONMENT_UNAVAILABLE: &str = "environment_observation_unavailable";
 const OBSERVATION_TRANSPORT_INTERRUPTED: &str = "environment_observation_transport_interrupted";
 const OBSERVATION_RETRY_GRACE: Duration = Duration::from_secs(30);
+const ENVIRONMENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(super) fn observation_ended(error: &Error) -> bool {
     matches!(
@@ -38,9 +39,35 @@ pub(super) fn observation_ended(error: &Error) -> bool {
 
 /// A lost read can be retried while the same owner still holds the environment.
 /// An explicit controller fault must still go through the normal cleanup path.
-pub(super) fn retry_observation(error: &Error, unavailable_since: &mut Option<Instant>) -> bool {
+pub(super) fn retry_observation(error: &Error, retry_until: &mut Option<Instant>) -> bool {
     error.code.as_deref() == Some(OBSERVATION_TRANSPORT_INTERRUPTED)
-        && unavailable_since.get_or_insert_with(Instant::now).elapsed() < OBSERVATION_RETRY_GRACE
+        && observation_request_fits(
+            *retry_until.get_or_insert_with(|| Instant::now() + OBSERVATION_RETRY_GRACE),
+        )
+}
+
+fn observation_request_fits(retry_until: Instant) -> bool {
+    Instant::now() + ENVIRONMENT_REQUEST_TIMEOUT <= retry_until
+}
+
+pub(super) fn check_observation_dispatch(
+    retry_until: Option<Instant>,
+    expires_at: i64,
+) -> Result<()> {
+    let Some(retry_until) = retry_until else {
+        return Ok(());
+    };
+    if now() >= expires_at {
+        return Err(Error::coded(503, HELD_DEADLINE_CODE, DEADLINE_MESSAGE));
+    }
+    // Reserve the entire request timeout rather than aborting an active read:
+    // dropping a request in the native controller can close its helper channel.
+    if !observation_request_fits(retry_until) {
+        return Err(observation_transport_interrupted(
+            "Execution environment observation did not recover.",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn reported_control_failure(error: &Error) -> bool {
@@ -136,6 +163,16 @@ fn service_unavailable_response(body: &[u8]) -> Error {
         return observation_transport_interrupted(message);
     }
     observation_unavailable(message)
+}
+
+fn environment_request_rejected(status: reqwest::StatusCode) -> Error {
+    const MESSAGE: &str = "Execution environment rejected the request.";
+    match status {
+        // The native controller returns 408 after it cancels its helper channel.
+        reqwest::StatusCode::REQUEST_TIMEOUT => observation_unavailable(MESSAGE),
+        reqwest::StatusCode::GATEWAY_TIMEOUT => observation_transport_interrupted(MESSAGE),
+        _ => Error::unavailable(MESSAGE),
+    }
 }
 
 fn control_failure_key(run: &str) -> String {
@@ -502,7 +539,7 @@ pub(crate) async fn request_bound(
     expected_attempt: Option<&str>,
     request: &crate::background_jobs::protocol::Request,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    request_after_preparation(s, run, expected_attempt, request, || {}).await
+    request_after_preparation(s, run, expected_attempt, request, || Ok(())).await
 }
 
 pub(super) async fn request_tracking_dispatch(
@@ -511,15 +548,19 @@ pub(super) async fn request_tracking_dispatch(
     request: &crate::background_jobs::protocol::Request,
     attempted: &mut bool,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    request_after_preparation(s, run, None, request, || *attempted = true).await
+    request_after_preparation(s, run, None, request, || {
+        *attempted = true;
+        Ok(())
+    })
+    .await
 }
 
-async fn request_after_preparation(
+pub(super) async fn request_after_preparation(
     s: &crate::service::Service,
     run: &serde_json::Value,
     expected_attempt: Option<&str>,
     request: &crate::background_jobs::protocol::Request,
-    on_dispatch: impl FnOnce(),
+    on_dispatch: impl FnOnce() -> Result<()>,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
     use crate::background_jobs::{
         Outcome,
@@ -543,14 +584,12 @@ async fn request_after_preparation(
         .post(format!("{url}/runs/{attempt}/environment"))
         .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
         .json(request)
-        .timeout(std::time::Duration::from_secs(
-            if matches!(request, Request::ResumeTurn { .. }) {
-                60
-            } else {
-                12
-            },
-        ));
-    on_dispatch();
+        .timeout(if matches!(request, Request::ResumeTurn { .. }) {
+            Duration::from_secs(60)
+        } else {
+            ENVIRONMENT_REQUEST_TIMEOUT
+        });
+    on_dispatch()?;
     let response = dispatch.send().await.map_err(|error| {
         tracing::debug!(
             run_id = id,
@@ -570,17 +609,7 @@ async fn request_after_preparation(
             reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::SERVICE_UNAVAILABLE
         )
     {
-        if matches!(
-            status,
-            reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::GATEWAY_TIMEOUT
-        ) {
-            return Err(observation_transport_interrupted(
-                "Execution environment rejected the request.",
-            ));
-        }
-        return Err(Error::unavailable(
-            "Execution environment rejected the request.",
-        ));
+        return Err(environment_request_rejected(status));
     }
     let result = crate::process::read_bounded(
         tokio_util::io::StreamReader::new(response.bytes_stream().map_err(std::io::Error::other)),
@@ -827,17 +856,27 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_temporary_observation_errors_receive_a_bounded_retry_window() {
-        let mut unavailable_since = None;
+        let mut retry_until = None;
         let unavailable = observation_transport_interrupted("Node response unavailable");
         let invalid = crate::background_jobs::protocol::invalid_control_frame();
-        assert!(!retry_observation(&invalid, &mut unavailable_since));
-        assert!(unavailable_since.is_none());
+        assert!(!retry_observation(&invalid, &mut retry_until));
+        assert!(retry_until.is_none());
 
-        assert!(retry_observation(&unavailable, &mut unavailable_since));
-        tokio::time::advance(OBSERVATION_RETRY_GRACE - Duration::from_secs(1)).await;
-        assert!(retry_observation(&unavailable, &mut unavailable_since));
+        assert!(retry_observation(&unavailable, &mut retry_until));
+        tokio::time::advance(OBSERVATION_RETRY_GRACE - ENVIRONMENT_REQUEST_TIMEOUT).await;
+        assert!(retry_observation(&unavailable, &mut retry_until));
+        let expires_at = now() + 60_000;
+        assert!(check_observation_dispatch(retry_until, expires_at).is_ok());
+        assert_eq!(
+            check_observation_dispatch(retry_until, now())
+                .unwrap_err()
+                .code
+                .as_deref(),
+            Some(HELD_DEADLINE_CODE)
+        );
         tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(!retry_observation(&unavailable, &mut unavailable_since));
+        assert!(!retry_observation(&unavailable, &mut retry_until));
+        assert!(check_observation_dispatch(retry_until, expires_at).is_err());
     }
 
     #[test]
@@ -855,6 +894,15 @@ mod tests {
             &service_unavailable_response(&[]),
             &mut None
         ));
+    }
+
+    #[test]
+    fn a_native_helper_timeout_does_not_get_a_transport_retry() {
+        let helper_timeout = environment_request_rejected(reqwest::StatusCode::REQUEST_TIMEOUT);
+        assert!(observation_ended(&helper_timeout));
+        assert!(!retry_observation(&helper_timeout, &mut None));
+        let gateway_timeout = environment_request_rejected(reqwest::StatusCode::GATEWAY_TIMEOUT);
+        assert!(retry_observation(&gateway_timeout, &mut None));
     }
 
     #[test]

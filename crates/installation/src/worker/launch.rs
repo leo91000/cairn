@@ -1330,6 +1330,11 @@ impl Execution<'_> {
             .ok_or_else(|| Error::conflict("Missing retained environment identity."))?;
         s.worker.held.lock().await.insert(self.id.clone());
         let checkpoint = self.checkpoint;
+        let expires_at = || {
+            checkpoint
+                .deadline()
+                .map_or(held.expires_at, |deadline| deadline.min(held.expires_at))
+        };
         let expired = || checkpoint.expired() || now() >= held.expires_at;
         let result = async {
             if let Some(account) = self.account.take() {
@@ -1338,7 +1343,7 @@ impl Execution<'_> {
             s.mcps.revoke_run(s, &self.id).await?;
             let mut timer = tokio::time::interval(Duration::from_secs(1));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut unavailable_since = None;
+            let mut retry_until = None;
             loop {
                 tokio::select! {
                     () = self.cancel.cancelled() => return Ok(HeldTurn::Close),
@@ -1361,12 +1366,14 @@ impl Execution<'_> {
                     Err(error) => Err(error),
                     Ok(()) => {
                         if expired() { return Ok(HeldTurn::Expired); }
-                        let observed = super::jobs::refresh_redacted(s, self.run, &self.sensitive.snapshot()).await;
+                        let observed = super::jobs::refresh_redacted(s, self.run, &self.sensitive.snapshot(), || {
+                            super::held::check_observation_dispatch(retry_until, expires_at())
+                        }).await;
                         if expired() && observed.as_ref().err().is_none_or(super::held::observation_ended) {
                             return Ok(HeldTurn::Expired);
                         }
                         if let Err(error) = &observed
-                            && super::held::retry_observation(error, &mut unavailable_since)
+                            && super::held::retry_observation(error, &mut retry_until)
                         {
                             continue;
                         }
@@ -1432,11 +1439,12 @@ impl Execution<'_> {
                     let jobs: i64 = db.0.query_row("SELECT count(*) FROM background_jobs WHERE run_id=? AND (outcome IS NULL OR json_extract(outcome,'$.state')='running')", [id], |row| row.get(0))?;
                     Ok(jobs > 0)
                 }).await?;
-                let activity = super::held::request_bound(
+                let activity = super::held::request_after_preparation(
                     s,
                     self.run,
                     Some(&held.attempt),
                     &crate::background_jobs::protocol::Request::Activity { request_id: crate::config::id() },
+                    || super::held::check_observation_dispatch(retry_until, expires_at()),
                 ).await;
                 if expired()
                     && (matches!(activity, Ok(crate::background_jobs::protocol::Event::Activity { .. }))
@@ -1446,7 +1454,7 @@ impl Execution<'_> {
                 }
                 match activity {
                     Ok(crate::background_jobs::protocol::Event::Activity { jobs, containers, .. }) => {
-                        unavailable_since = None;
+                        retry_until = None;
                         if !pending && !jobs && !containers {
                             if let Some(retirement) = self.close_idle_environment().await? {
                                 return Ok(retirement);
@@ -1456,7 +1464,7 @@ impl Execution<'_> {
                     }
                     Ok(crate::background_jobs::protocol::Event::Refused { message, .. }) => return Err(Error::unavailable(message)),
                     Ok(_) => return Err(Error::bad_gateway("Invalid environment activity observation.")),
-                    Err(error) if super::held::retry_observation(&error, &mut unavailable_since) => {}
+                    Err(error) if super::held::retry_observation(&error, &mut retry_until) => {}
                     Err(error) => return Err(error),
                 }
             }
