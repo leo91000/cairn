@@ -79,7 +79,15 @@ pub(super) fn verify(
                 payload,
             });
         }
-        if !matches!(name, "status" | "check_run" | "check_suite") {
+        let hook = match name {
+            "status" | "check_run" | "check_suite" => false,
+            "pull_request" => matches!(
+                payload["action"].as_str(),
+                Some("opened" | "closed" | "reopened")
+            ),
+            _ => true,
+        };
+        if hook {
             payload["receivedAt"] = json!(cairn_protocol::direct::unix_time());
             events.push(Event::Github {
                 name: name.into(),

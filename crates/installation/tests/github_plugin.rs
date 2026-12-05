@@ -860,14 +860,39 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
         incoming("rename"),
     )
     .await;
-    let mut renamed = connection.clone();
-    renamed.name = "New name".into();
-    renamed.revision = uuid::Uuid::new_v4().to_string();
-    let saved = renamed.clone();
-    f.s.store
-        .transaction(move |db| db.save_plugin_instance(&saved))
-        .await
-        .unwrap();
+    let renamed = common::save_plugin(
+        &f.s,
+        "github",
+        &json!({"name":"New name","enabled":true,"settings":connection.settings}),
+        Some(&connection.id),
+    )
+    .await
+    .unwrap();
+    let renamed: connections::Connection = serde_json::from_value(renamed).unwrap();
+    assert_ne!(renamed.revision, connection.revision);
+    let (instance, revision, digest) = (
+        renamed.id.clone(),
+        renamed.revision.clone(),
+        package.digest.clone(),
+    );
+    let ready =
+        f.s.store
+            .read(move |db| {
+                db.plugin_hooks(
+                    &instance,
+                    &revision,
+                    &digest,
+                    cairn_installation::config::now(),
+                )
+            })
+            .await
+            .unwrap();
+    assert!(
+        ready
+            .iter()
+            .any(|hook| hook.external_id == "github:delivery-0")
+    );
+    assert!(ready.iter().any(|hook| hook.external_id == "run:8:1"));
     cairn_installation::plugins::runtime::begin(&f.s, &renamed, &mut session)
         .await
         .unwrap();

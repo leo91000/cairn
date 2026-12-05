@@ -601,6 +601,27 @@ pub async fn save(
     .await
 }
 
+/// Provider hook delivery remains authorized when only connection presentation
+/// or the separate GitHub personal notification preference changes.
+fn same_provider_hook_authority(previous: &Connection, next: &Connection) -> bool {
+    if !matches!(next.plugin_id.as_str(), "github" | "gmail") || !next.enabled {
+        return false;
+    }
+    let mut previous = previous.clone();
+    let mut next = next.clone();
+    previous.name.clone_from(&next.name);
+    previous.revision.clone_from(&next.revision);
+    previous.updated_at = next.updated_at;
+    if next.plugin_id == "github" {
+        for settings in [&mut previous.settings, &mut next.settings] {
+            if let Some(fields) = settings.as_object_mut() {
+                fields.remove("watchNotifications");
+            }
+        }
+    }
+    previous == next
+}
+
 /// An `ownerOnly` switch widens what granted agents may do, like a grant. `previous`
 /// is set only when an installation agent saves: it may turn the switch off, never on,
 /// and may not move an enabled switch to another credential.
@@ -978,7 +999,8 @@ where
             for expected in &prepared {
                 check_revision(db, expected)?;
             }
-            if let Some(current) = db.plugin_instance(&connection.id)? {
+            let previous = db.plugin_instance(&connection.id)?;
+            if let Some(current) = &previous {
                 if expected_revision
                     .as_ref()
                     .is_some_and(|revision| current.revision != *revision)
@@ -1051,6 +1073,17 @@ where
                 )?;
             } else if let Some(current) = db.plugin_instance(&connection.id)? {
                 connection.agent_ids = current.agent_ids;
+            }
+            if !credential_changed
+                && let Some(previous) = &previous
+                && same_provider_hook_authority(previous, &connection)
+            {
+                db.retain_provider_hooks(
+                    &connection.id,
+                    &connection.plugin_id,
+                    &previous.revision,
+                    &connection.revision,
+                )?;
             }
             crate::conversation_writers::record_plugin_instruction_changes(
                 db,

@@ -107,6 +107,21 @@ impl Db<'_> {
         Ok(())
     }
 
+    pub(super) fn retain_provider_hooks(
+        &self,
+        instance: &str,
+        plugin: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        self.0.execute(
+            "UPDATE plugin_hook_events SET revision=?4 WHERE instance_id=?1 AND revision=?3 AND
+             (?2='gmail' OR external_id LIKE 'github:%' OR (name='workflow-run-completed' AND external_id LIKE 'run:%'))",
+            params![instance, plugin, from, to],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn prune_plugin_hooks(&self, at: i64) -> Result<()> {
         self.0.execute(
             "DELETE FROM plugin_hook_receipts WHERE expires_at<=?1",
