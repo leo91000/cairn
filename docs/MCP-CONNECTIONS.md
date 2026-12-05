@@ -182,12 +182,14 @@ supports ordinary request/response tool calls, not persistent subscriptions,
 server-initiated sampling/elicitation, or resumable background MCP tasks. Tool
 calls and other forwarded operations open an upstream session with bounded
 requests and an 8 MB response limit. Calls time out after 60 seconds.
-That session negotiates its own protocol version, so the gateway replaces the
+That session negotiates its own protocol version, so the gateway drops the
 agent's `io.modelcontextprotocol/protocolVersion`, `clientInfo` and
-`clientCapabilities` request metadata with its own and keeps other `_meta` fields. A modern agent can therefore call a server that supports
-only the session-based protocol. Once the upstream session is open, a failed
-request leaves the connection state unchanged unless the server rejects its
-credentials; failing to connect still marks the connection as failed.
+`clientCapabilities` request metadata, sends those of its own session when that
+session uses the modern protocol, and keeps other `_meta` fields. A modern
+agent can therefore call a server that supports only the session-based
+protocol. Once the upstream session is open, a failed request leaves the
+connection state unchanged unless the server rejects its credentials or refuses
+access; failing to connect still marks the connection as failed.
 
 The gateway can serve `tools/list` from a validated catalogue held in manager
 memory for up to five minutes, capped by the recorded OAuth access token
