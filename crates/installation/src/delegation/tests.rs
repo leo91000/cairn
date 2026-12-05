@@ -2,7 +2,10 @@ use super::snapshot::{MAX_BYTES, restore, validate_selection};
 use std::{
     fs::{self, File},
     io::Write,
-    os::unix::{ffi::OsStrExt, fs::{PermissionsExt, symlink}},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{PermissionsExt, symlink},
+    },
     path::Path,
     process::Command,
 };
@@ -169,7 +172,12 @@ async fn copies_exact_unpushed_history_index_and_working_tree_in_both_object_for
             .output()
             .unwrap();
         assert!(index.status.success());
-        assert!(index.stdout.split(|byte| *byte == 0).any(|line| line == b"S .env.\xff"));
+        assert!(
+            index
+                .stdout
+                .split(|byte| *byte == 0)
+                .any(|line| line == b"S .env.\xff")
+        );
         assert_eq!(
             git(
                 &child,
