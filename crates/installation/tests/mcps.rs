@@ -963,6 +963,12 @@ const server = createServer(async (incoming, response) => {
         result = { tools: [{ name: 'legacy_fixture', inputSchema: { type: 'object' } }] };
     } else if (request.method === 'resources/list') {
         result = { resources: [] };
+    } else if (request.method === 'tools/call' && request.params.arguments.mode === 'unauthorized') {
+        response.writeHead(401).end();
+        return;
+    } else if (request.method === 'tools/call' && request.params.arguments.mode === 'forbidden') {
+        response.writeHead(403).end();
+        return;
     } else if (request.method === 'tools/call' && request.params.arguments.mode === 'rpc_error') {
         response.writeHead(200, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32602, message: 'Invalid arguments' } }));
@@ -1107,6 +1113,41 @@ async fn gateway_translates_modern_agent_requests_for_legacy_servers_and_keeps_t
         .await
         .unwrap();
     assert_eq!(unknown["error"]["message"], "Method not found");
+    assert_eq!(state().await, (json!("connected"), json!("")));
+
+    // Withdrawn access after connecting still belongs to the connection.
+    let forbidden: Value = modern(
+        "tools/call",
+        json!({ "name": "legacy_fixture", "arguments": { "mode": "forbidden" } }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(forbidden.get("result").is_none(), "{forbidden}");
+    assert_eq!(
+        state().await,
+        (json!("error"), json!("The MCP server refused access."))
+    );
+
+    s.mcps.test(&s, connection_id).await.unwrap();
+    assert_eq!(state().await, (json!("connected"), json!("")));
+    let unauthorized: Value = modern(
+        "tools/call",
+        json!({ "name": "legacy_fixture", "arguments": { "mode": "unauthorized" } }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(unauthorized.get("result").is_none(), "{unauthorized}");
+    assert_eq!(state().await.0, json!("needs-auth"));
+
+    s.mcps.test(&s, connection_id).await.unwrap();
     assert_eq!(state().await, (json!("connected"), json!("")));
 
     // Losing the upstream is still a connection failure.
