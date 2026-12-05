@@ -41,22 +41,22 @@ def fail(code):
     raise Refused(code)
 
 
-def git(args, data=None, allowed=(0,)):
+def git_args(args):
+    return ["/usr/bin/git", "--git-dir=.git", "--work-tree=.", *args]
+
+
+def git(args):
     with subprocess.Popen(
-        ["/usr/bin/git", "--git-dir=.git", "--work-tree=.", *args],
-        env=GIT_ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        git_args(args), env=GIT_ENV, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ) as child:
-        if data:
-            child.stdin.write(data)
-        child.stdin.close()
         result = child.stdout.read(4 * 1024 * 1024 + 1)
         if len(result) > 4 * 1024 * 1024:
             child.kill()
             fail(21)
-        if child.wait() not in allowed:
+        if child.wait() != 0:
             fail(22)
-        return child.returncode, result
+        return result
 
 
 def entries(raw):
@@ -176,24 +176,24 @@ def verify_file(root, path):
 
 
 def resolved_index(head):
-    if any(record.startswith(b"S ") for record in entries(git(["ls-files", "-t", "-z"])[1])):
+    if any(record.startswith(b"S ") for record in entries(git(["ls-files", "-t", "-z"]))):
         fail(22)
     # A stage record has no intent-to-add bit. Git's two raw diff views differ
     # when an index entry is an intent, even for an empty working file.
     diff = ["diff", "--cached", "--raw", "--no-ext-diff", "--no-renames", "-z"]
-    visible = git([*diff, "--ita-visible-in-index", head.decode("ascii")])[1]
-    invisible = git([*diff, "--ita-invisible-in-index", head.decode("ascii")])[1]
+    visible = git([*diff, "--ita-visible-in-index", head.decode("ascii")])
+    invisible = git([*diff, "--ita-invisible-in-index", head.decode("ascii")])
     if visible != invisible:
         fail(26)
-    return git(["ls-files", "--stage", "-z"])[1]
+    return git(["ls-files", "--stage", "-z"])
 
 
 def capture(root, destination, selected):
-    if git(["rev-parse", "--git-common-dir"])[1].strip() != b".git":
+    if git(["rev-parse", "--git-common-dir"]).strip() != b".git":
         fail(22)
-    if git(["rev-parse", "--is-shallow-repository"])[1].strip() != b"false":
+    if git(["rev-parse", "--is-shallow-repository"]).strip() != b"false":
         fail(22)
-    head = git(["rev-parse", "--verify", "HEAD^{commit}"])[1].strip()
+    head = git(["rev-parse", "--verify", "HEAD^{commit}"]).strip()
     if not re.fullmatch(rb"(?:[a-f0-9]{40}|[a-f0-9]{64})", head):
         fail(22)
     index = resolved_index(head)
@@ -216,9 +216,18 @@ def capture(root, destination, selected):
         relative(path)
         if not allowed(path) or path in paths:
             fail(23)
-    if extras and git(["check-ignore", "--no-index", "-z", "--stdin"],
-                      b"\0".join(sorted(extras)) + b"\0", (0, 1, 128))[0] != 1:
-        fail(23)
+    if extras:
+        # A leading ./ makes every filename literal to Git, including names
+        # beginning with colon. We only need the exit code, so stdout cannot
+        # fill its pipe while Git is still consuming the selection.
+        selected = b"".join(b"./" + path + b"\0" for path in sorted(extras))
+        ignored = subprocess.run(
+            git_args(["check-ignore", "--no-index", "-z", "--stdin"]),
+            env=GIT_ENV, input=selected, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, check=False,
+        )
+        if ignored.returncode != 1:
+            fail(23)
     files = paths | extras
     if len(files) > MAX_FILES:
         fail(21)
@@ -253,7 +262,7 @@ def capture(root, destination, selected):
                 fail(23)
             if any(verify_file(root, path) != info for path, info in observed.items()):
                 fail(24)
-            if git(["rev-parse", "--verify", "HEAD^{commit}"])[1].strip() != head:
+            if git(["rev-parse", "--verify", "HEAD^{commit}"]).strip() != head:
                 fail(24)
             if resolved_index(head) != index:
                 fail(24)

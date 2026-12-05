@@ -291,3 +291,39 @@ fn closing_the_capture_fences_a_late_job() {
     assert_eq!(capture(&parent, &archive, &[]), 27);
     assert!(!archive.exists());
 }
+
+#[test]
+fn repository_ignore_rules_check_exact_paths_even_for_a_large_selection() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("parent");
+    seed(&parent, "sha1");
+    fs::write(parent.join(".gitignore"), ":foo\nignored/\n").unwrap();
+    fs::write(parent.join(":foo"), "ignored").unwrap();
+    fs::write(parent.join(":(literal)foo"), "selected").unwrap();
+    assert_eq!(
+        capture(
+            &parent,
+            &directory.path().join("literal"),
+            &[":(literal)foo"]
+        ),
+        0,
+    );
+    assert_eq!(
+        capture(&parent, &directory.path().join("ignored-colon"), &[":foo"]),
+        23,
+    );
+    let part = "a".repeat(249);
+    let nested = format!("ignored/{part}/{part}/{part}/{part}");
+    fs::create_dir_all(parent.join(&nested)).unwrap();
+    let paths = (0..64)
+        .map(|i| format!("{nested}/{i:02}"))
+        .collect::<Vec<_>>();
+    for file in &paths {
+        fs::write(parent.join(file), "ignored").unwrap();
+    }
+    let inputs = paths.iter().map(String::as_str).collect::<Vec<_>>();
+    assert_eq!(
+        capture(&parent, &directory.path().join("all-ignored"), &inputs),
+        23,
+    );
+}
