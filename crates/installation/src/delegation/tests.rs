@@ -2,7 +2,7 @@ use super::snapshot::{MAX_BYTES, restore, validate_selection};
 use std::{
     fs::{self, File},
     io::Write,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::{ffi::OsStrExt, fs::{PermissionsExt, symlink}},
     path::Path,
     process::Command,
 };
@@ -58,6 +58,8 @@ fn seed(path: &Path, format: &str) -> String {
     fs::write(path.join(".gitignore"), "ignored\n").unwrap();
     fs::write(path.join(".env.example"), "committed template").unwrap();
     fs::write(path.join(".npmrc"), "engine-strict=true").unwrap();
+    let raw_reserved = std::ffi::OsStr::from_bytes(b".env.\xff");
+    fs::write(path.join(raw_reserved), "committed fixture").unwrap();
     git(path, &["add", "."]);
     git(path, &["commit", "-m", "Published ancestor"]);
     let ancestor = git(path, &["rev-parse", "HEAD"]);
@@ -159,6 +161,15 @@ async fn copies_exact_unpushed_history_index_and_working_tree_in_both_object_for
         assert!(!child.join(".npmrc").exists());
         assert_eq!(git(&child, &["show", ":.npmrc"]), "engine-strict=true");
         assert_eq!(git(&child, &["status", "--porcelain", "--", ".npmrc"]), "");
+        let raw_reserved = std::ffi::OsStr::from_bytes(b".env.\xff");
+        assert!(!child.join(raw_reserved).exists());
+        let index = Command::new("git")
+            .current_dir(&child)
+            .args(["ls-files", "-t", "-z"])
+            .output()
+            .unwrap();
+        assert!(index.status.success());
+        assert!(index.stdout.split(|byte| *byte == 0).any(|line| line == b"S .env.\xff"));
         assert_eq!(
             git(
                 &child,

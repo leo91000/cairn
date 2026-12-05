@@ -153,41 +153,20 @@ pub(super) fn validate_selection(paths: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn private_component(part: &str) -> bool {
-    // Shared with the capture-side path filter in capture_project.py.
-    let part = part.to_ascii_lowercase();
-    (part.starts_with(".env.")
-        && !matches!(
-            part.as_str(),
-            ".env.example" | ".env.sample" | ".env.template"
-        ))
+fn private_component(part: &[u8]) -> bool {
+    // Match Git path bytes the same way as the source filter, even for
+    // committed paths that cannot be represented as UTF-8 working paths.
+    let lowercase = part.to_ascii_lowercase();
+    let part = lowercase.as_slice();
+    (part.starts_with(b".env.")
+        && !matches!(part, b".env.example" | b".env.sample" | b".env.template"))
         || matches!(
-            part.as_str(),
-            ".git"
-                | ".codex"
-                | ".claude"
-                | ".agents"
-                | ".config"
-                | ".ssh"
-                | ".gnupg"
-                | ".aws"
-                | ".cache"
-                | ".local"
-                | "node_modules"
-                | ".git-credentials"
-                | ".netrc"
-                | ".npmrc"
-                | ".pypirc"
-                | ".env"
-                | ".gitconfig"
-                | ".opencode"
-                | ".gemini"
-                | ".antigravity"
-                | ".kube"
-                | ".docker"
-                | ".gcloud"
-                | ".secrets"
-                | ".password-store"
+            part,
+            b".git" | b".codex" | b".claude" | b".agents" | b".config" | b".ssh"
+                | b".gnupg" | b".aws" | b".cache" | b".local" | b"node_modules" | b".git-credentials"
+                | b".netrc" | b".npmrc" | b".pypirc" | b".env" | b".gitconfig" | b".opencode"
+                | b".gemini" | b".antigravity" | b".kube" | b".docker" | b".gcloud" | b".secrets"
+                | b".password-store"
         )
 }
 
@@ -196,7 +175,7 @@ fn valid_path(path: &str) -> bool {
         && !path.contains(['\\', '\0'])
         && path
             .split('/')
-            .all(|part| !matches!(part, "" | "." | "..") && !private_component(part))
+            .all(|part| !matches!(part, "" | "." | "..") && !private_component(part.as_bytes()))
 }
 
 fn invalid() -> Error {
@@ -411,7 +390,7 @@ fn valid_link(target: &str) -> bool {
         && !target.contains(['\\', '\0'])
         && target
             .split('/')
-            .all(|part| part != ".." && !private_component(part))
+            .all(|part| part != ".." && !private_component(part.as_bytes()))
 }
 
 fn git_command(checkout: &Path, args: &[&str], stdin: Stdio) -> Command {
@@ -492,9 +471,7 @@ async fn restore_index(checkout: &Path, head: &str, index: &[u8]) -> Result<()> 
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
     {
-        let private = path
-            .split(|byte| *byte == b'/')
-            .any(|part| std::str::from_utf8(part).is_ok_and(private_component));
+        let private = path.split(|byte| *byte == b'/').any(private_component);
         if private {
             hidden.extend_from_slice(path);
             hidden.push(0);
