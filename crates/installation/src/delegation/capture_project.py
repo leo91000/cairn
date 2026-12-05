@@ -112,12 +112,15 @@ def relative(path):
 
 
 def link_target(target):
-    relative_target = target.decode("utf-8")
+    try:
+        target.decode("utf-8")
+    except UnicodeError:
+        fail(23)
     if target.startswith(b"/") or b"\\" in target or len(target) > 1024:
         fail(23)
     if b".." in target.split(b"/") or not allowed(target):
         fail(23)
-    return relative_target.encode("utf-8")
+    return target
 
 
 class Snapshot:

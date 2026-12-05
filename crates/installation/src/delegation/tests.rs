@@ -224,8 +224,17 @@ fn rejects_ineligible_extra_paths_and_large_files() {
     assert!(validate_selection(&["path".into(), "path".into()]).is_err());
     fs::write(parent.join("ignored"), "ignored").unwrap();
     symlink(directory.path(), parent.join("outside")).unwrap();
+    let raw_target = std::ffi::OsStr::from_bytes(b"relative-\xff");
+    symlink(raw_target, parent.join("raw-link")).unwrap();
     fs::write(directory.path().join("secret"), "outside the project").unwrap();
-    for file in ["ignored", "outside/secret", "outside", "missing", "edit"] {
+    for file in [
+        "ignored",
+        "outside/secret",
+        "outside",
+        "raw-link",
+        "missing",
+        "edit",
+    ] {
         let archive = directory
             .path()
             .join(format!("invalid-{}", crate::config::id()));
