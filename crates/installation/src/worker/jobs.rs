@@ -1,11 +1,11 @@
 //! Durable references to jobs owned by one admitted environment. Commands and
 //! credentials stay in the environment; only bounded completion evidence persists.
-use super::checkpoint::RunCheckpoint;
-use crate::background_jobs::{
-    Outcome,
-    protocol::{Event, Request},
+use super::{
+    checkpoint::RunCheckpoint,
+    held::{self, ObservationRequest, ObservationRetry},
 };
 use crate::{
+    background_jobs::{Outcome, protocol::Event},
     error::{Error, Result},
     service::Service,
     store::Db,
@@ -106,10 +106,15 @@ pub(crate) fn result(
 }
 
 pub(crate) async fn refresh(s: &Service, run: &Value) -> Result<()> {
-    refresh_redacted(s, run, &[]).await
+    refresh_redacted(s, run, &[], None).await
 }
 
-pub(crate) async fn refresh_redacted(s: &Service, run: &Value, history: &[String]) -> Result<()> {
+pub(super) async fn refresh_redacted(
+    s: &Service,
+    run: &Value,
+    history: &[String],
+    retry: Option<&ObservationRetry<'_>>,
+) -> Result<()> {
     let id = text(run, "id").to_owned();
     // Reconcile a lost start acknowledgement without launching a replacement.
     // A negative lookup can race the original request, so leave its reservation
@@ -131,14 +136,12 @@ pub(crate) async fn refresh_redacted(s: &Service, run: &Value, history: &[String
         }
         if let Event::JobLookup {
             job_id: Some(job), ..
-        } = super::held::request_bound(
+        } = held::observe(
             s,
             run,
-            Some(&attempt),
-            &Request::LookupJob {
-                request_id: crate::config::id(),
-                call_id: call_id.clone(),
-            },
+            &attempt,
+            ObservationRequest::LookupJob(&call_id),
+            retry,
         )
         .await?
         {
@@ -208,16 +211,8 @@ pub(crate) async fn refresh_redacted(s: &Service, run: &Value, history: &[String
                     message: "The job's environment was replaced; completion is unknown.".into(),
                 }
             } else {
-                match super::held::request_bound(
-                    s,
-                    run,
-                    Some(&attempt),
-                    &Request::JobStatus {
-                        request_id: crate::config::id(),
-                        job_id: job.clone(),
-                    },
-                )
-                .await?
+                match held::observe(s, run, &attempt, ObservationRequest::JobStatus(&job), retry)
+                    .await?
                 {
                     Event::JobStatus {
                         job_id, outcome, ..

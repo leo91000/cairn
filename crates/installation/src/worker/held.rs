@@ -1,7 +1,8 @@
 //! A live environment can outlast its provider turn. Its original execution
 //! future remains the sole owner of cleanup, cancellation and the node lease.
 use futures_util::TryStreamExt;
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
+use tokio::time::Instant;
 
 tokio::task_local! {
     /// Stable JSON-RPC identity scoped to the authenticated request.
@@ -24,13 +25,27 @@ use cairn_contracts::EventKind;
 
 pub(super) const DEADLINE_MESSAGE: &str = "Environment background work reached its time limit.";
 pub(super) const HELD_DEADLINE_CODE: &str = "environment_background_deadline";
+pub(super) const OBSERVATION_STOPPED: &str = "environment_observation_stopped";
+pub(super) const OBSERVATION_HANDED_OFF: &str = "environment_observation_handed_off";
 const ENVIRONMENT_UNAVAILABLE: &str = "environment_observation_unavailable";
+const OBSERVATION_TRANSPORT_INTERRUPTED: &str = "environment_observation_transport_interrupted";
+const OBSERVATION_RETRY_GRACE: Duration = Duration::from_secs(30);
+const ENVIRONMENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(super) fn observation_ended(error: &Error) -> bool {
     matches!(
         error.code.as_deref(),
-        Some(HELD_DEADLINE_CODE | ENVIRONMENT_UNAVAILABLE)
+        Some(HELD_DEADLINE_CODE | ENVIRONMENT_UNAVAILABLE | OBSERVATION_TRANSPORT_INTERRUPTED)
     )
+}
+
+pub(super) fn observation_transport_failed(error: &Error) -> bool {
+    error.code.as_deref() == Some(OBSERVATION_TRANSPORT_INTERRUPTED)
+}
+
+fn observation_retry_deadline(until: Instant, expires_at: i64) -> Instant {
+    let remaining = expires_at.saturating_sub(now()).max(0) as u64;
+    until.min(Instant::now() + Duration::from_millis(remaining))
 }
 
 pub(super) fn reported_control_failure(error: &Error) -> bool {
@@ -107,6 +122,25 @@ pub(super) fn close_control_failure(
 
 fn observation_unavailable(message: &str) -> Error {
     Error::coded(503, ENVIRONMENT_UNAVAILABLE, message)
+}
+
+fn observation_transport_interrupted(message: &str) -> Error {
+    Error::coded(503, OBSERVATION_TRANSPORT_INTERRUPTED, message)
+}
+
+fn environment_request_rejected(status: reqwest::StatusCode, transport_unavailable: bool) -> Error {
+    const MESSAGE: &str = "Execution environment rejected the request.";
+    match status {
+        // The native controller returns 408 after it cancels its helper channel.
+        reqwest::StatusCode::SERVICE_UNAVAILABLE if transport_unavailable => {
+            observation_transport_interrupted(MESSAGE)
+        }
+        reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+            observation_unavailable(MESSAGE)
+        }
+        reqwest::StatusCode::GATEWAY_TIMEOUT => observation_transport_interrupted(MESSAGE),
+        _ => Error::unavailable(MESSAGE),
+    }
 }
 
 fn control_failure_key(run: &str) -> String {
@@ -294,16 +328,27 @@ pub(crate) struct Observation {
 
 impl Observation {
     pub(crate) fn capture(run: &serde_json::Value, saved: &RunCheckpoint) -> Option<Self> {
-        let held = saved.held_environment.as_ref()?;
-        Some(Self {
+        Some(Self::for_held(run, saved.held_environment.as_ref()?))
+    }
+
+    pub(super) fn for_held(run: &serde_json::Value, held: &HeldEnvironment) -> Self {
+        Self {
             run: text(run, "id").into(),
             execution: crate::waits::execution_id(run).clone(),
             attempt: held.attempt.clone(),
             generation: held.generation.clone(),
-        })
+        }
     }
 
     pub(crate) fn authorize(&self, db: &Db<'_>) -> crate::error::Result<()> {
+        self.authorize_current(db, None)
+    }
+
+    fn authorize_current(
+        &self,
+        db: &Db<'_>,
+        admission_revision: Option<&serde_json::Value>,
+    ) -> Result<()> {
         use crate::error::{Error, required};
         let run = required(db.run(&self.run)?, "Run not found")?;
         let saved = required(
@@ -316,6 +361,41 @@ impl Observation {
         )?;
         let changed = || Error::forbidden("The observed environment ended or changed.");
         let held = owned_hold(db, &run, &saved, &self.attempt).ok_or_else(changed)?;
+        if let Some(revision) = admission_revision {
+            crate::environment_expiration::require_admission_revision(&run, revision)?;
+            crate::nodes::require_node(&current)?;
+            let node = saved
+                .node_id
+                .as_ref()
+                .and_then(|id| id.as_deref())
+                .unwrap_or(crate::nodes::LOCAL_NODE_ID);
+            if !crate::nodes::agent_allows(&current, node) {
+                return Err(Error::forbidden(
+                    "This agent cannot use the observed execution node.",
+                ));
+            }
+            if node != crate::nodes::LOCAL_NODE_ID {
+                let enrolled = required(db.node_boundary(node)?, "Execution node removed.")?;
+                if enrolled["revoked"] == true
+                    || crate::native::policy::node_native(&enrolled)
+                        && !crate::native::policy::allows(db, &run, &enrolled)?
+                {
+                    return Err(Error::forbidden(
+                        "The observed execution node is no longer authorized.",
+                    ));
+                }
+            }
+            if crate::waits::execution_id(&run) != &self.execution
+                && held.generation == self.generation
+                && run["status"] == RunStatus::Queued
+            {
+                return Err(Error::coded(
+                    409,
+                    OBSERVATION_HANDED_OFF,
+                    "The observed turn changed.",
+                ));
+            }
+        }
         if crate::waits::execution_id(&run) != &self.execution
             || held.generation != self.generation
             || crate::waits::Owner::for_run(db, &run)?.run_id() != self.run
@@ -335,6 +415,154 @@ impl Observation {
         crate::capabilities::plugin_packages::Authority::default()
             .with_guard(move |db| observation.authorize(db))
     }
+}
+
+pub(super) struct ObservationRetry<'a> {
+    pub owner: &'a Observation,
+    pub expires_at: i64,
+    pub cancel: &'a tokio_util::sync::CancellationToken,
+    pub admission_revision: &'a serde_json::Value,
+}
+
+impl ObservationRetry<'_> {
+    fn check_running(&self, s: &crate::service::Service) -> Result<()> {
+        if self.cancel.is_cancelled() || s.shutdown.is_cancelled() {
+            return Err(observation_stopped());
+        }
+        if now() >= self.expires_at {
+            return Err(Error::coded(503, HELD_DEADLINE_CODE, DEADLINE_MESSAGE));
+        }
+        Ok(())
+    }
+
+    async fn authorize(&self, s: &crate::service::Service, run: &serde_json::Value) -> Result<()> {
+        let owner = self.owner.clone();
+        let revision = self.admission_revision.clone();
+        let authority = crate::capabilities::plugin_packages::Authority::default()
+            .with_guard(move |db| owner.authorize_current(db, Some(&revision)));
+        crate::delegation::authorize_async_with(s, run, authority).await?;
+        self.check_running(s)
+    }
+}
+
+pub(super) enum ObservationRequest<'a> {
+    LookupJob(&'a str),
+    JobStatus(&'a str),
+    Activity,
+}
+
+impl ObservationRequest<'_> {
+    fn request(&self) -> crate::background_jobs::protocol::Request {
+        use crate::background_jobs::protocol::Request;
+        let request_id = crate::config::id();
+        match self {
+            Self::LookupJob(call_id) => Request::LookupJob {
+                request_id,
+                call_id: (*call_id).into(),
+            },
+            Self::JobStatus(job_id) => Request::JobStatus {
+                request_id,
+                job_id: (*job_id).into(),
+            },
+            Self::Activity => Request::Activity { request_id },
+        }
+    }
+}
+
+pub(super) async fn observe(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+    request: ObservationRequest<'_>,
+    retry: Option<&ObservationRetry<'_>>,
+) -> Result<crate::background_jobs::protocol::Event> {
+    let result = if let Some(retry) = retry.filter(|retry| retry.owner.attempt == attempt) {
+        observe_with_retry(s, run, attempt, &request, retry).await
+    } else {
+        request_bound(s, run, Some(attempt), &request.request()).await
+    };
+    // Persist a received controller fault even when its retry budget expired
+    // while the manager was reading the response.
+    if matches!(
+        request,
+        ObservationRequest::LookupJob(_) | ObservationRequest::JobStatus(_)
+    ) {
+        record_job_control_failure(s, text(run, "id"), attempt, &result).await;
+    }
+    result
+}
+
+async fn observe_with_retry(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+    request: &ObservationRequest<'_>,
+    retry: &ObservationRetry<'_>,
+) -> Result<crate::background_jobs::protocol::Event> {
+    let mut result =
+        request_after_preparation(s, run, Some(attempt), &request.request(), async || {
+            retry.check_running(s)
+        })
+        .await;
+
+    // Each read owns its recovery window. A previous job's outage does not
+    // constrain the remaining jobs after that particular read recovers.
+    let until = Instant::now() + OBSERVATION_RETRY_GRACE;
+    while result.as_ref().is_err_and(observation_transport_failed) {
+        retry.check_running(s)?;
+        let deadline = observation_retry_deadline(until, retry.expires_at);
+        if Instant::now() >= deadline {
+            break;
+        }
+        let read = async {
+            use crate::background_jobs::{Outcome, protocol::Event};
+
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let response =
+                request_after_preparation(s, run, Some(attempt), &request.request(), async || {
+                    retry.authorize(s, run).await?;
+                    if Instant::now() >= deadline {
+                        return Err(observation_transport_interrupted(
+                            "Execution environment observation did not recover.",
+                        ));
+                    }
+                    Ok(())
+                })
+                .await;
+            // Grants can change while the read is on the wire. Controller
+            // refusals and confirmed faults go straight to settlement.
+            if matches!(
+                &response,
+                Ok(Event::Activity { .. }
+                    | Event::JobLookup { .. }
+                    | Event::JobStatus {
+                        outcome: Outcome::Running | Outcome::Finished { .. },
+                        ..
+                    })
+            ) {
+                retry.authorize(s, run).await?;
+            }
+            response
+        };
+        // The enrolled-node relay owns the forwarded call. Stop the manager's
+        // read-only retry when its owner stops or its observation budget ends.
+        result = tokio::select! {
+            biased;
+            response = read => response,
+            () = retry.cancel.cancelled() => return Err(observation_stopped()),
+            () = s.shutdown.cancelled() => return Err(observation_stopped()),
+            () = tokio::time::sleep_until(deadline) => return retry.check_running(s).and(result),
+        };
+    }
+    result
+}
+
+fn observation_stopped() -> Error {
+    Error::coded(
+        503,
+        OBSERVATION_STOPPED,
+        "Execution environment observation stopped.",
+    )
 }
 
 /// A paused lease needs either a live hold or a bounded close observation.
@@ -473,7 +701,7 @@ pub(crate) async fn request_bound(
     expected_attempt: Option<&str>,
     request: &crate::background_jobs::protocol::Request,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    request_after_preparation(s, run, expected_attempt, request, || {}).await
+    request_after_preparation(s, run, expected_attempt, request, async || Ok(())).await
 }
 
 pub(super) async fn request_tracking_dispatch(
@@ -482,7 +710,11 @@ pub(super) async fn request_tracking_dispatch(
     request: &crate::background_jobs::protocol::Request,
     attempted: &mut bool,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    request_after_preparation(s, run, None, request, || *attempted = true).await
+    request_after_preparation(s, run, None, request, async || {
+        *attempted = true;
+        Ok(())
+    })
+    .await
 }
 
 async fn request_after_preparation(
@@ -490,12 +722,9 @@ async fn request_after_preparation(
     run: &serde_json::Value,
     expected_attempt: Option<&str>,
     request: &crate::background_jobs::protocol::Request,
-    on_dispatch: impl FnOnce(),
+    on_dispatch: impl AsyncFnOnce() -> Result<()>,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    use crate::background_jobs::{
-        Outcome,
-        protocol::{Event, Request},
-    };
+    use crate::background_jobs::protocol::Request;
     use crate::error::Error;
     let id = text(run, "id");
     let saved = RunCheckpoint::load(&s.store, id)
@@ -514,41 +743,40 @@ async fn request_after_preparation(
         .post(format!("{url}/runs/{attempt}/environment"))
         .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
         .json(request)
-        .timeout(std::time::Duration::from_secs(
-            if matches!(request, Request::ResumeTurn { .. }) {
-                60
-            } else {
-                12
-            },
-        ));
-    on_dispatch();
-    let response = dispatch.send().await.map_err(|_| {
-        observation_unavailable("Environment request outcome is unknown; do not restart this job.")
+        .timeout(if matches!(request, Request::ResumeTurn { .. }) {
+            Duration::from_secs(60)
+        } else {
+            ENVIRONMENT_REQUEST_TIMEOUT
+        });
+    on_dispatch().await?;
+    let response = dispatch.send().await.map_err(|error| {
+        tracing::debug!(
+            run_id = id,
+            %attempt,
+            timeout = error.is_timeout(),
+            connect = error.is_connect(),
+            "Environment request failed before response headers"
+        );
+        observation_transport_interrupted(
+            "Environment request outcome is unknown; do not restart this job.",
+        )
     })?;
     let status = response.status();
     if !status.is_success() && status != reqwest::StatusCode::BAD_GATEWAY {
-        if matches!(
-            status,
-            reqwest::StatusCode::SERVICE_UNAVAILABLE
-                | reqwest::StatusCode::REQUEST_TIMEOUT
-                | reqwest::StatusCode::GATEWAY_TIMEOUT
-        ) {
-            return Err(observation_unavailable(
-                "Execution environment rejected the request.",
-            ));
-        }
-        return Err(Error::unavailable(
-            "Execution environment rejected the request.",
-        ));
+        let transport_unavailable = response
+            .headers()
+            .get(crate::nodes::transport::NODE_TRANSPORT_UNAVAILABLE_HEADER)
+            .is_some_and(|value| value == "1");
+        return Err(environment_request_rejected(status, transport_unavailable));
     }
-    let result = crate::process::read_bounded(
+    crate::process::read_bounded(
         tokio_util::io::StreamReader::new(response.bytes_stream().map_err(std::io::Error::other)),
         256 * 1024,
     )
     .await
     .map_err(|error| {
         if error.is_internal() || !status.is_success() {
-            observation_unavailable("Execution environment response was interrupted.")
+            observation_transport_interrupted("Execution environment response was interrupted.")
         } else {
             crate::background_jobs::protocol::invalid_control_frame()
         }
@@ -565,37 +793,40 @@ async fn request_after_preparation(
                 return Err(Error::coded(502, code, message));
             }
             // A gateway-generated failure carries no proof of a controller fault.
-            return Err(observation_unavailable(message));
+            return Err(observation_transport_interrupted(message));
         }
         serde_json::from_slice(&bytes)
             .ok()
             .filter(|reply| observation_reply_matches(request, reply))
             .ok_or_else(crate::background_jobs::protocol::invalid_control_frame)
-    });
-    if matches!(
-        request,
-        Request::LookupJob { .. } | Request::JobStatus { .. }
-    ) {
-        let failure = match &result {
-            Err(error) if reported_control_failure(error) => Some(error.message.as_str()),
-            Ok(Event::JobStatus {
-                outcome: Outcome::Unknown { .. },
-                ..
-            }) => {
-                // Only the controller can report an unknown workload here. The
-                // manager's expiry marker is stored locally and cannot be returned.
-                Some("Workload ownership is unknown; environment fencing is required.")
-            }
-            _ => None,
-        };
-        if let Some(message) = failure
-            && let Err(store_error) =
-                remember_observed_control_failure(s, id, attempt, message).await
-        {
-            tracing::warn!(run_id = id, %attempt, error = %store_error, "Could not save an observed background control failure");
+    })
+}
+
+async fn record_job_control_failure(
+    s: &crate::service::Service,
+    id: &str,
+    attempt: &str,
+    result: &Result<crate::background_jobs::protocol::Event>,
+) {
+    use crate::background_jobs::{Outcome, protocol::Event};
+
+    let failure = match result {
+        Err(error) if reported_control_failure(error) => Some(error.message.as_str()),
+        Ok(Event::JobStatus {
+            outcome: Outcome::Unknown { .. },
+            ..
+        }) => {
+            // Only the controller can report an unknown workload here. The
+            // manager's expiry marker is stored locally and cannot be returned.
+            Some("Workload ownership is unknown; environment fencing is required.")
         }
+        _ => None,
+    };
+    if let Some(message) = failure
+        && let Err(error) = remember_observed_control_failure(s, id, attempt, message).await
+    {
+        tracing::warn!(run_id = id, %attempt, %error, "Could not save an observed background control failure");
     }
-    result
 }
 
 pub(crate) async fn start_job(
@@ -779,6 +1010,44 @@ pub(crate) async fn turn_receipt(
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn observations_retry_only_transport_failures_within_the_original_hold() {
+        let unavailable = observation_transport_interrupted("Node response unavailable");
+        let invalid = crate::background_jobs::protocol::invalid_control_frame();
+        assert!(observation_transport_failed(&unavailable));
+        assert!(!observation_transport_failed(&invalid));
+
+        let start = Instant::now();
+        let until = start + OBSERVATION_RETRY_GRACE;
+        assert_eq!(observation_retry_deadline(until, now() + 60_000), until);
+        assert_eq!(observation_retry_deadline(until, now()), start);
+
+        let short_hold = observation_retry_deadline(until, now() + 1_000);
+        assert!(short_hold > start && short_hold < until);
+    }
+
+    #[test]
+    fn service_unavailable_retries_only_identified_transport_errors() {
+        let transport =
+            environment_request_rejected(reqwest::StatusCode::SERVICE_UNAVAILABLE, true);
+        let controller =
+            environment_request_rejected(reqwest::StatusCode::SERVICE_UNAVAILABLE, false);
+        assert!(observation_transport_failed(&transport));
+        assert!(observation_ended(&controller));
+        assert!(!observation_transport_failed(&controller));
+    }
+
+    #[test]
+    fn a_native_helper_timeout_does_not_get_a_transport_retry() {
+        let helper_timeout =
+            environment_request_rejected(reqwest::StatusCode::REQUEST_TIMEOUT, false);
+        assert!(observation_ended(&helper_timeout));
+        assert!(!observation_transport_failed(&helper_timeout));
+        let gateway_timeout =
+            environment_request_rejected(reqwest::StatusCode::GATEWAY_TIMEOUT, false);
+        assert!(observation_transport_failed(&gateway_timeout));
+    }
+
     #[test]
     fn a_job_observation_requires_the_requested_event_and_identity() {
         use crate::background_jobs::{
@@ -886,6 +1155,26 @@ mod tests {
             saved.store_in(db,"observed")?;
             let observation = Observation::capture(&record,&saved).unwrap();
             observation.authorize(db)?;
+            let revision = &record["environmentAdmissionRevision"];
+            observation.authorize_current(db, Some(revision))?;
+            assert!(observation.authorize_current(db, Some(&json!("other-revision"))).is_err());
+
+            let mut agent = db.agent(crate::config::MAIN_AGENT_ID)?.unwrap();
+            let nodes = agent.settings.access.nodes.replace(Vec::new());
+            db.save_agent(&agent)?;
+            let error = observation.authorize_current(db, Some(revision)).unwrap_err();
+            assert_eq!(error.message, "This agent has no authorized execution node.");
+            agent.settings.access.nodes = Some(vec![crate::nodes::LOCAL_NODE_ID.into()]);
+            db.save_agent(&agent)?;
+            let mut other_node = saved.clone();
+            other_node.node_id = Some(Some(crate::config::id()));
+            other_node.store_in(db, "observed")?;
+            let error = observation.authorize_current(db, Some(revision)).unwrap_err();
+            assert_eq!(error.message, "This agent cannot use the observed execution node.");
+            saved.store_in(db, "observed")?;
+            agent.settings.access.nodes = nodes;
+            db.save_agent(&agent)?;
+
             let mut replaced = saved.clone();
             replaced.held_environment.as_mut().unwrap().generation = "replacement".into();
             replaced.store_in(db,"observed")?;
