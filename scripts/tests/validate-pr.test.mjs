@@ -23,39 +23,36 @@ function runRequiredValidationCli(results) {
 describe('pR validation', () => {
   it('includes platform and contract checks for indirect shared inputs', () => {
     for (const file of ['crates/contracts/src/lib.rs', 'packages/contracts/generated/models.json', 'scripts/dev/generate-contracts.mjs', 'tests/fixtures/resume-contracts.json', 'pnpm-lock.yaml', '.github/workflows/pr.yaml', 'scripts/ci/pr-validation-scope.mjs'])
-      expect(validationScope([file])).toEqual({ android: true, contracts: true, browser: true })
-    expect(validationScope(['apps/web/src/main.ts'])).toEqual({ android: false, contracts: false, browser: true })
-    expect(validationScope(['apps/android/app/src/main/java/build/cairn/contracts/ResumeRunClient.kt'])).toEqual({ android: true, contracts: true, browser: false })
-    expect(validationScope(['apps/android/app/src/main/java/build/cairn/boundary/Wire.kt'])).toEqual({ android: true, contracts: true, browser: false })
-    expect(validationScope(['apps/android/app/build.gradle.kts'])).toEqual({ android: true, contracts: false, browser: false })
-    expect(validationScope(['crates/installation/src/lib.rs'])).toEqual({ android: false, contracts: true, browser: true })
-    expect(validationScope(['rust-toolchain.toml'])).toEqual({ android: false, contracts: true, browser: true })
-    expect(validationScope(['scripts/dev/generate-contracts.mjs'])).toEqual({ android: true, contracts: true, browser: true })
-    expect(validationScope(['tests/e2e/chats.spec.ts'])).toEqual({ android: false, contracts: false, browser: true })
-    expect(validationScope(['scripts/ci/prepare-browser-build-dependencies.mjs'])).toEqual({ android: false, contracts: false, browser: true })
-    expect(validationScope(['docs/README.md'])).toEqual({ android: false, contracts: false, browser: false })
+      expect(validationScope([file])).toEqual({ android: true, contracts: true })
+    expect(validationScope(['apps/web/src/main.ts'])).toEqual({ android: false, contracts: false })
+    expect(validationScope(['apps/android/app/src/main/java/build/cairn/contracts/ResumeRunClient.kt'])).toEqual({ android: true, contracts: true })
+    expect(validationScope(['apps/android/app/src/main/java/build/cairn/boundary/Wire.kt'])).toEqual({ android: true, contracts: true })
+    expect(validationScope(['apps/android/app/build.gradle.kts'])).toEqual({ android: true, contracts: false })
+    expect(validationScope(['crates/installation/src/lib.rs'])).toEqual({ android: false, contracts: true })
+    expect(validationScope(['rust-toolchain.toml'])).toEqual({ android: false, contracts: true })
+    expect(validationScope(['scripts/dev/generate-contracts.mjs'])).toEqual({ android: true, contracts: true })
+    expect(validationScope(['tests/e2e/chats.spec.ts'])).toEqual({ android: false, contracts: false })
+    expect(validationScope(['docs/README.md'])).toEqual({ android: false, contracts: false })
   })
 
   it('accepts only literal scope booleans and matches every selected job result', () => {
     const allSelected = {
-      scope: { result: 'success', outputs: { contracts: 'true', android: 'true', browser: 'true' } },
+      scope: { result: 'success', outputs: { contracts: 'true', android: 'true' } },
       quality: { result: 'success' },
       contracts: { result: 'success' },
       android: { result: 'success' },
-      browser: { result: 'success' },
     }
     const noneSelected = {
-      scope: { result: 'success', outputs: { contracts: 'false', android: 'false', browser: 'false' } },
+      scope: { result: 'success', outputs: { contracts: 'false', android: 'false' } },
       quality: { result: 'success' },
       contracts: { result: 'skipped' },
       android: { result: 'skipped' },
-      browser: { result: 'skipped' },
     }
 
     expect(validationFailures(allSelected)).toEqual([])
     expect(validationFailures(noneSelected)).toEqual([])
-    expect(validationFailures({ ...allSelected, browser: { result: 'failure' } }))
-      .toContain('browser: expected success, got failure')
+    expect(validationFailures({ ...allSelected, contracts: { result: 'failure' } }))
+      .toContain('contracts: expected success, got failure')
     expect(validationFailures({ ...noneSelected, android: { result: 'failure' } }))
       .toContain('android: expected skipped, got failure')
     expect(validationFailures({ ...allSelected, scope: { ...allSelected.scope, result: 'failure' } }))
@@ -71,7 +68,7 @@ describe('pR validation', () => {
       ['case mismatch', 'True'],
       ['unknown string', 'unselected'],
     ]
-    for (const name of ['contracts', 'android', 'browser']) {
+    for (const name of ['contracts', 'android']) {
       for (const [label, value] of invalidSelections) {
         const outputs = { ...allSelected.scope.outputs }
         if (value === undefined)
@@ -91,29 +88,27 @@ describe('pR validation', () => {
 
   it('validates fixed job results through the actual JSON environment CLI entrypoint', () => {
     const allSelected = {
-      scope: { result: 'success', outputs: { contracts: 'true', android: 'true', browser: 'true' } },
+      scope: { result: 'success', outputs: { contracts: 'true', android: 'true' } },
       quality: { result: 'success' },
       contracts: { result: 'success' },
       android: { result: 'success' },
-      browser: { result: 'success' },
     }
     const noneSelected = {
-      scope: { result: 'success', outputs: { contracts: 'false', android: 'false', browser: 'false' } },
+      scope: { result: 'success', outputs: { contracts: 'false', android: 'false' } },
       quality: { result: 'success' },
       contracts: { result: 'skipped' },
       android: { result: 'skipped' },
-      browser: { result: 'skipped' },
     }
     expect(runRequiredValidationCli(allSelected).status).toBe(0)
     expect(runRequiredValidationCli(noneSelected).status).toBe(0)
 
     const malformed = {
       ...noneSelected,
-      scope: { ...noneSelected.scope, outputs: { ...noneSelected.scope.outputs, browser: 'False' } },
+      scope: { ...noneSelected.scope, outputs: { ...noneSelected.scope.outputs, android: 'False' } },
     }
     const malformedResult = runRequiredValidationCli(malformed)
     expect(malformedResult.status).toBe(1)
-    expect(malformedResult.stderr).toContain('browser: scope output must be exactly "true" or "false"')
+    expect(malformedResult.stderr).toContain('android: scope output must be exactly "true" or "false"')
 
     const missing = { ...noneSelected, scope: { result: 'success', outputs: {} } }
     expect(runRequiredValidationCli(missing).status).toBe(1)

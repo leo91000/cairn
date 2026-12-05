@@ -14,6 +14,15 @@ pnpm test:e2e
 
 Set `CAIRN_BEACON_TEST_DATABASE_URL` to a disposable Postgres database.
 
+To collect diagnostics for a saved-chat resume failure, rebuild the test
+frontend with diagnostics enabled and rerun the affected journeys.
+
+```sh
+VITE_CAIRN_TEST_RESUME_DIAGNOSTICS=true pnpm build
+pnpm test:e2e --project=journeys-chats tests/e2e/chats.spec.ts \
+  --grep 'same-provider quota resume' --workers=1 --fail-on-flaky-tests
+```
+
 ## Rules in the native Android app
 
 `rules.spec.ts` and `rules-editor.spec.ts` exercise the visual editor, history,
