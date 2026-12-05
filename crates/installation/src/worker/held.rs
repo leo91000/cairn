@@ -374,6 +374,17 @@ impl Observation {
                     "This agent cannot use the observed execution node.",
                 ));
             }
+            if node != crate::nodes::LOCAL_NODE_ID {
+                let enrolled = required(db.node_boundary(node)?, "Execution node removed.")?;
+                if enrolled["revoked"] == true
+                    || crate::native::policy::node_native(&enrolled)
+                        && !crate::native::policy::allows(db, &run, &enrolled)?
+                {
+                    return Err(Error::forbidden(
+                        "The observed execution node is no longer authorized.",
+                    ));
+                }
+            }
             if crate::waits::execution_id(&run) != &self.execution
                 && held.generation == self.generation
                 && run["status"] == RunStatus::Queued
@@ -504,17 +515,34 @@ async fn observe_with_retry(
             break;
         }
         let read = async {
+            use crate::background_jobs::{Outcome, protocol::Event};
+
             tokio::time::sleep(Duration::from_secs(1)).await;
-            request_after_preparation(s, run, Some(attempt), &request.request(), async || {
+            let response =
+                request_after_preparation(s, run, Some(attempt), &request.request(), async || {
+                    retry.authorize(s, run).await?;
+                    if Instant::now() >= deadline {
+                        return Err(observation_transport_interrupted(
+                            "Execution environment observation did not recover.",
+                        ));
+                    }
+                    Ok(())
+                })
+                .await;
+            // Grants can change while the read is on the wire. Controller
+            // refusals and confirmed faults go straight to settlement.
+            if matches!(
+                &response,
+                Ok(Event::Activity { .. }
+                    | Event::JobLookup { .. }
+                    | Event::JobStatus {
+                        outcome: Outcome::Running | Outcome::Finished { .. },
+                        ..
+                    })
+            ) {
                 retry.authorize(s, run).await?;
-                if Instant::now() >= deadline {
-                    return Err(observation_transport_interrupted(
-                        "Execution environment observation did not recover.",
-                    ));
-                }
-                Ok(())
-            })
-            .await
+            }
+            response
         };
         // The enrolled-node relay owns the forwarded call. Stop the manager's
         // read-only retry when its owner stops or its observation budget ends.
