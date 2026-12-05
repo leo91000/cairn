@@ -1747,6 +1747,39 @@ async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_time
             .unwrap()
             .unwrap();
     assert_eq!(history["historyId"], "18446744073709551601");
+    let timers = common::plugin_timers(&f.s.store).await.unwrap();
+    let retry = timers
+        .iter()
+        .find(|timer| timer["name"] == "renew-watch")
+        .unwrap();
+    session
+        .dispatch("timer", payload(retry), |method, args| async move {
+            if method == "http.request"
+                && args["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with("/watch"))
+            {
+                return Err(Denied("unavailable"));
+            }
+            Box::pin(call(service, ctx, &method, args)).await
+        })
+        .await
+        .unwrap();
+    let instance = account.id.clone();
+    let watch =
+        f.s.store
+            .read(move |db| db.plugin_storage(&instance, "watch"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(watch["errorTopic"], "projects/test/topics/gmail");
+    assert!(
+        common::plugin_timers(&f.s.store)
+            .await
+            .unwrap()
+            .iter()
+            .any(|timer| timer["name"] == "renew-watch")
+    );
     let failed = session
         .dispatch(
             "timer",

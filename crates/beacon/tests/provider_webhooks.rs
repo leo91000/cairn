@@ -66,7 +66,10 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let result: Value = response.json().await.unwrap();
-    let secret = result["view"][1]["text"].as_str().unwrap().to_owned();
+    assert_eq!(result["view"][0]["text"], "Webhook URL");
+    assert_eq!(result["view"][1]["type"], "code");
+    assert_eq!(result["view"][2]["text"], "Signing secret");
+    let secret = result["view"][3]["text"].as_str().unwrap().to_owned();
     let refreshed = action(&connection.id, "refresh-webhook-status", "octo/app")
         .send()
         .await
@@ -93,12 +96,12 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
         .unwrap();
     assert_eq!(other.status(), StatusCode::OK);
     let other: Value = other.json().await.unwrap();
-    let other_secret = other["view"][1]["text"].as_str().unwrap();
+    let other_secret = other["view"][3]["text"].as_str().unwrap();
     assert!(
         other_secret != secret,
         "each repository needs its own secret"
     );
-    let other_url = other["view"][0]["items"][0]["value"].as_str().unwrap();
+    let other_url = other["view"][1]["text"].as_str().unwrap();
     let other_body =
         json!({"repository":{"full_name":"octo/other"},"ref":"refs/heads/main","commits":[],"head_commit":{"message":"x".repeat(8_000_000)}})
             .to_string();
@@ -109,10 +112,7 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
             other_body.as_bytes()
         ))
     );
-    let url = result["view"][0]["items"][0]["value"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let url = result["view"][1]["text"].as_str().unwrap().to_owned();
     let delivery_id = uuid::Uuid::new_v4().to_string();
     let body = json!({"repository":{"full_name":"Octo/App"},"ref":"refs/heads/main","after":"a".repeat(40),
         "commits":[{"id":"a".repeat(40),"message":"private commit message","unknown":"excluded"}],
@@ -465,24 +465,30 @@ async fn pubsub_binds_the_google_identity_audience_subscription_and_mailbox() {
         .transaction(move |db| db.save_plugin_instance(&saved))
         .await
         .unwrap();
-    assert_eq!(
-        relay
-            .app
-            .client
-            .post(format!(
-                "{}/plugins/gmail/connections/{}/actions",
-                relay.base, connection.id
-            ))
-            .header("origin", &relay.app.url)
-            .header("cookie", &relay.cookie)
-            .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-            .json(&json!({"action":"refresh-webhook-status","values":{}}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    let refreshed = relay
+        .app
+        .client
+        .post(format!(
+            "{}/plugins/gmail/connections/{}/actions",
+            relay.base, connection.id
+        ))
+        .header("origin", &relay.app.url)
+        .header("cookie", &relay.cookie)
+        .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
+        .json(&json!({"action":"refresh-webhook-status","values":{}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refreshed.status(), StatusCode::OK);
+    let panel: Value = refreshed.json().await.unwrap();
+    let section = panel["view"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["title"] == "Webhook for rules")
+        .unwrap();
+    assert_eq!(section["children"][0]["text"], "Webhook URL");
+    assert_eq!(section["children"][1]["type"], "code");
     let (_, installation) =
         cairn_installation::relay::beacon_address(&relay.installation.config.data_dir)
             .await

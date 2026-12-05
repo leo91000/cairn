@@ -333,7 +333,8 @@ pub(super) async fn dashboard(
             "{origin}/api/provider-webhooks/{installation}/{}/gmail",
             connection.id
         );
-        children.push(json!({"type":"facts","items":[{"label":"Webhook URL","value":path}]}));
+        children.push(json!({"type":"text","text":"Webhook URL"}));
+        children.push(json!({"type":"code","text":path}));
         let mailbox = setting(connection, "email").to_ascii_lowercase();
         let message = if configured.iter().any(|source| verified(source, &mailbox)) {
             "Push delivery verified."
@@ -400,8 +401,11 @@ pub(super) async fn action(
             let url = format!("{origin}/api/provider-webhooks/{installation}/{source}/github");
             Ok(Some(
                 json!({"notice":"Add this webhook in the repository’s settings.","view":[
-                    {"type":"facts","items":[{"label":"Webhook URL","value":url}]},
-                    {"type":"code","text":secret},{"type":"button","action":"refresh-webhook-status","label":"Back to webhook status"}
+                    {"type":"text","text":"Webhook URL"},
+                    {"type":"code","text":url},
+                    {"type":"text","text":"Signing secret"},
+                    {"type":"code","text":secret},
+                    {"type":"button","action":"refresh-webhook-status","label":"Back to webhook status"}
                 ]}),
             ))
         }

@@ -346,18 +346,15 @@ local function renew(firedId: string)
     -- Arm recovery before contacting Gmail. A failed request never overwrites the
     -- existing history cursor or the last successful watch.
     local retry = schedule("renew-watch", BACKOFF, firedId)
-    local response = cairn.http.request({ method = "POST", url = GMAIL .. "/watch", auth = true,
+    local ok, response = pcall(cairn.http.request, { method = "POST", url = GMAIL .. "/watch", auth = true,
         json = { topicName = settings.pushTopic } })
-    local answer = response.json
-    if response.status ~= 200 or type(answer) ~= "table" or type(answer.historyId) ~= "string" then
+    local answer = if ok and type(response) == "table" and response.status == 200 then response.json else nil
+    local now = os.time()
+    local expiration = if type(answer) == "table" then tonumber(answer.expiration) else nil
+    if not expiration or expiration <= now * 1000 or type(answer.historyId) ~= "string" then
         local watch = load("watch")
         watch.errorTopic = settings.pushTopic
         save("watch", watch)
-        return
-    end
-    local now = os.time()
-    local expiration = tonumber(answer.expiration)
-    if not expiration or expiration <= now * 1000 then
         return
     end
     local state = load("history")
