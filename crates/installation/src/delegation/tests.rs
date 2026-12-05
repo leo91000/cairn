@@ -56,6 +56,7 @@ fn seed(path: &Path, format: &str) -> String {
         fs::write(path.join(file), "original").unwrap();
     }
     fs::write(path.join(".gitignore"), "ignored\n").unwrap();
+    fs::write(path.join(".env.example"), "committed template").unwrap();
     git(path, &["add", "."]);
     git(path, &["commit", "-m", "Published ancestor"]);
     let ancestor = git(path, &["rev-parse", "HEAD"]);
@@ -83,7 +84,9 @@ async fn copies_exact_unpushed_history_index_and_working_tree_in_both_object_for
         git(&parent, &["branch", "parent-only"]);
         fs::write(parent.join("edit"), [1, 0, 2]).unwrap();
         fs::write(parent.join("added"), "staged contents").unwrap();
-        git(&parent, &["add", "added"]);
+        fs::write(parent.join(".env.example"), "staged template").unwrap();
+        git(&parent, &["add", "added", ".env.example"]);
+        fs::write(parent.join(".env.example"), "working template").unwrap();
         fs::write(parent.join("added"), "working contents").unwrap();
         fs::remove_file(parent.join("remove")).unwrap();
         git(&parent, &["rm", "remove-staged"]);
@@ -115,6 +118,11 @@ async fn copies_exact_unpushed_history_index_and_working_tree_in_both_object_for
         assert_eq!(second_revision.unwrap(), head);
         assert_eq!(git(&child, &["rev-parse", "HEAD~1"]), ancestor);
         assert_eq!(git(&child, &["show", ":added"]), "staged contents");
+        assert_eq!(git(&child, &["show", ":.env.example"]), "staged template");
+        assert_eq!(
+            fs::read_to_string(child.join(".env.example")).unwrap(),
+            "working template"
+        );
         assert_eq!(git(&child, &["show", ":edit"]), "original");
         assert_eq!(fs::read(child.join("edit")).unwrap(), [1, 0, 2]);
         assert_eq!(
@@ -395,4 +403,38 @@ fn distinguishes_git_listing_size_from_encoded_capture_size() {
     let archive = directory.path().join("metadata-limit");
     assert_eq!(capture(&parent, &archive, &[]), 28);
     assert!(!archive.exists());
+}
+
+#[test]
+fn rejects_excessive_directory_count_before_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("parent");
+    seed(&parent, "sha1");
+    for relative in ["first/a/b", "second/a/b"] {
+        let nested = parent.join(relative);
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("file"), "tracked").unwrap();
+    }
+    git(&parent, &["add", "first", "second"]);
+    let harness = r#"
+import runpy
+import sys
+
+script, project, archive = sys.argv[1:]
+module = runpy.run_path(script)
+module["Snapshot"].file.__globals__["MAX_DIRECTORIES"] = 6
+sys.argv[:] = [script, project, archive, ""]
+try:
+    module["main"]()
+except module["Refused"] as error:
+    raise SystemExit(error.args[0])
+"#;
+    let result = Command::new("python3")
+        .args(["-I", "-c", harness])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/delegation/capture_project.py"))
+        .arg(&parent)
+        .arg(directory.path().join("too-many-directories"))
+        .status()
+        .unwrap();
+    assert_eq!(result.code(), Some(29));
 }

@@ -22,6 +22,7 @@ const PREFIX: &str = "delegated-project:";
 pub(super) const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_INDEX: u64 = 4 * 1024 * 1024;
 const MAX_FILES: usize = 20_000;
+const MAX_DIRECTORIES: usize = 20_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,7 +151,11 @@ pub(super) fn validate_selection(paths: &[String]) -> Result<()> {
 fn private_component(part: &str) -> bool {
     // Shared with the capture-side path filter in capture_project.py.
     let part = part.to_ascii_lowercase();
-    part.starts_with(".env.")
+    (part.starts_with(".env.")
+        && !matches!(
+            part.as_str(),
+            ".env.example" | ".env.sample" | ".env.template"
+        ))
         || matches!(
             part.as_str(),
             ".git"
@@ -295,7 +300,7 @@ fn unpack(file: File, staging: &Path, extra: &[String]) -> Result<(String, Vec<u
                 return Err(invalid());
             }
             directories.insert(parent);
-            if directories.len() > MAX_FILES {
+            if directories.len() > MAX_DIRECTORIES {
                 return Err(invalid());
             }
         }

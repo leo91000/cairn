@@ -295,6 +295,9 @@ fn capture_digest(receipt: &Receipt) -> Result<&str> {
         Some(28) => Err(Error::too_large(
             "A Git index or diff listing exceeds the 4 MiB capture limit.",
         )),
+        Some(29) => Err(Error::too_large(
+            "Project capture exceeds 20,000 directories, including the project root.",
+        )),
         Some(124 | 137) => Err(Error::gateway_timeout(
             "Project capture exceeded 50 seconds.",
         )),

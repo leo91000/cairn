@@ -193,16 +193,19 @@ Python 3, and a managed Linux target. It accepts complete SHA-1 and SHA-256
 checkouts with locally available objects and a resolved index. Shallow or sparse
 checkouts, linked worktrees, submodules and intent-to-add index entries
 (`git add -N`) are refused. The capture and its cleanup reserve two managed job
-slots in the parent. The capture accepts up to 64 extra paths, 20,000 files
-and 128 MiB of encoded data. Each path is at most 1,024 UTF-8 bytes, and Git
+slots in the parent. The capture accepts up to 64 extra paths, 20,000 files,
+20,000 directories including the project root, and 128 MiB of encoded data.
+Each path is at most 1,024 UTF-8 bytes, and Git
 index and diff listings are limited to 4 MiB each. The local capture has a
 50-second limit. An installation
 retains up to 128 snapshots and 2 GiB across delegated conversations.
 
 The capture selects repository files and Git objects. It excludes the parent
 home, Git refs and config, agent state, private directories, files ignored by
-repository rules, and credential and cache paths. The Git objects reachable from
-the selected commit include the repository's committed contents. Regular files
+repository rules, and known credential and cache paths. Environment templates
+named `.env.example`, `.env.sample` or `.env.template` are project files.
+The Git objects reachable from the selected commit include the repository's
+committed contents. Regular files
 and relative symbolic links are supported. Links with parent traversal or
 private targets, hardlinks and special files are refused.
 Pause edits during capture. Cairn reports detected concurrent changes, capture

@@ -13,6 +13,7 @@ import zipfile
 
 MAX_BYTES = 128 * 1024 * 1024
 MAX_FILES = 20_000
+MAX_DIRECTORIES = 20_000
 MAX_GIT_OUTPUT = 4 * 1024 * 1024
 BLOCK = 65536
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW
@@ -81,17 +82,22 @@ def directory(root, components):
         os.close(fd)
 
 
+# Keep these path rules in sync with the private decoder.
+PRIVATE_COMPONENTS = frozenset({
+    b".git", b".codex", b".claude", b".agents", b".config", b".ssh",
+    b".gnupg", b".aws", b".cache", b".local", b"node_modules", b".git-credentials",
+    b".netrc", b".npmrc", b".pypirc", b".env", b".gitconfig", b".opencode",
+    b".gemini", b".antigravity", b".kube", b".docker", b".gcloud", b".secrets",
+    b".password-store",
+})
+ENV_TEMPLATES = frozenset({b".env.example", b".env.sample", b".env.template"})
+
+
 def allowed(path):
-    # Keep this denylist in sync with the private decoder.
-    parts = path.split(b"/")
-    private = {
-        b".git", b".codex", b".claude", b".agents", b".config", b".ssh",
-        b".gnupg", b".aws", b".cache", b".local", b"node_modules", b".git-credentials",
-        b".netrc", b".npmrc", b".pypirc", b".env", b".gitconfig", b".opencode",
-        b".gemini", b".antigravity", b".kube", b".docker", b".gcloud", b".secrets",
-        b".password-store",
-    }
-    return not any(part.lower() in private or part.lower().startswith(b".env.") for part in parts)
+    return not any(
+        part in PRIVATE_COMPONENTS or (part.startswith(b".env.") and part not in ENV_TEMPLATES)
+        for part in path.lower().split(b"/")
+    )
 
 
 def relative(path):
@@ -117,6 +123,7 @@ class Snapshot:
     def __init__(self, archive):
         self.archive = archive
         self.remaining = MAX_BYTES
+        self.directories = {b""}
 
     def write(self, entry, source, expected=None):
         with self.archive.open(entry, "w") as out:
@@ -141,6 +148,12 @@ class Snapshot:
                 return None
             if stat.S_ISDIR(info.st_mode):
                 return None
+            ancestor = path
+            while b"/" in ancestor:
+                ancestor = ancestor.rsplit(b"/", 1)[0]
+                self.directories.add(ancestor)
+                if len(self.directories) > MAX_DIRECTORIES:
+                    fail(29)
             entry = zipfile.ZipInfo("files/" + name)
             if stat.S_ISLNK(info.st_mode):
                 target = link_target(os.readlink(parts[-1], dir_fd=parent))
