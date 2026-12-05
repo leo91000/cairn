@@ -209,8 +209,12 @@ fn archive_project<'a>(projects: &'a [Value], workspace: &Value) -> Option<&'a V
 }
 
 /// Only an entirely archiveable prepared set can use the archive/fallback
-/// path. Local projects transfer the single full seed.
+/// path. A private delegation seed includes an index and worktree that can
+/// differ at the same commit, so it always uses the private file transfer.
 pub(crate) fn archiveable_workspaces(run: &Value, workspaces: &Value) -> u64 {
+    if run.get("delegatedProject").is_some() {
+        return 0;
+    }
     let Some(workspaces) = workspaces.as_array() else {
         return 0;
     };
@@ -231,6 +235,9 @@ pub(crate) async fn run_archives(
     root: &Path,
     plan: &Value,
 ) -> Result<Option<Vec<Archive>>> {
+    if run.get("delegatedProject").is_some() {
+        return Ok(None);
+    }
     let projects = crate::service::run_projects(run);
     let mut archives = Vec::new();
     for entry in run["workspaces"].as_array().into_iter().flatten() {
@@ -539,6 +546,18 @@ mod tests {
             "a revoked caller published a shared archive index"
         );
         service.shutdown.cancel();
+    }
+
+    #[test]
+    fn delegated_workspaces_cannot_use_the_commit_keyed_cache() {
+        let project = crate::config::id();
+        let workspaces = json!([{ "projectId": project, "revision": "a".repeat(40) }]);
+        let mut run =
+            json!({ "snapshot": { "projects": [{ "id": project, "sourceMode": "remote" }] } });
+        assert_eq!(archiveable_workspaces(&run, &workspaces), 1);
+
+        run["delegatedProject"] = json!({ "project": project });
+        assert_eq!(archiveable_workspaces(&run, &workspaces), 0);
     }
 
     #[tokio::test]

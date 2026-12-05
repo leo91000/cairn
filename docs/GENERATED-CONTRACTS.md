@@ -778,7 +778,10 @@ workspace protocol. The Kotlin generator uses the union's actual discriminator
 `delegate_task.project` explicitly selects `{type: "inherit"}`, `{type: "none"}`
 or `{type: "selected", projectId}`; omission inherits. This replaces the former
 omitted/null `projectId` distinction with a tagged choice that all three languages
-encode identically. `task_status` always returns `{tasks: [...]}`, including a
+encode identically. Its optional `workspace` accepts
+`{type: "parent_project", includeUntracked?: string[]}` to seed that authorized,
+open project from the requesting run. Omission uses the normal checkout.
+`task_status` always returns `{tasks: [...]}`, including a
 single requested task; task cancellation returns the task summary. Cairn delegation
 remains distinct from engine-native subagents.
 

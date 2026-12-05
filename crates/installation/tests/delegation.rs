@@ -32,10 +32,14 @@ struct Fixture {
 
 impl Fixture {
     async fn new(delegation: bool) -> Self {
+        Self::with_runner(delegation, "http://unused-runner:4311".into()).await
+    }
+
+    async fn with_runner(delegation: bool, runner_url: String) -> Self {
         let root = tempfile::tempdir().unwrap();
         common::managed_codex_home(&root.path().join("home"));
         let s = Service::new(cairn_installation::config::Config {
-            runner_url: "http://unused-runner:4311".into(),
+            runner_url,
             opencode_bin: common::fixture("opencode.mjs"),
             opencode_go_usage_url: "http://127.0.0.1:1/usage".into(),
             antigravity_bin: "agy".into(),
@@ -1198,4 +1202,370 @@ async fn deleting_a_task_redacts_recorded_group_progress_and_final_results() {
         assert!(!prompt.contains(r#""error":"#));
         assert!(!prompt.contains(diagnostic));
     }
+}
+
+/// The same private environment and artifact operations used by both managed
+/// backends, with Git and the capture program running on this fixture host.
+#[derive(Clone, Default)]
+struct SnapshotRunner {
+    jobs: Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<String, cairn_installation::background_jobs::Outcome>,
+        >,
+    >,
+    captures: Arc<std::sync::atomic::AtomicUsize>,
+    corrupt_export: Arc<std::sync::atomic::AtomicBool>,
+    failed_cleanup: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SnapshotRunner {
+    async fn environment(
+        axum::extract::State(runner): axum::extract::State<Self>,
+        axum::Json(request): axum::Json<cairn_installation::background_jobs::protocol::Request>,
+    ) -> axum::Json<cairn_installation::background_jobs::protocol::Event> {
+        use cairn_installation::background_jobs::{
+            Outcome, Receipt,
+            protocol::{Event, Request},
+        };
+        axum::Json(match request {
+            Request::StartJob {
+                request_id,
+                command,
+                name,
+            } => {
+                if name == "Capture delegated project" {
+                    runner
+                        .captures
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let output = tokio::process::Command::new("/bin/sh")
+                    .args(["-c", &command])
+                    .output()
+                    .await
+                    .unwrap();
+                let job_id = id();
+                let exit_code = if name == "Remove delegated project capture"
+                    && runner
+                        .failed_cleanup
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    Some(1)
+                } else {
+                    output.status.code()
+                };
+                runner.jobs.lock().await.insert(
+                    job_id.clone(),
+                    Outcome::Finished {
+                        receipt: Receipt {
+                            exit_code,
+                            signal: None,
+                            elapsed_ms: 0,
+                            stopped: false,
+                            timed_out: false,
+                            log_tail: String::from_utf8_lossy(&output.stdout).into_owned(),
+                            log_truncated: false,
+                        },
+                    },
+                );
+                Event::JobStarted { request_id, job_id }
+            }
+            Request::JobStatus { request_id, job_id } => {
+                let outcome = runner.jobs.lock().await.get(&job_id).unwrap().clone();
+                Event::JobStatus {
+                    request_id,
+                    job_id,
+                    outcome,
+                }
+            }
+            request => panic!("unexpected runner request: {request:?}"),
+        })
+    }
+
+    async fn artifact(
+        axum::extract::State(runner): axum::extract::State<Self>,
+        axum::Json(input): axum::Json<Value>,
+    ) -> Vec<u8> {
+        let mut bytes = tokio::fs::read(text(&input, "path")).await.unwrap();
+        if runner
+            .corrupt_export
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            bytes[0] ^= 1;
+        }
+        bytes
+    }
+}
+
+fn snapshot_git(path: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .current_dir(path)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args([
+            "-c",
+            "user.name=Review",
+            "-c",
+            "user.email=review@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+#[tokio::test]
+async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_corrupted_sources() {
+    use std::{fs, sync::atomic::Ordering};
+    let runner = SnapshotRunner::default();
+    let app = axum::Router::new()
+        .route(
+            "/runs/{id}/environment",
+            axum::routing::post(SnapshotRunner::environment),
+        )
+        .route(
+            "/runs/{id}/artifact",
+            axum::routing::post(SnapshotRunner::artifact),
+        )
+        .with_state(runner.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let _runner = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    }));
+    let f = Fixture::with_runner(true, url).await;
+    let project = id();
+    let registered = f._root.path().join("registered");
+    fs::create_dir(&registered).unwrap();
+    snapshot_git(&registered, &["init", "-b", "main"]);
+    fs::write(registered.join("work"), "registered version").unwrap();
+    snapshot_git(&registered, &["add", "work"]);
+    snapshot_git(&registered, &["commit", "-m", "Registered version"]);
+    f.s.project_fixture(
+        json!({
+            "creationId": project,
+            "name": "Snapshot project",
+            "path": registered,
+            "baseBranch": "main",
+            "sourceMode": "local",
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    let turn = f.conversation(MAIN_AGENT_ID).await;
+    let root = f._root.path().join("parent-workspace");
+    fs::create_dir(&root).unwrap();
+    let live = root.join(&project);
+    snapshot_git(
+        &registered,
+        &["clone", "--no-hardlinks", ".", live.to_str().unwrap()],
+    );
+    fs::write(live.join("local"), "local commit").unwrap();
+    snapshot_git(&live, &["add", "local"]);
+    snapshot_git(&live, &["commit", "-m", "Unpushed work"]);
+    let head = snapshot_git(&live, &["rev-parse", "HEAD"]);
+    fs::write(live.join("work"), "working edits").unwrap();
+    fs::write(live.join("fixture ' chosen"), "selected extra").unwrap();
+
+    let attempt = id();
+    let plans = f.s.config.data_dir.join("runner-plans");
+    fs::create_dir_all(&plans).unwrap();
+    fs::write(
+        plans.join(format!("{attempt}.json")),
+        r#"{"environmentProtocol":1}"#,
+    )
+    .unwrap();
+    f.s.store
+        .save_checkpoint_boundary(
+            &turn.run,
+            json!({
+                "runnerId": attempt,
+                "prepared": { "backend": "firecracker", "projectRoot": root },
+            }),
+        )
+        .await
+        .unwrap();
+    let input = |request_id: String| {
+        json!({
+            "task": "Review this exact checkout",
+            "project": { "type": "selected", "projectId": project },
+            "workspace": { "type": "parent_project", "includeUntracked": ["fixture ' chosen"] },
+            "requestId": request_id,
+        })
+    };
+    let missing = f.delegate(&turn, input(id())).await.unwrap_err();
+    assert!(missing.message.contains("Open the authorized Git project"));
+    assert_eq!(runner.captures.load(Ordering::SeqCst), 0);
+    f.s.store
+        .update_run_boundary(
+            &turn.run,
+            json!({
+                "workspaces": [{ "projectId": project, "kind": "clone", "path": live }],
+            }),
+        )
+        .await
+        .unwrap();
+
+    let offline = registered.with_file_name("offline");
+    fs::rename(&registered, &offline).unwrap();
+    let unavailable = f.delegate(&turn, input(id())).await.unwrap_err();
+    assert!(unavailable.message.contains("registered project directory"));
+    assert_eq!(runner.captures.load(Ordering::SeqCst), 0);
+    fs::rename(&offline, &registered).unwrap();
+
+    let restricted =
+        f.s.agent_fixture(
+            json!({
+                "name": "Review without project",
+                "access": { "projects": [] },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut unauthorized = input(id());
+    unauthorized["agentId"] = restricted["id"].clone();
+    assert_eq!(
+        f.delegate(&turn, unauthorized).await.unwrap_err().status,
+        403
+    );
+    assert_eq!(runner.captures.load(Ordering::SeqCst), 0);
+    let (parent, runner_attempt) = (turn.run.clone(), attempt.clone());
+    f.s.store.transaction(move |db| {
+        for index in 0..63 {
+            db.0.execute(
+                "INSERT INTO background_jobs(request_id,run_id,attempt_id,payload_hash) VALUES(?,?,?,'fixture')",
+                rusqlite::params![format!("snapshot-quota-{index}"), parent, runner_attempt],
+            )?;
+        }
+        Ok(())
+    }).await.unwrap();
+    assert_eq!(
+        f.delegate(&turn, input(id())).await.unwrap_err().status,
+        429
+    );
+    assert_eq!(runner.captures.load(Ordering::SeqCst), 0);
+    let parent = turn.run.clone();
+    f.s.store
+        .transaction(move |db| {
+            let count = db.0.query_row(
+                "SELECT count(*) FROM background_jobs WHERE run_id=?",
+                [&parent],
+                |row| row.get::<_, i64>(0),
+            )?;
+            assert_eq!(
+                count, 63,
+                "compound admission leaves no partial reservation"
+            );
+            db.0.execute("DELETE FROM background_jobs WHERE run_id=?", [&parent])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    runner.corrupt_export.store(true, Ordering::SeqCst);
+    assert!(
+        f.delegate(&turn, input(id()))
+            .await
+            .unwrap_err()
+            .message
+            .contains("changed during transfer")
+    );
+    assert_eq!(
+        delegation::status(&f.s, &turn.token, &json!({}))
+            .await
+            .unwrap()["tasks"],
+        json!([])
+    );
+    runner.corrupt_export.store(false, Ordering::SeqCst);
+    runner.failed_cleanup.store(true, Ordering::SeqCst);
+    assert!(
+        f.delegate(&turn, input(id()))
+            .await
+            .unwrap_err()
+            .message
+            .contains("capture cleanup")
+    );
+    runner.failed_cleanup.store(false, Ordering::SeqCst);
+
+    let request = input(id());
+    let (a, b) = tokio::join!(
+        f.delegate(&turn, request.clone()),
+        f.delegate(&turn, request)
+    );
+    let child = a.unwrap()["chatId"].clone();
+    assert_eq!(b.unwrap()["chatId"], child);
+    assert_eq!(runner.captures.load(Ordering::SeqCst), 3);
+    assert_eq!(f.s.store.artifacts(Some(&turn.run)).await.unwrap().len(), 0);
+
+    let ordinary = f
+        .delegate(
+            &turn,
+            json!({
+                "task": "Use the normal checkout",
+                "project": { "type": "selected", "projectId": project },
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runner.captures.load(Ordering::SeqCst), 3);
+
+    fs::write(live.join("work"), "more parent edits").unwrap();
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let child_run = f.s.chat_detail(child.as_str().unwrap()).await.unwrap()["run"]["id"].clone();
+    let normal_run = f.s.chat_detail(text(&ordinary, "chatId")).await.unwrap()["run"]["id"].clone();
+    let credentials = cairn_installation::plugins::run_credentials::RunCredentials::default();
+    let mut workspaces = Vec::new();
+    for run in [child_run, normal_run] {
+        let mut run = f.s.store.run(run.as_str().unwrap()).await.unwrap();
+        if let Some(marker) = run.get("delegatedProject") {
+            assert_eq!(marker, &json!({ "project": project }));
+            assert!(!run.to_string().contains("fixture ' chosen"));
+            let chat = text(&run, "taskId");
+            run["delegatedProject"] =
+                f.s.store
+                    .kv(&format!("delegated-project:{chat}"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+        }
+        workspaces.push(
+            cairn_installation::execution::prepare_execution(
+                &run,
+                &f.s.config,
+                &credentials,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .cwd,
+        );
+    }
+    let [child, ordinary] = workspaces.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(snapshot_git(child, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        fs::read_to_string(child.join("work")).unwrap(),
+        "working edits"
+    );
+    assert_eq!(
+        fs::read_to_string(child.join("fixture ' chosen")).unwrap(),
+        "selected extra"
+    );
+    assert_eq!(
+        fs::read_to_string(ordinary.join("work")).unwrap(),
+        "registered version"
+    );
+    assert_eq!(
+        fs::read_to_string(live.join("work")).unwrap(),
+        "more parent edits"
+    );
 }

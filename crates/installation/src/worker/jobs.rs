@@ -281,23 +281,60 @@ pub(crate) async fn reserve(
     request_id: &str,
     payload: &str,
 ) -> Result<()> {
-    let attempt = attempt.to_owned();
-    let (run_id, request_id, payload, bearer) = (
+    reserve_many(
+        s,
+        bearer,
+        run,
+        attempt,
+        vec![(request_id.to_owned(), payload.to_owned())],
+    )
+    .await
+}
+
+/// Atomically reserves all slots needed by a compound operation. A failed
+/// reservation leaves its caller free to retry without a partial admission.
+pub(super) async fn reserve_many(
+    s: &Service,
+    bearer: &str,
+    run: &Value,
+    attempt: &str,
+    jobs: Vec<(String, String)>,
+) -> Result<()> {
+    let (run_id, attempt, bearer) = (
         text(run, "id").to_owned(),
-        request_id.to_owned(),
-        payload.to_owned(),
+        attempt.to_owned(),
         bearer.to_owned(),
     );
     s.store.transaction(move |db| {
-        let current = crate::project_workspaces::authorize_in(db,&bearer)?;
-        if text(&current,"id") != run_id || RunCheckpoint::load_in(db,&run_id)?.as_ref().and_then(RunCheckpoint::runner_id) != Some(attempt.as_str()) {
+        let current = crate::project_workspaces::authorize_in(db, &bearer)?;
+        let current_attempt = RunCheckpoint::load_in(db, &run_id)?;
+        if text(&current, "id") != run_id
+            || current_attempt.as_ref().and_then(RunCheckpoint::runner_id) != Some(attempt.as_str())
+        {
             return Err(Error::conflict("Environment changed before job admission."));
         }
-        let count: i64 = db.0.query_row("SELECT count(*) FROM background_jobs WHERE run_id=? AND attempt_id=? AND request_id!=?", rusqlite::params![run_id,attempt,request_id], |row| row.get(0))?;
-        if count >= 64 { return Err(Error::too_many_requests("Environment job limit reached.")); }
-        db.0.execute("INSERT INTO background_jobs(request_id,run_id,attempt_id,payload_hash) VALUES(?,?,?,?) ON CONFLICT(request_id) DO NOTHING", rusqlite::params![request_id,run_id,attempt,payload])?;
-        let matches: bool = db.0.query_row("SELECT payload_hash=? AND attempt_id=? AND run_id=? FROM background_jobs WHERE request_id=?", rusqlite::params![payload,attempt,run_id,request_id], |row| row.get(0))?;
-        if !matches { return Err(Error::conflict("This request previously started a different job.")); }
+        for (request_id, payload) in jobs {
+            let count: i64 = db.0.query_row(
+                "SELECT count(*) FROM background_jobs WHERE run_id=? AND attempt_id=? AND request_id!=?",
+                rusqlite::params![run_id, attempt, request_id],
+                |row| row.get(0),
+            )?;
+            if count >= 64 {
+                return Err(Error::too_many_requests("Environment job limit reached."));
+            }
+            db.0.execute(
+                "INSERT INTO background_jobs(request_id,run_id,attempt_id,payload_hash) VALUES(?,?,?,?) ON CONFLICT(request_id) DO NOTHING",
+                rusqlite::params![request_id, run_id, attempt, payload],
+            )?;
+            let matches: bool = db.0.query_row(
+                "SELECT payload_hash=? AND attempt_id=? AND run_id=? FROM background_jobs WHERE request_id=?",
+                rusqlite::params![payload, attempt, run_id, request_id],
+                |row| row.get(0),
+            )?;
+            if !matches {
+                return Err(Error::conflict("This request previously started a different job."));
+            }
+        }
         Ok(())
     }).await
 }

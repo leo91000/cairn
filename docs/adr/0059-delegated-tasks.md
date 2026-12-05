@@ -66,13 +66,18 @@ The delegated conversation names its requester (`requester { chatId, title }`,
 while that conversation still exists) in the Fil and in its header. Public MCP and
 `cairn_installation` list the same lineage with conversations.
 
-Each task gets its own workspace. Sharing the requester's workspace would let two
-coding agents own one disk; a task starts from what the requester pushed.
+Each task gets its own workspace. By default Cairn uses the selected project's
+normal source. For work that exists locally, the requester can select
+`workspace: {type: "parent_project", includeUntracked?: [...]}`.
+Cairn captures the authorized project from the active parent checkout and seeds
+the child from that private snapshot. The child's checkout uses its own Git
+metadata and filesystem, and its changes stay with the child. See the [tool
+contract and limits](../MCP.md#agents-inside-a-vm).
 
 ## Consequences
 
 Owners decide per agent whether it may start conversations on other models. Each
 task is a normal conversation: a person can open it, answer its questions,
-continue it or delete it. Requesters must state self-contained tasks and push the
-work a task reads. Agents that need a person's answer still route it through the
+continue it or delete it. Requesters state self-contained tasks and select a
+source the child can read. Agents that need a person's answer route it through the
 person: requesters cannot answer their tasks' questions yet.

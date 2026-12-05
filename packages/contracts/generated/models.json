@@ -3657,6 +3657,17 @@
             "string",
             "null"
           ]
+        },
+        "workspace": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DelegationWorkspace"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Seed the selected project from the caller's open checkout. Omit for a fresh checkout."
         }
       },
       "required": [
@@ -3823,6 +3834,30 @@
           "type": "object"
         }
       ]
+    },
+    "DelegationWorkspace": {
+      "additionalProperties": false,
+      "properties": {
+        "includeUntracked": {
+          "description": "Exact repository-relative paths of additional untracked files.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "type": {
+          "pattern": "^parent_project(?![\\s\\S])",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
     },
     "DeleteAgentOutput": {
       "additionalProperties": false,
