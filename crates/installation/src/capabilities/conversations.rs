@@ -68,7 +68,7 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
     ChatOperation {
         name: "get_conversation_retention",
         scope: "read",
-        description: "Read the installation inactivity delay (default 7 days) and the desired disk reserve in standard conversation starts per native node (default 0). An inactivity delay of zero disables automatic expiration. Conversations, uploaded attachments, published artifact versions and public links are retained.",
+        description: "Read the installation inactivity delay (default 7 days) and the desired disk reserve in standard conversation starts per native node (default 2). An inactivity delay of zero disables automatic expiration. Conversations, uploaded attachments, published artifact versions and public links are retained.",
     },
     ChatOperation {
         name: "set_conversation_retention",

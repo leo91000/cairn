@@ -397,7 +397,7 @@ async fn both_mcp_endpoints_manage_chat_queues_and_lifecycle() {
         };
         let retention = invoke("get_conversation_retention", json!({})).await;
         assert_eq!(result(&retention)["inactivityDays"], 7);
-        assert_eq!(result(&retention)["nativeStartReserve"], 0);
+        assert_eq!(result(&retention)["nativeStartReserve"], 2);
         let retention = invoke(
             "set_conversation_retention",
             json!({ "inactivityDays": 14, "nativeStartReserve": 4 }),

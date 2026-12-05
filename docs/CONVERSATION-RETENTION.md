@@ -32,9 +32,10 @@ When the source is still being prepared, it uses the transfer limits. A shortfal
 reclaiming the work volume.
 
 Set **Reserved starts per native node** in the same section on web or
-**Démarrages en réserve par nœud natif** on Android. The default is 0. Values
-from 1 to 4 reclaim space in the background for that many standard conversation
-disk allowances per eligible native node, even when no conversation is waiting.
+**Démarrages en réserve par nœud natif** on Android. The default is 2. Use 0
+to disable the reserve. Values from 1 to 4 reclaim space in the background for
+that many standard conversation disk allowances per eligible native node, even
+when no conversation is waiting.
 The target is limited by the node's available slots and applies to nodes where
 a currently authorized account can start a conversation with an eligible agent.
 It covers disk allowances for standard starts (up to 32 GiB each). Project
@@ -136,7 +137,7 @@ preview reports `environmentExpired`. Current management, destination and native
 provenance grants still apply. No old disk is read, transferred or converted.
 
 `GET /api/settings/conversations` returns
-`{ "inactivityDays": 7, "nativeStartReserve": 0 }` by default.
+`{ "inactivityDays": 7, "nativeStartReserve": 2 }` by default.
 `PUT` accepts the same shape and records an audit entry. A request that omits
 `nativeStartReserve` keeps the saved reserve. Existing owner-only HTTP
 authorization is unchanged. Public MCP and `cairn_installation` expose
