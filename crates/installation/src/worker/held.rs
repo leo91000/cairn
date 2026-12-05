@@ -26,19 +26,20 @@ use cairn_contracts::EventKind;
 pub(super) const DEADLINE_MESSAGE: &str = "Environment background work reached its time limit.";
 pub(super) const HELD_DEADLINE_CODE: &str = "environment_background_deadline";
 const ENVIRONMENT_UNAVAILABLE: &str = "environment_observation_unavailable";
+const OBSERVATION_TRANSPORT_INTERRUPTED: &str = "environment_observation_transport_interrupted";
 const OBSERVATION_RETRY_GRACE: Duration = Duration::from_secs(30);
 
 pub(super) fn observation_ended(error: &Error) -> bool {
     matches!(
         error.code.as_deref(),
-        Some(HELD_DEADLINE_CODE | ENVIRONMENT_UNAVAILABLE)
+        Some(HELD_DEADLINE_CODE | ENVIRONMENT_UNAVAILABLE | OBSERVATION_TRANSPORT_INTERRUPTED)
     )
 }
 
 /// A lost read can be retried while the same owner still holds the environment.
 /// An explicit controller fault must still go through the normal cleanup path.
 pub(super) fn retry_observation(error: &Error, unavailable_since: &mut Option<Instant>) -> bool {
-    error.code.as_deref() == Some(ENVIRONMENT_UNAVAILABLE)
+    error.code.as_deref() == Some(OBSERVATION_TRANSPORT_INTERRUPTED)
         && unavailable_since.get_or_insert_with(Instant::now).elapsed() < OBSERVATION_RETRY_GRACE
 }
 
@@ -116,6 +117,25 @@ pub(super) fn close_control_failure(
 
 fn observation_unavailable(message: &str) -> Error {
     Error::coded(503, ENVIRONMENT_UNAVAILABLE, message)
+}
+
+fn observation_transport_interrupted(message: &str) -> Error {
+    Error::coded(503, OBSERVATION_TRANSPORT_INTERRUPTED, message)
+}
+
+fn service_unavailable_response(body: &[u8]) -> Error {
+    use crate::nodes::transport::{NODE_TRANSPORT_UNAVAILABLE, RELAY_CONTROLLER_UNAVAILABLE};
+
+    let message = "Execution environment rejected the request.";
+    // Both controllers also use 503 when the exact attempt is gone. Only
+    // retry a 503 that the manager transport or the node relay synthesized.
+    if body == RELAY_CONTROLLER_UNAVAILABLE
+        || serde_json::from_slice::<serde_json::Value>(body)
+            .is_ok_and(|error| error["code"] == NODE_TRANSPORT_UNAVAILABLE)
+    {
+        return observation_transport_interrupted(message);
+    }
+    observation_unavailable(message)
 }
 
 fn control_failure_key(run: &str) -> String {
@@ -539,17 +559,22 @@ async fn request_after_preparation(
             connect = error.is_connect(),
             "Environment request failed before response headers"
         );
-        observation_unavailable("Environment request outcome is unknown; do not restart this job.")
+        observation_transport_interrupted(
+            "Environment request outcome is unknown; do not restart this job.",
+        )
     })?;
     let status = response.status();
-    if !status.is_success() && status != reqwest::StatusCode::BAD_GATEWAY {
+    if !status.is_success()
+        && !matches!(
+            status,
+            reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::SERVICE_UNAVAILABLE
+        )
+    {
         if matches!(
             status,
-            reqwest::StatusCode::SERVICE_UNAVAILABLE
-                | reqwest::StatusCode::REQUEST_TIMEOUT
-                | reqwest::StatusCode::GATEWAY_TIMEOUT
+            reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::GATEWAY_TIMEOUT
         ) {
-            return Err(observation_unavailable(
+            return Err(observation_transport_interrupted(
                 "Execution environment rejected the request.",
             ));
         }
@@ -563,13 +588,18 @@ async fn request_after_preparation(
     )
     .await
     .map_err(|error| {
-        if error.is_internal() || !status.is_success() {
-            observation_unavailable("Execution environment response was interrupted.")
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            service_unavailable_response(&[])
+        } else if error.is_internal() || !status.is_success() {
+            observation_transport_interrupted("Execution environment response was interrupted.")
         } else {
             crate::background_jobs::protocol::invalid_control_frame()
         }
     })
     .and_then(|bytes| {
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Err(service_unavailable_response(&bytes));
+        }
         if status == reqwest::StatusCode::BAD_GATEWAY {
             use crate::background_jobs::protocol::{CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME};
 
@@ -581,7 +611,7 @@ async fn request_after_preparation(
                 return Err(Error::coded(502, code, message));
             }
             // A gateway-generated failure carries no proof of a controller fault.
-            return Err(observation_unavailable(message));
+            return Err(observation_transport_interrupted(message));
         }
         serde_json::from_slice(&bytes)
             .ok()
@@ -798,7 +828,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn only_temporary_observation_errors_receive_a_bounded_retry_window() {
         let mut unavailable_since = None;
-        let unavailable = observation_unavailable("Node response unavailable");
+        let unavailable = observation_transport_interrupted("Node response unavailable");
         let invalid = crate::background_jobs::protocol::invalid_control_frame();
         assert!(!retry_observation(&invalid, &mut unavailable_since));
         assert!(unavailable_since.is_none());
@@ -808,6 +838,23 @@ mod tests {
         assert!(retry_observation(&unavailable, &mut unavailable_since));
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(!retry_observation(&unavailable, &mut unavailable_since));
+    }
+
+    #[test]
+    fn service_unavailable_retries_only_identified_transport_errors() {
+        let relay = service_unavailable_response(b"VM controller unavailable");
+        let manager = service_unavailable_response(br#"{"code":"node_transport_unavailable"}"#);
+        assert!(retry_observation(&relay, &mut None));
+        assert!(retry_observation(&manager, &mut None));
+
+        let controller =
+            service_unavailable_response(br#"{"error":"Execution environment is not active."}"#);
+        assert!(observation_ended(&controller));
+        assert!(!retry_observation(&controller, &mut None));
+        assert!(!retry_observation(
+            &service_unavailable_response(&[]),
+            &mut None
+        ));
     }
 
     #[test]

@@ -23,6 +23,12 @@ use tokio::sync::{Notify, mpsc, oneshot};
 const FRAME_BYTES: usize = 65536;
 const MAX_CALLS_PER_NODE: usize = 64;
 const MAX_REQUEST_BYTES: usize = 2_000_000;
+pub(crate) const NODE_TRANSPORT_UNAVAILABLE: &str = "node_transport_unavailable";
+pub(crate) const RELAY_CONTROLLER_UNAVAILABLE: &[u8] = b"VM controller unavailable";
+
+fn transport_unavailable(message: &str) -> Error {
+    Error::coded(503, NODE_TRANSPORT_UNAVAILABLE, message)
+}
 
 type Head = (u16, Option<u64>, String);
 
@@ -103,7 +109,7 @@ impl Transport {
         {
             let mut state = self.state.lock().unwrap();
             if state.calls.values().filter(|c| c.node == node).count() >= MAX_CALLS_PER_NODE {
-                return Err(Error::unavailable("Node transport is busy."));
+                return Err(transport_unavailable("Node transport is busy."));
             }
             let call = Call {
                 node: node.into(),
@@ -136,10 +142,10 @@ impl Transport {
                     if native && super::is_project_import_request(method, path) {
                         Error::gateway_timeout("Project import node response timed out.")
                     } else {
-                        Error::unavailable("Node did not acknowledge execution.")
+                        transport_unavailable("Node did not acknowledge execution.")
                     }
                 })?
-                .map_err(|_| Error::unavailable("Node disconnected."))?;
+                .map_err(|_| transport_unavailable("Node disconnected."))?;
         let stream = futures_util::stream::try_unfold(
             (body_rx, pending, false),
             |(mut rx, guard, done)| async move {
