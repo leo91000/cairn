@@ -686,18 +686,48 @@ fn unchanged(
     current: Option<&cairn_contracts::ChatWakeup>,
     expected: Option<&cairn_contracts::ChatWakeup>,
     slot: Slot,
+    terminal: bool,
 ) -> bool {
     let (Some(current), Some(expected)) = (current, expected) else {
         return false;
     };
+    if current == expected {
+        return true;
+    }
+    let (Some(current_progress), Some(expected_progress)) =
+        (progress(current, slot), progress(expected, slot))
+    else {
+        return false;
+    };
+    let is_github = matches!(condition_of(expected, slot),
+        Some(cairn_contracts::WaitCondition::Plugin { plugin_id, .. }) if plugin_id == "github");
+    let only_hint_moved_check = terminal
+        && is_github
+        && match (
+            current_progress.next_check_at,
+            expected_progress.next_check_at,
+        ) {
+            (None, Some(0)) => true,
+            (Some(current), None) => current <= now(),
+            (Some(current), Some(expected)) => current < expected && current <= now(),
+            _ => false,
+        };
     match slot {
-        Some(index) => {
+        Some(_) => {
             current.id == expected.id
                 && current.condition == expected.condition
-                && current.members.as_ref().and_then(|m| m.get(index))
-                    == expected.members.as_ref().and_then(|m| m.get(index))
+                && (current_progress == expected_progress
+                    || (only_hint_moved_check
+                        && current_progress.observation == expected_progress.observation
+                        && current_progress.display == expected_progress.display
+                        && current_progress.last_error == expected_progress.last_error))
         }
-        None => current == expected,
+        None if only_hint_moved_check => {
+            let mut original = expected.clone();
+            original.progress.next_check_at = current_progress.next_check_at;
+            current == &original
+        }
+        None => false,
     }
 }
 
@@ -720,6 +750,7 @@ fn record(
     observed: &Result<Observed>,
     observer: &str,
 ) -> Result<()> {
+    let terminal = observed.as_ref().is_ok_and(|value| value.result.is_some());
     for (expected, observed_run, slot) in group {
         let Some(mut owner) = expected.reload(db)? else {
             continue;
@@ -729,7 +760,12 @@ fn record(
         };
         if run["id"] != observed_run["id"]
             || run["snapshot"]["agent"] != observed_run["snapshot"]["agent"]
-            || !unchanged(owner.wakeup.as_ref(), expected.wakeup.as_ref(), slot)
+            || !unchanged(
+                owner.wakeup.as_ref(),
+                expected.wakeup.as_ref(),
+                slot,
+                terminal,
+            )
             || !watched(&owner, &run, now()).contains(&slot)
         {
             continue;

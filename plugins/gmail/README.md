@@ -165,8 +165,9 @@ Sources: [Gmail REST reference](https://developers.google.com/workspace/gmail/ap
 
 For “Mail for rules”, create a Pub/Sub topic in the Google Cloud project of the
 mailbox's OAuth client. Give `gmail-api-push@system.gserviceaccount.com` publisher
-access. Create an authenticated **wrapped push** subscription. In Cairn's mailbox
-dashboard, copy the webhook URL. Use it as both the push endpoint and the OIDC
+access. Create a distinct authenticated **wrapped push** subscription for each
+mailbox endpoint. Mailboxes in the same project can share a topic. Copy the webhook
+URL from Cairn's mailbox dashboard. Use it as both the push endpoint and the OIDC
 audience. Enter the topic, subscription and push service account email in the
 mailbox's Rules settings. Turn on “Mail for rules” and refresh the dashboard to
 see verification after the first notification.

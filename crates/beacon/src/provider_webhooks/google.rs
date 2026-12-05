@@ -100,7 +100,7 @@ pub(super) async fn verify(
     mailbox: &str,
     subscription: &str,
     account: &str,
-) -> Result<String, ApiError> {
+) -> Result<Option<String>, ApiError> {
     let key = service
         .relay
         .webhook_ingress
@@ -143,15 +143,17 @@ pub(super) async fn verify(
         .decode(data.trim_end_matches('='))
         .map_err(|_| invalid())?;
     let gmail: Value = serde_json::from_slice(&data).map_err(|_| invalid())?;
-    if !gmail["emailAddress"]
-        .as_str()
-        .is_some_and(|email| email.eq_ignore_ascii_case(mailbox))
-        || !gmail["historyId"].as_str().is_some_and(decimal)
-    {
-        return Err(refused());
+    let addressed_to = gmail["emailAddress"].as_str().ok_or_else(invalid)?;
+    if !gmail["historyId"].as_str().is_some_and(decimal) {
+        return Err(invalid());
+    }
+    // Distinct subscriptions can share a Gmail topic. A delivery for another
+    // mailbox has passed authentication, but should not verify or wake this source.
+    if !addressed_to.eq_ignore_ascii_case(mailbox) {
+        return Ok(None);
     }
     // The mailbox cursor advances only when Gmail's history has been read successfully.
-    Ok(format!("gmail:{id}"))
+    Ok(Some(format!("gmail:{id}")))
 }
 
 fn decimal(value: &str) -> bool {

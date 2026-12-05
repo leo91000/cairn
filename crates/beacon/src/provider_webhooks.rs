@@ -307,7 +307,9 @@ pub(super) async fn receive(
                 let _slot = ingress.gmail_slots.as_ref().ok_or_else(unavailable)?.acquire().await.map_err(|_| unavailable())?;
                 let audience = format!("{}{}", service.origin, origin_path(&installation, &connection, "gmail"));
                 let body = to_bytes(body, limit).await.map_err(|_| too_large())?;
-                let id = google::verify(&service, token, &body, &audience, &mailbox, &subscription, &service_account).await?;
+                let Some(id) = google::verify(&service, token, &body, &audience, &mailbox, &subscription, &service_account).await? else {
+                    return Ok(StatusCode::NO_CONTENT);
+                };
                 (id, digest(&mailbox), vec![Event::Gmail])
             }
             _ => return Err(absent()),

@@ -159,6 +159,25 @@ impl Db<'_> {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(super) fn provider_readiness_pending(
+        &self,
+        instance: &str,
+        source: &str,
+        fingerprint: &str,
+    ) -> Result<bool> {
+        self.0.execute(
+            "DELETE FROM plugin_events WHERE instance_id=?1 AND name='provider-ready' AND
+             NOT (json_extract(payload,'$.sourceId') IS ?2 AND json_extract(payload,'$.configurationDigest') IS ?3)",
+            params![instance, source, fingerprint],
+        )?;
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM plugin_events WHERE instance_id=?1 AND name='provider-ready'
+             AND json_extract(payload,'$.sourceId')=?2 AND json_extract(payload,'$.configurationDigest')=?3)",
+            params![instance, source, fingerprint],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
     pub(super) fn provider_queue_full(&self, instance: &str) -> Result<bool> {
         Ok(self.0.query_row(
             "SELECT count(*) >= 128 FROM (SELECT id FROM plugin_events WHERE instance_id = ?1 LIMIT 128)",

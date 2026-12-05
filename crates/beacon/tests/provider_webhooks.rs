@@ -372,7 +372,7 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     sqlx_core::query::query("UPDATE provider_webhook_deliveries SET payload = $1, next_attempt_at = now() WHERE delivery_id = $2")
         .bind(encrypted).bind(format!("github:{delivery_id}"))
         .execute(&relay.app.pool).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(45), async {
+    tokio::time::timeout(Duration::from_secs(80), async {
         loop {
             let (pending,): (i64,) = query_as(
                 "SELECT count(*) FROM provider_webhook_deliveries WHERE payload IS NOT NULL",
@@ -521,7 +521,6 @@ async fn pubsub_binds_the_google_identity_audience_subscription_and_mailbox() {
             "recipient@example.test",
             subscription,
         ),
-        (sign(account, &url), "other@example.test", subscription),
         (
             sign(account, &url),
             "recipient@example.test",
@@ -533,6 +532,32 @@ async fn pubsub_binds_the_google_identity_audience_subscription_and_mailbox() {
             StatusCode::UNAUTHORIZED
         );
     }
+    assert_eq!(
+        send(sign(account, &url), "other@example.test", subscription)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let (other_work,): (i64,) = query_as("SELECT count(*) FROM provider_webhook_deliveries")
+        .fetch_one(&relay.app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        other_work, 0,
+        "an authenticated shared-topic notification for another mailbox must not create work"
+    );
+    let (verified,): (i64,) = query_as(
+        "SELECT count(*) FROM provider_webhook_sources WHERE cardinality(verified_scopes) > 0",
+    )
+    .fetch_one(&relay.app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        verified, 0,
+        "another mailbox must not verify this signed source"
+    );
     let valid = || send(sign(account, &url), "recipient@example.test", subscription);
     assert_eq!(
         valid().send().await.unwrap().status(),

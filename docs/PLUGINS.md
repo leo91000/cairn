@@ -992,9 +992,11 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
 - **Hooks for rules.** Select up to 40 repositories in “Repositories rules watch”.
   Open the GitHub account dashboard in Cairn and retrieve each repository's webhook
   URL and signing secret. A repository admin adds the URL with JSON content, the
-  secret, and the required check, Actions and repository events in GitHub settings.
-  The dashboard can refresh verification after GitHub sends its signed ping. Existing
-  repository rules start receiving events once their webhook is configured.
+  secret, and the individual events in GitHub settings. The dashboard confirms
+  that Cairn received a signed delivery. Select each event relevant to your rules
+  from the table. To also accelerate CI waits, subscribe to `workflow_run`,
+  `check_run`, `check_suite`, `status`, and `pull_request`.
+  These names match [GitHub webhook events](https://docs.github.com/en/webhooks/webhook-events-and-payloads).
 
   “Notifications for rules” separately reads the 50 newest `/notifications` threads,
   including read threads. Conditional requests run each minute or as `X-Poll-Interval`
@@ -1008,16 +1010,18 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
   can replay them from the webhook's Recent Deliveries page. Cairn deduplicates replayed
   delivery IDs and workflow runs by run and attempt.
 
-  | Hook | From |
+  | Hook | GitHub event |
   | --- | --- |
-  | `pushed` | `PushEvent`: ref, branch or tag, before/head, up to 20 commits |
-  | `branch-created`, `branch-deleted`, `tag-created`, `tag-deleted` | `CreateEvent`, `DeleteEvent` |
-  | `pull-request-opened`, `pull-request-closed` (`merged`), `pull-request-reopened` | `PullRequestEvent` |
-  | `pull-request-reviewed`, `pull-request-review-comment` | review and review comment events |
-  | `issue-opened`, `issue-closed`, `issue-reopened`, `issue-labeled`, `issue-commented` | `IssuesEvent`, `IssueCommentEvent` (`isPullRequest`) |
-  | `commit-commented`, `release-published`, `starred`, `forked` | the matching events |
-  | `workflow-run-completed` | completed runs: conclusion, branch, head SHA, pull requests |
-  | `notification` | every notification: review requests, mentions, assignments, CI and followed threads (`reason` says which; `type`, `number`, `url`) |
+  | `pushed` | `push` |
+  | `branch-created`, `tag-created` | `create` |
+  | `branch-deleted`, `tag-deleted` | `delete` |
+  | `pull-request-opened`, `pull-request-closed`, `pull-request-reopened` | `pull_request` |
+  | `pull-request-reviewed`, `pull-request-review-comment` | `pull_request_review`, `pull_request_review_comment` |
+  | `issue-opened`, `issue-closed`, `issue-reopened`, `issue-labeled` | `issues` |
+  | `issue-commented` | `issue_comment` |
+  | `commit-commented`, `release-published`, `starred`, `forked` | `commit_comment`, `release`, `star`, `fork` |
+  | `workflow-run-completed` | `workflow_run`, action `completed` |
+  | `notification` | Personal notifications from `/notifications` |
 
   Every payload names `repository` (`owner/name`) and, but for notifications and a
   workflow run whose actor GitHub omits, the `actorLogin`. Resources are `repository` (listed from the account, resolved with

@@ -473,10 +473,10 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
         json!({"workflow_run":{"id":42,"head_sha":SHA}}),
     );
     assert_eq!(
-        router.oneshot(later).await.unwrap().status(),
+        router.clone().oneshot(later).await.unwrap().status(),
         StatusCode::OK
     );
-    std::fs::write(released, b"").unwrap();
+    std::fs::write(&released, b"").unwrap();
     probe.await.unwrap().unwrap();
     let still_due = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].clone();
     assert!(
@@ -485,8 +485,32 @@ async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_
             .is_some_and(|at| at <= now())
     );
     assert!(still_due["observation"].is_null());
-    f.github_state("completed", Some("cancelled"), 0);
-    conditions::poll_once(&f.s).await.unwrap();
+    std::fs::remove_file(&started).unwrap();
+    std::fs::remove_file(&released).unwrap();
+    f.github.state(&json!({
+        "gate":{"path":"repos/fixture/repo/actions/runs/42","started":started,"released":released},
+        "response":{"id":42,"head_sha":SHA,"status":"completed","conclusion":"cancelled","run_attempt":1},
+    }));
+    let service = f.s.clone();
+    let probe = tokio::spawn(async move { conditions::poll_once(&service).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let later = request(
+        "workflow_run",
+        "github:in-flight-terminal",
+        json!({"workflow_run":{"id":42,"head_sha":SHA,"conclusion":"success"}}),
+    );
+    assert_eq!(
+        router.oneshot(later).await.unwrap().status(),
+        StatusCode::OK
+    );
+    std::fs::write(&released, b"").unwrap();
+    probe.await.unwrap().unwrap();
     let observed = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["observation"].clone();
     assert_eq!(observed["pluginResult"]["conclusion"], "cancelled");
 }

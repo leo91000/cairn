@@ -269,6 +269,7 @@ fn record_registration(
             && (reconnect
                 || old[id]["fingerprint"] != fingerprint.as_str()
                 || old[id]["invalid"] == true)
+            && !db.provider_readiness_pending(&connection.id, id, fingerprint)?
         {
             work::enqueue(
                 db,
@@ -316,11 +317,12 @@ pub(super) async fn dashboard(
     };
     let mut children = Vec::new();
     if connection.plugin_id == "github" {
-        children.push(json!({"type":"text","text":"Configure a JSON webhook for each repository. Only a repository admin can add it on GitHub."}));
+        children.push(json!({"type":"text","text":"A repository admin creates the JSON webhook and selects the events used by rules. For CI waits, select Workflow runs, Check runs, Check suites, Commit statuses and Pull requests. A signed delivery confirms the URL and secret."}));
+        children.push(json!({"type":"link","label":"GitHub webhook event names","url":"https://docs.github.com/en/webhooks/webhook-events-and-payloads"}));
         children.push(json!({"type":"list","empty":"Select repositories for rules in the connection settings.","items":repositories(connection).into_iter().map(|name| {
             let source_id = github_source_id(&connection.id, &name);
             let active = configured.iter().find(|source| source.source_id == source_id).is_some_and(|source| verified(source, &name));
-            let (label, tone) = if active { ("Verified", "success") }
+            let (label, tone) = if active { ("Signed delivery received", "success") }
                 else if state[&source_id]["invalid"] == true { ("Invalid source configuration", "danger") }
                 else { ("Awaiting signed delivery", "warning") };
             let actions = if owner_browser { json!([{"type":"button","action":"show-webhook-secret","label":"Webhook URL and secret","payload":{"repository":name}}]) } else { json!([]) };
@@ -548,6 +550,14 @@ mod tests {
                     Some(&registration),
                     false
                 )?);
+                for _ in 0..130 {
+                    assert!(record_registration(
+                        db,
+                        &current,
+                        Some(&registration),
+                        true
+                    )?);
+                }
                 let queued = db.plugin_events(&id, i64::MAX)?;
                 assert_eq!(queued.len(), 1);
                 assert_eq!(queued[0].name, "provider-ready");
