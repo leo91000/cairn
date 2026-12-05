@@ -284,6 +284,8 @@ export interface WorkingStep {
   waiting?: string[]
   /** The agent only waits for its subagents. */
   subagents?: boolean
+  /** Said only once the wait has lasted a few seconds: a short wait needs no explanation. */
+  patience?: string
 }
 
 /** The server's current background wait, presented with local fallback labels. */
@@ -310,10 +312,12 @@ export function waitingStep(wait: { tasks: string[], since: number }): WorkingSt
 }
 
 /**
- * The agent's current step since the latest user message: an action in progress is named
- * with its command; otherwise the agent is simply working, with its last completed step.
+ * The agent's current step since the latest user message: an action in progress is named with
+ * its command; before its first step the agent is thinking, and between steps it is working.
+ * How the engine starts is not the person's concern: a turn still waiting for a free slot only
+ * says so once that wait lasts.
  */
-export function workingStep(entries: ActivityEntry[], agent: string, fallbackStart: number | null): WorkingStep {
+export function workingStep(entries: ActivityEntry[], agent: string, fallbackStart: number | null, queued = false): WorkingStep {
   const turnStart = entries.findLastIndex(entry => entry.kind === 'message' && entry.role === 'user')
   const turn = turnStart >= 0 ? entries.slice(turnStart + 1) : entries
   const opening = entries[turnStart]
@@ -321,8 +325,16 @@ export function workingStep(entries: ActivityEntry[], agent: string, fallbackSta
   const artifacts = turn.flatMap(entry => entry.kind === 'group' ? entry.artifacts : entry.kind === 'team' ? entry.agents : [])
   const latest = artifacts.findLast(artifact => artifact.kind !== 'notice')
   const name = agent.trim() || 'The agent'
-  if (!latest)
-    return { title: `${name} is working`, detail: '', since }
+  if (!latest) {
+    const replied = turn.some(entry => entry.kind === 'message' && entry.role !== 'user')
+    return {
+      title: `${name} is ${replied ? 'working' : 'thinking'}`,
+      detail: '',
+      since,
+      ...(queued ? { patience: 'Waiting for a free slot' } : {}),
+    }
+  }
+
   const subagents = artifacts.filter(artifact => artifact.kind === 'subagent' && artifact.status === 'running')
   if (latest.kind === 'subagent' && subagents.length) {
     const title = subagents.length === 1 ? 'Waiting for a subagent' : `Waiting for ${subagents.length} subagents`
@@ -336,7 +348,7 @@ export function workingStep(entries: ActivityEntry[], agent: string, fallbackSta
 
   if (latest.status === 'running')
     return { title: latest.title, detail: latest.command || latest.subtitle, since }
-  return { title: `${name} is working`, detail: `Last step: ${latest.title}`, since }
+  return { title: `${name} is working`, detail: '', since }
 }
 
 /** Seconds precision for the live indicator: "45s", "2m 04s", "1h 05". */
