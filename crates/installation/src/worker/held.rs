@@ -128,26 +128,16 @@ fn observation_transport_interrupted(message: &str) -> Error {
     Error::coded(503, OBSERVATION_TRANSPORT_INTERRUPTED, message)
 }
 
-fn service_unavailable_response(body: &[u8]) -> Error {
-    use crate::nodes::transport::{NODE_TRANSPORT_UNAVAILABLE, RELAY_CONTROLLER_UNAVAILABLE};
-
-    let message = "Execution environment rejected the request.";
-    // Both controllers also use 503 when the exact attempt is gone. Only
-    // retry a 503 that the manager transport or the node relay synthesized.
-    if body == RELAY_CONTROLLER_UNAVAILABLE
-        || serde_json::from_slice::<serde_json::Value>(body)
-            .is_ok_and(|error| error["code"] == NODE_TRANSPORT_UNAVAILABLE)
-    {
-        return observation_transport_interrupted(message);
-    }
-    observation_unavailable(message)
-}
-
-fn environment_request_rejected(status: reqwest::StatusCode) -> Error {
+fn environment_request_rejected(status: reqwest::StatusCode, transport_unavailable: bool) -> Error {
     const MESSAGE: &str = "Execution environment rejected the request.";
     match status {
         // The native controller returns 408 after it cancels its helper channel.
-        reqwest::StatusCode::REQUEST_TIMEOUT => observation_unavailable(MESSAGE),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE if transport_unavailable => {
+            observation_transport_interrupted(MESSAGE)
+        }
+        reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+            observation_unavailable(MESSAGE)
+        }
         reqwest::StatusCode::GATEWAY_TIMEOUT => observation_transport_interrupted(MESSAGE),
         _ => Error::unavailable(MESSAGE),
     }
@@ -465,9 +455,29 @@ pub(super) async fn observe(
     request: ObservationRequest<'_>,
     retry: Option<&ObservationRetry<'_>>,
 ) -> Result<crate::background_jobs::protocol::Event> {
-    let Some(retry) = retry.filter(|retry| retry.owner.attempt == attempt) else {
-        return request_bound(s, run, Some(attempt), &request.request()).await;
+    let result = if let Some(retry) = retry.filter(|retry| retry.owner.attempt == attempt) {
+        observe_with_retry(s, run, attempt, &request, retry).await
+    } else {
+        request_bound(s, run, Some(attempt), &request.request()).await
     };
+    // Persist a received controller fault even when its retry budget expired
+    // while the manager was reading the response.
+    if matches!(
+        request,
+        ObservationRequest::LookupJob(_) | ObservationRequest::JobStatus(_)
+    ) {
+        record_job_control_failure(s, text(run, "id"), attempt, &result).await;
+    }
+    result
+}
+
+async fn observe_with_retry(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+    request: &ObservationRequest<'_>,
+    retry: &ObservationRetry<'_>,
+) -> Result<crate::background_jobs::protocol::Event> {
     let mut result =
         request_after_preparation(s, run, Some(attempt), &request.request(), async || {
             retry.check_running(s)
@@ -676,10 +686,7 @@ async fn request_after_preparation(
     request: &crate::background_jobs::protocol::Request,
     on_dispatch: impl AsyncFnOnce() -> Result<()>,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    use crate::background_jobs::{
-        Outcome,
-        protocol::{Event, Request},
-    };
+    use crate::background_jobs::protocol::Request;
     use crate::error::Error;
     let id = text(run, "id");
     let saved = RunCheckpoint::load(&s.store, id)
@@ -717,32 +724,26 @@ async fn request_after_preparation(
         )
     })?;
     let status = response.status();
-    if !status.is_success()
-        && !matches!(
-            status,
-            reqwest::StatusCode::BAD_GATEWAY | reqwest::StatusCode::SERVICE_UNAVAILABLE
-        )
-    {
-        return Err(environment_request_rejected(status));
+    if !status.is_success() && status != reqwest::StatusCode::BAD_GATEWAY {
+        let transport_unavailable = response
+            .headers()
+            .get(crate::nodes::transport::NODE_TRANSPORT_UNAVAILABLE_HEADER)
+            .is_some_and(|value| value == "1");
+        return Err(environment_request_rejected(status, transport_unavailable));
     }
-    let result = crate::process::read_bounded(
+    crate::process::read_bounded(
         tokio_util::io::StreamReader::new(response.bytes_stream().map_err(std::io::Error::other)),
         256 * 1024,
     )
     .await
     .map_err(|error| {
-        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && !error.is_internal() {
-            service_unavailable_response(&[])
-        } else if error.is_internal() || !status.is_success() {
+        if error.is_internal() || !status.is_success() {
             observation_transport_interrupted("Execution environment response was interrupted.")
         } else {
             crate::background_jobs::protocol::invalid_control_frame()
         }
     })
     .and_then(|bytes| {
-        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-            return Err(service_unavailable_response(&bytes));
-        }
         if status == reqwest::StatusCode::BAD_GATEWAY {
             use crate::background_jobs::protocol::{CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME};
 
@@ -760,31 +761,34 @@ async fn request_after_preparation(
             .ok()
             .filter(|reply| observation_reply_matches(request, reply))
             .ok_or_else(crate::background_jobs::protocol::invalid_control_frame)
-    });
-    if matches!(
-        request,
-        Request::LookupJob { .. } | Request::JobStatus { .. }
-    ) {
-        let failure = match &result {
-            Err(error) if reported_control_failure(error) => Some(error.message.as_str()),
-            Ok(Event::JobStatus {
-                outcome: Outcome::Unknown { .. },
-                ..
-            }) => {
-                // Only the controller can report an unknown workload here. The
-                // manager's expiry marker is stored locally and cannot be returned.
-                Some("Workload ownership is unknown; environment fencing is required.")
-            }
-            _ => None,
-        };
-        if let Some(message) = failure
-            && let Err(store_error) =
-                remember_observed_control_failure(s, id, attempt, message).await
-        {
-            tracing::warn!(run_id = id, %attempt, error = %store_error, "Could not save an observed background control failure");
+    })
+}
+
+async fn record_job_control_failure(
+    s: &crate::service::Service,
+    id: &str,
+    attempt: &str,
+    result: &Result<crate::background_jobs::protocol::Event>,
+) {
+    use crate::background_jobs::{Outcome, protocol::Event};
+
+    let failure = match result {
+        Err(error) if reported_control_failure(error) => Some(error.message.as_str()),
+        Ok(Event::JobStatus {
+            outcome: Outcome::Unknown { .. },
+            ..
+        }) => {
+            // Only the controller can report an unknown workload here. The
+            // manager's expiry marker is stored locally and cannot be returned.
+            Some("Workload ownership is unknown; environment fencing is required.")
         }
+        _ => None,
+    };
+    if let Some(message) = failure
+        && let Err(error) = remember_observed_control_failure(s, id, attempt, message).await
+    {
+        tracing::warn!(run_id = id, %attempt, %error, "Could not save an observed background control failure");
     }
-    result
 }
 
 pub(crate) async fn start_job(
@@ -986,26 +990,23 @@ mod tests {
 
     #[test]
     fn service_unavailable_retries_only_identified_transport_errors() {
-        let relay = service_unavailable_response(b"VM controller unavailable");
-        let manager = service_unavailable_response(br#"{"code":"node_transport_unavailable"}"#);
-        assert!(observation_transport_failed(&relay));
-        assert!(observation_transport_failed(&manager));
-
+        let transport =
+            environment_request_rejected(reqwest::StatusCode::SERVICE_UNAVAILABLE, true);
         let controller =
-            service_unavailable_response(br#"{"error":"Execution environment is not active."}"#);
+            environment_request_rejected(reqwest::StatusCode::SERVICE_UNAVAILABLE, false);
+        assert!(observation_transport_failed(&transport));
         assert!(observation_ended(&controller));
         assert!(!observation_transport_failed(&controller));
-        assert!(!observation_transport_failed(
-            &service_unavailable_response(&[])
-        ));
     }
 
     #[test]
     fn a_native_helper_timeout_does_not_get_a_transport_retry() {
-        let helper_timeout = environment_request_rejected(reqwest::StatusCode::REQUEST_TIMEOUT);
+        let helper_timeout =
+            environment_request_rejected(reqwest::StatusCode::REQUEST_TIMEOUT, false);
         assert!(observation_ended(&helper_timeout));
         assert!(!observation_transport_failed(&helper_timeout));
-        let gateway_timeout = environment_request_rejected(reqwest::StatusCode::GATEWAY_TIMEOUT);
+        let gateway_timeout =
+            environment_request_rejected(reqwest::StatusCode::GATEWAY_TIMEOUT, false);
         assert!(observation_transport_failed(&gateway_timeout));
     }
 
