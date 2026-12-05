@@ -14,6 +14,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
+import { fillSessionStorage } from './account-draft-journey'
 import { revokeMcpClient } from './mcp-revocation'
 import { NativeFixture } from './native-fixture'
 import { openSettings, sidebar } from './navigation'
@@ -405,6 +406,25 @@ test('selects installations, remembers the last one and honours deep workspace U
     }
 
     await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(conversationUrl)
+    await expect(page.getByRole('heading', { name: 'A conversation at home', exact: true })).toBeVisible()
+    const switchDraft = 'Draft kept across installation switch'
+    const homeComposer = page.getByRole('textbox', { name: 'Message', exact: true })
+    await fillSessionStorage(page)
+    await homeComposer.fill(switchDraft)
+    expect(await page.evaluate(value => Object.values(sessionStorage).includes(value), switchDraft)).toBe(false)
+    await expect(selector).toHaveValue(homeName)
+    await selector.click()
+    await page.getByRole('option', { name: 'Office', exact: true }).click()
+    await expect(selector).toHaveValue('Office')
+    await selector.click()
+    await page.getByRole('option', { name: homeName, exact: true }).click()
+    await expect(selector).toHaveValue(homeName)
+    await page.goto(conversationUrl)
+    await expect(homeComposer).toHaveValue(switchDraft)
+    await homeComposer.fill('')
+    await page.evaluate(() => sessionStorage.clear())
+
     await page.goto(`${url}/installations/${randomUUID()}/agents`)
     await expect(page.getByRole('alert')).toContainText('unavailable or no longer accessible')
     await expect(page.getByRole('heading', { name: 'Agents', exact: true })).toHaveCount(0)

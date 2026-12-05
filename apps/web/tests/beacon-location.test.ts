@@ -236,3 +236,37 @@ it.each(['url', 'history'])('captures the opaque Account return from the workspa
   if (source === 'url')
     expect(replaceState).toHaveBeenCalledWith(state, '', workspace)
 })
+
+it('remembers per-installation working draft pointers across installation switches in the same tab', async () => {
+  const links = await location('https://cairn.test', 'https://cairn.test/installations/alpha/chats', false)
+  const alphaId = '11111111-1111-1111-1111-111111111111'
+  const betaId = '22222222-2222-2222-2222-222222222222'
+  const history = {
+    state: null as Record<string, unknown> | null,
+    replaceState(next: Record<string, unknown>) { this.state = next },
+  }
+  const win = { location: new URL('https://cairn.test/installations/alpha/chats'), history, name: '' }
+  vi.stubGlobal('window', win)
+
+  links.rememberWorkingDraft(alphaId, 'account:acc:1:alpha:')
+  expect(links.tabWorkingDraftId('account:acc:1:alpha:')).toBe(alphaId)
+
+  // Switching to Beta in the same tab starts a fresh history entry while keeping Alpha's pointer.
+  history.state = null
+  links.rememberWorkingDraft(betaId, 'account:acc:1:beta:')
+  expect(links.tabWorkingDraftId('account:acc:1:alpha:')).toBe(alphaId)
+  expect(links.tabWorkingDraftId('account:acc:1:beta:')).toBe(betaId)
+
+  // Clearing Alpha's draft removes only Alpha's pointer, and sign-out clears the tab map.
+  links.rememberWorkingDraft(undefined, 'account:acc:1:alpha:')
+  expect(links.tabWorkingDraftId('account:acc:1:alpha:')).toBeUndefined()
+  expect(links.tabWorkingDraftId('account:acc:1:beta:')).toBe(betaId)
+  links.clearTabWorkingDrafts()
+  expect(win.name).toBe('')
+
+  // External non-Cairn window.name values are left untouched.
+  win.name = 'external-embedder'
+  links.rememberWorkingDraft(alphaId, 'account:acc:1:alpha:')
+  expect(win.name).toBe('external-embedder')
+  expect(links.tabWorkingDraftId('account:acc:1:alpha:')).toBeUndefined()
+})

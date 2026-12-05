@@ -1,5 +1,5 @@
 import type { DraftGenerationChange } from './workspace-drafts'
-import { captureWorkspaceDraftScope, validAccountDraftReturn } from './workspace-drafts'
+import { captureWorkspaceDraftScope, isDeletedConversationPath, validAccountDraftReturn } from './workspace-drafts'
 
 export interface LegacyDraft {
   path: string
@@ -175,7 +175,7 @@ export function legacyDraftSignInReturnPath(destination: URL) {
 }
 
 export function acceptLegacyDraft(draft: LegacyDraft) {
-  if (!incomingDraft && draft.path === window.location.pathname)
+  if (!incomingDraft && draft.path === window.location.pathname && !isDeletedConversationPath(draft.path))
     incomingDraft = draft
 }
 
@@ -207,7 +207,8 @@ export function restoreLegacyDraft(accountId: string) {
       const saved = JSON.parse(raw)
       const signedOutAt = Number(captureWorkspaceDraftScope(accountId, '').generation) || 0
       if (saved?.expiresAt > Date.now() && afterSignOut(saved, accountId, signedOutAt)
-        && (!saved.accountId || saved.accountId === accountId) && validLegacyDraft(saved)) {
+        && (!saved.accountId || saved.accountId === accountId) && validLegacyDraft(saved)
+        && !isDeletedConversationPath(saved.path)) {
         acceptLegacyDraft(saved)
       }
 
@@ -288,5 +289,7 @@ export function forgetLegacyAccountDrafts(
 export function takeLegacyDraft(path: string) {
   const draft = incomingDraft
   incomingDraft = undefined
-  return draft?.path === path ? draft.text : undefined
+  if (!draft || draft.path !== path || isDeletedConversationPath(draft.path))
+    return undefined
+  return draft.text
 }

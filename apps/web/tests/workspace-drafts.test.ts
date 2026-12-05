@@ -863,3 +863,38 @@ it('reconciles purged conversation drafts held only in persisted Account snapsho
   expect(readWorkspaceDraft(chat)).toEqual({ text: null, plan: null })
   expect(readWorkspaceDraft(otherChat)).toEqual({ text: 'Still active conversation', plan: 'true' })
 })
+
+it('retires superseded working-batch copies across history forks after Send without touching another tab', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  saveWorkspaceDraft(chat, 'Original draft', 'false', { scope })
+  saveWorkspaceDraft(otherChat, 'Keep unrelated draft', 'true', { scope })
+  const firstWorkingId = activeWorkingDraftId()!
+  expect(firstWorkingId).toBeTruthy()
+
+  // Another tab forks the same batch independently with its own draft for the conversation.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, firstWorkingId, scope)
+  saveWorkspaceDraft(chat, 'Independent second-tab draft', 'false', { scope })
+  const otherTabWorkingId = activeWorkingDraftId()!
+  expect(otherTabWorkingId).not.toBe(firstWorkingId)
+
+  // First tab reloads the original entry, edits the draft (forking a new batch), and sends it.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, firstWorkingId, scope)
+  saveWorkspaceDraft(chat, 'Edited draft', 'false', { scope })
+  const secondWorkingId = activeWorkingDraftId()!
+  expect(secondWorkingId).not.toBe(firstWorkingId)
+  const accept = prepareWorkspaceDraftSend(scope, chat, { text: 'Edited draft', plan: false })
+  accept()
+
+  // Returning to the older history entry pointing at the original batch must not resurrect the draft.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, firstWorkingId, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: null, plan: null })
+  expect(readWorkspaceDraft(otherChat)).toEqual({ text: 'Keep unrelated draft', plan: 'true' })
+
+  // The independent second tab's forked draft remains intact.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, otherTabWorkingId, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: 'Independent second-tab draft', plan: 'false' })
+})

@@ -325,3 +325,45 @@ it.each(['account-id', 'foreign-account'])('keeps canonical same-origin navigati
   expect(takeLegacyDraft(target.pathname)).toBe(accountId === 'account-id' ? 'Example' : undefined)
   expect(sessionStorage.length).toBe(0)
 })
+
+it('invalidates pending legacy sign-in handoffs when their conversation is permanently deleted', async () => {
+  const { forgetConversationDrafts, reconcileMissingConversationDrafts } = await import('../src/workspace-drafts')
+  const path = '/chats/chat-deleted'
+  const source = new URL(`https://quiet-cedar.cairn.test${path}?draft=Deleted+draft`)
+  const target = new URL(path, source)
+  const history = {
+    state: null as Record<string, unknown> | null,
+    replaceState: vi.fn((state) => {
+      history.state = state
+    }),
+  }
+  vi.stubGlobal('sessionStorage', storage())
+  vi.stubGlobal('localStorage', storage())
+  vi.stubGlobal('window', { location: source, history })
+
+  // Direct permanent deletion scrubs stored handoffs and blocks restoration via tombstone.
+  captureLegacyDraft()
+  forwardLegacyDraft(target)
+  forgetConversationDrafts('installation', 'chat-deleted', 'deleted-slug')
+  vi.stubGlobal('window', { location: target, history })
+  captureLegacyDraft()
+  restoreLegacyDraft('account-id')
+  expect(takeLegacyDraft(path)).toBeUndefined()
+
+  // Remote permanent deletion is also discovered and scrubbed by list reconciliation.
+  const remotePath = '/chats/remote-deleted'
+  const remoteSource = new URL(`https://quiet-cedar.cairn.test${remotePath}?draft=Remote+deleted`)
+  const remoteTarget = new URL(remotePath, remoteSource)
+  vi.stubGlobal('window', { location: remoteSource, history: { state: null, replaceState: vi.fn() } })
+  captureLegacyDraft()
+  forwardLegacyDraft(remoteTarget)
+  const scope = { accountId: 'account-id', installationId: 'installation' }
+  const confirmed = vi.fn(async (id: string) => id === 'remote-deleted')
+  await reconcileMissingConversationDrafts(scope, [], confirmed, new AbortController().signal)
+  expect(confirmed).toHaveBeenCalledWith('remote-deleted')
+
+  vi.stubGlobal('window', { location: remoteTarget, history: { state: null, replaceState: vi.fn() } })
+  captureLegacyDraft()
+  restoreLegacyDraft('account-id')
+  expect(takeLegacyDraft(remotePath)).toBeUndefined()
+})

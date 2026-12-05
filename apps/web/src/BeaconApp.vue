@@ -34,9 +34,11 @@ import {
   markWorkspaceKeyboardReturn,
   rememberAccountDraftReturn,
   rememberPreference,
+  rememberTabWorkingDraft,
   rememberWorkingDraft,
   sanitizeWorkspaceReturnUrl,
   sharedPreference,
+  tabWorkingDraftId,
   workspaceReturn,
 } from './beacon-location'
 import { beaconOAuthReturnParam, saveBeaconOAuthReturn, takeBeaconOAuthReturn } from './beacon-oauth-return'
@@ -89,6 +91,7 @@ import {
   clearPendingWorkspaceDrafts,
   rememberDraftAccount,
   restoreAccountDrafts,
+  workspaceDraftStorageScope,
 } from './workspace-drafts'
 
 const props = defineProps<{ accountDraftReturn?: string }>()
@@ -268,7 +271,9 @@ watch(session, (value) => {
     const scope = { accountId: state.accountId, installationId: installation.value.id }
     const scopeId = JSON.stringify(scope)
     if (scope.accountId && restoredDraftScope !== scopeId) {
-      const restored = restoreAccountDrafts(pendingAccountDraftReturn, window.history.state?.cairnWorkingDraftId, scope)
+      const scopeKey = workspaceDraftStorageScope(scope)
+      const workingId = window.history.state?.cairnWorkingDraftId ?? tabWorkingDraftId(scopeKey)
+      const restored = restoreAccountDrafts(pendingAccountDraftReturn, workingId, scope)
       if (restored) {
         pendingAccountDraftReturn = undefined
         rememberAccountDraftReturn()
@@ -281,8 +286,11 @@ watch(session, (value) => {
         catch { error.value = 'Unable to restore your drafts. Reload to try again.' }
       }
 
-      if (restored || activeWorkingDraftId())
-        rememberWorkingDraft(activeWorkingDraftId())
+      const activeId = activeWorkingDraftId()
+      if (restored || activeId)
+        rememberWorkingDraft(activeId, scopeKey)
+      else if (workingId)
+        rememberTabWorkingDraft(scopeKey, undefined)
       restoredDraftScope = scopeId
     }
 

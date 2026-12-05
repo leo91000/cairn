@@ -20,7 +20,12 @@ import {
   workspaceKeyboardReturnParam,
 } from './beacon-location'
 import { transferInstallationDrafts, transferParameter } from './draft-transfer'
-import { accountDraftReturnParam, activeWorkingDraftId, stashAccountDrafts } from './workspace-drafts'
+import {
+  accountDraftReturnParam,
+  activeWorkingDraftId,
+  activeWorkingDraftScope,
+  stashAccountDrafts,
+} from './workspace-drafts'
 
 function leavesCentralAccount(path: string) {
   return installationSubdomains && installationRoute && state.ready && state.authenticated && centralAccount && path !== '/settings/account'
@@ -163,7 +168,7 @@ export function workspaceRouter(base = '/') {
       if (draftReturn) {
         // Browser Back returns to this entry without following the Account link.
         rememberAccountDraftReturn(draftReturn)
-        rememberWorkingDraft(activeWorkingDraftId())
+        rememberWorkingDraft(activeWorkingDraftId(), activeWorkingDraftScope())
         return { path: to.path, query: { ...to.query, [accountDraftReturnParam]: draftReturn }, hash: to.hash }
       }
     }
@@ -172,7 +177,7 @@ export function workspaceRouter(base = '/') {
   })
   router.afterEach((_to, _from, failure) => {
     if (!failure && activeWorkingDraftId())
-      rememberWorkingDraft(activeWorkingDraftId())
+      rememberWorkingDraft(activeWorkingDraftId(), activeWorkingDraftScope())
   })
   return router
 }

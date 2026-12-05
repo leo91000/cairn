@@ -110,6 +110,7 @@ import { activateNewConversation, workspaceActionsKey } from './workspace-action
 import {
   accountDraftReturnParam,
   activeWorkingDraftId,
+  activeWorkingDraftScope,
   restoreAccountDrafts,
   validAccountDraftReturn,
 } from './workspace-drafts'
@@ -285,7 +286,7 @@ function returnToWorkspace(event: MouseEvent, navigate: (event: MouseEvent) => P
     const snapshot = inlineAccountDraft.value
     if (validAccountDraftReturn(snapshot)) {
       restoreAccountDrafts(snapshot, activeWorkingDraftId(), { accountId: state.accountId, installationId: state.installationId })
-      rememberWorkingDraft(activeWorkingDraftId())
+      rememberWorkingDraft(activeWorkingDraftId(), activeWorkingDraftScope())
     }
 
     workspaceReturnFromKeyboard.value = event.detail === 0

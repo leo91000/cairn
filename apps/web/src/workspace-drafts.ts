@@ -20,12 +20,14 @@ interface DraftScope {
 interface DraftBatch {
   expiresAt: number
   entries: [string, WorkspaceDraft][]
+  parent?: string
 }
 
 interface WorkingDrafts {
   scope: DraftScope
   id: string
   owned: boolean
+  parent?: string
 }
 
 interface DeletedConversation {
@@ -46,6 +48,8 @@ const metaPrefix = 'cairn-chat-draft-meta:'
 const snapshotPrefix = 'cairn-account-drafts:'
 const workingPrefix = 'cairn-working-drafts:'
 const transferPrefix = 'cairn-draft-transfer:'
+const legacyHandoffKey = 'cairn-legacy-draft-handoff'
+const legacyHandoffPrefix = 'cairn-legacy-draft-handoff:'
 const generationPrefix = 'cairn-draft-generation:'
 const accountSessionKey = 'cairn-draft-session'
 const logoutCookiePrefix = 'cairn_draft_generation_'
@@ -205,8 +209,13 @@ function isDraftBatchKey(key: string) {
 function readBatch(key: string): DraftBatch | undefined {
   try {
     const batch = JSON.parse(localStorage.getItem(key) || 'null')
-    if (typeof batch?.expiresAt === 'number' && Array.isArray(batch.entries))
-      return batch
+    if (typeof batch?.expiresAt === 'number' && Array.isArray(batch.entries)) {
+      return {
+        expiresAt: batch.expiresAt,
+        entries: batch.entries,
+        parent: validAccountDraftReturn(batch.parent) ? batch.parent : undefined,
+      }
+    }
   }
   catch {}
 }
@@ -245,8 +254,8 @@ function pruneDraftBatches(keepKey?: string) {
   return others
 }
 
-function writeBatch(key: string, entries: Map<string, WorkspaceDraft>) {
-  const value = JSON.stringify({ expiresAt: Date.now() + lifetime, entries: [...entries] })
+function writeBatch(key: string, entries: Map<string, WorkspaceDraft>, parent?: string) {
+  const value = JSON.stringify({ expiresAt: Date.now() + lifetime, entries: [...entries], ...(parent ? { parent } : {}) })
   writeWithDraftEviction(key, value)
 }
 
@@ -307,10 +316,17 @@ function writeWorkingDrafts(scope: DraftScope, entries: Map<string, WorkspaceDra
   }
 
   // A duplicated history entry may still read the old copy. The first write in
-  // this document gets a fresh ID before any later edits can reuse it.
+  // this document gets a fresh ID before any later edits can reuse it, and
+  // keeps a parent link so Send can still retire superseded history copies.
   const id = current?.owned ? current.id : crypto.randomUUID()
-  writeBatch(batchKey(workingPrefix, scope, id), entries)
-  working = { scope, id, owned: true }
+  const parent = current?.owned ? current.parent : current?.id
+  writeBatch(batchKey(workingPrefix, scope, id), entries, parent)
+  working = {
+    scope,
+    id,
+    owned: true,
+    parent,
+  }
 }
 
 function readDraftRecord(key: string, entries = workingEntries()) {
@@ -476,6 +492,46 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
   }
 
   const workingId = activeWorkingDraftId()
+  const workingTargets: Array<{
+    batchId: string
+    key: string
+    draft: WorkspaceDraft
+    keepPlan: boolean
+  }> = []
+  if (workingId) {
+    const visited = new Set<string>()
+    let cursor: string | undefined = workingId
+    while (cursor && !visited.has(cursor) && visited.size < 16) {
+      visited.add(cursor)
+      const batch = readBatch(batchKey(workingPrefix, scope, cursor))
+      if (!batch || batch.expiresAt <= Date.now())
+        break
+      const entries = new Map<string, WorkspaceDraft>()
+      for (const entry of batch.entries) {
+        if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[1])
+          entries.set(entry[0], entry[1])
+      }
+
+      for (const [key, original] of submitted) {
+        const stored = entries.get(key)
+        if (!stored)
+          continue
+        const exact = cursor === workingId
+          ? stored.updatedAt === original.updatedAt && stored.text === original.text && stored.plan === original.plan
+          : (stored.updatedAt ?? 0) <= (original.updatedAt ?? Number.POSITIVE_INFINITY)
+        if (exact) {
+          workingTargets.push({
+            batchId: cursor,
+            key,
+            draft: stored,
+            keepPlan: original.plan === 'true',
+          })
+        }
+      }
+
+      cursor = batch.parent
+    }
+  }
 
   return () => {
     if (revokedScope(workspaceDraftStorageScope(scope)))
@@ -503,16 +559,23 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
         // resolves to the conversation UUID.
         storeDraft(key, cleared, scope, workingEntries())
       }
+    }
 
-      if (workingId) {
-        try {
-          // Other history entries can still point to the working batch loaded
-          // on reload, even after this document starts writing a new batch.
-          updateDraftBatch(batchKey(workingPrefix, scope, workingId), (candidate, draft) =>
-            candidate === key && draft?.updatedAt === original.updatedAt && draft?.text === original.text && draft?.plan === original.plan, original.plan === 'true' ? draft => ({ text: '', plan: 'true', updatedAt: draft.updatedAt }) : undefined)
-        }
-        catch {}
+    for (const {
+      batchId,
+      key,
+      draft,
+      keepPlan,
+    } of workingTargets) {
+      if (deleted.some(conversation => conversationDraftMatches(key, conversation)))
+        continue
+      try {
+        // Retire superseded copies across this tab's forked history batches
+        // while leaving independent drafts in other tabs untouched.
+        updateDraftBatch(batchKey(workingPrefix, scope, batchId), (candidate, entry) =>
+          candidate === key && entry?.updatedAt === draft.updatedAt && entry?.text === draft.text && entry?.plan === draft.plan, keepPlan ? entry => ({ text: '', plan: 'true', updatedAt: entry.updatedAt }) : undefined)
       }
+      catch {}
     }
   }
 }
@@ -587,6 +650,10 @@ export function activeWorkingDraftId() {
   return working?.id
 }
 
+export function activeWorkingDraftScope() {
+  return working ? workspaceDraftStorageScope(working.scope) : undefined
+}
+
 function sessionDraftKeys() {
   try {
     return storageKeys(sessionStorage).flatMap((key) => {
@@ -638,12 +705,20 @@ export function restoreAccountDrafts(id: string | undefined, workingId: string |
   try {
     reconcileWorkspaceDrafts()
     pruneDraftBatches()
+    const savedBatch = validAccountDraftReturn(workingId) ? readBatch(batchKey(workingPrefix, scope, workingId)) : undefined
     const savedWorking = readEntries(workingPrefix, scope, workingId)
     const fallback = new Map(savedWorking)
     // Stashing from the live workspace must link the snapshot on the same
     // working record already referenced by that workspace's history entry.
     const owned = working?.id === workingId && working?.owned === true
-    working = fallback.size && workingId ? { scope, id: workingId, owned } : undefined
+    working = fallback.size && workingId
+      ? {
+          scope,
+          id: workingId,
+          owned,
+          parent: savedBatch?.parent,
+        }
+      : undefined
     const snapshot = readEntries(snapshotPrefix, scope, id)
     for (const [key, draft] of snapshot) {
       const current = readDraftRecord(key, fallback)
@@ -820,7 +895,44 @@ function removeTransferDrafts(key: string, matches: (key: string) => boolean) {
   }
 }
 
-function clearDrafts(matches: (key: string) => boolean, matchesScope?: (scope: string) => boolean) {
+function legacyHandoffChat(path: unknown): string | undefined {
+  if (typeof path !== 'string')
+    return undefined
+  return /^(?:\/installations\/[\w-]+)?\/chats\/([^/?#]+)\/?$/.exec(path)?.[1]
+}
+
+export function isDeletedConversationPath(path: string, installationId?: string) {
+  const chatId = legacyHandoffChat(path)
+  if (!chatId)
+    return false
+  return deletedConversations(true).some(deleted =>
+    (!installationId || deleted.installationId === installationId)
+    && deleted.ids.some(id => chatId === id || chatId === encodeURIComponent(id)),
+  )
+}
+
+function removeDeletedLegacyHandoffs(deleted: DeletedConversation) {
+  const matchesId = (chatId: string) => deleted.ids.some(id => chatId === id || chatId === encodeURIComponent(id))
+  for (const storageName of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      const storage = globalThis[storageName]
+      for (const key of storageKeys(storage)) {
+        if (key !== legacyHandoffKey && !key.startsWith(legacyHandoffPrefix))
+          continue
+        try {
+          const saved = JSON.parse(storage.getItem(key) || 'null')
+          const chatId = legacyHandoffChat(saved?.path)
+          if (chatId && matchesId(chatId))
+            storage.removeItem(key)
+        }
+        catch {}
+      }
+    }
+    catch {}
+  }
+}
+
+function clearDrafts(matches: (key: string) => boolean, matchesScope?: (scope: string) => boolean, deleted?: DeletedConversation) {
   try {
     for (const key of new Set([...sessionDraftKeys(), ...pendingDrafts.keys()])) {
       if (matches(key))
@@ -851,6 +963,8 @@ function clearDrafts(matches: (key: string) => boolean, matchesScope?: (scope: s
 
   if (!matchesScope)
     removeDraftBatchEntries(matches)
+  if (deleted)
+    removeDeletedLegacyHandoffs(deleted)
 
   for (const listener of cleanupListeners)
     listener(matches)
@@ -870,8 +984,11 @@ export function reconcileWorkspaceDrafts() {
   const revokeLegacy = legacyDraftsRevoked()
   clearDrafts(key => revokedScope(key.slice(draftPrefix.length)) || (revokeLegacy && legacySessionDraft(key)), revokedScope)
   const deleted = deletedConversations(true)
-  if (deleted.length)
+  if (deleted.length) {
     clearDrafts(key => deleted.some(conversation => conversationDraftMatches(key, conversation)))
+    for (const conversation of deleted)
+      removeDeletedLegacyHandoffs(conversation)
+  }
 }
 
 function storedBatchDraftKeys(scope: DraftScope) {
@@ -913,6 +1030,26 @@ function storedBatchDraftKeys(scope: DraftScope) {
   }
   catch {}
 
+  for (const storageName of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      const storage = globalThis[storageName]
+      for (const storageKey of storageKeys(storage)) {
+        if (storageKey !== legacyHandoffKey && !storageKey.startsWith(legacyHandoffPrefix))
+          continue
+        try {
+          const saved = JSON.parse(storage.getItem(storageKey) || 'null')
+          if (!saved || !(saved.expiresAt > Date.now()))
+            continue
+          const chatId = legacyHandoffChat(saved.path)
+          if (chatId)
+            keys.push(`${draftScopePrefix}${chatId}`)
+        }
+        catch {}
+      }
+    }
+    catch {}
+  }
+
   return keys
 }
 
@@ -949,7 +1086,7 @@ export async function reconcileMissingConversationDrafts(
 
 function applyCleanup(cleanup: DraftCleanup) {
   if ('deleted' in cleanup) {
-    clearDrafts(key => conversationDraftMatches(key, cleanup.deleted))
+    clearDrafts(key => conversationDraftMatches(key, cleanup.deleted), undefined, cleanup.deleted)
   }
   else {
     const prefix = accountPrefix(cleanup.accountId)

@@ -12,7 +12,12 @@ import { listProjects } from '../../../packages/contracts/generated/listProjects
 import { listSkills } from '../../../packages/contracts/generated/listSkills'
 import { listUsableAgents } from '../../../packages/contracts/generated/listUsableAgents'
 import { beaconAccountFetch } from './beacon-account-fetch'
-import { beaconOrigin, installationHost, installationSubdomains } from './beacon-location'
+import {
+  beaconOrigin,
+  clearTabWorkingDrafts,
+  installationHost,
+  installationSubdomains,
+} from './beacon-location'
 import { clientPerformance } from './client-performance'
 import { ProtocolMismatch } from './direct-channel'
 import {
@@ -702,6 +707,7 @@ export function finishAccountSignOut(accountId = state.accountId) {
   rotateDraftGeneration(accountId, installationSubdomains ? beaconOrigin : undefined)
   forgetAccountDrafts(accountId)
   forgetLegacyAccountDrafts(accountId)
+  clearTabWorkingDrafts()
   state.authenticated = false
   state.csrf = ''
 }
@@ -709,6 +715,7 @@ export function finishAccountSignOut(accountId = state.accountId) {
 export function endUnauthenticatedBeaconSession({ preserveLegacyArrival = false } = {}) {
   const generationChanges = forgetUnauthenticatedWorkspaceDrafts(state.accountId, installationSubdomains ? beaconOrigin : undefined)
   forgetLegacyAccountDrafts(undefined, { preserveIncoming: preserveLegacyArrival, generationChanges })
+  clearTabWorkingDrafts()
   state.authenticated = false
   state.csrf = ''
 }

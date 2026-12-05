@@ -323,10 +323,76 @@ export function rememberPreference(name: string, value: string) {
   document.cookie = `${encodeURIComponent(name)}=${encodeURIComponent(value)}; Domain=${root.hostname}; Path=/; SameSite=Lax; Max-Age=31536000${secure}`
 }
 
-export function rememberWorkingDraft(id: string | undefined) {
+const workingDraftWindowPrefix = 'cairn-working-drafts:'
+
+function readTabWorkingDrafts(): Record<string, string> | undefined {
+  try {
+    if (typeof window === 'undefined')
+      return undefined
+    const raw = window.name || ''
+    if (!raw)
+      return {}
+    if (!raw.startsWith(workingDraftWindowPrefix))
+      return undefined
+    const parsed = JSON.parse(raw.slice(workingDraftWindowPrefix.length))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      return {}
+    const result: Record<string, string> = {}
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === 'string' && validAccountDraftReturn(value))
+        result[key] = value
+    }
+
+    return result
+  }
+  catch {
+    return undefined
+  }
+}
+
+function writeTabWorkingDrafts(map: Record<string, string>) {
+  try {
+    if (typeof window === 'undefined')
+      return
+    const current = window.name || ''
+    if (current && !current.startsWith(workingDraftWindowPrefix))
+      return
+    const entries = Object.entries(map).slice(-16)
+    window.name = entries.length ? workingDraftWindowPrefix + JSON.stringify(Object.fromEntries(entries)) : ''
+  }
+  catch {}
+}
+
+export function tabWorkingDraftId(scopeKey: string): string | undefined {
+  return readTabWorkingDrafts()?.[scopeKey]
+}
+
+export function rememberTabWorkingDraft(scopeKey: string, id: string | undefined) {
+  const map = readTabWorkingDrafts()
+  if (!map)
+    return
+  if (id && validAccountDraftReturn(id)) {
+    delete map[scopeKey]
+    map[scopeKey] = id
+  }
+  else {
+    delete map[scopeKey]
+  }
+
+  writeTabWorkingDrafts(map)
+}
+
+export function clearTabWorkingDrafts() {
+  writeTabWorkingDrafts({})
+}
+
+export function rememberWorkingDraft(id: string | undefined, scopeKey?: string) {
   try {
     if (window.history.state?.cairnWorkingDraftId !== id)
       window.history.replaceState({ ...window.history.state, cairnWorkingDraftId: id }, '')
   }
   catch {}
+
+  if (scopeKey)
+    rememberTabWorkingDraft(scopeKey, id)
 }

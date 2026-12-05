@@ -172,6 +172,7 @@ import {
   reconcileConversationDraft,
   saveWorkspaceDraft,
   workspaceDraftKey,
+  workspaceDraftStorageScope,
 } from '../workspace-drafts'
 import { chatPath } from '../workspace-links'
 
@@ -708,7 +709,7 @@ function slugDraftKey() {
 
 function persistDraft(key: string, text: string | null, plan: string | null, options?: { sent?: boolean }) {
   saveWorkspaceDraft(key, text, plan, { scope: draftScope, ...options })
-  rememberWorkingDraft(activeWorkingDraftId())
+  rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
 }
 
 function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
@@ -729,7 +730,7 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
     if (slugKey)
       reconcileConversationDraft(slugKey, draftKey, draftScope)
     const saved = readWorkspaceDraft(draftKey)
-    rememberWorkingDraft(activeWorkingDraftId())
+    rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
     const conversationText = window.location.pathname === '/chats'
       ? takeTransferredConversationText(draftScope.accountId, draftScope.installationId)
       : undefined
@@ -989,7 +990,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     else
       await sendChatMessage(api, { chatId: chat.id, message: submission.message })
     acceptDraftSend()
-    rememberWorkingDraft(activeWorkingDraftId())
+    rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
 
     const sentDraft = currentComposition() && draft.value === originalDraft && planRequested.value === originalPlan
     if (sentDraft) {
