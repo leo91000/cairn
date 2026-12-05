@@ -1652,3 +1652,128 @@ async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
     );
     session.stop().await;
 }
+
+#[tokio::test]
+async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_timer() {
+    use cairn_installation::plugins::capabilities::{Context, call};
+    use cairn_plugin_host::Denied;
+
+    let f = fixture().await;
+    let mut watching = settings();
+    watching["watchMail"] = json!(true);
+    watching["pushTopic"] = json!("projects/test/topics/gmail");
+    watching["pushSubscription"] = json!("projects/test/subscriptions/gmail");
+    watching["pushServiceAccount"] = json!("gmail@test.iam.gserviceaccount.com");
+    let account = connect_with(&f, "alice", watching).await;
+    let package = registry::active(&f.s, "gmail").await.unwrap();
+    let worker = PathBuf::from(env!("CARGO_BIN_EXE_cairn"));
+    let mut session =
+        f.s.plugins
+            .host
+            .start(&worker, &package.manifest, &package.source)
+            .await
+            .unwrap();
+    cairn_installation::plugins::runtime::begin(&f.s, &account, &mut session)
+        .await
+        .unwrap();
+    let instance = account.id.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.save_plugin_storage(
+                &instance,
+                "history",
+                &json!({"historyId":"18446744073709551601"}),
+            )
+        })
+        .await
+        .unwrap();
+    signal(&f, &account, &mut session, "provider-ready").await;
+    let timers = common::plugin_timers(&f.s.store).await.unwrap();
+    let timer = |name| timers.iter().find(|timer| timer["name"] == name).unwrap();
+    let renewed = timer("renew-watch");
+    let reconciliation = timer("reconcile-history");
+    let context = Context {
+        management: None,
+        connection: account.clone(),
+        manifest: package.manifest.clone(),
+        package_digest: Some(package.digest.clone()),
+        event: json!({"name":"timer"}),
+        link: None,
+        draft: None,
+    };
+    let payload =
+        |timer: &Value| json!({"id":timer["id"],"name":timer["name"],"payload":timer["payload"]});
+    let (service, ctx) = (&f.s, &context);
+    let failed = session
+        .dispatch("timer", payload(renewed), |method, args| async move {
+            if method == "storage.get" && args["key"] == "history" {
+                return Err(Denied("unavailable"));
+            }
+            call(service, ctx, &method, args).await
+        })
+        .await;
+    assert!(failed.is_err());
+    let instance = account.id.clone();
+    let history =
+        f.s.store
+            .read(move |db| db.plugin_storage(&instance, "history"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(history["historyId"], "18446744073709551601");
+    let failed = session
+        .dispatch(
+            "timer",
+            payload(reconciliation),
+            |method, args| async move {
+                if method == "timers.after" && args["name"] == "reconcile-history" {
+                    return Err(Denied("unavailable"));
+                }
+                call(service, ctx, &method, args).await
+            },
+        )
+        .await;
+    assert!(failed.is_err());
+    let instance = account.id.clone();
+    let previous =
+        f.s.store
+            .read(move |db| db.plugin_storage(&instance, "timer:reconcile-history"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(previous["id"], reconciliation["id"].as_str().unwrap());
+    session
+        .dispatch(
+            "timer",
+            payload(reconciliation),
+            |method, args| async move { call(service, ctx, &method, args).await },
+        )
+        .await
+        .unwrap();
+    let instance = account.id.clone();
+    let successor =
+        f.s.store
+            .read(move |db| db.plugin_storage(&instance, "timer:reconcile-history"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        successor["id"]
+            .as_str()
+            .is_some_and(|id| id != reconciliation["id"].as_str().unwrap())
+    );
+    cairn_installation::plugins::runtime::begin(&f.s, &account, &mut session)
+        .await
+        .unwrap();
+    let restarted = common::plugin_timers(&f.s.store).await.unwrap();
+    assert!(
+        restarted.iter().any(|timer| timer["name"] == "renew-watch"),
+        "a restart must resume the first watch even when its initial attempt failed"
+    );
+    assert!(
+        restarted
+            .iter()
+            .any(|timer| timer["name"] == "reconcile-history")
+    );
+    session.stop().await;
+}

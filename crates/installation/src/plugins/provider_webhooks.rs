@@ -22,7 +22,6 @@ fn secret_key(id: &str) -> String {
 
 pub(super) fn remove(db: &crate::store::Db<'_>, connection: &str) -> Result<()> {
     db.delete(&state_key(connection))?;
-    db.delete(&state_key(connection))?;
     db.delete(&format!("mcp-secret:{}", secret_key(connection)))
 }
 
@@ -193,50 +192,72 @@ async fn synchronize(s: &Service, reconnect: bool) -> Result<()> {
             },
         );
     }
-    s.store
+    let stale = s
+        .store
         .transaction(move |db| {
-            for connection in connections {
-                let key = state_key(&connection.id);
-                let Some(statuses) = synced.get(&connection.id) else {
-                    db.delete(&key)?;
-                    continue;
-                };
-                let old = db.kv(&key)?.unwrap_or_default();
-                let mut rows = serde_json::Map::new();
-                for (id, registration) in statuses {
-                    let Registration {
-                        fingerprint,
-                        verified,
-                        gmail,
-                        invalid,
-                    } = registration;
-                    rows.insert(
-                        id.clone(),
-                        json!({"fingerprint":fingerprint,"verified":verified,"invalid":invalid}),
-                    );
-                    if *gmail
-                        && !*invalid
-                        && (reconnect
-                            || old[id]["fingerprint"] != fingerprint.as_str()
-                            || old[id]["invalid"] == true)
-                        && db
-                            .plugin_instance(&connection.id)?
-                            .is_some_and(|latest| latest.revision == connection.revision)
-                    {
-                        work::enqueue(
-                            db,
-                            &connection,
-                            "provider-ready",
-                            &json!({"sourceId":id,"configurationDigest":fingerprint}),
-                            None,
-                        )?;
-                    }
-                }
-                db.set(&key, &Value::Object(rows), None)?;
+            let mut stale = false;
+            for connection in &connections {
+                let current =
+                    record_registration(db, connection, synced.get(&connection.id), reconnect)?;
+                stale |= !current;
             }
-            Ok(())
+            Ok(stale)
         })
-        .await
+        .await?;
+    if stale {
+        s.plugins.provider_sources_changed.notify_one();
+    }
+    Ok(())
+}
+
+/// Record the provider state and enqueue Gmail readiness in one local transaction.
+fn record_registration(
+    db: &crate::store::Db<'_>,
+    connection: &Connection,
+    statuses: Option<&BTreeMap<String, Registration>>,
+    reconnect: bool,
+) -> Result<bool> {
+    if !db
+        .plugin_instance(&connection.id)?
+        .is_some_and(|latest| latest.revision == connection.revision)
+    {
+        return Ok(false);
+    }
+    let key = state_key(&connection.id);
+    let Some(statuses) = statuses else {
+        db.delete(&key)?;
+        return Ok(true);
+    };
+    let old = db.kv(&key)?.unwrap_or_default();
+    let mut rows = serde_json::Map::new();
+    for (id, registration) in statuses {
+        let Registration {
+            fingerprint,
+            verified,
+            gmail,
+            invalid,
+        } = registration;
+        rows.insert(
+            id.clone(),
+            json!({"fingerprint":fingerprint,"verified":verified,"invalid":invalid}),
+        );
+        if *gmail
+            && !*invalid
+            && (reconnect
+                || old[id]["fingerprint"] != fingerprint.as_str()
+                || old[id]["invalid"] == true)
+        {
+            work::enqueue(
+                db,
+                connection,
+                "provider-ready",
+                &json!({"sourceId":id,"configurationDigest":fingerprint}),
+                None,
+            )?;
+        }
+    }
+    db.set(&key, &Value::Object(rows), None)?;
+    Ok(true)
 }
 
 /// The dashboard and its existing Web, Android and plugin-management transports share
@@ -370,6 +391,19 @@ pub(super) async fn action(
     }
 }
 
+fn receipt_key(source_id: &str, delivery_id: &str) -> String {
+    format!("provider-webhook-receipt:{source_id}:{delivery_id}")
+}
+
+/// GitHub receives the same delivery ID on a replay. Release the local receipt
+/// only after a terminal processing failure, in the same transaction as the event.
+pub(super) fn release_receipt(db: &crate::store::Db<'_>, payload: &Value) -> Result<()> {
+    if let Some((source_id, id)) = payload["sourceId"].as_str().zip(payload["id"].as_str()) {
+        db.delete(&receipt_key(source_id, id))?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
     if !input.identity.as_ref().is_some_and(|identity| {
         identity.role == InstallationRole::Owner
@@ -394,10 +428,7 @@ pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
     if fingerprint(&source)? != delivery.configuration_digest {
         return Ok(Value::Null);
     }
-    let receipt = format!(
-        "provider-webhook-receipt:{}:{}",
-        delivery.source_id, delivery.id
-    );
+    let receipt = receipt_key(&delivery.source_id, &delivery.id);
     let changed = s.store.transaction(move |db| {
         if !db.plugin_instance(&connection.id)?.is_some_and(|latest| latest.revision == connection.revision) {
             return Err(Error::unavailable("Webhook source changed during admission. Retry against the current configuration."));
@@ -449,4 +480,56 @@ pub(super) async fn still_configured(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stale_registration_does_not_consume_first_gmail_readiness() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut stale = Connection::draft(&id, "gmail", json!({}), Vec::new());
+        stale.name = "Original mailbox label".into();
+        stale.enabled = true;
+        stale.revision = uuid::Uuid::new_v4().to_string();
+        let mut current = stale.clone();
+        current.name = "New mailbox label".into();
+        current.revision = uuid::Uuid::new_v4().to_string();
+        let registration = BTreeMap::from([(
+            id.clone(),
+            Registration {
+                fingerprint: "fingerprint".into(),
+                verified: Vec::new(),
+                gmail: true,
+                invalid: false,
+            },
+        )]);
+        store
+            .transaction(move |db| {
+                db.save_plugin_instance(&current)?;
+                assert!(!record_registration(
+                    db,
+                    &stale,
+                    Some(&registration),
+                    false
+                )?);
+                assert!(db.kv(&state_key(&id))?.is_none());
+                assert!(record_registration(
+                    db,
+                    &current,
+                    Some(&registration),
+                    false
+                )?);
+                let queued = db.plugin_events(&id, i64::MAX)?;
+                assert_eq!(queued.len(), 1);
+                assert_eq!(queued[0].name, "provider-ready");
+                assert_eq!(queued[0].revision, current.revision);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 }

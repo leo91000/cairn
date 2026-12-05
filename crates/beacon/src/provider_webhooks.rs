@@ -26,7 +26,7 @@ use tokio::sync::Semaphore;
 
 // An installation can hold 64 plugin connections, each with up to 40 repositories.
 const MAX_SOURCES: usize = 64 * 40;
-const MAX_GITHUB_BODY: usize = 8_000_000;
+const MAX_GITHUB_BODY: usize = 25 * 1024 * 1024;
 const MAX_GMAIL_BODY: usize = 16_384;
 const MAX_PENDING: i64 = 512;
 const MAX_RECEIPTS: i64 = 100_000;
@@ -36,7 +36,8 @@ const ACK_BUDGET: Duration = Duration::from_secs(8);
 pub(super) struct Ingress {
     pub key: Option<Arc<aead::LessSafeKey>>,
     google: Arc<google::Keys>,
-    slots: Option<Arc<Semaphore>>,
+    github_slots: Option<Arc<Semaphore>>,
+    gmail_slots: Option<Arc<Semaphore>>,
 }
 
 impl Ingress {
@@ -45,7 +46,8 @@ impl Ingress {
         Self {
             key: Some(Arc::new(aead::LessSafeKey::new(key))),
             google: Arc::default(),
-            slots: Some(Arc::new(Semaphore::new(8))),
+            github_slots: Some(Arc::new(Semaphore::new(2))),
+            gmail_slots: Some(Arc::new(Semaphore::new(8))),
         }
     }
 
@@ -252,17 +254,16 @@ pub(super) async fn receive(
     Path((installation, connection, provider)): Path<(String, String, String)>,
     request: Request,
 ) -> Result<StatusCode, ApiError> {
-    let limit = match provider.as_str() {
-        "github" => MAX_GITHUB_BODY,
-        "gmail" => MAX_GMAIL_BODY,
+    let ingress = &service.relay.webhook_ingress;
+    let (limit, slots) = match provider.as_str() {
+        "github" => (MAX_GITHUB_BODY, &ingress.github_slots),
+        "gmail" => (MAX_GMAIL_BODY, &ingress.gmail_slots),
         _ => return Err(absent()),
     };
     if !uuid(&installation) || !uuid(&connection) {
         return Err(absent());
     }
-    let ingress = &service.relay.webhook_ingress;
-    let _slot = ingress
-        .slots
+    let _slot = slots
         .as_ref()
         .ok_or_else(unavailable)?
         .try_acquire()
@@ -324,7 +325,7 @@ async fn accept(
         }
     }
     if let Some(delivery) = delivery {
-        query("DELETE FROM provider_webhook_deliveries WHERE installation_id = $1 AND source_id = $2 AND delivery_id = $3 AND payload IS NOT NULL AND accepted_at <= now() - interval '24 hours'")
+        query("DELETE FROM provider_webhook_deliveries WHERE installation_id = $1 AND source_id = $2 AND delivery_id = $3 AND accepted_at <= now() - interval '24 hours'")
             .bind(installation).bind(connection).bind(&delivery.id).execute(&mut *transaction).await?;
         let exists: Option<(bool,)> = query_as("SELECT true FROM provider_webhook_deliveries WHERE installation_id = $1 AND source_id = $2 AND delivery_id = $3")
             .bind(installation).bind(connection).bind(&delivery.id).fetch_optional(&mut *transaction).await?;
@@ -355,33 +356,49 @@ pub(super) struct Pending {
     token: i64,
 }
 
-pub(super) async fn next(
-    service: &Service,
-    installation: &str,
-) -> Result<Option<Pending>, ApiError> {
-    let key = service.relay.webhook_ingress.key()?;
-    let row: Option<(String, String, Vec<u8>, i64)> = query_as("SELECT d.source_id, d.delivery_id, d.payload, d.receipt_token FROM provider_webhook_deliveries d JOIN provider_webhook_sources s USING (installation_id, source_id) JOIN installations i ON i.id = d.installation_id AND i.owner_id = s.owner_id WHERE d.installation_id = $1 AND d.payload IS NOT NULL AND d.accepted_at > now() - interval '24 hours' AND NOT EXISTS (SELECT 1 FROM provider_webhook_deliveries stalled WHERE stalled.installation_id = d.installation_id AND stalled.source_id = d.source_id AND stalled.payload IS NOT NULL AND stalled.next_attempt_at > now()) ORDER BY d.accepted_at, d.receipt_token LIMIT 1")
-        .bind(installation).fetch_optional(&service.pool).await?;
-    row.map(|(connection, id, mut sealed, token)| {
-        let body = Bytes::copy_from_slice(open(
-            key,
-            &delivery_context(installation, &connection, &id),
-            &mut sealed,
-        )?);
-        Ok(Pending {
-            connection,
-            id,
-            body,
-            token,
-        })
-    })
-    .transpose()
+pub(super) enum NextDelivery {
+    Empty,
+    RetryAfter(Duration),
+    Due(Pending),
 }
 
-pub(super) async fn retry_pending(service: &Service, installation: &str) -> Result<bool, ApiError> {
-    let (exists,): (bool,) = query_as("SELECT EXISTS (SELECT 1 FROM provider_webhook_deliveries WHERE installation_id = $1 AND payload IS NOT NULL AND accepted_at > now() - interval '24 hours')")
-        .bind(installation).fetch_one(&service.pool).await?;
-    Ok(exists)
+pub(super) async fn next(service: &Service, installation: &str) -> Result<NextDelivery, ApiError> {
+    let key = service.relay.webhook_ingress.key()?;
+    let row: Option<(String, String, Vec<u8>, i64, f64)> = query_as(
+        "SELECT source_id, delivery_id, payload, receipt_token,
+                GREATEST(0, EXTRACT(EPOCH FROM next_attempt_at - now()))::double precision
+         FROM (
+             SELECT DISTINCT ON (d.source_id) d.source_id, d.delivery_id, d.payload,
+                    d.receipt_token, d.next_attempt_at
+             FROM provider_webhook_deliveries d
+             JOIN provider_webhook_sources s USING (installation_id, source_id)
+             JOIN installations i ON i.id = d.installation_id AND i.owner_id = s.owner_id
+             WHERE d.installation_id = $1 AND d.payload IS NOT NULL
+               AND d.accepted_at > now() - interval '24 hours'
+             ORDER BY d.source_id, d.receipt_token
+         ) source_heads
+         ORDER BY next_attempt_at > now(), next_attempt_at, receipt_token LIMIT 1",
+    )
+    .bind(installation)
+    .fetch_optional(&service.pool)
+    .await?;
+    let Some((connection, id, mut sealed, token, delay)) = row else {
+        return Ok(NextDelivery::Empty);
+    };
+    if delay > 0.0 {
+        return Ok(NextDelivery::RetryAfter(Duration::from_secs_f64(delay)));
+    }
+    let body = Bytes::copy_from_slice(open(
+        key,
+        &delivery_context(installation, &connection, &id),
+        &mut sealed,
+    )?);
+    Ok(NextDelivery::Due(Pending {
+        connection,
+        id,
+        body,
+        token,
+    }))
 }
 
 pub(super) async fn settle(

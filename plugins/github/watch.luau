@@ -20,7 +20,6 @@ local CALL_BUDGET = 80
 local settings: any = {}
 local generation = 0
 local spent = 0
-local began = os.clock()
 -- When the rate limit resets, once its reserve is reached: no poll runs before.
 local slowUntil = 0
 

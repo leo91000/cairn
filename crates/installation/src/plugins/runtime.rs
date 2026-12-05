@@ -236,7 +236,14 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
                 || !super::provider_webhooks::still_configured(s, connection, &event.payload)
                     .await?
             {
-                remove_event(s, &event.id).await?;
+                s.store
+                    .transaction(move |db| {
+                        if provider_event {
+                            super::provider_webhooks::release_receipt(db, &event.payload)?;
+                        }
+                        db.remove_plugin_event(&event.id)
+                    })
+                    .await?;
                 continue;
             }
             event.revision.clone_from(&connection.revision);
@@ -258,8 +265,18 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
                 if (webhook && now() - event.created_at > 86_400_000)
                     || (!webhook && event.attempts + 1 >= ATTEMPTS)
                 {
-                    remove_event(s, &event.id).await?;
-                    audit_failure(s, connection, &name).await?;
+                    s.store
+                        .transaction(move |db| {
+                            if webhook {
+                                super::provider_webhooks::release_receipt(db, &event.payload)?;
+                            }
+                            db.remove_plugin_event(&event.id)?;
+                            db.audit(
+                                "plugin.event.failed",
+                                &json!({"connectionId":event.instance_id,"event":name}),
+                            )
+                        })
+                        .await?;
                 } else {
                     event.attempts = (event.attempts + 1).min(ATTEMPTS - 1);
                     let delay = if webhook {
@@ -472,13 +489,6 @@ async fn retry_delivery(s: &Service, delivery: &mut Delivery) -> Result<bool> {
     delivery.next_attempt_at = now() + 5000 * i64::from(delivery.attempts);
     s.store.save_plugin_delivery(delivery.clone()).await?;
     Ok(false)
-}
-
-async fn audit_failure(s: &Service, connection: &Connection, name: &str) -> Result<()> {
-    let detail = json!({ "connectionId": connection.id, "event": name });
-    s.store
-        .transaction(move |db| db.audit("plugin.event.failed", &detail))
-        .await
 }
 
 /// Moves due timers into the event queue in one transaction.

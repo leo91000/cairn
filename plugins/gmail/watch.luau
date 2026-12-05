@@ -146,13 +146,16 @@ end
 
 local function load(key: string): any
     spent += 1
-    local ok, value = pcall(cairn.storage.get, key)
-    return if ok and type(value) == "table" then value else {}
+    local value = cairn.storage.get(key)
+    if value ~= nil and type(value) ~= "table" then
+        cairn.fail("Gmail watch state is invalid.")
+    end
+    return value or {}
 end
 
 local function save(key: string, value: any)
     spent += 1
-    pcall(cairn.storage.set, key, value)
+    cairn.storage.set(key, value)
 end
 
 -- The mailbox's current position, without anything before it.
@@ -293,18 +296,29 @@ local function cancel(name: string)
     if type(timer.id) == "string" then
         pcall(cairn.timers.cancel, timer.id)
     end
-    pcall(cairn.storage.delete, "timer:" .. name)
+    cairn.storage.delete("timer:" .. name)
 end
 
-local function schedule(name: string, delay: number)
+-- Keep an earlier wake and keep the fired timer resumable until its successor
+-- has been durably recorded. An orphaned timer carries no authority to run.
+local function schedule(name: string, delay: number, firedId: string?): (string, number)
     local wait = math.max(1, delay)
     local at = os.time() + wait
-    local timer = load("timer:" .. name)
-    if type(timer.at) == "number" and timer.at <= at then
-        return
+    local key = "timer:" .. name
+    local previous = load(key)
+    if type(previous.id) == "string" and previous.id ~= firedId and type(previous.at) == "number" and previous.at <= at then
+        return previous.id, previous.at
     end
-    cancel(name)
-    save("timer:" .. name, { id = cairn.timers.after(wait, name, { generation = generation }), at = at })
+    local id = cairn.timers.after(wait, name, { generation = generation })
+    local saved, problem = pcall(save, key, { id = id, at = at })
+    if not saved then
+        pcall(cairn.timers.cancel, id)
+        error(problem)
+    end
+    if type(previous.id) == "string" then
+        pcall(cairn.timers.cancel, previous.id)
+    end
+    return id, at
 end
 
 local function configured(): boolean
@@ -314,10 +328,24 @@ local function configured(): boolean
         and type(settings.pushServiceAccount) == "string" and #settings.pushServiceAccount > 0
 end
 
-local function renew()
+local function readySource(): any
+    return { topic = settings.pushTopic, subscription = settings.pushSubscription,
+        serviceAccount = settings.pushServiceAccount, mailbox = settings.email }
+end
+
+local function readyForCurrentSource(watch: any): boolean
+    if type(watch.ready) ~= "table" then
+        return false
+    end
+    local source = readySource()
+    return watch.ready.topic == source.topic and watch.ready.subscription == source.subscription
+        and watch.ready.serviceAccount == source.serviceAccount and watch.ready.mailbox == source.mailbox
+end
+
+local function renew(firedId: string)
     -- Arm recovery before contacting Gmail. A failed request never overwrites the
     -- existing history cursor or the last successful watch.
-    schedule("renew-watch", BACKOFF)
+    local retry = schedule("renew-watch", BACKOFF, firedId)
     local response = cairn.http.request({ method = "POST", url = GMAIL .. "/watch", auth = true,
         json = { topicName = settings.pushTopic } })
     local answer = response.json
@@ -343,18 +371,17 @@ local function renew()
     watch.generation, watch.topic, watch.mailbox = generation, settings.pushTopic, settings.email
     watch.renewAt, watch.expiresAt, watch.errorTopic = now + delay, expiration, nil
     save("watch", watch)
-    cancel("renew-watch")
-    schedule("renew-watch", delay)
+    schedule("renew-watch", delay, retry)
     if initial then
         schedule("read-history", 1)
     end
 end
 
-local function reconcileAt(delay: number)
+local function reconcileAt(delay: number, firedId: string?)
     local watch = load("watch")
-    watch.reconcileAt = os.time() + delay
+    local _, at = schedule("reconcile-history", delay, firedId)
+    watch.reconcileAt = at
     save("watch", watch)
-    schedule("reconcile-history", delay)
 end
 
 return {
@@ -369,21 +396,26 @@ return {
             pcall(cairn.timers.cancel, legacy.id)
             pcall(cairn.storage.delete, "timer")
         end
+        local renewal = load("timer:renew-watch")
         cancel("renew-watch")
         cancel("read-history")
         cancel("reconcile-history")
         if previous.mailbox and previous.mailbox ~= settings.email then
-            pcall(cairn.storage.delete, "history")
+            cairn.storage.delete("history")
             previous = { generation = generation }
             save("watch", previous)
         end
         if settings.watchMail ~= true then
-            pcall(cairn.storage.delete, "history")
+            cairn.storage.delete("history")
             save("watch", { generation = generation })
-        elseif configured() and previous.topic == settings.pushTopic and type(previous.renewAt) == "number" then
-            schedule("renew-watch", math.clamp(previous.renewAt - os.time(), 1, DAY))
-            reconcileAt(math.clamp((tonumber(previous.reconcileAt) or os.time() + DAY) - os.time(), 1, DAY))
-            schedule("read-history", 1)
+        elseif configured() and readyForCurrentSource(previous) then
+            local now = os.time()
+            local renewAt = tonumber(renewal.at) or tonumber(previous.renewAt) or now + 1
+            schedule("renew-watch", math.clamp(renewAt - now, 1, DAY))
+            reconcileAt(math.clamp((tonumber(previous.reconcileAt) or now + DAY) - now, 1, DAY))
+            if load("history").historyId then
+                schedule("read-history", 1)
+            end
         end
     end,
 
@@ -392,6 +424,8 @@ return {
             return
         end
         local watch = load("watch")
+        watch.ready = readySource()
+        save("watch", watch)
         local now = os.time()
         reconcileAt(math.clamp((tonumber(watch.reconcileAt) or now + DAY) - now, 1, DAY))
         if load("history").historyId then
@@ -419,21 +453,24 @@ return {
         if load(key).id ~= event.id then
             return
         end
-        pcall(cairn.storage.delete, key)
         spent = 0
         if event.name == "renew-watch" then
-            renew()
+            renew(event.id)
         elseif event.name == "reconcile-history" then
-            reconcileAt(DAY)
+            -- Arm the read before advancing the daily timer so a transient
+            -- failure keeps this occurrence retryable.
             if load("history").historyId then
                 schedule("read-history", 1)
             end
+            reconcileAt(DAY, event.id)
         elseif event.name == "read-history" then
             local state = load("history")
             local ok, delay = pcall(read, state)
             save("history", state)
             if not ok or delay then
-                schedule("read-history", if ok then delay else INTERVAL)
+                schedule("read-history", if ok then delay else INTERVAL, event.id)
+            else
+                cairn.storage.delete(key)
             end
         end
     end,

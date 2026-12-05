@@ -437,7 +437,7 @@ async fn run() -> Result<(), String> {
 
     let webhook_pool = pool.clone();
     let webhook_maintenance = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;

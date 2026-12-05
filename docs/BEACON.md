@@ -834,7 +834,8 @@ configured service account and endpoint audience.
 
 Beacon keeps the permitted event data encrypted until the installation accepts
 it over the existing tunnel. Pending deliveries expire after 24 hours. Beacon
-retains delivery IDs for up to 72 hours after receipt for deduplication. Use the
+retains delivery IDs for up to 24 hours after receipt. The installation uses its
+own receipts to deduplicate successful deliveries. Use the
 provider's delivery history to replay a missed GitHub delivery. For Gmail, the
 installation reconciles the mailbox history after reconnecting and when renewing
 its watch. Installation detachment deletes the registered sources and their queue.

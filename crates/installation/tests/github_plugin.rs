@@ -878,6 +878,36 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
             .iter()
             .any(|hook| hook["id"] == "rename")
     );
+    let payload = incoming("failed");
+    let receipt = format!("provider-webhook-receipt:{}:failed", source.source_id);
+    let fixture_receipt = receipt.clone();
+    let instance = renamed.id.clone();
+    let revision = renamed.revision.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.set(&fixture_receipt, &json!(true), None)?;
+            let event = cairn_installation::plugins::queues::Event {
+                id: "expired-provider-event".into(),
+                instance_id: instance,
+                revision,
+                name: "provider-webhook".into(),
+                payload,
+                author_id: None,
+                attempts: 4,
+                created_at: cairn_installation::config::now() - 86_400_001,
+                next_attempt_at: 0,
+            };
+            db.save_plugin_event(&event)
+        })
+        .await
+        .unwrap();
+    f.github.state(&json!({"error":true}));
+    tick(&f, &renamed, &mut session).await;
+    assert!(
+        f.s.store.kv(&receipt).await.unwrap().is_none(),
+        "a terminal failure must allow replay"
+    );
+    f.github.state(&json!({}));
     common::provider_event(
         &f.s.store,
         &renamed,

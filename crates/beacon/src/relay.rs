@@ -920,16 +920,14 @@ async fn drain_webhooks(service: Service, installation: String, tunnel: Arc<Tunn
             return;
         }
         match provider_webhooks::next(&service, &installation).await {
-            Ok(None) => match provider_webhooks::retry_pending(&service, &installation).await {
-                Ok(false) => tunnel.webhook_ready.notified().await,
-                _ => {
-                    tokio::select! {
-                        () = tunnel.webhook_ready.notified() => {},
-                        () = tokio::time::sleep(Duration::from_secs(5)) => {},
-                    }
+            Ok(provider_webhooks::NextDelivery::Empty) => tunnel.webhook_ready.notified().await,
+            Ok(provider_webhooks::NextDelivery::RetryAfter(delay)) => {
+                tokio::select! {
+                    () = tunnel.webhook_ready.notified() => {},
+                    () = tokio::time::sleep(delay) => {},
                 }
-            },
-            Ok(Some(pending)) => {
+            }
+            Ok(provider_webhooks::NextDelivery::Due(pending)) => {
                 let request = provider_webhooks::relay_request(pending.body.clone());
                 let response = send(
                     &service,

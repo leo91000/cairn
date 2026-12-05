@@ -913,10 +913,13 @@ async fn consume_limit_on(
     Ok(())
 }
 
-/// Keep the webhook payload cleanup cadence separate from account maintenance.
+/// Delete a minute before the delivery cutoff to allow two cleanup ticks.
 pub async fn cleanup_provider_webhooks(pool: &PgPool) -> Result<(), sqlx_core::error::Error> {
-    query("DELETE FROM provider_webhook_deliveries WHERE accepted_at <= now() - CASE WHEN payload IS NULL THEN interval '72 hours' ELSE interval '24 hours' END")
-        .execute(pool).await?;
+    query(
+        "DELETE FROM provider_webhook_deliveries WHERE accepted_at <= now() - interval '23 hours 59 minutes'",
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

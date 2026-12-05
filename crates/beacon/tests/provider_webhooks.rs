@@ -8,10 +8,27 @@ use serde_json::{Value, json};
 use sqlx_core::query_as::query_as;
 use std::time::Duration;
 
+fn use_plugin_worker(relay: &RelayedInstallation) {
+    let worker = std::env::var_os("CAIRN_TEST_CODE_WORKER").map_or_else(
+        || {
+            std::env::current_exe()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("cairn")
+        },
+        std::path::PathBuf::from,
+    );
+    relay.installation.plugins.use_worker(worker);
+}
+
 #[tokio::test]
 async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     let app = Fixture::with_webhooks(cairn_beacon::OAuthProviders::default()).await;
     let relay = RelayedInstallation::with_app(axum::Router::new(), String::new(), app).await;
+    use_plugin_worker(&relay);
     let action = |instance: &str, action: &str, repository: &str| {
         relay
             .app
@@ -83,7 +100,7 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     );
     let other_url = other["view"][0]["items"][0]["value"].as_str().unwrap();
     let other_body =
-        json!({"repository":{"full_name":"octo/other"},"ref":"refs/heads/main","commits":[]})
+        json!({"repository":{"full_name":"octo/other"},"ref":"refs/heads/main","commits":[],"head_commit":{"message":"x".repeat(8_000_000)}})
             .to_string();
     let other_signature = format!(
         "sha256={}",
@@ -354,6 +371,7 @@ async fn pubsub_binds_the_google_identity_audience_subscription_and_mailbox() {
     })
     .await;
     let relay = RelayedInstallation::with_app(Router::new(), String::new(), app).await;
+    use_plugin_worker(&relay);
     let subscription = "projects/fixture/subscriptions/mail";
     let account = "push@fixture.iam.gserviceaccount.com";
     let connection = Connection {
