@@ -57,6 +57,7 @@ fn seed(path: &Path, format: &str) -> String {
     }
     fs::write(path.join(".gitignore"), "ignored\n").unwrap();
     fs::write(path.join(".env.example"), "committed template").unwrap();
+    fs::write(path.join(".npmrc"), "engine-strict=true").unwrap();
     git(path, &["add", "."]);
     git(path, &["commit", "-m", "Published ancestor"]);
     let ancestor = git(path, &["rev-parse", "HEAD"]);
@@ -99,7 +100,9 @@ async fn copies_exact_unpushed_history_index_and_working_tree_in_both_object_for
         fs::write(parent.join(".codex/config.toml"), "synthetic config").unwrap();
         fs::write(parent.join(".env.local"), "synthetic private state").unwrap();
         fs::write(parent.join(".gitconfig"), "synthetic private config").unwrap();
-        git(&parent, &["add", ".env.local", ".gitconfig"]);
+        fs::write(parent.join(".npmrc"), "staged private settings").unwrap();
+        git(&parent, &["add", ".env.local", ".gitconfig", ".npmrc"]);
+        fs::write(parent.join(".npmrc"), "working private settings").unwrap();
 
         symlink("local", parent.join("link")).unwrap();
 
@@ -148,6 +151,16 @@ async fn copies_exact_unpushed_history_index_and_working_tree_in_both_object_for
         for omitted in ["remove", "remove-staged", "other", "ignored", ".codex"] {
             assert!(!child.join(omitted).exists(), "{omitted}");
         }
+        assert!(!child.join(".npmrc").exists());
+        assert_eq!(git(&child, &["show", ":.npmrc"]), "engine-strict=true");
+        assert_eq!(git(&child, &["status", "--porcelain", "--", ".npmrc"]), "");
+        assert_eq!(
+            git(
+                &child,
+                &["diff", "--cached", "--name-status", "--", "remove-staged"]
+            ),
+            "D\tremove-staged",
+        );
         for omitted in [".env.local", ".gitconfig"] {
             assert!(!child.join(omitted).exists());
             assert_eq!(git(&child, &["ls-files", "--", omitted]), "");
@@ -489,5 +502,24 @@ fn head_named_files_keep_their_literal_untracked_identity() {
             .unwrap()
             .by_name(&name)
             .is_ok()
+    );
+}
+
+#[test]
+fn rejects_staged_replacement_of_a_directory_with_a_reserved_head_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("parent");
+    seed(&parent, "sha1");
+    let group = parent.join("group");
+    fs::create_dir(&group).unwrap();
+    fs::write(group.join(".npmrc"), "committed settings").unwrap();
+    git(&parent, &["add", "group"]);
+    git(&parent, &["commit", "-m", "Record nested settings"]);
+    fs::remove_dir_all(&group).unwrap();
+    fs::write(&group, "replacement file").unwrap();
+    git(&parent, &["add", "-A", "--", "group"]);
+    assert_eq!(
+        capture(&parent, &directory.path().join("conflict"), &[]),
+        30
     );
 }

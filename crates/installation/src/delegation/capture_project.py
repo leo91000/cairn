@@ -239,6 +239,17 @@ def capture(root, destination, selected):
         paths.add(path)
         objects.add(digest)
         kept.append(record)
+    # The child retains committed index entries for reserved paths without
+    # writing their working files. An indexed file cannot replace their directory.
+    head_paths = git(["ls-tree", "-r", "-z", "--full-tree", "--name-only", head.decode("ascii"), "--"])
+    for reserved in entries(head_paths):
+        if allowed(reserved):
+            continue
+        while b"/" in reserved:
+            reserved = reserved.rsplit(b"/", 1)[0]
+            if reserved in paths:
+                fail(30)
+
     extras = set(selected)
     for path in extras:
         relative(path)

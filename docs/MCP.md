@@ -182,7 +182,7 @@ gets the commit's reachable history, staged Git contents and the current
 working copies of tracked files, including changes in file mode and deletions.
 Optional `includeUntracked` lists individual untracked files by exact
 repository-relative path. Cairn applies repository-local ignore rules.
-Both conversations keep their own writable state.
+Each conversation gets a separate checkout with its own sandbox permissions.
 The capture uses no remote Git push, and the child's edits stay with the
 child. The requester and target must both be authorized for the project.
 The snapshot is private to the delegated task and follows its deletion
@@ -201,11 +201,15 @@ index and diff listings are limited to 4 MiB each. The local capture has a
 retains up to 128 snapshots and 2 GiB across delegated conversations.
 
 The capture selects repository files and Git objects. It excludes the parent
-home, Git refs and config, agent state, private directories, files ignored by
-repository rules, and known credential and cache paths. Environment templates
-named `.env.example`, `.env.sample` or `.env.template` are project files.
+home, Git refs and config, agent state, private directories, and known
+credential and cache paths. Environment templates named `.env.example`,
+`.env.sample` or `.env.template` are project files. Ignore rules apply to the
+selected untracked files. Tracked files follow Git's index.
+
 The Git objects reachable from the selected commit include the repository's
-committed contents. Regular files
+committed contents. A reserved path already tracked at the starting commit
+retains that committed index entry. Its working copy and local edits stay in
+the parent. Regular files
 and relative symbolic links are supported. Links with parent traversal or
 private targets, hardlinks and special files are refused.
 Pause edits during capture. Cairn reports detected concurrent changes, capture

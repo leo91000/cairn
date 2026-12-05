@@ -15,7 +15,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, process::Command};
 use zip::{
     CompressionMethod, ZipArchive,
     read::{ArchiveOffset, Config as ZipConfig},
@@ -414,7 +414,7 @@ fn valid_link(target: &str) -> bool {
             .all(|part| part != ".." && !private_component(part))
 }
 
-async fn git(checkout: &Path, args: &[&str], stdin: Stdio, input: &[u8]) -> Result<()> {
+fn git_command(checkout: &Path, args: &[&str], stdin: Stdio) -> Command {
     let mut command = tokio::process::Command::new("git");
     command
         .args(args)
@@ -442,6 +442,11 @@ async fn git(checkout: &Path, args: &[&str], stdin: Stdio, input: &[u8]) -> Resu
             Ok(())
         });
     }
+    command
+}
+
+async fn git(checkout: &Path, args: &[&str], stdin: Stdio, input: &[u8]) -> Result<()> {
+    let mut command = git_command(checkout, args, stdin);
     let mut child = command.spawn()?;
     let result = tokio::time::timeout(Duration::from_secs(60), async {
         if let Some(mut pipe) = child.stdin.take() {
@@ -455,6 +460,73 @@ async fn git(checkout: &Path, args: &[&str], stdin: Stdio, input: &[u8]) -> Resu
         return Err(invalid());
     }
     Ok(())
+}
+
+async fn head_index_paths(checkout: &Path) -> Result<Vec<u8>> {
+    let mut child = git_command(checkout, &["ls-files", "-z"], Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or_else(invalid)?;
+    let (paths, status) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::try_join!(
+            crate::process::read_bounded(stdout, MAX_INDEX as usize),
+            async { child.wait().await.map_err(Error::from) },
+        )
+    })
+    .await
+    .map_err(|_| Error::bad("Timed out reading the delegated project's committed index."))??;
+    if !status.success() {
+        return Err(invalid());
+    }
+    Ok(paths)
+}
+
+async fn restore_index(checkout: &Path, head: &str, index: &[u8]) -> Result<()> {
+    git(checkout, &["read-tree", head], Stdio::null(), &[]).await?;
+    let captured = check_index(index, head.len())?;
+    let head_paths = head_index_paths(checkout).await?;
+    let removal = format!("0 {}\t", "0".repeat(head.len()));
+    let mut updates = Vec::new();
+    let mut hidden = Vec::new();
+    for path in head_paths
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        let private = path
+            .split(|byte| *byte == b'/')
+            .any(|part| std::str::from_utf8(part).is_ok_and(private_component));
+        if private {
+            hidden.extend_from_slice(path);
+            hidden.push(0);
+        } else if !std::str::from_utf8(path).is_ok_and(|path| captured.contains(path)) {
+            updates.extend_from_slice(removal.as_bytes());
+            updates.extend_from_slice(path);
+            updates.push(0);
+        }
+    }
+
+    updates.extend_from_slice(index);
+    if !updates.is_empty() {
+        git(
+            checkout,
+            &["update-index", "-z", "--index-info"],
+            Stdio::piped(),
+            &updates,
+        )
+        .await?;
+    }
+    if !hidden.is_empty() {
+        // Reserved files keep their committed index entries. Skipping their
+        // working copies prevents Git from reporting an unintended deletion.
+        git(
+            checkout,
+            &["update-index", "--skip-worktree", "-z", "--stdin"],
+            Stdio::piped(),
+            &hidden,
+        )
+        .await?;
+    }
+    git(checkout, &["write-tree"], Stdio::null(), &[]).await
 }
 
 pub(super) async fn restore(file: File, target: &Path, extra: Vec<String>) -> Result<String> {
@@ -508,16 +580,7 @@ pub(super) async fn restore(file: File, target: &Path, extra: Vec<String>) -> Re
         &[],
     )
     .await?;
-    if !index.is_empty() {
-        git(
-            &checkout,
-            &["update-index", "-z", "--index-info"],
-            Stdio::piped(),
-            &index,
-        )
-        .await?;
-        git(&checkout, &["write-tree"], Stdio::null(), &[]).await?;
-    }
+    restore_index(&checkout, &head, &index).await?;
     tokio::fs::rename(checkout, target).await?;
     Ok(head)
 }

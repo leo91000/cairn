@@ -298,6 +298,9 @@ fn capture_digest(receipt: &Receipt) -> Result<&str> {
         Some(29) => Err(Error::too_large(
             "Project capture exceeds 20,000 directories, including the project root.",
         )),
+        Some(30) => Err(Error::bad(
+            "A staged file replaces a directory with a reserved path in HEAD. Resolve the file and directory conflict before delegating.",
+        )),
         Some(124 | 137) => Err(Error::gateway_timeout(
             "Project capture exceeded 50 seconds.",
         )),
