@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { LocationQueryRaw } from 'vue-router'
 import type { IconName } from './icons'
 import type Chats from './views/Chats.vue'
 import {
@@ -10,7 +11,12 @@ import {
   ref,
   watch,
 } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import {
+  isNavigationFailure,
+  NavigationFailureType,
+  useRoute,
+  useRouter,
+} from 'vue-router'
 import { useAgentPortraits } from './agent-avatars'
 import {
   ownerPage,
@@ -23,6 +29,7 @@ import { useChatList } from './chat-list'
 import CommandPalette from './components/CommandPalette.vue'
 import FilColumn from './components/FilColumn.vue'
 import Icon from './components/Icon.vue'
+import NewConversationLink from './components/NewConversationLink.vue'
 import ShortcutSheet from './components/ShortcutSheet.vue'
 import ThemeControl from './components/ThemeControl.vue'
 import {
@@ -39,32 +46,73 @@ import {
 import { localReads } from './reads'
 import { modifier, typingTarget } from './shortcuts'
 import { filOf, filViews } from './signal'
-import { workspaceActionsKey } from './workspace-actions'
+import { newComposerHash, workspaceActionsKey } from './workspace-actions'
+
+const emit = defineEmits<{ newComposer: [] }>()
 
 useAgentPortraits()
 const router = useRouter()
 const route = useRoute()
 const paletteOpen = ref(false)
 const shortcutsOpen = ref(false)
+const filColumn = ref<InstanceType<typeof FilColumn>>()
 const conversationView = ref<InstanceType<typeof Chats>>()
 provide(workspaceActionsKey, {
   search: () => { paletteOpen.value = true },
+  followNewConversation,
 })
+
+function closeNewComposerDialogs() {
+  emit('newComposer')
+  shortcutsOpen.value = false
+  filColumn.value?.closeSnooze()
+}
 
 function newConversation(text?: string) {
   if (route.path.startsWith('/chats') && conversationView.value?.newConversation) {
+    closeNewComposerDialogs()
     conversationView.value.newConversation(text)
     return
   }
 
-  void router.push({ path: '/chats', query: text ? { draft: text } : undefined })
+  void openNewComposer(text ? { draft: text } : undefined)
 }
 
-function followNewConversation(event: MouseEvent) {
+async function openNewComposer(query?: LocationQueryRaw) {
+  if (!conversationView.value?.focusNewComposer) {
+    // The destination may be replayed after a discard confirmation or opened on another origin.
+    await router.push({ path: '/chats', query, hash: newComposerHash })
+    return
+  }
+
+  const failure = await router.push({ path: '/chats', query })
+  const duplicate = isNavigationFailure(failure, NavigationFailureType.duplicated)
+  if (!failure || duplicate) {
+    closeNewComposerDialogs()
+    await nextTick()
+    await conversationView.value?.focusNewComposer?.(duplicate && !!(query?.agent || query?.project))
+  }
+}
+
+watch([() => route.hash, conversationView], async ([hash, view]) => {
+  if (hash !== newComposerHash || route.params.id || !view?.focusNewComposer)
+    return
+
+  const destination = { path: route.path, query: route.query }
+  closeNewComposerDialogs()
+  const failure = await router.replace(destination)
+  if (!failure && route.fullPath === router.resolve(destination).fullPath)
+    await view.focusNewComposer()
+}, { flush: 'post' })
+
+function followNewConversation(event: MouseEvent, query?: LocationQueryRaw) {
   if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
     return
   event.preventDefault()
-  newConversation()
+  if (query)
+    void openNewComposer(query)
+  else
+    newConversation()
 }
 
 async function openTrash() {
@@ -504,19 +552,15 @@ function openShortcuts() {
           </span>
         </RouterLink>
       </div>
-      <RouterLink v-slot="{ href }" to="/chats" custom>
-        <a
-          :href="href"
-          class="press mt-4 grid size-12 place-items-center rounded-full bg-accent text-surface shadow-[0_10px_24px_-10px_var(--color-accent)]"
-          aria-label="New conversation"
-          data-tip="New conversation"
-          data-kbd="C"
-          data-side="right"
-          @click="followNewConversation"
-        >
-          <Icon :name="Plus" :size="22" />
-        </a>
-      </RouterLink>
+      <NewConversationLink
+        class="press mt-4 grid size-12 place-items-center rounded-full bg-accent text-surface shadow-[0_10px_24px_-10px_var(--color-accent)]"
+        aria-label="New conversation"
+        data-tip="New conversation"
+        data-kbd="C"
+        data-side="right"
+      >
+        <Icon :name="Plus" :size="22" />
+      </NewConversationLink>
       <div class="mt-auto flex flex-col items-center gap-1">
         <button
           type="button"
@@ -586,6 +630,7 @@ function openShortcuts() {
           aria-label="Fil"
         >
           <FilColumn
+            ref="filColumn"
             :chats="chats"
             :selected="selectedChatId"
           />
@@ -663,16 +708,9 @@ function openShortcuts() {
           >{{ filBadge }}</span>
         </span>
       </RouterLink>
-      <RouterLink v-slot="{ href }" to="/chats" custom>
-        <a
-          :href="href"
-          class="press ml-1 grid size-13 place-items-center rounded-full bg-accent text-surface shadow-[0_8px_20px_-8px_var(--color-accent)]"
-          aria-label="New conversation"
-          @click="followNewConversation"
-        >
-          <Icon :name="Plus" :size="22" />
-        </a>
-      </RouterLink>
+      <NewConversationLink class="press ml-1 grid size-13 place-items-center rounded-full bg-accent text-surface shadow-[0_8px_20px_-8px_var(--color-accent)]" aria-label="New conversation">
+        <Icon :name="Plus" :size="22" />
+      </NewConversationLink>
     </nav>
     <Transition name="signal-pop">
       <p v-if="chordHint" class="fixed bottom-6 left-1/2 z-40 m-0 flex -translate-x-1/2 items-center gap-2 rounded-full bg-bubble px-4 py-2 text-xs font-semibold text-on-bubble shadow-lift" role="status">
@@ -690,6 +728,7 @@ function openShortcuts() {
     @close="paletteOpen = false"
     @shortcuts="openShortcuts"
     @create="newConversation"
+    @create-for-agent="agent => openNewComposer({ agent })"
     @trash="openTrash"
   />
   <ShortcutSheet v-if="shortcutsOpen" @close="shortcutsOpen = false" />

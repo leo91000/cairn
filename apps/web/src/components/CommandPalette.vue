@@ -46,6 +46,7 @@ const emit = defineEmits<{
   close: []
   shortcuts: []
   create: [text?: string]
+  createForAgent: [agentId: string]
   trash: []
 }>()
 const router = useRouter()
@@ -209,7 +210,7 @@ const commands = computed<Command[]>(() => {
       label: `New conversation with ${agent.name}`,
       hint: agent.description,
       avatar: { name: agent.name, key: agent.id },
-      run: go(`/chats?agent=${agent.id}`),
+      run: () => emit('createForAgent', agent.id),
     })
   }
 
