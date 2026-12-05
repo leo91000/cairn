@@ -24,7 +24,16 @@ import kotlinx.serialization.json.*
 
 internal val LocalFocusMode = compositionLocalOf<(Boolean) -> Unit> { {} }
 
-internal data class SendingMessage(val message: ChatMessage, val label: String)
+/**
+ * A message on its way to the agent. [label] is said under it only when the person can act on it;
+ * an ordinary send says nothing. [held]: the run waits for something the conversation explains in
+ * its own notice, not for the agent.
+ */
+internal data class SendingMessage(
+    val message: ChatMessage,
+    val label: String,
+    val held: Boolean = false,
+)
 
 internal data class ChatDelivery(val sending: List<SendingMessage>, val queued: List<ChatMessage>)
 
@@ -86,7 +95,8 @@ internal fun conversationState(
             chat.exclusiveSuspended -> "Suspendue (exclusivité)"
             quota != null && quota.refusalTitle == null && !quota.requiresFollowUp ->
                 "En attente de quota"
-            run == "queued" -> "En attente"
+            // A turn waiting to start is the conversation's own business: its indicator explains a
+            // lasting wait.
             scheduledWakeup(chat) != null -> waitStatus(chat.wakeup!!, now)
             run in listOf("failed", "interrupted") ->
                 return ConversationState(statusLabel(run), working = false, failed = true)
@@ -183,21 +193,19 @@ internal fun chatDelivery(
                 (chat?.paused != true || message.questionId != null)
         if (local || starting || steering || (canStart && index == 0)) {
             // Private/question responses are rendered only from the server transcript.
-            if (message.questionId == null)
+            // Sending, starting the agent and handing it a steer are the engine's business: the
+            // conversation shows the agent thinking instead. Only a wait the person can resolve is
+            // named.
+            if (message.questionId == null) {
+                val notice = if (chat?.run?.status == "queued") chatWaitNotice(chat.run) else null
                 sending.add(
                     SendingMessage(
                         message,
-                        when {
-                            chat?.run?.status == "queued" ->
-                                chatWaitNotice(chat.run)?.account?.let {
-                                    "En attente d’un compte $it"
-                                } ?: "En attente de l’agent…"
-                            starting -> "Démarrage de l’agent…"
-                            steering -> "Transmission à l’agent…"
-                            else -> "Envoi en cours…"
-                        },
+                        notice?.account?.let { "En attente d’un compte $it" }.orEmpty(),
+                        held = notice != null,
                     )
                 )
+            }
         } else queued.add(message)
     }
     return ChatDelivery(sending, queued)

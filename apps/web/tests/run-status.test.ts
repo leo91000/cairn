@@ -42,11 +42,11 @@ describe('exclusive suspension presentation', () => {
 })
 
 describe('conversation header status', () => {
-  it.each(['Working', 'Ready'])('stays quiet while %s', (status) => {
+  it.each(['Working', 'Ready', 'Queued'])('stays quiet while %s', (status) => {
     expect(headerStatus(status)).toBeNull()
   })
 
-  it.each(['Background task', 'Background tasks', 'Queued', 'Paused', 'Waiting for quota', exclusiveSuspensionLabel, 'Resumes in 7 min'])('names %s', (status) => {
+  it.each(['Background task', 'Background tasks', 'Paused', 'Waiting for quota', exclusiveSuspensionLabel, 'Resumes in 7 min'])('names %s', (status) => {
     expect(headerStatus(status)).toEqual({ label: status, failed: false })
   })
 

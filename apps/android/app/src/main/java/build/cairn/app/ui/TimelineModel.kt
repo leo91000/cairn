@@ -659,3 +659,9 @@ internal fun deliveryTimeline(
         }
     }
 }
+
+/** A message keeps its row from the moment it is sent to its delivered copy. */
+internal fun messageKey(entry: TimelineEntry) =
+    (entry.card?.content as? build.cairn.contracts.TimelineContent.A)?.messageId?.let {
+        "message:$it"
+    } ?: entry.key

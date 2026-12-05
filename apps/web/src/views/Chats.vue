@@ -107,6 +107,7 @@ import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
+import { launchFirstMessage } from '../first-send'
 import {
   ArrowUp,
   ArrowUpRight,
@@ -308,6 +309,7 @@ const sideQuestionCounts = computed(() => {
 })
 const textarea = ref<InstanceType<typeof SkillTextarea>>()
 const assistantPicker = ref<InstanceType<typeof AssistantPicker>>()
+const composerForm = ref<HTMLFormElement>()
 const installation = inject(installationKey, null)
 const currentInstallation = computed(() => installation?.current.value ?? null)
 const connectionOpen = ref(false)
@@ -591,6 +593,8 @@ const outgoing = ref<ChatMessage | null>(null)
 const delivery = computed(() => chatDelivery(detail.value, timeline.value, outgoing.value))
 const pending = computed(() => delivery.value.queued)
 const responding = computed(() => active.value || delivery.value.sending.length > 0)
+// From the moment a message leaves, the agent is thinking about it, however its engine starts.
+const awaitingReply = computed(() => !quota.value && !suspended.value && delivery.value.sending.some(item => !item.held && !item.label))
 watch(timeline, (cards) => {
   if (outgoing.value && cards.some(card => card.content.kind === 'userMessage' && card.content.messageId === outgoing.value?.id))
     outgoing.value = null
@@ -937,6 +941,9 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     }
 
     if (direct) {
+      // A new conversation's first message rises from the composer to the top.
+      if (!target && composerForm.value)
+        launchFirstMessage(submission.message.id, composerForm.value.getBoundingClientRect().top)
       outgoing.value = {
         ...submission.message,
         chatId: chat.id,
@@ -1964,6 +1971,9 @@ function key(event: KeyboardEvent) {
             :busy="busy"
             :wakeup="liveWait"
             :active="detail?.run?.status === 'running' && !quota"
+            :awaiting="awaitingReply"
+            :queued="detail?.run?.status === 'queued' && !waitNotice"
+            :working-action="!!sideQuestionIndicator"
             :suspended="suspended"
             :agent-id="detail?.agentId || selectedAgent?.id"
             :agent="detail?.agentName || selectedAgent?.name || 'Main agent'"
@@ -2193,6 +2203,7 @@ function key(event: KeyboardEvent) {
               @open="openSubagent"
             />
             <form
+              ref="composerForm"
               class="chat-composer relative rounded-[26px] border border-line bg-surface p-1 focus-within:border-accent/50"
               @submit.prevent="send(editing ? editedMode : steers ? 'steer' : 'queue')"
               @dragenter.prevent="dragging++"

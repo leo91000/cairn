@@ -5,7 +5,10 @@ import { providers } from '../../../packages/contracts/accounts'
 
 export interface SendingMessage {
   message: ChatMessage
+  /** Said under the message only when the person can act on it; an ordinary send says nothing. */
   label: string
+  /** The run waits for something the conversation explains in its own notice, not for the agent. */
+  held?: boolean
 }
 
 /** The wait a finished turn scheduled; the header counts it down, as `waitStatus` words it. */
@@ -52,9 +55,14 @@ export function chatDelivery(chat: ChatDetail | null, cards: TimelineEntry[], ou
       // redaction) from the server; preserve genuinely waiting answers below.
       if (message.questionId)
         continue
-      const waiting = chat?.run?.status === 'queued'
-      const account = waiting ? chatWaitNotice(chat.run)?.account : undefined
-      sending.push({ message, label: waiting ? (account ? `Waiting for a ${account} account` : 'Waiting for the agent…') : starting ? 'Starting agent…' : steering ? 'Sending to agent…' : 'Sending…' })
+      // Sending, starting the agent and handing it a steer are the engine's business: the
+      // conversation shows the agent thinking instead. Only a wait the person can resolve is named.
+      const notice = chat?.run?.status === 'queued' ? chatWaitNotice(chat.run) : null
+      sending.push({
+        message,
+        label: notice?.account ? `Waiting for a ${notice.account} account` : '',
+        ...(notice ? { held: true } : {}),
+      })
     }
     else {
       queued.push(message)
