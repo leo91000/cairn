@@ -12,13 +12,14 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 static TRANSFERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Source {
     pub project: String,
+    registered_path: String,
     path: String,
     revision: String,
     attempt: String,
@@ -82,6 +83,7 @@ impl Source {
             .map_err(|_| Error::conflict("The project has no active execution attempt."))?;
         Ok(Self {
             project: project.to_owned(),
+            registered_path: current.settings.path,
             path,
             revision: current.revision,
             attempt: attempt.to_owned(),
@@ -107,6 +109,18 @@ impl Source {
         extra: &[String],
         guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(Pending, tokio::sync::OwnedMutexGuard<()>)> {
+        // A child resolves its own authorized project skills through the
+        // registered checkout before preparing the independent Git seed.
+        let registered = Path::new(&self.registered_path);
+        if !crate::skills::workspace(registered, &s.config.workspace_roots)
+            .await
+            .is_ok_and(|path| path == registered)
+        {
+            return Err(Error::conflict(
+                "The manager cannot access the registered project directory required for the child’s setup.",
+            ));
+        }
+
         let path = format!("/tmp/cairn-delegation-{}.zip", id());
         let capture_call = json!(id());
         let capture_args = json!({

@@ -189,7 +189,10 @@ The snapshot is private to the delegated task and follows its deletion
 lifecycle. Reuse the same `requestId` when retrying after an uncertain reply.
 
 This option uses managed, writable Linux parent environments with Git and
-Python 3, and a managed Linux target. It accepts complete SHA-1 and SHA-256
+Python 3, and a managed Linux target. The configured project directories must
+remain accessible to the manager for the child's normal skill discovery and
+workspace admission. The captured Git revision and files come from the open
+parent checkout. The capture accepts complete SHA-1 and SHA-256
 checkouts with locally available objects and a resolved index. Shallow or sparse
 checkouts, linked worktrees, submodules and intent-to-add index entries
 (`git add -N`) are refused. The capture and its cleanup reserve two managed job

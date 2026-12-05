@@ -1412,6 +1412,13 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
         .await
         .unwrap();
 
+    let offline = registered.with_file_name("offline");
+    fs::rename(&registered, &offline).unwrap();
+    let unavailable = f.delegate(&turn, input(id())).await.unwrap_err();
+    assert!(unavailable.message.contains("registered project directory"));
+    assert_eq!(runner.captures.load(Ordering::SeqCst), 0);
+    fs::rename(&offline, &registered).unwrap();
+
     let restricted =
         f.s.agent_fixture(
             json!({

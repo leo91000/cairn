@@ -325,7 +325,7 @@ async fn reconciles_a_rolled_back_publication_without_removing_inflight_files() 
         .await
         .unwrap();
     assert!(!directory.join(abandoned).exists());
-    assert!(directory.join(retained).exists());
+    assert!(directory.join(&retained).exists());
     assert!(other_download.path().exists());
 
     let visible = serde_json::json!({
