@@ -250,9 +250,17 @@ function settleMenuReturnFocus(target: HTMLElement) {
   // The wheel can keep moving the scrollport after the trigger first leaves it.
   menuReturnTimer = setTimeout(() => {
     menuReturnTarget = undefined
-    if (props.active && document.activeElement === target && focusIsClipped(target))
-      focusFilElement(visibleControlOrFilter())
-  }, 120)
+    if (props.active && document.activeElement === target && focusIsClipped(target)) {
+      const visible = visibleFilMenuControl(listScroller.value)
+      if (visible) {
+        visible.focus({ preventScroll: true })
+        menuReturnTarget = visible
+      }
+      else {
+        focusFilElement(searching.value ? filterInput.value : filterToggle.value)
+      }
+    }
+  }, 150)
 }
 
 function filMenuReturnFocus() {
