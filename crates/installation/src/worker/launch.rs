@@ -4,7 +4,10 @@ use super::{
         Checkpoint, PREPARED_BEFORE_PLACEMENT, RetainedCompletion, RunCheckpoint,
         antigravity_execution_id,
     },
-    held::{HELD_DEADLINE_CODE, OBSERVATION_STOPPED, ObservationRequest, ObservationRetry},
+    held::{
+        HELD_DEADLINE_CODE, OBSERVATION_HANDED_OFF, OBSERVATION_STOPPED, ObservationRequest,
+        ObservationRetry,
+    },
     output,
 };
 use crate::{
@@ -1331,6 +1334,7 @@ impl Execution<'_> {
         s.worker.held.lock().await.insert(self.id.clone());
         let checkpoint = self.checkpoint;
         let cancel = self.cancel.clone();
+        let admission_revision = self.admission_revision.clone();
         let expires_at = || {
             checkpoint
                 .deadline()
@@ -1360,7 +1364,12 @@ impl Execution<'_> {
                 *self.run = current;
                 let expected_execution = crate::waits::execution_id(self.run).clone();
                 let owner = super::held::Observation::for_held(self.run, &held);
-                let retry = ObservationRetry { owner: &owner, expires_at: expires_at(), cancel: &cancel };
+                let retry = ObservationRetry {
+                    owner: &owner,
+                    expires_at: expires_at(),
+                    cancel: &cancel,
+                    admission_revision: &admission_revision,
+                };
                 let refreshed = match self.refresh_access().await {
                     Err(error) if error.code.as_deref() == Some(HELD_DEADLINE_CODE) => {
                         return Ok(HeldTurn::Expired);
@@ -1455,7 +1464,7 @@ impl Execution<'_> {
                         if error.code.as_deref() == Some(OBSERVATION_STOPPED) {
                             return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close });
                         }
-                        if self.held_observation_handed_off(&expected_execution, &error).await? {
+                        if error.code.as_deref() == Some(OBSERVATION_HANDED_OFF) {
                             continue;
                         }
                         return Err(error);
