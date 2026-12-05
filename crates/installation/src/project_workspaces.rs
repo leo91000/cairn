@@ -144,8 +144,13 @@ impl Projects {
         .await?;
         let authorization =
             crate::plugins::run_credentials::Authorization::new(s, authority, &credentials);
+        let preparation_run = if run["delegatedProject"]["project"] == project_id {
+            crate::delegation::snapshot::preparation_run(&s.store, &run).await?
+        } else {
+            std::borrow::Cow::Borrowed(&run)
+        };
         let entry = crate::execution::project_seed_authorized(
-            &run,
+            &preparation_run,
             &project,
             &s.config,
             root,

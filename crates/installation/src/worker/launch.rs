@@ -733,8 +733,10 @@ impl Execution<'_> {
             }
             None => {
                 let account_home = self.account.as_ref().map(|a| a.home.as_path());
+                let preparation_run =
+                    crate::delegation::snapshot::preparation_run(&s.store, self.run).await?;
                 execution::prepare_authorized(
-                    self.run,
+                    &preparation_run,
                     &s.config,
                     &credentials,
                     account_home,

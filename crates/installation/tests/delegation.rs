@@ -1516,7 +1516,18 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
     let credentials = cairn_installation::plugins::run_credentials::RunCredentials::default();
     let mut workspaces = Vec::new();
     for run in [child_run, normal_run] {
-        let run = f.s.store.run(run.as_str().unwrap()).await.unwrap();
+        let mut run = f.s.store.run(run.as_str().unwrap()).await.unwrap();
+        if let Some(marker) = run.get("delegatedProject") {
+            assert_eq!(marker, &json!({ "project": project }));
+            assert!(!run.to_string().contains("fixture ' chosen"));
+            let chat = text(&run, "taskId");
+            run["delegatedProject"] =
+                f.s.store
+                    .kv(&format!("delegated-project:{chat}"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+        }
         workspaces.push(
             cairn_installation::execution::prepare_execution(
                 &run,

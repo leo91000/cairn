@@ -319,13 +319,34 @@ async fn reconciles_a_rolled_back_publication_without_removing_inflight_files() 
     let retained_id = retained.clone();
     store
         .transaction(move |db| {
-            Pending::new(seed, "project", "revision", &[])?.commit(db, &retained_id)
+            Pending::new(seed, "project", "revision", &["selected.txt".into()])?
+                .commit(db, &retained_id)
         })
         .await
         .unwrap();
     assert!(!directory.join(abandoned).exists());
     assert!(directory.join(retained).exists());
     assert!(other_download.path().exists());
+
+    let visible = serde_json::json!({
+        "taskId": retained,
+        "delegatedProject": { "project": "project" },
+    });
+    let preparation = super::snapshot::preparation_run(&store, &visible)
+        .await
+        .unwrap();
+    assert_eq!(
+        preparation["delegatedProject"]["extra"],
+        serde_json::json!(["selected.txt"])
+    );
+    assert!(visible["delegatedProject"].get("extra").is_none());
+    let mut wrong_project = visible.clone();
+    wrong_project["delegatedProject"]["project"] = "other".into();
+    assert!(
+        super::snapshot::preparation_run(&store, &wrong_project)
+            .await
+            .is_err()
+    );
 }
 
 #[test]

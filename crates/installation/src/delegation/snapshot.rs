@@ -2,11 +2,12 @@
 use crate::{
     config::Config,
     error::{Error, Result},
-    store::Db,
+    store::{Db, Store},
     validation::uuid,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fs::{self, File},
     io::{self, BufReader, Read, Seek, SeekFrom},
@@ -101,6 +102,25 @@ impl Pending {
 
 pub(crate) fn key(chat: &str) -> String {
     format!("{PREFIX}{chat}")
+}
+
+/// Rehydrate the private descriptor only at the workspace preparation boundary.
+pub(crate) async fn preparation_run<'a>(
+    store: &Store,
+    run: &'a serde_json::Value,
+) -> Result<Cow<'a, serde_json::Value>> {
+    let Some(marker) = run.get("delegatedProject") else {
+        return Ok(Cow::Borrowed(run));
+    };
+    let chat = crate::validation::text(run, "taskId");
+    uuid(chat)?;
+    let seed: Seed = store.kv_as(&key(chat)).await?.ok_or_else(invalid)?;
+    if marker["project"] != seed.project {
+        return Err(invalid());
+    }
+    let mut prepared = run.clone();
+    prepared["delegatedProject"] = serde_json::to_value(seed)?;
+    Ok(Cow::Owned(prepared))
 }
 
 pub(crate) fn directory(config: &Config) -> PathBuf {

@@ -729,7 +729,7 @@ pub(super) fn launch_turn(
         crate::native::policy::apply(&mut snapshot, &serde_json::to_value(&chat)?);
         snapshot["chatExecution"] = serde_json::to_value(execution)?;
         if let Some(seed) = db.kv(&crate::delegation::snapshot::key(&chat.id))? {
-            snapshot["delegatedProject"] = seed;
+            snapshot["delegatedProject"] = json!({ "project": seed["project"] });
         }
         crate::runs::admit_prepared(db, &snapshot, None)?;
         chat.run_id = Some(text(&snapshot, "id").to_owned());
