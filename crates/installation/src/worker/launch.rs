@@ -1337,6 +1337,8 @@ impl Execution<'_> {
             }
             s.mcps.revoke_run(s, &self.id).await?;
             let mut timer = tokio::time::interval(Duration::from_secs(1));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut unavailable_since = None;
             loop {
                 tokio::select! {
                     () = self.cancel.cancelled() => return Ok(HeldTurn::Close),
@@ -1362,6 +1364,11 @@ impl Execution<'_> {
                         let observed = super::jobs::refresh_redacted(s, self.run, &self.sensitive.snapshot()).await;
                         if expired() && observed.as_ref().err().is_none_or(super::held::observation_ended) {
                             return Ok(HeldTurn::Expired);
+                        }
+                        if let Err(error) = &observed
+                            && super::held::retry_observation(error, &mut unavailable_since)
+                        {
+                            continue;
                         }
                         observed
                     }
@@ -1425,15 +1432,21 @@ impl Execution<'_> {
                     let jobs: i64 = db.0.query_row("SELECT count(*) FROM background_jobs WHERE run_id=? AND (outcome IS NULL OR json_extract(outcome,'$.state')='running')", [id], |row| row.get(0))?;
                     Ok(jobs > 0)
                 }).await?;
-                let activity = super::held::request(s,self.run,&crate::background_jobs::protocol::Request::Activity { request_id: crate::config::id() }).await;
+                let activity = super::held::request_bound(
+                    s,
+                    self.run,
+                    Some(&held.attempt),
+                    &crate::background_jobs::protocol::Request::Activity { request_id: crate::config::id() },
+                ).await;
                 if expired()
                     && (matches!(activity, Ok(crate::background_jobs::protocol::Event::Activity { .. }))
                         || activity.as_ref().is_err_and(super::held::observation_ended))
                 {
                     return Ok(HeldTurn::Expired);
                 }
-                match activity? {
-                    crate::background_jobs::protocol::Event::Activity { jobs, containers, .. } => {
+                match activity {
+                    Ok(crate::background_jobs::protocol::Event::Activity { jobs, containers, .. }) => {
+                        unavailable_since = None;
                         if !pending && !jobs && !containers {
                             if let Some(retirement) = self.close_idle_environment().await? {
                                 return Ok(retirement);
@@ -1441,8 +1454,10 @@ impl Execution<'_> {
                             s.worker.notify();
                         }
                     }
-                    crate::background_jobs::protocol::Event::Refused { message, .. } => return Err(Error::unavailable(message)),
-                    _ => return Err(Error::bad_gateway("Invalid environment activity observation.")),
+                    Ok(crate::background_jobs::protocol::Event::Refused { message, .. }) => return Err(Error::unavailable(message)),
+                    Ok(_) => return Err(Error::bad_gateway("Invalid environment activity observation.")),
+                    Err(error) if super::held::retry_observation(&error, &mut unavailable_since) => {}
+                    Err(error) => return Err(error),
                 }
             }
         }.await;

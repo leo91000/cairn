@@ -1,7 +1,8 @@
 //! A live environment can outlast its provider turn. Its original execution
 //! future remains the sole owner of cleanup, cancellation and the node lease.
 use futures_util::TryStreamExt;
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
+use tokio::time::Instant;
 
 tokio::task_local! {
     /// Stable JSON-RPC identity scoped to the authenticated request.
@@ -25,12 +26,20 @@ use cairn_contracts::EventKind;
 pub(super) const DEADLINE_MESSAGE: &str = "Environment background work reached its time limit.";
 pub(super) const HELD_DEADLINE_CODE: &str = "environment_background_deadline";
 const ENVIRONMENT_UNAVAILABLE: &str = "environment_observation_unavailable";
+const OBSERVATION_RETRY_GRACE: Duration = Duration::from_secs(30);
 
 pub(super) fn observation_ended(error: &Error) -> bool {
     matches!(
         error.code.as_deref(),
         Some(HELD_DEADLINE_CODE | ENVIRONMENT_UNAVAILABLE)
     )
+}
+
+/// A lost read can be retried while the same owner still holds the environment.
+/// An explicit controller fault must still go through the normal cleanup path.
+pub(super) fn retry_observation(error: &Error, unavailable_since: &mut Option<Instant>) -> bool {
+    error.code.as_deref() == Some(ENVIRONMENT_UNAVAILABLE)
+        && unavailable_since.get_or_insert_with(Instant::now).elapsed() < OBSERVATION_RETRY_GRACE
 }
 
 pub(super) fn reported_control_failure(error: &Error) -> bool {
@@ -522,7 +531,14 @@ async fn request_after_preparation(
             },
         ));
     on_dispatch();
-    let response = dispatch.send().await.map_err(|_| {
+    let response = dispatch.send().await.map_err(|error| {
+        tracing::debug!(
+            run_id = id,
+            %attempt,
+            timeout = error.is_timeout(),
+            connect = error.is_connect(),
+            "Environment request failed before response headers"
+        );
         observation_unavailable("Environment request outcome is unknown; do not restart this job.")
     })?;
     let status = response.status();
@@ -778,6 +794,21 @@ pub(crate) async fn turn_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_temporary_observation_errors_receive_a_bounded_retry_window() {
+        let mut unavailable_since = None;
+        let unavailable = observation_unavailable("Node response unavailable");
+        let invalid = crate::background_jobs::protocol::invalid_control_frame();
+        assert!(!retry_observation(&invalid, &mut unavailable_since));
+        assert!(unavailable_since.is_none());
+
+        assert!(retry_observation(&unavailable, &mut unavailable_since));
+        tokio::time::advance(OBSERVATION_RETRY_GRACE - Duration::from_secs(1)).await;
+        assert!(retry_observation(&unavailable, &mut unavailable_since));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!retry_observation(&unavailable, &mut unavailable_since));
+    }
 
     #[test]
     fn a_job_observation_requires_the_requested_event_and_identity() {

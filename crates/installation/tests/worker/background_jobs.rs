@@ -20,6 +20,8 @@ struct JobsController {
     turn_completed: tokio::sync::Notify,
     quota_wait_started: tokio::sync::Notify,
     activity: tokio::sync::Notify,
+    unavailable_job_status: AtomicBool,
+    job_status_unavailable: tokio::sync::Notify,
     disconnect_activity: Option<tokio_util::sync::CancellationToken>,
     close_started: tokio::sync::Notify,
     hold_close: Option<tokio_util::sync::CancellationToken>,
@@ -140,6 +142,10 @@ async fn serve_jobs_controller(
                     // No observation is available before the manager fences this attempt.
                     state.activity.notify_one();
                     return std::future::pending().await;
+                }
+                if state.unavailable_job_status.load(Ordering::SeqCst) {
+                    state.job_status_unavailable.notify_one();
+                    return StatusCode::GATEWAY_TIMEOUT.into_response();
                 }
                 let outcome = state.jobs.lock().await.status(&job_id).unwrap();
                 Event::JobStatus {
@@ -489,6 +495,8 @@ async fn jobs_fixture(
         turn_completed: tokio::sync::Notify::new(),
         quota_wait_started: tokio::sync::Notify::new(),
         activity: tokio::sync::Notify::new(),
+        unavailable_job_status: AtomicBool::new(false),
+        job_status_unavailable: tokio::sync::Notify::new(),
         disconnect_activity: matches!(
             deadline,
             Some(
@@ -927,6 +935,15 @@ async fn verify_codex_close_failure(
 
 #[tokio::test]
 async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
+    verify_managed_job_wait(false).await;
+}
+
+#[tokio::test]
+async fn managed_job_wait_survives_a_temporary_gateway_timeout() {
+    verify_managed_job_wait(true).await;
+}
+
+async fn verify_managed_job_wait(interrupt_observation: bool) {
     let (mut fixture, state, server) = jobs_fixture(None).await;
     let service = fixture.service.clone();
     let chat = fixture
@@ -1003,6 +1020,25 @@ async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
         .await
         .unwrap();
     assert!(Path::new(&format!("/proc/{}", pid.trim())).exists());
+    if interrupt_observation {
+        state.unavailable_job_status.store(true, Ordering::SeqCst);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            state.job_status_unavailable.notified(),
+        )
+        .await
+        .expect("the held owner observes the gateway timeout");
+        // Hold the outage across further ticks so an unhandled timeout can
+        // retire the environment before the gateway becomes available again.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            fixture.service.store.run(&run).await.unwrap()["status"],
+            "succeeded"
+        );
+        assert!(!state.closed.load(Ordering::SeqCst));
+        assert!(Path::new(&format!("/proc/{}", pid.trim())).exists());
+        state.unavailable_job_status.store(false, Ordering::SeqCst);
+    }
     tokio::fs::write(state.root.join("finish-job"), "")
         .await
         .unwrap();
