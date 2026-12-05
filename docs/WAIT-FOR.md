@@ -327,25 +327,17 @@ l’agent bloque la préparation de sa reprise.
 
 ## Observer GitHub et préparer les prochaines sources
 
-Le plugin GitHub utilise le compte accordé à l’agent, sans configuration de webhook.
-Les observateurs identiques d’un même agent et des mêmes permissions et de la même
-origine de projet partagent une vérification. Chaque lot contient au plus
-16 cibles et quatre observations simultanées, chacune dans un worker Luau ; un lot
-est lancé toutes les 30 secondes, sauf délai plus long demandé par le plugin. Cela borne la surveillance périodique à environ 1 920 observations
-par heure. Un workflow requiert un appel ; une PR en requiert normalement quatre,
-au plus dix avec pagination : 500 checks, 500 exigences distinctes et moins de
-200 règles de branche. Une observation est bornée à 40 secondes au total.
-Les appels revalident les règles, le head et l’état de la PR, sans bloquer
-l’admission. Les inscriptions et les autres usages de GitHub s’ajoutent à ce budget.
-Avec beaucoup de cibles, la reprise peut attendre plusieurs lots.
+Le plugin GitHub utilise le compte accordé à l’agent. Les observateurs identiques
+partagent une vérification par agent, permissions et origine de projet. Chaque lot
+contient au plus 16 cibles et quatre observations simultanées, chacune dans un worker
+Luau. Le scheduler vérifie les attentes toutes les 30 secondes, sauf délai plus long
+demandé par le plugin. Un workflow requiert un appel. Une PR en requiert normalement
+quatre, au plus dix avec la pagination. Une observation est bornée à 40 secondes.
 
-Les [webhooks GitHub](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
-offrent ensuite des événements de workflow, checks, reviews et déploiements.
-Leur adoption demanderait une configuration autorisée, une réception adaptée aux
-installations derrière NAT, la validation des signatures, la déduplication et une
-vérification de rattrapage après interruption. Une source devrait toujours pouvoir
-réévaluer son état actuel pour éviter de perdre un résultat entre inscription et
-observation.
+Un [webhook GitHub](https://docs.github.com/en/webhooks/webhook-events-and-payloads)
+configuré dans les règles du dépôt peut avancer la prochaine observation du workflow
+ou des checks correspondants. Cairn vérifie toujours le projet, le grant, le SHA et
+l’état de GitHub par la lecture autorisée habituelle avant de résoudre l’attente.
 
 Les [Tasks MCP](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks)
 de la spécification 2025-11-25, encore expérimentales, décrivent des identifiants

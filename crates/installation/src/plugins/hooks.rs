@@ -213,12 +213,12 @@ impl Db<'_> {
 }
 
 pub(crate) async fn emit(s: &Service, context: &Context, args: &Value) -> Result<Value> {
-    // Only the transport and timer handlers produce hooks; a tool or resource
-    // lookup cannot indirectly manufacture a rule trigger.
-    if context.link.is_none() && context.event["name"] != "timer" {
-        return Err(Error::forbidden(
-            "Emit hooks from the transport worker or a timer handler.",
-        ));
+    // A transport, timer or bundled provider delivery can emit hooks. Tools and
+    // resource lookups cannot manufacture rule triggers.
+    let provider =
+        context.connection.plugin_id == "github" && context.event["name"] == "provider-webhook";
+    if context.link.is_none() && context.event["name"] != "timer" && !provider {
+        return Err(Error::forbidden("This handler cannot emit hooks."));
     }
     let name = args["name"].as_str().unwrap_or_default();
     let external = args["id"].as_str().unwrap_or_default();

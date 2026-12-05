@@ -423,7 +423,10 @@ fn owner_operation(method: &str, path: &str) -> bool {
         ["skills" | "projects", ..] => !read,
         ["agents", ..] => true,
         ["tasks", _] => method == "DELETE",
-        ["task-authors" | "notification-recipients", ..] => true,
+        [
+            "task-authors" | "notification-recipients" | "provider-webhooks",
+            ..,
+        ] => true,
         ["runs", _, "artifacts", _, "visibility"] => !read,
         ["chats", _, "share"] => true,
         _ => false,

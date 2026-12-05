@@ -438,7 +438,7 @@ fn progress_of(
     }
 }
 
-fn watched(owner: &crate::waits::Owner, run: &Value, time: i64) -> Vec<Slot> {
+fn pending_slots(owner: &crate::waits::Owner, run: &Value, time: i64) -> Vec<Slot> {
     let Some(wakeup) = owner
         .wakeup
         .as_ref()
@@ -455,18 +455,142 @@ fn watched(owner: &crate::waits::Owner, run: &Value, time: i64) -> Vec<Slot> {
     slots
         .into_iter()
         .filter(|slot| {
-            let progress = match slot {
-                Some(index) => wakeup.members.as_ref().and_then(|m| m.get(*index)),
-                None => Some(&wakeup.progress),
-            };
             matches!(
                 condition_of(wakeup, *slot),
                 Some(cairn_contracts::WaitCondition::Plugin { .. })
-            ) && progress.is_some_and(|p| {
-                p.observation.is_none() && p.next_check_at.is_none_or(|at| at <= time)
-            })
+            ) && progress(wakeup, *slot).is_some_and(|p| p.observation.is_none())
         })
         .collect()
+}
+
+fn progress(
+    wakeup: &cairn_contracts::ChatWakeup,
+    slot: Slot,
+) -> Option<&cairn_contracts::WaitMemberProgress> {
+    match slot {
+        Some(index) => wakeup.members.as_ref()?.get(index),
+        None => Some(&wakeup.progress),
+    }
+}
+
+fn watched(owner: &crate::waits::Owner, run: &Value, time: i64) -> Vec<Slot> {
+    pending_slots(owner, run, time)
+        .into_iter()
+        .filter(|slot| {
+            progress(owner.wakeup.as_ref().unwrap(), *slot)
+                .is_some_and(|p| p.next_check_at.is_none_or(|at| at <= time))
+        })
+        .collect()
+}
+
+fn github_repository(origin: &str) -> Option<String> {
+    let path = if origin.contains("://") {
+        let url = url::Url::parse(origin).ok()?;
+        if url.host_str() != Some("github.com")
+            || url.port().is_some()
+            || !matches!(url.scheme(), "http" | "https" | "ssh" | "git")
+        {
+            return None;
+        }
+        url.path().strip_prefix('/')?.to_owned()
+    } else {
+        let (host, path) = origin.split_once(':')?;
+        if host.rsplit('@').next()? != "github.com" {
+            return None;
+        }
+        path.to_owned()
+    };
+    let path = path.trim_end_matches('/');
+    Some(
+        path.strip_suffix(".git")
+            .unwrap_or(path)
+            .to_ascii_lowercase(),
+    )
+}
+
+fn github_hint(condition: &Value, name: &str, payload: &Value) -> bool {
+    let sha = match name {
+        "workflow_run" => &payload["workflow_run"]["head_sha"],
+        "check_run" => &payload["check_run"]["head_sha"],
+        "check_suite" => &payload["check_suite"]["head_sha"],
+        "status" => &payload["sha"],
+        _ => &Value::Null,
+    };
+    let same_sha = sha
+        .as_str()
+        .zip(condition["headSha"].as_str())
+        .is_some_and(|(received, wanted)| received.eq_ignore_ascii_case(wanted));
+    match condition["type"].as_str() {
+        Some("github_workflow") => {
+            name == "workflow_run"
+                && same_sha
+                && payload["workflow_run"]["id"].as_u64().is_some()
+                && payload["workflow_run"]["id"] == condition["runId"]
+        }
+        Some("github_pr_checks") if name == "pull_request" => {
+            payload["number"].as_u64().is_some() && payload["number"] == condition["prNumber"]
+        }
+        Some("github_pr_checks") => same_sha,
+        _ => false,
+    }
+}
+
+/// Move only matching waits forward. The same scheduler still resolves the wait
+/// under its existing live project, connection and authorization checks.
+pub(super) fn github_webhook(
+    db: &Db<'_>,
+    repository: &str,
+    name: &str,
+    payload: &Value,
+) -> Result<bool> {
+    if !matches!(
+        name,
+        "workflow_run" | "pull_request" | "check_run" | "check_suite" | "status"
+    ) {
+        return Ok(false);
+    }
+    let now = now();
+    let repository = repository.to_ascii_lowercase();
+    let mut changed = false;
+    for record in db.conversations()? {
+        let mut owner = crate::waits::Owner::conversation(record);
+        let Some(run) = db.run(owner.run_id())? else {
+            continue;
+        };
+        let mut dirty = false;
+        for slot in pending_slots(&owner, &run, now) {
+            let wakeup = owner.wakeup.as_mut().unwrap();
+            let wire = crate::waits::condition_wire(condition_of(wakeup, slot).unwrap());
+            if wire["pluginId"] != "github" || !github_hint(&wire, name, payload) {
+                continue;
+            }
+            let project_matches =
+                crate::project_workspaces::catalog(&run)
+                    .into_iter()
+                    .any(|project| {
+                        project["id"] == wire["projectId"]
+                            && project["origin"]
+                                .as_str()
+                                .and_then(github_repository)
+                                .as_deref()
+                                == Some(&repository)
+                    });
+            if project_matches && let Some(progress) = progress_of(wakeup, slot) {
+                if progress.next_check_at.is_none_or(|at| at <= now) {
+                    changed = true;
+                } else if progress.next_check_at.is_some_and(|at| at <= now + POLL_MS) {
+                    progress.next_check_at = Some(now);
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            owner.touch(now);
+            owner.save(db)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 pub async fn poll_once(s: &Service) -> Result<()> {
@@ -664,6 +788,7 @@ pub(crate) async fn maintain(s: Arc<Service>) {
         tokio::select! {
             () = s.shutdown.cancelled() => break,
             _ = timer.tick() => {},
+            () = s.plugins.conditions_changed.notified() => {},
         }
         tokio::select! {
             () = s.shutdown.cancelled() => break,
@@ -682,6 +807,32 @@ use crate::run_fixture::DbRunFixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_hints_match_only_the_requested_workflow_run_or_pull_request_check() {
+        let sha = "a".repeat(40);
+        let workflow = json!({"type":"github_workflow","runId":7,"headSha":sha});
+        let pr = json!({"type":"github_pr_checks","prNumber":4,"headSha":sha});
+        let event = json!({"workflow_run":{"id":7,"head_sha":sha.to_uppercase()}});
+        assert!(github_hint(&workflow, "workflow_run", &event));
+        assert!(github_hint(&pr, "workflow_run", &event));
+        assert!(!github_hint(
+            &workflow,
+            "workflow_run",
+            &json!({"workflow_run":{"id":8,"head_sha":sha}})
+        ));
+        assert!(!github_hint(
+            &pr,
+            "check_run",
+            &json!({"check_run":{"head_sha":"b".repeat(40)}})
+        ));
+        assert!(github_hint(&pr, "pull_request", &json!({"number":4})));
+        assert_eq!(
+            github_repository("git@github.com:Owner/Repo.git").as_deref(),
+            Some("owner/repo")
+        );
+        assert!(github_repository("https://github.com.evil.example/Owner/Repo").is_none());
+    }
 
     #[tokio::test]
     async fn observations_captured_before_a_merge_are_retried_under_the_destination() {

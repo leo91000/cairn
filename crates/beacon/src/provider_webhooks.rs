@@ -1,0 +1,403 @@
+//! Authenticated provider ingress. Only bounded rule data reaches the durable queue.
+mod github;
+mod google;
+
+use super::{ApiError, Service, digest};
+use axum::{
+    Json,
+    body::{Body, Bytes, to_bytes},
+    extract::{Path, Request, State},
+    http::{HeaderMap, StatusCode},
+};
+use cairn_protocol::provider_webhooks::{Delivery, Event, Provider, Source};
+use ring::{
+    aead,
+    rand::{SecureRandom, SystemRandom},
+};
+use serde::Serialize;
+use serde_json::Value;
+use sqlx_core::{query::query, query_as::query_as};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::Semaphore;
+
+// An installation can hold 64 plugin connections, each with up to 40 repositories.
+const MAX_SOURCES: usize = 64 * 40;
+const MAX_GITHUB_BODY: usize = 8_000_000;
+const MAX_GMAIL_BODY: usize = 16_384;
+const MAX_PENDING: i64 = 512;
+const MAX_RECEIPTS: i64 = 100_000;
+const ACK_BUDGET: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Default)]
+pub(super) struct Ingress {
+    pub key: Option<Arc<aead::LessSafeKey>>,
+    google: Arc<google::Keys>,
+    slots: Option<Arc<Semaphore>>,
+}
+
+impl Ingress {
+    pub fn new(key: [u8; 32]) -> Self {
+        let key = aead::UnboundKey::new(&aead::AES_256_GCM, &key).expect("AES-256 key length");
+        Self {
+            key: Some(Arc::new(aead::LessSafeKey::new(key))),
+            google: Arc::default(),
+            slots: Some(Arc::new(Semaphore::new(8))),
+        }
+    }
+
+    fn key(&self) -> Result<&aead::LessSafeKey, ApiError> {
+        self.key.as_deref().ok_or_else(unavailable)
+    }
+}
+
+fn unavailable() -> ApiError {
+    ApiError::Http(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Webhook service unavailable",
+    )
+}
+
+fn invalid() -> ApiError {
+    ApiError::Http(StatusCode::BAD_REQUEST, "Invalid webhook data")
+}
+
+fn refused() -> ApiError {
+    ApiError::Http(StatusCode::UNAUTHORIZED, "Invalid webhook authorization")
+}
+
+fn absent() -> ApiError {
+    ApiError::Http(StatusCode::NOT_FOUND, "Webhook source not found")
+}
+
+fn seal(key: &aead::LessSafeKey, context: &str, mut value: Vec<u8>) -> Result<Vec<u8>, ApiError> {
+    let mut nonce = [0; 12];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| unavailable())?;
+    key.seal_in_place_append_tag(
+        aead::Nonce::assume_unique_for_key(nonce),
+        aead::Aad::from(context),
+        &mut value,
+    )
+    .map_err(|_| unavailable())?;
+    Ok([nonce.as_slice(), &value].concat())
+}
+
+fn open<'a>(
+    key: &aead::LessSafeKey,
+    context: &str,
+    value: &'a mut [u8],
+) -> Result<&'a [u8], ApiError> {
+    let (nonce, value) = value.split_at_mut_checked(12).ok_or_else(unavailable)?;
+    let nonce = aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| unavailable())?;
+    key.open_in_place(nonce, aead::Aad::from(context), value)
+        .map(|value| &*value)
+        .map_err(|_| unavailable())
+}
+
+fn source_context(installation: &str, connection: &str) -> String {
+    format!("source:{installation}:{connection}")
+}
+
+fn delivery_context(installation: &str, connection: &str, id: &str) -> String {
+    format!("delivery:{installation}:{connection}:{id}")
+}
+
+pub(super) fn origin_path(installation: &str, connection: &str, provider: &str) -> String {
+    format!("/api/provider-webhooks/{installation}/{connection}/{provider}")
+}
+
+pub(super) fn uuid(value: &str) -> bool {
+    uuid::Uuid::try_parse(value).is_ok_and(|id| id.to_string() == value)
+}
+
+fn valid_source(source: &Source) -> bool {
+    uuid(&source.source_id)
+        && uuid(&source.connection_id)
+        && match &source.provider {
+            Provider::Github { secret, repository } => {
+                secret.len() == 43
+                    && secret
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                    && github::repository(repository)
+            }
+            Provider::Gmail {
+                mailbox,
+                topic,
+                subscription,
+                service_account,
+            } => {
+                google::email(mailbox)
+                    && google::email(service_account)
+                    && service_account.ends_with(".gserviceaccount.com")
+                    && google::resource(topic, "topics")
+                    && google::resource(subscription, "subscriptions")
+            }
+        }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SourceStatus {
+    pub verified_scopes: Vec<String>,
+    pub invalid: bool,
+}
+
+/// The claimed installation replaces its source list. Ownership changes and config
+/// replacement fence any earlier provider traffic, including already queued receipts.
+pub(super) async fn synchronize(
+    State(service): State<Service>,
+    Path(installation): Path<String>,
+    headers: HeaderMap,
+    Json(sources): Json<Vec<Source>>,
+) -> Result<Json<BTreeMap<String, SourceStatus>>, ApiError> {
+    let key = service.relay.webhook_ingress.key()?;
+    let token = header(&headers, "authorization")
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or_else(refused)?;
+    if !uuid(&installation) || token.len() != 64 || sources.len() > MAX_SOURCES {
+        return Err(invalid());
+    }
+    let mut ids = HashSet::new();
+    let mut status = BTreeMap::new();
+    let mut valid = Vec::new();
+    for source in sources {
+        if !ids.insert(source.source_id.clone()) {
+            return Err(invalid());
+        }
+        if valid_source(&source) {
+            valid.push(source);
+        } else {
+            status.insert(
+                source.source_id,
+                SourceStatus {
+                    verified_scopes: Vec::new(),
+                    invalid: true,
+                },
+            );
+        }
+    }
+    let mut transaction = service.pool.begin().await?;
+    let owner: Option<(String,)> = query_as("SELECT owner_id FROM installations WHERE id = $1 AND token_digest = $2 AND owner_id IS NOT NULL FOR UPDATE")
+        .bind(&installation).bind(digest(token)).fetch_optional(&mut *transaction).await?;
+    let (owner,) = owner.ok_or_else(refused)?;
+    let wanted = valid
+        .iter()
+        .map(|source| source.source_id.clone())
+        .collect::<Vec<_>>();
+    query("DELETE FROM provider_webhook_sources WHERE installation_id = $1 AND (owner_id <> $2 OR NOT (source_id = ANY($3)))")
+        .bind(&installation).bind(&owner).bind(&wanted).execute(&mut *transaction).await?;
+    let existing: Vec<(String, String, Vec<String>)> = query_as("SELECT source_id, configuration_digest, verified_scopes FROM provider_webhook_sources WHERE installation_id = $1")
+        .bind(&installation).fetch_all(&mut *transaction).await?;
+    let mut existing = existing
+        .into_iter()
+        .map(|(id, digest, scopes)| (id, (digest, scopes)))
+        .collect::<BTreeMap<_, _>>();
+    let (mut new_ids, mut fingerprints, mut configurations) = (Vec::new(), Vec::new(), Vec::new());
+    for source in valid {
+        let serialized = serde_json::to_string(&source).map_err(|_| invalid())?;
+        let fingerprint = digest(&serialized);
+        let source_id = source.source_id;
+        if let Some((existing, scopes)) = existing.remove(&source_id)
+            && existing == fingerprint
+        {
+            status.insert(
+                source_id,
+                SourceStatus {
+                    verified_scopes: scopes,
+                    invalid: false,
+                },
+            );
+            continue;
+        }
+        let sealed = seal(
+            key,
+            &source_context(&installation, &source_id),
+            serialized.into_bytes(),
+        )?;
+        status.insert(
+            source_id.clone(),
+            SourceStatus {
+                verified_scopes: Vec::new(),
+                invalid: false,
+            },
+        );
+        new_ids.push(source_id);
+        fingerprints.push(fingerprint);
+        configurations.push(sealed);
+    }
+    if !new_ids.is_empty() {
+        query("DELETE FROM provider_webhook_sources WHERE installation_id = $1 AND source_id = ANY($2)")
+            .bind(&installation).bind(&new_ids).execute(&mut *transaction).await?;
+        query("INSERT INTO provider_webhook_sources (installation_id, source_id, owner_id, configuration, configuration_digest) SELECT $1, id, $2, configuration, digest FROM unnest($3::text[], $4::bytea[], $5::text[]) AS source(id, configuration, digest)")
+            .bind(&installation).bind(&owner).bind(&new_ids).bind(&configurations).bind(&fingerprints).execute(&mut *transaction).await?;
+    }
+    transaction.commit().await?;
+    Ok(Json(status))
+}
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+pub(super) async fn receive(
+    State(service): State<Service>,
+    Path((installation, connection, provider)): Path<(String, String, String)>,
+    request: Request,
+) -> Result<StatusCode, ApiError> {
+    let limit = match provider.as_str() {
+        "github" => MAX_GITHUB_BODY,
+        "gmail" => MAX_GMAIL_BODY,
+        _ => return Err(absent()),
+    };
+    if !uuid(&installation) || !uuid(&connection) {
+        return Err(absent());
+    }
+    let ingress = &service.relay.webhook_ingress;
+    let _slot = ingress
+        .slots
+        .as_ref()
+        .ok_or_else(unavailable)?
+        .try_acquire()
+        .map_err(|_| unavailable())?;
+    tokio::time::timeout(ACK_BUDGET, async {
+        let key = ingress.key()?;
+        let data: Option<(Vec<u8>, String)> = query_as("SELECT source.configuration, source.configuration_digest FROM provider_webhook_sources source JOIN installations i ON i.id = source.installation_id AND i.owner_id = source.owner_id WHERE source.installation_id = $1 AND source.source_id = $2")
+            .bind(&installation).bind(&connection).fetch_optional(&service.pool).await?;
+        let (mut encrypted, configuration_digest) = data.ok_or_else(absent)?;
+        let source: Source = serde_json::from_slice(open(key, &source_context(&installation, &connection), &mut encrypted)?)
+            .map_err(|_| unavailable())?;
+        let (parts, body) = request.into_parts();
+        let headers = parts.headers;
+        let body = to_bytes(body, limit).await.map_err(|_| ApiError::Http(StatusCode::PAYLOAD_TOO_LARGE, "Webhook body is too large"))?;
+        let (id, scope, event) = match source.provider {
+            Provider::Github { secret, repository } if provider == "github" => {
+                github::verify(&headers, &body, &secret, &repository)?
+            }
+            Provider::Gmail { mailbox, subscription, service_account, .. } if provider == "gmail" => {
+                let audience = format!("{}{}", service.origin, origin_path(&installation, &connection, "gmail"));
+                let id = google::verify(&service, &headers, &body, &audience, &mailbox, &subscription, &service_account).await?;
+                (id, digest(&mailbox), Some(Event::Gmail))
+            }
+            _ => return Err(absent()),
+        };
+        let delivery = event.map(|event| Delivery { source_id: connection.clone(), connection_id: source.connection_id, id, configuration_digest: configuration_digest.clone(), event });
+        accept(&service, &installation, &connection, &configuration_digest, &scope, delivery).await?;
+        if let Some(ready) = service.relay.webhook_ready(&installation) {
+            ready.notify_one();
+        }
+        Ok(StatusCode::NO_CONTENT)
+    }).await.map_err(|_| unavailable())?
+}
+
+async fn accept(
+    service: &Service,
+    installation: &str,
+    connection: &str,
+    fingerprint: &str,
+    scope: &str,
+    delivery: Option<Delivery>,
+) -> Result<(), ApiError> {
+    let key = service.relay.webhook_ingress.key()?;
+    let mut transaction = service.pool.begin().await?;
+    let owner: Option<(String,)> = query_as(
+        "SELECT owner_id FROM installations WHERE id = $1 AND owner_id IS NOT NULL FOR UPDATE",
+    )
+    .bind(installation)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let (owner,) = owner.ok_or_else(absent)?;
+    let marked = query("UPDATE provider_webhook_sources SET verified_scopes = array_append(verified_scopes, $5) WHERE installation_id = $1 AND source_id = $2 AND configuration_digest = $3 AND owner_id = $4 AND NOT ($5 = ANY(verified_scopes))")
+        .bind(installation).bind(connection).bind(fingerprint).bind(&owner).bind(scope).execute(&mut *transaction).await?;
+    if marked.rows_affected() == 0 {
+        let current: Option<(bool,)> = query_as("SELECT true FROM provider_webhook_sources WHERE installation_id = $1 AND source_id = $2 AND configuration_digest = $3 AND owner_id = $4")
+            .bind(installation).bind(connection).bind(fingerprint).bind(&owner).fetch_optional(&mut *transaction).await?;
+        if current.is_none() {
+            return Err(absent());
+        }
+    }
+    if let Some(delivery) = delivery {
+        query("DELETE FROM provider_webhook_deliveries WHERE installation_id = $1 AND source_id = $2 AND delivery_id = $3 AND payload IS NOT NULL AND accepted_at <= now() - interval '24 hours'")
+            .bind(installation).bind(connection).bind(&delivery.id).execute(&mut *transaction).await?;
+        let exists: Option<(bool,)> = query_as("SELECT true FROM provider_webhook_deliveries WHERE installation_id = $1 AND source_id = $2 AND delivery_id = $3")
+            .bind(installation).bind(connection).bind(&delivery.id).fetch_optional(&mut *transaction).await?;
+        if exists.is_none() {
+            let (total, pending): (i64, i64) = query_as("SELECT count(*), count(payload) FROM provider_webhook_deliveries WHERE installation_id = $1")
+                .bind(installation).fetch_one(&mut *transaction).await?;
+            if pending >= MAX_PENDING || total >= MAX_RECEIPTS {
+                return Err(unavailable());
+            }
+            let json = serde_json::to_vec(&delivery).map_err(|_| invalid())?;
+            let sealed = seal(
+                key,
+                &delivery_context(installation, connection, &delivery.id),
+                json,
+            )?;
+            query("INSERT INTO provider_webhook_deliveries (installation_id, source_id, delivery_id, payload) VALUES ($1, $2, $3, $4)")
+                .bind(installation).bind(connection).bind(&delivery.id).bind(&sealed).execute(&mut *transaction).await?;
+        }
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+pub(super) struct Pending {
+    pub connection: String,
+    pub id: String,
+    pub body: Bytes,
+    token: i64,
+}
+
+pub(super) async fn next(
+    service: &Service,
+    installation: &str,
+) -> Result<Option<Pending>, ApiError> {
+    let key = service.relay.webhook_ingress.key()?;
+    let row: Option<(String, String, Vec<u8>, i64)> = query_as("SELECT d.source_id, d.delivery_id, d.payload, d.receipt_token FROM provider_webhook_deliveries d JOIN provider_webhook_sources s USING (installation_id, source_id) JOIN installations i ON i.id = d.installation_id AND i.owner_id = s.owner_id WHERE d.installation_id = $1 AND d.payload IS NOT NULL AND d.accepted_at > now() - interval '24 hours' AND NOT EXISTS (SELECT 1 FROM provider_webhook_deliveries stalled WHERE stalled.installation_id = d.installation_id AND stalled.source_id = d.source_id AND stalled.payload IS NOT NULL AND stalled.next_attempt_at > now()) ORDER BY d.accepted_at, d.receipt_token LIMIT 1")
+        .bind(installation).fetch_optional(&service.pool).await?;
+    row.map(|(connection, id, mut sealed, token)| {
+        let body = Bytes::copy_from_slice(open(
+            key,
+            &delivery_context(installation, &connection, &id),
+            &mut sealed,
+        )?);
+        Ok(Pending {
+            connection,
+            id,
+            body,
+            token,
+        })
+    })
+    .transpose()
+}
+
+pub(super) async fn retry_pending(service: &Service, installation: &str) -> Result<bool, ApiError> {
+    let (exists,): (bool,) = query_as("SELECT EXISTS (SELECT 1 FROM provider_webhook_deliveries WHERE installation_id = $1 AND payload IS NOT NULL AND accepted_at > now() - interval '24 hours')")
+        .bind(installation).fetch_one(&service.pool).await?;
+    Ok(exists)
+}
+
+pub(super) async fn settle(
+    service: &Service,
+    installation: &str,
+    pending: Pending,
+    accepted: bool,
+) -> Result<(), ApiError> {
+    query("UPDATE provider_webhook_deliveries SET payload = CASE WHEN $5 THEN NULL ELSE payload END, next_attempt_at = now() + interval '5 seconds' WHERE installation_id = $1 AND source_id = $2 AND delivery_id = $3 AND receipt_token = $4")
+        .bind(installation).bind(pending.connection).bind(pending.id).bind(pending.token).bind(accepted).execute(&service.pool).await?;
+    Ok(())
+}
+
+pub(super) fn relay_request(body: Bytes) -> Request {
+    Request::post(cairn_protocol::provider_webhooks::DELIVERY_PATH)
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .expect("fixed webhook request")
+}

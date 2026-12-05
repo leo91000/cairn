@@ -19,9 +19,10 @@ return {
     condition = conditions.condition,
     -- Skills imported from repository folders.
     skills = skills.skills,
-    -- Watched repositories and notifications, polled into hooks.
+    -- Repository webhooks and personal notifications for rules.
     start = watch.start,
     timer = watch.timer,
+    ["provider-webhook"] = watch.webhook,
     -- The repositories and people hooks designate.
     resources = resources.resources,
 }

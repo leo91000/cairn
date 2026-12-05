@@ -344,6 +344,75 @@ async fn already_finished_sources_return_results_without_scheduling_or_ending_th
 }
 
 #[tokio::test]
+async fn signed_workflow_hint_advances_a_saved_wait_and_still_requires_the_live_check() {
+    use axum::{
+        body::Body,
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+    };
+    use cairn_installation::auth::{InstallationIdentity, InstallationRole};
+    use cairn_protocol::provider_webhooks::{DELIVERY_PATH, Provider, Source};
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    let f = Fixture::new().await;
+    let repo = "fixture/repo";
+    let secret = "fixture-signing-secret";
+    let mut instance = connections::get(&f.s, "github", &f.instance).await.unwrap();
+    instance.settings["watchRepositories"] = json!([repo]);
+    f.s.store
+        .transaction(move |db| db.save_plugin_instance(&instance))
+        .await
+        .unwrap();
+    f.s.vault
+        .set(
+            &format!("github-webhook-secret:{}", f.instance),
+            &json!({repo:secret}),
+        )
+        .await
+        .unwrap();
+    let source_hash = Sha256::digest(format!("github-webhook:{}:{repo}", f.instance));
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&source_hash[..16]);
+    let source = Source {
+        source_id: uuid::Builder::from_custom_bytes(bytes)
+            .into_uuid()
+            .to_string(),
+        connection_id: f.instance.clone(),
+        provider: Provider::Github {
+            secret: secret.into(),
+            repository: repo.into(),
+        },
+    };
+    let fingerprint = hex::encode(Sha256::digest(serde_json::to_string(&source).unwrap()));
+
+    f.schedule(f.github_condition()).await;
+    f.finish().await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let waiting = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].clone();
+    assert!(waiting["nextCheckAt"].as_i64().is_some_and(|at| at > now()));
+    assert!(waiting["observation"].is_null());
+    let router = cairn_installation::http::router(f.s.clone()).await.unwrap();
+    let request = Request::post(DELIVERY_PATH).header("host", "localhost").header("content-type", "application/json")
+        .extension(ConnectInfo("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap()))
+        .extension(InstallationIdentity::trusted(InstallationRole::Owner, ""))
+        .body(Body::from(json!({"provider":"github","sourceId":source.source_id,"connectionId":f.instance,
+            "configurationDigest":fingerprint,"id":"github:fixture","name":"workflow_run","repository":repo,
+            "payload":{"workflow_run":{"id":42,"head_sha":SHA,"conclusion":"success"}}}).to_string())).unwrap();
+    assert_eq!(
+        router.oneshot(request).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let hinted = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].clone();
+    assert!(hinted["nextCheckAt"].as_i64().is_some_and(|at| at <= now()));
+    assert!(hinted["observation"].is_null());
+    f.github_state("completed", Some("cancelled"), 0);
+    conditions::poll_once(&f.s).await.unwrap();
+    let observed = f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["observation"].clone();
+    assert_eq!(observed["pluginResult"]["conclusion"], "cancelled");
+}
+
+#[tokio::test]
 async fn github_monitor_pins_identity_and_wakes_on_failure_without_polling_the_llm() {
     let f = Fixture::new().await;
     let wait = f.schedule(f.github_condition()).await;

@@ -933,3 +933,30 @@ pub fn deliverable(run: &str, id: &str, overrides: &Value) -> cairn_contracts::D
     cairn_installation::store::merge(&mut value, overrides);
     serde_json::from_value(value).unwrap()
 }
+
+pub async fn provider_event(
+    store: &Store,
+    connection: &cairn_installation::plugins::connections::Connection,
+    name: &str,
+    payload: serde_json::Value,
+) {
+    use cairn_installation::{
+        config::{id, now},
+        plugins::queues::Event,
+    };
+    let event = Event {
+        id: id(),
+        instance_id: connection.id.clone(),
+        revision: connection.revision.clone(),
+        name: name.into(),
+        payload,
+        author_id: None,
+        attempts: 0,
+        created_at: now(),
+        next_attempt_at: now(),
+    };
+    store
+        .transaction(move |db| db.save_plugin_event(&event))
+        .await
+        .unwrap();
+}

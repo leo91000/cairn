@@ -303,6 +303,10 @@ pub(super) async fn detach_on(
     }
 
     super::sharing::clear(connection, installation).await?;
+    query("DELETE FROM provider_webhook_sources WHERE installation_id = $1")
+        .bind(installation)
+        .execute(&mut *connection)
+        .await?;
 
     query("DELETE FROM mcp_grants WHERE installation_id = $1")
         .bind(installation)

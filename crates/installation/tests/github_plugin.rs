@@ -682,27 +682,7 @@ async fn a_pending_project_import_excludes_only_its_own_installation() {
     assert!(other.s.store.projects().await.unwrap().is_empty());
 }
 
-const EVENTS: &str = "repos/octo/app/events?per_page=30";
-const RUNS: &str = "repos/octo/app/actions/runs?per_page=20";
 const NOTIFICATIONS: &str = "notifications?all=true&per_page=50";
-
-fn event(id: &str, kind: &str, mut payload: Value) -> Value {
-    json!({
-        "id": id, "type": kind, "actor": { "login": "ada" },
-        "repo": { "name": "octo/app" }, "payload": payload.take(),
-        "created_at": "2026-11-28T10:00:00Z",
-    })
-}
-
-fn run_of(id: u64, conclusion: &str, mut pulls: Value) -> Value {
-    json!({
-        "id": id, "run_attempt": 1, "name": "CI", "conclusion": conclusion, "status": "completed",
-        "head_branch": "feature", "head_sha": "a".repeat(40), "event": "pull_request",
-        "actor": { "login": "ada" }, "pull_requests": pulls.take(),
-        "html_url": format!("https://github.com/octo/app/actions/runs/{id}"),
-        "updated_at": "2026-11-28T10:05:00Z",
-    })
-}
 
 fn notification_of(id: &str, updated: &str) -> Value {
     json!({
@@ -712,83 +692,6 @@ fn notification_of(id: &str, updated: &str) -> Value {
     })
 }
 
-/// Forty repositories and a backlog of ninety events fit the host's limit of 99 calls per
-/// handler: the worker starts, and the backlog is delivered over several ticks.
-#[tokio::test]
-async fn forty_repositories_and_a_large_backlog_keep_the_worker_running() {
-    let f = fixture().await;
-    let repositories = (1..=40).map(|n| format!("octo/r{n}")).collect::<Vec<_>>();
-    let saved = common::save_plugin(
-        &f.s,
-        "github",
-        &json!({
-            "name": "Busy", "enabled": true, "token": "gho_watch",
-            "settings": { "watchRepositories": repositories, "watchNotifications": true },
-        }),
-        None,
-    )
-    .await
-    .unwrap();
-    let connection: connections::Connection = serde_json::from_value(saved).unwrap();
-    common::listen(&f.s.store, &connection.id, "pushed").await;
-    let package = registry::active(&f.s, "github").await.unwrap();
-    let worker = std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn"));
-    let mut session =
-        f.s.plugins
-            .host
-            .start(&worker, &package.manifest, &package.source)
-            .await
-            .unwrap();
-    for _ in 0..2 {
-        // A restart cancels and replaces the one timer, whatever the number watched.
-        cairn_installation::plugins::runtime::begin(&f.s, &connection, &mut session)
-            .await
-            .unwrap();
-        assert_eq!(common::plugin_timers(&f.s.store).await.unwrap().len(), 1);
-    }
-    let busy = "repos/octo/r1/events?per_page=30";
-    let star = |id: u64| {
-        event(
-            &id.to_string(),
-            "WatchEvent",
-            json!({ "action": "started" }),
-        )
-    };
-    f.github.respond(busy, &json!([star(100)]));
-    tick(&f, &connection, &mut session).await;
-    // Nobody listens to stars, yet each one is an emit the host counts.
-    for page in 0..3u64 {
-        let ids = (0..30)
-            .map(|n| star(400 - page * 30 - n))
-            .collect::<Vec<_>>();
-        let path = if page == 0 {
-            busy.to_owned()
-        } else {
-            format!("{busy}&page={}", page + 1)
-        };
-        f.github.respond(&path, &json!(ids));
-    }
-    // Repositories' first polls spread over a minute: tick until the first is polled
-    // again and has delivered its backlog.
-    let mut state = Value::Null;
-    for _ in 0..60 {
-        tick(&f, &connection, &mut session).await;
-        let instance = connection.id.clone();
-        state =
-            f.s.store
-                .read(move |db| db.plugin_storage(&instance, "repository:octo/r1"))
-                .await
-                .unwrap()
-                .unwrap();
-        if state["lastEvent"] == "400" {
-            break;
-        }
-    }
-    assert_eq!(state["lastEvent"], "400", "{state}");
-    session.stop().await;
-}
-
-/// Releases the instance's due timers into its worker once.
 async fn tick(
     f: &Fixture,
     connection: &connections::Connection,
@@ -801,51 +704,24 @@ async fn tick(
 }
 
 #[tokio::test]
-async fn watched_repositories_and_notifications_become_hooks_with_conditional_polling() {
-    let f = fixture().await;
-    // A name longer than a form option allows is not offered rather than breaking the form.
-    f.github.state(&json!({ "repos": [
-        { "full_name": "octo/app", "private": true },
-        { "full_name": "octo/site", "private": false },
-        { "full_name": format!("octo/{}", "x".repeat(100)), "private": false },
-    ] }));
-    let form = common::plugin_form(
-        &f.s,
-        "github",
-        &json!({ "token": "gho_watch", "settings": { "watchRepositories": ["octo/old"] } }),
-    )
-    .await
-    .unwrap();
-    let offered = form["options"]["watchRepositories"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|option| text(option, "value").to_owned())
-        .collect::<Vec<_>>();
-    assert_eq!(offered, ["octo/app", "octo/site", "octo/old"]);
+async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook_contracts() {
+    use cairn_protocol::provider_webhooks::{Provider, Source};
+    use sha2::{Digest, Sha256};
 
-    f.github.respond(
-        EVENTS,
-        &json!([event(
-            "100",
-            "PushEvent",
-            json!({ "ref": "refs/heads/main" })
-        )]),
-    );
-    f.github.respond(
-        RUNS,
-        &json!({ "workflow_runs": [run_of(7, "success", json!([]))] }),
-    );
+    let f = fixture().await;
+    f.github
+        .respond("repos/octo/app", &json!({"full_name":"octo/app"}));
     f.github.respond(
         NOTIFICATIONS,
         &json!([notification_of("n1", "2026-11-28T09:00:00Z")]),
     );
+    f.github.respond("user/repos?per_page=100&sort=pushed&direction=desc&affiliation=owner,collaborator,organization_member", &json!([{"full_name":"octo/app"}]));
     let saved = common::save_plugin(
         &f.s,
         "github",
         &json!({
-            "name": "Watch", "enabled": true, "token": "gho_watch",
-            "settings": { "watchRepositories": ["octo/app"], "watchNotifications": true },
+            "name":"Rules", "enabled":true, "token":"gho_watch",
+            "settings":{"watchRepositories":["octo/app"],"watchNotifications":true},
         }),
         None,
     )
@@ -854,7 +730,6 @@ async fn watched_repositories_and_notifications_become_hooks_with_conditional_po
     let connection: connections::Connection = serde_json::from_value(saved).unwrap();
     for hook in [
         "pushed",
-        "pull-request-opened",
         "pull-request-closed",
         "issue-commented",
         "workflow-run-completed",
@@ -870,113 +745,55 @@ async fn watched_repositories_and_notifications_become_hooks_with_conditional_po
             .start(&worker, &package.manifest, &package.source)
             .await
             .unwrap();
-    cairn_installation::plugins::runtime::begin(&f.s, &connection, &mut session)
-        .await
-        .unwrap();
-    assert_eq!(common::plugin_timers(&f.s.store).await.unwrap().len(), 1);
-
-    // The first answers only mark where to start.
+    for _ in 0..2 {
+        cairn_installation::plugins::runtime::begin(&f.s, &connection, &mut session)
+            .await
+            .unwrap();
+        assert_eq!(common::plugin_timers(&f.s.store).await.unwrap().len(), 1);
+    }
     tick(&f, &connection, &mut session).await;
     assert!(
         common::queued_hooks(&f.s.store, &connection.id)
             .await
             .is_empty()
     );
-    // Unchanged answers are asked with their validators and cost nothing.
-    tick(&f, &connection, &mut session).await;
-    let polls = f
-        .github
-        .calls()
-        .into_iter()
-        .filter(|call| [EVENTS, RUNS, NOTIFICATIONS].contains(&text(call, "path")))
-        .collect::<Vec<_>>();
-    assert_eq!(polls.len(), 6, "{polls:?}");
-    assert!(
-        polls[3..]
-            .iter()
-            .all(|call| call["ifNoneMatch"].is_string() || call["ifModifiedSince"].is_string())
-    );
-    assert!(polls.iter().all(|call| call["token"] == "gho_watch"));
-    assert!(
-        common::queued_hooks(&f.s.store, &connection.id)
-            .await
-            .is_empty()
-    );
 
-    f.github.respond(EVENTS, &json!([
-        event("104", "WatchEvent", json!({ "action": "started" })),
-        event("103", "IssueCommentEvent", json!({
-            "action": "created",
-            "issue": { "number": 12, "title": "Add rules", "pull_request": {} },
-            "comment": { "body": "Looks good", "html_url": "https://github.com/octo/app/pull/12#issuecomment-1" },
-        })),
-        event("102", "PullRequestEvent", json!({
-            "action": "opened", "number": 12,
-            "pull_request": { "number": 12, "title": "Add rules", "user": { "login": "ada" },
-                "base": { "ref": "main" }, "head": { "ref": "feature" }, "draft": false, "body": "x".repeat(5000) },
-        })),
-        event("101", "PushEvent", json!({
-            "ref": "refs/heads/main", "before": "b".repeat(40), "head": "c".repeat(40), "size": 1,
-            "commits": [{ "sha": "c".repeat(40), "message": "Fix", "author": { "name": "Ada" } }],
-        })),
-        event("100", "PushEvent", json!({ "ref": "refs/heads/main" })),
-    ]));
-    f.github.respond(
-        RUNS,
-        &json!({ "workflow_runs": [
-        run_of(8, "failure", json!([{ "number": 12 }])),
-        run_of(7, "success", json!([])),
-    ] }),
-    );
+    let events = [
+        (
+            "push",
+            json!({"ref":"refs/heads/main","after":"a".repeat(40),"commits":[{"id":"a".repeat(40),"message":"Added rules"}]}),
+        ),
+        (
+            "pull_request",
+            json!({"action":"closed","number":12,"pull_request":{"number":12,"title":"Add rules","merged":true}}),
+        ),
+        (
+            "issue_comment",
+            json!({"action":"created","issue":{"number":12,"pull_request":{}},"comment":{"body":"Looks good","created_at":"2026-11-28T10:01:00Z"}}),
+        ),
+        (
+            "workflow_run",
+            json!({"action":"completed","workflow_run":{"id":8,"run_attempt":1,"status":"completed","conclusion":"failure","head_sha":"a".repeat(40),"pull_requests":[{"number":12}]}}),
+        ),
+    ];
+    for (index, (name, mut payload)) in events.into_iter().enumerate() {
+        payload["sender"] = json!({"login":"ada"});
+        let event = json!({"id":format!("github:delivery-{index}"),"name":name,"repository":"octo/app","payload":payload});
+        common::provider_event(&f.s.store, &connection, "provider-webhook", event.clone()).await;
+        common::provider_event(&f.s.store, &connection, "provider-webhook", event).await;
+    }
+    common::provider_event(&f.s.store, &connection, "provider-webhook", json!({
+        "id":"unwatched", "name":"push", "repository":"octo/other", "payload":{"ref":"refs/heads/main"}
+    })).await;
     f.github.respond(
         NOTIFICATIONS,
         &json!([
+            notification_of("n3", "2026-11-28T10:10:00Z"),
             notification_of("n2", "2026-11-28T10:10:00Z"),
             notification_of("n1", "2026-11-28T09:00:00Z"),
         ]),
     );
-    // While Cairn's queue is full nothing is delivered and no poller moves on: the same
-    // events, runs and notifications are read again once there is room.
-    let (instance, revision, digest) = (
-        connection.id.clone(),
-        connection.revision.clone(),
-        package.digest.clone(),
-    );
-    f.s.store
-        .transaction(move |db| {
-            for index in 0..50 {
-                db.0.execute(
-                    "INSERT INTO plugin_hook_events VALUES(?1,?2,?3,?4,?5,'pushed','{}',?6)",
-                    rusqlite::params![
-                        format!("filler-{index}"),
-                        instance,
-                        revision,
-                        digest,
-                        format!("filler-{index}"),
-                        cairn_installation::config::now()
-                    ],
-                )?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
     tick(&f, &connection, &mut session).await;
-    assert_eq!(
-        common::queued_hooks(&f.s.store, &connection.id).await.len(),
-        50
-    );
-    let instance = connection.id.clone();
-    f.s.store
-        .transaction(move |db| {
-            db.0.execute(
-                "DELETE FROM plugin_hook_events WHERE instance_id=?1",
-                [&instance],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
     tick(&f, &connection, &mut session).await;
     let queued = common::queued_hooks(&f.s.store, &connection.id).await;
     let hook = |id: &str| {
@@ -984,230 +801,107 @@ async fn watched_repositories_and_notifications_become_hooks_with_conditional_po
             .iter()
             .find(|event| event["id"] == id)
             .unwrap_or_else(|| panic!("{id} in {queued:?}"))
-            .clone()
     };
-    assert_eq!(queued.len(), 5, "{queued:?}");
-    let pushed = hook("event:101");
-    assert_eq!(pushed["name"], "pushed");
-    assert_eq!(pushed["payload"]["branch"], "main");
-    assert_eq!(pushed["payload"]["repository"], "octo/app");
-    assert_eq!(pushed["payload"]["commits"][0]["message"], "Fix");
-    let opened = hook("event:102");
-    assert_eq!(opened["name"], "pull-request-opened");
-    assert_eq!(opened["payload"]["number"], 12);
-    assert_eq!(opened["payload"]["authorLogin"], "ada");
-    assert_eq!(opened["payload"]["body"].as_str().unwrap().len(), 4000);
-    let commented = hook("event:103");
-    assert_eq!(commented["payload"]["isPullRequest"], true);
-    assert_eq!(commented["payload"]["body"], "Looks good");
-    let run = hook("run:8:1");
-    assert_eq!(run["payload"]["conclusion"], "failure");
-    assert_eq!(run["payload"]["pullRequests"], json!([12]));
-    let notified = hook("notification:n2:2026-11-28T10:10:00Z");
-    assert_eq!(notified["payload"]["reason"], "review_requested");
+    assert_eq!(queued.len(), 6, "queued hooks: {queued:?}");
     assert_eq!(
-        notified["payload"]["url"],
-        "https://github.com/octo/app/pull/12"
+        hook("github:delivery-0")["payload"]["commits"][0]["sha"],
+        "a".repeat(40)
     );
-    assert_eq!(notified["payload"]["number"], 12);
-    // Nobody listens to stars: nothing was recorded for them.
-    assert!(queued.iter().all(|event| event["name"] != "starred"));
-
-    // A restarted worker replaces its timers instead of adding to them.
-    cairn_installation::plugins::runtime::begin(&f.s, &connection, &mut session)
-        .await
-        .unwrap();
-    assert_eq!(common::plugin_timers(&f.s.store).await.unwrap().len(), 1);
-    tick(&f, &connection, &mut session).await;
+    assert_eq!(hook("github:delivery-1")["payload"]["merged"], true);
+    assert_eq!(hook("github:delivery-2")["payload"]["isPullRequest"], true);
     assert_eq!(
-        common::queued_hooks(&f.s.store, &connection.id).await.len(),
-        5
+        hook("github:delivery-2")["payload"]["createdAt"],
+        "2026-11-28T10:01:00Z"
     );
-
-    // A burst bigger than a page since the last poll is read on the next pages.
-    let push = |id: u64| {
-        event(
-            &id.to_string(),
-            "PushEvent",
-            json!({ "ref": "refs/heads/main", "head": format!("{id:040}") }),
+    assert_eq!(hook("run:8:1")["payload"]["pullRequests"], json!([12]));
+    for id in ["n2", "n3"] {
+        let notification = hook(&format!("notification:{id}:2026-11-28T10:10:00Z"));
+        assert_eq!(notification["payload"]["reason"], "review_requested");
+        assert_eq!(
+            notification["payload"]["url"],
+            "https://github.com/octo/app/pull/12"
+        );
+    }
+    assert!(f.github.calls().iter().all(|call| {
+        let path = text(call, "path");
+        !path.contains("/events") && !path.contains("/actions/runs")
+    }));
+    // A queued delivery survives a rename, while removing the repository revokes it.
+    let secret = "fixture-signing-secret";
+    f.s.vault
+        .set(
+            &format!("github-webhook-secret:{}", connection.id),
+            &json!({"octo/app":secret}),
         )
-    };
-    f.github.respond(
-        EVENTS,
-        &json!((106..136).rev().map(push).collect::<Vec<_>>()),
-    );
-    f.github.respond(
-        &format!("{EVENTS}&page=2"),
-        &json!([push(105), event("104", "WatchEvent", json!({}))]),
-    );
-    tick(&f, &connection, &mut session).await;
-    let queued = common::queued_hooks(&f.s.store, &connection.id).await;
-    for id in 105..136 {
-        assert!(
-            queued
-                .iter()
-                .any(|event| event["id"] == format!("event:{id}")),
-            "event:{id} in {queued:?}"
-        );
-    }
-    assert!(
-        !f.github
-            .calls()
-            .iter()
-            .any(|call| text(call, "path") == format!("{EVENTS}&page=3")),
-        "an older event ends the reading"
-    );
-
-    // A repository no longer watched forgets where it was: watched again, it starts from
-    // then instead of replaying what happened meanwhile.
-    let mut unwatched = connection.clone();
-    unwatched.settings["watchRepositories"] = json!([]);
-    unwatched.settings["watchNotifications"] = json!(false);
-    cairn_installation::plugins::runtime::begin(&f.s, &unwatched, &mut session)
         .await
         .unwrap();
-    assert!(common::plugin_timers(&f.s.store).await.unwrap().is_empty());
-    f.github
-        .respond(EVENTS, &json!([push(140), push(139), push(138)]));
-    f.github.respond(
-        RUNS,
-        &json!({ "workflow_runs": [run_of(9, "success", json!([])), run_of(8, "failure", json!([{ "number": 12 }]))] }),
-    );
-    f.github.respond(
-        NOTIFICATIONS,
-        &json!([notification_of("n3", "2026-11-28T11:00:00Z")]),
-    );
-    let before = common::queued_hooks(&f.s.store, &connection.id).await.len();
-    cairn_installation::plugins::runtime::begin(&f.s, &connection, &mut session)
+    let digest = Sha256::digest(format!("github-webhook:{}:octo/app", connection.id));
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    let source = Source {
+        source_id: uuid::Builder::from_custom_bytes(bytes)
+            .into_uuid()
+            .to_string(),
+        connection_id: connection.id.clone(),
+        provider: Provider::Github {
+            secret: secret.into(),
+            repository: "octo/app".into(),
+        },
+    };
+    let fingerprint = hex::encode(Sha256::digest(serde_json::to_string(&source).unwrap()));
+    let incoming = |id| {
+        json!({"id":id,"name":"push","repository":"octo/app","payload":{"ref":"refs/heads/main","sender":{"login":"ada"}},
+        "sourceId":source.source_id,"configurationDigest":fingerprint})
+    };
+    common::provider_event(
+        &f.s.store,
+        &connection,
+        "provider-webhook",
+        incoming("rename"),
+    )
+    .await;
+    let mut renamed = connection.clone();
+    renamed.name = "New name".into();
+    renamed.revision = uuid::Uuid::new_v4().to_string();
+    let saved = renamed.clone();
+    f.s.store
+        .transaction(move |db| db.save_plugin_instance(&saved))
         .await
         .unwrap();
-    tick(&f, &connection, &mut session).await;
-    assert_eq!(
-        common::queued_hooks(&f.s.store, &connection.id).await.len(),
-        before,
-        "nothing from while it was not watched"
-    );
-
-    // A notification updated in the same second as the last one delivered is still new.
-    f.github.respond(
-        NOTIFICATIONS,
-        &json!([notification_of("n4", "2026-11-28T12:00:00Z")]),
-    );
-    tick(&f, &connection, &mut session).await;
-    f.github.respond(
-        NOTIFICATIONS,
-        &json!([
-            notification_of("n5", "2026-11-28T12:00:00Z"),
-            notification_of("n4", "2026-11-28T12:00:00Z"),
-        ]),
-    );
-    tick(&f, &connection, &mut session).await;
-    let queued = common::queued_hooks(&f.s.store, &connection.id).await;
-    for id in ["n4", "n5"] {
-        assert!(
-            queued
-                .iter()
-                .any(|event| event["id"] == format!("notification:{id}:2026-11-28T12:00:00Z")),
-            "{id} in {queued:?}"
-        );
-    }
-
-    // The Events API trims a closed pull request: whether it merged is asked of GitHub.
-    f.github.respond(
-        "repos/octo/app/pulls/12",
-        &json!({ "number": 12, "merged": true }),
-    );
-    f.github.respond(EVENTS, &json!([
-        event("141", "PullRequestEvent", json!({
-            "action": "closed", "number": 12,
-            "pull_request": { "number": 12, "title": "Add rules", "user": { "login": "ada" },
-                "base": { "ref": "main" }, "head": { "ref": "feature" } },
-        })),
-        push(140), push(139), push(138),
-    ]));
-    tick(&f, &connection, &mut session).await;
-    let queued = common::queued_hooks(&f.s.store, &connection.id).await;
-    let closed = queued
-        .iter()
-        .find(|event| event["id"] == "event:141")
-        .unwrap_or_else(|| panic!("event:141 in {queued:?}"));
-    assert_eq!(closed["name"], "pull-request-closed");
-    assert_eq!(closed["payload"]["merged"], true);
-
-    // A run still going when newer ones push it off the page is asked for until it ends.
-    let mut going = run_of(60, "success", json!([]));
-    going["status"] = "in_progress".into();
-    going["conclusion"] = Value::Null;
-    f.github.respond(
-        RUNS,
-        &json!({ "workflow_runs": [going, run_of(9, "success", json!([]))] }),
-    );
-    tick(&f, &connection, &mut session).await;
-    f.github.respond(
-        RUNS,
-        &json!({ "workflow_runs": [run_of(61, "success", json!([])), run_of(9, "success", json!([]))] }),
-    );
-    f.github.respond(
-        "repos/octo/app/actions/runs/60",
-        &run_of(60, "failure", json!([])),
-    );
-    tick(&f, &connection, &mut session).await;
-    let queued = common::queued_hooks(&f.s.store, &connection.id).await;
-    let late = queued
-        .iter()
-        .find(|event| event["id"] == "run:60:1")
-        .unwrap_or_else(|| panic!("run:60:1 in {queued:?}"));
-    assert_eq!(late["payload"]["conclusion"], "failure");
-    assert!(queued.iter().any(|event| event["id"] == "run:61:1"));
-
-    // Runs waiting days for an approval take turns with the others: one ending behind
-    // them is still asked for.
-    let going = |id: u64| {
-        let mut run = run_of(id, "success", json!([]));
-        run["status"] = "waiting".into();
-        run["conclusion"] = Value::Null;
-        run
-    };
-    f.github.respond(
-        RUNS,
-        &json!({ "workflow_runs": (70..77).rev().map(going).collect::<Vec<_>>() }),
-    );
-    tick(&f, &connection, &mut session).await;
-    f.github.respond(
-        RUNS,
-        &json!({ "workflow_runs": [run_of(77, "success", json!([]))] }),
-    );
-    for id in 70..76 {
-        f.github
-            .respond(&format!("repos/octo/app/actions/runs/{id}"), &going(id));
-    }
-    f.github.respond(
-        "repos/octo/app/actions/runs/76",
-        &run_of(76, "failure", json!([])),
-    );
-    tick(&f, &connection, &mut session).await;
-    tick(&f, &connection, &mut session).await;
-    let queued = common::queued_hooks(&f.s.store, &connection.id).await;
+    cairn_installation::plugins::runtime::begin(&f.s, &renamed, &mut session)
+        .await
+        .unwrap();
+    tick(&f, &renamed, &mut session).await;
     assert!(
-        queued.iter().any(|event| event["id"] == "run:76:1"),
-        "run:76:1 in {queued:?}"
-    );
-
-    // Close to the token's rate limit, watching waits for its reset: agents share it.
-    f.github.state(&json!({ "rateLimitRemaining": 10 }));
-    f.github.respond(EVENTS, &json!([push(142), push(141)]));
-    tick(&f, &connection, &mut session).await;
-    let instance = connection.id.clone();
-    let schedule =
-        f.s.store
-            .read(move |db| db.plugin_storage(&instance, "schedule"))
+        common::queued_hooks(&f.s.store, &connection.id)
             .await
-            .unwrap()
-            .unwrap();
-    let later = cairn_installation::config::now() / 1000 + 1500;
+            .iter()
+            .any(|hook| hook["id"] == "rename")
+    );
+    common::provider_event(
+        &f.s.store,
+        &renamed,
+        "provider-webhook",
+        incoming("removed"),
+    )
+    .await;
+    let mut removed = renamed.clone();
+    removed.settings["watchRepositories"] = json!([]);
+    removed.revision = uuid::Uuid::new_v4().to_string();
+    let saved = removed.clone();
+    f.s.store
+        .transaction(move |db| db.save_plugin_instance(&saved))
+        .await
+        .unwrap();
+    cairn_installation::plugins::runtime::begin(&f.s, &removed, &mut session)
+        .await
+        .unwrap();
+    tick(&f, &removed, &mut session).await;
     assert!(
-        schedule["due"]["events:octo/app"].as_f64().unwrap() > later as f64,
-        "{schedule}"
+        !common::queued_hooks(&f.s.store, &connection.id)
+            .await
+            .iter()
+            .any(|hook| hook["id"] == "removed")
     );
     session.stop().await;
 

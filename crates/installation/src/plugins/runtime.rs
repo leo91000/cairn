@@ -51,6 +51,9 @@ pub async fn maintain(s: Arc<Service>) {
             _ = timer.tick() => false,
         };
         // Packages change with approvals and uninstalls, which notify.
+        if changed {
+            s.plugins.provider_sources_changed.notify_one();
+        }
         if changed || !patterns_loaded {
             patterns_loaded = load_secret_patterns(&s).await;
         }
@@ -227,9 +230,16 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
     release_timers(s, connection).await?;
     let events = s.store.plugin_events(&connection.id, now()).await?;
     for mut event in events {
+        let provider_event = matches!(event.name.as_str(), "provider-ready" | "provider-webhook");
         if event.revision != connection.revision {
-            remove_event(s, &event.id).await?;
-            continue;
+            if !provider_event
+                || !super::provider_webhooks::still_configured(s, connection, &event.payload)
+                    .await?
+            {
+                remove_event(s, &event.id).await?;
+                continue;
+            }
+            event.revision.clone_from(&connection.revision);
         }
         let name = event.name.clone();
         let result = dispatch(
@@ -244,12 +254,20 @@ pub async fn pump(s: &Service, connection: &Connection, session: &mut Session) -
         match result {
             Ok(_) => remove_event(s, &event.id).await?,
             Err(_) => {
-                if event.attempts + 1 >= ATTEMPTS {
+                let webhook = provider_event;
+                if (webhook && now() - event.created_at > 86_400_000)
+                    || (!webhook && event.attempts + 1 >= ATTEMPTS)
+                {
                     remove_event(s, &event.id).await?;
                     audit_failure(s, connection, &name).await?;
                 } else {
-                    event.attempts += 1;
-                    event.next_attempt_at = now() + 5000 * i64::from(event.attempts);
+                    event.attempts = (event.attempts + 1).min(ATTEMPTS - 1);
+                    let delay = if webhook {
+                        5_000 * (1 << event.attempts)
+                    } else {
+                        5_000 * i64::from(event.attempts)
+                    };
+                    event.next_attempt_at = now() + delay;
                     s.store
                         .transaction(move |db| db.save_plugin_event(&event))
                         .await?;

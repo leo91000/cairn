@@ -30,8 +30,19 @@ return {
         return { ok = true, message = "Connected as " .. value.emailAddress }
     end,
     view = function(input)
+        local watch = cairn.storage.get("watch") or {}
+        local history = cairn.storage.get("history") or {}
+        local settings = input.instance.settings
+        local status = if input.instance.enabled == false or settings.watchMail ~= true then "Paused"
+            elseif type(watch.errorTopic) == "string" and watch.errorTopic == settings.pushTopic then "Gmail watch renewal failed. Check the topic and OAuth access."
+            elseif watch.topic ~= settings.pushTopic then "Awaiting webhook setup"
+            elseif type(watch.expiresAt) ~= "number" then "Awaiting webhook setup"
+            elseif watch.expiresAt <= os.time() * 1000 then "Watch expired. Waiting for renewal."
+            else "Watch active · expires " .. os.date("!%Y-%m-%d %H:%M UTC", watch.expiresAt / 1000)
         return { { type = "facts", items = {
             { label = "Mailbox", value = input.instance.settings.email or "Reconnect to verify" },
+            { label = "Gmail push watch", value = status },
+            { label = "History", value = if history.historyGap then "Google expired an earlier cursor. Changes in that gap could not be recovered." else "No expired cursor recorded" },
             { label = "Sending", value = if input.instance.settings.allowSend then "Allowed" else "Disabled" },
             { label = "Permanent deletion", value = if input.instance.settings.allowDelete then "Allowed" else "Disabled" },
         } } }

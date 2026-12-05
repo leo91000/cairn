@@ -906,6 +906,17 @@ where
         &settings,
         credential_changed,
     )?;
+    if plugin_id == "gmail"
+        && settings["watchMail"] == true
+        && let Some(previous) = &previous_settings
+        && ["pushTopic", "pushSubscription", "pushServiceAccount"]
+            .into_iter()
+            .any(|key| settings[key] != previous[key])
+    {
+        return Err(Error::forbidden(
+            "Only the owner can change the active Gmail Pub/Sub configuration.",
+        ));
+    }
     if let Some(flow) = flow {
         super::oauth::flow_credential(s, plugin_id, flow, existing, &settings, false).await?;
     }
@@ -1265,6 +1276,7 @@ where
             )?;
             db.delete(&format!("mcp-secret:{}", credential_key(&connection_id)))?;
             db.delete(&format!("mcp-secret:{}", secrets_key(&connection_id)))?;
+            super::provider_webhooks::remove(db, &connection_id)?;
             db.audit("plugin.connection.deleted", &json!({ "id": connection_id }))
         })
         .await?;

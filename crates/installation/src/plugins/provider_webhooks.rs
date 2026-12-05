@@ -1,0 +1,452 @@
+//! The claimed installation registers bundled webhook sources with Beacon. A delivery
+//! crosses the authenticated maintenance tunnel and enters the normal plugin queue.
+use super::{connections::Connection, work};
+use crate::{
+    auth::InstallationRole,
+    config::now,
+    error::{Error, Result},
+    http::Input,
+    service::Service,
+};
+use cairn_protocol::provider_webhooks::{Delivery, Event, Provider, Source};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+
+const RECEIPT_MS: i64 = 3 * 86_400_000;
+
+fn secret_key(id: &str) -> String {
+    format!("github-webhook-secret:{id}")
+}
+
+pub(super) fn remove(db: &crate::store::Db<'_>, connection: &str) -> Result<()> {
+    db.delete(&state_key(connection))?;
+    db.delete(&state_key(connection))?;
+    db.delete(&format!("mcp-secret:{}", secret_key(connection)))
+}
+
+fn state_key(id: &str) -> String {
+    format!("provider-webhook-state:{id}")
+}
+
+fn sha(value: &str) -> String {
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
+fn fingerprint(source: &Source) -> Result<String> {
+    Ok(sha(&serde_json::to_string(source)?))
+}
+
+fn setting<'a>(connection: &'a Connection, key: &str) -> &'a str {
+    connection.settings[key].as_str().unwrap_or("")
+}
+
+fn repositories(connection: &Connection) -> Vec<String> {
+    let mut repositories = connection.settings["watchRepositories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .take(40)
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>();
+    repositories.sort_unstable();
+    repositories.dedup();
+    repositories
+}
+
+fn github_source_id(connection: &str, repository: &str) -> String {
+    let mut bytes = [0; 16];
+    let digest = Sha256::digest(format!("github-webhook:{connection}:{repository}"));
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+async fn sources(s: &Service, connection: &Connection) -> Result<Vec<Source>> {
+    if !connection.enabled {
+        return Ok(Vec::new());
+    }
+    let rows = match connection.plugin_id.as_str() {
+        "github" => {
+            let saved = s
+                .vault
+                .get(&secret_key(&connection.id))
+                .await?
+                .unwrap_or_default();
+            repositories(connection)
+                .into_iter()
+                .filter_map(|repository| {
+                    let secret = saved[&repository].as_str()?.to_owned();
+                    Some(Source {
+                        source_id: github_source_id(&connection.id, &repository),
+                        connection_id: connection.id.clone(),
+                        provider: Provider::Github { secret, repository },
+                    })
+                })
+                .collect()
+        }
+        "gmail" if connection.settings["watchMail"] == true => {
+            let mailbox = setting(connection, "email").to_ascii_lowercase();
+            let subscription = setting(connection, "pushSubscription");
+            let topic = setting(connection, "pushTopic");
+            let service_account = setting(connection, "pushServiceAccount").to_ascii_lowercase();
+            if mailbox.is_empty()
+                || topic.is_empty()
+                || subscription.is_empty()
+                || service_account.is_empty()
+            {
+                return Ok(Vec::new());
+            }
+            vec![Source {
+                source_id: connection.id.clone(),
+                connection_id: connection.id.clone(),
+                provider: Provider::Gmail {
+                    mailbox,
+                    topic: topic.into(),
+                    subscription: subscription.into(),
+                    service_account,
+                },
+            }]
+        }
+        _ => Vec::new(),
+    };
+    Ok(rows)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SourceStatus {
+    verified_scopes: Vec<String>,
+    invalid: bool,
+}
+
+/// Start once and reconcile when configuration or the authenticated tunnel changes.
+/// Beacon delivers notifications between synchronizations. Retry failed syncs only.
+pub(crate) async fn maintain(s: Arc<Service>) {
+    let mut retry = Duration::from_secs(5);
+    loop {
+        let reconnect = s
+            .plugins
+            .provider_reconnected
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        let result = tokio::select! {
+            () = s.shutdown.cancelled() => return,
+            result = synchronize(&s, reconnect) => result,
+        };
+        let delay = match result {
+            Ok(()) => {
+                retry = Duration::from_secs(5);
+                None
+            }
+            Err(_) => {
+                if reconnect {
+                    s.plugins
+                        .provider_reconnected
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                let delay = retry;
+                retry = (retry * 2).min(Duration::from_secs(300));
+                Some(delay)
+            }
+        };
+        tokio::select! {
+            () = s.shutdown.cancelled() => return,
+            () = s.plugins.provider_sources_changed.notified() => {},
+            () = async { if let Some(delay) = delay { tokio::time::sleep(delay).await } else { std::future::pending().await } } => {},
+        }
+    }
+}
+
+struct Registration {
+    fingerprint: String,
+    verified: Vec<String>,
+    gmail: bool,
+    invalid: bool,
+}
+
+async fn synchronize(s: &Service, reconnect: bool) -> Result<()> {
+    let _guard = s.plugins.provider_synchronization.lock().await;
+    let mut selected = Vec::new();
+    let connections = s.store.plugin_instances().await?;
+    for connection in &connections {
+        selected.extend(sources(s, connection).await?);
+    }
+    let Some(statuses) = crate::relay::synchronize_provider_webhooks(s, &selected).await? else {
+        return Ok(());
+    };
+    let mut synced = BTreeMap::<String, BTreeMap<String, Registration>>::new();
+    for source in selected {
+        let fingerprint = fingerprint(&source)?;
+        let registration = statuses.get(&source.source_id);
+        synced.entry(source.connection_id).or_default().insert(
+            source.source_id,
+            Registration {
+                fingerprint,
+                verified: registration
+                    .map(|status| status.verified_scopes.clone())
+                    .unwrap_or_default(),
+                gmail: matches!(source.provider, Provider::Gmail { .. }),
+                invalid: registration.is_none_or(|status| status.invalid),
+            },
+        );
+    }
+    s.store
+        .transaction(move |db| {
+            for connection in connections {
+                let key = state_key(&connection.id);
+                let Some(statuses) = synced.get(&connection.id) else {
+                    db.delete(&key)?;
+                    continue;
+                };
+                let old = db.kv(&key)?.unwrap_or_default();
+                let mut rows = serde_json::Map::new();
+                for (id, registration) in statuses {
+                    let Registration {
+                        fingerprint,
+                        verified,
+                        gmail,
+                        invalid,
+                    } = registration;
+                    rows.insert(
+                        id.clone(),
+                        json!({"fingerprint":fingerprint,"verified":verified,"invalid":invalid}),
+                    );
+                    if *gmail
+                        && !*invalid
+                        && (reconnect
+                            || old[id]["fingerprint"] != fingerprint.as_str()
+                            || old[id]["invalid"] == true)
+                        && db
+                            .plugin_instance(&connection.id)?
+                            .is_some_and(|latest| latest.revision == connection.revision)
+                    {
+                        work::enqueue(
+                            db,
+                            &connection,
+                            "provider-ready",
+                            &json!({"sourceId":id,"configurationDigest":fingerprint}),
+                            None,
+                        )?;
+                    }
+                }
+                db.set(&key, &Value::Object(rows), None)?;
+            }
+            Ok(())
+        })
+        .await
+}
+
+/// The dashboard and its existing Web, Android and plugin-management transports share
+/// the same status. Only a browser owner can reveal the generated signing secret.
+pub(super) async fn dashboard(
+    s: &Service,
+    connection: &Connection,
+    owner_browser: bool,
+) -> Result<Option<Value>> {
+    if !matches!(connection.plugin_id.as_str(), "github" | "gmail") {
+        return Ok(None);
+    }
+    let Some((origin, installation)) = crate::relay::beacon_address(&s.config.data_dir).await?
+    else {
+        return Ok(Some(
+            json!({"type":"alert","tone":"warning","text":"Connect this installation to Beacon to receive webhooks for rules."}),
+        ));
+    };
+    let configured = sources(s, connection).await?;
+    let state = s
+        .store
+        .kv(&state_key(&connection.id))
+        .await?
+        .unwrap_or_default();
+    let matches_config = |source: &Source| {
+        fingerprint(source).is_ok_and(|id| state[&source.source_id]["fingerprint"] == id)
+    };
+    let verified = |source: &Source, scope: &str| {
+        matches_config(source)
+            && state[&source.source_id]["verified"]
+                .as_array()
+                .is_some_and(|values| values.iter().any(|value| *value == sha(scope)))
+    };
+    let mut children = Vec::new();
+    if connection.plugin_id == "github" {
+        children.push(json!({"type":"text","text":"Configure a JSON webhook for each repository. Only a repository admin can add it on GitHub."}));
+        children.push(json!({"type":"list","empty":"Select repositories for rules in the connection settings.","items":repositories(connection).into_iter().map(|name| {
+            let source_id = github_source_id(&connection.id, &name);
+            let active = configured.iter().find(|source| source.source_id == source_id).is_some_and(|source| verified(source, &name));
+            let (label, tone) = if active { ("Verified", "success") }
+                else if state[&source_id]["invalid"] == true { ("Invalid source configuration", "danger") }
+                else { ("Awaiting signed delivery", "warning") };
+            let actions = if owner_browser { json!([{"type":"button","action":"show-webhook-secret","label":"Webhook URL and secret","payload":{"repository":name}}]) } else { json!([]) };
+            json!({"title":name,"badge":{"label":label,"tone":tone},"actions":actions})
+        }).collect::<Vec<_>>()}));
+    } else {
+        let path = format!(
+            "{origin}/api/provider-webhooks/{installation}/{}/gmail",
+            connection.id
+        );
+        children.push(json!({"type":"facts","items":[{"label":"Webhook URL","value":path}]}));
+        let mailbox = setting(connection, "email").to_ascii_lowercase();
+        let message = if configured.iter().any(|source| verified(source, &mailbox)) {
+            "Push delivery verified."
+        } else if state[&connection.id]["invalid"] == true {
+            "Beacon rejected the Pub/Sub configuration. Check the subscription and service account."
+        } else if configured.iter().any(matches_config) {
+            "Awaiting authenticated Pub/Sub delivery."
+        } else {
+            "Enable Mail for rules and enter the topic, subscription and push service account in the connection settings."
+        };
+        children.push(json!({"type":"text","text":message}));
+        children.push(json!({"type":"text","text":"Use the webhook URL for both the push endpoint and the token audience. Set up Pub/Sub in the same Google Cloud project as the Gmail OAuth app."}));
+    }
+    children.push(
+        json!({"type":"button","action":"refresh-webhook-status","label":"Refresh webhook status"}),
+    );
+    Ok(Some(
+        json!({"type":"section","title":"Webhook for rules","children":children}),
+    ))
+}
+
+pub(super) async fn action(
+    s: &Service,
+    connection: &Connection,
+    action: &str,
+    payload: &Value,
+    owner_browser: bool,
+) -> Result<Option<Value>> {
+    match (connection.plugin_id.as_str(), action) {
+        ("github", "show-webhook-secret") if owner_browser => {
+            let repository = payload["repository"]
+                .as_str()
+                .filter(|name| repositories(connection).iter().any(|repo| repo == name))
+                .ok_or_else(|| Error::bad("Select a repository watched by this connection."))?;
+            let Some((origin, installation)) =
+                crate::relay::beacon_address(&s.config.data_dir).await?
+            else {
+                return Err(Error::unavailable(
+                    "Connect the installation to Beacon first.",
+                ));
+            };
+            let _guard = s.plugins.provider_synchronization.lock().await;
+            let key = secret_key(&connection.id);
+            let mut values = s.vault.get(&key).await?.unwrap_or_else(|| json!({}));
+            let secret = if let Some(value) = values[repository].as_str() {
+                value.to_owned()
+            } else {
+                let secret = crate::auth::token();
+                values[repository] = json!(secret);
+                let snapshot = connection.clone();
+                let vault = s.vault.clone();
+                s.store
+                    .transaction(move |db| {
+                        super::connections::authorize(db, &snapshot)?;
+                        vault.set_in(db, &key, &values)
+                    })
+                    .await?;
+                s.plugins.provider_sources_changed.notify_one();
+                secret
+            };
+            drop(_guard);
+            synchronize(s, false).await?;
+            let source = github_source_id(&connection.id, repository);
+            let url = format!("{origin}/api/provider-webhooks/{installation}/{source}/github");
+            Ok(Some(
+                json!({"notice":"Add this webhook in the repository’s settings.","view":[
+                    {"type":"facts","items":[{"label":"Webhook URL","value":url}]},
+                    {"type":"code","text":secret},{"type":"button","action":"refresh-webhook-status","label":"Back to webhook status"}
+                ]}),
+            ))
+        }
+        ("github", "show-webhook-secret") => Err(Error::forbidden(
+            "Reveal this signing secret in the owner’s Cairn app.",
+        )),
+        ("github" | "gmail", "refresh-webhook-status") => {
+            synchronize(s, false).await?;
+            Ok(Some(json!({"notice":"Webhook status refreshed."})))
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) async fn deliver(s: &Service, input: &Input) -> Result<Value> {
+    if !input.identity.as_ref().is_some_and(|identity| {
+        identity.role == InstallationRole::Owner
+            && identity.account_id.is_empty()
+            && identity.mcp_scopes.is_none()
+    }) {
+        return Err(Error::forbidden(
+            "Webhook deliveries require Beacon maintenance authority.",
+        ));
+    }
+    let delivery: Delivery = serde_json::from_value(input.body.clone())?;
+    let Some(connection) = s.store.plugin_instance(&delivery.connection_id).await? else {
+        return Ok(Value::Null);
+    };
+    let Some(source) = sources(s, &connection)
+        .await?
+        .into_iter()
+        .find(|source| source.source_id == delivery.source_id)
+    else {
+        return Ok(Value::Null);
+    };
+    if fingerprint(&source)? != delivery.configuration_digest {
+        return Ok(Value::Null);
+    }
+    let receipt = format!(
+        "provider-webhook-receipt:{}:{}",
+        delivery.source_id, delivery.id
+    );
+    let changed = s.store.transaction(move |db| {
+        if !db.plugin_instance(&connection.id)?.is_some_and(|latest| latest.revision == connection.revision) {
+            return Err(Error::unavailable("Webhook source changed during admission. Retry against the current configuration."));
+        }
+        if db.kv(&receipt)?.is_some() {
+            return Ok(false);
+        }
+        if db.provider_queue_full(&connection.id)? {
+            return Err(Error::unavailable("Plugin webhook queue is full."));
+        }
+        let notify = match (source.provider, delivery.event) {
+            (Provider::Gmail { .. }, Event::Gmail) => {
+                work::enqueue(db, &connection, "provider-webhook", &json!({"sourceId":delivery.source_id,"configurationDigest":delivery.configuration_digest}), None)?;
+                false
+            }
+            (Provider::Github { repository: authorized, .. }, Event::Github { name, repository, payload })
+                if authorized.eq_ignore_ascii_case(&repository) => {
+                let notify = super::conditions::github_webhook(db, &repository, &name, &payload)?;
+                if !matches!(name.as_str(), "status" | "check_run" | "check_suite") {
+                    let event = json!({"id":delivery.id,"name":name,"repository":repository,"payload":payload,"sourceId":delivery.source_id,"configurationDigest":delivery.configuration_digest});
+                    work::enqueue(db, &connection, "provider-webhook", &event, None)?;
+                }
+                notify
+            }
+            _ => return Err(Error::bad("Webhook source and delivery do not match.")),
+        };
+        db.set(&receipt, &json!(true), Some(now() + RECEIPT_MS))?;
+        Ok(notify)
+    }).await?;
+    if changed {
+        s.plugins.conditions_changed.notify_one();
+    }
+    Ok(Value::Null)
+}
+
+/// Connection revisions can change without altering a webhook's repository, mailbox
+/// or credentials. Retain admitted work across that change under the current source.
+pub(super) async fn still_configured(
+    s: &Service,
+    connection: &Connection,
+    payload: &Value,
+) -> Result<bool> {
+    let Some(source_id) = payload["sourceId"].as_str() else {
+        return Ok(false);
+    };
+    for source in sources(s, connection).await? {
+        if source.source_id == source_id {
+            return Ok(payload["configurationDigest"] == fingerprint(&source)?);
+        }
+    }
+    Ok(false)
+}

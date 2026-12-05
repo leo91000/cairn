@@ -27,7 +27,7 @@ fn fits(value: &Value, max: usize) -> bool {
 
 /// `{ view }`: the instance's panel, or `null` when the package declares none.
 pub async fn view(s: &Service, plugin_id: &str, connection_id: &str) -> Result<Value> {
-    view_managed(s, plugin_id, connection_id, None).await
+    view_managed(s, plugin_id, connection_id, None, true).await
 }
 
 pub(crate) async fn view_managed(
@@ -35,19 +35,25 @@ pub(crate) async fn view_managed(
     plugin_id: &str,
     connection_id: &str,
     management: Option<super::management::Authority>,
+    owner: bool,
 ) -> Result<Value> {
     let connection = connections::get(s, plugin_id, connection_id).await?;
     let package = registry::active(s, plugin_id).await?;
     if !package.manifest.instance_view {
         return Ok(json!({ "view": null }));
     }
+    let webhook =
+        super::provider_webhooks::dashboard(s, &connection, owner && management.is_none()).await?;
     let scope = Scope::Instance(Box::new(connection));
     let scope = match management {
         Some(authority) => Scope::Managed(Box::new(scope), authority),
         None => scope,
     };
     let payload = json!({ "instance": scope.instances()[0] });
-    let view = scope::invoke(s, &package, "view", payload, &scope).await?;
+    let mut view = scope::invoke(s, &package, "view", payload, &scope).await?;
+    if let (Some(nodes), Some(webhook)) = (view.as_array_mut(), webhook) {
+        nodes.push(webhook);
+    }
     validate_view(&view).map_err(Error::bad_gateway)?;
     Ok(json!({ "view": view }))
 }
@@ -60,7 +66,7 @@ pub async fn action(
     connection_id: &str,
     input: &cairn_contracts::PluginActionInput,
 ) -> Result<Value> {
-    action_managed(s, plugin_id, connection_id, input, None).await
+    action_managed(s, plugin_id, connection_id, input, None, true).await
 }
 
 pub(crate) async fn action_managed(
@@ -69,6 +75,7 @@ pub(crate) async fn action_managed(
     connection_id: &str,
     input: &cairn_contracts::PluginActionInput,
     management: Option<super::management::Authority>,
+    owner: bool,
 ) -> Result<Value> {
     let connection = connections::get(s, plugin_id, connection_id).await?;
     let package = registry::active(s, plugin_id).await?;
@@ -80,6 +87,23 @@ pub(crate) async fn action_managed(
     let values = serde_json::to_value(&input.values)?;
     if !fits(&payload, 4096) || !values.is_object() || !fits(&values, 16_384) {
         return Err(Error::bad("The action input is too large or invalid."));
+    }
+    if let Some(mut result) = super::provider_webhooks::action(
+        s,
+        &connection,
+        name,
+        &payload,
+        owner && management.is_none(),
+    )
+    .await?
+    {
+        if name == "refresh-webhook-status" {
+            let refreshed =
+                view_managed(s, plugin_id, connection_id, management.clone(), owner).await?;
+            result["view"] = refreshed["view"].clone();
+        }
+        validate_action_result(&result).map_err(Error::bad_gateway)?;
+        return Ok(result);
     }
     let scope = Scope::Instance(Box::new(connection));
     let scope = match management {

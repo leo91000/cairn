@@ -83,6 +83,46 @@ pub(crate) async fn task_author_policy(
         .map_err(|_| Error::unavailable("Task-author check unavailable."))
 }
 
+pub(crate) async fn synchronize_provider_webhooks(
+    service: &crate::service::Service,
+    sources: &[cairn_protocol::provider_webhooks::Source],
+) -> Result<
+    Option<std::collections::BTreeMap<String, crate::plugins::provider_webhooks::SourceStatus>>,
+> {
+    let Some(identity) = read_identity(&service.config.data_dir.join("installation-relay")).await?
+    else {
+        return Ok(None);
+    };
+    crate::validation::uuid(&identity.installation_id)?;
+    let beacon = origin(&identity.origin)?;
+    let response = service
+        .http
+        .put(
+            beacon
+                .join(&format!(
+                    "api/relay/{}/provider-webhooks",
+                    identity.installation_id
+                ))
+                .map_err(Error::internal)?,
+        )
+        .bearer_auth(&identity.token)
+        .json(sources)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .map_err(|_| Error::unavailable("Beacon webhook configuration unavailable."))?;
+    if sources.is_empty() && matches!(response.status().as_u16(), 404 | 503) {
+        return Ok(None);
+    }
+    response
+        .error_for_status()
+        .map_err(|_| Error::unavailable("Beacon webhook configuration unavailable."))?
+        .json()
+        .await
+        .map(Some)
+        .map_err(|_| Error::unavailable("Invalid Beacon webhook configuration response."))
+}
+
 /// Recheck the originating owner-issued public manage grant before a pending command publishes.
 pub(crate) async fn authorize_plugin_mcp(
     service: &crate::service::Service,
@@ -761,6 +801,12 @@ async fn connected(
             "Relay protocol mismatch. Update required: update Beacon and the installation.",
         ));
     }
+
+    service
+        .plugins
+        .provider_reconnected
+        .store(true, std::sync::atomic::Ordering::Release);
+    service.plugins.provider_sources_changed.notify_one();
 
     // Node channels end with this connection; Beacon closes their other side too.
     let mut node_channels = JoinSet::new();

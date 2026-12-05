@@ -21,6 +21,7 @@ mod notifications;
 mod oauth;
 mod passkeys;
 mod plugin_oauth;
+mod provider_webhooks;
 mod relay;
 mod sharing;
 pub mod stun;
@@ -411,6 +412,15 @@ pub async fn router_with_installation_hosts(
                 .route(
                     "/api/relay/device-claim/poll",
                     post(installations::poll_device),
+                )
+                .route(
+                    "/api/relay/{installation}/provider-webhooks",
+                    axum::routing::put(provider_webhooks::synchronize)
+                        .layer(axum::extract::DefaultBodyLimit::max(1_500_000)),
+                )
+                .route(
+                    "/api/provider-webhooks/{installation}/{connection}/{provider}",
+                    post(provider_webhooks::receive),
                 )
                 .route("/api/relay/{installation}/connect", get(relay::upgrade))
                 .route(
@@ -900,6 +910,13 @@ async fn consume_limit_on(
         ));
     }
 
+    Ok(())
+}
+
+/// Keep the webhook payload cleanup cadence separate from account maintenance.
+pub async fn cleanup_provider_webhooks(pool: &PgPool) -> Result<(), sqlx_core::error::Error> {
+    query("DELETE FROM provider_webhook_deliveries WHERE accepted_at <= now() - CASE WHEN payload IS NULL THEN interval '72 hours' ELSE interval '24 hours' END")
+        .execute(pool).await?;
     Ok(())
 }
 

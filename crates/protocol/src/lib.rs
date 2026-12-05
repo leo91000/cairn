@@ -4,6 +4,7 @@ pub mod data_channel;
 pub mod direct;
 pub mod mcp_oauth;
 pub mod nodes;
+pub mod provider_webhooks;
 pub mod slugs;
 
 use serde::{Deserialize, Serialize};

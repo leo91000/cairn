@@ -1,10 +1,9 @@
--- New mail, label changes and deletions as hooks for rules. Gmail pushes only through
--- an owner's Pub/Sub topic, which Cairn does not receive, so a durable timer reads the
--- mailbox history every minute. The first read only sets the starting point.
+-- Pub/Sub wakes a single durable mailbox history cursor. A daily watch renewal also reconciles missed notifications.
 local GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me"
 
 local INTERVAL = 60
 local BACKOFF = 900
+local DAY = 86400
 -- Seconds spent reading before the rest is left for the next timer.
 local READ_BUDGET = 15
 -- Seconds after which delivery stops within a page: a handler has 35, and one message
@@ -157,13 +156,13 @@ local function save(key: string, value: any)
 end
 
 -- The mailbox's current position, without anything before it.
-local function baseline(state: any): number
+local function baseline(state: any): number?
     local profile, status = get("/profile")
     if type(profile) ~= "table" or type(profile.historyId) ~= "string" then
         return if status == 401 or status == 403 then BACKOFF else INTERVAL
     end
     state.historyId = profile.historyId
-    return INTERVAL
+    return nil
 end
 
 -- False when Cairn's queue was full, or the handler's calls ran out (`budget.spent`): the
@@ -227,7 +226,7 @@ local function changes(record: any, budget: any): boolean
 end
 
 -- Reads the history after the saved position, a few pages at a time.
-local function read(state: any): number
+local function read(state: any): number?
     if not state.historyId then
         return baseline(state)
     end
@@ -248,6 +247,7 @@ local function read(state: any): number
         if status == 404 then
             -- Gmail keeps about a week of history: start again from now.
             state.historyId = nil
+            state.historyGap = true
             return baseline(state)
         elseif type(answer) ~= "table" then
             -- Records already handled are not read again.
@@ -276,7 +276,7 @@ local function read(state: any): number
             if type(answer.historyId) == "string" then
                 state.historyId = answer.historyId
             end
-            return INTERVAL
+            return nil
         end
         state.historyId = last or state.historyId
         save("history", state)
@@ -286,14 +286,75 @@ local function read(state: any): number
     return 1
 end
 
--- Replaces the pending timer. A refusal raises: the handler fails visibly and is
--- retried, rather than the chain stopping without a trace.
-local function schedule(delay: number)
-    local timer = load("timer")
+-- Renewal and history retries are independent: a burst of push messages cannot
+-- postpone renewal, and a quiet mailbox never schedules a normal history poll.
+local function cancel(name: string)
+    local timer = load("timer:" .. name)
     if type(timer.id) == "string" then
         pcall(cairn.timers.cancel, timer.id)
     end
-    save("timer", { id = cairn.timers.after(math.max(1, delay), "watch", { generation = generation }) })
+    pcall(cairn.storage.delete, "timer:" .. name)
+end
+
+local function schedule(name: string, delay: number)
+    local wait = math.max(1, delay)
+    local at = os.time() + wait
+    local timer = load("timer:" .. name)
+    if type(timer.at) == "number" and timer.at <= at then
+        return
+    end
+    cancel(name)
+    save("timer:" .. name, { id = cairn.timers.after(wait, name, { generation = generation }), at = at })
+end
+
+local function configured(): boolean
+    return settings.watchMail == true
+        and type(settings.pushTopic) == "string" and #settings.pushTopic > 0
+        and type(settings.pushSubscription) == "string" and #settings.pushSubscription > 0
+        and type(settings.pushServiceAccount) == "string" and #settings.pushServiceAccount > 0
+end
+
+local function renew()
+    -- Arm recovery before contacting Gmail. A failed request never overwrites the
+    -- existing history cursor or the last successful watch.
+    schedule("renew-watch", BACKOFF)
+    local response = cairn.http.request({ method = "POST", url = GMAIL .. "/watch", auth = true,
+        json = { topicName = settings.pushTopic } })
+    local answer = response.json
+    if response.status ~= 200 or type(answer) ~= "table" or type(answer.historyId) ~= "string" then
+        local watch = load("watch")
+        watch.errorTopic = settings.pushTopic
+        save("watch", watch)
+        return
+    end
+    local now = os.time()
+    local expiration = tonumber(answer.expiration)
+    if not expiration or expiration <= now * 1000 then
+        return
+    end
+    local state = load("history")
+    local initial = not state.historyId
+    if initial then
+        state.historyId = answer.historyId
+        save("history", state)
+    end
+    local delay = math.max(1, math.min(DAY, math.floor(expiration / 1000) - now - 60))
+    local watch = load("watch")
+    watch.generation, watch.topic, watch.mailbox = generation, settings.pushTopic, settings.email
+    watch.renewAt, watch.expiresAt, watch.errorTopic = now + delay, expiration, nil
+    save("watch", watch)
+    cancel("renew-watch")
+    schedule("renew-watch", delay)
+    if initial then
+        schedule("read-history", 1)
+    end
+end
+
+local function reconcileAt(delay: number)
+    local watch = load("watch")
+    watch.reconcileAt = os.time() + delay
+    save("watch", watch)
+    schedule("reconcile-history", delay)
 end
 
 return {
@@ -301,35 +362,79 @@ return {
         settings = event.settings or {}
         local previous = load("watch")
         generation = (tonumber(previous.generation) or 0) + 1
-        save("watch", { generation = generation })
-        if settings.watchMail == true then
-            schedule(1)
-        else
-            local timer = load("timer")
-            if type(timer.id) == "string" then
-                pcall(cairn.timers.cancel, timer.id)
-            end
-            -- Turned off, the mailbox forgets where it was: turned on again, it starts from
-            -- then rather than replaying the mail received meanwhile.
-            pcall(cairn.storage.delete, "history")
+        previous.generation = generation
+        save("watch", previous)
+        local legacy = load("timer")
+        if type(legacy.id) == "string" then
+            pcall(cairn.timers.cancel, legacy.id)
+            pcall(cairn.storage.delete, "timer")
         end
-        return nil
+        cancel("renew-watch")
+        cancel("read-history")
+        cancel("reconcile-history")
+        if previous.mailbox and previous.mailbox ~= settings.email then
+            pcall(cairn.storage.delete, "history")
+            previous = { generation = generation }
+            save("watch", previous)
+        end
+        if settings.watchMail ~= true then
+            pcall(cairn.storage.delete, "history")
+            save("watch", { generation = generation })
+        elseif configured() and previous.topic == settings.pushTopic and type(previous.renewAt) == "number" then
+            schedule("renew-watch", math.clamp(previous.renewAt - os.time(), 1, DAY))
+            reconcileAt(math.clamp((tonumber(previous.reconcileAt) or os.time() + DAY) - os.time(), 1, DAY))
+            schedule("read-history", 1)
+        end
+    end,
+
+    ready = function()
+        if not configured() then
+            return
+        end
+        local watch = load("watch")
+        local now = os.time()
+        reconcileAt(math.clamp((tonumber(watch.reconcileAt) or now + DAY) - now, 1, DAY))
+        if load("history").historyId then
+            schedule("read-history", 1)
+        end
+        if watch.topic ~= settings.pushTopic or type(watch.renewAt) ~= "number" or watch.renewAt <= now then
+            schedule("renew-watch", 1)
+        else
+            schedule("renew-watch", math.clamp(watch.renewAt - now, 1, DAY))
+        end
+    end,
+
+    webhook = function()
+        if configured() then
+            schedule("read-history", 1)
+        end
     end,
 
     timer = function(event: any)
         local payload = event.payload or {}
-        if event.name ~= "watch" or payload.generation ~= generation or settings.watchMail ~= true then
-            return nil
+        if payload.generation ~= generation or not configured() then
+            return
         end
+        local key = "timer:" .. (event.name or "")
+        if load(key).id ~= event.id then
+            return
+        end
+        pcall(cairn.storage.delete, key)
         spent = 0
-        -- The next read is set before this one, so an error in it never ends the chain.
-        schedule(INTERVAL)
-        local state = load("history")
-        local ok, delay = pcall(read, state)
-        save("history", state)
-        if ok then
-            schedule(delay)
+        if event.name == "renew-watch" then
+            renew()
+        elseif event.name == "reconcile-history" then
+            reconcileAt(DAY)
+            if load("history").historyId then
+                schedule("read-history", 1)
+            end
+        elseif event.name == "read-history" then
+            local state = load("history")
+            local ok, delay = pcall(read, state)
+            save("history", state)
+            if not ok or delay then
+                schedule("read-history", if ok then delay else INTERVAL)
+            end
         end
-        return nil
     end,
 }

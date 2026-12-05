@@ -159,6 +159,13 @@ impl Db<'_> {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(super) fn provider_queue_full(&self, instance: &str) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT count(*) >= 128 FROM (SELECT id FROM plugin_events WHERE instance_id = ?1 LIMIT 128)",
+            [instance], |row| row.get::<_, bool>(0),
+        )?)
+    }
+
     pub fn save_plugin_event(&self, value: &Event) -> Result<()> {
         self.0.execute("INSERT INTO plugin_events(id,instance_id,revision,name,payload,author_id,attempts,created_at,next_attempt_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO UPDATE SET instance_id=excluded.instance_id,revision=excluded.revision,name=excluded.name,payload=excluded.payload,author_id=excluded.author_id,attempts=excluded.attempts,created_at=excluded.created_at,next_attempt_at=excluded.next_attempt_at",params![value.id,value.instance_id,value.revision,value.name,serde_json::to_string(&value.payload)?,value.author_id,value.attempts,value.created_at,value.next_attempt_at])?;
         Ok(())
