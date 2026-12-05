@@ -872,12 +872,16 @@ def main():
                     device = (state / 'native-data').stat().st_dev
                     line = next(value for value in io.splitlines() if value.startswith(f'{os.major(device)}:{os.minor(device)} '))
                     assert 'rbps=67108864' in line and 'wbps=67108864' in line, 'Missing native IO rate caps.'
-                    # The controller bounds the pool's dirty pages so a whole-pool
-                    # syncfs never waits for gigabytes of other attempts' writes.
-                    bdi = Path('/sys/dev/block') / f'{os.major(device)}:{os.minor(device)}' / 'bdi'
-                    assert (bdi / 'strict_limit').read_text().strip() == '1', 'Native pool writeback is not strictly bounded.'
-                    assert int((bdi / 'max_ratio_fine').read_text()) < 1_000_000, 'Native pool writeback bound is missing.'
-                    assert 0 < int((bdi / 'max_bytes').read_text()) <= 1024**3, 'Native pool writeback bound is too large.'
+                    # The candidate controller bounds the pool's dirty pages so a
+                    # whole-pool syncfs never waits for gigabytes of other attempts'
+                    # writes. The connector reference runs the reference binary.
+                    if not connector_reference:
+                        bdi = Path('/sys/dev/block') / f'{os.major(device)}:{os.minor(device)}' / 'bdi'
+                        bound = {name: (bdi / name).read_text().strip() for name in ('strict_limit', 'max_ratio_fine', 'max_bytes')}
+                        metrics.setdefault('poolWritebackBound', []).append(bound)
+                        assert bound['strict_limit'] == '1', 'Native pool writeback is not strictly bounded.'
+                        assert int(bound['max_ratio_fine']) < 1_000_000, 'Native pool writeback bound is missing.'
+                        assert 0 < int(bound['max_bytes']) <= 1024**3, 'Native pool writeback bound is too large.'
                 assert api('/runs/' + attempt + '/artifact', dict(runId=run, path='/tmp/native-artifact'), raw=True) == b'temporary-artifact'
             if measure:
                 before = manager('metrics')['remoteRequests']
