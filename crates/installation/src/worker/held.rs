@@ -364,6 +364,16 @@ impl Observation {
         if let Some(revision) = admission_revision {
             crate::environment_expiration::require_admission_revision(&run, revision)?;
             crate::nodes::require_node(&current)?;
+            let node = saved
+                .node_id
+                .as_ref()
+                .and_then(|id| id.as_deref())
+                .unwrap_or(crate::nodes::LOCAL_NODE_ID);
+            if !crate::nodes::agent_allows(&current, node) {
+                return Err(Error::forbidden(
+                    "This agent cannot use the observed execution node.",
+                ));
+            }
             if crate::waits::execution_id(&run) != &self.execution
                 && held.generation == self.generation
                 && run["status"] == RunStatus::Queued
@@ -1126,6 +1136,14 @@ mod tests {
             db.save_agent(&agent)?;
             let error = observation.authorize_current(db, Some(revision)).unwrap_err();
             assert_eq!(error.message, "This agent has no authorized execution node.");
+            agent.settings.access.nodes = Some(vec![crate::nodes::LOCAL_NODE_ID.into()]);
+            db.save_agent(&agent)?;
+            let mut other_node = saved.clone();
+            other_node.node_id = Some(Some(crate::config::id()));
+            other_node.store_in(db, "observed")?;
+            let error = observation.authorize_current(db, Some(revision)).unwrap_err();
+            assert_eq!(error.message, "This agent cannot use the observed execution node.");
+            saved.store_in(db, "observed")?;
             agent.settings.access.nodes = nodes;
             db.save_agent(&agent)?;
 
