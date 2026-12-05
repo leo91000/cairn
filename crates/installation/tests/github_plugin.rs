@@ -908,6 +908,37 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
         "a terminal failure must allow replay"
     );
     f.github.state(&json!({}));
+    std::fs::remove_file(f.root.path().join("github/repos_octo_app")).unwrap();
+    common::provider_event(
+        &f.s.store,
+        &renamed,
+        "provider-webhook",
+        incoming("access-restored"),
+    )
+    .await;
+    tick(&f, &renamed, &mut session).await;
+    let instance = renamed.id.clone();
+    f.s.store
+        .transaction(move |db| {
+            let mut pending = db
+                .plugin_events(&instance, i64::MAX)?
+                .into_iter()
+                .find(|event| event.payload["id"] == "access-restored")
+                .expect("a GitHub 404 must leave the delivery retryable");
+            pending.next_attempt_at = 0;
+            db.save_plugin_event(&pending)
+        })
+        .await
+        .unwrap();
+    f.github
+        .respond("repos/octo/app", &json!({"full_name":"octo/app"}));
+    tick(&f, &renamed, &mut session).await;
+    assert!(
+        common::queued_hooks(&f.s.store, &connection.id)
+            .await
+            .iter()
+            .any(|hook| hook["id"] == "access-restored")
+    );
     common::provider_event(
         &f.s.store,
         &renamed,

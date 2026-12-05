@@ -1709,7 +1709,7 @@ async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_time
             if method == "storage.get" && args["key"] == "history" {
                 return Err(Denied("unavailable"));
             }
-            call(service, ctx, &method, args).await
+            Box::pin(call(service, ctx, &method, args)).await
         })
         .await;
     assert!(failed.is_err());
@@ -1729,7 +1729,7 @@ async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_time
                 if method == "timers.after" && args["name"] == "reconcile-history" {
                     return Err(Denied("unavailable"));
                 }
-                call(service, ctx, &method, args).await
+                Box::pin(call(service, ctx, &method, args)).await
             },
         )
         .await;
@@ -1746,7 +1746,7 @@ async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_time
         .dispatch(
             "timer",
             payload(reconciliation),
-            |method, args| async move { call(service, ctx, &method, args).await },
+            |method, args| async move { Box::pin(call(service, ctx, &method, args)).await },
         )
         .await
         .unwrap();
@@ -1776,4 +1776,51 @@ async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_time
             .any(|timer| timer["name"] == "reconcile-history")
     );
     session.stop().await;
+}
+
+#[tokio::test]
+async fn turning_rules_off_on_a_disabled_mailbox_clears_its_cursor() {
+    let f = fixture().await;
+    let mut watching = settings();
+    watching["watchMail"] = json!(true);
+    let account = connect_with(&f, "alice", watching.clone()).await;
+    common::save_plugin(
+        &f.s,
+        "gmail",
+        &json!({"name":"Alice","enabled":false,"settings":watching}),
+        Some(&account.id),
+    )
+    .await
+    .unwrap();
+    let instance = account.id.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.save_plugin_storage(
+                &instance,
+                "history",
+                &json!({"historyId":"18446744073709551601"}),
+            )?;
+            db.save_plugin_storage(&instance, "watch", &json!({"generation":1}))
+        })
+        .await
+        .unwrap();
+    watching["watchMail"] = json!(false);
+    let saved = common::save_plugin(
+        &f.s,
+        "gmail",
+        &json!({"name":"Alice","enabled":false,"settings":watching}),
+        Some(&account.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["enabled"], false);
+    let instance = account.id.clone();
+    f.s.store
+        .read(move |db| {
+            assert!(db.plugin_storage(&instance, "history")?.is_none());
+            assert!(db.plugin_storage(&instance, "watch")?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

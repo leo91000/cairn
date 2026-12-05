@@ -498,11 +498,8 @@ local function webhook(event: any)
         or run.status ~= "completed" or type(run.head_sha) ~= "string" or type(run.conclusion) ~= "string") then
         return
     end
-    local visible, _, status = github.get("/repos/" .. repository)
+    local visible = github.get("/repos/" .. repository)
     if not visible then
-        if status == 401 or status == 404 then
-            return
-        end
         cairn.fail("GitHub repository access could not be verified.")
     end
     spent = 0

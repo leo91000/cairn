@@ -469,7 +469,8 @@ async fn dispatch(
     let context = &context;
     session
         .dispatch(name, payload, |method, args| async move {
-            capabilities::call(s, context, &method, args).await
+            // Keep nested OAuth and host effects off the plugin pump polling stack.
+            Box::pin(capabilities::call(s, context, &method, args)).await
         })
         .await
 }

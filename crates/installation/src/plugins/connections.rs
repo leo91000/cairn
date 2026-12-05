@@ -990,6 +990,12 @@ where
                 if current.plugin_id != connection.plugin_id {
                     return Err(Error::not_found("Plugin connection not found."));
                 }
+                if current.plugin_id == "gmail"
+                    && current.settings["watchMail"] == true
+                    && connection.settings["watchMail"] != true
+                {
+                    super::provider_webhooks::reset_gmail_watch(db, &connection.id)?;
+                }
             } else if updating {
                 return Err(Error::not_found("Plugin connection not found."));
             }

@@ -25,6 +25,29 @@ pub(super) fn remove(db: &crate::store::Db<'_>, connection: &str) -> Result<()> 
     db.delete(&format!("mcp-secret:{}", secret_key(connection)))
 }
 
+pub(super) fn reset_gmail_watch(db: &crate::store::Db<'_>, connection: &str) -> Result<()> {
+    db.delete(&state_key(connection))?;
+    for key in [
+        "history",
+        "watch",
+        "timer",
+        "timer:renew-watch",
+        "timer:read-history",
+        "timer:reconcile-history",
+    ] {
+        db.remove_plugin_storage(connection, key)?;
+    }
+    for timer in db.plugin_timers(connection, i64::MAX)? {
+        db.remove_plugin_timer(&timer.id)?;
+    }
+    for event in db.plugin_events(connection, i64::MAX)? {
+        if matches!(event.name.as_str(), "provider-ready" | "provider-webhook") {
+            db.remove_plugin_event(&event.id)?;
+        }
+    }
+    Ok(())
+}
+
 fn state_key(id: &str) -> String {
     format!("provider-webhook-state:{id}")
 }
@@ -396,7 +419,7 @@ fn receipt_key(source_id: &str, delivery_id: &str) -> String {
 }
 
 /// GitHub receives the same delivery ID on a replay. Release the local receipt
-/// only after a terminal processing failure, in the same transaction as the event.
+/// when the event is discarded or fails, in the same transaction as its removal.
 pub(super) fn release_receipt(db: &crate::store::Db<'_>, payload: &Value) -> Result<()> {
     if let Some((source_id, id)) = payload["sourceId"].as_str().zip(payload["id"].as_str()) {
         db.delete(&receipt_key(source_id, id))?;

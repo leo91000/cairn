@@ -162,10 +162,20 @@ fn key(args: &Value) -> Result<String> {
 async fn storage(s: &Service, context: &Context, method: &str, args: &Value) -> Result<Value> {
     let connection = context.connection.id.clone();
     let management = context.management.clone();
+    let gmail_worker = (context.connection.plugin_id == "gmail"
+        && matches!(
+            context.event["name"].as_str(),
+            Some("start" | "timer" | "provider-ready" | "provider-webhook")
+        ))
+    .then(|| context.connection.clone());
     let method = method.to_owned();
     let args = args.clone();
     s.store
         .transaction(move |db| {
+            // Fence stale Gmail state writes against an owner resetting the watch.
+            if let Some(expected) = &gmail_worker {
+                authorize(db, expected)?;
+            }
             if let Some(authority) = management {
                 authority.authorize(db)?;
             }
