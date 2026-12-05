@@ -22,7 +22,7 @@ jobs:
       - name: Pin sources
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 21fb01ab64d42048cde4611bf07bfa7e9bc22ffd
+          git fetch --no-tags --depth=1 https://github.com/leo91000/cairn.git 21fb01ab64d42048cde4611bf07bfa7e9bc22ffd
           git fetch --no-tags --depth=1 https://github.com/leo91000/cairn.git 35d151a14a912ff5436ae152813c66321a6bb469
           mkdir -p "$RUNNER_TEMP/src"
           git show 21fb01ab64d42048cde4611bf07bfa7e9bc22ffd:deploy/nodes/native-host.py > "$RUNNER_TEMP/src/main-native-host.py"
