@@ -309,12 +309,21 @@ describe('the working indicator', () => {
     expect(workingStep(entries, 'Cairn', 10)).toEqual({ title: expect.any(String), detail: 'pnpm test', since: 5000 })
   })
 
-  it('says the agent is working with its last step, ignoring earlier turns', () => {
+  it('thinks before its first step and works between steps, ignoring earlier turns', () => {
     const entries = fixtureEntries([command(1, 1000, 'pnpm build', true), user(2, 7000)], true)
-    expect(workingStep(entries, '', 3000)).toEqual({ title: 'The agent is working', detail: '', since: 7000 })
+    expect(workingStep(entries, '', 3000)).toEqual({ title: 'The agent is thinking', detail: '', since: 7000 })
     const done = fixtureEntries([user(1, 1), command(2, 2, 'pnpm lint')], true)
-    expect(workingStep(done, 'Cairn', null).detail).toMatch(/^Last step: /)
-    expect(workingStep([], 'Cairn', 3000)).toEqual({ title: 'Cairn is working', detail: '', since: 3000 })
+    expect(workingStep(done, 'Cairn', null)).toEqual({ title: 'Cairn is working', detail: '', since: 1 })
+    expect(workingStep([], 'Cairn', 3000)).toEqual({ title: 'Cairn is thinking', detail: '', since: 3000 })
+  })
+
+  it('explains a lasting wait for a free slot without naming the engine', () => {
+    expect(workingStep([], 'Cairn', 3000, true)).toEqual({
+      title: 'Cairn is thinking',
+      detail: '',
+      since: 3000,
+      patience: 'Waiting for a free slot',
+    })
   })
 
   it('presents the server’s current background wait and local fallback labels', () => {

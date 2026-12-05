@@ -462,7 +462,7 @@ abstract class SideQuestionCases {
         compose.setContent {
             CairnTheme {
                 WorkingIndicator(
-                    WorkingStep("Omni travaille", "Dernière étape : Exécuter une commande", 1000L),
+                    WorkingStep("Omni travaille", "", 1000L),
                     modifier = Modifier.testTag("working-row"),
                     action = if (showAction) action else null,
                 )

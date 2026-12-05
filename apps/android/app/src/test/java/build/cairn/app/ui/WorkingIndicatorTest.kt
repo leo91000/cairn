@@ -76,11 +76,38 @@ class WorkingIndicatorTest {
     }
 
     @Test
-    fun `without a running step the agent works and shows its last step`() {
+    fun `between steps the agent works without repeating its last step`() {
         val step =
             workingStep(listOf(user(1, 5000), tool(2, "sed -n 1,20p ui/Signal.kt")), "Cairn", null)
         assertEquals("Cairn travaille", step.title)
-        assertEquals("Dernière étape : Lire Signal.kt", step.detail)
+        assertEquals("", step.detail)
+    }
+
+    @Test
+    fun `a message on its way opens a thinking turn without the previous step`() {
+        val events = listOf(user(1, 1000), tool(2, "./gradlew build", running = true))
+        val step = workingStep(events, "Cairn", null, awaitingSince = 9000)
+        assertEquals(WorkingStep("Cairn réfléchit", "", 9000), step)
+        assertEquals(
+            "En attente d’une place libre",
+            workingStep(events, "Cairn", null, awaitingSince = 9000, queued = true).patience,
+        )
+    }
+
+    @Test
+    fun `the turn is timed from when the person sent its message`() {
+        val sent =
+            RunEvent(
+                id = 1,
+                createdAt = 8000,
+                type = "chat.user",
+                text = "Vérifie les tests",
+                payload =
+                    kotlinx.serialization.json.buildJsonObject {
+                        put("createdAt", kotlinx.serialization.json.JsonPrimitive(5000))
+                    },
+            )
+        assertEquals(5000L, workingStep(listOf(sent), "Cairn", null).since)
     }
 
     @Test
@@ -97,7 +124,7 @@ class WorkingIndicatorTest {
                 ),
             )
         val step = workingStep(events, "", 3000)
-        assertEquals("L’agent travaille", step.title)
+        assertEquals("L’agent réfléchit", step.title)
         assertEquals("", step.detail)
         assertEquals(7000L, step.since)
         // Without any message, the run start is used.
@@ -108,7 +135,7 @@ class WorkingIndicatorTest {
     fun `a failed step is not presented as running`() {
         val step = workingStep(listOf(user(1, 1), tool(2, "cargo test", exit = 101)), "Cairn", null)
         assertEquals("Cairn travaille", step.title)
-        assertEquals("Dernière étape : Exécuter les tests", step.detail)
+        assertEquals("", step.detail)
     }
 
     @Test
@@ -234,9 +261,7 @@ class WorkingIndicatorTest {
                         WorkingStep("Exécuter les tests", "./gradlew testDebugUnitTest", started)
                     )
                     Spacer(Modifier.height(20.dp))
-                    WorkingIndicator(
-                        WorkingStep("Cairn travaille", "Dernière étape : Lire Signal.kt", started)
-                    )
+                    WorkingIndicator(WorkingStep("Cairn travaille", "", started))
                 }
             }
         }

@@ -274,6 +274,30 @@ The HTTP API, public MCP and `cairn_installation` provide the probe, tool annota
 optional creation retry and revision checks, and the committed revision after removing
 credentials. All three keep the existing management authorization.
 
+## Conversation waiting states without engine vocabulary (2026-11-28)
+
+Web and Android stop naming the engine while a turn starts. A message on its way says
+nothing under its bubble (no "Sending…", "Starting agent…", "Sending to agent…" /
+"Envoi en cours…", "Démarrage de l’agent…", "Transmission à l’agent…"); only a wait the
+person can resolve, a missing coding-agent account, is still named. From the moment a
+message leaves, the working indicator shows the agent thinking ("Main agent is thinking" /
+"Main agent réfléchit"), timed from the send. A turn still waiting for a free slot says so
+under the indicator only after 4 s ("Waiting for a free slot" / "En attente d’une place
+libre"), and the conversation header no longer shows "Queued" / "En attente" for it.
+Between steps the indicator says the agent is working, without repeating the last step.
+Its title sits centred on the halo; a detail line (the running command, or the lasting wait)
+opens under it without changing the row's height. While a reply streams the indicator
+steps aside (its row stays, invisible, when it carries the side-question action) and returns
+only after one quiet second. The indicator's row opens and closes its height (260 ms), new
+rows ease in (240 ms) while rows already shown never move, and a sent message keeps its row
+from send to delivery. A short conversation now starts at the top on both clients (a run's activity
+still sits at the bottom): a new conversation's first message rises from the composer to the
+top (520 ms) and the reply is written under it. Android opens a conversation it just created on
+the sent message instead of the loading outline and its "Connexion…" status. Step summaries say "Browsed files" / "A parcouru les
+fichiers" for file listings and drop the "1 step" / "1 étape" count. Reduced motion (web)
+and the system animation scale (Android) keep rows still. Public MCP and
+`cairn_installation` are unchanged: these are presentation-only changes.
+
 ## Signal Pur login and MCP OAuth consent (2026-11-26)
 
 For clients using CIMD, both consent screens show the client document's domain
