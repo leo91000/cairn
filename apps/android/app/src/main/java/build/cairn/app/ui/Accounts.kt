@@ -53,13 +53,14 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
 
 /*
- * Coding-agent accounts: one list for Codex and Claude Code, a detail sheet per account and one
+ * Coding-agent accounts: one list per coding agent, a detail sheet per account and one
  * sign-in sheet for every coding agent. Selection rules and statuses come from the server.
  */
 
@@ -120,6 +121,14 @@ internal fun windowLabel(window: AccountWindow): String {
         }
         .replace("Usage window", "Fenêtre d’usage")
 }
+
+internal fun antigravityQuotaLabel(label: String): String =
+    when {
+        label.startsWith("Weekly · ") -> "Semaine · ${label.removePrefix("Weekly · ")}"
+        label.startsWith("5-hour window · ") ->
+            "5 heures · ${label.removePrefix("5-hour window · ")}"
+        else -> label
+    }
 
 private fun count(n: Int, unit: String) = "$n $unit${if (n > 1) "s" else ""}"
 
@@ -197,13 +206,35 @@ private fun UsageBar(remaining: Double, muted: Boolean, modifier: Modifier = Mod
 @Composable
 internal fun AccountRow(account: Account, open: () -> Unit) {
     val windows = account.usage?.general.orEmpty().take(2)
+    val quota = account.antigravityQuota
+    val geminiWindows =
+        listOf("5-hour window · Gemini Models" to "5 h", "Weekly · Gemini Models" to "7 j")
+            .mapNotNull { (label, period) ->
+                quota?.windows?.firstOrNull { it.label == label }?.let { period to it }
+            }
+    val remaining =
+        geminiWindows.minOfOrNull { (_, window) -> window.remainingPercent }?.roundToInt()
+            ?: account.remainingPercent?.toInt()
+    val geminiLabel =
+        when {
+            geminiWindows.isEmpty() -> null
+            quota?.error != null -> "Gemini · Échec du relevé"
+            quota?.stale == true -> "Gemini · Relevé périmé"
+            else -> "Gemini"
+        }
     val running = account.activeRunIds.size
-    val muted = account.status == "paused" || account.stale
+    val stale =
+        if (geminiLabel != null) quota?.stale == true || quota?.error != null else account.stale
+    val muted = account.status == "paused" || stale
     // The badge already says when the account needs signing in.
     val note =
         when {
             account.state != "ready" -> null
-            account.usage?.error != null -> "Usage indisponible"
+            geminiLabel != null -> null
+            account.usage?.error != null || account.antigravityQuota?.error != null ->
+                "Usage indisponible"
+            account.antigravityQuota?.windows?.isNotEmpty() == true ->
+                "Quotas dans les détails du compte"
             account.modelProvider != null && account.modelProvider != "opencode-go" ->
                 "Usage non consulté"
             windows.isEmpty() -> "Usage pas encore connu"
@@ -218,7 +249,10 @@ internal fun AccountRow(account: Account, open: () -> Unit) {
                     listOfNotNull(
                             account.name,
                             accountStatusLabel(account),
-                            account.remainingPercent?.let { "${it.toInt()} % restants" },
+                            remaining?.let {
+                                if (geminiLabel != null) "$it % restants pour Gemini"
+                                else "$it % restants"
+                            },
                         )
                         .joinToString(", ")
             },
@@ -244,7 +278,7 @@ internal fun AccountRow(account: Account, open: () -> Unit) {
                         AccountBadge(account)
                     }
                     Text(
-                        account.modelProviderName ?: account.email ?: "Pas encore connecté",
+                        account.email ?: account.modelProviderName ?: "Pas encore connecté",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -254,7 +288,7 @@ internal fun AccountRow(account: Account, open: () -> Unit) {
                 Spacer(Modifier.width(10.dp))
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        account.remainingPercent?.let { "${it.toInt()} %" } ?: "—",
+                        remaining?.let { "$it %" } ?: "—",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         color =
@@ -275,7 +309,44 @@ internal fun AccountRow(account: Account, open: () -> Unit) {
                         )
                 }
             }
-            if (windows.isNotEmpty())
+            if (geminiLabel != null)
+                Column(
+                    Modifier.padding(start = 48.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        geminiLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        geminiWindows.forEach { (period, window) ->
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    "$period · ${window.remainingPercent.roundToInt()} %",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                UsageBar(
+                                    window.remainingPercent,
+                                    muted,
+                                    Modifier.fillMaxWidth().semantics {
+                                        contentDescription = antigravityQuotaLabel(window.label)
+                                        progressBarRangeInfo =
+                                            ProgressBarRangeInfo(
+                                                window.remainingPercent.toFloat(),
+                                                0f..100f,
+                                            )
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            else if (windows.isNotEmpty())
                 Row(
                     Modifier.padding(start = 48.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -489,6 +560,25 @@ internal fun AccountSheet(
         )
         changed()
     }
+    val quota = account.antigravityQuota
+    val quotaWindows = quota?.windows.orEmpty()
+    val quotaPrerequisite =
+        when {
+            account.state == "error" -> "Reconnectez ce compte Google pour vérifier son quota."
+            !account.enabled ->
+                "Activez « Utiliser pour les nouvelles exécutions » pour vérifier le quota."
+            else -> null
+        }
+    val quotaNotice = buildList {
+        if (quota?.error != null) add("Impossible de lire le quota Antigravity.")
+        if (quota?.stale == true && quotaWindows.isNotEmpty()) add("Ces valeurs datent.")
+        if (isNotEmpty())
+            add(
+                quotaPrerequisite
+                    ?: "Utilisez Vérifier l’usage maintenant dans Connexions pour les mettre à jour."
+            )
+    }
+        .joinToString(" ")
     val general = account.usage?.general.orEmpty()
     val others = account.usage?.windows.orEmpty().filter { it.models.isNotEmpty() }
     val muted = account.status == "paused" || account.stale
@@ -545,7 +635,43 @@ internal fun AccountSheet(
                     style = MaterialTheme.typography.bodyMedium,
                 )
             Eyebrow("Usage restant")
-            if (general.isNotEmpty()) {
+            if (quotaWindows.isNotEmpty()) {
+                quotaWindows.forEach { window ->
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row {
+                            Text(
+                                antigravityQuotaLabel(window.label),
+                                Modifier.weight(1f),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Text(
+                                "${window.remainingPercent.roundToInt()} %",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        UsageBar(
+                            window.remainingPercent,
+                            account.status == "paused" || quota?.stale == true,
+                            Modifier.fillMaxWidth(),
+                        )
+                        window.resetsAt?.let { reset ->
+                            Text(
+                                if (reset * 1000 <= System.currentTimeMillis()) "Échéance passée"
+                                else "Reprise ${resetsIn(reset)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                if (quotaNotice.isNotEmpty())
+                    Text(
+                        quotaNotice,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+            } else if (general.isNotEmpty()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     UsageRing(general, account.remainingPercent, muted)
                     Spacer(Modifier.width(18.dp))
@@ -576,6 +702,11 @@ internal fun AccountSheet(
                         account.state == "pending" ->
                             "Terminez la connexion pour voir l’usage de ce compte."
                         account.usage?.error != null -> account.usage.error
+                        account.provider == "antigravity" ->
+                            if (account.modelProvider == "google")
+                                quotaNotice.ifEmpty { quotaPrerequisite }
+                                    ?: "Utilisez Vérifier l’usage maintenant dans Connexions pour consulter le quota de ce compte Google."
+                            else "Consultez l’usage de votre projet dans le tableau de bord Google."
                         account.status == "unavailable" ->
                             "L’usage apparaît après la première vérification, sous une minute."
                         else ->
@@ -703,7 +834,12 @@ internal fun AccountSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SignalButton(
-                    if (codingAgent(account.provider).apiKeys) "Remplacer la clé API"
+                    if (
+                        codingAgent(account.provider).accountSignIn &&
+                            account.modelProvider == GOOGLE_CLOUD
+                    )
+                        "Remplacer les identifiants"
+                    else if (replacesKey(account)) "Remplacer la clé API"
                     else if (account.state == "pending") "Se connecter" else "Reconnecter",
                     icon = CairnIcons.Retry,
                     container = MaterialTheme.colorScheme.surface,
@@ -816,13 +952,32 @@ internal fun AccountSignInSheet(
     var providerError by remember { mutableStateOf("") }
     var loadingProviders by remember { mutableStateOf(false) }
     var providerMenu by remember { mutableStateOf(false) }
-    val usesKey = codingAgent(provider).apiKeys
+    // Google Cloud credentials never enter saved instance state either.
+    var credentials by remember { mutableStateOf("") }
+    var project by remember { mutableStateOf("") }
+    var location by remember { mutableStateOf("") }
+    var googleWarning by remember { mutableStateOf(false) }
+    val agent = codingAgent(provider)
+    // Antigravity offers its connection kinds natively: a key, Google Cloud or a Google account.
+    val antigravity = agent.accountSignIn
+    val googleCloud = antigravity && modelProvider == GOOGLE_CLOUD
+    val usesKey = agent.apiKeys && !(antigravity && modelProvider == GOOGLE_ACCOUNT)
+    val keyReady =
+        when {
+            googleCloud ->
+                credentials.isNotBlank() && googleCloudCredentialsError(credentials) == null
+            antigravity -> apiKey.isNotBlank()
+            else -> !loadingProviders && keyProviders.isNotEmpty() && apiKey.isNotBlank()
+        }
     LaunchedEffect(provider) {
         apiKey = ""
+        credentials = ""
         providerError = ""
         keyProviders = emptyList()
-        loadingProviders = usesKey
-        if (usesKey) {
+        if (antigravity && antigravityConnections.none { it.first == modelProvider })
+            modelProvider = GEMINI_KEY
+        loadingProviders = agent.apiKeys && !antigravity
+        if (agent.apiKeys && !antigravity) {
             try {
                 keyProviders =
                     withContext(Dispatchers.IO) {
@@ -878,8 +1033,11 @@ internal fun AccountSignInSheet(
                 Text(
                     when {
                         flow == null ->
-                            if (account != null) "Remplacer la clé API" else "Ajouter un compte"
+                            if (account == null) "Ajouter un compte"
+                            else if (googleCloud) "Remplacer les identifiants"
+                            else "Remplacer la clé API"
                         flow.state == "failed" -> "Nouvel essai nécessaire"
+                        codingAgent(flow.provider).accountSignIn -> "Connecter votre compte Google"
                         else ->
                             "Connecter votre ${codingAgent(flow.provider).subscription.replaceFirstChar { it.lowercase() }}"
                     },
@@ -887,8 +1045,10 @@ internal fun AccountSignInSheet(
                 )
                 if (flow == null)
                     Text(
-                        if (usesKey) "Une clé API par fournisseur de modèles."
-                        else "Votre mot de passe reste chez ${codingAgent(provider).vendor}.",
+                        if (antigravity)
+                            "Une clé API Gemini, des identifiants Google Cloud ou un compte Google."
+                        else if (usesKey) "Une clé API par fournisseur de modèles."
+                        else "Votre mot de passe reste chez ${agent.vendor}.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -896,20 +1056,18 @@ internal fun AccountSignInSheet(
             when {
                 flow == null -> {
                     if (account == null)
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.height(IntrinsicSize.Min),
-                        ) {
-                            codingAgents.forEach { agent ->
-                                ProviderTile(
-                                    agent.provider,
-                                    agent.subscription,
-                                    provider == agent.provider,
-                                    !state.busy,
-                                    Modifier.weight(1f).fillMaxHeight(),
-                                ) {
-                                    provider = agent.provider
-                                }
+                        ProviderTiles(codingAgents.map { it.provider to it.subscription }) {
+                            value,
+                            detail,
+                            modifier ->
+                            ProviderTile(
+                                value,
+                                detail,
+                                provider == value,
+                                !state.busy,
+                                modifier,
+                            ) {
+                                provider = value
                             }
                         }
                     OutlinedTextField(
@@ -921,7 +1079,46 @@ internal fun AccountSignInSheet(
                         enabled = !state.busy && account == null,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    if (usesKey) {
+                    if (antigravity) {
+                        AntigravityConnectionChoice(
+                            modelProvider,
+                            enabled = !state.busy && account == null,
+                        ) {
+                            modelProvider = it
+                            apiKey = ""
+                            credentials = ""
+                        }
+                        when (modelProvider) {
+                            GOOGLE_ACCOUNT -> GoogleSignInWarningNotice()
+                            GOOGLE_CLOUD ->
+                                GoogleCloudFields(
+                                    credentials,
+                                    project,
+                                    location,
+                                    enabled = !state.busy,
+                                    changeCredentials = { credentials = it },
+                                    changeProject = { project = it },
+                                    changeLocation = { location = it },
+                                )
+                            else ->
+                                OutlinedTextField(
+                                    value = apiKey,
+                                    onValueChange = { apiKey = it.take(8192) },
+                                    label = { Text("Clé API Gemini") },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                                    enabled = !state.busy,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                        }
+                        if (usesKey)
+                            Text(
+                                "${if (googleCloud) "Les identifiants sont chiffrés" else "La clé est chiffrée"} sur votre installation. Antigravity n’indique pas l’usage restant.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                    } else if (usesKey) {
                         if (providerError.isNotBlank())
                             Text(providerError, color = MaterialTheme.colorScheme.error)
                         ExposedDropdownMenuBox(
@@ -988,8 +1185,45 @@ internal fun AccountSignInSheet(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    SignalButton(
+                    fun submit() = vm.perform {
+                        val accountName =
+                            name.trim().ifBlank { "Compte ${providerLabel(provider)}" }
+                        val key =
+                            if (googleCloud) googleCloudKey(credentials, project, location)
+                            else apiKey
+                        if (usesKey && account != null) {
+                            api.replaceCodingAgentAccountKey(
+                                    ReplaceAccountKeyInput(
+                                        accountId = account.id,
+                                        modelProvider = modelProvider,
+                                        apiKey = key,
+                                    )
+                                )
+                                .requireConnection()
+                        } else {
+                            api.connectCodingAgentAccount(
+                                    ConnectAccountInput(
+                                        provider = provider,
+                                        name = accountName,
+                                        modelProvider = if (usesKey) modelProvider else null,
+                                        apiKey = if (usesKey) key else null,
+                                    )
+                                )
+                                .requireConnection()
+                        }
+                        changed()
                         if (usesKey)
+                            withContext(Dispatchers.Main) {
+                                apiKey = ""
+                                credentials = ""
+                                close()
+                            }
+                    }
+                    SignalButton(
+                        if (googleCloud)
+                            if (account == null) "Enregistrer les identifiants"
+                            else "Remplacer les identifiants"
+                        else if (usesKey)
                             if (account == null) "Enregistrer la clé API"
                             else "Remplacer la clé API"
                         else "Continuer vers la connexion",
@@ -997,45 +1231,17 @@ internal fun AccountSignInSheet(
                         container = MaterialTheme.colorScheme.primary,
                         content = MaterialTheme.colorScheme.onPrimary,
                         expand = true,
-                        enabled =
-                            !state.busy &&
-                                (!usesKey ||
-                                    (!loadingProviders &&
-                                        keyProviders.isNotEmpty() &&
-                                        apiKey.isNotBlank())),
+                        enabled = !state.busy && (!usesKey || keyReady),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        vm.perform {
-                            val accountName =
-                                name.trim().ifBlank { "Compte ${providerLabel(provider)}" }
-                            if (usesKey && account != null) {
-                                api.replaceCodingAgentAccountKey(
-                                        ReplaceAccountKeyInput(
-                                            accountId = account.id,
-                                            modelProvider = modelProvider,
-                                            apiKey = apiKey,
-                                        )
-                                    )
-                                    .requireConnection()
-                            } else {
-                                api.connectCodingAgentAccount(
-                                        ConnectAccountInput(
-                                            provider = provider,
-                                            name = accountName,
-                                            modelProvider = if (usesKey) modelProvider else null,
-                                            apiKey = if (usesKey) apiKey else null,
-                                        )
-                                    )
-                                    .requireConnection()
-                            }
-                            changed()
-                            if (usesKey)
-                                withContext(Dispatchers.Main) {
-                                    apiKey = ""
-                                    close()
-                                }
-                        }
+                        // A Google account sign-in starts only once the owner accepts the risk.
+                        if (antigravity && !usesKey) googleWarning = true else submit()
                     }
+                    if (googleWarning)
+                        GoogleSignInWarningDialog(dismiss = { googleWarning = false }) {
+                            googleWarning = false
+                            submit()
+                        }
                 }
                 flow.state == "failed" -> {
                     Text(
@@ -1043,6 +1249,18 @@ internal fun AccountSignInSheet(
                         color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
+                    var retryWarning by remember { mutableStateOf(false) }
+                    fun retry() = vm.perform {
+                        api.reconnectCodingAgentAccount(AccountInput(flow.accountId))
+                            .requireConnection()
+                        changed()
+                    }
+                    // Trying again starts another Google sign-in: the same warning applies.
+                    if (retryWarning)
+                        GoogleSignInWarningDialog(dismiss = { retryWarning = false }) {
+                            retryWarning = false
+                            retry()
+                        }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SignalButton(
                             "Réessayer",
@@ -1050,11 +1268,7 @@ internal fun AccountSignInSheet(
                             content = MaterialTheme.colorScheme.onPrimary,
                             enabled = !state.busy,
                         ) {
-                            vm.perform {
-                                api.reconnectCodingAgentAccount(AccountInput(flow.accountId))
-                                    .requireConnection()
-                                changed()
-                            }
+                            if (flow.provider == "antigravity") retryWarning = true else retry()
                         }
                         TextButton(onClick = ::dismiss, enabled = !state.busy) { Text("Fermer") }
                     }
@@ -1108,26 +1322,31 @@ internal fun AccountSignInSheet(
                             }
                         }
                     } else {
+                        // Claude Code and Antigravity's Google account share the pasted-code steps.
+                        val google = codingAgent(flow.provider).accountSignIn
+                        val vendor = if (google) "Google" else "Anthropic"
+                        val brand = if (google) "Google" else "Claude"
                         Step(
                             if (flow.url != null) StepState.DONE else StepState.CURRENT,
                             "1",
-                            if (flow.url != null) "Connectez-vous sur la page d’Anthropic"
+                            if (flow.url != null)
+                                "Connectez-vous sur la page ${if (google) "de " else "d’"}$vendor"
                             else "Préparation du lien de connexion…",
                         ) {
                             if (flow.url != null && !verifying)
-                                ExternalButton("Ouvrir la connexion Claude", flow.url)
+                                ExternalButton("Ouvrir la connexion $brand", flow.url)
                         }
                         Step(
                             if (verifying) StepState.DONE
                             else if (flow.acceptsCode) StepState.CURRENT else StepState.LATER,
                             "2",
-                            "Collez le code affiché par Anthropic",
+                            "Collez le code affiché par $vendor",
                         ) {
                             if (flow.acceptsCode && !verifying) {
                                 OutlinedTextField(
                                     value = code,
                                     onValueChange = { code = it },
-                                    label = { Text("Code d’autorisation Claude") },
+                                    label = { Text("Code d’autorisation $brand") },
                                     singleLine = true,
                                     keyboardOptions = InputKeyboards.Password,
                                     visualTransformation = PasswordVisualTransformation(),

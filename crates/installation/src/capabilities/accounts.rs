@@ -193,7 +193,7 @@ impl AccountOperation {
         if !human && self.name == "refresh_coding_agent_accounts" {
             let _: ListAccountsInput = decode(input)?;
             return Ok(serde_json::to_value(RefreshAccountsOutput::HumanRequired {
-                message: "An authenticated installation owner must refresh accounts in Connections. Agents can read the automatically refreshed usage.".into(),
+                message: "An authenticated installation owner must refresh accounts in Connections. Agents can read the latest available usage.".into(),
                 path: "/connections".into(),
             })?);
         }
@@ -204,7 +204,12 @@ impl AccountOperation {
                 let input: ListModelsInput = decode(input)?;
                 let provider: crate::provider::Provider = input.provider.into();
                 let mut catalog: ModelCatalog = serde_json::from_value(
-                    provider.adapter().model_catalog(s).await?,
+                    crate::coding_agent::read_model_catalog(
+                        s,
+                        provider,
+                        input.availability_only.unwrap_or(false),
+                    )
+                    .await?,
                 )
                 .map_err(|_| {
                     Error::bad_gateway("The coding agent returned an invalid model catalog.")
@@ -263,6 +268,8 @@ impl AccountOperation {
                     result.sign_in = None;
                 }
                 if self.name == "refresh_coding_agent_accounts" {
+                    authorize.recheck().await?;
+                    crate::accounts::antigravity::schedule_quota_refresh(s);
                     serde_json::to_value(RefreshAccountsOutput::Refreshed { overview: result })?
                 } else {
                     serde_json::to_value(result)?
@@ -336,15 +343,17 @@ impl AccountOperation {
                         "connect_coding_agent_account" => {
                             let input: ConnectAccountInput = decode(input)?;
                             let provider: crate::provider::Provider = input.provider.into();
-                            if !provider.driver().accepts_api_keys()
-                                && (input.api_key.is_some() || input.model_provider.is_some())
-                            {
+                            let with_key =
+                                input.api_key.is_some() || input.model_provider.is_some();
+                            if !provider.driver().accepts_api_keys() && with_key {
                                 ConnectAccountOutput::Unsupported {
                                     provider: input.provider,
                                     capability: "apiKey".into(),
                                     message: "This coding agent does not accept API keys.".into(),
                                 }
-                            } else if provider.driver().accepts_api_keys() {
+                            } else if provider.driver().accepts_api_keys()
+                                && (with_key || !provider.driver().signs_in(None))
+                            {
                                 ConnectAccountOutput::Connected {
                                     account: Box::new(
                                         s.accounts
@@ -369,7 +378,7 @@ impl AccountOperation {
                             let input: AccountInput = decode(input)?;
                             uuid(&input.account_id)?;
                             let account = s.accounts.account(s, &input.account_id).await?;
-                            if account.provider.driver().accepts_api_keys() {
+                            if !account.provider.driver().signs_in(Some(&account)) {
                                 ConnectAccountOutput::Unsupported {
                                     provider: account.provider.into(), capability: "signIn".into(),
                                     message: "Reconnect this coding agent by replacing its provider API key.".into(),
@@ -384,7 +393,9 @@ impl AccountOperation {
                             let input: ReplaceAccountKeyInput = decode(input)?;
                             uuid(&input.account_id)?;
                             let account = s.accounts.account(s, &input.account_id).await?;
-                            if !account.provider.driver().accepts_api_keys() {
+                            if !account.provider.driver().accepts_api_keys()
+                                || account.provider.driver().signs_in(Some(&account))
+                            {
                                 ConnectAccountOutput::Unsupported {
                                     provider: account.provider.into(),
                                     capability: "apiKey".into(),
@@ -548,6 +559,7 @@ mod tests {
             claude_bin: "/nonexistent-claude".into(),
             opencode_bin: "/nonexistent-opencode".into(),
             opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
+            antigravity_bin: "agy".into(),
             concurrency: 1,
             logger: false,
             worker_enabled: false,

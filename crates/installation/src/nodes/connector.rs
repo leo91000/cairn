@@ -1,5 +1,5 @@
 //! Outbound node registration and presence. Credentials never enter process arguments.
-use super::Capabilities;
+use super::{Capabilities, disk_capacity::AllowanceReleaseAck};
 use crate::{
     error::{Error, Result},
     skills::private_dir,
@@ -55,6 +55,11 @@ struct HeartbeatRequest<'a> {
     node_protocol: &'a Value,
     native_mode: &'a Value,
     disk_growth: &'a Value,
+    native_capacity_report: bool,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    native_disk_capacity: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowance_release_ack: Option<&'a AllowanceReleaseAck>,
 }
 
 pub(crate) fn master(input: &str) -> Result<url::Url> {
@@ -155,7 +160,7 @@ fn cpu_count() -> Result<usize> {
     }
 }
 
-fn filesystem(path: &Path) -> Result<libc::statvfs> {
+pub(crate) fn filesystem(path: &Path) -> Result<libc::statvfs> {
     let name = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| Error::bad("Invalid node directory."))?;
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -364,16 +369,19 @@ pub async fn serve_gateway(
 }
 
 /// The local controller's health report, or `null` when it is unreachable.
-async fn local_health(client: &reqwest::Client, runner: &str) -> Value {
+async fn local_health(client: &reqwest::Client, runner: &str, native_capacity: bool) -> Value {
     if runner.is_empty() {
         return Value::Null;
     }
-    match client
-        .get(format!("{}/health", runner.trim_end_matches('/')))
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-    {
+    let path = if native_capacity {
+        "/health?nativeCapacity=1"
+    } else {
+        "/health"
+    };
+    let request = client
+        .get(format!("{}{path}", runner.trim_end_matches('/')))
+        .timeout(Duration::from_secs(3));
+    match request.send().await {
         Ok(r) => r.json::<Value>().await.unwrap_or_default(),
         Err(_) => Value::Null,
     }
@@ -431,10 +439,12 @@ async fn heartbeat(
         stop.clone(),
     ));
     let mut last_report = 0;
+    let mut send_native_capacity = false;
+    let mut allowance_release_ack: Option<AllowanceReleaseAck> = None;
     loop {
         let started = super::boot_ms();
         let runner = std::env::var("RUNNER_URL").unwrap_or_default();
-        let health = local_health(&controller, &runner).await;
+        let health = local_health(&controller, &runner, send_native_capacity).await;
         let health_ms = super::boot_ms().saturating_sub(started);
         if (health["runtimeId"].is_string() && health["runtimeId"] != super::component_runtime())
             || (!health["nodeProtocol"].is_null() && health["nodeProtocol"] != NODE_PROTOCOL)
@@ -463,6 +473,15 @@ async fn heartbeat(
             node_protocol: &protocol,
             native_mode: &health["nativeMode"],
             disk_growth: &health["diskGrowth"],
+            native_capacity_report: health["backend"] == "native",
+            native_disk_capacity: if send_native_capacity {
+                &health["nativeDiskCapacity"]
+            } else {
+                &Value::Null
+            },
+            allowance_release_ack: allowance_release_ack
+                .as_ref()
+                .filter(|_| send_native_capacity),
         };
         let request = client
             .post(
@@ -488,6 +507,13 @@ async fn heartbeat(
                     .json()
                     .await
                     .map_err(|_| Error::bad("Invalid master heartbeat."))?;
+                send_native_capacity = value["nativeCapacityReport"] == true;
+                let epoch = value["allowanceReleaseEpoch"].as_str();
+                if allowance_release_ack.as_ref().map(|ack| ack.epoch.as_str()) != epoch {
+                    // A controller report may already be cached. The manager
+                    // compares its start with this point on the same boot clock.
+                    allowance_release_ack = epoch.and_then(AllowanceReleaseAck::observe);
+                }
                 let master_ms = super::boot_ms()
                     .saturating_sub(started)
                     .saturating_sub(health_ms);
@@ -517,17 +543,23 @@ async fn heartbeat(
                     last_report = finished;
                 }
             }
-            Ok(response) => tracing::warn!(
-                status = response.status().as_u16(),
-                elapsed_ms = super::boot_ms().saturating_sub(started),
-                "Node heartbeat rejected"
-            ),
-            Err(error) => tracing::warn!(
-                timeout = error.is_timeout(),
-                connect = error.is_connect(),
-                elapsed_ms = super::boot_ms().saturating_sub(started),
-                "Node heartbeat transport failed"
-            ),
+            Ok(response) => {
+                send_native_capacity = false;
+                tracing::warn!(
+                    status = response.status().as_u16(),
+                    elapsed_ms = super::boot_ms().saturating_sub(started),
+                    "Node heartbeat rejected"
+                );
+            }
+            Err(error) => {
+                send_native_capacity = false;
+                tracing::warn!(
+                    timeout = error.is_timeout(),
+                    connect = error.is_connect(),
+                    elapsed_ms = super::boot_ms().saturating_sub(started),
+                    "Node heartbeat transport failed"
+                );
+            }
         }
         tokio::select! {
             () = stop.cancelled() => return Ok(()),
@@ -724,7 +756,10 @@ async fn forward_leases(
                             runner.trim_end_matches('/')
                         ))
                         .bearer_auth(credential)
-                        .json(&json!({ "remainingMs": remaining }))
+                        .json(&super::LeaseGrant {
+                            remaining_ms: remaining,
+                            preserve_existing: lease["preserveExisting"] == true,
+                        })
                         .timeout(Duration::from_secs(3))
                         .send()
                         .await;

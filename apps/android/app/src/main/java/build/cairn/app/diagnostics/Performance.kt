@@ -40,7 +40,8 @@ enum class PerfScreen {
                 "connections",
                 "plugins",
                 "plugins/{id}",
-                "mcps" -> ATELIER
+                "mcps",
+                "mcps/{id}?section={section}&oauth={oauth}" -> ATELIER
                 "settings" -> SETTINGS
                 else -> OTHER
             }

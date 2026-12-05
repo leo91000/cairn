@@ -17,6 +17,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
+COPY crates/block-storage/Cargo.toml ./crates/block-storage/Cargo.toml
+COPY crates/code-mode/Cargo.toml ./crates/code-mode/Cargo.toml
 COPY crates/contracts/Cargo.toml ./crates/contracts/Cargo.toml
 COPY vendor ./vendor
 COPY crates/installation/Cargo.toml ./crates/installation/Cargo.toml
@@ -26,35 +28,42 @@ COPY crates/plugin-api/Cargo.toml ./crates/plugin-api/Cargo.toml
 COPY crates/plugin-host/Cargo.toml ./crates/plugin-host/Cargo.toml
 COPY crates/plugin-runtime/Cargo.toml ./crates/plugin-runtime/Cargo.toml
 COPY crates/node-gateway/Cargo.toml ./crates/node-gateway/Cargo.toml
+COPY crates/rules-eval/Cargo.toml ./crates/rules-eval/Cargo.toml
 # A separate dependency layer survives application edits in remote BuildKit
 # caches. Cargo cache mounts alone do not persist on fresh GitHub runners.
 # Cargo's package lock lives outside this mount. Serialize registry writers
 # across build stages, including the independently pinned Firecracker toolchain.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src \
+    mkdir -p crates/block-storage/src crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/rules-eval/src \
+    && printf '' > crates/block-storage/src/lib.rs \
+    && printf '' > crates/code-mode/src/lib.rs \
     && printf '' > crates/contracts/src/lib.rs \
     && printf '' > crates/node-gateway/src/lib.rs \
     && printf 'fn main() {}\n' > crates/node-gateway/src/main.rs \
     && printf '' > crates/plugin-api/src/lib.rs \
     && printf '' > crates/plugin-host/src/lib.rs \
     && printf '' > crates/plugin-runtime/src/lib.rs \
+    && printf '' > crates/rules-eval/src/lib.rs \
     && printf 'fn main() {}\n' > crates/installation/src/main.rs \
     && printf 'fn main() {}\n' > crates/installation/examples/native_storage_qualifier.rs \
     && printf '' > crates/installation/src/lib.rs \
     && printf 'fn main() {}\n' > crates/beacon/src/main.rs \
     && printf '' > crates/protocol/src/lib.rs \
     && printf '' > crates/beacon/src/lib.rs && cargo build --locked --release --bin cairn
+COPY crates/block-storage ./crates/block-storage
+COPY crates/code-mode ./crates/code-mode
 COPY crates/contracts ./crates/contracts
 COPY crates/plugin-api ./crates/plugin-api
 COPY crates/plugin-host ./crates/plugin-host
 COPY crates/plugin-runtime ./crates/plugin-runtime
+COPY crates/rules-eval ./crates/rules-eval
 COPY plugins ./plugins
 COPY crates/installation ./crates/installation
 COPY crates/protocol ./crates/protocol
 COPY deploy/nodes ./deploy/nodes
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    touch crates/contracts/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/protocol/src/lib.rs \
-    crates/plugin-api/src/lib.rs crates/plugin-host/src/lib.rs crates/plugin-runtime/src/lib.rs && \
+    touch crates/block-storage/src/lib.rs crates/code-mode/src/lib.rs crates/contracts/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/protocol/src/lib.rs \
+    crates/plugin-api/src/lib.rs crates/plugin-host/src/lib.rs crates/plugin-runtime/src/lib.rs crates/rules-eval/src/lib.rs && \
     cargo build --locked --release --bin cairn && cp target/release/cairn /usr/local/bin/cairn
 
 # Beacon builds independently: no worker CLI, VM or kernel layers.
@@ -69,6 +78,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
     && rustup target add x86_64-unknown-linux-musl
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
+COPY crates/block-storage/Cargo.toml ./crates/block-storage/Cargo.toml
+COPY crates/code-mode/Cargo.toml ./crates/code-mode/Cargo.toml
 COPY crates/contracts/Cargo.toml ./crates/contracts/Cargo.toml
 COPY vendor ./vendor
 COPY crates/installation/Cargo.toml ./crates/installation/Cargo.toml
@@ -78,14 +89,18 @@ COPY crates/plugin-api/Cargo.toml ./crates/plugin-api/Cargo.toml
 COPY crates/plugin-host/Cargo.toml ./crates/plugin-host/Cargo.toml
 COPY crates/plugin-runtime/Cargo.toml ./crates/plugin-runtime/Cargo.toml
 COPY crates/node-gateway/Cargo.toml ./crates/node-gateway/Cargo.toml
+COPY crates/rules-eval/Cargo.toml ./crates/rules-eval/Cargo.toml
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src \
+    mkdir -p crates/block-storage/src crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/rules-eval/src \
+    && printf '' > crates/block-storage/src/lib.rs \
+    && printf '' > crates/code-mode/src/lib.rs \
     && printf '' > crates/contracts/src/lib.rs \
     && printf '' > crates/node-gateway/src/lib.rs \
     && printf 'fn main() {}\n' > crates/node-gateway/src/main.rs \
     && printf '' > crates/plugin-api/src/lib.rs \
     && printf '' > crates/plugin-host/src/lib.rs \
     && printf '' > crates/plugin-runtime/src/lib.rs \
+    && printf '' > crates/rules-eval/src/lib.rs \
     && printf 'fn main() {}\n' > crates/installation/src/main.rs \
     && printf '' > crates/installation/src/lib.rs \
     && printf 'fn main() {}\n' > crates/installation/examples/native_storage_qualifier.rs \
@@ -165,8 +180,12 @@ ARG GH_VERSION
 ARG CODEX_VERSION
 ARG CLAUDE_VERSION
 ARG OPENCODE_VERSION
+ARG ANTIGRAVITY_VERSION
+ARG ANTIGRAVITY_URL
+ARG ANTIGRAVITY_SHA512
 ARG TARGETARCH
-RUN test -n "$CODEX_VERSION" && test -n "$GH_VERSION" && test -n "$CLAUDE_VERSION" && test -n "$OPENCODE_VERSION"
+RUN test -n "$CODEX_VERSION" && test -n "$GH_VERSION" && test -n "$CLAUDE_VERSION" && test -n "$OPENCODE_VERSION" \
+    && test -n "$ANTIGRAVITY_VERSION" && test -n "$ANTIGRAVITY_URL" && test -n "$ANTIGRAVITY_SHA512"
 RUN arch="${TARGETARCH:-amd64}" \
     && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz" -o /tmp/gh.tar.gz \
     && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_checksums.txt" -o /tmp/gh-checksums.txt \
@@ -181,6 +200,17 @@ RUN pnpm add --global --allow-build @anthropic-ai/claude-code "@openai/codex@${C
     && test "$(codex --version)" = "codex-cli ${CODEX_VERSION}"
 RUN pnpm add --global --allow-build opencode-ai "opencode-ai@${OPENCODE_VERSION}" \
     && test "$(opencode --version)" = "$OPENCODE_VERSION"
+# Antigravity ships no npm package: its resolved linux-x64 archive is checked against the
+# SHA-512 its updater manifest published. Cairn pins the release, so the CLI never updates itself.
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
+RUN test "${TARGETARCH:-amd64}" = amd64 \
+    && curl -fsSL "$ANTIGRAVITY_URL" -o /tmp/antigravity.tar.gz \
+    && printf '%s  /tmp/antigravity.tar.gz\n' "$ANTIGRAVITY_SHA512" | sha512sum --check - \
+    && mkdir /tmp/antigravity /tmp/antigravity-home \
+    && tar -xzf /tmp/antigravity.tar.gz -C /tmp/antigravity antigravity \
+    && install -m 0755 /tmp/antigravity/antigravity /usr/local/bin/agy \
+    && test "$(HOME=/tmp/antigravity-home agy --version)" = "$ANTIGRAVITY_VERSION" \
+    && rm -rf /tmp/antigravity*
 COPY deploy/codex-state/prepare.mjs /opt/cairn-codex-state-builder.mjs
 RUN --network=none node /opt/cairn-codex-state-builder.mjs /opt/cairn-codex-state
 COPY deploy/toolkit /opt/cairn-toolkit
@@ -196,7 +226,8 @@ COPY --from=build --chown=node:node /app/dist ./dist
 COPY --from=build --chown=node:node /app/package.json ./package.json
 RUN install -d -o node -g node /data /workspaces /home/node/.agents /home/node/.agents/skills /home/node/.codex \
     && chown node:node /home/node /app
-ENV APP_CODEX_VERSION=$CODEX_VERSION APP_GH_VERSION=$GH_VERSION APP_CLAUDE_VERSION=$CLAUDE_VERSION APP_OPENCODE_VERSION=$OPENCODE_VERSION
+ENV APP_CODEX_VERSION=$CODEX_VERSION APP_GH_VERSION=$GH_VERSION APP_CLAUDE_VERSION=$CLAUDE_VERSION APP_OPENCODE_VERSION=$OPENCODE_VERSION \
+    APP_ANTIGRAVITY_VERSION=$ANTIGRAVITY_VERSION
 USER node
 VOLUME ["/data", "/home/node", "/workspaces"]
 EXPOSE 4310
@@ -218,7 +249,7 @@ RUN make x86_64_defconfig && scripts/kconfig/merge_config.sh -m .config /tmp/cai
         --disable SCSI --disable ATA --disable BLK_DEV_MD --disable MMC --disable FIREWIRE \
         --disable MODULES --disable DEBUG_INFO --disable DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT \
     && make olddefconfig \
-    && for option in KVM KVM_INTEL KVM_AMD VMGENID NETFILTER_XT_MATCH_HASHLIMIT SQUASHFS SQUASHFS_XZ; do grep -qx "CONFIG_${option}=y" .config || exit 1; done \
+    && for option in KVM KVM_INTEL KVM_AMD VMGENID NETFILTER_XT_MATCH_HASHLIMIT PROC_CHILDREN SQUASHFS SQUASHFS_XZ; do grep -qx "CONFIG_${option}=y" .config || exit 1; done \
     && make -j8 vmlinux && strip --strip-debug vmlinux \
     && mv vmlinux /tmp/cairn-vmlinux && make clean && mv /tmp/cairn-vmlinux vmlinux
 
@@ -239,7 +270,10 @@ RUN --mount=from=guest,target=/rootfs,ro truncate -s 8G /root.ext4 && mkfs.ext4 
 FROM debian:bookworm-slim AS guest-control
 RUN apt-get update && apt-get install -y --no-install-recommends squashfs-tools busybox-static && rm -rf /var/lib/apt/lists/*
 RUN mkdir /control && cp /bin/busybox /control/busybox
-COPY deploy/microvm/trim.py /control/trim.py
+COPY --chmod=644 deploy/microvm/trim.py deploy/microvm/docker-service.py /control/
+COPY --chmod=755 deploy/microvm/docker-client deploy/microvm/docker-dispatch /control/
+COPY --chmod=644 deploy/microvm/docker-config.json /control/docker-config/config.json
+COPY --chmod=755 deploy/microvm/docker-activate /control/docker-plugins/docker-cairngueststart
 COPY --chmod=755 deploy/microvm/init /control/cairn-init
 RUN mksquashfs /control /control.squashfs -comp xz -processors 2 -noappend -all-root -no-progress
 
@@ -261,7 +295,7 @@ COPY --from=guest-control /control.squashfs /opt/cairn-vm/control.squashfs
 COPY --from=guest-disk /root.ext4.zst /opt/cairn-vm/root.ext4.zst
 COPY --chmod=755 deploy/microvm/init deploy/microvm/docker deploy/microvm/install-docker /opt/cairn-vm/
 COPY --chmod=755 deploy/nodes /opt/cairn-node
-RUN node /opt/cairn-node/bundle-native-tools.mjs && rm -rf /opt/cairn-native-tools
+RUN node /opt/cairn-node/bundle-native-tools.mjs && rm -rf /opt/cairn-native-tools /opt/cairn-native-extra-tools
 # Build identity belongs to the shipped image; metadata-only commits must not
 # invalidate the guest filesystem's package installation and compression layers.
 ARG VCS_REF=development

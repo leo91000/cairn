@@ -825,72 +825,38 @@ async fn old_chat(app: &App, days: i64) -> Value {
 }
 
 #[tokio::test]
-async fn empty_and_converted_chats_start_their_inactivity_clock_at_creation() {
-    for converted in [false, true] {
-        let app = App::new().await;
-        let mut chat = if converted {
-            let run = id();
-            let agent = app
-                .service
-                .store
-                .agent_snapshot(cairn_installation::config::MAIN_AGENT_ID)
-                .await
-                .unwrap()
-                .unwrap();
-            app.add_finished_run(
-                &run,
-                RunStatus::Succeeded,
-                json!({
-                    "snapshot": {
-                        "agent": agent,
-                        "task": { "name": "Completed mission", "prompt": "Inspect the workspace" },
-                    },
-                    "sessionId": "mission-session",
-                    "finishedAt": cairn_installation::config::now() - 8 * DAY,
-                }),
-                "Completed mission history",
-            )
-            .await;
-            app.service
-                .store
-                .save_checkpoint_boundary(&run, json!({ "prepared": {}, "completed": true }))
-                .await
-                .unwrap();
-            let (status, chat) = app
-                .request("POST", &format!("/api/runs/{run}/chat"), json!({}))
-                .await;
-            assert_eq!(status, StatusCode::OK, "{chat}");
-            chat
-        } else {
-            app.create_chat().await
-        };
-        let activity = chat["lastActivityAt"].as_i64().unwrap();
-        assert_eq!(chat["lastActivityAt"], chat["createdAt"]);
-        assert_eq!(chat["lastActivityAt"], chat["updatedAt"]);
-        app.service.cleanup_conversations().await.unwrap();
-        assert_eq!(app.get(&chat_path(&chat)).await.0, StatusCode::OK);
+async fn empty_conversations_start_their_inactivity_clock_at_creation() {
+    let app = App::new().await;
+    let mut chat = app.create_chat().await;
+    let activity = chat["lastActivityAt"].as_i64().unwrap();
+    assert_eq!(chat["lastActivityAt"], chat["createdAt"]);
+    assert_eq!(chat["lastActivityAt"], chat["updatedAt"]);
+    app.service.cleanup_conversations().await.unwrap();
+    assert_eq!(app.get(&chat_path(&chat)).await.0, StatusCode::OK);
 
-        let expired = activity - 8 * DAY;
-        for field in ["createdAt", "updatedAt", "lastActivityAt"] {
-            chat[field] = expired.into();
-        }
-        app.service
-            .store
-            .save_conversation_boundary(chat.clone())
-            .await
-            .unwrap();
-        app.service.cleanup_conversations().await.unwrap();
-        assert_eq!(
-            app.get(&chat_path(&chat)).await.1["environmentState"],
-            "expired"
-        );
+    let expired = activity - 8 * DAY;
+    for field in ["createdAt", "updatedAt", "lastActivityAt"] {
+        chat[field] = expired.into();
     }
+    app.service
+        .store
+        .save_conversation_boundary(chat.clone())
+        .await
+        .unwrap();
+    app.service.cleanup_conversations().await.unwrap();
+    assert_eq!(
+        app.get(&chat_path(&chat)).await.1["environmentState"],
+        "expired"
+    );
 }
 
 #[tokio::test]
-async fn retention_defaults_to_seven_days_and_validates_persisted_owner_settings() {
+async fn retention_defaults_to_seven_days_and_two_starts_and_persists_owner_settings() {
     let app = App::new().await;
-    assert_eq!(app.get(RETENTION).await.1, json!({ "inactivityDays": 7 }));
+    assert_eq!(
+        app.get(RETENTION).await.1,
+        json!({ "inactivityDays": 7, "nativeStartReserve": 2 })
+    );
     for invalid in [
         json!({}),
         json!({ "inactivityDays": -1 }),
@@ -904,7 +870,7 @@ async fn retention_defaults_to_seven_days_and_validates_persisted_owner_settings
             StatusCode::BAD_REQUEST
         );
     }
-    let policy = json!({ "inactivityDays": 14 });
+    let policy = json!({ "inactivityDays": 14, "nativeStartReserve": 0 });
     assert_eq!(
         app.request("PUT", RETENTION, policy.clone()).await.1,
         policy
@@ -1057,12 +1023,35 @@ async fn interrupted_environment_retirement_accepts_messages_and_retries_after_p
         .save_conversation_boundary(chat.clone())
         .await
         .unwrap();
+    let retiring_run = run.clone();
+    app.service
+        .store
+        .transaction(move |db| {
+            for kind in ["node-backups", "node-disk-grants"] {
+                db.put(
+                    kind,
+                    &json!({ "id": format!("{kind}-old"), "runId": retiring_run }),
+                )?;
+                db.put(
+                    kind,
+                    &json!({ "id": format!("{kind}-kept"), "runId": "different-run" }),
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
     app.service.cleanup_conversations().await.unwrap();
     let detail = app.get(&chat_path(&chat)).await.1;
     assert_eq!(detail["environmentState"], "expired");
     assert_eq!(detail["environmentExpirationCause"], "inactivity");
     assert!(detail["environmentError"].is_null());
     app.service.retire_environments().await.unwrap();
+    for kind in ["node-backups", "node-disk-grants"] {
+        let records = app.service.store.list(kind).await.unwrap();
+        assert_eq!(records.len(), 1, "{kind}");
+        assert_eq!(records[0]["id"], format!("{kind}-kept"));
+    }
     let detail = app.get(&chat_path(&chat)).await.1;
     assert!(detail["environmentError"].is_string());
     assert_eq!(
@@ -1238,6 +1227,47 @@ async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_acc
     assert!(!artifact_path.exists());
     assert!(!attachments.exists());
     assert_eq!(app.get(&chat_path(&expired)).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn retention_keeps_the_native_start_reserve_when_older_clients_save_the_delay() {
+    let app = App::new().await;
+    for (input, expected) in [
+        (
+            json!({ "inactivityDays": 7, "nativeStartReserve": 3 }),
+            json!({ "inactivityDays": 7, "nativeStartReserve": 3 }),
+        ),
+        (
+            json!({ "inactivityDays": 0 }),
+            json!({ "inactivityDays": 0, "nativeStartReserve": 3 }),
+        ),
+        (
+            json!({ "inactivityDays": 7, "nativeStartReserve": 0 }),
+            json!({ "inactivityDays": 7, "nativeStartReserve": 0 }),
+        ),
+        (
+            json!({ "inactivityDays": 8 }),
+            json!({ "inactivityDays": 8, "nativeStartReserve": 0 }),
+        ),
+    ] {
+        let (status, policy) = app.request("PUT", RETENTION, input).await;
+        assert_eq!(status, StatusCode::OK, "{policy}");
+        assert_eq!(policy, expected);
+        assert_eq!(app.get(RETENTION).await.1, expected);
+    }
+
+    let (status, _) = app
+        .request(
+            "PUT",
+            RETENTION,
+            json!({ "inactivityDays": 1, "nativeStartReserve": 5 }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        app.get(RETENTION).await.1,
+        json!({ "inactivityDays": 8, "nativeStartReserve": 0 })
+    );
 }
 
 #[tokio::test]
@@ -2249,11 +2279,12 @@ async fn implementation_approval_is_atomic_with_concurrent_requests_and_retries(
     let chat = app.create_chat().await;
     let chat_id = text(&chat, "id").to_owned();
     let run = id();
-    app.add_finished_run(
+    app.add_finished_run_with_request(
         &run,
         RunStatus::Succeeded,
         json!({ "snapshot": { "agent": { "provider": "codex" } } }),
         "Plan request",
+        Some("request-a"),
     )
     .await;
     let c = chat_id.clone();
@@ -2270,7 +2301,10 @@ async fn implementation_approval_is_atomic_with_concurrent_requests_and_retries(
                 "Reviewed plan",
                 Some(&json!({
                     "type": "item.completed",
-                    "item": { "id": "proposal", "type": "proposed_plan", "text": "Reviewed plan" },
+                    "item": {
+                        "id": "proposal", "type": "proposed_plan",
+                        "text": "Reviewed plan", "request_id": "request-a",
+                    },
                 })),
             )?;
             Ok(())
@@ -2430,91 +2464,71 @@ async fn proposal_replay_cannot_renew_an_invalidated_request_boundary() {
 }
 
 #[tokio::test]
-async fn legacy_proposals_without_request_ids_require_one_unambiguous_request() {
+async fn legacy_proposal_without_request_id_requires_a_fresh_proposal() {
     let app = App::new().await;
-    for (request_ids, should_accept) in [
-        (vec!["request-a"], true),
-        (vec!["request-a", "request-a"], true),
-        (vec!["request-a", "request-b"], false),
-    ] {
-        let chat = app.create_chat().await;
-        let chat_id = text(&chat, "id").to_owned();
-        let run = id();
-        app.add_finished_run_with_request(
-            &run,
-            RunStatus::Succeeded,
-            json!({ "snapshot": { "agent": { "provider": "codex" } } }),
-            "Plan request",
-            Some(request_ids[0]),
-        )
-        .await;
-        let (c, r) = (chat_id.clone(), run.clone());
-        let proposal_id = app
-            .service
-            .store
-            .transaction(move |db| {
-                let mut chat = db.conversation_boundary(&c)?.unwrap();
-                chat["runId"] = r.clone().into();
-                db.save_conversation_boundary(&chat)?;
-                // The run helper already recorded the first human delivery.
-                for request_id in request_ids.into_iter().skip(1) {
-                    db.event(
-                        &r,
-                        &EventKind::ChatUser,
-                        "Plan request",
-                        Some(&json!({ "messageId": request_id })),
-                    )?;
-                }
-                db.event(
-                    &r,
-                    &EventKind::ItemCompleted,
-                    "Reviewed legacy plan",
-                    Some(&json!({
-                        "item": {
-                            "id": "legacy-plan",
-                            "type": "proposed_plan",
-                            "text": "Reviewed legacy plan"
-                        }
-                    })),
-                )?;
-                Ok(db
-                    .0
-                    .query_row("SELECT MAX(id) FROM events WHERE run_id=?", [r], |row| {
-                        row.get::<_, i64>(0)
-                    })?)
-            })
-            .await
-            .unwrap();
-        let path = chat_path(&chat);
-        let (_, current) = app.get(&path).await;
-        let request = json!({
-            "id": id(),
-            "text": "Implement the plan you proposed.",
-            "planApproval": {
-                "sourceId": format!("{run}:{proposal_id}"),
-                "revision": current["revision"]
-            }
-        });
-        let (status, body) = app
-            .request("POST", &format!("{path}/messages"), request.clone())
-            .await;
-        if should_accept {
-            assert_eq!(status, StatusCode::OK, "{body}");
-            let (retry_status, retry) = app
-                .request("POST", &format!("{path}/messages"), request)
-                .await;
-            assert_eq!(retry_status, StatusCode::OK, "{retry}");
-            assert_eq!(body["id"], retry["id"]);
-        } else {
-            assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            assert!(
-                app.get(&path).await.1["messages"]
-                    .as_array()
-                    .unwrap()
-                    .is_empty()
-            );
+    let chat = app.create_chat().await;
+    let chat_id = text(&chat, "id").to_owned();
+    let run = id();
+    app.add_finished_run_with_request(
+        &run,
+        RunStatus::Succeeded,
+        json!({ "snapshot": { "agent": { "provider": "codex" } } }),
+        "Plan request",
+        Some("request-a"),
+    )
+    .await;
+    let (c, r) = (chat_id, run.clone());
+    let proposal_id = app
+        .service
+        .store
+        .transaction(move |db| {
+            let mut chat = db.conversation_boundary(&c)?.unwrap();
+            chat["runId"] = r.clone().into();
+            db.save_conversation_boundary(&chat)?;
+            db.event(
+                &r,
+                &EventKind::ItemCompleted,
+                "Reviewed legacy plan",
+                Some(&json!({
+                    "item": {
+                        "id": "legacy-plan",
+                        "type": "proposed_plan",
+                        "text": "Reviewed legacy plan"
+                    }
+                })),
+            )?;
+            Ok(db
+                .0
+                .query_row("SELECT MAX(id) FROM events WHERE run_id=?", [r], |row| {
+                    row.get::<_, i64>(0)
+                })?)
+        })
+        .await
+        .unwrap();
+    let path = chat_path(&chat);
+    let (_, current) = app.get(&path).await;
+    let request = json!({
+        "id": id(),
+        "text": "Implement the plan you proposed.",
+        "planApproval": {
+            "sourceId": format!("{run}:{proposal_id}"),
+            "revision": current["revision"]
         }
-    }
+    });
+    let (status, body) = app
+        .request("POST", &format!("{path}/messages"), request)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        text(&body, "error").contains("Ask for a fresh Plan proposal"),
+        "{body}"
+    );
+    assert!(
+        app.get(&path).await.1["messages"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -2530,13 +2544,14 @@ async fn implementation_rejects_newer_unfinished_root_lifecycles() {
                 let chat = app.create_chat().await;
                 let chat_id = text(&chat, "id").to_owned();
                 let run = id();
-                app.add_finished_run(
+                app.add_finished_run_with_request(
                     &run,
                     status,
                     json!({
                         "snapshot": { "agent": { "provider": "codex" } }
                     }),
                     "Plan request",
+                    Some("request-a"),
                 )
                 .await;
                 let (c, r) = (chat_id.clone(), run.clone());
@@ -2545,11 +2560,14 @@ async fn implementation_rejects_newer_unfinished_root_lifecycles() {
                     chat["runId"] = r.clone().into();
                     db.save_conversation_boundary(&chat)?;
                     db.event(&r, &EventKind::ItemCompleted, "Reviewed plan", Some(&json!({
-                        "item": { "id": "proposal", "type": "proposed_plan", "text": "Reviewed plan" }
+                        "item": {
+                            "id": "proposal", "type": "proposed_plan",
+                            "text": "Reviewed plan", "request_id": "request-a",
+                        }
                     })))?;
                     let old: i64 = db.0.query_row("SELECT MAX(id) FROM events WHERE run_id=?", [&r], |row| row.get(0))?;
                     db.event(&r, &phase, "", Some(&json!({
-                        "item": { "id": proposal, "type": "proposed_plan", "text": "" }
+                        "item": { "id": proposal, "type": "proposed_plan", "text": "", "request_id": "request-a" }
                     })))?;
                     Ok(old)
                 }).await.unwrap();

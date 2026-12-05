@@ -25,6 +25,7 @@ import {
 } from './icons'
 import { valueJsonDrafts } from './rule-json-drafts'
 import { resolveRuleSchema, ruleLiteralDefault, ruleToolInputSchema } from './rule-schema'
+import { scheduleTimeFormatter } from './schedule-time'
 
 // Hook rules (ADR-0075): presentation and editing helpers shared by the list, the detail
 // and the visual editor. The installation validates and authorizes everything again.
@@ -168,6 +169,8 @@ export const operatorTitles: Record<RuleOperator, string> = {
 export const binaryOperator = (operator: RuleOperator) => operator !== 'present' && operator !== 'absent'
 
 export function triggerKey(trigger: HookRuleTrigger) {
+  if (trigger.type === 'clock')
+    return 'clock'
   return trigger.type === 'plugin' ? `plugin:${trigger.instanceId}:${trigger.hook}` : `cairn:${trigger.hook}`
 }
 
@@ -181,12 +184,17 @@ export function catalogTool(catalog: HookRuleCatalog | null, instanceId: string,
 
 export function describeTrigger(trigger: HookRuleTrigger, catalog: HookRuleCatalog | null) {
   const hook = catalogHook(catalog, trigger)
+  if (trigger.type === 'clock') {
+    const timing = trigger.cron ?? (trigger.at == null ? '' : scheduleTimeFormatter(trigger.timezone, 'medium')(trigger.at))
+    return { title: timing ? `Schedule · ${timing} (${trigger.timezone})` : 'Clock', source: 'Cairn', description: hook?.description ?? '' }
+  }
+
   if (trigger.type === 'cairn') {
     return { title: cairnHookTitles[trigger.hook] ?? trigger.hook, source: 'Cairn', description: hook?.description ?? '' }
   }
 
   return {
-    title: trigger.hook,
+    title: hook?.title ?? trigger.hook,
     source: hook?.instanceName ?? 'Plugin instance',
     description: hook?.description ?? '',
   }
@@ -230,6 +238,8 @@ export function describeCondition(condition: RuleCondition): string {
       return `${describeValue(condition.author)} started ${quoted(condition.key)}`
     case 'conversationExists':
       return `a conversation exists for ${quoted(condition.key)}`
+    case 'ruleConversationWorking':
+      return 'a conversation started by this rule is working'
     case 'authorQuota':
       return `${describeValue(condition.author)} triggered fewer than ${condition.limit} times in ${duration(condition.windowMinutes * 60)}`
   }

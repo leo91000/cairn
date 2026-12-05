@@ -14,10 +14,13 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import build.cairn.contracts.HookRuleCatalog
 import build.cairn.contracts.HookRuleLimits
+import build.cairn.contracts.HookRuleTrigger
 import build.cairn.contracts.RuleCatalogAgent
 import build.cairn.contracts.RuleCatalogLimits
 import build.cairn.contracts.RuleCatalogTool
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.flow.first
@@ -30,7 +33,11 @@ import org.junit.Test
 abstract class RulesCreationCases {
     @get:Rule val compose = createComposeRule()
 
-    private fun rootSchemaCatalog(composed: Boolean = false): HookRuleCatalog {
+    // The editor keeps its save button enabled so assistive technologies can activate it
+    // and hear what is missing: a rule is ready once it no longer reads as incomplete.
+    private val ruleReady = !hasStateDescription("Règle incomplète")
+
+    protected fun rootSchemaCatalog(composed: Boolean = false): HookRuleCatalog {
         val schema =
             wireJson.parseToJsonElement(
                 """{"type":"object","${'$'}ref":"#/${'$'}defs/Input","${'$'}defs":{"Input":{"type":"object","required":["text"],"properties":{"text":{"type":"string","title":"Message","minLength":1}}}}}"""
@@ -84,6 +91,39 @@ abstract class RulesCreationCases {
                 ),
             variables = emptyList(),
         )
+    }
+
+    @Test
+    fun openingAOneShotKeepsTheExactSavedInstant() {
+        val changes = AtomicBoolean(false)
+        val instant = java.time.Instant.parse("2028-10-29T01:30:25Z").toEpochMilli()
+        compose.setContent {
+            CairnTheme {
+                ClockScheduleFields(HookRuleTrigger.C(at = instant, timezone = "Europe/Paris")) {
+                    changes.set(true)
+                }
+            }
+        }
+        compose.onNodeWithText("Date unique").assertIsDisplayed()
+        compose.runOnIdle { assertFalse(changes.get()) }
+    }
+
+    @Test
+    fun oneShotTimezoneEditAllowsAnInvalidDraftWithoutThrowing() {
+        val edited = AtomicReference<HookRuleTrigger.C>()
+        compose.setContent {
+            CairnTheme {
+                ClockScheduleFields(
+                    HookRuleTrigger.C(at = 60_000, timezone = "UTC"),
+                    changed = edited::set,
+                )
+            }
+        }
+        compose.onNodeWithText("Fuseau horaire (IANA)").performTextReplacement("Europe/Paris")
+        compose.runOnIdle {
+            assertEquals("Europe/Paris", edited.get().timezone)
+            assertEquals(null, edited.get().at)
+        }
     }
 
     @Test
@@ -621,19 +661,52 @@ abstract class RulesCreationCases {
     fun aLostReplacementResponseDoesNotWriteAnotherVersion() =
         recoverCreation(false, replace = true)
 
+    @Test
+    fun aTimezoneWhitespaceEditKeepsTheSavedOneTimeInstant() {
+        val at = java.time.Instant.parse("2027-10-31T01:30:17.234Z").toEpochMilli()
+        val initial = build.cairn.contracts.HookRuleTrigger.C(at = at, timezone = "Europe/Paris")
+        var changed: build.cairn.contracts.HookRuleTrigger.C? = null
+        compose.setContent { CairnTheme { ClockScheduleFields(initial) { changed = it } } }
+        compose.onNodeWithText("Fuseau horaire (IANA)").performTextReplacement("Europe/Paris ")
+        compose.runOnIdle {
+            assertEquals(at, changed?.at)
+            assertEquals("Europe/Paris", changed?.timezone)
+        }
+    }
+
+    @Test fun choosingTheClockAsksWhoseRightsThenWhenItRuns() = recoverCreation(false, clock = true)
+
+    @Test
+    fun acceptingAnIdenticalSavedDefinitionResetsTheClockFields() =
+        recoverCreation(false, replace = true, sameDefinitionConflict = true)
+
+    @Test
+    fun acceptingTheCompletedSaveResetsClockEditsMadeWhileSaving() =
+        recoverCreation(false, replace = true, sameDefinitionConflict = true, delaySave = true)
+
     private fun recoverCreation(
         restore: Boolean,
         reject: Boolean = false,
         replace: Boolean = false,
+        sameDefinitionConflict: Boolean = false,
+        delaySave: Boolean = false,
+        clock: Boolean = false,
     ) {
         val id = "da2dd0ad-91ce-4566-b426-77c03628f59e"
         val unavailable = AtomicBoolean(true)
+        val releaseSave = CountDownLatch(1)
         val failureMessage =
             if (reject) "Creation rejected"
             else if (replace) "Uncertain replacement" else "Uncertain creation"
         val closed = AtomicBoolean(false)
         val stored = AtomicReference<JsonObject?>(null)
         val writes = CopyOnWriteArrayList<Pair<String, JsonObject>>()
+        val initialTrigger =
+            if (sameDefinitionConflict)
+                """{"type":"clock","cron":"0 9 * * *","timezone":"Europe/Paris"}"""
+            else """{"type":"cairn","hook":"replyReady"}"""
+        // As the server names them; the editor shows Cairn's own events in French.
+        val triggerTitle = if (sameDefinitionConflict) "Clock" else "Reply ready"
         fun record(definition: JsonObject, version: Int) = buildJsonObject {
             put("id", id)
             put("revision", "revision-$version")
@@ -645,7 +718,7 @@ abstract class RulesCreationCases {
             val initial =
                 wireJson
                     .parseToJsonElement(
-                        """{"name":"Original","description":"","trigger":{"type":"cairn","hook":"replyReady"},"executionAgentId":"$MAIN_AGENT_ID","limits":{"triggeringsPerHour":60,"conversationsPerHour":5},"steps":[{"type":"action","id":"save","action":{"type":"storeValue","scope":"rule","name":"last","value":{"type":"literal","value":0}}}]}"""
+                        """{"name":"Original","description":"","trigger":$initialTrigger,"executionAgentId":"$MAIN_AGENT_ID","limits":{"triggeringsPerHour":60,"conversationsPerHour":5},"steps":[{"type":"action","id":"save","action":{"type":"storeValue","scope":"rule","name":"last","value":{"type":"literal","value":0}}}]}"""
                     )
                     .jsonObject
             stored.set(record(initial, 1))
@@ -656,7 +729,11 @@ abstract class RulesCreationCases {
                 .setHeader("Content-Type", "application/json")
                 .setBody(body)
         val catalog =
-            """{"agents":[{"agentId":"$MAIN_AGENT_ID","name":"Assistant","native":false}],"hooks":[{"agentIds":["$MAIN_AGENT_ID"],"title":"Réponse prête","description":"","payloadSchema":null,"resourceFields":[],"trigger":{"type":"cairn","hook":"replyReady"}}],"tools":[],"actions":[],"conditions":[],"operators":[],"functions":[],"variables":[],"limits":{"defaultLimits":{"triggeringsPerHour":60,"conversationsPerHour":5},"maxTriggeringsPerHour":100,"maxConversationsPerHour":10,"maxChainDepth":8,"maxConversationValuesBytes":262144,"maxWaitSeconds":604800,"maxSteps":500,"maxToolCalls":100,"maxNodes":100}}"""
+            """{"agents":[{"agentId":"$MAIN_AGENT_ID","name":"Assistant","native":false}],"hooks":[{"agentIds":["$MAIN_AGENT_ID"],"title":"$triggerTitle","description":"","payloadSchema":null,"resourceFields":[],"trigger":$initialTrigger}],"tools":[],"actions":[],"conditions":[],"operators":[],"functions":[],"variables":[],"limits":{"defaultLimits":{"triggeringsPerHour":60,"conversationsPerHour":5},"maxTriggeringsPerHour":100,"maxConversationsPerHour":10,"maxChainDepth":8,"maxConversationValuesBytes":262144,"maxWaitSeconds":604800,"maxSteps":500,"maxToolCalls":100,"maxNodes":100}}"""
+        val catalogBody =
+            if (!clock) catalog
+            else
+                """{"agents":[{"agentId":"$MAIN_AGENT_ID","name":"Assistant","native":false},{"agentId":"22222222-2222-4222-8222-222222222222","name":"Relecteur","native":false}],"hooks":[{"agentIds":["$MAIN_AGENT_ID","22222222-2222-4222-8222-222222222222"],"title":"Clock","description":"","payloadSchema":null,"resourceFields":[],"trigger":{"type":"clock","cron":"0 9 * * *","timezone":"Europe/Paris"}},{"agentIds":["$MAIN_AGENT_ID","22222222-2222-4222-8222-222222222222"],"title":"Reply ready","description":"","payloadSchema":null,"resourceFields":[],"trigger":{"type":"cairn","hook":"replyReady"}}],"tools":[],"actions":[],"conditions":[],"operators":[],"functions":[],"variables":[],"limits":{"defaultLimits":{"triggeringsPerHour":60,"conversationsPerHour":5},"maxTriggeringsPerHour":100,"maxConversationsPerHour":10,"maxChainDepth":8,"maxConversationValuesBytes":262144,"maxWaitSeconds":604800,"maxSteps":500,"maxToolCalls":100,"maxNodes":100}}"""
         MockWebServer().use { server ->
             server.dispatcher =
                 object : Dispatcher() {
@@ -664,7 +741,7 @@ abstract class RulesCreationCases {
                         val path = request.requestUrl!!.encodedPath
                         if (path.endsWith("/hook-rules/validate"))
                             return json("""{"valid":true,"problems":[],"warnings":[]}""")
-                        if (path.endsWith("/hook-rules/catalog")) return json(catalog)
+                        if (path.endsWith("/hook-rules/catalog")) return json(catalogBody)
                         if (request.method == "POST" && path.endsWith("/hook-rules")) {
                             val body =
                                 wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
@@ -680,9 +757,23 @@ abstract class RulesCreationCases {
                                 val body =
                                     wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
                                 writes += "PUT" to body
+                                if (sameDefinitionConflict && unavailable.getAndSet(false)) {
+                                    if (delaySave) {
+                                        stored.set(record(body.obj("definition")!!, 2))
+                                        if (!releaseSave.await(20, TimeUnit.SECONDS))
+                                            return json(
+                                                """{"error":"Pending save timed out"}""",
+                                                504,
+                                            )
+                                        return json(stored.get().toString())
+                                    }
+                                    stored.set(record(stored.get().obj("definition")!!, 2))
+                                    return json("""{"error":"Revision conflict"}""", 409)
+                                }
                                 if (body.text("revision") != stored.get().text("revision"))
                                     return json("""{"error":"Revision conflict"}""", 409)
-                                stored.set(record(body.obj("definition")!!, 2))
+                                val nextVersion = stored.get().text("version").toInt() + 1
+                                stored.set(record(body.obj("definition")!!, nextVersion))
                                 if (replace && unavailable.get())
                                     return json("""{"error":"$failureMessage"}""", 503)
                             }
@@ -742,11 +833,119 @@ abstract class RulesCreationCases {
                 waitFor {
                     compose.onAllNodesWithText("Nom de la règle").fetchSemanticsNodes().isNotEmpty()
                 }
+                if (clock) {
+                    val cron = compose.onNodeWithText("Cron (cinq champs)")
+                    fun sheet(text: String) = waitFor {
+                        compose.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    fun done() = compose.onNodeWithText("Terminé").performScrollTo().performClick()
+                    compose
+                        .onNodeWithContentDescription("Choisir ce qui déclenche la règle")
+                        .performClick()
+                    sheet("Horloge")
+                    compose.onNodeWithText("Horloge").performClick()
+                    // Nobody chose whose rights yet and two agents hold the clock: asked first.
+                    sheet("Relecteur")
+                    compose.onNodeWithText("Relecteur").performClick()
+                    sheet("Cron (cinq champs)")
+                    cron.performScrollTo().performTextReplacement("15 10 * * 1")
+                    done()
+                    // Choosing the clock again keeps its schedule.
+                    compose
+                        .onNodeWithContentDescription("Changer ce qui déclenche la règle : Horloge")
+                        .performClick()
+                    sheet("Réponse prête")
+                    // The picker's row, not the start node behind the sheet.
+                    compose
+                        .onNode(
+                            hasText("Horloge") and
+                                hasClickAction() and
+                                !hasContentDescription(
+                                    "Changer ce qui déclenche la règle : Horloge"
+                                )
+                        )
+                        .performClick()
+                    sheet("Cron (cinq champs)")
+                    cron.assertTextContains("15 10 * * 1")
+                    done()
+                    // Another agent later does not reopen the schedule.
+                    // The chip names the agent as the workspace knows it.
+                    compose
+                        .onNodeWithContentDescription("Avec les droits de", substring = true)
+                        .performClick()
+                    sheet("Assistant")
+                    compose.onNodeWithText("Assistant").performClick()
+                    compose.waitForIdle()
+                    assertTrue(
+                        compose
+                            .onAllNodesWithText("Cron (cinq champs)")
+                            .fetchSemanticsNodes()
+                            .isEmpty()
+                    )
+                    assertTrue(
+                        compose
+                            .onAllNodesWithText("Avec les droits de…")
+                            .fetchSemanticsNodes()
+                            .isEmpty()
+                    )
+                    return
+                }
+                if (sameDefinitionConflict) {
+                    // The clock's schedule opens from its start node, in a sheet.
+                    fun schedule() {
+                        compose
+                            .onNodeWithContentDescription("Modifier la programmation")
+                            .performClick()
+                        waitFor {
+                            compose
+                                .onAllNodesWithText("Cron (cinq champs)")
+                                .fetchSemanticsNodes()
+                                .isNotEmpty()
+                        }
+                    }
+                    fun done() = compose.onNodeWithText("Terminé").performScrollTo().performClick()
+                    val cron = compose.onNodeWithText("Cron (cinq champs)")
+                    val save = hasText("Enregistrer") and isEnabled() and ruleReady
+                    if (!delaySave) {
+                        schedule()
+                        cron.performScrollTo().performTextReplacement("15 10 * * *")
+                        done()
+                    }
+                    waitFor { compose.onAllNodes(save).fetchSemanticsNodes().isNotEmpty() }
+                    compose.onNode(save).performClick()
+                    if (delaySave) {
+                        waitFor { writes.isNotEmpty() }
+                        schedule()
+                        cron.performScrollTo().performTextReplacement("15 10 * * *")
+                        done()
+                        releaseSave.countDown()
+                    }
+                    val latest = "Utiliser la version enregistrée"
+                    waitFor {
+                        compose.onAllNodesWithText(latest).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    compose.onNodeWithText(latest).performScrollTo().performClick()
+                    schedule()
+                    cron.assertTextContains("0 9 * * *")
+                    compose
+                        .onNodeWithText("Fuseau horaire (IANA)")
+                        .performScrollTo()
+                        .performTextReplacement("UTC")
+                    done()
+                    waitFor { compose.onAllNodes(save).fetchSemanticsNodes().isNotEmpty() }
+                    compose.onNode(save).performClick()
+                    waitFor { closed.get() }
+                    val trigger = writes.last().second.obj("definition").obj("trigger")
+                    assertEquals("0 9 * * *", trigger.text("cron"))
+                    assertEquals("UTC", trigger.text("timezone"))
+                    assertEquals("revision-2", writes.last().second.text("revision"))
+                    return
+                }
                 if (replace) {
                     compose.onNodeWithText("Nom de la règle").performTextReplacement("Latest draft")
                     waitFor {
                         compose
-                            .onAllNodes(hasText("Enregistrer") and isEnabled())
+                            .onAllNodes(hasText("Enregistrer") and isEnabled() and ruleReady)
                             .fetchSemanticsNodes()
                             .isNotEmpty()
                     }
@@ -766,12 +965,29 @@ abstract class RulesCreationCases {
                     return
                 }
                 compose.onNodeWithText("Nom de la règle").performTextReplacement("Original")
+                // A new rule starts from an empty node: saving first says what is missing.
+                compose
+                    .onNode(
+                        hasText("Créer") and isEnabled() and hasStateDescription("Règle incomplète")
+                    )
+                    .performClick()
+                waitFor {
+                    compose
+                        .onAllNodesWithText("Commencez par choisir ce qui déclenche la règle.")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                assertTrue(writes.isEmpty())
+                compose
+                    .onNodeWithContentDescription("Choisir ce qui déclenche la règle")
+                    .performClick()
+                compose.onNodeWithText("Réponse prête").performClick()
                 compose.onNodeWithText("Étape").performScrollTo().performClick()
                 compose.onNodeWithText("Mémoriser une valeur").performClick()
                 compose.onNodeWithText("Terminer cette étape").performScrollTo().performClick()
                 waitFor {
                     compose
-                        .onAllNodes(hasText("Créer") and isEnabled())
+                        .onAllNodes(hasText("Créer") and isEnabled() and ruleReady)
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
@@ -786,7 +1002,7 @@ abstract class RulesCreationCases {
                 unavailable.set(false)
                 waitFor {
                     compose
-                        .onAllNodes(hasText("Créer") and isEnabled())
+                        .onAllNodes(hasText("Créer") and isEnabled() and ruleReady)
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
@@ -818,7 +1034,7 @@ abstract class RulesCreationCases {
                     restoration.emulateSavedInstanceStateRestore()
                     waitFor {
                         compose
-                            .onAllNodes(hasText("Enregistrer") and isEnabled())
+                            .onAllNodes(hasText("Enregistrer") and isEnabled() and ruleReady)
                             .fetchSemanticsNodes()
                             .isNotEmpty()
                     }
@@ -845,6 +1061,7 @@ abstract class RulesCreationCases {
                 assertEquals("Latest draft", update.obj("definition").text("name"))
                 assertEquals(2, stored.get()!!["version"]!!.jsonPrimitive.int)
             } finally {
+                releaseSave.countDown()
                 compose.runOnUiThread { mounted = false }
                 compose.waitForIdle()
                 compose.runOnUiThread { models.clear() }

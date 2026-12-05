@@ -87,10 +87,11 @@ function stepState(step: (typeof steps.value)[number]) {
       </span>
       <span class="min-w-0 flex-1">
         <span class="block" :class="expanded ? 'truncate text-xs text-muted' : 'line-clamp-2 text-base text-ink'">{{ sentence }}</span>
-        <span v-if="!expanded" class="flex items-center gap-1.5 text-2xs text-muted">
-          {{ steps.length === 1 ? '1 step' : `${steps.length} steps` }}
+        <!-- A single step is the sentence itself: only several steps or a failure need a count. -->
+        <span v-if="!expanded && (steps.length > 1 || failures)" class="flex items-center gap-1.5 text-2xs text-muted">
+          <template v-if="steps.length > 1">{{ `${steps.length} steps` }}</template>
           <template v-if="failures">
-            <span aria-hidden="true">·</span><span class="inline-flex items-center gap-1 text-coral"><span class="size-1.5 rounded-full bg-coral" />{{ failures === 1 ? '1 failure' : `${failures} failures` }}</span>
+            <span v-if="steps.length > 1" aria-hidden="true">·</span><span class="inline-flex items-center gap-1 text-coral"><span class="size-1.5 rounded-full bg-coral" />{{ failures === 1 ? '1 failure' : `${failures} failures` }}</span>
           </template>
         </span>
       </span>

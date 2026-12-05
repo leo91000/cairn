@@ -4,11 +4,11 @@
 //! limits, selection by remaining capacity, run leases, usage polling and sign-in
 //! orchestration. Each coding agent's [`Driver`] owns what differs: its official CLI's sign-in
 //! protocol, credential storage, usage reading and the credentials handed to a run.
+pub mod antigravity;
 pub mod broker;
 pub mod claude;
 pub mod codex;
 pub(crate) mod lenient;
-pub(crate) mod migration;
 pub mod opencode;
 pub(crate) mod output_redactions;
 mod record;
@@ -59,6 +59,11 @@ pub struct Lease {
 pub trait Driver: Send + Sync {
     fn accepts_api_keys(&self) -> bool {
         false
+    }
+
+    /// Whether `account`, or a new account when `None`, connects through the CLI's sign-in.
+    fn signs_in(&self, _account: Option<&Account>) -> bool {
+        !self.accepts_api_keys()
     }
 
     async fn api_key_providers(&self, _s: &Service) -> Result<Value> {
@@ -152,6 +157,7 @@ impl Provider {
             Provider::Codex => &codex::Codex,
             Provider::Claude => &claude::Claude,
             Provider::Opencode => &opencode::Opencode,
+            Provider::Antigravity => &antigravity::Antigravity,
         }
     }
 }
@@ -169,6 +175,7 @@ pub struct Accounts {
     initialized: OnceCell<()>,
     attempted: Mutex<HashMap<String, i64>>,
     polling: Mutex<()>,
+    antigravity_quota: std::sync::Mutex<antigravity::QuotaReads>,
     selection: Mutex<()>,
     connecting: Mutex<Option<String>>,
     signing_in: Mutex<Option<SignIn>>,
@@ -583,7 +590,7 @@ impl Accounts {
         let ready = accounts.iter().filter(|a| a.is_ready()).collect::<Vec<_>>();
         let mut compatible = Vec::new();
         for account in ready.iter().copied().filter(|a| a.enabled) {
-            if provider != Provider::Opencode
+            if !matches!(provider, Provider::Opencode | Provider::Antigravity)
                 || provider
                     .driver()
                     .supports(s, &account.id, model, "")
@@ -604,6 +611,11 @@ impl Accounts {
         } else if provider == Provider::Opencode && compatible.is_empty() {
             format!(
                 "No enabled {label} account supports model {model}. Choose a model available through your connections or connect its model provider."
+            )
+        } else if provider == Provider::Antigravity && compatible.is_empty() {
+            // Model inventories come from each account kind and can be briefly unavailable.
+            format!(
+                "No enabled {label} account supports model {model} right now. Choose another model, connect an account that offers it, or check its accounts in Connections."
             )
         } else if compatible.iter().any(full) {
             format!(
@@ -681,6 +693,13 @@ impl Accounts {
 
     /// Answers a run's broker request.
     pub async fn access(&self, s: &Service, lease: &Lease, request: &Value) -> Result<Value> {
+        // Antigravity can update account status when Google rejects the refresh grant.
+        // Check the lease and record that result under the normal account lock.
+        let _guard = if lease.provider == Provider::Antigravity {
+            Some(self.lock(&lease.account_id).await)
+        } else {
+            None
+        };
         let request = broker::Request::deserialize(request).unwrap_or_default();
         let ended = self
             .lease(s, &lease.run_id)
@@ -704,16 +723,7 @@ impl Accounts {
         let _guard = self.lock(id).await;
         let (id, model) = (id.to_owned(), model.to_owned());
         s.store
-            .transaction(move |db| {
-                let mut account = required(db.coding_account(&id)?, "Account not found.")?;
-                account.exhausted = Some(Exhaustion {
-                    at: now(),
-                    model,
-                    usage: account.usage.clone(),
-                });
-                db.save_coding_account(&account)?;
-                db.audit("account.exhausted", &json!({ "id": id }))
-            })
+            .transaction(move |db| db.exhaust_coding_account(&id, &model))
             .await
     }
 
@@ -773,6 +783,14 @@ impl Accounts {
         let provider = account.provider;
         let driver = provider.driver();
         if let Err(error) = driver.refresh(s, id, &models).await {
+            if provider == Provider::Antigravity && matches!(error.status, 502..=504) {
+                tracing::warn!(
+                    account_id = %id,
+                    status = error.status,
+                    "Antigravity account refresh temporarily unavailable"
+                );
+                return Ok(());
+            }
             let mut account = self.account(s, id).await?;
             account.state = AccountState::Error;
             account.error = if error.status < 500 {
@@ -804,11 +822,18 @@ impl Accounts {
                 next.push(first.id.clone());
             }
         }
+        let quota = self
+            .antigravity_quota
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let evaluated_at = now();
         Ok(accounts
             .into_iter()
             .map(|account| {
                 let is_next = next.contains(&account.id);
-                view(&account, &leases, is_next)
+                let mut item = view(&account, &leases, is_next);
+                item.antigravity_quota = quota.snapshot(&account.id, evaluated_at);
+                item
             })
             .collect())
     }
@@ -885,11 +910,9 @@ impl Accounts {
         id: Option<&str>,
     ) -> Result<CodingAgentAccount> {
         let name = valid_name(name)?;
+        // Each driver validates the format of its own credentials.
         let api_key = api_key.trim();
-        if api_key.is_empty()
-            || api_key.len() > 8192
-            || api_key.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
+        if api_key.is_empty() || api_key.len() > 65_536 {
             return Err(Error::bad("Enter a valid provider API key."));
         }
         self.initialize(s).await?;
@@ -1256,6 +1279,7 @@ fn view(account: &Account, leases: &[Lease], next: bool) -> CodingAgentAccount {
         checked_at: account.checked_at,
         last_used_at: account.last_used_at,
         usage: account.usage.clone(),
+        antigravity_quota: None,
         resets_at: usage.limiting("").and_then(|w| w.resets_at),
         remaining_percent: usage.remaining(""),
         stale: !fresh(account, driver),

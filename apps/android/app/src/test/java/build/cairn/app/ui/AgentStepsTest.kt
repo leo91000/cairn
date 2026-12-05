@@ -119,6 +119,10 @@ class AgentStepsTest {
             actionSentence(finished),
         )
         assertEquals("A réfléchi", actionSentence(presentations.take(1)))
+        assertEquals(
+            "A parcouru les fichiers",
+            actionSentence(listOf(presentActivity(command(90, "rg --files src/components")))),
+        )
         val notice =
             presentActivity(
                 RunEvent(

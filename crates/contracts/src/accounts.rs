@@ -29,7 +29,7 @@ pub enum AccountStatus {
 #[serde(default, rename_all = "camelCase")]
 pub struct CodingAgentAccount {
     pub id: String,
-    #[schemars(with = "String", pattern("^(codex|claude|opencode)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
     pub provider: AgentProvider,
     pub name: String,
     #[serde(default = "account_enabled")]
@@ -61,12 +61,38 @@ pub struct CodingAgentAccount {
     pub max_concurrent_runs: u64,
     pub active_run_ids: Vec<String>,
     pub usage: Option<AccountUsage>,
+    /// Informational model-group quotas from an explicit Antigravity check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub antigravity_quota: Option<AntigravityQuota>,
     pub remaining_percent: Option<f64>,
     #[ts(type = "number | null")]
     pub resets_at: Option<i64>,
     #[serde(default = "account_enabled")]
     pub stale: bool,
     pub exhausted: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AntigravityQuota {
+    #[ts(type = "number | null")]
+    pub checked_at: Option<i64>,
+    #[ts(type = "number")]
+    pub attempted_at: i64,
+    pub stale: bool,
+    pub windows: Vec<AntigravityQuotaWindow>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityQuotaWindow {
+    pub id: String,
+    pub label: String,
+    pub remaining_percent: f64,
+    #[ts(type = "number | null")]
+    pub resets_at: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -92,7 +118,7 @@ pub enum SignInPhase {
 #[serde(default, rename_all = "camelCase")]
 pub struct AccountSignIn {
     pub account_id: String,
-    #[schemars(with = "String", pattern("^(codex|claude|opencode)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
     pub provider: AgentProvider,
     #[schemars(with = "String", pattern("^(pending|complete|failed|cancelled)$"))]
     pub state: SignInState,
@@ -111,7 +137,10 @@ pub struct AccountSignIn {
 pub struct CodingAgentAccounts {
     pub accounts: Vec<CodingAgentAccount>,
     pub sign_in: Option<AccountSignIn>,
-    #[schemars(with = "Vec<String>", inner(pattern("^(codex|claude|opencode)$")))]
+    #[schemars(
+        with = "Vec<String>",
+        inner(pattern("^(codex|claude|opencode|antigravity)$"))
+    )]
     pub required: Vec<AgentProvider>,
 }
 
@@ -160,7 +189,7 @@ pub struct ReplaceAccountInput {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OrderAccountsInput {
-    #[schemars(with = "String", pattern("^(codex|claude|opencode)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
     pub provider: AgentProvider,
     #[schemars(with = "Vec<Uuid>", length(max = 10))]
     pub ids: Vec<String>,
@@ -169,7 +198,7 @@ pub struct OrderAccountsInput {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConnectAccountInput {
-    #[schemars(with = "String", pattern("^(codex|claude|opencode)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
     pub provider: AgentProvider,
     #[schemars(length(min = 1, max = 100))]
     pub name: String,
@@ -215,7 +244,7 @@ pub enum OrderAccountsOutput {
         overview: CodingAgentAccounts,
     },
     Unsupported {
-        #[schemars(with = "String", pattern("^(codex|claude|opencode)$"))]
+        #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
         provider: AgentProvider,
         capability: String,
         message: String,
@@ -227,7 +256,7 @@ pub enum OrderAccountsOutput {
 #[serde(rename_all = "camelCase")]
 pub struct AccountSignInProgress {
     pub account_id: String,
-    #[schemars(with = "String", pattern("^(codex|claude|opencode)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
     pub provider: AgentProvider,
     #[schemars(with = "String", pattern("^(pending|complete|failed|cancelled)$"))]
     pub state: SignInState,
@@ -248,7 +277,7 @@ pub enum AccountProvidersOutput {
         providers: Vec<ApiKeyProvider>,
     },
     Unsupported {
-        #[schemars(with = "String", pattern("^(codex|claude|opencode)$"))]
+        #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
         provider: AgentProvider,
         capability: String,
         message: String,
@@ -280,7 +309,7 @@ pub enum ConnectAccountOutput {
         path: String,
     },
     Unsupported {
-        #[schemars(with = "String", pattern("^(codex|claude|opencode)$"))]
+        #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
         provider: AgentProvider,
         capability: String,
         message: String,
@@ -290,7 +319,7 @@ pub enum ConnectAccountOutput {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountProviderInput {
-    #[schemars(with = "String", pattern("^(codex|claude|opencode)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
     pub provider: AgentProvider,
 }
 

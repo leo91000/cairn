@@ -1,10 +1,7 @@
 //! Hook rules, their immutable versions and the rights the current version uses.
-use crate::{
-    error::{Error, Result},
-    store::Db,
-};
+use crate::{error::Result, store::Db};
 use cairn_contracts::{HookRuleDefinition, HookRuleSource};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 
 pub(crate) const SCHEMA: &str = "
@@ -29,7 +26,7 @@ CREATE TABLE IF NOT EXISTS hook_rule_versions(
  version INTEGER NOT NULL CHECK(version>=1),
  definition TEXT NOT NULL CHECK(json_valid(definition) AND json_type(definition)='object' AND length(CAST(definition AS BLOB))<=524288),
  saved_by TEXT NOT NULL CHECK(length(saved_by) BETWEEN 1 AND 100),
- source TEXT NOT NULL CHECK(source IN ('app','publicMcp','installationAgent','duplicate','template')),
+ source TEXT NOT NULL CHECK(source IN ('app','publicMcp','installationAgent','duplicate','template','migration')),
  conversation_id TEXT CHECK(conversation_id IS NULL OR length(conversation_id) BETWEEN 1 AND 100),
  native_grant TEXT NOT NULL CHECK(json_valid(native_grant) AND json_type(native_grant)='object'),
  saved_at INTEGER NOT NULL CHECK(saved_at BETWEEN 0 AND 9007199254740991),
@@ -37,7 +34,7 @@ CREATE TABLE IF NOT EXISTS hook_rule_versions(
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS hook_rule_uses(
  rule_id TEXT NOT NULL REFERENCES hook_rules(id) ON DELETE CASCADE,
- kind TEXT NOT NULL CHECK(kind IN ('executionAgent','startedAgent','hook','tool','cairnHook')),
+ kind TEXT NOT NULL CHECK(kind IN ('executionAgent','startedAgent','hook','tool','cairnHook','clock')),
  agent_id TEXT NOT NULL,
  instance_id TEXT NOT NULL,
  name TEXT NOT NULL CHECK(length(name)<=200),
@@ -45,26 +42,23 @@ CREATE TABLE IF NOT EXISTS hook_rule_uses(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS hook_rule_uses_agent ON hook_rule_uses(agent_id,kind);
 CREATE INDEX IF NOT EXISTS hook_rule_uses_instance ON hook_rule_uses(instance_id,kind);
+CREATE TABLE IF NOT EXISTS hook_rule_schedules(
+ rule_id TEXT PRIMARY KEY NOT NULL REFERENCES hook_rules(id) ON DELETE CASCADE,
+ next_run INTEGER CHECK(next_run BETWEEN 0 AND 9007199254740991),
+ last_scheduled_for INTEGER CHECK(last_scheduled_for BETWEEN 0 AND 9007199254740991),
+ fired_at INTEGER CHECK(fired_at BETWEEN 0 AND 9007199254740991),
+ legacy_chain_depth INTEGER NOT NULL DEFAULT 0 CHECK(legacy_chain_depth BETWEEN 0 AND 8)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS hook_rule_schedules_due ON hook_rule_schedules(next_run) WHERE next_run IS NOT NULL;
 ";
 
-/// Version 30 to 31. No rule exists before, so nothing is converted. Earlier upgrade
-/// rehearsals may already hold the empty tables.
-pub(crate) fn upgrade(connection: &mut Connection) -> Result<()> {
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Recheck under the write lock: another startup may have completed the upgrade.
-    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if (31..=crate::store::DATABASE_VERSION).contains(&version) {
-        return Ok(());
-    }
-    if version != 30 {
-        return Err(Error::bad(
-            "Unexpected installation database version during upgrade.",
-        ));
-    }
-    tx.execute_batch(SCHEMA)?;
-    tx.pragma_update(None, "user_version", 31)?;
-    tx.commit()?;
-    Ok(())
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ScheduleRow {
+    pub rule_id: String,
+    pub next_run: Option<i64>,
+    pub last_scheduled_for: Option<i64>,
+    pub fired_at: Option<i64>,
+    pub legacy_chain_depth: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -143,6 +137,7 @@ fn source_key(source: HookRuleSource) -> &'static str {
         HookRuleSource::InstallationAgent => "installationAgent",
         HookRuleSource::Duplicate => "duplicate",
         HookRuleSource::Template => "template",
+        HookRuleSource::Migration => "migration",
     }
 }
 
@@ -170,6 +165,18 @@ fn version(row: &rusqlite::Row<'_>) -> rusqlite::Result<VersionRow> {
 }
 
 impl Db<'_> {
+    pub(crate) fn hook_rule_identity_claimed(&self, id: &str) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(
+               SELECT 1 FROM hook_rules WHERE id=?1
+               UNION ALL
+               SELECT 1 FROM hook_rule_conversations WHERE rule_id=?1
+             )",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn hook_rule(&self, id: &str) -> Result<Option<RuleRow>> {
         Ok(self
             .0
@@ -212,12 +219,20 @@ impl Db<'_> {
         Ok(())
     }
 
-    pub(crate) fn delete_hook_rule(&self, id: &str) -> Result<bool> {
-        Ok(self
-            .0
+    pub(crate) fn delete_hook_rule(&self, id: &str) -> Result<()> {
+        self.0
             .prepare_cached("DELETE FROM hook_rules WHERE id=?")?
-            .execute([id])?
-            > 0)
+            .execute([id])?;
+
+        // Dropping the alias with the rule avoids sending an old mission link
+        // to an unrelated rule that later reuses this client-supplied UUID.
+        self.0
+            .prepare_cached("DELETE FROM kv WHERE key GLOB ? AND data=?")?
+            .execute(params![
+                crate::migrations::migrated_rule_key("*"),
+                serde_json::to_string(id)?
+            ])?;
+        Ok(())
     }
 
     pub(crate) fn hook_rule_version(&self, id: &str, number: u32) -> Result<Option<VersionRow>> {
@@ -299,46 +314,56 @@ impl Db<'_> {
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tables(connection: &Connection) -> Vec<String> {
-        connection
-            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('hook_rules','hook_rule_versions','hook_rule_uses') ORDER BY name")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
+    pub(crate) fn hook_rule_schedule(&self, rule_id: &str) -> Result<Option<ScheduleRow>> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT rule_id,next_run,last_scheduled_for,fired_at,legacy_chain_depth FROM hook_rule_schedules WHERE rule_id=?",
+            )?
+            .query_row([rule_id], |row| {
+                Ok(ScheduleRow {
+                    rule_id: row.get(0)?,
+                    next_run: row.get(1)?,
+                    last_scheduled_for: row.get(2)?,
+                    fired_at: row.get(3)?,
+                    legacy_chain_depth: row.get(4)?,
+                })
+            })
+            .optional()?)
     }
 
-    #[tokio::test]
-    async fn version_thirty_gains_empty_rule_tables_once() {
-        let root = tempfile::tempdir().unwrap();
-        drop(crate::store::Store::open(root.path()).unwrap());
-        let database = root.path().join("manager.db");
-        let connection = Connection::open(&database).unwrap();
-        connection
-            .execute_batch("DROP TABLE background_jobs; DROP TABLE hook_rule_uses; DROP TABLE hook_rule_versions; DROP TABLE hook_rules; PRAGMA user_version=30;")
-            .unwrap();
-        assert!(tables(&connection).is_empty());
-        drop(connection);
+    pub(crate) fn save_hook_rule_schedule(&self, row: &ScheduleRow) -> Result<()> {
+        self.0
+            .prepare_cached(
+                "INSERT INTO hook_rule_schedules(rule_id,next_run,last_scheduled_for,fired_at,legacy_chain_depth) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(rule_id) DO UPDATE SET next_run=excluded.next_run,last_scheduled_for=excluded.last_scheduled_for,fired_at=excluded.fired_at,legacy_chain_depth=excluded.legacy_chain_depth",
+            )?
+            .execute(params![
+                row.rule_id,
+                row.next_run,
+                row.last_scheduled_for,
+                row.fired_at,
+                row.legacy_chain_depth,
+            ])?;
+        Ok(())
+    }
 
-        drop(crate::store::Store::open(root.path()).unwrap());
-        let mut connection = Connection::open(&database).unwrap();
-        assert_eq!(
-            tables(&connection),
-            ["hook_rule_uses", "hook_rule_versions", "hook_rules"]
-        );
-        let version: i64 = connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, crate::store::DATABASE_VERSION);
-        upgrade(&mut connection).unwrap();
-        connection.pragma_update(None, "user_version", 29).unwrap();
-        assert!(upgrade(&mut connection).is_err());
+    pub(crate) fn delete_hook_rule_schedule(&self, rule_id: &str) -> Result<()> {
+        self.0
+            .prepare_cached("DELETE FROM hook_rule_schedules WHERE rule_id=?")?
+            .execute([rule_id])?;
+        Ok(())
+    }
+
+    pub(crate) fn due_clock_rules(&self, at: i64) -> Result<Vec<(String, i64)>> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT rule_id,next_run FROM hook_rule_schedules
+                 WHERE next_run<=? ORDER BY next_run,rule_id",
+            )?
+            .query_map([at], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 }

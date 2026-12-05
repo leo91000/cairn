@@ -4,7 +4,9 @@ import android.app.Application
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
@@ -38,17 +40,26 @@ abstract class ChatJourneyCases {
         androidx.work.testing.WorkManagerTestInitHelper.closeWorkDatabase()
     }
 
-    protected fun exercise(sharingOnly: Boolean) {
+    protected fun exercise(sharingOnly: Boolean, reopenDraftFromRail: Boolean = false) {
         MockWebServer().use { server ->
             val chatId = "00000000-0000-4000-8000-000000000088"
             val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
             fun shareConversation() {
                 compose.onNodeWithContentDescription("Options de la conversation").performClick()
                 compose.onNodeWithText("Partager la conversation").performClick()
-                waitText("Créer le lien")
-                compose.onNode(hasSetTextAction() and hasText("24")).assertExists()
-                compose.onNode(hasSetTextAction() and hasText("24")).performTextReplacement("72")
-                compose.onNodeWithText("Créer le lien").performScrollTo().performClick()
+
+                val inSharingDialog = hasAnyAncestor(isDialog())
+                val expirationEditor = hasSetTextAction() and isEnabled() and inSharingDialog
+                compose.waitUntil(10000) {
+                    compose.onAllNodes(expirationEditor).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNode(expirationEditor).assert(hasText("24")).performTextReplacement("72")
+
+                compose
+                    .onNode(hasText("Créer le lien") and inSharingDialog)
+                    .performScrollTo()
+                    .assertIsEnabled()
+                    .performClick()
                 waitText("https://example.test/conversations/fixture-link")
                 val shareBody =
                     calls.last { it.first == "PUT" && it.second.endsWith("/share") }.third
@@ -423,7 +434,9 @@ abstract class ChatJourneyCases {
                     beaconOrigin = "",
                 )
             var compact by mutableStateOf(false)
+            lateinit var focus: FocusManager
             compose.setContent {
+                focus = LocalFocusManager.current
                 val theme by vm.theme.collectAsStateWithLifecycle("system")
                 LaunchedEffect(Unit) {
                     vm.state.first { it.ready }
@@ -447,11 +460,26 @@ abstract class ChatJourneyCases {
             }
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
             compose.waitUntil(10_000) {
-                compose.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty()
+                compose.onAllNodes(hasSetTextAction() and isFocused()).fetchSemanticsNodes().size ==
+                    1
             }
-            compose
-                .onNode(hasSetTextAction())
-                .performTextInput("Examiner le projet et préparer un compte rendu")
+            val composer = compose.onNode(hasSetTextAction())
+            if (reopenDraftFromRail) {
+                composer.performTextInput("Brouillon à conserver")
+                compose.runOnIdle { focus.clearFocus() }
+                composer.assertIsNotFocused()
+                compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+                compose.waitUntil(10_000) {
+                    compose
+                        .onAllNodes(hasSetTextAction() and isFocused())
+                        .fetchSemanticsNodes()
+                        .size == 1
+                }
+                composer.assertTextContains("Brouillon à conserver")
+                vm.api.closeStreams()
+                return@use
+            }
+            composer.performTextInput("Examiner le projet et préparer un compte rendu")
             compose.onNodeWithTag("model-picker").performClick()
             compose.onNode(hasText("Modèle du serveur") and isSelectable()).performClick()
             compose.onNodeWithTag("reasoning-slider").performSemanticsAction(
@@ -605,7 +633,7 @@ abstract class ChatJourneyCases {
             screenshot("chat-draft-dark")
             compose.runOnIdle { compact = true }
             compose.waitForIdle()
-            compose.onNodeWithContentDescription("Ajouter à la file").assertIsDisplayed()
+            compose.onNodeWithContentDescription("Envoyer maintenant").assertIsDisplayed()
             compose.onNodeWithContentDescription("Options de la conversation").assertIsDisplayed()
             System.getProperty("cairn.screenshots.dir")?.let { dir ->
                 compose
@@ -619,7 +647,7 @@ abstract class ChatJourneyCases {
                     )
             }
             compose.runOnIdle { compact = false }
-            compose.onNodeWithContentDescription("Intervenir maintenant").performClick()
+            compose.onNodeWithContentDescription("Envoyer maintenant").performClick()
             compose.waitUntil(10000) {
                 calls.any {
                     it.second.endsWith("/messages") &&
@@ -649,6 +677,10 @@ abstract class ChatJourneyCases {
                     .isNotEmpty()
             }
             compose.onNodeWithContentDescription("Nouvelle conversation").performClick()
+            compose.waitUntil(10000) {
+                compose.onAllNodes(hasSetTextAction() and isFocused()).fetchSemanticsNodes().size ==
+                    1
+            }
             assertEquals("Brouillon à conserver", vm.chatDrafts[chatId]?.text)
             compose
                 .onNode(hasContentDescription("Changer de conversation", substring = true))
@@ -663,7 +695,9 @@ abstract class ChatJourneyCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNode(hasSetTextAction() and hasText("Brouillon à conserver")).assertExists()
+            compose
+                .onNode(hasSetTextAction() and hasText("Brouillon à conserver"))
+                .assertIsNotFocused()
             vm.setTheme("system")
             vm.api.closeStreams()
         }

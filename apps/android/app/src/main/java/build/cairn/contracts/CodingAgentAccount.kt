@@ -9,6 +9,8 @@ data class CodingAgentAccount(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val activeRunIds: List<String> = listOf(),
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val antigravityQuota: AntigravityQuota? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val checkedAt: Long? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val createdAt: Long? = null,
@@ -58,7 +60,7 @@ data class CodingAgentAccount(
     init {
         require(maxConcurrentRuns >= 0L)
         priority?.let { require(it >= 0L) }
-        require(Regex("^(codex|claude|opencode)\$").containsMatchIn(provider))
+        require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(provider))
         require(Regex("^(pending|ready|error)\$").containsMatchIn(state))
         require(
             Regex("^(signIn|reconnect|paused|unavailable|waiting|full|next|low|ready)\$")

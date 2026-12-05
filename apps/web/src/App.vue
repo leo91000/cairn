@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { LocationQueryRaw } from 'vue-router'
 import type { IconName } from './icons'
 import type Chats from './views/Chats.vue'
 import {
@@ -10,7 +11,12 @@ import {
   ref,
   watch,
 } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import {
+  isNavigationFailure,
+  NavigationFailureType,
+  useRoute,
+  useRouter,
+} from 'vue-router'
 import { useAgentPortraits } from './agent-avatars'
 import {
   ownerPage,
@@ -23,10 +29,10 @@ import { useChatList } from './chat-list'
 import CommandPalette from './components/CommandPalette.vue'
 import FilColumn from './components/FilColumn.vue'
 import Icon from './components/Icon.vue'
+import NewConversationLink from './components/NewConversationLink.vue'
 import ShortcutSheet from './components/ShortcutSheet.vue'
 import ThemeControl from './components/ThemeControl.vue'
 import {
-  CalendarClock,
   Check,
   Inbox,
   Keyboard,
@@ -35,37 +41,78 @@ import {
   LogOut,
   Plus,
   Search,
+  Zap,
 } from './icons'
-import { useMissionRuns } from './mission-runs'
 import { localReads } from './reads'
 import { modifier, typingTarget } from './shortcuts'
 import { filOf, filViews } from './signal'
-import { workspaceActionsKey } from './workspace-actions'
+import { newComposerHash, workspaceActionsKey } from './workspace-actions'
+
+const emit = defineEmits<{ newComposer: [] }>()
 
 useAgentPortraits()
 const router = useRouter()
 const route = useRoute()
 const paletteOpen = ref(false)
 const shortcutsOpen = ref(false)
+const filColumn = ref<InstanceType<typeof FilColumn>>()
 const conversationView = ref<InstanceType<typeof Chats>>()
 provide(workspaceActionsKey, {
   search: () => { paletteOpen.value = true },
+  followNewConversation,
 })
+
+function closeNewComposerDialogs() {
+  emit('newComposer')
+  shortcutsOpen.value = false
+  filColumn.value?.closeSnooze()
+}
 
 function newConversation(text?: string) {
   if (route.path.startsWith('/chats') && conversationView.value?.newConversation) {
+    closeNewComposerDialogs()
     conversationView.value.newConversation(text)
     return
   }
 
-  void router.push({ path: '/chats', query: text ? { draft: text } : undefined })
+  void openNewComposer(text ? { draft: text } : undefined)
 }
 
-function followNewConversation(event: MouseEvent) {
+async function openNewComposer(query?: LocationQueryRaw) {
+  if (!conversationView.value?.focusNewComposer) {
+    // The destination may be replayed after a discard confirmation or opened on another origin.
+    await router.push({ path: '/chats', query, hash: newComposerHash })
+    return
+  }
+
+  const failure = await router.push({ path: '/chats', query })
+  const duplicate = isNavigationFailure(failure, NavigationFailureType.duplicated)
+  if (!failure || duplicate) {
+    closeNewComposerDialogs()
+    await nextTick()
+    await conversationView.value?.focusNewComposer?.(duplicate && !!(query?.agent || query?.project))
+  }
+}
+
+watch([() => route.hash, conversationView], async ([hash, view]) => {
+  if (hash !== newComposerHash || route.params.id || !view?.focusNewComposer)
+    return
+
+  const destination = { path: route.path, query: route.query }
+  closeNewComposerDialogs()
+  const failure = await router.replace(destination)
+  if (!failure && route.fullPath === router.resolve(destination).fullPath)
+    await view.focusNewComposer()
+}, { flush: 'post' })
+
+function followNewConversation(event: MouseEvent, query?: LocationQueryRaw) {
   if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)
     return
   event.preventDefault()
-  newConversation()
+  if (query)
+    void openNewComposer(query)
+  else
+    newConversation()
 }
 
 async function openTrash() {
@@ -75,11 +122,10 @@ async function openTrash() {
   conversationView.value?.openTrash?.()
 }
 
-// The three places of « Signal »: the Fil (home and conversations), Missions and the Atelier.
-const atelierPaths = ['/atelier', '/agents', '/projects', '/skills', '/rules', '/mcps', '/connections', '/plugins', '/nodes', '/settings', '/runs']
+// The three places of « Signal »: the Fil (home and conversations), Rules and the Atelier.
+const atelierPaths = ['/atelier', '/agents', '/projects', '/skills', '/mcps', '/connections', '/plugins', '/nodes', '/settings', '/runs']
 const atelierSections = computed(() => [
   { to: '/agents', label: 'Agents' },
-  { to: '/rules', label: 'Rules' },
   { to: '/projects', label: 'Projects' },
   { to: '/skills', label: 'Skills' },
   { to: '/mcps', label: 'MCPs' },
@@ -89,7 +135,7 @@ const atelierSections = computed(() => [
   { to: '/nodes', label: 'Nodes' },
   { to: '/settings', label: 'Settings' },
 ].filter(item => state.installationRole === 'owner' || !ownerPage(item.to)))
-const atelierSection = computed(() => atelierSections.value.find(item => route.path === item.to || (item.to === '/plugins' && route.path.startsWith('/plugins/')) || (item.to === '/rules' && route.path.startsWith('/rules/')) || (item.to === '/settings' && route.path.startsWith('/settings/'))))
+const atelierSection = computed(() => atelierSections.value.find(item => route.path === item.to || (item.to === '/plugins' && route.path.startsWith('/plugins/')) || (item.to === '/settings' && route.path.startsWith('/settings/'))))
 const atelierOverview = computed(() => route.path === '/atelier')
 const places: Array<{
   to: string
@@ -104,10 +150,10 @@ const places: Array<{
     keys: 'G F',
   },
   {
-    to: '/tasks',
-    label: 'Missions',
-    icon: CalendarClock,
-    keys: 'G M',
+    to: '/rules',
+    label: 'Rules',
+    icon: Zap,
+    keys: 'G R',
   },
   {
     to: '/atelier',
@@ -121,13 +167,221 @@ watch(() => [state.installationRole, route.path], () => {
     void router.replace('/atelier')
 }, { immediate: true })
 
-// A mission opened from the Fil stays in the Fil, beside it as a conversation does.
-const filPage = computed(() => route.path === '/' || route.path.startsWith('/fil/'))
+const configurationActions = computed(() => route.meta.configurationActions === true)
+const webkit = navigator.vendor === 'Apple Computer, Inc.'
+const main = ref<HTMLElement>()
+let configurationScrollAnchor: string | undefined
+const touchScrollThreshold = 8
+let actionTouch: {
+  id: number
+  x: number
+  y: number
+  time: number
+  velocity: number
+  scrolling: boolean
+} | undefined
+let actionFlickFrame = 0
+let stoppingTouch: number | undefined
+
+// Keep scrolling available from the reserved action row as well as the editor.
+function scrollFromConfigurationWheel(event: WheelEvent) {
+  const scroller = main.value
+  if (!scroller || event.ctrlKey || (!event.deltaX && !event.deltaY))
+    return
+
+  const shiftToHorizontal = event.shiftKey && !event.deltaX && !webkit
+  const horizontal = shiftToHorizontal ? event.deltaY : event.deltaX
+  const vertical = shiftToHorizontal ? 0 : event.deltaY
+  const page = event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+  const distance = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 40 : 1
+  event.preventDefault()
+  scroller.scrollBy(
+    horizontal * (page ? scroller.clientWidth : distance),
+    vertical * (page ? scroller.clientHeight : distance),
+  )
+}
+
+function scrollFromConfigurationKey(event: KeyboardEvent) {
+  const scroller = main.value
+  if (!scroller || event.defaultPrevented || event.isComposing)
+    return
+
+  const {
+    key,
+    altKey,
+    ctrlKey,
+    metaKey,
+    shiftKey,
+  } = event
+  const arrow = key === 'ArrowUp' || key === 'ArrowDown'
+  const space = key === ' ' && !(event.target instanceof HTMLButtonElement)
+  const page = key === 'PageUp' || key === 'PageDown' || space
+  const boundary = key === 'Home' || key === 'End'
+  if (!arrow && !page && !boundary)
+    return
+
+  const chromium = navigator.vendor === 'Google Inc.'
+  const firefox = navigator.vendor === ''
+  const firefoxOnMac = firefox && modifier === '⌘'
+  const backwards = key === 'ArrowUp' || key === 'PageUp' || key === 'Home' || (space && shiftKey)
+  const shiftPage = shiftKey && !altKey && !ctrlKey && !metaKey && (space || (firefox && page))
+  const edge = backwards ? scroller.scrollTop : scroller.scrollHeight
+  const viewport = scroller.clientHeight * 0.9
+  const line = webkit ? 75 : 40
+  let distance = arrow ? line : page ? viewport : edge
+
+  if (altKey || ctrlKey || metaKey || shiftKey) {
+    // Keep the focused button's scroll shortcuts when it is outside the scrollport.
+    if (webkit && arrow) {
+      if (modifier === '⌘' && metaKey)
+        distance = edge
+      else if (modifier === '⌘' && altKey)
+        distance = viewport
+    }
+    else if ((chromium || firefoxOnMac) && arrow && altKey && !ctrlKey && !metaKey && !shiftKey) {
+      distance = viewport
+    }
+    else if (firefoxOnMac && arrow && metaKey && !altKey && !ctrlKey && !shiftKey) {
+      distance = edge
+    }
+    else if (ctrlKey && !altKey && !metaKey && !shiftKey && ((firefox && !firefoxOnMac && (arrow || boundary)) || (chromium && boundary))) {
+      distance = edge
+    }
+    else if (!shiftPage) {
+      return
+    }
+  }
+
+  event.preventDefault()
+  scroller.scrollBy(0, backwards ? -distance : distance)
+}
+
+function recordConfigurationScrollAnchor(event: FocusEvent | PointerEvent) {
+  const target = event.target
+  if (!(target instanceof Element) || (event.type === 'focusin' && target === document.body))
+    return
+
+  // Keep the browser's Tab starting point in the detached row when focus falls to body.
+  configurationScrollAnchor = configurationActions.value && target.closest('#coding-configuration-actions')
+    ? route.fullPath
+    : undefined
+}
+
+function beginConfigurationSwipe(event: TouchEvent) {
+  const touch = event.touches.length === 1 ? event.touches[0] : undefined
+  actionTouch = touch
+    ? {
+        id: touch.identifier,
+        x: touch.clientX,
+        y: touch.clientY,
+        time: event.timeStamp,
+        velocity: 0,
+        scrolling: false,
+      }
+    : undefined
+}
+
+function moveConfigurationSwipe(event: TouchEvent) {
+  const scroller = main.value
+  const touch = event.touches.length === 1 ? event.touches[0] : undefined
+  if (!scroller || !actionTouch || !touch || touch.identifier !== actionTouch.id || !event.cancelable)
+    return
+
+  const deltaY = actionTouch.y - touch.clientY
+  const horizontal = Math.abs(actionTouch.x - touch.clientX)
+  const vertical = Math.abs(deltaY)
+  if (!actionTouch.scrolling && Math.max(horizontal, vertical) < touchScrollThreshold)
+    return
+
+  // Keep the gesture on the detached row while a curved swipe resolves into vertical scrolling.
+  event.preventDefault()
+  if (!actionTouch.scrolling && horizontal > vertical)
+    return
+
+  actionTouch.scrolling = true
+  scroller.scrollBy(0, deltaY)
+  actionTouch.velocity = deltaY / Math.max(1, event.timeStamp - actionTouch.time)
+  actionTouch.y = touch.clientY
+  actionTouch.time = event.timeStamp
+}
+
+function endConfigurationSwipe(event: TouchEvent) {
+  const action = actionTouch
+  actionTouch = undefined
+  const scroller = main.value
+  if (!scroller || !action?.scrolling || event.type === 'touchcancel' || event.timeStamp - action.time > 100)
+    return
+
+  // A fast release continues the flick. A finger that paused leaves the editor in place.
+  const distance = Math.min(scroller.clientHeight, Math.abs(action.velocity) * 120)
+  if (distance >= 24)
+    continueConfigurationFlick(scroller, Math.sign(action.velocity) * distance)
+}
+
+function continueConfigurationFlick(scroller: HTMLElement, distance: number) {
+  const start = scroller.scrollTop
+  const end = Math.max(0, Math.min(scroller.scrollHeight - scroller.clientHeight, start + distance))
+  if (start === end)
+    return
+
+  const startedAt = performance.now()
+  const duration = Math.min(280, Math.max(150, Math.abs(end - start) * 2))
+  const configurationRoute = route.fullPath
+  let previousTop = start
+
+  function advance(now: number) {
+    actionFlickFrame = 0
+    if (main.value !== scroller || route.fullPath !== configurationRoute || scroller.scrollTop !== previousTop)
+      return
+
+    const progress = Math.max(0, Math.min(1, (now - startedAt) / duration))
+    const eased = 1 - (1 - progress) ** 3
+    scroller.scrollTop = start + (end - start) * eased
+    previousTop = scroller.scrollTop
+    if (progress < 1)
+      actionFlickFrame = requestAnimationFrame(advance)
+  }
+
+  actionFlickFrame = requestAnimationFrame(advance)
+}
+
+function stopConfigurationFlick() {
+  if (!actionFlickFrame)
+    return false
+
+  cancelAnimationFrame(actionFlickFrame)
+  actionFlickFrame = 0
+  return true
+}
+
+function touchConfigurationScrollport(event: TouchEvent) {
+  const wasFlicking = stopConfigurationFlick()
+  stoppingTouch = wasFlicking && event.touches.length === 1 ? event.touches[0]?.identifier : undefined
+}
+
+function handOffConfigurationTouch(event: PointerEvent) {
+  // The browser has taken over a native pan or otherwise cancelled this pointer.
+  if (event.pointerType === 'touch' && event.isPrimary)
+    stoppingTouch = undefined
+}
+
+function finishConfigurationScrollportTouch(event: TouchEvent) {
+  const identifier = stoppingTouch
+  stoppingTouch = undefined
+  if (identifier === undefined || event.type === 'touchcancel' || !event.cancelable)
+    return
+
+  // Suppress a stopping tap on release, including drift the browser still considers a tap.
+  if (Array.from(event.changedTouches).some(touch => touch.identifier === identifier))
+    event.preventDefault()
+}
+
+const filPage = computed(() => route.path === '/')
 const filWorkspace = computed(() => filPage.value || route.path.startsWith('/chats'))
-const place = computed(() => filPage.value || route.path.startsWith('/chats') ? 0 : route.path.startsWith('/tasks') ? 1 : atelierPaths.some(path => route.path.startsWith(path)) ? 2 : -1)
+const place = computed(() => filPage.value || route.path.startsWith('/chats') ? 0 : route.path.startsWith('/rules') ? 1 : atelierPaths.some(path => route.path.startsWith(path)) ? 2 : -1)
 // Reading screens take the whole phone; the dock returns on the three places.
-// The agent page keeps its own save bar at the bottom.
-const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || /^\/(?:fil\/)?runs\/./.test(route.path) || route.path === '/authorize' || route.path.startsWith('/settings/'))
+// The agent and MCP pages keep their own save bar at the bottom.
+const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || /^\/runs\/./.test(route.path) || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/'))
 const chats = useChatList()
 const selectedChatId = computed(() => {
   if (!route.path.startsWith('/chats/'))
@@ -135,14 +389,12 @@ const selectedChatId = computed(() => {
   const id = route.params.id as string
   return chats.value.find(chat => chat.id === id || chat.slug === id)?.id ?? id
 })
-const runs = useMissionRuns({ eager: false })
-const fil = computed(() => filOf(chats.value, state.tasks, runs.value, localReads, undefined, state.usableAgents))
+const fil = computed(() => filOf(chats.value, localReads, undefined, state.usableAgents))
 const toRead = computed(() => filViews(fil.value).unread.length)
 const needsYou = computed(() => 0)
 // The Fil's badge: coral when something needs the user, the accent when work only waits to be read.
 const filBadge = computed(() => needsYou.value || toRead.value)
 const filBadgeLabel = computed(() => [needsYou.value ? `${needsYou.value} need you` : '', toRead.value ? `${toRead.value} to read` : ''].filter(Boolean).join(' · '))
-const missionRunning = computed(() => fil.value.live.some(item => item.taskId && item.kind === 'running'))
 
 // The owner may give or remove access to agents at any time: a member's open tab follows
 // within a short delay, and at once when it comes back into view.
@@ -156,6 +408,8 @@ function visible() {
 
 onMounted(async () => {
   document.addEventListener('keydown', key)
+  document.addEventListener('focusin', recordConfigurationScrollAnchor)
+  document.addEventListener('pointerdown', recordConfigurationScrollAnchor, true)
   document.addEventListener('visibilitychange', visible)
   usableTimer = window.setInterval(visible, USABLE_REFRESH_MS)
 
@@ -169,12 +423,16 @@ onMounted(async () => {
   }
 })
 onBeforeUnmount(() => {
+  stopConfigurationFlick()
   document.removeEventListener('keydown', key)
+  document.removeEventListener('focusin', recordConfigurationScrollAnchor)
+  document.removeEventListener('pointerdown', recordConfigurationScrollAnchor, true)
   document.removeEventListener('visibilitychange', visible)
   window.clearInterval(usableTimer)
 })
 
 watch(() => route.fullPath, () => {
+  configurationScrollAnchor = undefined
   paletteOpen.value = false
 })
 
@@ -196,13 +454,17 @@ function key(event: KeyboardEvent) {
     return
   }
 
-  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || typingTarget(event.target) || document.querySelector('dialog[open]'))
+  const dialogOpen = !!document.querySelector('dialog[open]')
+  if (event.target === document.body && configurationScrollAnchor === route.fullPath && !dialogOpen)
+    scrollFromConfigurationKey(event)
+
+  if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || typingTarget(event.target) || dialogOpen)
     return
   const letter = event.key.toLowerCase()
   if (chord && Date.now() - chord < 1200) {
     chord = 0
     chordHint.value = false
-    const destination = { f: '/', m: '/tasks', a: '/atelier' }[letter]
+    const destination = { f: '/', r: '/rules', a: '/atelier' }[letter]
     if (destination) {
       event.preventDefault()
       void router.push(destination)
@@ -287,28 +549,18 @@ function openShortcuts() {
               aria-hidden="true"
               :title="filBadgeLabel"
             >{{ filBadge }}</span>
-            <span
-              v-if="index === 1 && missionRunning"
-              class="live-dot absolute -right-1.5 -top-1"
-              aria-hidden="true"
-              title="A mission is running"
-            />
           </span>
         </RouterLink>
       </div>
-      <RouterLink v-slot="{ href }" to="/chats" custom>
-        <a
-          :href="href"
-          class="press mt-4 grid size-12 place-items-center rounded-full bg-accent text-surface shadow-[0_10px_24px_-10px_var(--color-accent)]"
-          aria-label="New conversation"
-          data-tip="New conversation"
-          data-kbd="C"
-          data-side="right"
-          @click="followNewConversation"
-        >
-          <Icon :name="Plus" :size="22" />
-        </a>
-      </RouterLink>
+      <NewConversationLink
+        class="press mt-4 grid size-12 place-items-center rounded-full bg-accent text-surface shadow-[0_10px_24px_-10px_var(--color-accent)]"
+        aria-label="New conversation"
+        data-tip="New conversation"
+        data-kbd="C"
+        data-side="right"
+      >
+        <Icon :name="Plus" :size="22" />
+      </NewConversationLink>
       <div class="mt-auto flex flex-col items-center gap-1">
         <button
           type="button"
@@ -346,70 +598,93 @@ function openShortcuts() {
         </button>
       </div>
     </nav>
+    <!-- Keep the scrollport mounted when entering or leaving a configuration route. -->
     <main
-      class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
-      :class="{
-        'page-fil': filPage,
-        'page-tasks': route.path === '/tasks',
-        'page-run': /^\/runs\/./.test(route.path),
-        'flex overflow-hidden': filWorkspace,
-        'page-chat': route.path.startsWith('/chats'),
-        'page-default': !filPage && !route.path.startsWith('/chats'),
-        // These editors own the spacing around their sticky save bar.
-        'page-flush': route.path.startsWith('/agents/') || route.path.startsWith('/settings/coding-agents/'),
-      }"
+      class="flex min-h-0 min-w-0 flex-1 flex-col"
+      @touchstart.capture.passive="touchConfigurationScrollport"
+      @touchend.capture="finishConfigurationScrollportTouch"
+      @touchcancel.capture="finishConfigurationScrollportTouch"
+      @pointercancel.capture="handOffConfigurationTouch"
     >
-      <!-- Keep the Fil's filter, scroll and selection while its reading pane changes. -->
-      <aside
-        v-if="filWorkspace"
-        class="w-88 shrink-0 border-r border-line bg-inset tablet:w-full tablet:border-0 tablet:bg-transparent"
-        :class="{ 'tablet:hidden': reading || route.path.startsWith('/fil/runs/') }"
-        aria-label="Fil"
+      <div
+        ref="main"
+        class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
+        :class="{
+          'page-fil': filPage,
+          'page-tasks': route.path === '/rules',
+          'page-run': /^\/runs\/./.test(route.path),
+          'flex overflow-hidden': filWorkspace,
+          'page-chat': route.path.startsWith('/chats'),
+          'page-default': !filPage && !route.path.startsWith('/chats'),
+          // The configuration editor keeps a visible focused control in view during resize.
+          '[&[data-configuration-visible-focus]:focus-within]:[overflow-anchor:none]': configurationActions,
+          // These editors own the spacing around their sticky save bar.
+          'page-flush': route.path.startsWith('/agents/') || (route.path.startsWith('/mcps/') && route.path !== '/mcps/callback') || route.path.startsWith('/settings/coding-agents/'),
+        }"
       >
-        <FilColumn
-          :chats="chats"
-          :selected="selectedChatId"
-          :selected-run="route.path.startsWith('/fil/runs/') ? route.params.id as string : undefined"
-        />
-      </aside>
-      <nav v-if="atelierSection || atelierOverview" class="atelier-sections -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Atelier sections">
-        <RouterLink
-          to="/atelier"
-          class="press grid size-9 shrink-0 place-items-center rounded-full transition-colors"
-          :class="atelierOverview ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
-          :aria-current="atelierOverview ? 'page' : undefined"
-          aria-label="Atelier overview"
+        <!-- Keep the Fil's filter, scroll and selection while its reading pane changes. -->
+        <aside
+          v-if="filWorkspace"
+          class="w-88 shrink-0 border-r border-line bg-inset tablet:w-full tablet:border-0 tablet:bg-transparent"
+          :class="{ 'tablet:hidden': reading }"
+          aria-label="Fil"
         >
-          <Icon :name="Layers" :size="17" />
-        </RouterLink>
-        <RouterLink
-          v-for="item in atelierSections"
-          :key="item.to"
-          :to="item.to"
-          class="press shrink-0 whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors"
-          :class="item === atelierSection ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
-          :aria-current="item === atelierSection ? 'page' : undefined"
-        >
-          {{ item.label }}
-        </RouterLink>
-      </nav>
-      <!-- Chats and the Fil stay mounted between what they open so switching swaps content in place. -->
-      <RouterView v-if="state.installationRole === 'owner' || !ownerPage(route.path)" v-slot="{ Component }">
-        <component :is="Component" ref="conversationView" :key="route.path.startsWith('/chats/') ? '/chats' : filPage ? '/' : route.path">
-          <template #account>
-            <slot name="settings-account" />
-          </template>
-          <template #installation>
-            <slot name="settings-installation" />
-          </template>
-          <template v-if="$slots['settings-installation-heading']" #installation-heading>
-            <slot name="settings-installation-heading" />
-          </template>
-          <template #sensitive>
-            <slot name="settings-sensitive" />
-          </template>
-        </component>
-      </RouterView>
+          <FilColumn
+            ref="filColumn"
+            :chats="chats"
+            :selected="selectedChatId"
+          />
+        </aside>
+        <nav v-if="atelierSection || atelierOverview" class="atelier-sections -mx-1 mb-6 flex items-center gap-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none] phone:mb-4" aria-label="Atelier sections">
+          <RouterLink
+            to="/atelier"
+            class="press grid size-9 shrink-0 place-items-center rounded-full transition-colors"
+            :class="atelierOverview ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
+            :aria-current="atelierOverview ? 'page' : undefined"
+            aria-label="Atelier overview"
+          >
+            <Icon :name="Layers" :size="17" />
+          </RouterLink>
+          <RouterLink
+            v-for="item in atelierSections"
+            :key="item.to"
+            :to="item.to"
+            class="press shrink-0 whitespace-nowrap rounded-full px-3.5 py-2 text-[13px] font-semibold transition-colors"
+            :class="item === atelierSection ? 'bg-ink text-canvas' : 'text-muted hover:bg-hover hover:text-ink'"
+            :aria-current="item === atelierSection ? 'page' : undefined"
+          >
+            {{ item.label }}
+          </RouterLink>
+        </nav>
+        <!-- Chats and the Fil stay mounted between what they open so switching swaps content in place. -->
+        <RouterView v-if="state.installationRole === 'owner' || !ownerPage(route.path)" v-slot="{ Component }">
+          <component :is="Component" ref="conversationView" :key="route.path.startsWith('/chats/') ? '/chats' : filPage ? '/' : route.path">
+            <template #account>
+              <slot name="settings-account" />
+            </template>
+            <template #installation>
+              <slot name="settings-installation" />
+            </template>
+            <template v-if="$slots['settings-installation-heading']" #installation-heading>
+              <slot name="settings-installation-heading" />
+            </template>
+            <template #sensitive>
+              <slot name="settings-sensitive" />
+            </template>
+          </component>
+        </RouterView>
+      </div>
+      <div
+        v-if="configurationActions"
+        id="coding-configuration-actions"
+        class="mx-auto w-full max-w-340 shrink-0 px-9 tablet:px-6 phone:px-3"
+        @wheel="scrollFromConfigurationWheel"
+        @keydown="scrollFromConfigurationKey"
+        @touchstart.passive="beginConfigurationSwipe"
+        @touchmove="moveConfigurationSwipe"
+        @touchend="endConfigurationSwipe"
+        @touchcancel="endConfigurationSwipe"
+      />
     </main>
     <nav v-if="!reading" class="dock fixed bottom-[max(14px,env(safe-area-inset-bottom))] left-1/2 z-30 hidden -translate-x-1/2 items-center gap-1 rounded-full border border-line bg-surface/90 p-1.5 shadow-lift backdrop-blur-md phone:flex" aria-label="Quick navigation">
       <span v-if="place >= 0" class="dock-pill absolute left-1.5 top-1.5 h-13 w-19 rounded-full bg-hover" :style="{ transform: `translateX(${place * 80}px)` }" />
@@ -431,23 +706,15 @@ function openShortcuts() {
             :class="needsYou ? 'bg-coral text-white' : 'bg-accent text-surface'"
             aria-hidden="true"
           >{{ filBadge }}</span>
-          <span v-if="index === 1 && missionRunning" class="live-dot absolute -right-2 -top-1" aria-hidden="true" />
         </span>
       </RouterLink>
-      <RouterLink v-slot="{ href }" to="/chats" custom>
-        <a
-          :href="href"
-          class="press ml-1 grid size-13 place-items-center rounded-full bg-accent text-surface shadow-[0_8px_20px_-8px_var(--color-accent)]"
-          aria-label="New conversation"
-          @click="followNewConversation"
-        >
-          <Icon :name="Plus" :size="22" />
-        </a>
-      </RouterLink>
+      <NewConversationLink class="press ml-1 grid size-13 place-items-center rounded-full bg-accent text-surface shadow-[0_8px_20px_-8px_var(--color-accent)]" aria-label="New conversation">
+        <Icon :name="Plus" :size="22" />
+      </NewConversationLink>
     </nav>
     <Transition name="signal-pop">
       <p v-if="chordHint" class="fixed bottom-6 left-1/2 z-40 m-0 flex -translate-x-1/2 items-center gap-2 rounded-full bg-bubble px-4 py-2 text-xs font-semibold text-on-bubble shadow-lift" role="status">
-        <kbd class="keycap">G</kbd> then <kbd class="keycap">F</kbd> Fil · <kbd class="keycap">M</kbd> Missions · <kbd class="keycap">A</kbd> Atelier
+        <kbd class="keycap">G</kbd> then <kbd class="keycap">F</kbd> Fil · <kbd class="keycap">R</kbd> Rules · <kbd class="keycap">A</kbd> Atelier
       </p>
     </Transition>
   </div>
@@ -461,6 +728,7 @@ function openShortcuts() {
     @close="paletteOpen = false"
     @shortcuts="openShortcuts"
     @create="newConversation"
+    @create-for-agent="agent => openNewComposer({ agent })"
     @trash="openTrash"
   />
   <ShortcutSheet v-if="shortcutsOpen" @close="shortcutsOpen = false" />

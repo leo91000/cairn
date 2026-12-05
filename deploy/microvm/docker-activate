@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+if [ "${1:-}" = docker-cli-plugin-metadata ]; then
+  printf '%s\n' '{"SchemaVersion":"0.1.0","Vendor":"Cairn","Version":"0.1.0","ShortDescription":"Start the guest Docker daemon"}'
+  exit
+fi
+[ "$#" -eq 4 ] && [ "$1" = --config ] &&
+  [ "$2" = /oldroot/mnt/docker-config ] && [ "$3" = cairngueststart ] || exit 1
+exec /usr/bin/python3 -I -S /oldroot/mnt/docker-service.py activate "$4"

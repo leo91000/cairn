@@ -46,9 +46,10 @@ See [microVM requirements and architecture](docs/MICROVMS.md).
 ```sh
 cp .env.example .env
 # Configure CAIRN_BEACON_ORIGIN for Beacon.
-versions=$(node scripts/cli-updates.mjs build-versions) \
-  && node -e 'for (const [tool, version] of Object.entries(JSON.parse(process.argv[1]))) console.log(`--build-arg=${tool.toUpperCase()}_VERSION=${version}`)' "$versions" \
-  | xargs docker compose build \
+revision=$(git rev-parse --verify HEAD) \
+  && versions=$(node scripts/release/cli-updates.mjs build-versions) \
+  && node -e 'for (const [key, value] of Object.entries(JSON.parse(process.argv[1]))) console.log(`--build-arg=${key.includes("-") ? key.replace("-", "_").toUpperCase() : `${key.toUpperCase()}_VERSION`}=${value}`)' "$versions" \
+  | xargs docker compose build --build-arg "VCS_REF=$revision" \
   && docker compose up -d
 # Approve the printed device code in the beacon app.
 docker compose exec manager cairn claim
@@ -161,11 +162,10 @@ See the [production release runbook](docs/PRODUCTION-CAIRN.md).
 
 Start a conversation from **Chats**, an agent, or a project. Project chats use Main agent by default. Steer a live response, queue and edit follow-ups, and resume conversations after a restart. See [chat behavior and architecture](docs/chats.md).
 
-On a successfully completed mission run, choose **Continue in chat** (Android:
-**Continuer en chat**) to ask follow-up questions in its saved session and
-workspace. The execution moves from the mission's run history into Chats;
-the mission and its schedule remain available for future runs. Conversion needs
-a saved session and workspace and starts no agent work until you send a message.
+From **Rules**, choose **Schedule an agent** to open a conversation at a
+specific date or on a recurring schedule. **Run now** opens a conversation
+immediately. Earlier mission runs appear as conversations with their history
+and files. See [Clock rules and the migration](docs/adr/0094-programmations-as-clock-hook-rules.md).
 
 ## Public artifact links
 

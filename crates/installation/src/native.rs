@@ -20,24 +20,41 @@ mod protection;
 mod quota;
 pub mod releases;
 mod service;
+mod spares;
 mod suspension;
 mod systemd;
 mod watchdog;
 mod workspace;
 
 pub(crate) use mode::matches as mode_matches;
+pub use quota::migration::command as pool_migration;
 pub(crate) use service::native_budget;
 pub use service::serve;
 #[cfg(test)]
-pub(crate) use service::tests::output_limit_completion;
-#[cfg(test)]
-pub(crate) use service::tests::validate_staged_plan;
+pub(crate) use service::tests::{
+    output_limit_completion, retired_cleanup_completion, validate_staged_plan,
+};
 pub use watchdog::serve as watchdog;
 
 pub(crate) const MISSING_NATIVE_JOURNAL_CODE: &str = "missing_native_journal";
 
 pub fn enabled() -> bool {
     std::env::var("CAIRN_NODE_BACKEND").is_ok_and(|value| value == "native")
+}
+
+/// A derived workload allowance can be smaller than the node owner's limit minimum.
+pub(crate) fn validate_launch_resources(
+    resources: &crate::nodes::Resources,
+) -> crate::error::Result<()> {
+    resources
+        .validate_allocation()
+        .map_err(crate::error::Error::bad)?;
+    if resources.disk_mi_b == 0 {
+        return Err(crate::error::Error::bad(
+            "Native disk allowance must be positive.",
+        ));
+    }
+    Ok(())
 }
 
 /// Metadata transitions must survive power loss before acknowledgement.

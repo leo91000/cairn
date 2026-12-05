@@ -13,7 +13,6 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       android: ${{ steps.scope.outputs.android }}
-      browser: ${{ steps.scope.outputs.browser }}
       contracts: ${{ steps.scope.outputs.contracts }}
     steps:
       - uses: actions/checkout@v7.0.1
@@ -27,13 +26,13 @@ jobs:
           node --input-type=module <<'JS'
           import { execFileSync } from 'node:child_process'
           import { appendFileSync } from 'node:fs'
-          import { validationScope } from './scripts/pr-validation-scope.mjs'
+          import { validationScope } from './scripts/ci/pr-validation-scope.mjs'
           const args = !process.env.BASE || /^0+$/.test(process.env.BASE)
             ? ['ls-tree', '-r', '--name-only', '-z', process.env.HEAD]
             : ['diff', '--name-only', '-z', process.env.BASE, process.env.HEAD]
           const files = execFileSync('git', args, { encoding: 'utf8' }).split('\0')
-          const { android, browser, contracts } = validationScope(files)
-          appendFileSync(process.env.GITHUB_OUTPUT, `android=${android}\nbrowser=${browser}\ncontracts=${contracts}\n`)
+          const { android, contracts } = validationScope(files)
+          appendFileSync(process.env.GITHUB_OUTPUT, `android=${android}\ncontracts=${contracts}\n`)
           JS
   quality:
     runs-on: ubuntu-24.04
@@ -77,102 +76,12 @@ jobs:
       - uses: ./.github/actions/setup-pnpm
         with:
           cache: true
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '21'
-      - uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools
-      - uses: gradle/actions/setup-gradle@v5
-      - run: sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0'
+      - uses: ./.github/actions/setup-android-sdk
+      - uses: ./.github/actions/setup-robolectric
       - run: pnpm validate:pr android
-  browser:
-    name: browser (same-provider resume and deliverables)
-    needs: scope
-    if: needs.scope.outputs.browser == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
-      CAIRN_BEACON_TEST_DATABASE_URL: postgres://cairn:test-only@postgres:5432/cairn_beacon_test
-    permissions:
-      contents: read
-    services:
-      postgres:
-        image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
-        env:
-          POSTGRES_USER: cairn
-          POSTGRES_PASSWORD: test-only
-          POSTGRES_DB: cairn_beacon_test
-        options: >-
-          --health-cmd "pg_isready -U cairn -d cairn_beacon_test"
-          --health-interval 5s --health-timeout 5s --health-retries 10
-    container:
-      image: mcr.microsoft.com/playwright:v1.64.1-noble@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f
-      options: --init --ipc=host
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: ./.github/actions/setup-pnpm
-        with:
-          cache: true
-      - name: Check browser image version
-        run: |
-          node --input-type=module <<'JS'
-          import { readFileSync } from 'node:fs'
-          const installed = JSON.parse(readFileSync('node_modules/@playwright/test/package.json', 'utf8')).version
-          const preinstalled = JSON.parse(readFileSync('/ms-playwright/.docker-info', 'utf8')).driverVersion
-          if (installed !== preinstalled)
-            throw new Error(`Update the pinned browser image: Playwright package ${installed}, image ${preinstalled}`)
-          JS
-      - name: Install the pinned Rust toolchain and build dependencies
-        run: |
-          node scripts/prepare-browser-build-dependencies.mjs
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.97.1
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Build the manager fixtures and web assets
-        run: |
-          cargo build --locked -p cairn-installation --bin cairn --example worker_fixture --example browser_fixture
-          cargo build --locked -p cairn-beacon --bin cairn-beacon --example beacon_sql_fixture
-          VITE_CAIRN_TEST_RESUME_DIAGNOSTICS=true pnpm exec vite build --config apps/web/vite.config.ts
-      - name: Qualify the isolated Postgres fixture
-        run: pnpm exec tsx scripts/qualify-beacon-sql-fixture.ts
-      - name: Run the saved-chat resume journey
-        timeout-minutes: 10
-        run: pnpm test:e2e --project=journeys-chats tests/e2e/chats.spec.ts --grep 'same-provider quota resume' --workers=1 --fail-on-flaky-tests
-      - name: Run rule editor and history journeys
-        timeout-minutes: 5
-        run: pnpm test:e2e --project=journeys-rules --project=layout-webkit-rules --workers=1 --retries=0 --fail-on-flaky-tests --output=test-results/rules-pages
-      - name: Run existing rule editor journeys
-        timeout-minutes: 5
-        run: pnpm test:e2e --project=journeys-rule-editor --project=layout-webkit-rule-editor --grep-invert 'formula conditions insert|changing a numeric compared field|contains keeps a numeric member|changing equality operators|nullable nested|invalid literal draft|constant mode round trip|literal list loop|schema text selection|starting an agent|adding an author condition|a newly added comparison|formula equality and editing nested|editing a comparison field preserves templates|reopening a JSON string comparison' --workers=1 --retries=0 --fail-on-flaky-tests --output=test-results/rules-editor
-      - name: Qualify rule comparisons and formulas
-        timeout-minutes: 5
-        run: pnpm test:e2e --project=journeys-rule-editor --project=layout-webkit-rule-editor --grep 'formula conditions insert|changing a numeric compared field|contains keeps a numeric member|changing equality operators' --workers=1 --retries=0 --fail-on-flaky-tests --output=test-results/rules-editor-comparisons
-      - name: Run typed rule editor journeys
-        timeout-minutes: 5
-        run: pnpm test:e2e --project=journeys-rule-editor --project=layout-webkit-rule-editor --grep 'constant mode round trip|literal list loop|schema text selection|starting an agent|adding an author condition|a newly added comparison|formula equality and editing nested|editing a comparison field preserves templates|reopening a JSON string comparison' --workers=1 --retries=0 --fail-on-flaky-tests --output=test-results/rules-editor-types
-      - name: Run rule value state journeys
-        timeout-minutes: 5
-        run: pnpm test:e2e --project=journeys-rule-editor --project=layout-webkit-rule-editor --grep 'invalid literal draft|nullable nested' --workers=1 --retries=0 --fail-on-flaky-tests --output=test-results/rules-editor-drafts
-      - name: Run deliverable preview and sharing journeys
-        timeout-minutes: 10
-        run: pnpm test:e2e deliverables.spec.ts skill-bundles.spec.ts beacon-sharing.spec.ts beacon-installations.spec.ts mcps.spec.ts --workers=2 --retries=0 --fail-on-flaky-tests --trace=on
-      - uses: actions/upload-artifact@v7.0.1
-        if: always()
-        with:
-          name: browser-resume-selection-evidence
-          path: |
-            playwright-report/
-            test-results/
-          retention-days: 14
   required:
     name: PR validation required
-    needs: [scope, quality, contracts, android, browser]
+    needs: [scope, quality, contracts, android]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -184,4 +93,4 @@ jobs:
       - name: Require every selected check to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: node scripts/pr-validation-required.mjs
+        run: node scripts/ci/pr-validation-required.mjs

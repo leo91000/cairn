@@ -1,5 +1,8 @@
 mod diagnostics;
 pub mod jsonrpc;
+mod stdio_filter;
+
+pub use stdio_filter::serve_filtered_mcp;
 
 use crate::{
     config::Config,
@@ -57,6 +60,8 @@ pub struct Rpc {
 
 pub struct Session {
     pub auth: Option<crate::accounts::codex::Client>,
+    /// The Codex release, as its app-server reported it at initialization.
+    pub(crate) release: String,
     pub rpc: Rpc,
     pub incoming: mpsc::Receiver<Incoming>,
     stop: CancellationToken,
@@ -139,6 +144,14 @@ async fn read_frame(
     bytes: &mut Vec<u8>,
     jsonrpc: bool,
 ) -> std::result::Result<(), ReadFailure> {
+    read_frame_with_limit(reader, bytes, jsonrpc.then_some(MCP_FRAME_LIMIT)).await
+}
+
+async fn read_frame_with_limit(
+    reader: &mut BufReader<impl AsyncRead + Unpin>,
+    bytes: &mut Vec<u8>,
+    limit: Option<usize>,
+) -> std::result::Result<(), ReadFailure> {
     bytes.clear();
     loop {
         let buffer = reader.fill_buf().await.map_err(ReadFailure::Io)?;
@@ -147,7 +160,7 @@ async fn read_frame(
         }
         let end = buffer.iter().position(|b| *b == b'\n').map(|i| i + 1);
         let length = end.unwrap_or(buffer.len());
-        if jsonrpc && bytes.len() + length > MCP_FRAME_LIMIT {
+        if limit.is_some_and(|limit| bytes.len() + length > limit) {
             return Err(ReadFailure::FrameLimit);
         }
         bytes.extend_from_slice(&buffer[..length]);
@@ -362,7 +375,13 @@ impl Session {
         loop {
             tokio::select! {
                 result = &mut initialize => {
-                    result?;
+                    // `{originator}/{version} ({platform})…`
+                    let agent = result?["userAgent"].as_str().unwrap_or_default().to_owned();
+                    self.release = agent
+                        .split_once('/')
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .unwrap_or_default()
+                        .to_owned();
                     break;
                 }
                 incoming = self.incoming.recv() => {
@@ -470,6 +489,7 @@ impl Session {
         });
         Ok(Self {
             auth: None,
+            release: String::new(),
             rpc,
             incoming: receiver,
             stop,
@@ -548,8 +568,24 @@ impl Rpc {
         } else {
             Duration::from_secs(20)
         };
+        self.request_as(self.next_id(), method, params, timeout)
+            .await
+    }
+
+    /// Identifies a request that may later need cancelling by its ID.
+    pub(crate) fn next_id(&self) -> u64 {
+        self.sequence.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// A request under an ID from `next_id`, bounded by `timeout` instead of the default.
+    pub(crate) async fn request_as(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let started = Instant::now();
-        let id = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let diagnostic_request = self
             .diagnostics
             .as_ref()
@@ -630,9 +666,7 @@ impl Rpc {
 }
 
 fn unavailable() -> Error {
-    Error::unavailable(
-        "Codex disconnected before finishing the operation. Try again or resume the conversation.",
-    )
+    Error::unavailable("Codex disconnected before finishing the operation.")
 }
 
 #[cfg(test)]

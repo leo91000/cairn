@@ -38,6 +38,7 @@ impl Fixture {
             runner_url: "http://unused-runner:4311".into(),
             opencode_bin: common::fixture("opencode.mjs"),
             opencode_go_usage_url: "http://127.0.0.1:1/usage".into(),
+            antigravity_bin: "agy".into(),
             ..common::config(root.path())
         })
         .await
@@ -297,6 +298,24 @@ async fn opencode_delegation_discovers_automatic_models_and_rejects_unconnected_
     let catalog = &response["structuredContent"];
     assert_eq!(catalog["models"][0]["model"], "auto/ling-3-1-flash-free");
     assert!(!catalog.to_string().contains("synthetic-delegation-go-key"));
+
+    let response = project_workspaces::rpc(
+        &f.s,
+        &turn.token,
+        "tools/call",
+        &json!({
+            "name": "task_models",
+            "arguments": {
+                "provider": "opencode",
+                "availabilityOnly": true,
+            },
+        }),
+    )
+    .await
+    .unwrap();
+    assert_ne!(response["isError"], true, "{response}");
+    assert_eq!(response["structuredContent"]["connected"], true);
+    assert_eq!(response["structuredContent"]["models"], json!([]));
 
     // An explicitly requested connection remains supported when it is connected.
     let pinned = f
@@ -992,14 +1011,10 @@ async fn preparation_failures_reach_the_requester_and_are_redacted_after_deletio
     .await
     .unwrap();
     f.s.chat_tick(&HashSet::new()).await.unwrap();
-    let error =
-        f.s.store
-            .kv(&format!("chat-error:{child}"))
-            .await
-            .unwrap()
-            .unwrap();
+    let detail = f.s.chat_detail(child).await.unwrap();
+    let error = detail["error"].clone();
     assert!(!error.as_str().unwrap().is_empty());
-    assert!(f.s.chat_detail(child).await.unwrap()["run"].is_null());
+    assert!(detail["run"].is_null());
 
     let status = delegation::status(&f.s, &turn.token, &json!({ "chatId": child }))
         .await

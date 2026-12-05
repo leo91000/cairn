@@ -48,7 +48,7 @@ pub(crate) const SETTINGS_OPERATIONS: &[SettingsOperation] = &[
     SettingsOperation {
         name: "get_coding_agent_configuration",
         scope: "read",
-        description: "Read effective editable native Codex, Claude Code or OpenCode configuration, installation inheritance, form fields, revision and managed restrictions. Credentials are never included.",
+        description: "Read effective editable native Codex, Claude Code, OpenCode or Antigravity configuration, installation inheritance, form fields, revision and managed restrictions. Credentials are never included.",
     },
     SettingsOperation {
         name: "preview_coding_agent_configuration",
@@ -68,7 +68,7 @@ pub(crate) const SETTINGS_OPERATIONS: &[SettingsOperation] = &[
     SettingsOperation {
         name: "get_installation_overview",
         scope: "read",
-        description: "Count retained runs by status, agents, projects and missions, with host concurrency.",
+        description: "Count retained runs by status, agents, projects and hook rules, with host concurrency.",
     },
     SettingsOperation {
         name: "list_audit",
@@ -354,7 +354,7 @@ impl Db<'_> {
             runs_by_status,
             agents: count("agents")?,
             projects: count("projects")?,
-            missions: count("missions")?,
+            hook_rules: count("hook_rules")?,
             concurrency,
         })
     }

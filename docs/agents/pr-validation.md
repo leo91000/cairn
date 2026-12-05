@@ -40,7 +40,7 @@ suites; the behavior map determines the additional qualification required.
 
 | Suite | Coverage and prerequisites |
 | --- | --- |
-| `quality` | Formatting, lint, JS/TS regression tests, type checking and web build. |
+| `quality` | Formatting, lint, JS/TS regression tests, type checking, web build and Python 3 guest Docker service tests. |
 | `contracts` | Regeneration without a diff, Kotlin contract corpus, generated API schemas. Requires the pinned Rust toolchain and JDK 21. |
 | `rust` | Workspace Clippy on every target, with warnings denied. Requires native build dependencies. |
 | `backend` | Workspace Rust tests and documentation examples through the isolated backend launcher. Use a disposable Postgres database for Beacon tests. |
@@ -52,6 +52,12 @@ affected code and the full qualification workflows for specialist coverage:
 
 - UI changes require the relevant browser and Android device journeys;
   [Android validation](../../apps/android/VALIDATION.md) documents the device tools.
+  Run the affected Playwright projects against the committed PR source and
+  record the commands and results in the PR as part of local validation. Use
+  `pnpm validate:pr browser` when the affected browser coverage is uncertain.
+  If the local host cannot run the required browser journeys, dispatch
+  `gh workflow run ci.yaml --ref <branch> -f validation-only=true` and record
+  the successful run for that commit.
 - Networking changes require the affected topologies in
   `tests/e2e/network-qualification.spec.ts` and the native Android direct-network scenarios;
   use the commands and environment in `.github/workflows/ci.yaml`.
@@ -62,7 +68,7 @@ affected code and the full qualification workflows for specialist coverage:
   against an offline loopback master and observes its heartbeat; the immutable
   reference keeps its original controller entry point. This exercises pre-runtime
   legacy IO initialization during conversion without a production connection.
-- Firecracker changes require `scripts/test-firecracker-discard.sh` where
+- Firecracker changes require `scripts/ci/test-firecracker-discard.sh` where
   relevant. Container/release changes require the corresponding image smoke
   tests. Use disposable infrastructure with the required KVM/ublk capabilities.
 
@@ -105,19 +111,24 @@ candidate image ID is unchanged. It refuses local/self-hosted/publishing paths
 and fails if reclaimed capacity is still insufficient; it removes no workspaces,
 credentials or running images.
 
-Full qualifications run the resolved OpenCode and Claude Code native adapters,
-plus the Plan boundary checks for the resolved Claude Code and Codex releases,
+Full qualifications run the resolved OpenCode, Claude Code and Antigravity native
+adapters (Antigravity's release is downloaded from Google's manifest and checked
+against its SHA-512), plus the Plan boundary and side-question checks for the
+resolved Claude Code and Codex releases,
 in one separate 30-minute `cli-qualification` job after the normal backend suite.
 It checks out the same commit, builds its test binaries on its own runner and
 preserves the native adapter, supported-release resume and rollback checks.
 The backend job retains its complete test workload, measurements, namespace
-qualification and doctests within its existing 30-minute budget. Backend-only
+qualification and doctests within its 40-minute job budget. The main test step
+retains its 30-minute limit. Backend-only
 and diagnostic dispatches skip this job; they do not resolve engine releases.
 The native controller preflight, post-suite bootstrap/terminal measurements and
 namespace test compilation keep `--workspace --lib`, retaining the dependency
 features used by the workspace suite. The preflight keeps its installation package
 filter and native service/files test filters, so it executes the same cases before
 building every test binary.
+See the [close drain](../NATIVE-CLOSE-DRAIN-MEASUREMENTS.md) and
+[terminal metadata](../NATIVE-TERMINAL-REASONS.md) measurement procedures.
 Package-only selection changes Cargo's unified dependency graph and rebuilds the
 installation test library. Exact case filters and the namespace executable check
 still select the intended installation tests.
@@ -125,13 +136,13 @@ Image publication requires both jobs to succeed. When physical migration is
 selected for a full run, it waits for both jobs; a backend-only migration run
 continues to require only the backend suite.
 
-The backend installs nextest with `scripts/install-nextest-ci.mjs`. Its official
+The backend installs nextest with `scripts/ci/install-nextest-ci.mjs`. Its official
 GitHub release asset ID, size and SHA256 are pinned; acquisition uses the release
 asset API because the public download URL has returned persistent 504s. The
 digest also matches the immutable install-action manifest cited in the helper.
 One 120-second download budget covers the API response, its single allowed
 release-assets redirect and body. No fallback installer or job retry is used.
-The three-minute step remains inside the unchanged 30-minute backend job.
+The three-minute step remains inside the 40-minute backend job.
 Integrity and executable version verification precede replacing the tool.
 Closed response metadata on stderr distinguishes the API and asset status/type,
 numeric size/quota headers and the failure phase. It records no URL, signed
@@ -178,10 +189,11 @@ publish, promotion and deployment jobs are skipped.
 
 ### Bounded native dependency setup
 
-The five native test-dependency callers (`rust-check`, `backend`,
-`cli-qualification`, `backend-migration-qualification` and `node-checks`) use
-`scripts/install-native-ci-dependencies.mjs`. Its closed native profile preserves
-`libclang-dev age e2fsprogs fakeroot`; update/install have 120/360-second work
+The six native test-dependency callers (`rust-check`, `backend`,
+`cli-qualification`, `backend-migration-qualification`, `node-checks` and
+`storage-development`) use
+`scripts/ci/install-native-ci-dependencies.mjs`. Its closed native profile preserves
+`libclang-dev age e2fsprogs fakeroot xfsprogs`; update/install have 120/360-second work
 budgets, noninteractive sudo and bounded acquisition/lock waits. Phase markers
 contain fixed status fields, and owned process groups are cleaned before returning
 failure, timeout or interruption. The ten-minute step bound and existing job
@@ -201,6 +213,12 @@ the existing kill-after allowance clipped to the original outer phase budget.
 Missing or unreadable closure remains explicit unknown/non-green, retaining an
 original failure code and refusing the next phase. Neither side starts subsequent
 phases after failure.
+
+On GitHub-hosted runners the owned native update group replaces the West EC2
+Ubuntu mirror entry with Azure HTTPS before APT reads it. The West route has stalled
+during the `libclang-18-dev` package transfer even after a successful index
+update. The existing Ubuntu suites, signing keyring and fallback entries keep
+their configuration. The update phase's deadline and cancellation cover the edit.
 
 The helper retains a closed `android-network` profile (90/90 seconds), but the
 Android direct job uses the newer `prepare-network-tools.mjs` preflight instead;
@@ -237,7 +255,7 @@ The fixed wrapper runs `cargo build --locked -p cairn-installation --bin cairn`
 from the immutable candidate, then exactly once:
 
 ```sh
-node scripts/test-backend.mjs --nextest -p cairn-installation --lib --test-threads 8 --no-fail-fast --color never --status-level all -E 'test(agent_avatars::tests::) | test(authorization::tests::) | test(authorization::jobs::tests::)'
+node scripts/dev/test-backend.mjs --nextest -p cairn-installation --lib --test-threads 8 --no-fail-fast --color never --status-level all -E 'test(agent_avatars::tests::) | test(authorization::tests::) | test(authorization::jobs::tests::)'
 ```
 
 Both commands stay inside the existing owned-command supervisor and actual
@@ -272,17 +290,21 @@ skip or weaken it because the diagnostic passed.
 
 The observer remains at the workflow commit while isolated worktrees hold the
 pinned sources. Backend phases are insertion-only additions to that source's
-isolated launcher. Native diagnostics build both exact sources, checksum their
-binaries and keep each archived private fixture paired with its own binaries.
+isolated launcher. The script paths are selected from the candidate's Git tree,
+including candidates before the script reorganization. Native diagnostics
+build both exact sources, checksum their binaries and keep each archived
+private fixture paired with its own binaries.
 Both fixtures receive the same insertion-only phase/stack observer; artifact
 manifests preserve the original and observed hashes. The comparison does not
 silently move to the observer commit's first parent.
 
 Backend-only diagnostics provision the candidate's Node resolution context
 after setup-pnpm has installed the observer's dependencies. The bridge requires
-identical package/lock/workspace bytes in both pinned Git sources and working
-trees, a physical complete pnpm12.3.4 installation, its exact application lock
-document and the declared versions of every direct provider, official-client,
+the exact bytes of both pinned Git sources in their working trees. Lock and
+workspace files must also match between the two sources. Their package manifests
+may differ only by the known script path moves in this reorganization. The
+bridge checks a physical complete pnpm12.3.4 installation, its exact application
+lock document and the declared versions of every direct provider, official-client,
 stdio and tsx dependency. Root importer identities (including peer versions)
 determine the canonical virtual-store package paths. The receipt binds those
 paths, manifest bytes, and each required ESM entrypoint's canonical path and
@@ -402,6 +424,7 @@ contracts and Android unit/lint checks when their inputs change. Its aggregate
 `PR validation required` check succeeds only when each selected job succeeds.
 Configure that check as required in the repository's main-branch rules. The
 targeted Firecracker regression workflow remains on relevant changes.
+The browser journeys run as part of local validation and the full qualification.
 
 The complete `Quality and container` and `Android` workflows run nightly, on
 manual dispatch, and on version tags. They retain the existing browser/device,

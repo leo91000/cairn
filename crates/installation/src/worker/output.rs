@@ -1,4 +1,4 @@
-use super::checkpoint::{Checkpoint, EventChanges, RunCheckpoint};
+use super::checkpoint::{Checkpoint, EventChanges};
 use crate::{config::now, error::Result, run_output, service::Service, validation::text};
 use cairn_contracts::EventKind;
 use serde_json::{Value, json};
@@ -26,6 +26,12 @@ pub(super) struct Output {
     pub kind: OutputKind,
     pub raw: String,
     pub received: Instant,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Attempt {
+    pub previously_launched: bool,
+    pub antigravity_adapter: bool,
 }
 
 impl Output {
@@ -269,7 +275,7 @@ pub(super) async fn record(
     s: &Service,
     output: &Output,
     checkpoint: &Checkpoint,
-    previously_launched: bool,
+    attempt: Attempt,
     secrets: &[String],
     log_total: &mut usize,
     activity: &mut crate::performance::Activity,
@@ -331,33 +337,185 @@ pub(super) async fn record(
         mark_output_interrupted(checkpoint).await?;
         return Ok(false);
     }
-    if event["type"] == "runner.start_rejected" {
-        let run = s.store.run(id).await?;
-        let first_rejected = !previously_launched
-            && run["sessionId"].is_null()
-            && checkpoint.read(RunCheckpoint::managed).await;
-        if first_rejected && run["chatExecution"].is_object() {
-            let mut execution = run["chatExecution"].clone();
-            execution["recovery"] = false.into();
-            s.store
-                .update_run_boundary(id, serde_json::json!({ "chatExecution": execution }))
+    if event["type"] == "antigravity.controller_unstarted" {
+        if attempt.antigravity_adapter
+            && let Some(runner) = event["runnerId"].as_str().filter(|id| !id.is_empty())
+            && let Some(turn) = event["turnId"].as_str().filter(|id| !id.is_empty())
+        {
+            let (id, runner, turn) = (id.to_owned(), runner.to_owned(), turn.to_owned());
+            checkpoint
+                .decide(move |saved, db| {
+                    if saved.antigravity_controller_turn.as_deref() != Some(&turn)
+                        || saved.runner_id() != Some(&runner)
+                        || saved.completed()
+                    {
+                        return Ok(());
+                    }
+                    let Some(progress) = saved.progress.as_ref().filter(|progress| {
+                        progress.runner_id.as_deref() == Some(&runner)
+                            && progress.turn_id == saved.launched_turn
+                    }) else {
+                        return Ok(());
+                    };
+                    let execution = progress.execution_id.clone();
+                    saved.restore_unstarted_antigravity_stop(
+                        db,
+                        &id,
+                        &execution,
+                        attempt.previously_launched,
+                    )
+                })
                 .await?;
         }
+        return Ok(false);
+    }
+    if event["type"] == "antigravity.stop_disposition" {
+        if attempt.antigravity_adapter
+            && let Some(execution) = event["attemptId"].as_str().filter(|id| !id.is_empty())
+            && let Some(message) = event["messageId"].as_str().filter(|id| !id.is_empty())
+            && let Some(requires_input) = event["requiresFreshInput"].as_bool()
+        {
+            let input_never_started = event["inputNeverStarted"] == true;
+            let (id, execution, message) =
+                (id.to_owned(), execution.to_owned(), message.to_owned());
+            checkpoint
+                .decide(move |saved, db| {
+                    let current_attempt = saved
+                        .progress
+                        .as_ref()
+                        .is_some_and(|progress| progress.execution_id == execution);
+                    if current_attempt
+                        && saved.launched_turn.as_deref() == Some(message.as_str())
+                        && db
+                            .run(&id)?
+                            .is_some_and(|run| run["chatExecution"]["messageId"] == message)
+                    {
+                        if requires_input {
+                            saved.antigravity_fresh_input_for = Some(message);
+                            db.change_run(
+                                &id,
+                                crate::runs::RunChanges {
+                                    resume_available: Some(false),
+                                    ..Default::default()
+                                },
+                            )?;
+                        } else if input_never_started && !saved.completed() {
+                            saved.restore_unstarted_antigravity_stop(
+                                db,
+                                &id,
+                                &execution,
+                                attempt.previously_launched,
+                            )?;
+                        }
+                        saved.antigravity_stop_observed_for = Some(execution);
+                    }
+                    Ok(())
+                })
+                .await?;
+        }
+        return Ok(false);
+    }
+    if event["type"] == "runner.start_rejected" {
+        let run = s.store.run(id).await?;
+        let capacity_rejected = event["capacityRejection"] == true;
+        let rejection_proven = !attempt.antigravity_adapter || capacity_rejected;
+        let (first_rejected, restore_antigravity_turn, probe_retry_rejected, paid_retry_rejected) =
+            checkpoint
+                .read(|saved| {
+                    let without_session = run["sessionId"].is_null() && saved.managed();
+                    let message = text(&run["chatExecution"], "messageId");
+                    let canonical_antigravity = capacity_rejected
+                        && attempt.antigravity_adapter
+                        && saved.managed()
+                        && saved.launched_turn.as_deref() == Some(message);
+                    let first = !attempt.previously_launched
+                        && without_session
+                        && (!attempt.antigravity_adapter
+                            || (canonical_antigravity
+                                && saved.launched_turn_before.as_deref() != Some(message)));
+                    // A relay can synthesize an HTTP failure after losing the
+                    // controller's response. Only canonical capacity refusals
+                    // positively prove this startup did not reach the provider.
+                    let probe_retry = capacity_rejected
+                        && saved.antigravity_probe_retry.as_ref().is_some_and(|retry| {
+                            retry.started
+                                && saved.launched_turn.as_deref() == Some(retry.message_id.as_str())
+                                && run["chatExecution"]["messageId"].as_str()
+                                    == Some(retry.message_id.as_str())
+                        });
+                    let paid_retry = capacity_rejected
+                        && attempt.antigravity_adapter
+                        && saved.antigravity_paid_turn.is_some()
+                        && saved.antigravity_paid_turn == saved.launched_turn
+                        && saved.pending_paid_admission.as_ref().is_some_and(|paid| {
+                            paid.provider_cause.is_some()
+                                && saved.runner_id() == Some(paid.attempt.as_str())
+                        });
+                    (
+                        first,
+                        canonical_antigravity && saved.launched_turn_before.is_some(),
+                        probe_retry && without_session,
+                        paid_retry,
+                    )
+                })
+                .await;
+        let execution =
+            if (first_rejected || probe_retry_rejected) && run["chatExecution"].is_object() {
+                let mut execution = run["chatExecution"].clone();
+                execution["recovery"] = false.into();
+                Some(execution)
+            } else {
+                None
+            };
 
         let message = truncate(
             &run_output::redact(text(&event, "message"), secrets),
             ERROR_LIMIT,
         );
+        let native_preparation_refused = first_rejected
+            && capacity_rejected
+            && crate::native::policy::native(&run["snapshot"]["agent"])
+            && event["nativePreparationRefusal"] == true;
+        let id = id.to_owned();
         checkpoint
-            .update(|c| {
-                c.start_rejected = Some(true);
-                c.last_error = Some(Some(message));
-                if first_rejected {
-                    // Persist retry intent before fencing can fail. Settlement
-                    // and every subsequent launch still require a successful fence.
-                    c.launched = Some(false);
-                }
-            })
+            .update_and_publish(
+                |c| {
+                    c.start_rejected = Some(rejection_proven);
+                    c.native_preparation_refused_at =
+                        native_preparation_refused.then(crate::config::now);
+                    if probe_retry_rejected && let Some(retry) = &mut c.antigravity_probe_retry {
+                        retry.started = false;
+                    }
+                    if paid_retry_rejected {
+                        c.antigravity_paid_turn = None;
+                    }
+                    c.last_error = Some(Some(message));
+                    if first_rejected {
+                        // Persist retry intent before fencing can fail. Settlement
+                        // and every subsequent launch still require a successful fence.
+                        c.launched = Some(false);
+                        // Only this attempt's launch is undone.
+                        c.launched_turn = c.launched_turn_before.take();
+                    } else if restore_antigravity_turn {
+                        c.launched_turn = c.launched_turn_before.take();
+                    }
+                },
+                move |db| {
+                    if let Some(execution) = execution {
+                        db.update_run_boundary(&id, &json!({ "chatExecution": execution }))?;
+                    }
+                    if paid_retry_rejected && run["sessionId"].is_string() {
+                        db.change_run(
+                            &id,
+                            crate::runs::RunChanges {
+                                resume_available: Some(true),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                    Ok(())
+                },
+            )
             .await?;
         return Ok(false);
     }
@@ -394,13 +552,24 @@ pub(super) async fn record(
         if !conversation && !activity_item {
             *log_total = log_total.saturating_add(serialized.len());
         }
-        store_event(s, id, &serialized, &event, &stored, checkpoint, secrets).await?;
+        store_event(
+            s,
+            &serialized,
+            &event,
+            &stored,
+            checkpoint,
+            secrets,
+            attempt.antigravity_adapter,
+        )
+        .await?;
     }
     if event["type"] == "turn.completed" {
         // Title failures cannot change the outcome of the user's turn.
         let _ = crate::chat_titles::enqueue(s, id).await;
     }
-    Ok(exhausted)
+    // Antigravity records quota against the lease. Resubmission for quota
+    // requires user action, including when another account has capacity.
+    Ok(exhausted && !attempt.antigravity_adapter)
 }
 
 /// The trusted relay explicitly reports lost output. Other unsupported frames
@@ -496,19 +665,40 @@ async fn handle_chat_control(
     Ok(true)
 }
 
-/// Derives checkpoint and run changes from the redacted adapter frame. The
-/// transaction that publishes the event also owns all of these durable changes.
-async fn apply_event(
+/// Publishes a redacted adapter event and its durable effects together.
+async fn store_event(
     s: &Service,
+    raw: &str,
     event: &Value,
     stored: &Value,
     checkpoint: &Checkpoint,
-    kind: EventKind,
-    text_value: String,
     secrets: &[String],
+    antigravity_adapter: bool,
 ) -> Result<()> {
+    let value = stored["item"]
+        .get("text")
+        .or_else(|| stored["item"].get("aggregated_output"))
+        .or_else(|| stored["error"].get("message"));
+    let text_value = value.map_or_else(
+        || raw.to_owned(),
+        |v| v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+    );
+    let kind = match text(stored, "type") {
+        "" => "output",
+        kind => kind,
+    };
+    let kind = EventKind::from_adapter(kind);
+    if matches!(kind, EventKind::External(_)) {
+        tracing::warn!(
+            run_id = checkpoint.id,
+            "Unknown coding-agent event retained as redacted adapter data"
+        );
+    }
+
     let provider_failure = event["type"] == "turn.failed";
     let controller_failure = event["type"] == "runner.failed";
+    let antigravity_probe_failed =
+        provider_failure && event["error"]["code"] == crate::antigravity::CLI_UNAVAILABLE_CODE;
     let failure = text(&event["error"], "message");
     let failure = if provider_failure && failure.is_empty() {
         "Agent turn failed."
@@ -519,10 +709,18 @@ async fn apply_event(
         let message = truncate(&run_output::redact(failure, secrets), ERROR_LIMIT);
         let mut error = run_output::payload(&event["error"], secrets);
         error["message"] = message.clone().into();
-        let cause = provider_failure
-            .then(|| crate::run_retry::Cause::classify(&error))
+        let antigravity = (antigravity_adapter && provider_failure)
+            .then(|| crate::antigravity::retry_cause(&error))
             .flatten();
-        (message, cause)
+        let antigravity_retry = antigravity
+            .is_some()
+            .then(|| error["retryAfterMs"].as_i64());
+        let cause = antigravity.or_else(|| {
+            provider_failure
+                .then(|| crate::run_retry::Cause::classify(&error))
+                .flatten()
+        });
+        (message, cause, antigravity_retry)
     });
     let mut changes = crate::runs::RunChanges::default();
     let mut changed = false;
@@ -535,13 +733,12 @@ async fn apply_event(
         changes.boundary = Some(json!({ "contextUsage": event["usage"] }));
         changed = true;
     }
-    let message = (event["item"]["type"] == "agent_message" && event["item"]["text"].is_string())
-        .then(|| {
-            truncate(
-                &run_output::redact(text(&event["item"], "text"), secrets),
-                MESSAGE_LIMIT,
-            )
-        });
+    let item = &event["item"];
+    let reply = item["type"] == "agent_message"
+        || (event["type"] == "item.completed" && item["type"] == "proposed_plan");
+    let reply_text = text(item, "text");
+    let message = (reply && !reply_text.is_empty())
+        .then(|| truncate(&run_output::redact(reply_text, secrets), MESSAGE_LIMIT));
     let completed = event["type"] == "turn.completed";
     if completed && !event["usage"].is_null() {
         changes.boundary = Some(json!({ "usage": event["usage"] }));
@@ -554,6 +751,22 @@ async fn apply_event(
         boundary["sideQuestionsClosed"] = json!(true);
         changed = true;
     }
+    let antigravity_unavailable_session = antigravity_adapter
+        && provider_failure
+        && event["error"]["code"] == crate::antigravity::SESSION_UNAVAILABLE_CODE;
+    if antigravity_unavailable_session {
+        changes.session_id = Some(None);
+    }
+    let antigravity_requires_fresh_input = antigravity_adapter
+        && provider_failure
+        && (event["error"]["requiresFreshInput"] == true || antigravity_unavailable_session);
+    if antigravity_requires_fresh_input {
+        changes.resume_available = Some(false);
+    }
+    let antigravity_retry = failure.as_ref().and_then(|(_, _, retry)| *retry);
+    let antigravity_quota_refusal = antigravity_adapter
+        && provider_failure
+        && (event["error"]["accountQuotaExhausted"] == true || run_output::exhausted(event));
     checkpoint
         .record_event(
             kind,
@@ -561,7 +774,17 @@ async fn apply_event(
             stored.clone(),
             EventChanges {
                 run: changed.then_some(changes),
-                failure: failure.map(|(message, cause)| (message, cause, provider_failure)),
+                failure: failure.map(|(message, cause, _)| (message, cause, provider_failure)),
+                antigravity_quota_refusal,
+                antigravity_retry,
+                antigravity_requires_fresh_input,
+                antigravity_paid_outcome: antigravity_adapter
+                    && provider_failure
+                    && (event["error"]["providerOutcomeConfirmed"] == true
+                        || antigravity_probe_failed
+                        || antigravity_unavailable_session
+                        || event["error"]["code"] == crate::antigravity::PREFLIGHT_FAILED_CODE),
+                antigravity_probe_failed,
                 completed,
                 progress_complete: super::progress::same_semantics(event, stored),
                 last_message: message,
@@ -623,37 +846,6 @@ async fn speed_notice(
         ),
     };
     Ok((message, record))
-}
-
-async fn store_event(
-    s: &Service,
-    id: &str,
-    raw: &str,
-    source: &Value,
-    event: &Value,
-    checkpoint: &Checkpoint,
-    secrets: &[String],
-) -> Result<()> {
-    let value = event["item"]
-        .get("text")
-        .or_else(|| event["item"].get("aggregated_output"))
-        .or_else(|| event["error"].get("message"));
-    let value = value.map_or_else(
-        || raw.to_owned(),
-        |v| v.as_str().map_or_else(|| v.to_string(), str::to_owned),
-    );
-    let kind = match text(event, "type") {
-        "" => "output",
-        kind => kind,
-    };
-    let kind = EventKind::from_adapter(kind);
-    if matches!(kind, EventKind::External(_)) {
-        tracing::warn!(
-            run_id = id,
-            "Unknown coding-agent event retained as redacted adapter data"
-        );
-    }
-    apply_event(s, source, event, checkpoint, kind, value, secrets).await
 }
 
 fn truncate(value: &str, limit: usize) -> String {

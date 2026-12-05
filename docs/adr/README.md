@@ -93,6 +93,10 @@ for current behavior.
 | 0082 | [Explicit backend moves reuse VM disks](0082-move-vm-disks-between-execution-backends.md) |
 | 0083 | [Disques de conversation locaux à leur node, sans S3](0083-local-conversation-disks-without-s3.md) |
 | 0084 | [Drain native filesystem access per attempt](0084-native-attempt-access-drain.md) |
+| 0091 | [Failed turns return unsent messages](0091-failed-turns-return-unsent-messages.md) |
+| 0092 | [Instant native environment start](0092-instant-native-environment-start.md) |
+| 0093 | [Side questions use each engine's own side mechanism, qualified per release](0093-engine-side-questions.md) |
+| 0094 | [Les programmations sont des règles de hook déclenchées par l’Horloge](0094-programmations-as-clock-hook-rules.md) |
 
 ## Renumbered collisions
 

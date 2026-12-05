@@ -148,8 +148,28 @@ impl Db<'_> {
         self.load_questions(chat)
     }
 
+    pub(crate) fn has_open_questions(&self, chat: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT 1 FROM chat_questions q
+             WHERE q.chat_id=?1 AND q.status IN ('pending','answering') AND NOT EXISTS(
+                 SELECT 1 FROM question_import_metadata m WHERE m.question_id=q.id AND m.expires<=?2
+             ) LIMIT 1",
+            )?
+            .exists(params![chat, crate::config::now()])?)
+    }
+
+    /// Snooze activity survives answer or withdrawal of a question.
+    pub(crate) fn latest_question_at(&self, chat: &str) -> Result<Option<i64>> {
+        Ok(self
+            .0
+            .prepare_cached("SELECT max(created_at) FROM chat_questions WHERE chat_id=?")?
+            .query_row([chat], |row| row.get(0))?)
+    }
+
     /// Card metadata needs the visible pending count, without definition children.
-    pub(super) fn pending_question_summary(&self, chat: &str) -> Result<(u32, Option<i64>)> {
+    pub(crate) fn pending_question_summary(&self, chat: &str) -> Result<(u32, Option<i64>)> {
         Ok(self.0.prepare_cached("SELECT count(*),max(q.created_at) FROM chat_questions q WHERE q.chat_id=?1 AND q.status='pending' AND NOT EXISTS(SELECT 1 FROM question_import_metadata m WHERE m.question_id=q.id AND m.expires<=?2)")?
             .query_row(params![chat, crate::config::now()], |row| Ok((row.get(0)?, row.get(1)?)))?)
     }
@@ -293,12 +313,6 @@ impl Db<'_> {
             }
         }
         Ok(())
-    }
-
-    /// The only caller is the atomic v15 importer. Retired engine options had
-    /// no selection identity; retain their labels/order without inventing one.
-    pub(super) fn import_question(&self, question: &ChatQuestion) -> Result<()> {
-        self.write_question(question, question.source == "cairn")
     }
 
     fn write_question(&self, q: &ChatQuestion, validate_new: bool) -> Result<()> {

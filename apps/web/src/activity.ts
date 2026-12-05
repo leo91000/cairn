@@ -85,6 +85,8 @@ export type ActivityEntry
     attachments?: import('../../../packages/contracts/chats').ChatAttachment[]
     /** A user request for a plan turn, which explores without changing anything. */
     plan?: boolean
+    /** The agent is still writing this reply. */
+    streaming?: boolean
   }
   /** The approach a plan turn proposed; the user decides whether to implement it. */
   | {
@@ -137,7 +139,7 @@ export interface ActivityWait {
 const waitBoundaries = new Set(['turn.completed', 'turn.failed', 'chat.user', 'chat.sleep', 'chat.wait', 'chat.wait_ready', 'chat.wakeup', 'run.wait', 'run.wait_ready', 'run.wakeup'])
 const terminalStatuses = new Set(['succeeded', 'failed', 'cancelled', 'interrupted'])
 
-// Codex names the workspace server; Claude and OpenCode prefix the tool with it.
+// Codex and Antigravity name the workspace server; Claude and OpenCode prefix the tool with it.
 const workspaceWaitTool = /^(?:mcp__)?cairn_workspace(?:__|_|\.)(?:sleep|wait_for)$/
 
 const workspaceDelegateTool = /^(?:mcp__)?cairn_workspace(?:__|_|\.)delegate_task$/
@@ -225,10 +227,8 @@ export function proposedPlanApproval(events: RunEvent[], cards: TimelineEntry[] 
   if (!text(item.text).trim())
     return undefined
 
-  if (!('request_id' in item) && latest.legacyPlanApproval !== true)
-    return undefined
-
-  if ('request_id' in item && (!text(item.request_id) || (requestSource >= 0 && text(item.request_id) !== requestId)))
+  const authoredRequest = text(item.request_id)
+  if (!authoredRequest || (requestSource >= 0 && authoredRequest !== requestId))
     return undefined
 
   return `${latest.runId}:${latest.id}`
@@ -302,6 +302,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
             itemId: content.itemId,
             replyEventIds: [card.position, card.source],
             ...(content.via ? { via: content.via } : {}),
+            ...(content.state === 'running' ? { streaming: true } : {}),
           })
         }
 

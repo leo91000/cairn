@@ -5,13 +5,13 @@ use crate::worker::checkpoint::RunCheckpoint;
 use cairn_contracts::EventKind;
 
 mod handoff;
-pub(crate) mod question_migration;
 pub(crate) mod question_storage;
 pub(crate) mod questions;
 pub(crate) mod side_questions;
 
 pub use crate::waits as wait_for;
 
+use cairn_contracts::ConversationLifecycle;
 pub use handoff::{PLAN_TURN, execution_text, with_invoked_skills};
 pub use questions::{Question, QuestionField, QuestionStatus};
 pub use side_questions::side_question_prefixes;
@@ -29,7 +29,7 @@ use crate::{
 pub(crate) use handoff::handoff_context;
 use questions::{find_question, questions, save_question};
 use rusqlite::OptionalExtension;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 pub use storage::{Conversation, Message, MessageAnswer};
@@ -37,7 +37,6 @@ pub use storage::{Conversation, Message, MessageAnswer};
 pub mod engine_switch;
 #[cfg(test)]
 pub(crate) mod list_measurements;
-pub(crate) mod migration;
 #[cfg(test)]
 mod read_tests;
 pub(crate) mod storage;
@@ -147,6 +146,19 @@ fn run_is_active(run: &Value) -> bool {
     RunStatus::of(run).is_some_and(RunStatus::is_active)
 }
 
+fn can_join_current_turn(db: &Db<'_>, run: &Value) -> Result<bool> {
+    if !run_is_active(run) {
+        return Ok(false);
+    }
+    let id = text(run, "id");
+    if run["recoveryPending"] == true
+        && RunCheckpoint::load_in(db, id)?.is_some_and(|saved| saved.settled().is_some())
+    {
+        return Ok(false);
+    }
+    Ok(!RunCheckpoint::held_deadline_elapsed_in(db, id, now())?)
+}
+
 fn touch(chat: &mut Conversation) {
     chat.updated_at = now();
     chat.last_activity_at = Some(chat.updated_at);
@@ -177,14 +189,38 @@ fn conversation_view(db: &Db<'_>, chat: Conversation) -> Result<cairn_contracts:
     conversation_view_with_run(db, chat, run.as_ref())
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct PreparationFailure {
+    pub(crate) message: String,
+    pub(crate) at: i64,
+}
+
+pub(crate) fn preparation_failure(
+    db: &Db<'_>,
+    chat: &Conversation,
+) -> Result<Option<PreparationFailure>> {
+    if chat.lifecycle != ConversationLifecycle::Active {
+        return Ok(None);
+    }
+    db.kv(&format!("chat-error:{}", chat.id))?
+        .map(|stored| match stored {
+            Value::String(message) => Ok(PreparationFailure {
+                message,
+                at: chat.updated_at,
+            }),
+            value => serde_json::from_value(value).map_err(Into::into),
+        })
+        .transpose()
+}
+
 fn conversation_view_with_run(
     db: &Db<'_>,
     chat: Conversation,
     run: Option<&Value>,
 ) -> Result<cairn_contracts::Chat> {
-    use cairn_contracts::{Chat, ChatRequester, ConversationLifecycle, ConversationStatus};
-    let active = chat.lifecycle == ConversationLifecycle::Active;
+    use cairn_contracts::{Chat, ChatRequester, ConversationStatus};
     let (pending_questions, question_at) = db.pending_question_summary(&chat.id)?;
+    let last_activity_at = chat.last_activity_at.max(db.latest_question_at(&chat.id)?);
     let agent_name =
         db.0.query_row(
             "SELECT name FROM agents WHERE id=?",
@@ -245,15 +281,17 @@ fn conversation_view_with_run(
         })
         .transpose()?
         .flatten();
+    let origin_rule = crate::rules::engine::conversations::origin_rule_for_chat(db, &chat.id)?;
+    let person_participated = db.0.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversation_entry_writers WHERE chat_id=? AND writer='person')",
+        [&chat.id],
+        |row| row.get::<_, bool>(0),
+    )?;
     let compaction = Some(compaction_state(db, &chat, run)?);
     let coding_agent_switch = coding_agent::progress(db, &chat.id)?;
-    let error = if active {
-        db.kv(&format!("chat-error:{}", chat.id))?
-            .map(serde_json::from_value)
-            .transpose()?
-    } else {
-        None
-    };
+    let failure = preparation_failure(db, &chat)?;
+    let failure_at = failure.as_ref().map(|failure| failure.at);
+    let error = failure.map(|failure| failure.message);
     // Run-owned fields remain at A5/A10's explicit projection boundary.
     let run_field = |field: &str| run.as_ref().map_or(Value::Null, |run| run[field].clone());
     let provider = run
@@ -264,8 +302,14 @@ fn conversation_view_with_run(
     let mut view = Chat {
         next_selection: None,
         can_request_new_session: crate::conversation_lifecycle::can_request_new_session(&chat, run),
+        turn_returned: run
+            .map(|run| turn_returned(db, text(run, "id")))
+            .transpose()?
+            .unwrap_or(false),
         finished_at: serde_json::from_value(run_field("finishedAt"))?,
-        read_at: question_at.max(run_field("finishedAt").as_i64()),
+        read_at: question_at
+            .max(run_field("finishedAt").as_i64())
+            .max(failure_at),
         context_usage: serde_json::from_value(run_field("contextUsage"))?,
         account_wait_reason: serde_json::from_value(run_field("accountWaitReason"))?,
         account_required: serde_json::from_value(run_field("accountRequired"))?,
@@ -281,7 +325,7 @@ fn conversation_view_with_run(
         lifecycle: chat.lifecycle,
         created_at: chat.created_at,
         updated_at: chat.updated_at,
-        last_activity_at: chat.last_activity_at,
+        last_activity_at,
         trashed_at: chat.trashed_at,
         purge_at: chat.purge_at,
         restored_at: chat.restored_at,
@@ -298,6 +342,14 @@ fn conversation_view_with_run(
         requested_by: chat.requested_by,
         wakeup: chat.wakeup,
         requester,
+        origin_rule,
+        person_participated,
+        outcome: run
+            .as_ref()
+            .and_then(|run| run.get("outcome"))
+            .filter(|value| !value.is_null())
+            .cloned(),
+        snoozed_until: None,
         provider,
         compaction,
         coding_agent_switch,
@@ -380,17 +432,19 @@ fn compaction_blocker(
     }
     if run["status"] != RunStatus::Succeeded {
         return Ok(Some(
-            "Resume or resolve the last turn before compacting.".into(),
+            "Continue or resolve the last turn before compacting.".into(),
         ));
     }
-    if !run["workspaceCleanedAt"].is_null() {
+    if let Err(error) = require_workspace_not_cleaned(run) {
+        return Ok(Some(error.message));
+    }
+    let (fresh_session, held_expired) = RunCheckpoint::compaction_flags_in(db, text(run, "id"))?;
+    if held_expired {
         return Ok(Some(
-            "This workspace has been cleaned up. Start a new chat.".into(),
+            "Wait for the previous environment to stop before compacting.".into(),
         ));
     }
-    let fresh_session =
-        chat.session_restart_requested || RunCheckpoint::fresh_session_in(db, text(run, "id"))?;
-    if !run["sessionId"].is_string() || fresh_session {
+    if !run["sessionId"].is_string() || chat.session_restart_requested || fresh_session {
         return Ok(Some(
             "This conversation has no saved native session to compact.".into(),
         ));
@@ -448,7 +502,7 @@ fn compact(db: &Db<'_>, chat_id: &str, origin: &crate::native::policy::Origin) -
             "outcome": run["outcome"],
         }))?),
     };
-    continue_run(db, &chat, &run, &run, execution)?;
+    continue_run(db, &chat, &run, &run, execution, None)?;
     db.event(
         text(&run, "id"),
         &EventKind::Status,
@@ -560,26 +614,36 @@ pub(crate) fn history_run(db: &Db<'_>, id: &str) -> Result<String> {
 }
 
 /// Steering joins the running turn, whose provider, model, reasoning and speed are fixed.
-fn changes_running_agent(message: &Value, run: &Value) -> Result<bool> {
+fn changes_running_agent(message: &Message, run: &Value) -> Result<bool> {
     let agent = &run["snapshot"]["agent"];
-    let provider = Value::from(Provider::of_run(run)?.as_str());
-    let differs = |key: &str, current: &Value| {
-        !text(message, key).is_empty() && text(message, key) != current.as_str().unwrap_or("")
+    let differs = |choice: &str, current: &Value| {
+        !choice.is_empty() && choice != current.as_str().unwrap_or("")
     };
+    let provider_changed =
+        !message.provider.is_empty() && message.provider != Provider::of_run(run)?.as_str();
     // A turn without a speed runs at Standard, so asking for Standard changes nothing.
-    let speed = |value: &str| {
-        if value.is_empty() {
-            crate::models::STANDARD_SPEED.to_owned()
-        } else {
-            value.to_owned()
-        }
-    };
-    let changes_speed = !text(message, "speed").is_empty()
-        && speed(text(message, "speed")) != speed(text(agent, "speed"));
-    Ok(differs("provider", &provider)
-        || differs("model", &agent["model"])
-        || differs("reasoning", &agent["reasoning"])
-        || changes_speed)
+    let running_speed = agent["speed"]
+        .as_str()
+        .filter(|speed| !speed.is_empty())
+        .unwrap_or(crate::models::STANDARD_SPEED);
+    Ok(provider_changed
+        || differs(&message.model, &agent["model"])
+        || differs(&message.reasoning, &agent["reasoning"])
+        || (!message.speed.is_empty() && message.speed != running_speed))
+}
+
+fn retained_followup_key(message: &str) -> String {
+    format!("retained-followup:{message}")
+}
+
+fn steering_requested(db: &Db<'_>, message: &Message) -> Result<bool> {
+    Ok(message.mode == MessageMode::Steer && db.kv(&retained_followup_key(&message.id))?.is_none())
+}
+
+fn steering_fits_turn(db: &Db<'_>, message: &Message, run: &Value) -> Result<bool> {
+    Ok(steering_requested(db, message)?
+        && (!message.plan || planning(run))
+        && !changes_running_agent(message, run)?)
 }
 
 /// The coding agent a message's turn runs with: the one it names, else the running turn's
@@ -590,8 +654,9 @@ fn message_provider(db: &Db<'_>, chat: &Conversation, message: &Message) -> Resu
         return Ok(message.provider.clone());
     }
     let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
-    if message.mode == MessageMode::Steer
-        && let Some(run) = run.as_ref().filter(|run| run_is_active(run))
+    if steering_requested(db, message)?
+        && let Some(run) = run.as_ref()
+        && can_join_current_turn(db, run)?
     {
         return Ok(Provider::of_run(run)?.as_str().to_owned());
     }
@@ -634,20 +699,23 @@ fn validate_speed(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result
 }
 
 fn validate_steer(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<()> {
-    if message.mode != MessageMode::Steer {
+    if !steering_requested(db, message)? {
         return Ok(());
     }
     let Some(run) = db.run(chat.run_id.as_deref().unwrap_or(""))? else {
         return Ok(());
     };
-    if run_is_active(&run) && changes_running_agent(&serde_json::to_value(message)?, &run)? {
+    if !can_join_current_turn(db, &run)? {
+        return Ok(());
+    }
+    if changes_running_agent(message, &run)? {
         return Err(Error::conflict(
             "Queue this message to change provider, model, reasoning or speed on the next turn.",
         ));
     }
     // Steering joins the running turn with its permissions: a plan request cannot
     // restrict a turn that may already change files.
-    if run_is_active(&run) && message.plan && !planning(&run) {
+    if message.plan && !planning(&run) {
         return Err(Error::conflict(
             "Queue this message to plan on the next turn: the running turn can change files.",
         ));
@@ -705,7 +773,12 @@ fn require_sendable(
 ) -> Result<()> {
     let undelivered = messages
         .iter()
-        .filter(|message| message.status != MessageStatus::Delivered)
+        .filter(|message| {
+            matches!(
+                message.status,
+                MessageStatus::Queued | MessageStatus::Sending
+            )
+        })
         .count();
     if undelivered >= MAX_UNDELIVERED {
         return Err(Error::conflict(
@@ -723,13 +796,20 @@ fn require_sendable(
     )?;
     crate::nodes::require_node(&agent)?;
     task_projects(&agent, &serde_json::to_value(chat)?, &db.projects()?)?;
-    let cleaned = db
-        .run(chat.run_id.as_deref().unwrap_or(""))?
-        .is_some_and(|run| !run["workspaceCleanedAt"].is_null());
-    if cleaned {
-        return Err(Error::conflict(
-            "This workspace has been cleaned up. Start a new chat.",
-        ));
+    if let Some(run) = db.run(chat.run_id.as_deref().unwrap_or(""))? {
+        require_workspace_not_cleaned(&run)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn require_workspace_not_cleaned(run: &Value) -> Result<()> {
+    if !run["workspaceCleanedAt"].is_null() {
+        let message = if run["workspace"].is_string() {
+            "Workspace cleanup is in progress or incomplete. Finish cleanup before continuing."
+        } else {
+            "This workspace has been cleaned up. Start a new chat."
+        };
+        return Err(Error::conflict(message));
     }
     Ok(())
 }
@@ -747,7 +827,6 @@ fn require_current_proposal(
         event_id: i64,
         kind: String,
         has_content: bool,
-        request_kind: Option<String>,
         request_id: Option<String>,
     }
     let stale = || {
@@ -773,7 +852,8 @@ fn require_current_proposal(
         db.0.query_row(
             "SELECT id,type,CASE WHEN json_type(payload,'$.item.text')='text'
          THEN length(trim(json_extract(payload,'$.item.text'),char(9)||char(10)||char(13)||' '))>0
-         ELSE 0 END,json_type(payload,'$.item.request_id'),json_extract(payload,'$.item.request_id')
+         ELSE 0 END,CASE WHEN json_type(payload,'$.item.request_id')='text'
+         THEN json_extract(payload,'$.item.request_id') END
          FROM events WHERE run_id=?
          AND type IN ('item.started','item.updated','item.completed')
          AND json_extract(payload,'$.item.type')='proposed_plan'
@@ -785,8 +865,7 @@ fn require_current_proposal(
                     event_id: row.get(0)?,
                     kind: row.get(1)?,
                     has_content: row.get(2)?,
-                    request_kind: row.get(3)?,
-                    request_id: row.get(4)?,
+                    request_id: row.get(3)?,
                 })
             },
         )
@@ -795,7 +874,6 @@ fn require_current_proposal(
         event_id,
         kind,
         has_content,
-        request_kind,
         request_id,
     } = event.ok_or_else(stale)?;
     if kind != "item.completed"
@@ -804,36 +882,23 @@ fn require_current_proposal(
     {
         return Err(stale());
     }
-    let (request_count, latest_request): (i64, Option<String>) = db.0.query_row(
-        "SELECT COUNT(DISTINCT CASE
-             WHEN json_type(payload,'$.messageId')='text'
-               AND json_extract(payload,'$.messageId')!=''
-             THEN 'message:' || json_extract(payload,'$.messageId')
-             ELSE 'source:' || id
-         END), (SELECT json_extract(payload,'$.messageId') FROM events
-         WHERE run_id=? AND type='chat.user' ORDER BY id DESC LIMIT 1)
-         FROM events WHERE run_id=? AND type='chat.user'",
-        rusqlite::params![run_id, run_id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if let Some(request_kind) = request_kind {
-        if request_kind != "text"
-            || request_id.as_deref().unwrap_or("").is_empty()
-            || request_id != latest_request
-        {
-            return Err(stale());
-        }
-    } else if request_count != 1 {
-        // Older receipts had no request_id. Their proposal is still attributable only
-        // when the run contains exactly one human request.
-        return Err(stale());
-    }
-    let later_request: bool = db.0.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND id>? AND type='chat.user')",
-        rusqlite::params![run_id, event_id],
-        |row| row.get(0),
-    )?;
-    if later_request {
+    let request_id = request_id.filter(|id| !id.is_empty()).ok_or_else(|| {
+        Error::conflict(
+            "This proposal has no authored request ID. Ask for a fresh Plan proposal before approving.",
+        )
+    })?;
+    let latest_request: Option<(i64, Option<String>)> =
+        db.0.query_row(
+            "SELECT id,CASE WHEN json_type(payload,'$.messageId')='text'
+             THEN json_extract(payload,'$.messageId') END
+             FROM events WHERE run_id=? AND type='chat.user' ORDER BY id DESC LIMIT 1",
+            [run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if !latest_request.is_some_and(|(source, latest)| {
+        source < event_id && latest.as_deref() == Some(request_id.as_str())
+    }) {
         return Err(stale());
     }
     Ok(())
@@ -867,6 +932,13 @@ pub(crate) fn send(
                 "This message identifier has already been used.",
             ));
         }
+        // A retry must not report a message that went back to its author, or was withdrawn,
+        // as accepted (ADR-0091).
+        if existing.status == MessageStatus::Cancelled {
+            return Err(Error::conflict(
+                "This message was cancelled. Send it again as a new message.",
+            ));
+        }
         return Ok(serde_json::to_value(existing)?);
     }
     if let Some(approval) = approval {
@@ -892,8 +964,33 @@ pub(crate) fn send(
         };
     }
     touch(&mut chat);
-    chat.wakeup = None;
+    let created_at = now();
+    let retired_followup = if let Some(run_id) = chat.run_id.as_deref()
+        && RunCheckpoint::retained_input_deadline_in(db, run_id)?
+            .is_some_and(|deadline| created_at >= deadline)
+    {
+        RunCheckpoint::held_deadline_elapsed_in(db, run_id, created_at)?
+            || db
+                .run_state(run_id)?
+                .is_some_and(|run| run.recovery_pending)
+    } else {
+        false
+    };
+    let expiry_owns_wait = match (&chat.wakeup, chat.run_id.as_deref()) {
+        (Some(_), Some(run_id)) => {
+            RunCheckpoint::expired_hold_owns_wait_in(db, run_id, created_at)?
+        }
+        _ => false,
+    };
+    let superseded_wait = if expiry_owns_wait {
+        None
+    } else {
+        chat.wakeup.take()
+    };
     db.save_conversation(&chat)?;
+    if let (Some(wakeup), Some(run_id)) = (superseded_wait, chat.run_id.as_deref()) {
+        continuation::settle_superseded_wait(db, run_id, &wakeup.id)?;
+    }
     if let Some((mut question, answers)) = answer {
         question.status = QuestionStatus::Answering;
         question.message_id = Some(values.id.clone());
@@ -903,8 +1000,13 @@ pub(crate) fn send(
     }
     values.chat_id = chat_id.to_owned();
     values.status = MessageStatus::Queued;
-    values.created_at = now();
+    values.created_at = created_at;
     let saved = db.save_message(&values)?;
+    if retired_followup && saved.mode == MessageMode::Steer {
+        // Keep the submitted mode for idempotent retries while the queue retains
+        // the original admission decision through later provider turns.
+        db.set(&retained_followup_key(&saved.id), &Value::Bool(true), None)?;
+    }
     crate::conversation_writers::record_message(
         db,
         chat_id,
@@ -923,6 +1025,7 @@ fn withdraw(db: &Db<'_>, chat_id: &str, message: &Message) -> Result<Value> {
             "A submitted answer cannot be removed. Send a new message to correct it.",
         ));
     }
+    db.delete(&retained_followup_key(&message.id))?;
     db.0.execute(
         "DELETE FROM chat_messages WHERE chat_id=? AND id=?",
         rusqlite::params![chat_id, &message.id],
@@ -983,10 +1086,50 @@ pub(crate) fn edit_as(
     }
     require_live(&chat)?;
     let mut current = required(find_message(db, chat_id, message_id)?, "Message not found")?;
-    if current.status != MessageStatus::Queued {
+    // A returned message is its author's draft: only their composer takes it back.
+    let author = if current.status == MessageStatus::Cancelled && values.is_none() {
+        db.kv(&returned_key(&current.id))?
+    } else {
+        None
+    };
+    let returned = author.is_some();
+    if current.status == MessageStatus::Cancelled && !returned {
+        return Err(Error::conflict(
+            "This message was cancelled and can no longer be changed.",
+        ));
+    }
+    if let Some(author) = author {
+        let allowed = match origin {
+            crate::native::policy::Origin::Human(account)
+            | crate::native::policy::Origin::PublicAccount(account) => author == account.as_str(),
+            _ => false,
+        };
+        if !allowed {
+            return Err(Error::conflict(
+                "This message went back to the person who wrote it.",
+            ));
+        }
+        db.delete(&returned_key(&current.id))?;
+    }
+    if current.status != MessageStatus::Queued && !returned {
         return Err(Error::conflict("This message is already being sent."));
     }
     crate::conversation_writers::record_message_before_change(db, &current)?;
+    if let Some(run_id) = chat.run_id.as_deref()
+        && let Some(run) = db.run(run_id)?
+        && run["chatExecution"]["messageId"] == current.id
+        && Provider::of_run(&run).ok() == Some(Provider::Antigravity)
+    {
+        // Reusing an ID or reverting an edit does not restore the execution
+        // that froze the earlier input and its writer.
+        db.change_run(
+            run_id,
+            crate::runs::RunChanges {
+                boundary: Some(json!({ "chatMessageChanged": true })),
+                ..Default::default()
+            },
+        )?;
+    }
     let Some(mut values) = values else {
         // Withdrawing a queued message is an entry of whoever withdraws it.
         crate::conversation_writers::record_entry(
@@ -1041,534 +1184,11 @@ pub(crate) fn edit_as(
     Ok(serde_json::to_value(saved)?)
 }
 
-fn acknowledge(db: &Db<'_>, run_id: &str, message_id: &str) -> Result<()> {
-    let Some(mut chat) = db.conversation_for_run(run_id)? else {
-        return Ok(());
-    };
-    let chat_id = chat.id.clone();
-    let Some(mut message) = find_message(db, &chat_id, message_id)? else {
-        return Ok(());
-    };
-    let settled =
-        message.status == MessageStatus::Delivered || message.status == MessageStatus::Cancelled;
-    if settled || chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
-        return Ok(());
-    }
-    message.status = MessageStatus::Delivered;
-    db.save_message(&message)?;
-    crate::rules::engine::conversations::delivered_input(db, &chat_id, run_id, message_id)?;
-    let private = db.private_answer_message(message_id)?;
-    if let Some(question_id) = message.question_id.as_deref()
-        && let Some(mut question) = find_question(db, &chat_id, question_id)?
-    {
-        question.blocking = false;
-        question.status = QuestionStatus::Answered;
-        save_question(db, &question)?;
-    }
-    let text = if private {
-        PRIVATE_ANSWER_TEXT
-    } else {
-        &message.text
-    };
-    let payload = serde_json::to_value(UserMessageEvent {
-        message_id,
-        question_id: message.question_id.as_deref(),
-        text,
-        attachments: &message.attachments,
-        created_at: message.created_at,
-        plan: message.plan,
-    })?;
-    db.event(run_id, &EventKind::ChatUser, text, Some(&payload))?;
-    touch(&mut chat);
-    db.save_conversation(&chat)?;
-    Ok(())
-}
+mod service;
+mod turns;
 
-/// Marks steering messages as sending so the running turn picks them up. A plan request
-/// only joins a plan turn: one admitted while no turn ran stays queued for its own turn
-/// rather than joining a later turn that can change files.
-fn claim_steering(db: &Db<'_>, chat_id: &str, paused: bool, run: &Value) -> Result<Vec<Value>> {
-    let delivering = &run["chatExecution"]["messageId"];
-    if conversation(db, chat_id)
-        .is_ok_and(|chat| chat.lifecycle != cairn_contracts::ConversationLifecycle::Active)
-    {
-        return Ok(Vec::new());
-    }
-    let mut steering = Vec::new();
-    for mut message in db.conversation_messages(chat_id)? {
-        let pending =
-            message.status == MessageStatus::Queued || message.status == MessageStatus::Sending;
-        // Answers to questions still flow while the chat is paused.
-        let deliverable = !paused || message.question_id.is_some();
-        let joins = !message.plan || planning(run);
-        if deliverable
-            && pending
-            && joins
-            && message.mode == MessageMode::Steer
-            && message.id.as_str() != delivering.as_str().unwrap_or("")
-        {
-            message.status = MessageStatus::Sending;
-            db.save_message(&message)?;
-            // Common questionnaire replies are delivered as structured text;
-            // the persisted answer map is not needed by any native adapter.
-            message.answers = None;
-            steering.push(serde_json::to_value(message)?);
-        }
-    }
-    Ok(steering)
-}
-
-/// Requeues messages left sending by an interrupted turn and returns the next one.
-fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
-    let paused = conversation(db, chat_id)?.paused;
-    let mut messages = db.conversation_messages(chat_id)?;
-    for message in &mut messages {
-        if message.status == MessageStatus::Sending {
-            message.status = MessageStatus::Queued;
-            db.save_message(message)?;
-        }
-    }
-    messages
-        .into_iter()
-        .find(|message| {
-            message.status == MessageStatus::Queued && (!paused || message.question_id.is_some())
-        })
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(Into::into)
-}
-
-/// A chat whose last turn did not succeed waits for the user, unless a deletion
-/// cancelled it or the user asked for a fresh session.
-fn needs_attention(chat: &Conversation, run: Option<&Value>) -> bool {
-    run.is_some_and(|run| run["status"] != RunStatus::Succeeded)
-        && !chat.cancelled_by_deletion
-        && !chat.session_restart_requested
-        && chat.environment_state != Some(EnvironmentState::Expired)
-}
-
-/// Applies the provider, model, reasoning and speed chosen for this message. The speed is
-/// independent of the model: it carries over model changes, not a change of coding agent.
-pub(crate) fn select_agent(
-    snapshot: &mut Value,
-    run: Option<&Value>,
-    message: &Value,
-) -> Result<()> {
-    let previous = run.map_or(
-        &snapshot["snapshot"]["agent"],
-        |run| &run["snapshot"]["agent"],
-    );
-    let implicit_provider = text(message, "provider").is_empty();
-    let provider = if implicit_provider {
-        Provider::of_agent(previous)?.as_str()
-    } else {
-        text(message, "provider")
-    }
-    .to_owned();
-    let inherited_model = text(previous, "model").to_owned();
-    let inherited_reasoning = text(previous, "reasoning").to_owned();
-    let inherited_speed = text(previous, "speed").to_owned();
-    let continues = provider == Provider::of_agent(previous)?.as_str();
-    let execution_backend = run.map(|run| {
-        run["snapshot"]["agent"]["access"]["backend"]
-            .as_str()
-            .unwrap_or("firecracker")
-            .to_owned()
-    });
-
-    let switched = provider != Provider::of_run(snapshot)?.as_str();
-    let agent = &mut snapshot["snapshot"]["agent"];
-    if agent["access"]["backend"] == "auto"
-        && let Some(backend) = execution_backend
-    {
-        agent["access"]["backend"] = backend.into();
-    }
-    if continues || switched {
-        // Naming the same engine still follows the conversation's selection.
-        // Changed native/profile defaults are resolved atomically before launch.
-        agent["model"] = if continues {
-            inherited_model
-        } else {
-            String::new()
-        }
-        .into();
-        agent["reasoning"] = if continues {
-            inherited_reasoning
-        } else {
-            String::new()
-        }
-        .into();
-        set_speed(agent, if continues { &inherited_speed } else { "" });
-    }
-    if !text(message, "model").is_empty() {
-        agent["model"] = message["model"].clone();
-        agent["reasoning"] = text(message, "reasoning").into();
-    }
-    if !text(message, "reasoning").is_empty() {
-        agent["reasoning"] = message["reasoning"].clone();
-    }
-    if !text(message, "speed").is_empty() {
-        set_speed(agent, text(message, "speed"));
-    }
-    // Another coding agent's run has no speed to keep, even one inherited from its profile.
-    if provider != Provider::Codex.as_str() {
-        set_speed(agent, "");
-    }
-    agent["provider"] = provider.into();
-    Ok(())
-}
-
-/// Snapshots without a speed, including every earlier one, run at Standard.
-fn set_speed(agent: &mut Value, speed: &str) {
-    if !speed.is_empty() {
-        agent["speed"] = speed.into();
-    } else if let Some(agent) = agent.as_object_mut() {
-        agent.remove("speed");
-    }
-}
-
-/// Reuses the chat's run for the next turn, handing the transcript to a fresh
-/// native session when the provider changed or a new session was requested.
-fn continue_run(
-    db: &Db<'_>,
-    chat: &Conversation,
-    run: &Value,
-    snapshot: &Value,
-    mut execution: ChatExecution,
-) -> Result<()> {
-    let agent = &snapshot["snapshot"]["agent"];
-    // The workspace keeps what earlier turns could reach, so reduced access needs a new chat.
-    if !crate::service::covers(agent, &run["snapshot"]["agent"]) {
-        return Err(Error::conflict(
-            "Agent access was reduced. Start a new chat with the updated permissions.",
-        ));
-    }
-    let run_id = text(run, "id");
-    let mut checkpoint = match RunCheckpoint::load_in(db, run_id)? {
-        Some(value) => value,
-        None if chat.cancelled_by_deletion => RunCheckpoint::default(),
-        None => return Err(Error::conflict("Run checkpoint not found")),
-    };
-    let provider = Provider::of_run(snapshot)?;
-    let expired = chat.environment_state == Some(EnvironmentState::Expired)
-        || run["environmentState"] == "expired";
-    let fresh_environment_without_session =
-        run["environmentExpiredAt"].is_number() && !run["sessionId"].is_string();
-    let restart_requested = expired
-        || fresh_environment_without_session
-        || chat.session_restart_requested
-        || checkpoint.fresh_session == Some(true);
-    if provider != Provider::of_run(run)? || restart_requested {
-        if !expired && run["sessionId"].is_string() {
-            checkpoint.workspace_initialized = Some(true);
-        }
-        // The next provider cannot resolve requests from the session being replaced.
-        questions::release(db, run_id, None)?;
-        checkpoint.fresh_session = Some(false);
-        execution.context = Some(handoff_context(db, run_id)?);
-        checkpoint.launched = Some(false);
-        checkpoint.controller_recoveries = None;
-        db.change_run(
-            run_id,
-            crate::runs::RunChanges {
-                session_id: Some(None),
-                resume_available: Some(false),
-                // The fresh session starts with an empty context.
-                boundary: Some(json!({ "contextUsage": null })),
-                ..Default::default()
-            },
-        )?;
-        let status = if expired {
-            "Starting a fresh environment using the preserved conversation history".to_owned()
-        } else {
-            format!(
-                "Continuing with {} · conversation context and workspace preserved",
-                provider.label()
-            )
-        };
-        db.event(run_id, &EventKind::Status, &status, None)?;
-    } else if provider == Provider::Codex && resumes_mission_thread(run) {
-        // Keep the interactive rule explicit across native versions; compaction
-        // can drop earlier user messages.
-        execution.text = format!(
-            "{CONTINUED_MISSION} {}\n\n{}",
-            crate::run_output::INTERACTIVE,
-            execution.text
-        );
-    }
-    checkpoint.completed = Some(false);
-    checkpoint.output_interrupted = None;
-    checkpoint.provider_failed = None;
-    checkpoint.turn_pending = Some(true);
-    checkpoint.recovery_deadline_ms = None;
-    checkpoint.terminal_code = Some(None);
-    checkpoint.controller_recoveries = None;
-    checkpoint.controller_recovery_reservation = None;
-    checkpoint.provider_failure_attempt = None;
-    checkpoint.finalization_failure_attempt = None;
-    checkpoint.move_recovery_reservation = None;
-    checkpoint.provider_retry_reservation = None;
-    checkpoint.pending_paid_admission = None;
-    checkpoint.controller_observation = None;
-    if checkpoint.held_environment.is_none() {
-        checkpoint.remaining_ms = Some(crate::run_limits::budget_ms(agent));
-    }
-    checkpoint.last_message = None;
-    checkpoint.settled = None;
-    checkpoint.store_in(db, run_id)?;
-    let compaction = execution.operation.as_deref() == Some(COMPACT);
-    let mut patch = crate::runs::RunChanges {
-        snapshot: Some(serde_json::from_value(snapshot["snapshot"].clone())?),
-        status: Some(RunStatus::Queued),
-        error: Some(None),
-        finished_at: Some(None),
-        cancel_requested_at: Some(None),
-        recovery_pending: Some(checkpoint.held_environment.is_none()),
-        boundary: Some(json!({
-            "chatExecution": serde_json::to_value(execution)?,
-            "environmentState": if expired { json!("expired") } else { run["environmentState"].clone() },
-            // The next turn's adapter announces again whether it can answer side questions.
-            "sideQuestions": null,
-            "sideQuestionsCompacting": null,
-            "sideQuestionsClosed": null,
-        })),
-        ..Default::default()
-    };
-    // A compaction answers no message: the last reply and its outcome stay current.
-    if !compaction {
-        patch.summary = Some(String::new());
-        patch.boundary.as_mut().unwrap()["outcome"] = Value::Null;
-    }
-    db.change_run(run_id, patch)?;
-    Ok(())
-}
-
-/// A mission continued in chat that still resumes the thread its mission started.
-fn resumes_mission_thread(run: &Value) -> bool {
-    run["sessionId"].is_string() && run["sessionId"] == run["sourceSessionId"]
-}
-
-/// Starts the agent turn for `message` unless the chat or message changed meanwhile.
-fn launch_turn(
-    db: &Db<'_>,
-    chat_id: &str,
-    run: Option<Value>,
-    mut message: Value,
-    mut snapshot: Value,
-) -> Result<()> {
-    let mut chat = conversation(db, chat_id)?;
-    // Preparation can overlap a merge. Retry with the chat's current profile
-    // rather than publishing a snapshot of the removed source.
-    if chat.agent_id != snapshot["snapshot"]["agent"]["id"] {
-        return Ok(());
-    }
-    // Rebuild backend-dependent preparation if an explicit choice committed
-    // while the snapshot was being prepared. The message stays queued.
-    let current = db.run(chat.run_id.as_deref().unwrap_or(""))?;
-    let same_environment = match (&run, &current) {
-        (Some(expected), Some(current)) => {
-            expected["id"] == current["id"]
-                && expected["environmentAdmissionRevision"]
-                    == current["environmentAdmissionRevision"]
-        }
-        (None, None) => true,
-        _ => false,
-    };
-    if !same_environment {
-        return Ok(());
-    }
-    let waking = message["wakeup"].is_object();
-    let unchanged = if waking {
-        let current = db.run(chat.run_id.as_deref().unwrap_or(""))?;
-        continuation::ready(db, &chat, current.as_ref(), now())?
-            && serde_json::to_value(&chat.wakeup)? == message["wakeup"]
-            && current.as_ref().map(|run| &run["id"]) == run.as_ref().map(|run| &run["id"])
-            && (!message["wakeup"]["condition"].is_object()
-                || current.as_ref().is_some_and(|run| {
-                    wait_for::observation(db, &chat.id, run, now())
-                        .is_ok_and(|observation| observation.as_ref() == message.get("observation"))
-                }))
-    } else {
-        find_message(db, chat_id, text(&message, "id"))?.is_some_and(|current| {
-            current.status == MessageStatus::Queued
-                && serde_json::from_value::<Message>(message.clone())
-                    .is_ok_and(|message| same_content(&current, &message))
-        })
-    };
-    let held_by_pause = chat.paused && !message["questionId"].is_string();
-    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
-        || held_by_pause
-        || !unchanged
-    {
-        return Ok(());
-    }
-    // The interrupted environment is detached once its execution has stopped.
-    if let Some(run) = &run
-        && crate::environment_expiration::pending(db, text(run, "id"))?
-    {
-        return Ok(());
-    }
-    crate::coding_agent_configuration::freeze_message(db, &mut snapshot, run.as_ref(), &message)?;
-    Provider::of_run(&snapshot)?
-        .adapter()
-        .validate_agent(&snapshot["snapshot"]["agent"])?;
-    let execution = ChatExecution {
-        message_id: text(&message, "id").to_owned(),
-        text: with_invoked_skills(text(&message, "text"), &snapshot["snapshot"]["skills"]),
-        attachments: serde_json::from_value(message["attachments"].clone())?,
-        recovery: false,
-        context: None,
-        plan: message["plan"] == true,
-        after_plan: run.as_ref().is_some_and(follows_plan),
-        operation: None,
-        previous: None,
-    };
-    // A wakeup resumes a turn; only a message launches one. Both record what they freeze.
-    let launched_by = (!waking).then(|| execution.message_id.clone());
-    let previous_turn = run.as_ref().map(|run| {
-        json!({
-            "status": run["status"],
-            "error": run["error"],
-        })
-    });
-    let run_id = if let Some(run) = run {
-        continue_run(db, &chat, &run, &snapshot, execution)?;
-        text(&run, "id").to_owned()
-    } else {
-        crate::native::policy::apply(&mut snapshot, &serde_json::to_value(&chat)?);
-        snapshot["chatExecution"] = serde_json::to_value(execution)?;
-        crate::runs::admit_prepared(db, &snapshot, None)?;
-        chat.run_id = Some(text(&snapshot, "id").to_owned());
-        text(&snapshot, "id").to_owned()
-    };
-    match &launched_by {
-        Some(message) => crate::conversation_writers::record_turn(db, &run_id, message)?,
-        None => crate::conversation_writers::record_relaunch(db, &run_id, &chat.id)?,
-    }
-    crate::rules::engine::conversations::begin_chat_turn(
-        db,
-        &chat.id,
-        &run_id,
-        launched_by.as_deref(),
-        previous_turn.as_ref(),
-    )?;
-    chat.cancelled_by_deletion = false;
-    chat.session_restart_requested = false;
-    chat.environment_state = None;
-    chat.wakeup = None;
-    db.save_conversation(&chat)?;
-    if waking {
-        let mut observed_wakeup = message["wakeup"].clone();
-        if message["observation"].is_object() {
-            observed_wakeup["observation"] = message["observation"].clone();
-        }
-        db.event(
-            chat.run_id.as_deref().unwrap_or(""),
-            &EventKind::ChatWakeup,
-            "Resuming after scheduled wait",
-            Some(&observed_wakeup),
-        )?;
-        return Ok(());
-    }
-    message["status"] = MessageStatus::Sending.into();
-    db.put_message(&message)?;
-    Ok(())
-}
-
-/// Transfers a completed mission's conversation to a chat without replaying it.
-fn from_run(db: &Db<'_>, run_id: &str, origin: &crate::native::policy::Origin) -> Result<Value> {
-    crate::conversation_lifecycle::require_active_run(db, run_id)?;
-    if let Some(chat) = db.conversation_for_run(run_id)? {
-        return Ok(serde_json::to_value(chat)?);
-    }
-
-    let run = required(db.run(run_id)?, "Run not found")?;
-    if run["trigger"] == "chat" || run["status"] != RunStatus::Succeeded {
-        return Err(Error::conflict(
-            "Wait for this mission to finish successfully before continuing in chat.",
-        ));
-    }
-    if run["recoveryPending"] == true || !run["workspaceCleanedAt"].is_null() {
-        return Err(Error::conflict(
-            "This mission's workspace is unavailable. Start a new chat.",
-        ));
-    }
-    let checkpoint = required(
-        RunCheckpoint::load_in(db, run_id)?,
-        "Run checkpoint not found",
-    )?;
-    if checkpoint.prepared().is_none() || text(&run, "sessionId").is_empty() {
-        return Err(Error::conflict(
-            "This mission has no saved conversation available to continue.",
-        ));
-    }
-
-    crate::native::policy::authorize_run_in(db, run_id, origin)?;
-    let run = required(db.run(run_id)?, "Run not found")?;
-    let agent = required(
-        db.agent_snapshot(text(&run["snapshot"]["agent"], "id"))?,
-        "Agent not found",
-    )?;
-    if !crate::service::covers(&agent, &run["snapshot"]["agent"]) {
-        return Err(Error::conflict(
-            "Agent access was reduced. Start a new chat with the updated permissions.",
-        ));
-    }
-
-    let created_at = now();
-    let mut chat = json!({
-        "id": id(),
-        "title": run["snapshot"]["task"]["name"],
-        "agentId": agent["id"],
-        "projectId": run["projectId"],
-        "runId": run_id,
-        "paused": false,
-        "createdAt": created_at,
-        "updatedAt": created_at,
-        "lastActivityAt": created_at,
-    });
-    crate::native::policy::apply(&mut chat, &run);
-    task_projects(&agent, &chat, &db.projects()?)?;
-
-    let chat = db.save_conversation(&serde_json::from_value(chat)?)?;
-    db.change_run(
-        run_id,
-        crate::runs::RunChanges {
-            task_id: Some(chat.id.clone()),
-            trigger: Some(("chat").to_owned()),
-            boundary: Some(json!({
-                "sourceTaskId": run["taskId"],
-                "sourceTaskPrompt": run["snapshot"]["task"]["prompt"],
-                "sourceSessionId": run["sessionId"],
-            })),
-            ..Default::default()
-        },
-    )?;
-    // Work already delegated by this run still returns to its new conversation.
-    let dependents = db.json_rows(
-        "SELECT data FROM run_views AS runs WHERE json_extract(requested_by,'$.runId')=?",
-        [run_id],
-    )?;
-    for dependent in dependents {
-        db.change_run(
-            text(&dependent, "id"),
-            crate::runs::RunChanges {
-                requested_by: Some(Some(cairn_contracts::RunRequester {
-                    run_id: run_id.to_owned(),
-                    chat_id: Some(chat.id.clone()),
-                    task_id: None,
-                })),
-                ..Default::default()
-            },
-        )?;
-    }
-    db.restore_chat_summaries(Some(run_id))?;
-    db.audit(
-        "run.converted_to_chat",
-        &json!({ "runId": run_id, "chatId": chat.id }),
-    )?;
-    Ok(serde_json::to_value(chat)?)
-}
+use turns::*;
+pub(crate) use turns::{returned_key, select_agent, skips_replay, turn_held, turn_returned};
 
 pub(crate) fn create_as(
     db: &Db<'_>,
@@ -1654,1377 +1274,18 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
     } else {
         "Unable to prepare this conversation.".into()
     };
-    db.set(&format!("chat-error:{id}"), &shown.into(), None)
-}
-
-impl Service {
-    pub async fn chat_from_run(&self, run_id: &str) -> Result<Value> {
-        self.chat_from_run_authorized(run_id, |_| Ok(())).await
-    }
-
-    /// Rechecks delegated access in the transaction that transfers the conversation.
-    pub(crate) async fn chat_from_run_authorized<F>(
-        &self,
-        run_id: &str,
-        authorize: F,
-    ) -> Result<Value>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
-        self.chat_from_run_live(run_id, crate::authorization::Authorization::once(authorize))
-            .await
-    }
-
-    pub(crate) async fn chat_from_run_live(
-        &self,
-        run_id: &str,
-        authorize: crate::authorization::Authorization,
-    ) -> Result<Value> {
-        authorize.recheck().await?;
-        let origin = crate::native::policy::origin();
-        if origin.known() {
-            let run = self.store.run(run_id).await?;
-            crate::native::policy::refresh_for(self, &run["snapshot"]["agent"]).await?;
-        }
-
-        let active = self.worker.active.lock().await;
-        authorize.recheck().await?;
-        if active.contains_key(run_id) {
-            return Err(Error::conflict(
-                "Wait for this run to finish stopping before continuing in chat.",
-            ));
-        }
-        let run_id = run_id.to_owned();
-        self.store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                from_run(db, &run_id, &origin)
-            })
-            .await
-    }
-
-    pub async fn chat_list(&self) -> Result<Vec<Value>> {
-        self.store.read(|db| list(db)).await
-    }
-
-    pub async fn chat_detail(&self, id: &str) -> Result<Value> {
-        let id = id.to_owned();
-        self.store.read(move |db| detail(db, &id)).await
-    }
-
-    pub async fn chat_create(&self, input: Value) -> Result<Value> {
-        let origin = crate::native::policy::origin();
-        if origin.known() {
-            crate::native::policy::refresh_agent(
-                self,
-                input["agentId"]
-                    .as_str()
-                    .unwrap_or(crate::config::MAIN_AGENT_ID),
-            )
-            .await?;
-        }
-        self.store
-            .transaction(move |db| create_as(db, input, &origin))
-            .await
-    }
-
-    pub async fn chat_send(&self, id: &str, input: Value) -> Result<Value> {
-        let values = parse_message(input)?;
-        let origin = crate::native::policy::origin();
-        if origin.known() {
-            crate::native::policy::refresh_chat(self, id).await?;
-        }
-        let id = id.to_owned();
-        let result = self
-            .store
-            .transaction(move |db| send(db, &id, values, None, &origin))
-            .await?;
-        self.worker.notify();
-        Ok(result)
-    }
-
-    pub async fn chat_edit(&self, id: &str, message: &str, input: Option<Value>) -> Result<Value> {
-        let origin = crate::native::policy::origin();
-        if origin.known() {
-            crate::native::policy::refresh_chat(self, id).await?;
-        }
-        let (id, message) = (id.to_owned(), message.to_owned());
-        let values = input
-            .map(|mut input| {
-                input["id"] = message.clone().into();
-                parse_edit(input)
-            })
-            .transpose()?;
-        let result = self
-            .store
-            .transaction(move |db| edit_as(db, &id, &message, values, &origin))
-            .await?;
-        self.worker.notify();
-        Ok(result)
-    }
-
-    /// Compacts the conversation's native context while it is idle.
-    pub(crate) async fn chat_compact_live(
-        &self,
-        id: &str,
-        authorize: crate::authorization::Authorization,
-    ) -> Result<Value> {
-        authorize.recheck().await?;
-        let origin = crate::native::policy::origin();
-        if origin.known() {
-            crate::native::policy::refresh_chat(self, id).await?;
-        }
-        let id = id.to_owned();
-
-        // A succeeded run's worker may still be saving its checkpoint: the compaction resets
-        // it, so it waits for that worker to release the run, like resuming does.
-        let active = self.worker.active.lock().await;
-        authorize.recheck().await?;
-        let run_id = self
-            .store
-            .read({
-                let id = id.clone();
-                move |db| Ok(conversation(db, &id)?.run_id.unwrap_or_default())
-            })
-            .await?;
-        if active.contains_key(&run_id) {
-            return Err(Error::conflict(
-                "Wait for the current turn to finish before compacting.",
-            ));
-        }
-        authorize.recheck().await?;
-        let result = self
-            .store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                compact(db, &id, &origin)
-            })
-            .await?;
-        drop(active);
-        self.worker.notify();
-        Ok(result)
-    }
-
-    pub async fn chat_pause(&self, id: &str, paused: bool) -> Result<Value> {
-        let id = id.to_owned();
-        let result = self
-            .store
-            .write(move |db| pause_in(db, &id, paused))
-            .await?;
-        self.worker.notify();
-        Ok(result)
-    }
-
-    pub async fn chat_acknowledge(&self, run_id: &str, message_id: &str) -> Result<()> {
-        let (run_id, message_id) = (run_id.to_owned(), message_id.to_owned());
-        self.store
-            .transaction(move |db| acknowledge(db, &run_id, &message_id))
-            .await
-    }
-
-    pub async fn chat_tick(&self, active: &HashSet<String>) -> Result<()> {
-        self.expire_attachment_uploads().await?;
-        let side_open = self.side_question_chats().await?;
-        let expiring = crate::environment_expiration::pending_runs(self).await?;
-        for chat in self.store.conversations().await? {
-            // Before anything holds the conversation (trash, cleaning, a pending agent
-            // switch): a stopped turn's side questions fail now.
-            if side_open.contains(&chat.id) {
-                let chat_id = chat.id.clone();
-                let expiring = self
-                    .store
-                    .read(move |db| side_questions::expiring(db, &chat_id))
-                    .await?;
-                if expiring {
-                    let chat_id = chat.id.clone();
-                    self.store
-                        .transaction(move |db| side_questions::expire(db, &chat_id))
-                        .await?;
-                }
-            }
-            if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
-                || chat
-                    .run_id
-                    .as_ref()
-                    .is_some_and(|run| expiring.contains(run))
-            {
-                continue;
-            }
-            if self
-                .store
-                .read({
-                    let id = chat.id.clone();
-                    move |db| db.engine_switch(&id)
-                })
-                .await?
-                .is_some_and(|value| value.pending)
-            {
-                continue;
-            }
-            let run = match chat.run_id.as_deref() {
-                Some(run) => Some(self.store.run(run).await?),
-                None => None,
-            };
-            if let Some(run) = run.as_ref().filter(|run| run_is_active(run)) {
-                // Messages sent while compacting wait for the next turn instead of steering.
-                if !is_compaction(run) {
-                    self.publish_steering(&chat, run, side_open.contains(&chat.id))
-                        .await?;
-                }
-                continue;
-            }
-            let busy = run.as_ref().is_some_and(|run| {
-                active.contains(text(run, "id")) || run["recoveryPending"] == true
-            });
-            if busy {
-                continue;
-            }
-            let id = chat.id.clone();
-            if needs_attention(&chat, run.as_ref()) {
-                self.chat_cancel_wait(&id).await?;
-                if chat.paused {
-                    continue;
-                }
-                let chat_id = id.clone();
-                self.store
-                    .transaction(move |db| next_queued(db, &chat_id).map(|_| ()))
-                    .await?;
-                self.chat_pause(&id, true).await?;
-                continue;
-            }
-            // A scheduled wait continues the current task before queued follow-ups.
-            let (waiting_chat, waiting_run) = (chat.clone(), run.clone());
-            let waiting = self
-                .store
-                .read(move |db| continuation::holds_queue(db, &waiting_chat, waiting_run.as_ref()))
-                .await?;
-            let chat_id = id.clone();
-            let message = if waiting {
-                None
-            } else {
-                self.store
-                    .transaction(move |db| next_queued(db, &chat_id))
-                    .await?
-            };
-            let message = match message {
-                Some(message) => message,
-                None => {
-                    if chat.paused {
-                        continue;
-                    }
-                    let chat = chat.clone();
-                    let run = run.clone();
-                    let Some(message) = self
-                        .store
-                        .read(move |db| continuation::message(db, &chat, run.as_ref(), now()))
-                        .await?
-                    else {
-                        continue;
-                    };
-                    message
-                }
-            };
-            if let Err(error) = self.chat_prepare(chat.clone(), run, message).await {
-                self.store
-                    .transaction(move |db| preparation_failed(db, &chat, error))
-                    .await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Conversations with a side question their reply may still receive.
-    async fn side_question_chats(&self) -> Result<HashSet<String>> {
-        self.store.read(|db| side_questions::open_chats(db)).await
-    }
-
-    /// Writes steering messages where the running agent turn reads them.
-    /// `side_open`: the conversation has side questions its reply may still receive.
-    async fn publish_steering(
-        &self,
-        chat: &Conversation,
-        run: &Value,
-        side_open: bool,
-    ) -> Result<()> {
-        let chat_id = chat.id.clone();
-        let paused = chat.paused;
-        let claiming = run.clone();
-        let run_id = text(run, "id").to_owned();
-        // Only a reply that announced side questions, with some to receive, reads them; a
-        // later tick sees an announcement or a question made since this one read them.
-        let announced = side_open && run["sideQuestions"] == true;
-        let (mut steering, side_turn) = self
-            .store
-            .transaction(move |db| {
-                let mut steering = claim_steering(db, &chat_id, paused, &claiming)?;
-                // Side questions are not chat messages: the queue, pause and steering never
-                // hold them, and the adapter answers them beside the turn. The run is read
-                // again here: a launch since the tick read it withdrew its announcement.
-                let mut side_turn = String::new();
-                if announced && let Some(run) = db.run(&run_id)? {
-                    steering.extend(side_questions::deliveries(db, &chat_id, &run)?);
-                    side_turn = text(&run["chatExecution"], "messageId").to_owned();
-                }
-                Ok((steering, side_turn))
-            })
-            .await?;
-        let skills = &run["snapshot"]["skills"];
-        for message in &mut steering {
-            let side =
-                message["sideQuestion"].is_object() || message["sideQuestionCancelled"] == true;
-            if side {
-                continue;
-            }
-            self.prepare_chat_files(text(run, "id"), &message["attachments"])
-                .await?;
-            message["text"] = with_invoked_skills(text(message, "text"), skills).into();
-        }
-        // Publish a bounded prefix. Unacknowledged messages remain pending and
-        // join a later batch once the adapter has received this one.
-        let mut encoded_bytes = 2;
-        for (index, message) in steering.iter().enumerate() {
-            encoded_bytes += serde_json::to_vec(message)?.len() + usize::from(index != 0);
-            if encoded_bytes > crate::chat_inbox::ADAPTER_LIMIT {
-                steering.truncate(index);
-                break;
-            }
-        }
-        let directory = self
-            .config
-            .data_dir
-            .join("runs")
-            .join(chat.run_id.as_deref().unwrap_or(""))
-            .join("chat-input");
-        // Nor may this write restore side questions an attempt removed meanwhile, or hand
-        // one turn's side questions to the next.
-        side_questions::publish_inbox(
-            &self.store,
-            text(run, "id"),
-            &side_turn,
-            &directory,
-            steering,
-        )
-        .await
-    }
-
-    async fn chat_prepare(
-        &self,
-        chat: Conversation,
-        run: Option<Value>,
-        message: Value,
-    ) -> Result<()> {
-        let prompt = if message["questionId"].is_string() {
-            // The structured response is carried by chatExecution, not by a
-            // mission prompt constrained to the ordinary composer budget.
-            "Continue from the questionnaire response."
-        } else if text(&message, "text").is_empty() {
-            "Review the attached files."
-        } else {
-            text(&message, "text")
-        };
-        let mut settings: cairn_contracts::MissionSettings = serde_json::from_value(json!({
-            "name": chat.title,
-            "prompt": prompt,
-            "agentId": chat.agent_id,
-            "projectId": chat.project_id,
-            "worktree": true,
-        }))?;
-        settings.validate().map_err(Error::bad)?;
-        let mut task = serde_json::to_value(settings)?;
-        task["id"] = chat.id.clone().into();
-        task["createdAt"] = chat.created_at.into();
-        task["nextRun"] = Value::Null;
-        let mut snapshot = self.snapshot(task, "chat").await?;
-        snapshot["snapshot"]["delegation"] = crate::delegation::role(
-            &serde_json::to_value(&chat)?,
-            &snapshot["snapshot"]["agent"],
-        );
-        select_agent(&mut snapshot, run.as_ref(), &message)?;
-        let provider = Provider::of_run(&snapshot)?;
-        provider
-            .adapter()
-            .validate_agent(&snapshot["snapshot"]["agent"])?;
-        if message["plan"] == true {
-            require_plan_turns(provider)?;
-        }
-        let chat_id = chat.id.clone();
-        self.store
-            .transaction(move |db| launch_turn(db, &chat_id, run, message, snapshot))
-            .await
-    }
+    db.set(
+        &format!("chat-error:{id}"),
+        &serde_json::to_value(PreparationFailure {
+            message: shown,
+            at: now(),
+        })?,
+        None,
+    )
 }
 
 #[cfg(test)]
 use crate::run_fixture::DbRunFixture;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture_chat(value: &Value) -> Conversation {
-        let mut value = value.clone();
-        value
-            .as_object_mut()
-            .unwrap()
-            .entry("id")
-            .or_insert_with(|| "chat".into());
-        serde_json::from_value(value).unwrap()
-    }
-
-    fn validate_steer(db: &Db<'_>, chat: &Value, message: &Value) -> Result<()> {
-        super::validate_steer(
-            db,
-            &fixture_chat(chat),
-            &serde_json::from_value(message.clone())?,
-        )
-    }
-
-    fn validate_speed(db: &Db<'_>, chat: &Value, message: &Value) -> Result<()> {
-        super::validate_speed(
-            db,
-            &fixture_chat(chat),
-            &serde_json::from_value(message.clone())?,
-        )
-    }
-
-    fn require_plan_support(db: &Db<'_>, chat: &Value, message: &Value) -> Result<()> {
-        super::require_plan_support(
-            db,
-            &fixture_chat(chat),
-            &serde_json::from_value(message.clone())?,
-        )
-    }
-
-    fn preparation_failed(db: &Db<'_>, chat: &Value, error: Error) -> Result<()> {
-        super::preparation_failed(db, &fixture_chat(chat), error)
-    }
-
-    fn withdraw(db: &Db<'_>, chat: &str, message: &Value) -> Result<Value> {
-        super::withdraw(db, chat, &serde_json::from_value(message.clone())?)
-    }
-
-    fn continue_run(
-        db: &Db<'_>,
-        chat: &Value,
-        run: &Value,
-        snapshot: &Value,
-        execution: ChatExecution,
-    ) -> Result<()> {
-        super::continue_run(db, &fixture_chat(chat), run, snapshot, execution)
-    }
-
-    #[tokio::test]
-    async fn stale_chat_preparation_preserves_the_new_backend_and_the_queued_message() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store.transaction(|db| {
-            db.add_run_fixture(&json!({
-                "id": "run", "taskId": "chat", "createdAt": 0, "status": "succeeded",
-                "environmentState": "expired", "environmentAdmissionRevision": "old",
-                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex", "access": { "backend": "firecracker" } } },
-            }), None)?;
-            db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID, "environmentState": "expired" }))?;
-            let stale = db.run("run")?.unwrap();
-            let message = db.put_message(&json!({ "id": "next", "chatId": "chat", "text": "Keep queued", "status": "queued", "createdAt": 1 }))?;
-            let mut chosen = stale["snapshot"].clone();
-            chosen["agent"]["access"]["backend"] = "native".into();
-            db.change_run("run", crate::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(chosen)?),
-                boundary: Some(json!({ "environmentAdmissionRevision": "new" })),
-                ..Default::default()
-            })?;
-            let before = db.run("run")?.unwrap();
-            launch_turn(db, "chat", Some(stale.clone()), message, stale)?;
-            assert_eq!(db.run("run")?.unwrap(), before);
-            assert_eq!(db.messages("chat")?[0]["status"], "queued");
-            Ok(())
-        }).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn purging_question_markers_during_a_public_read_never_exposes_its_answer() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                db.save_conversation_boundary(&json!({ "id": "chat" }))?;
-                let question: Question = serde_json::from_value(json!({
-                    "id": "private-question",
-                    "chatId": "chat",
-                    "runId": "run",
-                    "blocking": false,
-                    "status": "answering",
-                    "fields": [{ "id": "field", "title": "Private fixture", "secret": true }],
-                }))?;
-                save_question(db, &question)?;
-                db.put_message(&json!({
-                    "id": "reply",
-                    "chatId": "chat",
-                    "text": "private-fixture-answer",
-                    "questionId": question.id,
-                    "answers": { "field": { "selected": [], "comment": "private-fixture-answer" } },
-                }))?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let path = root.path().join("manager.db");
-        let connection = rusqlite::Connection::open(&path).unwrap();
-        // The view lets a second WAL connection purge the marker at the exact
-        // point the reader captures the message, without production test hooks.
-        connection
-            .execute_batch(
-                "ALTER TABLE chat_messages RENAME TO retained_messages;
-CREATE VIEW chat_messages AS SELECT rowid AS rowid,id,chat_id,revision,purge_marker(text) AS text,
-provider,model,reasoning,speed,mode,status,created_at,question_id,plan FROM retained_messages;",
-            )
-            .unwrap();
-        connection
-            .create_scalar_function(
-                "purge_marker",
-                1,
-                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
-                move |context| {
-                    let text: String = context.get(0)?;
-                    rusqlite::Connection::open(&path)?.execute(
-                        "DELETE FROM chat_questions WHERE chat_id='chat' AND id='private-question'",
-                        [],
-                    )?;
-                    Ok(text)
-                },
-            )
-            .unwrap();
-        let result = public_detail(&Db(&connection), "chat").unwrap();
-        assert_eq!(result["messages"][0]["text"], "Private answer");
-        assert!(!result.to_string().contains("private-fixture-answer"));
-        assert!(connection.is_autocommit());
-        assert!(
-            Db(&connection)
-                .question("chat", "private-question")
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn automatic_profiles_keep_the_conversations_environment_on_follow_up_turns() {
-        for backend in ["firecracker", "native"] {
-            for message in [json!({}), json!({ "provider": "claude" })] {
-                let previous = json!({ "snapshot": { "agent": { "provider": "codex", "access": { "backend": backend } } } });
-                let mut next = json!({ "snapshot": { "agent": { "provider": "codex", "access": { "backend": "auto" } } } });
-                select_agent(&mut next, Some(&previous), &message).unwrap();
-                assert_eq!(next["snapshot"]["agent"]["access"]["backend"], backend);
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn a_merge_during_preparation_keeps_queued_work_unpaused() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store.transaction(|db| {
-            let stale = json!({ "id": "chat", "agentId": "source", "paused": false });
-            let transferred = json!({ "id": "chat", "agentId": "target", "paused": false });
-            let transferred = db.save_conversation_boundary(&transferred)?;
-            let queued = json!({ "id": "message", "chatId": "chat", "createdAt": 1, "status": "queued" });
-            let queued = db.put_message(&queued)?;
-            // The stale agent lookup failed before launch_turn's identity guard.
-            preparation_failed(db, &stale, Error::not_found("Record not found"))?;
-            assert_eq!(db.conversation_boundary("chat")?.unwrap(), transferred);
-            assert!(db.kv("chat-error:chat")?.is_none());
-            assert_eq!(db.messages("chat")?, vec![queued]);
-            // A real error on the current profile still pauses and reports normally.
-            preparation_failed(db, &transferred, Error::bad("Current preparation failed"))?;
-            assert_eq!(db.conversation_boundary("chat")?.unwrap()["paused"], true);
-            assert_eq!(db.kv("chat-error:chat")?.unwrap(), "Current preparation failed");
-            Ok(())
-        }).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn chats_and_run_summaries_show_the_coding_agent_of_the_latest_turn() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                for (id, agent) in [
-                    ("switched", json!({ "provider": "claude" })),
-                    ("codex", json!({ "provider": "codex" })),
-                ] {
-                    let run = json!({
-                        "id": id,
-                        "taskId": id,
-                        "createdAt": 0,
-                        "status": "succeeded",
-                        "snapshot": { "agent": agent },
-                    });
-                    db.add_run_fixture(&run, None)?;
-                    db.save_conversation_boundary(
-                        &json!({ "id": id, "runId": id, "agentId": "agent" }),
-                    )?;
-                }
-                db.save_conversation_boundary(
-                    &json!({ "id": "new", "runId": null, "agentId": "agent" }),
-                )?;
-
-                let chats = list(db)?;
-                let provider = |id: &str| {
-                    chats.iter().find(|chat| chat["id"] == id).unwrap()["provider"].clone()
-                };
-                assert_eq!(provider("switched"), "claude");
-                assert_eq!(provider("codex"), "codex");
-                assert!(provider("new").is_null());
-
-                let runs = db.runs(None, None, 10, 0, false)?;
-                let provider =
-                    |id: &str| runs.iter().find(|run| run["id"] == id).unwrap()["provider"].clone();
-                assert_eq!(provider("switched"), "claude");
-                assert_eq!(provider("codex"), "codex");
-                Ok(())
-            })
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn compaction_runs_only_between_turns_and_keeps_the_last_reply() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                let origin = crate::native::policy::Origin::default();
-                let outcome = json!({ "status": "completed", "reason": "Done", "messageId": "first" });
-                let run = json!({
-                    "id": "run",
-                    "taskId": "chat",
-                    "createdAt": 0,
-                    "status": "succeeded",
-                    "sessionId": "native-session",
-                    "summary": "Last reply",
-                    "finishedAt": 500,
-                    "outcome": outcome,
-                    "contextUsage": { "contextTokens": 150_000, "contextWindow": 200_000, "cachedTokens": 120_000, "estimated": false },
-                    "chatExecution": { "messageId": "first", "text": "First", "attachments": [], "recovery": false },
-                    "snapshot": { "agent": { "provider": "codex" } },
-                });
-                db.add_run_fixture(&run, None)?;
-                db.save_checkpoint_boundary("run", &json!({ "completed": true, "launched": true }))?;
-                db.save_conversation_boundary(&json!({
-                        "id": "chat",
-                        "runId": "run",
-                        "agentId": "agent",
-                        "nativeProvenanceUnknown": false,
-                    }),
-                )?;
-
-                let idle = view(db, chat(db, "chat")?)?;
-                assert_eq!(idle["contextUsage"]["contextTokens"], 150_000);
-                assert_eq!(idle["compaction"], json!({ "supported": true, "running": false, "available": true, "reason": null }));
-
-                // A queued follow-up is delivered first: compaction never reorders the queue.
-                let queued = json!({ "id": "queued", "chatId": "chat", "text": "Next", "status": "queued", "createdAt": 1 });
-                db.put_message(&queued)?;
-                let error = compact(db, "chat", &origin).unwrap_err();
-                assert!(error.message.contains("queued messages"), "{}", error.message);
-                withdraw(db, "chat", &queued)?;
-
-                let started = compact(db, "chat", &origin)?;
-                let marker: String = db.0.query_row(
-                    "SELECT payload FROM events WHERE run_id='run' AND type='status' AND text='Compacting the conversation context' ORDER BY id DESC LIMIT 1",
-                    [], |row| row.get(0),
-                )?;
-                assert_eq!(serde_json::from_str::<Value>(&marker)?, json!({ "chatOperation": COMPACT }));
-                assert_eq!(started["compaction"]["running"], true);
-                assert_eq!(started["compaction"]["available"], false);
-                let compacting = db.run("run")?.unwrap();
-                assert_eq!(compacting["status"], "queued");
-                assert_eq!(compacting["recoveryPending"], true);
-                assert_eq!(compacting["chatExecution"]["operation"], COMPACT);
-                assert_eq!(
-                    compacting["chatExecution"]["previous"],
-                    json!({ "summary": "Last reply", "finishedAt": 500, "outcome": outcome })
-                );
-                // The previous reply and its outcome are not replaced by a compaction.
-                assert_eq!(compacting["summary"], "Last reply");
-                assert_eq!(compacting["outcome"], outcome);
-                assert!(db.messages("chat")?.is_empty());
-
-                // A retried request keeps the compaction already started.
-                let retried = compact(db, "chat", &origin)?;
-                assert_eq!(db.run("run")?.unwrap()["chatExecution"], compacting["chatExecution"]);
-                assert_eq!(retried["compaction"]["running"], true);
-                Ok(())
-            })
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn compaction_explains_why_it_is_unavailable() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                let cases = [
-                    (
-                        "opencode",
-                        "succeeded",
-                        Some("session"),
-                        "OpenCode does not support",
-                    ),
-                    (
-                        "claude",
-                        "failed",
-                        Some("session"),
-                        "Resume or resolve the last turn",
-                    ),
-                    (
-                        "claude",
-                        "running",
-                        Some("session"),
-                        "Wait for the current turn",
-                    ),
-                    ("codex", "succeeded", None, "no saved native session"),
-                ];
-                for (index, (provider, status, session, reason)) in cases.into_iter().enumerate() {
-                    let id = format!("case-{index}");
-                    db.add_run_fixture(
-                        &json!({
-                            "id": id,
-                            "taskId": id,
-                            "createdAt": 0,
-                            "status": status,
-                            "sessionId": session,
-                            "snapshot": { "agent": { "provider": provider } },
-                        }),
-                        None,
-                    )?;
-                    db.save_conversation_boundary(&json!({
-                            "id": id,
-                            "runId": id,
-                            "agentId": "agent",
-                            "nativeProvenanceUnknown": false,
-                        }),
-                    )?;
-                    let state = view(db, chat(db, &id)?)?["compaction"].clone();
-                    assert_eq!(state["available"], false, "{provider} {status}");
-                    assert_eq!(state["supported"], provider != "opencode");
-                    assert!(text(&state, "reason").contains(reason), "{state}");
-                    assert!(view(db, chat(db, &id)?)?["contextUsage"].is_null());
-                    let error =
-                        compact(db, &id, &crate::native::policy::Origin::default()).unwrap_err();
-                    assert!(error.message.contains(reason), "{}", error.message);
-                }
-
-                db.save_conversation_boundary(&json!({ "id": "empty", "runId": null, "agentId": "agent" }),
-                )?;
-                let state = view(db, chat(db, "empty")?)?["compaction"].clone();
-                assert_eq!(state["supported"], false);
-                assert!(text(&state, "reason").contains("first message"));
-
-                // A run that names no coding agent still shows its conversation.
-                db.add_run_fixture(
-                    &json!({ "id": "unnamed", "taskId": "unnamed", "createdAt": 0, "status": "succeeded" }),
-                    None,
-                )?;
-                db.save_conversation_boundary(&json!({
-                        "id": "unnamed",
-                        "runId": "unnamed",
-                        "agentId": "agent",
-                        "nativeProvenanceUnknown": false,
-                    }),
-                )?;
-                let state = view(db, chat(db, "unnamed")?)?["compaction"].clone();
-                assert_eq!(state["supported"], false);
-                assert_eq!(state["available"], false);
-                assert!(text(&state, "reason").contains("does not support"));
-                Ok(())
-            })
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn continuation_consumes_chat_and_checkpoint_fresh_session_requests_once() {
-        use crate::store::Store;
-
-        for checkpoint_restart in [false, true] {
-            for (isolated, native) in [(false, false), (true, false), (true, true)] {
-                let root = tempfile::tempdir().unwrap();
-                let store = Store::open(root.path()).unwrap();
-                store
-                    .transaction(move |db| {
-                        let run = json!({
-                            "id": "run",
-                            "taskId": "chat",
-                            "createdAt": 0,
-                            "status": "failed",
-                            "sessionId": "old-native",
-                            "snapshot": { "agent": { "provider": "codex" } },
-                        });
-                        let run = db.add_run_fixture(&run, None)?;
-                        let profile = serde_json::from_value(run["snapshot"]["agent"].clone())?;
-                        db.save_agent(&profile)?;
-                        db.event("run", &EventKind::ChatUser, "Context to preserve", None)?;
-                        let chat = json!({
-                            "id": "chat",
-                            "runId": "run",
-                            "sessionRestartRequested": !checkpoint_restart,
-                            "agentId": crate::config::MAIN_AGENT_ID,
-                        });
-                        db.save_conversation_boundary(&chat)?;
-                        db.save_question(&serde_json::from_value(json!({
-                            "id": "old-session", "chatId":"chat", "runId":"run",
-                            "source":"codex", "status":"pending", "blocking":true,
-                            "fields":[{"id":"field","title":"Question from previous session"}],
-                        }))?)?;
-                        let mut prepared =
-                            json!({ "isolated": isolated, "workspace": "preserved" });
-                        if native {
-                            prepared["backend"] = "native".into();
-                        }
-                        db.save_checkpoint_boundary(
-                            "run",
-                            &json!({
-                                "freshSession": checkpoint_restart,
-                                "completed": true,
-                                "launched": true,
-                                "prepared": prepared,
-                                "controllerRecoveries": 2,
-                            }),
-                        )?;
-                        let message = json!({
-                            "id": "next",
-                            "chatId": "chat",
-                            "text": "Continue",
-                            "status": "queued",
-                            "createdAt": 1,
-                        });
-                        let message = db.put_message(&message)?;
-                        launch_turn(db, "chat", Some(run.clone()), message, run)?;
-                        let queued = db.run("run")?.unwrap();
-                        assert_eq!(queued["status"], "queued");
-                        assert!(queued["sessionId"].is_null());
-                        assert_eq!(queued["resumeAvailable"], false);
-                        assert!(
-                            text(&queued["chatExecution"], "context")
-                                .contains("Context to preserve")
-                        );
-                        let checkpoint = db.checkpoint_boundary("run")?.unwrap();
-                        assert_eq!(checkpoint["prepared"], prepared);
-                        assert_eq!(checkpoint["launched"], false);
-                        assert_eq!(checkpoint["workspaceInitialized"], true);
-                        assert_eq!(checkpoint["freshSession"], false);
-                        assert!(checkpoint["controllerRecoveries"].is_null());
-                        let chat = db.conversation_boundary("chat")?.unwrap();
-                        assert_eq!(chat["sessionRestartRequested"], false);
-                        let question =
-                            serde_json::to_value(db.question("chat", "old-session")?.unwrap())?;
-                        assert_eq!(question["status"], "cancelled");
-                        assert_eq!(question["blocking"], false);
-
-                        // A later ordinary continuation resumes the newly established session.
-                        let _resumed = db.change_run(
-                            "run",
-                            crate::runs::RunChanges {
-                                session_id: Some(Some("new-native".into())),
-                                ..Default::default()
-                            },
-                        )?;
-                        let resumed = db.run("run")?.unwrap();
-                        let mut interrupted = db.checkpoint_boundary("run")?.unwrap();
-                        interrupted["completed"] = false.into();
-                        interrupted["outputInterrupted"] = true.into();
-                        db.save_checkpoint_boundary("run", &interrupted)?;
-                        continue_run(
-                            db,
-                            &chat,
-                            &resumed,
-                            &resumed,
-                            ChatExecution {
-                                message_id: "later".into(),
-                                text: "Keep going".into(),
-                                attachments: Vec::new(),
-                                recovery: false,
-                                context: None,
-                                plan: false,
-                                after_plan: false,
-                                operation: None,
-                                previous: None,
-                            },
-                        )?;
-                        let next = db.run("run")?.unwrap();
-                        assert!(
-                            db.checkpoint_boundary("run")?.unwrap()["outputInterrupted"].is_null()
-                        );
-                        assert_eq!(next["sessionId"], "new-native");
-                        assert!(next["chatExecution"]["context"].is_null());
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn codex_threads_of_missions_continued_in_chat_receive_the_interactive_rule() {
-        // Provider, thread the mission started, and whether each turn carries the rule.
-        for (provider, source, expected) in [
-            ("codex", Some("thread"), true),
-            ("codex", Some("earlier-thread"), false),
-            ("codex", None, false),
-            ("claude", Some("thread"), false),
-        ] {
-            let root = tempfile::tempdir().unwrap();
-            let store = crate::store::Store::open(root.path()).unwrap();
-            store
-                .transaction(move |db| {
-                    let mut run = json!({
-                        "id": "run",
-                        "taskId": "chat",
-                        "createdAt": 0,
-                        "status": "succeeded",
-                        "trigger": "chat",
-                        "sessionId": "thread",
-                        "snapshot": { "agent": { "provider": provider } },
-                    });
-                    if let Some(source) = source {
-                        run["sourceTaskPrompt"] = "Check the deployment.".into();
-                        run["sourceSessionId"] = source.into();
-                    }
-                    let run = db.add_run_fixture(&run, None)?;
-                    db.save_checkpoint_boundary("run", &json!({ "completed": true }))?;
-                    let chat = json!({ "id": "chat", "runId": "run" });
-                    db.save_conversation_boundary(&chat)?;
-                    // Compaction can drop earlier messages, so every turn repeats it.
-                    for message in ["Now fix it", "Thanks"] {
-                        let execution = ChatExecution {
-                            message_id: message.into(),
-                            text: message.into(),
-                            attachments: Vec::new(),
-                            recovery: false,
-                            context: None,
-                            plan: false,
-                            after_plan: false,
-                            operation: None,
-                            previous: None,
-                        };
-                        continue_run(db, &chat, &run, &run, execution)?;
-                        let continued = db.run("run")?.unwrap();
-                        let turn = text(&continued["chatExecution"], "text");
-                        assert_eq!(
-                            turn.contains(crate::run_output::INTERACTIVE),
-                            expected,
-                            "{provider} {source:?}"
-                        );
-                        assert_eq!(turn.starts_with(CONTINUED_MISSION), expected);
-                        assert!(turn.ends_with(message));
-                        assert_eq!(continued["sessionId"], "thread");
-                    }
-                    Ok(())
-                })
-                .await
-                .unwrap();
-        }
-    }
-
-    #[test]
-    fn implicit_follow_up_inherits_the_previous_engine_model_and_reasoning() {
-        let template = json!({
-            "snapshot": {
-                "agent": { "provider": "codex", "model": "gpt-6-sol", "reasoning": "high" },
-            },
-        });
-        let previous = json!({
-            "snapshot": {
-                "agent": { "provider": "opencode", "model": "opencode/ling-3.1-flash-free", "reasoning": "medium" },
-            },
-        });
-        let mut snapshot = template.clone();
-        select_agent(
-            &mut snapshot,
-            Some(&previous),
-            &json!({ "text": "Continue" }),
-        )
-        .unwrap();
-        assert_eq!(snapshot["snapshot"]["agent"], previous["snapshot"]["agent"]);
-
-        let mut explicit = template;
-        select_agent(
-            &mut explicit,
-            Some(&previous),
-            &json!({ "provider": "opencode" }),
-        )
-        .unwrap();
-        assert_eq!(
-            explicit["snapshot"]["agent"]["model"],
-            "opencode/ling-3.1-flash-free"
-        );
-        assert_eq!(explicit["snapshot"]["agent"]["reasoning"], "medium");
-    }
-
-    #[test]
-    fn provider_changes_must_wait_for_the_next_turn_and_model_aliases_are_valid() {
-        let root = tempfile::tempdir().unwrap();
-        drop(crate::store::Store::open(root.path()).unwrap());
-        let connection = rusqlite::Connection::open(root.path().join("manager.db")).unwrap();
-        let run = json!({
-            "status": "running",
-            "snapshot": {
-                "agent": { "provider": "codex", "model": "gpt-6-sol", "reasoning": "high" },
-            },
-        });
-        let db = Db(&connection);
-        let mut run = run;
-        run["id"] = "run".into();
-        run["taskId"] = "chat".into();
-        db.add_run_fixture(&run, None).unwrap();
-        let chat = json!({ "runId": "run" });
-        let mut message = parse_message(json!({
-            "id": id(),
-            "text": "Continue",
-            "provider": "claude",
-            "model": "opus[1m]",
-            "mode": "steer",
-        }))
-        .unwrap();
-        assert_eq!(
-            validate_steer(&db, &chat, &message).unwrap_err().status,
-            409
-        );
-        message["mode"] = "queue".into();
-        validate_steer(&db, &chat, &message).unwrap();
-        message["mode"] = "steer".into();
-        message["provider"] = "codex".into();
-        message["model"] = "gpt-6-sol".into();
-        validate_steer(&db, &chat, &message).unwrap();
-
-        // The running turn keeps its speed; the run has none, so only an explicit one differs.
-        message["speed"] = "priority".into();
-        assert_eq!(
-            validate_steer(&db, &chat, &message).unwrap_err().status,
-            409
-        );
-        message["speed"] = "".into();
-        validate_steer(&db, &chat, &message).unwrap();
-        // Asking for Standard does not change a turn without a speed: it runs at Standard.
-        message["speed"] = "standard".into();
-        validate_steer(&db, &chat, &message).unwrap();
-        message["speed"] = "".into();
-
-        let unknown = json!({
-            "id": id(),
-            "text": "Continue",
-            "provider": "unknown"
-        });
-        assert!(parse_message(unknown).is_err());
-    }
-
-    #[tokio::test]
-    async fn plan_requests_cannot_steer_a_working_turn_or_run_on_opencode() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                let claude = cairn_contracts::AgentId(uuid::Uuid::new_v4());
-                let settings = serde_json::from_value(json!({
-                    "name": "claude",
-                    "provider": "claude",
-                    "access": cairn_contracts::AccessPolicy::default(),
-                    "exclusiveNodes": [],
-                    "plugins": [],
-                }))?;
-                db.save_agent(&crate::agents::new_agent(settings, Some(claude)))?;
-                for (id, provider, status, chat_execution) in [
-                    (
-                        "working",
-                        "claude",
-                        "running",
-                        json!({ "messageId": "first" }),
-                    ),
-                    (
-                        "planning",
-                        "claude",
-                        "running",
-                        json!({ "messageId": "first", "plan": true }),
-                    ),
-                    ("legacy", "opencode", "succeeded", Value::Null),
-                ] {
-                    db.add_run_fixture(
-                        &json!({
-                            "id": id,
-                            "taskId": id,
-                            "createdAt": 0,
-                            "status": status,
-                            "snapshot": { "agent": { "provider": provider } },
-                            "chatExecution": chat_execution,
-                        }),
-                        None,
-                    )?;
-                }
-                let chat = |id: &str| json!({ "id": id, "runId": id, "agentId": claude });
-                let (working, planning_chat, opencode) =
-                    (chat("working"), chat("planning"), chat("legacy"));
-                let mut message = parse_message(
-                    json!({ "id": id(), "text": "Plan instead", "mode": "steer", "plan": true }),
-                )?;
-
-                // A plan request never joins a turn that can already change files.
-                assert_eq!(
-                    validate_steer(db, &working, &message).unwrap_err().status,
-                    409
-                );
-                validate_steer(db, &planning_chat, &message)?;
-                // Ordinary steering of a plan turn stays restricted by that turn.
-                message["plan"] = false.into();
-                validate_steer(db, &planning_chat, &message)?;
-
-                message["plan"] = true.into();
-                message["mode"] = "queue".into();
-                validate_steer(db, &working, &message)?;
-                require_plan_support(db, &working, &message)?;
-                // The inherited engine and an explicit choice are both checked.
-                assert_eq!(
-                    require_plan_support(db, &opencode, &message)
-                        .unwrap_err()
-                        .status,
-                    400
-                );
-                message["provider"] = "codex".into();
-                require_plan_support(db, &opencode, &message)?;
-                message["provider"] = "opencode".into();
-                assert!(require_plan_support(db, &working, &message).is_err());
-
-                // A queued message switching to OpenCode decides for the plan request after it.
-                db.save_conversation_boundary(&working)?;
-                db.put_message(&json!({
-                    "id": "ahead",
-                    "chatId": "working",
-                    "createdAt": 1,
-                    "status": "queued",
-                    "provider": "opencode",
-                }))?;
-                message["provider"] = "".into();
-                assert!(require_plan_support(db, &working, &message).is_err());
-
-                // Older clients omit the field: their messages are never plan turns.
-                let older = parse_message(json!({ "id": id(), "text": "Go" }))?;
-                assert_eq!(older["plan"], false);
-                require_plan_support(db, &opencode, &older)?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-    }
-
-    #[test]
-    fn an_edit_without_a_plan_request_keeps_the_stored_one() {
-        let kept = parse_edit(json!({ "id": id(), "text": "Revised" })).unwrap();
-        assert!(kept.get("plan").is_none());
-        let mut stored = json!({ "text": "Plan it", "plan": true });
-        crate::store::merge(&mut stored, &kept);
-        assert_eq!(stored["plan"], true);
-        let ordinary = parse_edit(json!({ "id": id(), "text": "Do it", "plan": false })).unwrap();
-        assert_eq!(ordinary["plan"], false);
-    }
-
-    #[test]
-    fn plan_turns_mark_the_execution_and_the_turn_that_follows() {
-        let run = |plan: bool| json!({ "chatExecution": { "plan": plan } });
-        assert!(planning(&run(true)));
-        assert!(!planning(&run(false)));
-        assert!(!planning(&json!({})));
-
-        let execution = ChatExecution {
-            message_id: "message".into(),
-            text: "Implement".into(),
-            attachments: Vec::new(),
-            recovery: false,
-            context: None,
-            plan: false,
-            after_plan: true,
-            operation: None,
-            previous: None,
-        };
-        let value = serde_json::to_value(execution).unwrap();
-        assert!(value.get("plan").is_none());
-        assert_eq!(value["afterPlan"], true);
-
-        // A compaction starts no turn: the turn after it still follows the plan turn.
-        assert!(follows_plan(&run(true)));
-        assert!(!follows_plan(&run(false)));
-        let compaction = |after_plan: bool| json!({ "chatExecution": { "operation": COMPACT, "afterPlan": after_plan } });
-        assert!(follows_plan(&compaction(true)));
-        assert!(!follows_plan(&compaction(false)));
-        assert!(!follows_plan(
-            &json!({ "chatExecution": { "afterPlan": true } })
-        ));
-
-        let event = serde_json::to_value(UserMessageEvent {
-            message_id: "message",
-            question_id: None,
-            text: "Plan it",
-            attachments: &[],
-            created_at: 1,
-            plan: true,
-        })
-        .unwrap();
-        assert_eq!(event["plan"], true);
-        let ordinary = serde_json::to_value(UserMessageEvent {
-            message_id: "message",
-            question_id: None,
-            text: "Do it",
-            attachments: &[],
-            created_at: 1,
-            plan: false,
-        })
-        .unwrap();
-        assert!(ordinary.get("plan").is_none());
-    }
-
-    #[test]
-    fn speed_is_independent_of_the_model_but_belongs_to_codex() {
-        let codex = |speed: Option<&str>| {
-            let mut agent =
-                json!({ "provider": "codex", "model": "gpt-6-sol", "reasoning": "high" });
-            if let Some(speed) = speed {
-                agent["speed"] = speed.into();
-            }
-            json!({ "snapshot": { "agent": agent } })
-        };
-        let select = |previous: &Value, message: Value| {
-            let mut snapshot = codex(None);
-            select_agent(&mut snapshot, Some(previous), &message).unwrap();
-            snapshot["snapshot"]["agent"].clone()
-        };
-
-        // A model change resets the reasoning level, not the speed.
-        let previous = codex(Some("priority"));
-        let agent = select(&previous, json!({ "model": "gpt-6-astra" }));
-        assert_eq!(agent["model"], "gpt-6-astra");
-        assert_eq!(agent["reasoning"], "");
-        assert_eq!(agent["speed"], "priority");
-
-        // Reasoning changes keep it too, and an explicit speed replaces it.
-        let agent = select(&previous, json!({ "reasoning": "low" }));
-        assert_eq!(agent["speed"], "priority");
-        let agent = select(&previous, json!({ "speed": "standard" }));
-        assert_eq!(agent["speed"], "standard");
-        assert_eq!(agent["reasoning"], "high");
-
-        // Earlier runs and messages without a speed keep none.
-        let agent = select(&codex(None), json!({ "text": "Continue" }));
-        assert!(agent.get("speed").is_none());
-
-        // Naming the conversation's coding agent keeps its latest turn's speed, even after the
-        // agent's profile gained another default.
-        let mut faster_profile = codex(Some("priority"));
-        let continued = json!({ "provider": "codex", "model": "gpt-6-sol", "reasoning": "high" });
-        select_agent(&mut faster_profile, Some(&codex(None)), &continued).unwrap();
-        assert!(faster_profile["snapshot"]["agent"].get("speed").is_none());
-        let mut standard_profile = codex(None);
-        select_agent(&mut standard_profile, Some(&previous), &continued).unwrap();
-        assert_eq!(standard_profile["snapshot"]["agent"]["speed"], "priority");
-
-        // Another coding agent has no speed, and returning to Codex starts from its default.
-        let agent = select(&previous, json!({ "provider": "claude" }));
-        assert!(agent.get("speed").is_none());
-        let claude = json!({ "snapshot": { "agent": { "provider": "claude", "model": "opus", "speed": "priority" } } });
-        let agent = select(&claude, json!({ "text": "Continue" }));
-        assert!(agent.get("speed").is_none());
-        let agent = select(&claude, json!({ "provider": "codex" }));
-        assert!(agent.get("speed").is_none());
-        let agent = select(&claude, json!({ "provider": "codex", "speed": "priority" }));
-        assert_eq!(agent["speed"], "priority");
-    }
-
-    #[tokio::test]
-    async fn a_speed_is_refused_for_turns_another_coding_agent_runs() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                let codex = cairn_contracts::AgentId(uuid::Uuid::new_v4());
-                let claude = cairn_contracts::AgentId(uuid::Uuid::new_v4());
-                for (agent_id, provider) in [(codex, "codex"), (claude, "claude")] {
-                    let settings = serde_json::from_value(json!({
-                        "name": provider,
-                        "provider": provider,
-                        "access": cairn_contracts::AccessPolicy::default(),
-                        "exclusiveNodes": [],
-                        "plugins": [],
-                    }))?;
-                    db.save_agent(&crate::agents::new_agent(settings, Some(agent_id)))?;
-                }
-                let run = json!({
-                    "id": "claude-run",
-                    "taskId": "switched",
-                    "createdAt": 0,
-                    "status": "succeeded",
-                    "snapshot": { "agent": { "provider": "claude" } },
-                });
-                db.add_run_fixture(&run, None)?;
-                let new_codex = json!({ "id": "new-codex", "runId": null, "agentId": codex });
-                let new_claude = json!({ "id": "new-claude", "runId": null, "agentId": claude });
-                let switched = json!({ "id": "switched", "runId": "claude-run", "agentId": codex });
-                db.save_conversation_boundary(&switched)?;
-                let fast = |provider: &str| json!({ "id": id(), "provider": provider, "speed": "priority" });
-                let refused = |chat: &Value, message: &Value| {
-                    validate_speed(db, chat, message).unwrap_err().status == 400
-                };
-
-                // Without a provider, the message runs with the conversation's coding agent.
-                validate_speed(db, &new_codex, &fast(""))?;
-                assert!(refused(&new_claude, &fast("")));
-                assert!(refused(&switched, &fast("")));
-                validate_speed(db, &switched, &fast("codex"))?;
-                assert!(refused(&new_codex, &fast("opencode")));
-                validate_speed(db, &new_claude, &json!({ "id": id(), "speed": "" }))?;
-                // Codex's name for Standard is not a speed choice.
-                assert!(refused(&new_codex, &json!({ "id": id(), "speed": "default" })));
-
-                // A queued message switching coding agent decides for the ones after it.
-                let mut ahead = json!({
-                    "id": "ahead",
-                    "chatId": "switched",
-                    "createdAt": 1,
-                    "status": "queued",
-                    "provider": "codex",
-                });
-                db.put_message(&ahead)?;
-                validate_speed(db, &switched, &fast(""))?;
-                ahead["status"] = "delivered".into();
-                db.put_message(&ahead)?;
-                assert!(refused(&switched, &fast("")));
-
-                // A steering message joins the running turn, whatever the queue switches to next.
-                let running = json!({
-                    "id": "codex-run",
-                    "taskId": "steering",
-                    "createdAt": 0,
-                    "status": "running",
-                    "snapshot": { "agent": { "provider": "codex", "speed": "priority" } },
-                });
-                db.add_run_fixture(&running, None)?;
-                let steering = json!({ "id": "steering", "runId": "codex-run", "agentId": codex });
-                db.save_conversation_boundary(&steering)?;
-                let switching = json!({
-                    "id": "switching",
-                    "chatId": "steering",
-                    "createdAt": 1,
-                    "status": "queued",
-                    "provider": "claude",
-                });
-                db.put_message(&switching)?;
-                let mut steer = fast("");
-                steer["mode"] = "steer".into();
-                validate_speed(db, &steering, &steer)?;
-                steer["mode"] = "queue".into();
-                assert!(refused(&steering, &steer));
-                Ok(())
-            })
-            .await
-            .unwrap();
-    }
-}
+mod tests;

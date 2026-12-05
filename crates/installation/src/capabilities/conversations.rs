@@ -58,7 +58,7 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
     ChatOperation {
         name: "ask_chat_side_question",
         scope: "run",
-        description: "Ask a question beside the running reply, optionally about a quoted passage. Claude denies requested native tools, but an operator's managed-policy PreToolUse hooks may run first and can write or have other effects. Withdrawing cannot undo effects already performed. Cairn does not steer or queue the question as a normal message or add it to conversation history. Only the qualified Claude Code release supports this; Codex and OpenCode report it unavailable. Supply a fresh UUID id; identical retries return the retained question; pruned identities are refused. Read the answer with list_chat_side_questions.",
+        description: "Ask a question beside the running reply, optionally about a quoted passage. Claude denies requested native tools, but an operator's managed-policy PreToolUse hooks may run first and can write or have other effects. Withdrawing cannot undo effects already performed. Cairn does not steer or queue the question as a normal message or add it to conversation history. Claude Code 2.1.308 or later, Codex 0.172.0 or later and Antigravity support this. Codex samples one reply from the running turn and fails the question rather than run a tool it attempts; a web search enabled for the agent can still run, read-only, on OpenAI's servers. Antigravity answers from the conversation recorded up to its last finished step, with every tool refused, and refuses when the repository defines `.agents/hooks.json` or `.agents/mcp_config.json`. OpenCode and earlier releases report it unavailable. Supply a fresh UUID id; identical retries return the retained question; pruned identities are refused. Read the answer with list_chat_side_questions.",
     },
     ChatOperation {
         name: "cancel_chat_side_question",
@@ -68,22 +68,22 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
     ChatOperation {
         name: "get_conversation_retention",
         scope: "read",
-        description: "Read the installation inactivity policy. Default 7 days; 0 disables automatic environment expiration. Conversations, uploaded attachments, published artifact versions and public links are retained.",
+        description: "Read the installation inactivity delay (default 7 days) and the desired disk reserve in standard conversation starts per native node (default 2). An inactivity delay of zero disables automatic expiration. Conversations, uploaded attachments, published artifact versions and public links are retained.",
     },
     ChatOperation {
         name: "set_conversation_retention",
         scope: "manage",
-        description: "Set the installation inactivity delay, in whole days from 0 through 36500. Zero disables automatic environment expiration. Expiration removes working environments and unpushed changes; history, uploaded attachments and published artifacts with their public links are retained. Pending work is protected. Explicit deletion still removes the entire conversation.",
+        description: "Set inactivityDays from 0 through 36500 and optionally nativeStartReserve from 0 through 4. A positive reserve can expire inactive environments in the background to make disk space for standard starts on each native node, even when no work is queued. Omit the reserve to keep its saved value. A zero inactivity delay disables all automatic expiration. A zero reserve disables the background disk reserve. Expiration removes working files and unpushed changes. History, uploaded attachments and published artifacts with their public links are retained. Pending work is protected.",
     },
     ChatOperation {
         name: "get_chat_coding_agent_options",
         scope: "read",
-        description: "Read coding agents currently available to recover this conversation's quota-blocked turn.",
+        description: "Read coding agents currently available to recover this conversation after a quota block or an Antigravity model capacity, rate limit or request refusal.",
     },
     ChatOperation {
         name: "switch_chat_coding_agent",
         scope: "run",
-        description: "Recover the same quota-blocked turn on an available coding agent, retaining its workspace, history and current authorization.",
+        description: "Recover the same turn after a quota block or an Antigravity model capacity, rate limit or request refusal, retaining its workspace, history and current authorization.",
     },
     ChatOperation {
         name: "list_chats",
@@ -101,14 +101,9 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
         description: "Create an empty conversation for an agent and optional project. Send a message separately to start execution.",
     },
     ChatOperation {
-        name: "convert_run_to_chat",
-        scope: "manage",
-        description: "Move a successfully completed mission run into Chats, preserving its session, workspace and history. The original mission schedule remains unchanged. No execution starts until a message is sent. Retrying returns the same chat.",
-    },
-    ChatOperation {
         name: "send_chat_message",
         scope: "run",
-        description: "Send a message to a conversation. Supply a fresh UUID message.id; reuse it with identical content for safe retries. Queue waits for the current turn; steer joins it. Starts agent work with its configured permissions.",
+        description: "Send a message to a conversation. Supply a fresh UUID message.id; reuse it with identical content for safe retries, unless the message was cancelled or returned: send it again with a new id. Queue waits for the current turn; steer joins it. Starts agent work with its configured permissions. After a failed or stopped turn that holds nothing, a new message starts the next turn; after a stop, send the message first, then call set_chat_paused(false). If the turn still holds a message (one the agent may have received, including steering or an answer claimed after Stop, an answer, or a rule's or agent's message from before it ended), the conversation is paused and set_chat_paused(false) replays that turn first, then sends what was written since. If Antigravity asks for a new message, unpausing continues the queue without replaying the refused turn. Ordinary messages a person wrote that a failed or stopped turn never delivered are cancelled and returned to them (returnedTo); others stay queued behind a pause.",
     },
     ChatOperation {
         name: "edit_chat_message",
@@ -118,7 +113,7 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
     ChatOperation {
         name: "delete_chat_message",
         scope: "run",
-        description: "Remove a queued ordinary message before delivery. Submitted questionnaire answers cannot be removed; send a new message to correct them.",
+        description: "Remove a queued ordinary message before delivery, or a message a failed or stopped turn returned unsent (returnedTo), which only the person it was returned to can remove. Submitted questionnaire answers cannot be removed; send a new message to correct them.",
     },
     ChatOperation {
         name: "rename_chat",
@@ -128,12 +123,12 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
     ChatOperation {
         name: "set_chat_paused",
         scope: "run",
-        description: "Pause or resume the follow-up queue. Pausing lets the current turn finish; resuming permits queued agent work. Use stop_chat to interrupt the current turn.",
+        description: "Pause or resume the follow-up queue. Pausing lets the current turn finish; resuming permits queued agent work. Resuming a stopped or failed turn replays it, unless its message was returned to its author, or a message was written since it ended while the turn holds nothing (no message from before it ended, and no steering or answer it claimed after Stop): that message is sent instead. When Antigravity asks for a new message, unpausing continues the queue without replaying the refused turn. Use stop_chat to interrupt the current turn.",
     },
     ChatOperation {
         name: "stop_chat",
         scope: "run",
-        description: "Stop the current turn or pending automatic retry, cancel a scheduled wakeup and pause follow-ups. Queued messages remain available for later resumption.",
+        description: "Stop the current turn or pending automatic retry, cancel a scheduled wakeup and pause follow-ups. Messages a person wrote that the turn certainly never delivered are cancelled and returned to them (returnedTo); others (from rules, agents or plugins, answers, or messages the agent may have received) stay queued, held by the pause.",
     },
     ChatOperation {
         name: "compact_chat",
@@ -148,7 +143,7 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
     ChatOperation {
         name: "resume_chat",
         scope: "run",
-        description: "Resume a failed or stopped chat turn using its saved session, subject to existing recovery rules. An optional selection changes only this turn's model, reasoning and speed for the same coding agent; runId and turnId are required and guard against stale selections. An empty model resolves to the current catalog default unless preserveModel is true, which requires a blank saved model and keeps it blank. For Codex, an empty selection speed inherits the saved request and standard explicitly selects Standard. Mission runs do not support model selection. Use set_chat_paused(false) to resume queued follow-ups.",
+        description: "Resume a failed or stopped chat turn using its saved session, subject to existing recovery rules. An optional selection changes only this turn's model, reasoning and speed for the same coding agent; runId and turnId are required and guard against stale selections. An empty model resolves to the current catalog default unless preserveModel is true, which requires a blank saved model and keeps it blank. For Codex, an empty selection speed inherits the saved request and standard explicitly selects Standard. A turn whose message was returned to its author (turnReturned) cannot be resumed; that message continues the conversation instead. When Antigravity asks for a new message, send one to continue the preserved conversation. Use set_chat_paused(false) to resume queued follow-ups.",
     },
     ChatOperation {
         name: "restart_chat_session",
@@ -216,7 +211,7 @@ impl ChatOperation {
                 schema_for::<ConversationRetention>(Contract::Serialize),
             ),
             "set_conversation_retention" => (
-                schema_for::<ConversationRetention>(Contract::Deserialize),
+                schema_for::<SetConversationRetentionInput>(Contract::Deserialize),
                 schema_for::<ConversationRetention>(Contract::Serialize),
             ),
             "get_chat_coding_agent_options" => (
@@ -237,10 +232,6 @@ impl ChatOperation {
             ),
             "create_chat" => (
                 schema_for::<CreateChatInput>(Contract::Deserialize),
-                schema_for::<Chat>(Contract::Serialize),
-            ),
-            "convert_run_to_chat" => (
-                schema_for::<RunInput>(Contract::Deserialize),
                 schema_for::<Chat>(Contract::Serialize),
             ),
             "send_chat_message" => (
@@ -419,10 +410,8 @@ impl ChatOperation {
                 json!({})
             }
             "set_conversation_retention" => {
-                let policy: ConversationRetention = decode(input)?;
-                if policy.inactivity_days > 36500 {
-                    return Err(Error::bad("Choose a whole number of days from 0 to 36500."));
-                }
+                let policy: SetConversationRetentionInput = decode(input)?;
+                policy.validate().map_err(Error::bad)?;
                 serde_json::to_value(policy)?
             }
             "get_chat_coding_agent_options" => {
@@ -456,10 +445,6 @@ impl ChatOperation {
             }
             "create_chat" => {
                 let input: CreateChatInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            "convert_run_to_chat" => {
-                let input: RunInput = decode(input)?;
                 serde_json::to_value(input)?
             }
             "send_chat_message" => {
@@ -539,25 +524,6 @@ impl ChatOperation {
         }
         let result = crate::native::policy::DELEGATION
             .scope(origin, async {
-                if self.name == "convert_run_to_chat" {
-                    let authorize =
-                        crate::installation_mcp::management_authorization(s, bearer.as_deref())
-                            .await?;
-                    let run_id = crate::validation::text(&args, "runId").to_owned();
-                    let authorize = if let Some(account) = member_account.clone() {
-                        let guarded_run_id = run_id.clone();
-                        authorize.with_guard(move |db| {
-                            crate::agent_access::authorize_member_run_in(
-                                db,
-                                &account,
-                                &guarded_run_id,
-                            )
-                        })
-                    } else {
-                        authorize
-                    };
-                    return s.chat_from_run_live(&run_id, authorize).await;
-                }
                 crate::mcp_server::chat_tools::invoke(
                     s,
                     self.name,
@@ -572,7 +538,6 @@ impl ChatOperation {
         if matches!(
             self.name,
             "create_chat"
-                | "convert_run_to_chat"
                 | "rename_chat"
                 | "set_chat_paused"
                 | "stop_chat"

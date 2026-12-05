@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Disposable real systemd/directory-quota/local-disk qualification; never a personal host.
 
-Invoked through scripts/test-native-runtime.mjs with isolated fixture credentials.
+Invoked through scripts/ci/test-native-runtime.mjs with isolated fixture credentials.
 The loopback bridge exists only in this fixture; production remains Unix-only.
 """
 import base64
@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import queue
 import random
 import resource
 import select
@@ -113,19 +114,49 @@ def completed_local_disk(api, manager, run):
 
 
 @contextmanager
-def native_fixture():
+def fixture_pool_pressure(state, api):
+    pool = state / 'native-data'
+    assert pool.is_mount(), 'Physical pressure requires the disposable loop-mounted fixture.'
+    space = os.statvfs(pool)
+    assert 0 < space.f_blocks * space.f_frsize <= 12 * 1024**3
+    budget = api('/health', method='GET')['budget']
+    # Exercise the physical pause independently of the configured-budget stop.
+    limits = dict(budget['limits'], diskMiB=max(budget['limits']['diskMiB'], 16 * 1024))
+    api('/node-budget', dict(budget, limits=limits))
+    pressure = pool / '.fixture-pool-pressure'
+    created = False
+    try:
+        with pressure.open('xb') as stream:
+            created = True
+            available = os.statvfs(pool).f_bavail * space.f_frsize
+            assert available > 1024**2
+            os.posix_fallocate(stream.fileno(), 0, available - 512 * 1024)
+        observed = os.statvfs(pool)
+        assert observed.f_bavail * observed.f_frsize <= 1024**2
+        yield
+    finally:
+        if created:
+            pressure.unlink()
+        api('/node-budget', budget)
+
+
+@contextmanager
+def native_fixture(filesystem='ext4'):
     # A single quota filesystem for ordinary environment directories. Control
     # receipts live on the host filesystem and remain writable at inode ENOSPC.
     root = Path(tempfile.mkdtemp(prefix='cairn-native-smoke-', dir='/var/tmp'))
     root.chmod(0o700)
     pool = root / 'state/native-data'
     pool.mkdir(parents=True, mode=0o700)
-    image = root / 'native-data.ext4'
+    image = root / f'native-data.{filesystem}'
     mounted = False
     try:
         with image.open('wb') as stream:
             stream.truncate(12 * 1024**3)
-        command('mkfs.ext4', '-q', '-F', '-O', 'project,quota', '-E', 'quotatype=prjquota', str(image))
+        if filesystem == 'xfs':
+            command('mkfs.xfs', '-q', '-f', '-m', 'crc=1,reflink=1', '-i', 'projid32bit=1', str(image))
+        else:
+            command('mkfs.ext4', '-q', '-F', '-O', 'project,quota', '-E', 'quotatype=prjquota', str(image))
         command('mount', '-o', 'loop,prjquota', str(image), str(pool))
         mounted = True
         yield root
@@ -203,6 +234,18 @@ def eventually(check, timeout=60):
     raise AssertionError('Timed out waiting for native runtime evidence.')
 
 
+def ready_controller_health(api):
+    def sample():
+        health = api('/health', method='GET')
+        if health.get('backend') != 'native' or health.get('status') != 'ok':
+            return None
+        mode = health.get('nativeMode')
+        return health if isinstance(mode, dict) and isinstance(mode.get('status'), str) else None
+
+    # The controller reports its backend before publishing its first telemetry sample.
+    return eventually(sample)
+
+
 def retained_health(api, run):
     def sample():
         health = api('/health', method='GET')
@@ -239,18 +282,69 @@ print(json.dumps({'write':write,'readColdHint':reads[0],'readWarm':reads[1]}))
 
 
 class OfflineFixtureMaster(http.server.BaseHTTPRequestHandler):
-    """Exercise the installed node connector without issuing manager commands."""
+    """Offer synthetic, scoped commands over the installed node's real relay."""
     def log_message(self, *_):
         pass
 
+    def respond(self, status, body=b'', headers=None):
+        self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def json_response(self, payload):
+        self.respond(200, json.dumps(payload).encode(), {'Content-Type': 'application/json'})
+
     def do_POST(self):
         length = int(self.headers.get('Content-Length', 0))
-        self.rfile.read(length)
+        body = self.rfile.read(length)
         if self.path == '/internal/nodes/heartbeat':
             self.server.heartbeat_seen.set()
-        self.send_response(503)
-        self.send_header('Content-Length', '0')
-        self.end_headers()
+        elif self.path == '/internal/nodes/poll':
+            try:
+                return self.json_response(self.server.commands.get(timeout=0.5))
+            except queue.Empty:
+                return self.json_response(None)
+        elif self.path == '/internal/nodes/reply':
+            frame = json.loads(body)
+            reply = self.server.replies[frame['id']]
+            if 'status' in frame:
+                reply['status'] = frame['status']
+            if frame.get('done'):
+                reply['done'].set()
+            return self.json_response({})
+        elif self.path.startswith('/internal/node-workspace/'):
+            from native_connector_benchmark import SKILL_HIT, SKILL_KEY
+
+            attempt, operation = self.path.removeprefix('/internal/node-workspace/').split('/')
+            fixture = self.server.preparations.get(attempt)
+            if fixture and operation == 'plan':
+                return self.json_response(fixture['descriptor'])
+            if fixture and operation == 'lease':
+                return self.json_response({'remainingMs': fixture['lease']})
+            selection = json.loads(body) if fixture and operation == 'seed' else {}
+            if selection.get('kind') == 'initial':
+                offered = selection.get('nativeSkillCache')
+                omit_workspace = selection.get('workspace') is False and bool(fixture['descriptor'].get('projectArchives'))
+                offer = self.server.seed_offer(attempt, omit_workspace) if isinstance(offered, list) else {}
+                key = offer.get('key')
+                hit = bool(key and key in offered)
+                payload = fixture['streams'][(omit_workspace, hit)]
+                headers = {}
+                if key:
+                    headers[SKILL_KEY] = key
+                if offer.get('allocation') is not None:
+                    headers['x-cairn-seed-allocation'] = str(offer['allocation'])
+                if hit:
+                    headers[SKILL_HIT] = '1'
+                fixture['observed'] = dict(cacheSupported=isinstance(offered, list), cacheHit=hit,
+                                           workspaceOmitted=omit_workspace, encodedBytes=len(payload),
+                                           managerOfferMs=offer.get('elapsedMs'))
+                return self.respond(200, payload, headers)
+        self.respond(503)
 
 
 def main():
@@ -259,6 +353,8 @@ def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     qualifier = Path(sys.argv[2]).resolve(strict=True)
     legacy_binary = Path(sys.argv[3]).resolve(strict=True)
+    xfs_smoke = os.environ.get('CAIRN_NATIVE_XFS_SMOKE') == '1'
+    connector_reference = os.environ.get('CAIRN_NATIVE_CONNECTOR_REFERENCE') == '1'
     active_binary = legacy_binary
     legacy_phase = True
     identifier = str(uuid.uuid4())
@@ -299,7 +395,7 @@ def main():
 
     progress('start')
     host.require_docker_host()
-    with native_fixture() as root:
+    with native_fixture('xfs' if xfs_smoke else 'ext4') as root:
         root.chmod(0o700)
         previous_install = host.INSTALL
         host.INSTALL = root / 'managed-tools'
@@ -363,6 +459,9 @@ def main():
         fixture_master = http.server.ThreadingHTTPServer(('127.0.0.1', 0), OfflineFixtureMaster)
         fixture_master.daemon_threads = True
         fixture_master.heartbeat_seen = threading.Event()
+        fixture_master.commands = queue.Queue()
+        fixture_master.replies = {}
+        fixture_master.preparations = {}
         threading.Thread(target=fixture_master.serve_forever, daemon=True).start()
         node_identity = root / 'node-identity'
         node_identity.mkdir(mode=0o700)
@@ -417,6 +516,8 @@ def main():
             assert response['ok'], 'Manager fixture failed: ' + op + ': ' + response.get('error', '')
             return response['value']
 
+        fixture_master.seed_offer = lambda attempt, skip: manager('connector-seed-offer', attempt=attempt, skipWorkspace=skip)
+
         contexts = {}
         started_runs = set()
         vm_runs = set()
@@ -467,6 +568,8 @@ def main():
                 CAIRN_NATIVE_TOOLS=str(tools), CAIRN_NATIVE_USER=user, CAIRN_NODE_BACKEND='native',
                 CAIRN_NATIVE_DOCKER_TOOLS=str(docker_tools),
                 APP_RUNTIME_ID='synthetic', CAIRN_NATIVE_SUPERVISOR_UNIT=supervisor)
+            if xfs_smoke or connector_reference:
+                environment['RUNNER_URL'] = 'http://localhost/'
             # Keep the immutable reference fixture unchanged. The candidate uses
             # the real installed entry point, including its pre-Tokio IO setup.
             candidate = active_binary == binary
@@ -477,7 +580,7 @@ def main():
                 '--property=LimitNOFILE=1024:524288',
                 *['--setenv=' + key + '=' + value for key, value in environment.items()], str(active_binary), *entrypoint)
             try:
-                eventually(lambda: api('/health', method='GET').get('backend') == 'native')
+                health = ready_controller_health(api)
                 if candidate:
                     eventually(fixture_master.heartbeat_seen.is_set)
                     metrics['candidateEntryPoint'] = 'node-daemon'
@@ -509,6 +612,7 @@ def main():
                 api('/node-budget', dict(limits=dict(diskMiB=4096, cpu=2, memoryMiB=1024), slots=1))
                 controller_started = True
             storage_policy(contexts[runs[0]]['policy'])
+            return health
 
         def prepare_base(run):
             project = str(uuid.uuid4())
@@ -570,19 +674,29 @@ def main():
                 self.end_headers()
                 self.wfile.write(response)
 
-        def start(run, long=True, lease=90000, expected='changed', measure=None, docker_script='', sandbox='workspace-write', idle=False, environment=False):
+        def relay(path, method='POST'):
+            identifier = str(uuid.uuid4())
+            reply = dict(done=threading.Event())
+            fixture_master.replies[identifier] = reply
+            fixture_master.commands.put(dict(id=identifier, method=method, path=path, body='e30='))
+            assert reply['done'].wait(120), 'Node relay did not complete ' + path
+            del fixture_master.replies[identifier]
+            assert 200 <= reply['status'] < 300, f'Node relay rejected {path}: {reply["status"]}'
+
+        def start(run, long=True, lease=90000, expected='changed', measure=None, docker_script='', sandbox='workspace-write', idle=False, environment=False, connector_sample=None):
             seed(run)
             channel = data / 'runs' / run / 'home/cairn-mcp.sock'
-            if run in mcp_servers:
-                mcp_servers[run].shutdown()
-                mcp_servers[run].server_close()
-            channel.unlink(missing_ok=True)
-            server = socketserver.ThreadingUnixStreamServer(str(channel), PluginChannel)
-            server.daemon_threads = True
-            server.run_id = run
-            channel.chmod(0o600)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            mcp_servers[run] = server
+            if connector_sample is None:
+                if run in mcp_servers:
+                    mcp_servers[run].shutdown()
+                    mcp_servers[run].server_close()
+                channel.unlink(missing_ok=True)
+                server = socketserver.ThreadingUnixStreamServer(str(channel), PluginChannel)
+                server.daemon_threads = True
+                server.run_id = run
+                channel.chmod(0o600)
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                mcp_servers[run] = server
             attempt = str(uuid.uuid4())
             attempts.append(attempt)
             workspace = data / 'runs' / run / 'workspace'
@@ -602,10 +716,11 @@ def main():
                 script += 'test ! -e ' + str(private) + '\n'
                 script += 'if sudo -n true 2>/dev/null; then exit 80; fi\n'
                 script += 'test ! -e /run/docker.sock\nif touch /usr/cairn-should-be-readonly 2>/dev/null; then exit 81; fi\n'
-            if not administrator:
+            if not administrator and connector_sample is None:
                 script += 'test "$(CAIRN_MCP_RUN_TOKEN=fixture-plugin-' + run + ' cairn plugin fixture identity)" = "' + run + '"\n'
-            script += "test \"$(cat /home/node/.codex/auth.json)\" = '" + SECRET + "'\n"
-            script += 'if echo bad > /home/node/.codex/auth.json 2>/dev/null; then exit 82; fi\n'
+            if connector_sample is None:
+                script += "test \"$(cat /home/node/.codex/auth.json)\" = '" + SECRET + "'\n"
+                script += 'if echo bad > /home/node/.codex/auth.json 2>/dev/null; then exit 82; fi\n'
             # Exercise the same atomic credential replacement as the real Claude
             # broker client (unit coverage invokes that Client directly).
             script += "/usr/bin/python3 - <<'CLAUDE'\nimport os,tempfile\nfrom pathlib import Path\np=Path('/home/node/.claude'); auth=Path('/run/cairn-claude-auth')\nfor i in range(2):\n    with tempfile.NamedTemporaryFile(dir=auth,delete=False) as f:\n        f.write(b'" + SECRET + "'); f.flush(); os.fsync(f.fileno())\n    os.replace(f.name,auth/'.credentials.json')\nassert not (p/'.credentials.json').exists()\n(p/'projects').mkdir(exist_ok=True)\ns=p/'projects/session'\nif s.exists(): assert s.read_text()=='durable Claude session'\ns.write_text('durable Claude session')\nCLAUDE\n"
@@ -653,20 +768,47 @@ def main():
                 imports=[dict(source=str(workspace), target=str(workspace)), dict(source=str(data / 'runs' / run / 'home'), target='/home/node')])
             if environment:
                 plan.update(environmentProtocol=1, turnId=str(uuid.uuid4()), expires=int(time.time()*1000)+300000)
-            if run in base_archives:
+            if run in base_archives and connector_sample is None:
                 plan.update(nativeProjectArchives=base_archives[run], nativeProjectBase=base_keys[run])
                 os.link(state / 'native-bases' / base_keys[run] / 'pin', data / 'runs' / run / ('native-base-' + attempt + '.pin'))
             image = data / 'runs' / run / 'chat-input/attachments/native-image/image.png'
             image.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             image.write_text('synthetic image bytes')
             image.chmod(0o600)
-            (data / 'runner-plans' / (attempt + '.json')).write_text(json.dumps(plan))
-            manager('checkpoint', run=run, attempt=attempt, vm=run in vm_runs)
-            api('/runs/' + attempt + '/lease', {'remainingMs': lease})
-            progress('attempt-checkpointed')
+            if connector_sample is None:
+                (data / 'runner-plans' / (attempt + '.json')).write_text(json.dumps(plan))
+                manager('checkpoint', run=run, attempt=attempt, vm=run in vm_runs)
+                api('/runs/' + attempt + '/lease', {'remainingMs': lease})
+                progress('attempt-checkpointed')
+            else:
+                from native_connector_benchmark import seed_frames, skill_bundle
+
+                manager('checkpoint', run=run, attempt=attempt, vm=run in vm_runs)
+                source = root / ('connector-seed-' + attempt)
+                (data / 'runs' / run).rename(source)
+                skill_bundle(source, connector_sample)
+                descriptor = dict(dataRoot=str(data), plan=plan)
+                if run in base_archives:
+                    descriptor['projectArchives'] = base_archives[run]
+                streams = {}
+                for omit_workspace in ((False, True) if run in base_archives else (False,)):
+                    for omit_skills in (False, True):
+                        frames = seed_frames(source, omit_skills=omit_skills, omit_workspace=omit_workspace)
+                        if omit_workspace:
+                            assert not any(Path(json.loads(line).get('path', '')).is_relative_to('workspace')
+                                           for line in frames.splitlines()), 'Prepared seed includes workspace entries.'
+                        streams[(omit_workspace, omit_skills)] = frames
+                fixture_master.preparations[attempt] = dict(
+                    descriptor=descriptor, lease=lease, streams=streams,
+                )
             startup = time.perf_counter()
             progress('run-admission-before')
-            api('/runs/' + attempt)
+            if connector_sample is None:
+                api('/runs/' + attempt)
+            else:
+                relay('/prepare/' + attempt)
+                prepared_at = time.perf_counter()
+                relay('/runs/' + attempt)
             progress('run-admission-returned')
             def execution_ready():
                 if (state / (attempt + '.exit')).exists():
@@ -676,6 +818,13 @@ def main():
 
             eventually(execution_ready, timeout=600 if docker_script else 60)
             startup_ms = (time.perf_counter() - startup) * 1000
+            if connector_sample is not None:
+                shutil.rmtree(source)
+                sample = fixture_master.preparations.pop(attempt)['observed']
+                report = api('/runs/' + attempt + '/bootstrap', method='GET')['bootstrap']
+                sample.update(connectorMs=(prepared_at - startup) * 1000, readinessMs=startup_ms,
+                              controllerUsageScans=report.get('usageScans'))
+                metrics.setdefault('connectorStartup', []).append(sample)
             progress('attempt-ready')
             if (state / (attempt + '.exit')).exists() and read_controller_result(state / (attempt + '.exit'))['StatusCode'] != 0:
                 for record in (state / (attempt + '.log')).read_text().splitlines():
@@ -729,11 +878,20 @@ def main():
                 (managed(run) / 'ready').unlink()
             return attempt
 
-        def qualify_environment():
+        def qualify_environment(*, administrator=False):
             if api('/health', method='GET').get('environmentProtocol') != 1:
                 return
             run = create()
-            attempt = start(run, long=False, lease=300000, environment=True)
+            administrator_workload = """
+if test -e administrator-first-turn; then
+    test "$(docker inspect --format '{{.State.Running}}' cairn-background)" = true
+else
+    test ! -e /run/cairn-docker/network.ready
+    touch administrator-first-turn
+fi
+"""
+            attempt = start(run, long=False, lease=300000, environment=True,
+                docker_script=administrator_workload if administrator else '')
             plan = json.loads((data / 'runner-plans' / (attempt + '.json')).read_text())
             def receipt(turn):
                 value = api('/runs/' + attempt + '/turn/' + turn, method='GET', timeout=25)
@@ -754,15 +912,22 @@ def main():
             docker_job = None
             if os.environ.get('CAIRN_NATIVE_DOCKER_QUALIFY') == '1':
                 docker_job = api(control, dict(operation='start_job', requestId='docker', name='container',
-                    command='docker run -d --network=none --name=cairn-background alpine:3.22.2 sleep 300; echo started > container-ready'))['jobId']
+                    command='docker run -d --network=none --name=cairn-background alpine:3.22.2 sleep 300 && echo started > container-ready'))['jobId']
                 eventually(lambda: (managed(run) / 'container-ready').exists(), timeout=180)
                 api('/runs/' + attempt + '/lease', {'remainingMs': 300000})
                 assert api(control, dict(operation='activity', requestId=str(uuid.uuid4())))['containers'] is True
+
+                def docker_finished():
+                    result = api(control, dict(operation='job_status', requestId=str(uuid.uuid4()), jobId=docker_job))
+                    return result['outcome']['receipt'] if result['outcome']['state'] == 'finished' else None
+
+                assert eventually(docker_finished)['exitCode'] == 0
             plan['turnId'] = str(uuid.uuid4())
             accepted = api(control, dict(operation='resume_turn', requestId='second', turnId=plan['turnId'], plan=plan))
             assert accepted['event'] == 'accepted'
             second = eventually(lambda: receipt(plan['turnId']))
-            assert second['code'] == 0 and second['generation'] == first['generation']
+            assert second['code'] == 0, f"Second provider turn exited with {second['code']}."
+            assert second['generation'] == first['generation'], 'Provider turn changed the environment generation.'
             assert owned_namespace_pid(group, namespace_pid) == pid, 'Background job changed between provider turns.'
             if docker_job:
                 assert api(control, dict(operation='activity', requestId=str(uuid.uuid4())))['containers'] is True
@@ -779,8 +944,47 @@ def main():
             fenced(run, attempt)
             for suffix in ('.e', '.r'):
                 assert not (state / 'roots' / (attempt + suffix)).exists()
-            metrics['managedBackgroundJobs'] = dict(twoProviderTurns=True, sameEnvironment=True,
+            metric = 'managedAdministratorBackgroundJobs' if administrator else 'managedBackgroundJobs'
+            metrics[metric] = dict(twoProviderTurns=True, sameEnvironment=True,
                 jobCgroup=True, completionReceipt=True, socketCleanup=True, containerPreserved=bool(docker_job))
+
+        def qualify_administrator_docker_turns():
+            run = create()
+            workload = """
+if ! test -e administrator-docker-pid; then
+    test ! -e /run/cairn-docker/network.ready
+    mkfifo /tmp/cairn-docker-supervisor.log /tmp/cairn-dockerd.log /tmp/cairn-slirp.log
+    docker info >/dev/null
+    sudo -n cat /run/cairn-docker/dockerd.pid > administrator-docker-pid
+else
+    docker info >/dev/null
+    test "$(sudo -n cat /run/cairn-docker/dockerd.pid)" = "$(cat administrator-docker-pid)"
+fi
+"""
+            attempt = start(run, long=False, lease=300000, docker_script=workload, environment=True)
+            plan = json.loads((data / 'runner-plans' / (attempt + '.json')).read_text())
+            control = '/runs/' + attempt + '/environment'
+            def receipt():
+                turn = plan['turnId']
+                value = api('/runs/' + attempt + '/turn/' + turn, method='GET', timeout=25)
+                return value if value.get('turnId') == turn else None
+
+            first = eventually(receipt)
+            assert first['code'] == 0
+            daemon = int((managed(run) / 'administrator-docker-pid').read_text())
+            group = command('systemctl', 'show', 'cairn-native-' + attempt + '.service',
+                '--property=ControlGroup', '--value').stdout.strip()
+            assert Path('/proc', str(daemon), 'cgroup').read_text().startswith('0::' + group + '/')
+            plan['turnId'] = str(uuid.uuid4())
+            accepted = api(control, dict(operation='resume_turn', requestId='administrator-docker-second',
+                turnId=plan['turnId'], plan=plan))
+            assert accepted['event'] == 'accepted'
+            second = eventually(receipt)
+            assert second['code'] == 0 and second['generation'] == first['generation']
+            api(control, dict(operation='close', requestId='administrator-docker-close'))
+            api('/runs/' + attempt, method='DELETE')
+            fenced(run, attempt)
+            metrics['administratorDockerTurns'] = True
 
 
         def qualify_exclusive(owner, peer, peer_run):
@@ -876,6 +1080,131 @@ def main():
         command('useradd', '--system', '--no-create-home', '--shell', '/usr/sbin/nologin', user)
         try:
             run = create()
+            if xfs_smoke or connector_reference:
+                active_binary = binary
+                legacy_phase = False
+                start_controller()
+                observed = api('/health', method='GET')
+                assert observed['backend'] == 'native'
+
+                for index in range(3):
+                    for warm in (False, True):
+                        measured = create()
+                        attempt = start(measured, connector_sample=index)
+                        sample = metrics['connectorStartup'][-1]
+                        assert sample['cacheSupported'] or not xfs_smoke, 'Candidate connector did not propose skill caching.'
+                        assert sample['cacheHit'] == (warm and sample['cacheSupported']), 'Connector chose an unexpected seed variant.'
+                        sample['warmRequest'] = warm
+                        sample['preparedBase'] = False
+                        sample['claimedSpare'] = False
+                        relay('/runs/' + attempt, method='DELETE')
+                        fenced(measured, attempt)
+                        manager('purge', run=measured)
+                        api('/disks/' + measured + '/delete', {'permanentlyDeleted': True})
+
+                prepared_run = create()
+                prepare_base(prepared_run)
+                prepared_key = base_keys[prepared_run]
+
+                def prepared_inode():
+                    for receipt in (state / 'native-base-spares').glob('*'):
+                        spare = json.loads(receipt.read_text())
+                        if spare['key'] != prepared_key:
+                            continue
+                        identifier = spare['run']
+                        marker = state / 'native' / identifier / 'spare-ready'
+                        if marker.is_file() and marker.read_text() == prepared_key:
+                            return (state / 'native-data' / identifier).stat().st_ino
+                    return None
+
+                spare_inode = eventually(prepared_inode) if xfs_smoke else None
+                prepared_attempt = start(prepared_run, connector_sample=2)
+                acquired = state / 'native-data' / prepared_run
+                claimed = spare_inode is not None and acquired.stat().st_ino == spare_inode
+                sample = metrics['connectorStartup'][-1]
+                assert sample['workspaceOmitted'], 'Prepared start did not omit the workspace from its initial seed.'
+                if xfs_smoke:
+                    assert claimed, 'The connector-driven start did not claim the prepared inode.'
+                    assert sample['cacheHit'], 'The prepared start did not reuse its cached skills.'
+                sample.update(warmRequest=True, preparedBase=True, claimedSpare=claimed)
+                relay('/runs/' + prepared_attempt, method='DELETE')
+                fenced(prepared_run, prepared_attempt)
+                manager('purge', run=prepared_run)
+                api('/disks/' + prepared_run + '/delete', {'permanentlyDeleted': True})
+
+                with binary.open('rb') as source:
+                    binary_sha = hashlib.file_digest(source, 'sha256').hexdigest()
+                report = dict(filesystem='xfs' if xfs_smoke else 'ext4', runtimeSha256=binary_sha,
+                              scans='Controller process-wide scans from admission to submission. Connector scans excluded.',
+                              seed='Prebuilt response frames. The real Rust skill digest and allocation estimate run before responding and are reported separately.',
+                              samples=metrics['connectorStartup'])
+                evidence = Path(os.environ.get('NATIVE_STORAGE_EVIDENCE_DIR', str(root / 'evidence')))
+                evidence.mkdir(parents=True, exist_ok=True)
+                (evidence / 'connector-startup.json').write_text(json.dumps(report, indent=2) + '\n')
+                print(json.dumps(dict(connectorStartup=report)))
+                if connector_reference:
+                    return
+
+                from native_docker_workload import ALPINE
+
+                volume = 'cairn-xfs-fixture'
+
+                def write_volume(value, owner):
+                    return (
+                        f'docker pull {ALPINE}\n'
+                        f'docker volume create {volume}\n'
+                        f"docker run --rm -v {volume}:/v {ALPINE} sh -ec "
+                        f"'printf %s {value} >/v/marker; chown {owner}:{owner} /v/marker; chmod 600 /v/marker'\n"
+                    )
+
+                gentle_stop = (
+                    f'docker run -d --name xfs-stop-fixture --stop-signal USR1 -v {volume}:/v {ALPINE} sh -ec '
+                    "'trap \"echo orderly >/v/shutdown; exit 0\" USR1; "
+                    'touch /v/stop-ready; while :; do sleep 1 & wait "$!"; done\'\n'
+                    'for tick in $(seq 1 80); do\n'
+                    '  if docker exec xfs-stop-fixture test -e /v/stop-ready; then break; fi\n'
+                    '  sleep 0.1\n'
+                    'done\n'
+                    'docker exec xfs-stop-fixture test -e /v/stop-ready\n'
+                )
+                attempt = start(run, lease=300000, docker_script=write_volume('protected', 999) + gentle_stop)
+                disk = state / 'native-data' / run / 'data'
+                storage_owner = json.loads((disk / '.cairn-identity.json').read_text())
+                assert storage_owner['user'] == 'namespace-storage-v1'
+                assert (disk / 'workspaces/persisted').stat().st_uid == storage_owner['host_engine'][0]
+                assert (disk / 'docker').stat().st_uid == storage_owner['root_uid'] == 0
+                mapped = state / 'roots' / (attempt + '.idmap')
+                assert mapped.is_mount(), 'The stop command lost its mapped bind source.'
+                api('/runs/' + attempt, method='DELETE')
+                fenced(run, attempt)
+                assert (disk / 'docker' / 'volumes' / volume / '_data' / 'shutdown').read_text().strip() == 'orderly', 'Docker did not stop the running container gracefully.'
+                assert not mapped.exists(), 'Fencing retained the mapped bind source.'
+
+                target = dict(mode='administrator', generation=str(uuid.uuid4()))
+                assert api('/native-mode', target)['status'] == 'applied'
+                current_mode.update(target)
+                raw_owner = storage_owner['host_engine'][0]
+                administrator = start(run, lease=300000, docker_script=write_volume('administrator', raw_owner))
+                raw_volume = disk / 'docker-administrator' / 'volumes' / volume / '_data' / 'marker'
+                assert raw_volume.read_text() == 'administrator'
+                assert raw_volume.stat().st_uid == raw_owner
+                api('/runs/' + administrator, method='DELETE')
+                fenced(run, administrator)
+
+                target = dict(mode='protected', generation=str(uuid.uuid4()))
+                assert api('/native-mode', target)['status'] == 'applied'
+                current_mode.update(target)
+                check = f'docker run --rm --user 999:999 -v {volume}:/v {ALPINE} sh -ec \'test "$(cat /v/marker)" = protected\'\n'
+                resumed = start(run, lease=300000, docker_script=check)
+                assert raw_volume.read_text() == 'administrator'
+                assert raw_volume.stat().st_uid == raw_owner
+                api('/runs/' + resumed, method='DELETE')
+                fenced(run, resumed)
+                manager('purge', run=run)
+                api('/disks/' + run + '/delete', {'permanentlyDeleted': True})
+                assert not disk.exists()
+                print('PASS: XFS launch, protected and administrator Docker volumes, retained owners, resume and quota retirement.')
+                return
             other = create()
             start_controller()
             progress('legacy-controller-ready')
@@ -998,7 +1327,7 @@ def main():
             workload_pid = command('systemctl', 'show', unit, '--property=MainPID', '--value').stdout.strip()
             allowance = state / 'disks' / run / 'directory-limit'
             before_capacity = int(allowance.read_text())
-            api('/disk-growth', dict(protocol=1, grants=[]))
+            api('/disk-growth', dict(protocol=1, nativePoolActiveAllowancesOnly=True, grants=[]))
             used = api('/disks/' + run + '/storage-status')['localBytes']
             pressure_file = state / 'native-data' / run / 'tmp/growth-pressure'
             with pressure_file.open('wb') as stream:
@@ -1072,25 +1401,17 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             descendant = managed(run) / 'descendant'
             size = descendant.stat().st_size
             eventually(lambda: descendant.stat().st_size > size)
-            # Real disk-reserve pressure must still stop every descendant CPU.
-            # The maximum supported reserve exceeds this disposable host's free
-            # space without allocating a pressure file or exhausting its disk.
-            pressure_policy = dict(contexts[run]['policy'], reserveMiB=16 * 1024 * 1024)
-            storage_policy(pressure_policy)
-            eventually(lambda: api('/disks/' + run + '/storage-status')['waitingFor'] == 'disk-space', timeout=25)
-            eventually(lambda: api('/disks/' + run + '/storage-status')['paused'] is True)
-            size = descendant.stat().st_size
-            time.sleep(0.5)
-            assert descendant.stat().st_size == size, 'Storage pause left a descendant running.'
-            storage_policy(contexts[run]['policy'])
+            with fixture_pool_pressure(state, api):
+                eventually(lambda: api('/disks/' + run + '/storage-status')['waitingFor'] == 'disk-space', timeout=25)
+                eventually(lambda: api('/disks/' + run + '/storage-status')['paused'] is True)
+                size = descendant.stat().st_size
+                time.sleep(0.5)
+                assert descendant.stat().st_size == size, 'Storage pause left a descendant running.'
             eventually(lambda: api('/disks/' + run + '/storage-status')['paused'] is False)
             eventually(lambda: descendant.stat().st_size > size)
             (managed(run) / 'persisted').write_text('local mutation')
             # Stopping a protected workload must thaw its owned unit before
             # systemd can deliver termination signals. No manual thaw in this test.
-            storage_policy(pressure_policy)
-            eventually(lambda: api('/disks/' + run + '/storage-status')['waitingFor'] == 'disk-space', timeout=25)
-            eventually(lambda: api('/disks/' + run + '/storage-status')['paused'] is True, timeout=25)
             stop_finished = threading.Event()
             stop_errors = []
             def stop_protected_workload():
@@ -1100,13 +1421,12 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                     stop_errors.append(error)
                 finally:
                     stop_finished.set()
-            threading.Thread(target=stop_protected_workload, daemon=True).start()
-            # DELETE must thaw and fence every workload process while reserve
-            # pressure remains active. Its durable checkpoint may still need I/O.
-            eventually(lambda: workload_stopped(resumed), timeout=25)
-            # Release only this fixture's artificial reserve after CPU fencing,
-            # so pending ext4 writes can flush before ownership is released.
-            storage_policy(contexts[run]['policy'])
+            with fixture_pool_pressure(state, api):
+                eventually(lambda: api('/disks/' + run + '/storage-status')['waitingFor'] == 'disk-space', timeout=25)
+                eventually(lambda: api('/disks/' + run + '/storage-status')['paused'] is True, timeout=25)
+                threading.Thread(target=stop_protected_workload, daemon=True).start()
+                # Fence before the fixture releases blocks for the durable checkpoint.
+                eventually(lambda: workload_stopped(resumed), timeout=25)
             assert stop_finished.wait(120), 'Protected stop did not finish after reserve pressure was released.'
             if stop_errors:
                 raise stop_errors[0]
@@ -1190,8 +1510,8 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             command('systemctl', 'stop', supervisor)
             pending_generation = dict(mode='protected', generation=str(uuid.uuid4()))
             (state / 'native-mode.json').write_text(json.dumps(dict(applied, status='pending', target=pending_generation)))
-            start_controller()
-            assert api('/health', method='GET')['nativeMode']['status'] == 'pending'
+            restart_health = start_controller()
+            assert restart_health['nativeMode']['status'] == 'pending'
             stale_attempt = str(uuid.uuid4())
             stale_plan = json.loads((data / 'runner-plans' / (protected_again + '.json')).read_text())
             stale_plan['id'] = stale_attempt
@@ -1216,6 +1536,9 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 pendingCrashFailsClosed=True, generationRetry=True)
             progress('native-mode-transition-complete')
             if os.environ.get('CAIRN_NATIVE_DOCKER_QUALIFY') == '1':
+                # Both rootful consumers have 2 GiB allowances. Leave room in
+                # the fixture pool for retained files and their artifact exports.
+                api('/node-budget', dict(limits=dict(diskMiB=8192, cpu=2, memoryMiB=2048), slots=2))
                 target = dict(mode='administrator', generation=str(uuid.uuid4()))
                 assert api('/native-mode', target)['status'] == 'applied'
                 current_mode.update(target)
@@ -1370,6 +1693,11 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 assert api('/native-mode', target)['status'] == 'applied'
                 current_mode.update(target)
                 fenced(docker_run, fresh)
+                if api('/health', method='GET').get('environmentProtocol') == 1:
+                    progress('administrator-docker-provider-turns')
+                    qualify_administrator_docker_turns()
+                    progress('administrator-docker-job-turns')
+                    qualify_environment(administrator=True)
                 administrator_workload = Path(__file__).with_name('native_administrator_docker_workload.py').read_text()
                 administrator_script = "/usr/bin/python3 - " + str(owner_a['subuid'] + 999) + ' ' + str(owner_a['subgid'] + 999) + " <<'ADMINISTRATOR_DOCKER'\n" + administrator_workload + '\nADMINISTRATOR_DOCKER\n'
                 administrator_docker = start(docker_run, lease=300000, docker_script=administrator_script)
@@ -1386,13 +1714,11 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 parallel_container = json.loads((managed(docker_other) / 'administrator-docker.json').read_text())
                 writes = managed(docker_run) / 'docker-writes'
                 eventually(lambda: writes.exists() and writes.stat().st_size > 0)
-                pressure_policy = dict(contexts[docker_run]['policy'], reserveMiB=16 * 1024 * 1024)
-                storage_policy(pressure_policy)
-                eventually(lambda: api('/disks/' + docker_run + '/storage-status')['paused'] is True)
-                size = writes.stat().st_size
-                time.sleep(0.3)
-                assert writes.stat().st_size == size, 'Administrator Docker escaped the run freeze.'
-                storage_policy(contexts[docker_run]['policy'])
+                with fixture_pool_pressure(state, api):
+                    eventually(lambda: api('/disks/' + docker_run + '/storage-status')['paused'] is True)
+                    size = writes.stat().st_size
+                    time.sleep(0.3)
+                    assert writes.stat().st_size == size, 'Administrator Docker escaped the run freeze.'
                 eventually(lambda: writes.stat().st_size > size)
                 administrator_store = state / 'native-data' / docker_run / 'data/docker-administrator'
                 for digit in ['d', 'e']:

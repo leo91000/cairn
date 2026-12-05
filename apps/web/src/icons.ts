@@ -48,7 +48,9 @@ export const Hammer = 'i-lucide-hammer' as const
 export const ListFilter = 'i-lucide-list-filter' as const
 export const ListTodo = 'i-lucide-list-todo' as const
 export const Lock = 'i-lucide-lock' as const
+export const Mail = 'i-lucide-mail' as const
 export const LoaderCircle = 'i-lucide-loader-circle' as const
+export const LogIn = 'i-lucide-log-in' as const
 export const LogOut = 'i-lucide-log-out' as const
 export const Maximize2 = 'i-lucide-maximize-2' as const
 export const Menu = 'i-lucide-menu' as const
@@ -96,6 +98,7 @@ export const RotateCcw = 'i-lucide-rotate-ccw' as const
 export const BrandOpenAI = 'i-simple-icons-openai' as const
 export const BrandClaude = 'i-simple-icons-claude' as const
 export const BrandOpenCode = 'i-simple-icons-opencode' as const
+export const BrandGemini = 'i-simple-icons-googlegemini' as const
 export const BrandMcp = 'i-simple-icons-modelcontextprotocol' as const
 export const Robot = 'i-tabler-robot' as const
 

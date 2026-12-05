@@ -1,6 +1,6 @@
 # Coding-agent accounts
 
-Codex, Claude Code and OpenCode accounts share one model. **Connections → Add account** asks for the coding agent and a name, then follows its official sign-in or saves a model-provider API key for OpenCode. Each coding agent can have up to ten accounts. An account can be renamed, paused, reconnected or removed. Accounts that are running something cannot be reconnected or removed until their runs finish. Pausing stops the account from being picked for new runs. Web and Android show the same list, detail panel and sign-in steps. See [shared-account-pool decision](adr/0061-one-account-pool-for-coding-agents.md) for the design.
+Codex, Claude Code, OpenCode and Antigravity accounts share one model. **Connections → Add account** asks for the coding agent and a name, then follows its official sign-in or saves a model-provider API key for OpenCode. Each coding agent can have up to ten accounts. An account can be renamed, paused, reconnected or removed. Accounts that are running something cannot be reconnected or removed until their runs finish. Pausing stops the account from being picked for new runs. Web and Android show the same list, detail panel and sign-in steps. See [shared-account-pool decision](adr/0061-one-account-pool-for-coding-agents.md) for the design.
 
 ## What the list shows
 
@@ -90,6 +90,19 @@ runner isolation still applies. OAuth, custom endpoints and quota reporting are
 outside this first integration. See [ADR 0042](adr/0042-opencode-api-key-integration.md).
 
 Screenshots use synthetic accounts: [desktop](screenshots/agent-accounts/desktop-light.png) · [account detail](screenshots/agent-accounts/detail-light.png) · [mobile, dark theme](screenshots/agent-accounts/mobile-dark.png) · [Android](screenshots/agent-accounts/android-light.png).
+
+## Antigravity
+
+For an active Google account, use **Check usage now** in **Connections** and
+open the account details to see the remaining quota and reset time by model
+group. The installation owner initiates the reading and Connections picks up
+the result on its next update. Readings last until the manager restarts or the
+account reconnects. Agents with installation
+management access can list the last reading through either MCP interface. Google
+does not support invoking this read-only CLI command from a third-party app with
+a consumer account. Gemini API keys and Google Cloud credentials use their
+respective Google dashboards. See [ADR 0090](adr/0090-antigravity-coding-agent.md#décision)
+and [Google’s guidance](https://discuss.ai.google.dev/t/tos-clarification-read-only-agy-p-usage-credits-from-acp-clients-or-native-quota-surface/203283/2).
 
 ## API
 

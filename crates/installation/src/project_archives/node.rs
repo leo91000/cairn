@@ -1,30 +1,58 @@
 use super::*;
+use crate::{
+    native::disk::Preparation,
+    nodes::workspace::{await_preparation, check_preparing},
+};
 use futures_util::StreamExt;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
+
+const ARCHIVE_STAGING_OVERHEAD: u64 = 2 * 5120;
 
 async fn download(
     root: &Path,
     descriptor: &Archive,
     response: reqwest::Response,
     budget: u64,
+    reservation: Option<&Preparation>,
+    stop: &CancellationToken,
 ) -> Result<std::fs::File> {
+    let _background_write = if crate::native::enabled() {
+        Some(
+            crate::native::disk::begin_independent_storage_write(&crate::native::state_dir())
+                .await?,
+        )
+    } else {
+        None
+    };
     let mut admission = None;
-    download_admitted(root, descriptor, response, budget, &mut |target, bytes| {
-        if !crate::native::enabled() {
-            return Ok(());
-        }
-        // Capture accounting only after cleanup/pruning, against this download's
-        // inode. Old cache removals cannot hide newly allocated payload bytes.
-        if admission.is_none() {
-            admission = Some(crate::native::ingress::Admission::staging(
-                root,
-                &crate::native::state_dir(),
-                target,
-            )?);
-        }
-        admission.as_mut().unwrap().admit(bytes)
-    })
+    download_admitted(
+        root,
+        descriptor,
+        response,
+        budget,
+        stop,
+        &mut |target, bytes| {
+            if !crate::native::enabled() {
+                return Ok(());
+            }
+            // Capture accounting only after cleanup/pruning, against this download's
+            // inode. Old cache removals cannot hide newly allocated payload bytes.
+            if admission.is_none() {
+                let budget = crate::native::ingress::Admission::staging(
+                    root,
+                    &crate::native::state_dir(),
+                    target,
+                )?;
+                admission = Some(if let Some(reservation) = reservation {
+                    budget.with_reservation(reservation, true)?
+                } else {
+                    budget
+                });
+            }
+            admission.as_mut().unwrap().admit(bytes)
+        },
+    )
     .await
 }
 
@@ -33,8 +61,10 @@ async fn download_admitted(
     descriptor: &Archive,
     response: reqwest::Response,
     budget: u64,
+    stop: &CancellationToken,
     admit: &mut (impl FnMut(&Path, u64) -> Result<()> + Send),
 ) -> Result<std::fs::File> {
+    check_preparing(stop)?;
     descriptor.validate()?;
     if !response.status().is_success() {
         return Err(Error::unavailable("Project archive download rejected."));
@@ -43,24 +73,23 @@ async fn download_admitted(
     let budget = budget.saturating_add(freed);
     let reclaimed = reclaim(root, descriptor.bytes.saturating_sub(budget)).await?;
     if descriptor.bytes > budget.saturating_add(reclaimed) {
-        return Err(Error::new(
-            507,
-            "Project archive exceeds free node disk budget.",
-        ));
+        return Err(crate::native::ingress::capacity_refusal());
     }
     prune(root, descriptor.bytes).await?;
     let directory = root.join("project-archives");
     let temporary = tempfile::NamedTempFile::new_in(&directory)?;
-    admit(temporary.path(), 2 * 5120)?;
+    admit(temporary.path(), ARCHIVE_STAGING_OVERHEAD)?;
     let mut output = tokio::fs::File::from_std(temporary.reopen()?);
     let received = async {
         let mut stream = response.bytes_stream();
         let mut bytes = 0u64;
         let mut hash = blake3::Hasher::new();
-        while let Some(chunk) =
+        while let Some(chunk) = await_preparation(stop, async {
             tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
                 .await
-                .map_err(|_| Error::timeout("Project archive download stalled."))?
+                .map_err(|_| Error::timeout("Project archive download stalled."))
+        })
+        .await?
         {
             let chunk =
                 chunk.map_err(|_| Error::unavailable("Project archive download interrupted."))?;
@@ -69,6 +98,7 @@ async fn download_admitted(
                 return Err(Error::too_large("Project archive length changed."));
             }
             for bytes in chunk.chunks(65536) {
+                check_preparing(stop)?;
                 admit(temporary.path(), bytes.len() as u64)?;
                 hash.update(bytes);
                 output.write_all(bytes).await?;
@@ -84,7 +114,9 @@ async fn download_admitted(
     let drained = output.flush().await;
     received?;
     drained?;
+    check_preparing(stop)?;
     output.sync_all().await?;
+    check_preparing(stop)?;
     drop(output);
     tokio::fs::rename(temporary.path(), descriptor.path(root)).await?;
     tokio::fs::File::open(&directory).await?.sync_all().await?;
@@ -102,6 +134,18 @@ async fn budget() -> Result<u64> {
     }
 }
 
+fn archive_staging_bytes(archive: &Archive, cached: bool, active_allowances: bool) -> Result<u64> {
+    let download = if cached { 0 } else { archive.bytes };
+    let expansion = if active_allowances {
+        0
+    } else {
+        archive.logical_bytes
+    };
+    download
+        .checked_add(expansion)
+        .ok_or_else(|| Error::too_large("Project archives exceed disk budget."))
+}
+
 /// Pins each immutable archive into this attempt's private staging directory.
 /// The controller extracts directly to the durable filesystem, without a
 /// second node-side expanded project tree.
@@ -110,7 +154,10 @@ pub(crate) async fn stage(
     root: &Path,
     descriptors: &[Archive],
     base_disk_mib: Option<u64>,
+    archive_only: bool,
+    stop: &CancellationToken,
 ) -> Result<Option<String>> {
+    check_preparing(stop)?;
     let run = root
         .file_name()
         .and_then(|value| value.to_str())
@@ -123,13 +170,22 @@ pub(crate) async fn stage(
         .exists();
     if retained {
         for descriptor in descriptors {
+            check_preparing(stop)?;
             descriptor.validate()?;
             crate::skills::private_dir(&root.join("workspace").join(&descriptor.project_id))
                 .await?;
         }
         return Ok(None);
     }
-    let _disk = crate::native::disk::lock(&crate::native::state_dir()).await?;
+    let storage_guard = await_preparation(
+        stop,
+        crate::native::disk::observed_lock(
+            &crate::native::state_dir(),
+            "native_storage_archive_stage",
+            &session.attempt,
+        ),
+    )
+    .await?;
     if let Some(disk_mib) = base_disk_mib {
         let lookup = crate::native::bases::request(
             "lookup",
@@ -154,6 +210,7 @@ pub(crate) async fn stage(
                 &session.attempt,
             )?);
             for descriptor in descriptors {
+                check_preparing(stop)?;
                 descriptor.validate()?;
                 crate::skills::private_dir(&root.join("workspace").join(&descriptor.project_id))
                     .await?;
@@ -161,13 +218,20 @@ pub(crate) async fn stage(
             return Ok(Some(key.to_owned()));
         }
     }
-    let _guard = lock().lock().await;
+    let archive_guard = await_preparation(stop, async { Ok(lock().lock().await) }).await?;
     let data = crate::nodes::node_data_dir();
     clean_interrupted_downloads(&data).await?;
     let pins = root.join("project-archives");
     crate::skills::private_dir(&pins).await?;
+    let active_allowances =
+        crate::native::disk::active_allowances_only(&crate::native::state_dir());
+    // The ordinary placement already promised the peak archive path.
+    // Archive-only placement promises just its partial seed until the node
+    // knows which encoded objects are missing from the local cache.
+    let reserve_downloads = archive_only && active_allowances;
     let mut required = 0u64;
     for descriptor in descriptors {
+        check_preparing(stop)?;
         descriptor.validate()?;
         let cached_file = cached(&data, descriptor).await?;
         let verified = if let Some(file) = cached_file {
@@ -189,43 +253,85 @@ pub(crate) async fn stage(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
-            required = required
-                .checked_add(descriptor.bytes)
-                .ok_or_else(|| Error::too_large("Project archives exceed disk budget."))?;
         }
+        let bytes = archive_staging_bytes(descriptor, verified, active_allowances)?;
+        let overhead = if reserve_downloads && !verified {
+            ARCHIVE_STAGING_OVERHEAD
+        } else {
+            0
+        };
         required = required
-            .checked_add(descriptor.logical_bytes)
+            .checked_add(bytes.saturating_add(overhead))
             .ok_or_else(|| Error::too_large("Project archives exceed disk budget."))?;
     }
-    // Current inputs are pinned before reclamation. Reserve the final filesystem
-    // plus missing encoded objects; warm objects are already charged to the pool.
-    let available = budget().await?;
+    // Current inputs are pinned before reclamation. On negotiated pools the
+    // work allowance covers extraction. Controller staging needs room for
+    // missing encoded objects, while existing cached objects are already used.
+    let available = await_preparation(stop, budget()).await?;
     let reclaimed = reclaim(&data, required.saturating_sub(available)).await?;
-    if required > available.saturating_add(reclaimed) {
-        return Err(Error::new(
-            507,
-            "Project archive preparation exceeds free node disk budget.",
-        ));
+    let available = available.saturating_add(reclaimed);
+    if required > available {
+        return Err(crate::native::ingress::capacity_refusal());
     }
+    let reservation = if reserve_downloads && required > 0 {
+        Some(
+            Preparation::reserve_on(
+                &crate::native::state_dir(),
+                &crate::config::id(),
+                required,
+                &data,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let mut published = 0u64;
     for descriptor in descriptors {
+        check_preparing(stop)?;
         let target = pins.join(format!("{}.zip", descriptor.project_id));
         if !target.exists() {
             let selection =
                 serde_json::json!({ "projectId": descriptor.project_id, "hash": descriptor.hash });
-            let response = crate::nodes::workspace::fetch(
-                &session.client,
-                &session.master,
-                &session.token,
-                &session.attempt,
-                "archive",
-                &selection,
+            let response = await_preparation(
+                stop,
+                crate::nodes::workspace::fetch(
+                    &session.client,
+                    &session.master,
+                    &session.token,
+                    &session.attempt,
+                    "archive",
+                    &selection,
+                ),
             )
             .await?;
-            download(&data, descriptor, response, budget().await?).await?;
+            let budget = if reservation.is_some() {
+                available.saturating_sub(published)
+            } else {
+                await_preparation(stop, budget()).await?
+            };
+            download(
+                &data,
+                descriptor,
+                response,
+                budget,
+                reservation.as_ref(),
+                stop,
+            )
+            .await?;
+            if let Some(reservation) = &reservation {
+                published = published.saturating_add(descriptor.bytes);
+                reservation.credit_completed(published)?;
+            }
+            check_preparing(stop)?;
             tokio::fs::hard_link(descriptor.path(&data), target).await?;
         }
         crate::skills::private_dir(&root.join("workspace").join(&descriptor.project_id)).await?;
     }
+    check_preparing(stop)?;
+    drop(reservation);
+    drop(archive_guard);
+    drop(storage_guard);
     if let Some(disk_mib) = base_disk_mib {
         let _ = crate::native::bases::request(
             "warm",
@@ -239,7 +345,14 @@ pub(crate) async fn stage(
 pub(crate) async fn abandon_stage(root: &Path, pressure: bool, attempt: &str) -> Result<()> {
     crate::native::bases::release_pin(root, attempt).await?;
     let _disk = if crate::native::enabled() {
-        Some(crate::native::disk::lock(&crate::native::state_dir()).await?)
+        Some(
+            crate::native::disk::observed_lock(
+                &crate::native::state_dir(),
+                "native_storage_archive_cleanup",
+                attempt,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -282,10 +395,18 @@ async fn prefetch_into(
     stop: CancellationToken,
 ) -> Result<()> {
     for descriptor in descriptors {
+        if stop.is_cancelled() {
+            return Ok(());
+        }
         // A best-effort warmer never queues behind active filesystem mutation.
         let state = crate::native::state_dir();
         let _disk = if crate::native::enabled() {
-            match crate::file_lock::exclusive(&state.join("storage.lock"), "Native storage busy.") {
+            match crate::native::disk::try_storage_lock(
+                &state,
+                "native_storage_archive_prefetch",
+                &descriptor.project_id,
+                "Native storage busy.",
+            ) {
                 Ok(guard) => Some(guard),
                 Err(error) if error.status == 409 => return Ok(()),
                 Err(error) => return Err(error),
@@ -293,6 +414,9 @@ async fn prefetch_into(
         } else {
             None
         };
+        if crate::native::enabled() && !crate::native::disk::archive_prefetch_allowed(&state)? {
+            return Ok(());
+        }
         let Some(_guard) = lock().try_lock().ok() else {
             return Ok(());
         };
@@ -305,30 +429,52 @@ async fn prefetch_into(
                 continue;
             }
         }
+        let transfer = stop.child_token();
         let fetch = async {
-            let response = client
-                .post(
-                    master
-                        .join(&format!(
-                            "internal/node-workspace/cache/{}",
-                            descriptor.project_id
-                        ))
-                        .map_err(Error::internal)?,
-                )
-                .timeout(std::time::Duration::from_secs(300))
-                .bearer_auth(&token)
-                .json(&serde_json::json!({ "hash": descriptor.hash }))
-                .send()
-                .await
-                .map_err(|_| Error::unavailable("Project archive preload interrupted."))?;
-            download(&root, &descriptor, response, budget().await?).await?;
+            let response = await_preparation(&transfer, async {
+                client
+                    .post(
+                        master
+                            .join(&format!(
+                                "internal/node-workspace/cache/{}",
+                                descriptor.project_id
+                            ))
+                            .map_err(Error::internal)?,
+                    )
+                    .timeout(std::time::Duration::from_secs(300))
+                    .bearer_auth(&token)
+                    .json(&serde_json::json!({ "hash": descriptor.hash }))
+                    .send()
+                    .await
+                    .map_err(|_| Error::unavailable("Project archive preload interrupted."))
+            })
+            .await?;
+            download(
+                &root,
+                &descriptor,
+                response,
+                budget().await?,
+                None,
+                &transfer,
+            )
+            .await?;
             Ok::<_, Error>(())
         };
+        tokio::pin!(fetch);
         tokio::select! {
-            () = stop.cancelled() => return Ok(()),
-            () = foreground_waiter(&state), if crate::native::enabled() => return Ok(()),
-            result = fetch => if let Err(error) = result {
-                tracing::debug!(project_id = %descriptor.project_id, status = error.status, "Project archive preload deferred");
+            () = foreground_waiter(&state), if crate::native::enabled() => {
+                transfer.cancel();
+                // Keep both mutation guards until accepted writes and any
+                // publication already in flight have settled.
+                let _ = fetch.await;
+                return Ok(());
+            }
+            result = &mut fetch => {
+                if let Err(error) = result
+                    && !stop.is_cancelled()
+                {
+                    tracing::debug!(project_id = %descriptor.project_id, status = error.status, "Project archive preload deferred");
+                }
             },
         }
     }
@@ -354,6 +500,25 @@ pub(crate) async fn foreground_waiter(state: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negotiated_archive_staging_only_charges_missing_encoded_bytes() {
+        let archive = Archive {
+            project_id: crate::config::id(),
+            revision: "a".repeat(40),
+            origin_hash: None,
+            key: "b".repeat(64),
+            hash: "c".repeat(64),
+            bytes: 512,
+            logical_bytes: 40 * 1024 * 1024,
+        };
+        assert_eq!(archive_staging_bytes(&archive, false, true).unwrap(), 512);
+        assert_eq!(archive_staging_bytes(&archive, true, true).unwrap(), 0);
+        assert_eq!(
+            archive_staging_bytes(&archive, false, false).unwrap(),
+            40 * 1024 * 1024 + 512,
+        );
+    }
 
     #[tokio::test]
     async fn failed_project_does_not_starve_later_background_downloads() {
@@ -499,29 +664,120 @@ mod tests {
         .unwrap();
         let mut admission = None;
         let mut target_path = None;
-        let result = download_admitted(&data, &archive, response, 0, &mut |target, bytes| {
-            if admission.is_none() {
-                assert!(!old.exists(), "accounting sampled before reclaim");
-                assert!(
-                    target.is_file(),
-                    "accounting must target the private download inode"
-                );
-                target_path = Some(target.to_owned());
-                admission = Some(crate::native::ingress::Admission::new(
-                    &data,
-                    &state,
-                    target,
-                    &data,
-                    3 * 1024 * 1024,
-                    &policy,
-                )?);
-            }
-            assert_eq!(target_path.as_deref(), Some(target));
-            admission.as_mut().unwrap().admit(bytes)
-        })
+        let result = download_admitted(
+            &data,
+            &archive,
+            response,
+            0,
+            &CancellationToken::new(),
+            &mut |target, bytes| {
+                if admission.is_none() {
+                    assert!(!old.exists(), "accounting sampled before reclaim");
+                    assert!(
+                        target.is_file(),
+                        "accounting must target the private download inode"
+                    );
+                    target_path = Some(target.to_owned());
+                    admission = Some(crate::native::ingress::Admission::new(
+                        &data,
+                        &state,
+                        target,
+                        &data,
+                        3 * 1024 * 1024,
+                        &policy,
+                    )?);
+                }
+                assert_eq!(target_path.as_deref(), Some(target));
+                admission.as_mut().unwrap().admit(bytes)
+            },
+        )
         .await;
         assert!(result.is_ok(), "{result:?}");
         assert!(archive.path(&data).is_file());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_stalled_archive_drains_its_partial_and_releases_storage() {
+        use axum::{
+            Router,
+            body::{Body, Bytes},
+            routing::post,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let archive = Archive {
+            project_id: crate::config::id(),
+            key: "b".repeat(64),
+            revision: "a".repeat(40),
+            origin_hash: None,
+            hash: blake3::hash(b"partrest").to_hex().to_string(),
+            bytes: 8,
+            logical_bytes: 8,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/",
+            post(|| async {
+                let first = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"part"))
+                });
+                Body::from_stream(first.chain(futures_util::stream::pending()))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let response = reqwest::Client::new().post(&url).send().await.unwrap();
+        let stop = CancellationToken::new();
+        let state = root.path().to_owned();
+        let streamed_archive = archive.clone();
+        let worker_stop = stop.clone();
+        let (writing, wrote) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn(async move {
+            let _lease = crate::native::disk::lock(&state).await.unwrap();
+            let mut writing = Some(writing);
+            download_admitted(
+                &state,
+                &streamed_archive,
+                response,
+                CACHE_BYTES,
+                &worker_stop,
+                &mut |_, bytes| {
+                    if bytes == 4
+                        && let Some(writing) = writing.take()
+                    {
+                        let _ = writing.send(());
+                    }
+                    Ok(())
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), wrote)
+            .await
+            .unwrap()
+            .unwrap();
+        stop.cancel();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.message, "Node workspace preparation stopped.");
+        assert_eq!(
+            std::fs::read_dir(root.path().join("project-archives"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(!archive.path(root.path()).exists());
+        let _new_owner = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            crate::native::disk::lock(root.path()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         server.abort();
     }
 
@@ -550,6 +806,7 @@ mod tests {
             &archive,
             response,
             CACHE_BYTES,
+            &CancellationToken::new(),
             &mut |_, bytes| {
                 if bytes != 2 * 5120 {
                     payload += bytes;
@@ -602,7 +859,15 @@ mod tests {
                 .send()
                 .await
                 .unwrap();
-            let result = download(root.path(), &archive, response, CACHE_BYTES).await;
+            let result = download(
+                root.path(),
+                &archive,
+                response,
+                CACHE_BYTES,
+                None,
+                &CancellationToken::new(),
+            )
+            .await;
             assert_eq!(result.is_ok(), path == "valid");
             assert_eq!(archive.path(root.path()).exists(), path == "valid");
         }

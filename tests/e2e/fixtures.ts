@@ -30,6 +30,7 @@ export interface Workspace {
   emailProof: () => { email: string, code: string }
   setAccountUsage: (id: string, value: unknown) => Promise<void>
   setOpenCodeGoUsage: (id: string, apiKey: string, value: unknown) => void
+  setLegacyCodexLogin: (available: boolean) => Promise<void>
 }
 
 // One application per worker; navigation and sign-in share its real beacon context.
@@ -91,6 +92,21 @@ async function withWorkspace(
   isolatedDatabase.searchParams.set('options', `-c search_path=${schema}`)
   const accountEmail = `${schema}@example.test`
   await Promise.all([mkdir(home), mkdir(projectPath)])
+  const codexHome = path.join(home, '.codex')
+  const codexAuth = path.join(codexHome, 'auth.json')
+  let legacyCodexLogin = true
+  const syncLegacyCodexLogin = async () => {
+    if (!legacyCodexLogin) {
+      await rm(codexAuth, { force: true })
+      return
+    }
+
+    await mkdir(codexHome, { recursive: true })
+    await writeFile(codexAuth, JSON.stringify({
+      tokens: { access_token: 'synthetic-browser-access', refresh_token: 'synthetic-browser-refresh', account_id: 'fixture' },
+    }), { mode: 0o600 })
+  }
+
   const config = {
     dataDir: path.join(directory, 'data'),
     home,
@@ -125,6 +141,7 @@ async function withWorkspace(
     claudeBin: path.resolve('tests/fixtures/claude.mjs'),
     opencodeBin: path.resolve('tests/fixtures/opencode.mjs'),
     opencodeGoUsageUrl: `http://127.0.0.1:${goPort}/usage`,
+    antigravityBin: path.resolve('tests/fixtures/antigravity.mjs'),
   }))
   await writeFile(usageFile, '{}')
   // A developer may rebuild Cargo while this fixture is active. Keep the
@@ -312,25 +329,25 @@ async function withWorkspace(
       signIn,
     }
 
+    // Use the legacy host login until a journey adds its own managed account.
+    // Set it after the one-time account import so Connections still starts empty.
+    await api('/api/accounts')
+    await syncLegacyCodexLogin()
+
     if (workerInfo.project.name !== 'journeys') {
       const agent = service.agent({ name: 'Release engineer' })
       const project = await service.project({ name: 'Design system', path: projectPath })
       await service.skills.save('review', '---\nname: review\ndescription: Review the project carefully\n---\nInspect the project and report checks.')
-      const task = service.task({
-        name: 'Weekly dependency review',
-        prompt: 'Review dependencies and report the checks you ran. fixture:activity',
-        agentId: agent.id,
-        projectId: project.id,
-        skills: ['global/review'],
-        worktree: false,
-        enabled: false,
-        cron: '0 9 * * 1',
-      })
-      const run = await service.enqueue(task.id)
-      await expect.poll(() => service.store.run(run.id)?.status, { timeout: 10000 }).toBe('succeeded')
-      service.task({ ...task, prompt: 'fixture:hang' }, task.id)
-      const cancelled = await service.enqueue(task.id)
-      await api(`/api/runs/${cancelled.id}/cancel`, 'POST')
+      const startChat = async (text: string) => {
+        const chat = service.queueChat({ agentId: agent.id, projectId: project.id }, 'Weekly dependency review', text)
+        await expect.poll(() => service.chats.detail(chat.id).runId, { timeout: 10000 }).not.toBeNull()
+        return service.chats.detail(chat.id).runId!
+      }
+
+      const run = await startChat('Review dependencies and report the checks you ran. fixture:activity')
+      await expect.poll(() => service.store.run(run)?.status, { timeout: 10000 }).toBe('succeeded')
+      const cancelled = await startChat('fixture:hang')
+      await api(`/api/runs/${cancelled}/cancel`, 'POST')
     }
 
     await use({
@@ -345,6 +362,7 @@ async function withWorkspace(
       api,
       restart: async () => {
         await stop()
+        await rm(codexAuth, { force: true })
         claimCode = ''
         child = start()
         closed = once(child, 'exit')
@@ -354,6 +372,12 @@ async function withWorkspace(
           const response = await fetch(`${url}${apiPath('/api/agents')}`, { headers })
           return response.ok
         }, { timeout: 15000 }).toBe(true)
+        await api('/api/accounts')
+        await syncLegacyCodexLogin()
+      },
+      setLegacyCodexLogin: async (available) => {
+        legacyCodexLogin = available
+        await syncLegacyCodexLogin()
       },
       setAccountUsage: async (id, value) => {
         usage[id] = value

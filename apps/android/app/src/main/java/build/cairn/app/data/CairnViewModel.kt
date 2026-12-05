@@ -5,28 +5,29 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import build.cairn.app.BuildConfig
 import build.cairn.contracts.AccountSignInMethod
+import build.cairn.contracts.ConversationSnoozeAction
 import build.cairn.contracts.GetInstallationOverviewInput
-import build.cairn.contracts.ListMissionsInput
+import build.cairn.contracts.ListMcpsInput
 import build.cairn.contracts.ListModelsInput
 import build.cairn.contracts.ListProjectsInput
 import build.cairn.contracts.ListSkillsInput
 import build.cairn.contracts.MarkReadInput
-import build.cairn.contracts.OutcomeAsideAction
 import build.cairn.contracts.ReadMark
 import build.cairn.contracts.ReadTarget
-import build.cairn.contracts.SetOutcomeAsideInput
+import build.cairn.contracts.SetConversationSnoozeInput
 import build.cairn.contracts.getInstallationOverview
 import build.cairn.contracts.listAccountMethods
 import build.cairn.contracts.listAgents
 import build.cairn.contracts.listMcps
-import build.cairn.contracts.listMissions
+import build.cairn.contracts.listModelAvailability
 import build.cairn.contracts.listModels
 import build.cairn.contracts.listProjects
 import build.cairn.contracts.listSkills
 import build.cairn.contracts.listUsableAgents
 import build.cairn.contracts.markRead
-import build.cairn.contracts.setOutcomeAside
+import build.cairn.contracts.snoozeChat
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -36,17 +37,39 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
 
 fun body(vararg pairs: Pair<String, String>) = buildJsonObject {
     pairs.forEach { put(it.first, it.second) }
 }
 
 fun segment(value: String): String = java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+private fun ModelCatalog.withCachedInventory(cached: ModelCatalog): ModelCatalog =
+    if (connected == true && stale && models.isEmpty()) copy(models = cached.models) else this
+
+internal class McpSignIn(
+    val id: String?,
+    val pollKey: Any = Any(),
+    val outcome: Outcome? = null,
+) {
+    enum class Result {
+        CONNECTED,
+        DENIED,
+        FAILED,
+        MISSING,
+    }
+
+    data class Outcome(val connectionId: String, val result: Result)
+}
 
 data class Workspace(
     val ready: Boolean = false,
@@ -68,7 +91,6 @@ data class Workspace(
     /** Agents a member may use; null for the owner, who uses every agent (ADR-0075). */
     val usableAgents: List<String>? = null,
     val projects: List<Project> = emptyList(),
-    val tasks: List<Task> = emptyList(),
     val skills: List<Skill> = emptyList(),
     val transportRoute: String = "relay",
     val protocolError: String? = null,
@@ -80,25 +102,53 @@ data class Workspace(
 }
 
 class CairnViewModel
-@JvmOverloads
-constructor(
+internal constructor(
     application: Application,
-    private val vault: SessionVault = KeystoreSessionVault(application),
-    private val beaconOrigin: String = BuildConfig.BEACON_SERVICE_ORIGIN,
+    private val vault: SessionVault,
+    private val beaconOrigin: String,
+    private val createApi: (HttpUrl, String?) -> CairnApi,
 ) : AndroidViewModel(application) {
+    @JvmOverloads
+    constructor(
+        application: Application,
+        vault: SessionVault = KeystoreSessionVault(application),
+        beaconOrigin: String = BuildConfig.BEACON_SERVICE_ORIGIN,
+    ) : this(
+        application,
+        vault,
+        beaconOrigin,
+        { origin, installationId ->
+            CairnApi(origin, vault, installationId = installationId)
+        },
+    )
+
     val historyCache = HistoryCache.encrypted(application)
     val ruleDrafts by lazy { RuleDraftStore.encrypted(application) }
     private val retentionPreferences = application.getSharedPreferences("conversation-cache", 0)
 
+    /**
+     * Compact streams carry the history revision, kept under its own key: the trash revision that
+     * earlier versions stored never clears this cache after an update, as on the web.
+     */
     suspend fun acceptCacheRevision(revision: String?) {
-        if (revision != null && retentionPreferences.getString(api.cacheScope, null) != revision) {
-            historyCache.clear()
-            retentionPreferences.edit().putString(api.cacheScope, revision).apply()
+        if (revision == null) return
+        val key = "history:${api.cacheScope}"
+        val stored = retentionPreferences.getString(key, null)
+        if (stored != revision) {
+            if (stored != null) historyCache.clear()
+            retentionPreferences.edit().putString(key, revision).apply()
         }
     }
 
     val files = Files(application)
     val chatDrafts = mutableMapOf<String, ChatDraft>()
+
+    /**
+     * The first message of a conversation this device just created, handed to its screen so the
+     * conversation opens on it rather than on a loading outline, even when the screen is composed
+     * again while it opens.
+     */
+    val firstMessages = mutableMapOf<String, FirstMessage>()
 
     private fun clearDrafts() {
         chatDrafts.values.forEach { files.discard(it.attachments) }
@@ -149,6 +199,27 @@ constructor(
 
     private val mutable = MutableStateFlow(Workspace())
     val state = mutable.asStateFlow()
+    // Null means there is no in-process tracking yet. McpSignIn(null) means it has settled.
+    internal val mcpSignIn = MutableStateFlow<McpSignIn?>(null)
+    internal val mcpSignInLock = Mutex()
+    private val mcpReadSequence = AtomicLong()
+    private val mcpReadLock = Any()
+    private var lastMcpRead = 0L
+    private var mcpHistory: McpListHistory? = null
+
+    private class McpListHistory(val target: CairnApi) {
+        var listed: Set<String> = emptySet()
+        val removed = mutableMapOf<String, Long>()
+        var version = 0L
+
+        fun remove(id: String) {
+            removed[id] = ++version
+        }
+    }
+
+    private val agentReadSequence = AtomicLong()
+    private val agentReadLock = Any()
+    private var lastAgentRead = 0L
     private var recovery: kotlinx.coroutines.Job? = null
     private var connection: CairnApi? = null
         set(value) {
@@ -180,6 +251,65 @@ constructor(
 
     fun notify(message: String) {
         mutable.update { it.copy(notice = message) }
+    }
+
+    // Called with mcpReadLock held.
+    private fun mcpListHistory(target: CairnApi): McpListHistory =
+        mcpHistory?.takeIf { it.target === target }
+            ?: McpListHistory(target).also { mcpHistory = it }
+
+    internal fun captureMcpRemovals(target: CairnApi): (String) -> Boolean {
+        val (history, started) =
+            synchronized(mcpReadLock) {
+                val current = mcpListHistory(target)
+                current to current.version
+            }
+        return { id ->
+            synchronized(mcpReadLock) {
+                mcpHistory === history && (history.removed[id] ?: 0L) > started
+            }
+        }
+    }
+
+    internal fun forgetDeletedMcp(target: CairnApi, id: String) {
+        synchronized(mcpReadLock) {
+            if (connection !== target) return
+            val history = mcpListHistory(target)
+            history.listed = history.listed - id
+            history.remove(id)
+            lastMcpRead = mcpReadSequence.incrementAndGet()
+            mutable.update { state -> state.copy(mcps = state.mcps.filterNot { it.id == id }) }
+        }
+    }
+
+    internal fun rememberMcpView(target: CairnApi, view: Mcp, allowInsert: Boolean = false) {
+        synchronized(mcpReadLock) {
+            if (connection !== target || !state.value.isOwner || !state.value.session.authenticated)
+                return
+            val updated = mutable.updateAndGet { workspace ->
+                if (connection !== target || !workspace.isOwner || !workspace.session.authenticated)
+                    return@updateAndGet workspace
+                val previous = workspace.mcps.find { it.id == view.id }
+                val mcps =
+                    when {
+                        previous == null && allowInsert -> workspace.mcps + view
+                        previous == null -> return@updateAndGet workspace
+                        previous.revision < view.revision ||
+                            (previous.revision == view.revision &&
+                                (previous.checkedAt ?: 0) <= (view.checkedAt ?: 0)) ->
+                            workspace.mcps.map { if (it.id == view.id) view else it }
+                        else -> return@updateAndGet workspace
+                    }
+                workspace.copy(mcps = mcps)
+            }
+            if (updated.mcps.any { it === view }) lastMcpRead = mcpReadSequence.incrementAndGet()
+        }
+    }
+
+    internal fun fenceMcpRefresh() {
+        synchronized(mcpReadLock) {
+            lastMcpRead = mcpReadSequence.incrementAndGet()
+        }
     }
 
     fun clearMessage() {
@@ -253,6 +383,7 @@ constructor(
         routeCollection = null
         clearReads()
         clearDrafts()
+        if (mcpSignIn.value != null) mcpSignIn.value = McpSignIn(null)
 
         if (forgetSession) {
             connection?.clearSession()
@@ -277,117 +408,51 @@ constructor(
     val localReads = androidx.compose.runtime.mutableStateMapOf<String, Long>()
     private var readsGeneration = 0
 
-    /**
-     * Mission outcomes set aside on this device, by run, until the mission poll reflects them. A
-     * null value brings one back.
-     */
-    val localDismissals = androidx.compose.runtime.mutableStateMapOf<String, OutcomeDismissal?>()
-    private val dismissalRequests = mutableMapOf<String, Any>()
-    private val savedDismissals = mutableMapOf<String, Any>()
-
     private fun clearReads() {
         readsGeneration++
         localReads.clear()
-        localDismissals.clear()
-        dismissalRequests.clear()
-        savedDismissals.clear()
     }
 
-    /** A poll started after a successful write supersedes its optimistic value. */
-    suspend fun missionActivity(): List<Run> {
-        val target = api
-        val generation = readsGeneration
-        val saved = savedDismissals.toMap()
-        val activity = target.get<List<Run>>("/tasks/activity")
-        if (generation == readsGeneration && connection === target) {
-            for ((runId, request) in saved) {
-                if (dismissalRequests[runId] === request) {
-                    localDismissals.remove(runId)
-                    dismissalRequests.remove(runId)
-                    savedDismissals.remove(runId)
-                }
-            }
-        }
-        return activity
-    }
+    fun snooze(chatId: String, finishedAt: Long, until: Long) =
+        updateSnooze(chatId) { ConversationSnoozeAction.A(finishedAt, until) }
 
-    /**
-     * Sets a blocked mission's outcome aside for this account, on every device: dismissed, or
-     * snoozed [until] a time. It asks again when the mission finishes another run.
-     */
-    fun setAside(runId: String, taskId: String, finishedAt: Long, until: Long? = null) =
-        dismissal(
-            runId,
-            OutcomeDismissal(until),
-            {
-                SetOutcomeAsideInput(
-                    taskId = taskId,
-                    action =
-                        if (until == null) OutcomeAsideAction.A(finishedAt = finishedAt)
-                        else OutcomeAsideAction.B(finishedAt = finishedAt, until = until),
-                )
-            },
-            if (until == null) "Écartée jusqu’au prochain résultat de la mission"
-            else "Rappel demain à 9 h",
-        )
+    fun restoreSnooze(chatId: String) = updateSnooze(chatId) { ConversationSnoozeAction.B() }
 
-    /** Brings a dismissed or snoozed outcome back to Pour vous. */
-    fun restoreOutcome(runId: String, taskId: String) =
-        dismissal(
-            runId,
-            null,
-            { SetOutcomeAsideInput(taskId = taskId, action = OutcomeAsideAction.C()) },
-            "De retour dans Pour vous",
-        )
-
-    private fun dismissal(
-        runId: String,
-        value: OutcomeDismissal?,
-        // Built inside the request: an invalid local value reports an error, never crashes.
-        input: () -> SetOutcomeAsideInput,
-        message: String,
-    ) {
+    private fun updateSnooze(chatId: String, action: () -> ConversationSnoozeAction) {
         val target = connection ?: return
-        if (!state.value.session.authenticated || state.value.signingOut) return
         val generation = readsGeneration
-        val request = Any()
-        dismissalRequests[runId] = request
-        savedDismissals.remove(runId)
-        localDismissals[runId] = value
         viewModelScope.launch {
             try {
-                target.setOutcomeAside(input())
+                val change = action()
+                val saved =
+                    target.snoozeChat(SetConversationSnoozeInput(action = change, chatId = chatId))
                 if (generation != readsGeneration || connection !== target) return@launch
-                if (dismissalRequests[runId] === request) savedDismissals[runId] = request
-                notify(message)
+                if (change is ConversationSnoozeAction.B) {
+                    localReads.remove("chat:$chatId")
+                } else if (saved.snoozedUntil == null) {
+                    notify("La conversation a changé. Reportez sa dernière activité.")
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                if (generation != readsGeneration || connection !== target) return@launch
-                if (dismissalRequests[runId] !== request) return@launch
-                localDismissals.remove(runId)
-                dismissalRequests.remove(runId)
-                savedDismissals.remove(runId)
-                report(e)
+                if (generation == readsGeneration && connection === target) report(e)
             }
         }
     }
 
-    /** A Fil key (`chat:<id>` or `task:<id>`) and the finish of the work read. */
-    private fun readMark(key: String, at: Long): ReadMark {
-        val id = key.substringAfter(':')
-        return ReadMark(
-            target =
-                if (key.startsWith("chat:")) ReadTarget.A(chatId = id)
-                else ReadTarget.B(taskId = id),
+    private fun readMark(key: String, at: Long, snoozedUntil: Long?) =
+        ReadMark(
+            target = ReadTarget.A(chatId = key.removePrefix("chat:")),
             finishedAt = at,
+            snoozedUntil = snoozedUntil,
         )
-    }
 
-    /** Marks finished work (`chat:<id>` or `task:<id>` with its finish time) as read everywhere. */
-    fun markRead(items: List<Pair<String, Long>>) {
+    /** Marks the observed conversation activity as read on every device. */
+    fun markRead(items: List<Pair<String, Long>>, snoozedUntil: Long? = null) {
         val target = connection ?: return
         if (!state.value.session.authenticated || state.value.signingOut) return
-        val unread = items.filter { (key, at) -> (localReads[key] ?: Long.MIN_VALUE) < at }
+        val unread =
+            if (snoozedUntil != null) items
+            else items.filter { (key, at) -> (localReads[key] ?: Long.MIN_VALUE) < at }
         if (unread.isEmpty()) return
         val generation = readsGeneration
         viewModelScope.launch {
@@ -396,7 +461,9 @@ constructor(
                 val previous = batch.map { (key, _) -> key to localReads[key] }
                 batch.forEach { (key, at) -> localReads[key] = maxOf(localReads[key] ?: 0, at) }
                 try {
-                    target.markRead(MarkReadInput(batch.map { (key, at) -> readMark(key, at) }))
+                    target.markRead(
+                        MarkReadInput(batch.map { (key, at) -> readMark(key, at, snoozedUntil) })
+                    )
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     if (generation != readsGeneration || connection !== target) return@launch
@@ -482,7 +549,7 @@ constructor(
     // fixture.
     internal suspend fun connect(input: String) {
         val origin = serverOrigin(input, BuildConfig.DEBUG)
-        val next = withContext(Dispatchers.IO) { CairnApi(origin, vault) }
+        val next = withContext(Dispatchers.IO) { createApi(origin, null) }
         val wasBusy = state.value.busy
         connection?.closeStreams()
         accountConnection?.closeStreams()
@@ -567,8 +634,37 @@ constructor(
     suspend fun createAccountPasskey(label: String, credentials: CairnCredentials) =
         CairnAccountSignIn(checkNotNull(accountConnection), credentials).createPasskey(label)
 
-    suspend fun confirmAccountPasskey(credentials: CairnCredentials) =
-        CairnAccountSignIn(checkNotNull(accountConnection), credentials).confirmPasskey()
+    suspend fun confirmAccountPasskey(credentials: CairnCredentials) = confirmAccountIdentity {
+        CairnAccountSignIn(it, credentials).confirmPasskey()
+    }
+
+    suspend fun previewMcpConsent(url: String): Pair<Map<String, String>, ConsentPreview> {
+        val account = checkNotNull(accountConnection)
+        val parameters = authorizationParameters(url, account.origin)
+        val preview =
+            account.send<ConsentPreview>(
+                "POST",
+                "/mcp/oauth/preview",
+                wireJson.encodeToJsonElement(parameters),
+            )
+        return parameters to preview
+    }
+
+    suspend fun recordMcpConsent(
+        parameters: Map<String, String>,
+        approved: Boolean,
+        installationId: String,
+    ): ConsentResult =
+        checkNotNull(accountConnection)
+            .send(
+                "POST",
+                "/mcp/oauth/consent",
+                buildJsonObject {
+                    put("parameters", wireJson.encodeToJsonElement(parameters))
+                    put("approved", approved)
+                    put("installationId", installationId)
+                },
+            )
 
     suspend fun accountConfirmationCode(): EmailChallenge =
         checkNotNull(accountConnection)
@@ -578,13 +674,34 @@ constructor(
                 body("email" to checkNotNull(state.value.session.account).email),
             )
 
-    suspend fun confirmAccountEmail(challenge: String, code: String) {
-        checkNotNull(accountConnection)
-            .request(
+    suspend fun confirmAccountEmail(challenge: String, code: String) =
+        confirmAccountIdentity { account ->
+            account.request(
                 "POST",
                 "/account/reauth/email",
                 body("challenge" to challenge, "code" to code.trim()),
             )
+        }
+
+    private suspend fun confirmAccountIdentity(prove: suspend (CairnApi) -> Unit) {
+        val account = checkNotNull(accountConnection)
+        try {
+            prove(account)
+        } catch (error: ApiException) {
+            if (error.status != 401) throw error
+
+            // Beacon uses 401 both for rejected proofs and for missing sessions.
+            val expired =
+                try {
+                    !account.get<Session>("/account/session").authenticated
+                } catch (probe: ApiException) {
+                    probe.status == 401
+                } catch (_: IOException) {
+                    false
+                }
+            if (expired) throw error
+            throw IllegalArgumentException(error.message, error)
+        }
     }
 
     suspend fun removeAccountMethod(id: String) {
@@ -686,9 +803,7 @@ constructor(
             val next =
                 withContext(Dispatchers.IO) {
                     ruleDrafts.sweep()
-                    CairnApi(account.origin, vault, installationId = installation.id).also {
-                        it.csrf = account.csrf
-                    }
+                    createApi(account.origin, installation.id).also { it.csrf = account.csrf }
                 }
             connection = next
             routeCollection = viewModelScope.launch {
@@ -782,15 +897,79 @@ constructor(
         }
     }
 
+    private fun applyMcpList(
+        target: CairnApi,
+        owner: Boolean,
+        request: Long,
+        items: List<Mcp>,
+    ): Boolean =
+        synchronized(mcpReadLock) {
+            val current = state.value
+            if (
+                connection !== target ||
+                    !current.session.authenticated ||
+                    current.isOwner != owner ||
+                    request <= lastMcpRead
+            )
+                return@synchronized false
+            lastMcpRead = request
+            if (owner) {
+                // A create response does not itself make its ID part of a listed snapshot.
+                val history = mcpListHistory(target)
+                val currentIds = items.map { it.id }.toSet()
+                (history.listed - currentIds).forEach(history::remove)
+                history.listed = currentIds
+            }
+            val updated = mutable.updateAndGet {
+                if (connection === target && it.session.authenticated && it.isOwner == owner)
+                    it.copy(mcps = items)
+                else it
+            }
+            connection === target && updated.session.authenticated && updated.isOwner == owner
+        }
+
+    /** Returns whether the list read was still current enough to apply. */
+    internal suspend fun refreshMcps(): Boolean {
+        val target = api
+        val owner = state.value.isOwner
+        val request = mcpReadSequence.incrementAndGet()
+        val items = if (owner) target.listMcps(ListMcpsInput()).mcps else emptyList()
+        return applyMcpList(target, owner, request, items)
+    }
+
+    private fun applyAgentList(target: CairnApi, request: Long, agents: List<Agent>) {
+        synchronized(agentReadLock) {
+            if (
+                connection !== target ||
+                    !state.value.session.authenticated ||
+                    request <= lastAgentRead
+            )
+                return
+            lastAgentRead = request
+            mutable.update {
+                if (connection === target && it.session.authenticated) it.copy(agents = agents)
+                else it
+            }
+        }
+    }
+
+    internal suspend fun refreshAgentList() {
+        val target = api
+        val request = agentReadSequence.incrementAndGet()
+        val agents = target.listAgents(build.cairn.contracts.ListAgentsInput()).agents
+        applyAgentList(target, request, agents)
+    }
+
     suspend fun refresh() = coroutineScope {
         val target = api
         val owner = state.value.isOwner
+        val agentRequest = agentReadSequence.incrementAndGet()
         val agents = async { target.listAgents(build.cairn.contracts.ListAgentsInput()).agents }
         val projects = async { target.listProjects(ListProjectsInput()).projects }
-        val tasks = async { target.listMissions(ListMissionsInput()).tasks }
         val skills = async { target.listSkills(ListSkillsInput()) }
+        val mcpRequest = mcpReadSequence.incrementAndGet()
         val mcps = async {
-            if (owner) target.listMcps(build.cairn.contracts.ListMcpsInput()).mcps else emptyList()
+            if (owner) target.listMcps(ListMcpsInput()).mcps else emptyList()
         }
         // An older installation without the route offers every agent: the server decides.
         // Any other failure fails the refresh like the other lists, offering nothing more.
@@ -808,7 +987,9 @@ constructor(
             agent.provider to
                 async {
                     try {
-                        target.listModels(ListModelsInput(agent.provider))
+                        target
+                            .listModels(ListModelsInput(provider = agent.provider))
+                            .withCachedInventory(state.value.modelCatalog(agent.provider))
                     } catch (e: Exception) {
                         if (e is CancellationException || (e is ApiException && e.status == 401))
                             throw e
@@ -825,24 +1006,23 @@ constructor(
             Workspace(
                 agents = agents.await(),
                 projects = projects.await(),
-                tasks = tasks.await(),
                 skills = skills.await(),
                 mcps = mcps.await(),
                 usableAgents = usable.await(),
                 modelCatalogs = catalogs.mapValues { (_, catalog) -> catalog.await() },
             )
-        if (connection === target && state.value.session.authenticated)
+        if (connection === target && state.value.session.authenticated) {
+            applyAgentList(target, agentRequest, updated.agents)
             mutable.update {
                 it.copy(
-                    agents = updated.agents,
                     projects = updated.projects,
-                    tasks = updated.tasks,
                     skills = updated.skills,
-                    mcps = updated.mcps,
                     usableAgents = updated.usableAgents,
                     modelCatalogs = updated.modelCatalogs,
                 )
             }
+            applyMcpList(target, owner, mcpRequest, updated.mcps)
+        }
     }
 
     /** A member's usable agents change whenever the owner gives or removes access (ADR-0075). */
@@ -892,23 +1072,31 @@ constructor(
             }
     }
 
-    suspend fun refreshModels(provider: String) {
+    suspend fun refreshModels(provider: String, availabilityOnly: Boolean = false): ModelCatalog? {
         codingAgent(provider)
         val target = api
-        try {
-            val catalog = target.listModels(ListModelsInput(provider))
+        return try {
+            val input = ListModelsInput(provider = provider)
+            val fresh =
+                if (availabilityOnly) target.listModelAvailability(input)
+                else target.listModels(input)
             // A request started before sign-out or a server change must not restore old data.
-            if (connection === target && state.value.session.authenticated)
-                mutable.update {
-                    it.copy(modelCatalogs = it.modelCatalogs + (provider to catalog))
-                }
+            if (connection !== target || !state.value.session.authenticated) return null
+            if (availabilityOnly) return fresh
+            val catalog = fresh.withCachedInventory(state.value.modelCatalog(provider))
+            mutable.update { it.copy(modelCatalogs = it.modelCatalogs + (provider to catalog)) }
+            catalog
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            if (connection !== target || !state.value.session.authenticated) return
+            if (connection !== target || !state.value.session.authenticated) return null
             if (e is ApiException && e.status == 401) {
                 report(e)
-                return
+                return null
             }
+            if (availabilityOnly)
+                return if (e is ApiException && e.status == 404 && e.message == "Not found")
+                    ModelCatalog()
+                else null
             mutable.update {
                 val cached = it.modelCatalog(provider)
                 val unavailable =
@@ -918,6 +1106,7 @@ constructor(
                     )
                 it.copy(modelCatalogs = it.modelCatalogs + (provider to unavailable))
             }
+            null
         }
     }
 
@@ -952,3 +1141,6 @@ data class ChatDraft(
     val plan: Boolean = false,
     val speed: String = "",
 )
+
+/** A conversation's first message, sent from this device when it opened the conversation. */
+data class FirstMessage(val message: ChatMessage, val openedAt: Long)

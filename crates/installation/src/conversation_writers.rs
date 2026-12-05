@@ -17,7 +17,7 @@ use crate::{
     validation::text,
 };
 use cairn_protocol::TaskAuthorPolicy;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -105,26 +105,6 @@ CREATE INDEX IF NOT EXISTS skill_writers_scope_name ON skill_writers(scope,name,
 CREATE INDEX IF NOT EXISTS skill_writers_root_name ON skill_writers(root,name,key);
 ";
 
-/// Version 33 to 34. Nothing written before has a recorded writer, so nothing is
-/// converted: earlier conversations, instructions and skills never qualify.
-pub(crate) fn upgrade(connection: &mut Connection) -> Result<()> {
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    // Recheck under the write lock: another startup may have completed the upgrade.
-    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if (34..=crate::store::DATABASE_VERSION).contains(&version) {
-        return Ok(());
-    }
-    if version != 33 {
-        return Err(Error::bad(
-            "Unexpected installation database version during upgrade.",
-        ));
-    }
-    tx.execute_batch(SCHEMA)?;
-    tx.pragma_update(None, "user_version", 34)?;
-    tx.commit()?;
-    Ok(())
-}
-
 /// Who wrote an entry of a conversation, an agent's instructions or a skill.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EntryWriter {
@@ -179,7 +159,7 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 /// What a person wrote in a message. Delivery state changes it never.
-fn entry_digest(message: &Message) -> Result<String> {
+pub(crate) fn entry_digest(message: &Message) -> Result<String> {
     let attachments: Vec<_> = message
         .attachments
         .iter()
@@ -331,6 +311,20 @@ pub(crate) fn record_entry(db: &Db<'_>, conversation: &str, writer: &EntryWriter
     Ok(())
 }
 
+/// The person who wrote a message as it is now stored, if a person did.
+pub(crate) fn person(db: &Db<'_>, conversation: &str, message: &str) -> Result<Option<String>> {
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT account_id FROM conversation_entry_writers WHERE message_id=? AND chat_id=? AND writer='person'",
+        )?
+        .query_row(params![message, conversation], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+        .optional()?
+        .flatten())
+}
+
 /// Preserve any unattested prior revision before a person edits or removes it.
 /// Replacing the current attestation must never erase an unrecorded entry.
 pub(crate) fn record_message_before_change(db: &Db<'_>, message: &Message) -> Result<()> {
@@ -344,6 +338,16 @@ pub(crate) fn record_message_before_change(db: &Db<'_>, message: &Message) -> Re
         record_entry(db, &message.chat_id, &EntryWriter::Unknown)?;
     }
     Ok(())
+}
+
+/// Delivery state changes do not update the time of the last content entry.
+pub(crate) fn message_written_after(db: &Db<'_>, message: &Message, at: i64) -> Result<bool> {
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT 1 FROM conversation_entry_writers WHERE chat_id=? AND message_id=? AND written_at>?",
+        )?
+        .exists(params![message.chat_id, message.id, at])?)
 }
 
 /// Attests who wrote a message as it is now stored: sent, edited or answered.
@@ -734,9 +738,9 @@ pub(crate) struct Eligibility {
 }
 
 impl Eligibility {
-    /// Callers hold `s.missions.authors`.
+    /// Callers hold `s.memberships.authors`.
     pub(crate) async fn observe(s: &Service) -> Result<Self> {
-        let policy = s.missions.observe(s).await?;
+        let policy = s.memberships.observe(s).await?;
         let global_skills = tokio::fs::canonicalize(&s.config.home)
             .await
             .ok()
@@ -1208,16 +1212,6 @@ mod tests {
     use super::*;
     use crate::store::Store;
 
-    const TABLES: [&str; 7] = [
-        "agent_instruction_writers",
-        "conversation_entry_writers",
-        "conversation_skill_sources",
-        "conversation_turn_entries",
-        "conversation_writers",
-        "native_instruction_writers",
-        "skill_writers",
-    ];
-
     #[tokio::test]
     async fn public_account_provenance_never_confers_native_authority() {
         let root = tempfile::tempdir().unwrap();
@@ -1285,52 +1279,6 @@ mod tests {
             })
             .await
             .unwrap();
-    }
-
-    fn tables(connection: &Connection) -> Vec<String> {
-        let names = TABLES.map(|name| format!("'{name}'")).join(",");
-        connection
-            .prepare(&format!(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ({names}) ORDER BY name"
-            ))
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
-    }
-
-    #[test]
-    fn version_33_upgrades_once_and_refuses_unexpected_versions() {
-        let root = tempfile::tempdir().unwrap();
-        drop(Store::open(root.path()).unwrap());
-        let database = root.path().join("manager.db");
-        let connection = Connection::open(&database).unwrap();
-        assert_eq!(tables(&connection), TABLES);
-
-        let dropped = TABLES.map(|name| format!("DROP TABLE {name};")).join("");
-        connection
-            .execute_batch(&format!(
-                "{dropped} DROP TABLE background_jobs; PRAGMA user_version=33;"
-            ))
-            .unwrap();
-        assert!(tables(&connection).is_empty());
-        drop(connection);
-
-        drop(Store::open(root.path()).unwrap());
-        let mut connection = Connection::open(&database).unwrap();
-        assert_eq!(tables(&connection), TABLES);
-        let version: i64 = connection
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, crate::store::DATABASE_VERSION);
-        // Reopening, or a concurrent startup, changes nothing.
-        upgrade(&mut connection).unwrap();
-        drop(Store::open(root.path()).unwrap());
-        assert_eq!(tables(&connection), TABLES);
-
-        connection.pragma_update(None, "user_version", 30).unwrap();
-        assert!(upgrade(&mut connection).is_err());
     }
 
     fn conversation(db: &Db<'_>, id: &str, writer: &EntryWriter) -> Conversation {

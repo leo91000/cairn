@@ -58,7 +58,7 @@
     "path": "/settings/conversations"
   },
   {
-    "input": "ConversationRetention",
+    "input": "SetConversationRetentionInput",
     "method": "PUT",
     "name": "setConversationRetention",
     "output": "ConversationRetention",
@@ -156,12 +156,5 @@
     "name": "deleteChat",
     "output": "Chat",
     "path": "/chats/{chatId}"
-  },
-  {
-    "input": "RunInput",
-    "method": "POST",
-    "name": "convertRunToChat",
-    "output": "Chat",
-    "path": "/runs/{runId}/chat"
   }
 ]

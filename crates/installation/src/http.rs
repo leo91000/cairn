@@ -81,6 +81,10 @@ pub async fn router(service: Arc<Service>) -> Result<Router> {
             any(crate::native::releases::download),
         )
         .route(
+            "/internal/nodes/native-extra-tools",
+            any(crate::native::releases::download),
+        )
+        .route(
             "/internal/nodes/native-host.py",
             any(crate::nodes::maintenance::downloads),
         )
@@ -437,6 +441,14 @@ pub struct Input {
 
 impl Input {
     pub async fn read(request: Request) -> Result<Self> {
+        Self::read_with_heartbeat_limit(request, false).await
+    }
+
+    pub(crate) async fn read_authenticated_node_heartbeat(request: Request) -> Result<Self> {
+        Self::read_with_heartbeat_limit(request, true).await
+    }
+
+    async fn read_with_heartbeat_limit(request: Request, authenticated: bool) -> Result<Self> {
         let (parts, body) = request.into_parts();
         let query = serde_urlencoded::from_str(parts.uri.query().unwrap_or(""))
             .map_err(|_| Error::bad("Invalid query parameters."))?;
@@ -447,20 +459,29 @@ impl Input {
                 path.split('/').collect::<Vec<_>>().as_slice(),
                 ["", "api", "skills", _, _, "bundle"]
             );
-        let limit = if path.starts_with("/internal/node-workspace/") && large {
-            2_000_000
-        } else if path == "/api/plugins/packages" && parts.method == "POST" {
-            cairn_plugin_api::MAX_FRAME_BYTES
-        } else if skill_batch
-            || path == "/api/skills/stage"
-            || path.ends_with("/avatar/upload")
-            || matches!(path, "/mcp" | "/api/mcp" | "/mcp-installation")
-        {
-            // Batch skill moves and base64 avatar uploads use the existing bounded transport limit.
-            cairn_protocol::MAX_BODY
-        } else {
-            150000
-        };
+        let limit =
+            if authenticated && path == "/internal/nodes/heartbeat" && parts.method == "POST" {
+                // The bounded native report can carry several 4,096-entry maps.
+                4 * 1024 * 1024
+            } else if path.starts_with("/internal/node-workspace/") && large {
+                2_000_000
+            } else if path == "/api/plugins/packages" && parts.method == "POST" {
+                cairn_plugin_api::MAX_FRAME_BYTES
+            } else if (parts.method == "POST"
+                && matches!(path, "/api/hook-rules" | "/api/hook-rules/validate"))
+                || (parts.method == "PUT" && path.starts_with("/api/hook-rules/"))
+            {
+                crate::rules::validation::MAX_RULE_WRITE_BYTES
+            } else if skill_batch
+                || path == "/api/skills/stage"
+                || path.ends_with("/avatar/upload")
+                || matches!(path, "/mcp" | "/api/mcp" | "/mcp-installation")
+            {
+                // Batch skill moves and base64 avatar uploads use the existing bounded transport limit.
+                cairn_protocol::MAX_BODY
+            } else {
+                150000
+            };
         let bytes = to_bytes(body, limit)
             .await
             .map_err(|_| Error::too_large("Request body is too large."))?;
@@ -533,6 +554,7 @@ struct Tools {
     gh: Option<String>,
     claude: Option<String>,
     opencode: Option<String>,
+    antigravity: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -607,6 +629,7 @@ async fn health(State(app): State<App>, request: Request) -> Result<Response> {
             gh: env("APP_GH_VERSION"),
             claude: env("APP_CLAUDE_VERSION"),
             opencode: env("APP_OPENCODE_VERSION"),
+            antigravity: env("APP_ANTIGRAVITY_VERSION"),
         },
         toolkit: &app.toolkit,
         execution,

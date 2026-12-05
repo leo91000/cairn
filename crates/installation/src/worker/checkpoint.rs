@@ -1,6 +1,8 @@
 #[cfg(test)]
 mod terminal_tests;
 
+pub(crate) const PREPARED_BEFORE_PLACEMENT: &str = "preparedBeforePlacement";
+
 use crate::{
     config::now,
     error::Result,
@@ -20,6 +22,29 @@ use tokio::sync::Mutex;
 /// Absent (`None`), explicitly `null` (`Some(None)`) or set (`Some(Some(_))`).
 type Nullable<T> = Option<Option<T>>;
 
+pub(super) fn antigravity_execution_id(run: &Value) -> Option<&str> {
+    crate::waits::execution_id(run)
+        .as_str()
+        .or_else(|| run["id"].as_str())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AntigravityProbeRetry {
+    pub message_id: String,
+    /// A launched wrapper may have reached the provider until a trusted
+    /// controller rejection proves that it did not start.
+    pub started: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AntigravityManualResume {
+    pub(crate) message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) attempt_id: Option<String>,
+}
+
 /// Restart state persisted once in `run_checkpoints`, serialized from this type.
 ///
 /// Unconverted chat/node boundaries still serialize these named fields. Nullable
@@ -29,8 +54,42 @@ type Nullable<T> = Option<Option<T>>;
 pub struct RunCheckpoint {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_environment: Option<HeldEnvironment>,
+    /// The controller has been asked to close this generation for an ordinary stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) closing_held_generation: Option<String>,
+    /// A new turn was explicitly queued after this attempt's failure was shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acknowledged_finalization_failure_attempt: Option<String>,
+    /// Retirement evidence for a fenced native attempt and its retained workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_native_cleanup: Option<crate::recovery::PendingNativeCleanup>,
+    /// Positive flush evidence persisted by the fence before the turn is settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) native_flushed_attempt: Option<String>,
+    /// A successful controller turn receipt, recorded before the run view is settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retained_completion: Option<RetainedCompletion>,
+    /// Input at or after this deadline cannot belong to the retired turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retired_environment_deadline: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launched: Option<bool>,
+    /// The chat message (or wakeup) whose turn last launched a process, empty for a launch
+    /// without one, such as a mission's. A turn's own message the agent never received goes
+    /// back to its author (ADR-0091).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launched_turn: Option<String>,
+    /// `launched_turn` before the current attempt's launch, put back if the controller
+    /// rejects that start: an earlier agent may still have the message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launched_turn_before: Option<String>,
+    /// The held message accepted for retry after a confirmed Antigravity CLI
+    /// probe failure. It needs the prepared environment and no provider session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_probe_retry: Option<AntigravityProbeRetry>,
+    /// One explicit Resume of this Antigravity input, consumed before launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_manual_resume: Option<AntigravityManualResume>,
     /// Small durable row, loaded separately from the retained workspace.
     #[serde(skip)]
     pub progress: Option<super::progress::Progress>,
@@ -40,6 +99,14 @@ pub struct RunCheckpoint {
     /// Explicit controller rejection of this attempt; absent is not proof of rejection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_rejected: Option<bool>,
+    /// Canonical capacity refusal before the native attempt started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_preparation_refused_at: Option<i64>,
+    /// The first admission consumed an explicit target or movement reservation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fixed_destination_admission: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automatic_backend_admission: Option<bool>,
     /// Output was truncated for this attempt; completion may be missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_interrupted: Option<bool>,
@@ -49,9 +116,15 @@ pub struct RunCheckpoint {
     /// Absolute deadline while fencing an interrupted attempt, retained across crashes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_deadline_ms: Option<i64>,
+    /// Absolute limit for keeping the previous Codex guest alive during close recovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_close_lease_until: Option<i64>,
     /// `null` means the run has no time limit; absent means its budget is spent.
     #[serde(default, with = "nullable", skip_serializing_if = "Option::is_none")]
     pub remaining_ms: Nullable<i64>,
+    /// This migrated mission wakeup keeps the previous turn's execution budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) migrated_mission_wakeup_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
     #[serde(default, with = "nullable", skip_serializing_if = "Option::is_none")]
@@ -69,6 +142,20 @@ pub struct RunCheckpoint {
     /// The adapter confirmed failure, independently of controller transport/exit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_failed: Option<bool>,
+    /// The adapter stopped in Antigravity's CLI probe, before sending input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub antigravity_probe_failed: Option<bool>,
+    /// A terminated Antigravity turn with steering can only continue with a new input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_fresh_input_for: Option<String>,
+    /// Attempt whose adapter reported its input disposition on Stop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_stop_observed_for: Option<String>,
+    /// This automatic retry was admitted and may have submitted its turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_paid_turn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_account_refusal: Option<String>,
     /// Controller result for runner_id, distinct from the provider turn and logs.
     /// Absent: an attempt may need observation. Null: observation was exhausted
     /// or a new turn invalidated the old result; recovery must only fence it.
@@ -86,10 +173,28 @@ pub struct RunCheckpoint {
     pub last_error: Nullable<String>,
     #[serde(default, with = "nullable", skip_serializing_if = "Option::is_none")]
     pub retry_cause: Nullable<crate::run_retry::Cause>,
+    /// Earliest retry the provider announced for this failed attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_retry_not_before: Option<i64>,
+    /// The execution observed when the adapter authorized replay of its input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_retry_execution: Option<String>,
+    /// The managed Firecracker Codex turn whose receipt can authorize closure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) controller_turn_id: Option<String>,
+    /// The controller's unique turn id, distinct from the Cairn message id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_controller_turn: Option<String>,
+    /// Per-turn failure proof from the controller. The environment may still live.
+    #[serde(
+        alias = "antigravityReceiptConfirmed",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) turn_failure_confirmed: Option<bool>,
     /// A classified turn.failed durably recorded for this exact managed attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_failure_attempt: Option<String>,
-    /// Controller-confirmed storage finalization failure for the same attempt.
+    /// A finalization failure or native cleanup response that stops replay for this attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finalization_failure_attempt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,6 +233,15 @@ pub struct HeldEnvironment {
     pub attempt: String,
     pub generation: String,
     pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RetainedCompletion {
+    pub message_id: String,
+    pub finished_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_summary: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -211,6 +325,39 @@ impl Settled {
 }
 
 impl RunCheckpoint {
+    pub(crate) fn manual_antigravity_resume_pending(&self, message_id: &str) -> bool {
+        self.antigravity_manual_resume
+            .as_ref()
+            .is_some_and(|resume| resume.message_id == message_id && resume.attempt_id.is_none())
+    }
+
+    pub(crate) fn bind_manual_antigravity_resume(
+        &mut self,
+        message_id: &str,
+        attempt: &str,
+    ) -> bool {
+        let Some(resume) = self.antigravity_manual_resume.as_mut() else {
+            return false;
+        };
+        if resume.message_id != message_id || resume.attempt_id.is_some() {
+            return false;
+        }
+        resume.attempt_id = Some(attempt.to_owned());
+        true
+    }
+
+    pub(crate) fn restore_rejected_manual_antigravity_resume(&mut self) {
+        if self.start_rejected == Some(true)
+            && let Some(progress) = self.progress.as_ref()
+            && progress.runner_id.as_deref() == self.runner_id()
+            && let Some(resume) = self.antigravity_manual_resume.as_mut()
+            && resume.attempt_id.as_deref() == Some(progress.execution_id.as_str())
+            && progress.turn_id.as_deref() == Some(resume.message_id.as_str())
+        {
+            resume.attempt_id = None;
+        }
+    }
+
     pub fn reserve_observation(&mut self, attempt: &str) -> bool {
         if self.runner_id() != Some(attempt)
             || self.terminal_code.is_some()
@@ -296,16 +443,84 @@ impl RunCheckpoint {
         Ok(Some(saved))
     }
 
+    /// A relay stopping independently of its manager uses only committed recovery
+    /// evidence for its exact turn. It never opens the database for writing.
+    pub(crate) fn pending_codex_close_on_disk(
+        directory: &std::path::Path,
+        run: &str,
+        attempt: &str,
+        turn: &str,
+    ) -> Result<bool> {
+        let connection = rusqlite::Connection::open_with_flags(
+            directory.join("manager.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        connection.busy_timeout(std::time::Duration::from_millis(250))?;
+        let db = Db(&connection);
+        let active = db
+            .run_state(run)?
+            .is_some_and(|state| state.status.is_active() && state.cancel_requested_at.is_none());
+        if !active {
+            return Ok(false);
+        }
+        Ok(Self::load_in(&db, run)?.is_some_and(|saved| {
+            saved.runner_id() == Some(attempt)
+                && saved.controller_turn_id.as_deref() == Some(turn)
+                && saved.needs_codex_close_recovery()
+        }))
+    }
+
     /// A display decision must not decode the retained workspace, tool sources,
     /// process identity and recovery state merely to inspect this flag.
-    pub(crate) fn fresh_session_in(db: &Db<'_>, run_id: &str) -> Result<bool> {
-        let value: Option<Option<bool>> =
-            db.0.prepare_cached(
-                "SELECT json_extract(state,'$.freshSession') FROM run_checkpoints WHERE run_id=?",
+    pub(crate) fn compaction_flags_in(db: &Db<'_>, run_id: &str) -> Result<(bool, bool)> {
+        let flags = db.0.prepare_cached(
+            "SELECT json_extract(state,'$.freshSession'), json_extract(state,'$.heldEnvironment.expiresAt') FROM run_checkpoints WHERE run_id=?",
+        )?.query_row([run_id], |row| {
+            let fresh: Option<bool> = row.get(0)?;
+            let deadline: Option<i64> = row.get(1)?;
+            Ok((fresh.unwrap_or(false), deadline.is_some_and(|deadline| now() >= deadline)))
+        }).optional()?;
+        Ok(flags.unwrap_or_default())
+    }
+
+    pub(crate) fn held_deadline_elapsed_in(db: &Db<'_>, run_id: &str, at: i64) -> Result<bool> {
+        let deadline: Option<Option<i64>> = db
+            .0
+            .prepare_cached(
+                "SELECT json_extract(state,'$.heldEnvironment.expiresAt') FROM run_checkpoints WHERE run_id=?",
             )?
             .query_row([run_id], |row| row.get(0))
             .optional()?;
-        Ok(value.flatten().unwrap_or(false))
+        Ok(deadline.flatten().is_some_and(|deadline| at >= deadline))
+    }
+
+    /// An expired live hold owns its wait until retirement, unless ordinary
+    /// closure already selected a cause before the controller request.
+    pub(crate) fn expired_hold_owns_wait_in(db: &Db<'_>, run_id: &str, at: i64) -> Result<bool> {
+        let owns_wait = db.0.prepare_cached(
+            "SELECT COALESCE(
+                json_extract(state,'$.heldEnvironment.expiresAt') <= ?2
+                AND json_extract(state,'$.heldEnvironment.attempt') = json_extract(state,'$.runnerId')
+                AND json_extract(state,'$.closingHeldGeneration') IS NOT json_extract(state,'$.heldEnvironment.generation'),
+                0
+            ) FROM run_checkpoints WHERE run_id=?1",
+        )?.query_row(rusqlite::params![run_id, at], |row| row.get::<_, bool>(0)).optional()?;
+        Ok(owns_wait.unwrap_or(false))
+    }
+
+    pub(crate) fn retained_input_deadline_in(db: &Db<'_>, run_id: &str) -> Result<Option<i64>> {
+        let deadline: Option<Option<i64>> = db
+            .0
+            .prepare_cached(
+                "SELECT COALESCE(
+                    CASE WHEN json_extract(state,'$.heldEnvironment.attempt') = json_extract(state,'$.runnerId')
+                         THEN json_extract(state,'$.heldEnvironment.expiresAt') END,
+                    json_extract(state,'$.retiredEnvironmentDeadline')
+                ) FROM run_checkpoints WHERE run_id=?",
+            )?
+            .query_row([run_id], |row| row.get(0))
+            .optional()?;
+        Ok(deadline.flatten())
     }
 
     pub async fn store(&self, store: &Store, run_id: &str) -> Result<()> {
@@ -327,6 +542,70 @@ impl RunCheckpoint {
         self.launched == Some(true)
     }
 
+    pub(super) fn antigravity_turn_never_started(&self, message: &str) -> bool {
+        // An absent checkpoint is not affirmative evidence of a rejected launch.
+        self.launched_turn
+            .as_deref()
+            .map_or(self.launched == Some(false), |turn| turn != message)
+    }
+
+    pub(super) fn authorize_antigravity_input(
+        &self,
+        plan: &mut Value,
+        has_saved_session: bool,
+    ) -> Result<()> {
+        let execution = &plan["execution"];
+        let message = execution["messageId"].as_str();
+        let manual_resume =
+            message.is_some_and(|message| self.manual_antigravity_resume_pending(message));
+        if manual_resume && !has_saved_session {
+            return Err(crate::error::Error::coded(
+                409,
+                crate::antigravity::SESSION_UNAVAILABLE_CODE,
+                "The saved Antigravity conversation is unavailable.",
+            ));
+        }
+
+        let input_never_started = (execution["recovery"] == true || manual_resume)
+            && message.is_some_and(|message| self.antigravity_turn_never_started(message));
+        if manual_resume {
+            plan["antigravityManualResume"] = true.into();
+        }
+        if input_never_started {
+            plan["antigravityInputNeverStarted"] = true.into();
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_launch(&mut self, turn: Option<String>) {
+        self.antigravity_probe_failed = None;
+        let probe_retry = self
+            .antigravity_probe_retry
+            .take()
+            .filter(|retry| !retry.started && Some(retry.message_id.as_str()) == turn.as_deref());
+        self.launched_turn_before = self.launched_turn.take();
+        if let Some(mut retry) = probe_retry {
+            // The last wrapper failed before the provider received this turn.
+            self.launched_turn_before = None;
+            retry.started = true;
+            self.antigravity_probe_retry = Some(retry);
+        }
+        self.launched = Some(true);
+        self.launched_turn = turn;
+    }
+
+    pub(super) fn retries_antigravity_without_session(&self, message: Option<&str>) -> bool {
+        self.antigravity_probe_retry
+            .as_ref()
+            .is_some_and(|retry| !retry.started && Some(retry.message_id.as_str()) == message)
+    }
+
+    pub(super) fn antigravity_start_unconfirmed(&self) -> bool {
+        self.antigravity_probe_retry
+            .as_ref()
+            .is_some_and(|retry| retry.started)
+    }
+
     pub fn completed(&self) -> bool {
         self.completed == Some(true)
     }
@@ -335,8 +614,111 @@ impl RunCheckpoint {
         self.provider_failed == Some(true)
     }
 
+    pub(crate) fn antigravity_replay_refused(&self, turn: Option<&str>) -> bool {
+        turn.is_some_and(|id| {
+            self.antigravity_fresh_input_for.as_deref() == Some(id)
+                || self.antigravity_paid_turn.as_deref() == Some(id)
+        })
+    }
+
+    pub(crate) fn antigravity_replay_refused_for(&self, run: &Value) -> bool {
+        self.antigravity_replay_refused(antigravity_execution_id(run))
+    }
+
+    pub(super) fn fence_unobserved_antigravity_stop(&mut self, turn: Option<&str>) -> bool {
+        let Some(turn) = turn else {
+            return false;
+        };
+        // A matching Resume cannot release the supervisor's start gate
+        // until its authorization is bound, even after progress is published.
+        if self.antigravity_controller_turn.is_none()
+            || self.launched_turn.as_deref() != Some(turn)
+            || self.start_rejected == Some(true)
+            || self.manual_antigravity_resume_pending(turn)
+            || self.completed()
+            || self.antigravity_fresh_input_for.as_deref() == Some(turn)
+            || self.progress.as_ref().is_some_and(|progress| {
+                self.antigravity_stop_observed_for.as_deref()
+                    == Some(progress.execution_id.as_str())
+            })
+        {
+            return false;
+        }
+        self.antigravity_fresh_input_for = Some(turn.into());
+        true
+    }
+
+    pub(super) fn reject_unstarted_antigravity_launch(
+        &mut self,
+        execution: &str,
+        previously_launched: bool,
+    ) -> bool {
+        if self
+            .progress
+            .as_ref()
+            .is_none_or(|progress| progress.execution_id != execution)
+        {
+            return false;
+        }
+        self.start_rejected = Some(true);
+        self.launched = Some(previously_launched);
+        self.launched_turn = self.launched_turn_before.take();
+        true
+    }
+
+    pub(super) fn restore_unstarted_antigravity_stop(
+        &mut self,
+        db: &Db<'_>,
+        run_id: &str,
+        execution: &str,
+        previously_launched: bool,
+    ) -> Result<()> {
+        let turn = self.launched_turn.clone();
+        if self.reject_unstarted_antigravity_launch(execution, previously_launched)
+            && turn.is_some()
+            && self.antigravity_paid_turn == turn
+        {
+            // The automatic attempt remains spent. Its exact no-send proof
+            // restores only the owner's ability to Resume a saved session.
+            self.antigravity_paid_turn = None;
+            if !self.antigravity_replay_refused(turn.as_deref())
+                && db
+                    .run_state(run_id)?
+                    .is_some_and(|run| run.session_id.is_some())
+            {
+                db.change_run(
+                    run_id,
+                    crate::runs::RunChanges {
+                        resume_available: Some(true),
+                        ..Default::default()
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn antigravity_replay_refused_in(db: &Db<'_>, run: &Value) -> Result<bool> {
+        let Some(turn) = run["chatExecution"]["messageId"].as_str() else {
+            return Ok(false);
+        };
+        let id = crate::validation::text(run, "id");
+        Ok(
+            Self::load_in(db, id)?
+                .is_some_and(|saved| saved.antigravity_replay_refused(Some(turn))),
+        )
+    }
+
     pub fn terminal_code(&self) -> Option<i32> {
         self.terminal_code.flatten()
+    }
+
+    /// A relay status can infer success only for a completed environment.
+    /// Preserve any authenticated whole-attempt result already observed.
+    pub(super) fn record_relay_exit(&mut self, code: Option<i32>, retained_turn: bool) {
+        if code == Some(0) && !retained_turn && self.terminal_code().is_none() {
+            self.terminal_code = Some(Some(0));
+        }
     }
 
     /// A healthy controller exit cannot prove that the provider finished its turn.
@@ -355,18 +737,165 @@ impl RunCheckpoint {
         (self.terminal_code() == Some(0)).then_some("Execution ended before the agent's completion was recorded. The response may be incomplete; automatic replay was stopped.")
     }
 
-    /// A classified provider ending is authoritative only for its own attempt
-    /// and a confirmed ordinary failure, never a controller/finalization fault.
+    /// A classified provider ending needs proof of failure from its own
+    /// execution. A Codex turn receipt also needs a healthy environment close.
     pub fn confirmed_provider_failure(&self) -> Option<&crate::run_retry::Cause> {
-        if !self.managed()
-            || self.completed()
-            || self.terminal_code() != Some(1)
-            || self.runner_id().is_none()
-            || self.runner_id() != self.provider_failure_attempt.as_deref()
+        let receipt_confirmed =
+            self.turn_failure_confirmed == Some(true) && self.retry_receipt_turn().is_some();
+        let managed_proof = if self.controller_turn_id.is_some() {
+            // Exit 1 from a managed helper can denote a cleanup error.
+            receipt_confirmed && self.terminal_code() == Some(0)
+        } else {
+            self.terminal_code() == Some(1) || receipt_confirmed
+        };
+        let managed_failure = self.managed()
+            && self.runner_id().is_some()
+            && self.runner_id() == self.provider_failure_attempt.as_deref()
+            && managed_proof;
+        let local_failure = !self.isolated()
+            && self.runner_id().is_none()
+            && self.matches_antigravity_retry_execution();
+        (!self.completed() && (managed_failure || local_failure))
+            .then(|| self.retry_cause.as_ref().and_then(Option::as_ref))
+            .flatten()
+    }
+
+    fn matches_antigravity_retry_execution(&self) -> bool {
+        self.provider_failed()
+            && self.output_interrupted != Some(true)
+            && self.progress.as_ref().is_some_and(|progress| {
+                self.antigravity_retry_execution.as_deref() == Some(progress.execution_id.as_str())
+            })
+    }
+
+    fn retry_receipt_turn(&self) -> Option<&str> {
+        if !self.provider_failed() || self.output_interrupted == Some(true) {
+            return None;
+        }
+        self.controller_turn_id.as_deref().or_else(|| {
+            self.antigravity_controller_turn
+                .as_deref()
+                .filter(|_| self.matches_antigravity_retry_execution())
+        })
+    }
+
+    pub(super) fn provider_receipt_to_observe(&self) -> Option<&str> {
+        self.retry_receipt_attempt()?;
+        if self.turn_failure_confirmed == Some(true)
+            || (self.controller_turn_id.is_some() && self.terminal_code().is_some())
+            || self.confirmed_provider_failure().is_some()
         {
             return None;
         }
-        self.retry_cause.as_ref().and_then(Option::as_ref)
+        self.retry_receipt_turn()
+    }
+
+    pub(super) fn record_provider_retry_receipt(
+        &mut self,
+        receipt: &crate::background_jobs::controller::TurnReceipt,
+    ) -> bool {
+        if receipt.code != 1
+            || self.runner_id() != Some(receipt.attempt_id.as_str())
+            || self.provider_receipt_to_observe() != Some(receipt.turn_id.as_str())
+        {
+            return false;
+        }
+        self.turn_failure_confirmed = Some(true);
+        true
+    }
+
+    fn retry_receipt_attempt(&self) -> Option<&str> {
+        let attempt = self.runner_id()?;
+        (self.managed()
+            && !self.completed()
+            && self.settled().is_none()
+            && self.turn_pending != Some(true)
+            && self.provider_failure_attempt.as_deref() == Some(attempt)
+            && self.retry_cause.as_ref().and_then(Option::as_ref).is_some())
+        .then_some(attempt)
+    }
+
+    pub(super) fn codex_failure_close_attempt(&self) -> Option<&str> {
+        let attempt = self.retry_receipt_attempt()?;
+        (self.controller_turn_id.is_some()
+            && self.turn_failure_confirmed == Some(true)
+            && self.terminal_code().is_none()
+            && self.retry_receipt_turn().is_some())
+        .then_some(attempt)
+    }
+
+    pub(super) fn needs_codex_close_recovery(&self) -> bool {
+        self.controller_turn_id.is_some()
+            && self
+                .prepared()
+                .is_some_and(|plan| plan["backend"] == "firecracker")
+            && (self.codex_failure_close_attempt().is_some()
+                || self.provider_receipt_to_observe().is_some())
+    }
+
+    pub(super) fn recovery_deadline_at(&self, at: i64) -> Option<i64> {
+        self.recovery_deadline_ms.or_else(|| {
+            self.remaining_ms
+                .flatten()
+                .map(|remaining| at.saturating_add(remaining))
+        })
+    }
+
+    pub(super) fn record_manager_startup_failure(
+        &mut self,
+        error: &crate::error::Error,
+        cause: Option<crate::run_retry::Cause>,
+    ) {
+        if self.controller_turn_id.take().is_some() {
+            self.provider_failure_attempt = None;
+            self.turn_failure_confirmed = None;
+        }
+        self.completed = Some(false);
+        self.provider_failed = Some(true);
+        self.terminal_code = Some(None);
+        self.last_error = Some(Some(error.message.clone()));
+        self.retry_cause = Some(cause);
+    }
+
+    pub(super) fn native_cleanup_failure(&self) -> bool {
+        self.prepared()
+            .is_some_and(|plan| plan["backend"] == "native")
+            && self.runner_id().is_some()
+            && self.runner_id() == self.finalization_failure_attempt.as_deref()
+            && self.last_error().starts_with("Native cleanup: ")
+    }
+
+    pub(crate) fn pending_native_cleanup(&self) -> Option<&crate::recovery::PendingNativeCleanup> {
+        let pending = self.pending_native_cleanup.as_ref()?;
+        (self.runner_id() == Some(pending.attempt.as_str())).then_some(pending)
+    }
+
+    pub(super) fn native_flush_confirmed(&self) -> bool {
+        self.runner_id()
+            .is_some_and(|attempt| self.native_flushed_attempt.as_deref() == Some(attempt))
+    }
+
+    /// Project the closing attempt without loading its workspace plan or provider progress.
+    pub(crate) fn finishing_native_turn_in(
+        db: &Db<'_>,
+        run_id: &str,
+        completing_chat: bool,
+    ) -> Result<bool> {
+        let finishing =
+            db.0.prepare_cached(
+                "SELECT COALESCE(json_extract(state,'$.pendingNativeCleanup.attempt') =
+                             json_extract(state,'$.runnerId'), 0)
+                 OR (?2 AND json_extract(state,'$.heldEnvironment') IS NULL
+                        AND json_extract(state,'$.prepared.backend')='native'
+                        AND json_extract(state,'$.settled.status')='succeeded')
+             FROM run_checkpoints WHERE run_id=?1",
+            )?
+            .query_row(params![run_id, completing_chat], |row| {
+                row.get::<_, Option<bool>>(0)
+            })
+            .optional()?
+            .flatten();
+        Ok(finishing.unwrap_or_default())
     }
 
     pub fn finalization_error(&self) -> Option<&str> {
@@ -393,6 +922,115 @@ impl RunCheckpoint {
         })
     }
 
+    pub fn terminal_observation_pending(&self) -> bool {
+        self.managed() && (self.terminal_code.is_none() || self.cleanup_observation_pending())
+    }
+
+    fn cleanup_observation(&self) -> Option<&ControllerObservation> {
+        // Ordinary terminal reads reserve at least one request. Zero records
+        // the later cleanup observation, using the same checkpoint format.
+        self.controller_observation.as_ref().filter(|observation| {
+            self.native_cleanup_failure()
+                && self.runner_id() == Some(observation.attempt.as_str())
+                && observation.requests == 0
+        })
+    }
+
+    pub fn cleanup_observation_pending(&self) -> bool {
+        self.cleanup_observation()
+            .is_some_and(|observation| observation.in_flight)
+    }
+
+    pub fn reset_finalization_observation(&mut self) {
+        if self.cleanup_observation().is_some() {
+            self.controller_observation = None;
+        }
+        self.finalization_failure_attempt = None;
+        self.pending_native_cleanup = None;
+        self.native_flushed_attempt = None;
+    }
+
+    pub fn acknowledge_finalization_observation(&mut self) {
+        if let Some(attempt) = &self.finalization_failure_attempt {
+            self.acknowledged_finalization_failure_attempt = Some(attempt.clone());
+        }
+        let prior_cleanup = self.pending_native_cleanup.take().filter(|pending| {
+            pending.awaiting_retirement()
+                || pending.state == crate::recovery::DeferredCleanupState::Retired
+        });
+        self.reset_finalization_observation();
+        self.pending_native_cleanup = prior_cleanup;
+    }
+
+    pub(crate) fn awaiting_native_retirement_in(db: &Db<'_>, run_id: &str) -> Result<bool> {
+        Ok(db.0.prepare_cached(
+            "SELECT 1 FROM run_checkpoints WHERE run_id=?
+              AND json_extract(state,'$.pendingNativeCleanup.attempt')=json_extract(state,'$.runnerId')
+              AND json_extract(state,'$.pendingNativeCleanup.state')='awaitingRetirement'",
+        )?.exists([run_id])?)
+    }
+
+    /// Publish the cleanup failure once the optional proof has settled.
+    /// Explicit Resume clears the attempt marker before fencing.
+    pub fn publish_cleanup_observation(
+        &mut self,
+        db: &Db<'_>,
+        id: &str,
+        attempt: &str,
+        result: Option<crate::runner::ControllerResult>,
+    ) -> Result<()> {
+        if self.runner_id() != Some(attempt)
+            || !self.cleanup_observation_pending()
+            || self.settled().is_some()
+        {
+            return Ok(());
+        }
+        if db
+            .run_state(id)?
+            .is_none_or(|run| run.cancel_requested_at.is_some())
+        {
+            return Ok(());
+        }
+        let retired = result.is_some();
+        if let Some(result) = result {
+            self.record_controller_result(db, id, attempt, Some(result))?;
+        }
+        if let Some(message) = self.finalization_error() {
+            db.event(id, &cairn_contracts::EventKind::Error, message, None)?;
+        }
+        self.controller_observation = retired.then(|| ControllerObservation {
+            attempt: attempt.to_owned(),
+            requests: 0,
+            in_flight: false,
+        });
+        Ok(())
+    }
+
+    pub fn record_controller_observation(
+        &mut self,
+        db: &Db<'_>,
+        id: &str,
+        attempt: &str,
+        result: Option<crate::runner::ControllerResult>,
+    ) -> Result<()> {
+        let pending_cleanup = self.finalization_failure_attempt.as_deref() != Some(attempt)
+            && self
+                .prepared()
+                .is_some_and(|plan| plan["backend"] == "native")
+            && result.as_ref().is_some_and(|result| {
+                result.finalization_failed && result.native_cleanup.is_some()
+            });
+        self.record_controller_result_with_reporting(db, id, attempt, result, !pending_cleanup)?;
+        if pending_cleanup {
+            self.controller_observation = Some(ControllerObservation {
+                attempt: attempt.to_owned(),
+                requests: 0,
+                in_flight: true,
+            });
+        }
+        Ok(())
+    }
+
     /// Commit the controller's typed finalization evidence with its status.
     pub fn record_controller_result(
         &mut self,
@@ -400,6 +1038,17 @@ impl RunCheckpoint {
         id: &str,
         attempt: &str,
         result: Option<crate::runner::ControllerResult>,
+    ) -> Result<()> {
+        self.record_controller_result_with_reporting(db, id, attempt, result, true)
+    }
+
+    fn record_controller_result_with_reporting(
+        &mut self,
+        db: &Db<'_>,
+        id: &str,
+        attempt: &str,
+        result: Option<crate::runner::ControllerResult>,
+        report_failure: bool,
     ) -> Result<()> {
         if self.runner_id() != Some(attempt) {
             return Err(crate::error::Error::conflict(
@@ -424,29 +1073,31 @@ impl RunCheckpoint {
                     .and_then(|result| result.native_cleanup.as_ref())
             })
             .flatten();
+        let retired = self
+            .cleanup_observation()
+            .is_some_and(|observation| !observation.in_flight);
         if let Some(message) = native_cleanup
             && self.finalization_failure_attempt.as_deref() == Some(attempt)
+            && !retired
         {
             self.last_error = Some(Some(format!("Native cleanup: {message}")));
         }
-        if result
-            .as_ref()
-            .is_some_and(|result| result.finalization_failed)
+        // Native cleanup evidence still stops automatic replay after the
+        // disk retires. Retirement cannot recover the workload's exit status.
+        if (native_cleanup.is_some()
+            || result
+                .as_ref()
+                .is_some_and(|result| result.finalization_failed))
             && self.finalization_failure_attempt.as_deref() != Some(attempt)
         {
             self.finalization_failure_attempt = Some(attempt.to_owned());
-            let native = self
-                .prepared()
-                .is_some_and(|prepared| prepared["backend"] == "native");
-            let native_cleanup_failure = result
-                .as_ref()
-                .filter(|_| native)
-                .and_then(|result| result.native_cleanup.clone());
-            if let Some(message) = native_cleanup_failure {
+            if let Some(message) = native_cleanup {
                 self.last_error = Some(Some(format!("Native cleanup: {message}")));
             }
-            let message = self.finalization_error().unwrap();
-            db.event(id, &cairn_contracts::EventKind::Error, message, None)?;
+            if report_failure {
+                let message = self.finalization_error().unwrap();
+                db.event(id, &cairn_contracts::EventKind::Error, message, None)?;
+            }
         }
         if let Some(result) = result
             && result.code == crate::runner::CONTROLLER_FAILED
@@ -490,6 +1141,32 @@ impl RunCheckpoint {
         self.prepared.as_ref()?.as_ref().filter(|p| p.is_object())
     }
 
+    pub(crate) fn prepared_before_placement(&self) -> bool {
+        self.prepared()
+            .is_some_and(|plan| plan[PREPARED_BEFORE_PLACEMENT] == true)
+    }
+
+    pub(crate) fn before_first_attempt(
+        &self,
+        db: &Db<'_>,
+        run: &crate::runs::RunRecord,
+    ) -> Result<bool> {
+        if self.runner_id().is_some()
+            || self.node_id.as_ref().and_then(Option::as_ref).is_some()
+            || self.process().is_some()
+            || self.launched()
+            || run.placement.node_id.is_some()
+            || run.state.session_id.is_some()
+        {
+            return Ok(false);
+        }
+        let environment_since = run.boundary["environmentExpiredAt"].as_i64().unwrap_or(0);
+        Ok(!db.run_attempts(&run.state.id)?.iter().any(|attempt| {
+            crate::nodes::is_active_attempt(attempt)
+                || attempt.disk_materialized && attempt.created_at >= environment_since
+        }))
+    }
+
     pub fn isolated(&self) -> bool {
         self.prepared().is_some_and(|p| p["isolated"] == true)
     }
@@ -505,6 +1182,22 @@ impl RunCheckpoint {
 
     pub fn process(&self) -> Option<&ProcessIdentity> {
         self.process.as_ref()?.as_ref()
+    }
+
+    pub(super) fn confirmed_retained_completion(
+        &self,
+        attempt: &str,
+        message: Option<&str>,
+    ) -> Option<&RetainedCompletion> {
+        self.retained_completion.as_ref().filter(|receipt| {
+            message == Some(receipt.message_id.as_str())
+                && self.runner_id() == Some(attempt)
+                && self.completed()
+                && self.process().is_none()
+                && self.output_error().is_none()
+                && !self.provider_failed()
+                && self.finalization_failure_attempt.as_deref() != Some(attempt)
+        })
     }
 
     pub fn last_error(&self) -> &str {
@@ -526,6 +1219,10 @@ impl RunCheckpoint {
     /// it to be reused until an explicit capacity rejection proves no start.
     pub fn bind_paid_admission(&mut self, runner: &str, state: &cairn_contracts::RunState) {
         if self.runner_id() != Some(runner) {
+            if self.native_preparation_refused_at.take().is_some() {
+                self.start_rejected = None;
+            }
+            self.acknowledged_finalization_failure_attempt = None;
             let controller =
                 self.controller_recoveries() > 0 && self.has_controller_recovery_reservation();
             let provider_paid = self.turn_pending != Some(true)
@@ -557,8 +1254,12 @@ impl RunCheckpoint {
             self.held_environment = None;
         }
         self.runner_id = Some(Some(runner.to_owned()));
+        self.retained_completion = None;
+        self.retired_environment_deadline = None;
+        self.closing_held_generation = None;
         self.provider_failure_attempt = None;
-        self.finalization_failure_attempt = None;
+        self.provider_retry_not_before = None;
+        self.reset_finalization_observation();
         self.controller_recovery_reservation = None;
         self.move_recovery_reservation = None;
         self.provider_retry_reservation = None;
@@ -596,6 +1297,12 @@ impl RunCheckpoint {
 pub struct EventChanges {
     pub run: Option<crate::runs::RunChanges>,
     pub failure: Option<(String, Option<crate::run_retry::Cause>, bool)>,
+    pub antigravity_quota_refusal: bool,
+    /// An eligible Antigravity failure, with its optional provider delay.
+    pub antigravity_retry: Option<Option<i64>>,
+    pub antigravity_requires_fresh_input: bool,
+    pub antigravity_paid_outcome: bool,
+    pub antigravity_probe_failed: bool,
     pub completed: bool,
     pub progress_complete: bool,
     pub last_message: Option<String>,
@@ -708,7 +1415,7 @@ impl Checkpoint {
             ));
         }
         *state = saved;
-        result
+        result.map(|_| ())
     }
 
     pub fn try_snapshot(&self) -> Option<RunCheckpoint> {
@@ -826,6 +1533,13 @@ impl Checkpoint {
         let failure = changes.failure.filter(|(_, _, provider)| {
             state.last_error().is_empty() || (*provider && !state.provider_failed())
         });
+        let refusal_id = payload["error"]["refusalId"]
+            .as_str()
+            .filter(|id| crate::validation::uuid(id).is_ok())
+            .map(str::to_owned);
+        let antigravity_quota_refusal = changes.antigravity_quota_refusal
+            && failure.as_ref().is_some_and(|(_, _, provider)| *provider)
+            && (refusal_id.is_none() || refusal_id != state.antigravity_account_refusal);
         let mut progress = state.progress.clone();
         let progress_changed = progress.as_mut().is_some_and(|progress| {
             if !changes.progress_complete {
@@ -849,16 +1563,46 @@ impl Checkpoint {
             progress.persisted_at = now();
         }
         let persist = changes.completed || failure.is_some();
+        let paid_turn = state.antigravity_paid_turn.is_some()
+            && state.antigravity_paid_turn == state.launched_turn;
+        let paid_failure = paid_turn
+            && changes.antigravity_paid_outcome
+            && failure.as_ref().is_some_and(|(_, _, provider)| *provider);
+        let paid_outcome = paid_turn && (changes.completed || paid_failure);
+        let paid_failure_can_resume = paid_failure
+            && !changes.antigravity_requires_fresh_input
+            && state.antigravity_fresh_input_for != state.launched_turn;
         let mut last_message = changes.last_message;
         let mut saved = persist.then(|| state.clone());
         if let Some(saved) = &mut saved {
             saved.progress = progress.clone();
+            if paid_outcome {
+                saved.antigravity_paid_turn = None;
+            }
             if let Some((message, cause, provider_failure)) = failure {
+                if antigravity_quota_refusal {
+                    saved.antigravity_account_refusal = refusal_id;
+                }
                 if provider_failure && cause.is_some() {
                     saved.provider_failure_attempt = saved.runner_id().map(str::to_owned);
                 }
                 saved.last_error = Some(Some(message));
+                saved.provider_retry_not_before = changes
+                    .antigravity_retry
+                    .flatten()
+                    .filter(|delay| *delay > 0)
+                    .and_then(|delay| now().checked_add(delay));
+                saved.antigravity_retry_execution = changes.antigravity_retry.and_then(|_| {
+                    saved
+                        .progress
+                        .as_ref()
+                        .map(|progress| progress.execution_id.clone())
+                });
                 saved.retry_cause = Some(cause);
+                if changes.antigravity_requires_fresh_input {
+                    saved.antigravity_fresh_input_for = saved.launched_turn.clone();
+                }
+                saved.antigravity_probe_failed = changes.antigravity_probe_failed.then_some(true);
                 if provider_failure {
                     saved.provider_failed = Some(true);
                     saved.completed = Some(false);
@@ -902,15 +1646,27 @@ impl Checkpoint {
                     saved.remaining_ms =
                         Some(deadline.map(|deadline| deadline.saturating_sub(now()).max(0)));
                 }
-                if let Some(changes) = changes.run
+                if let Some(mut changes) = changes.run
                     && !crate::environment_expiration::pending(db, &id)?
                 {
+                    if paid_turn && !paid_outcome && changes.resume_available == Some(true) {
+                        changes.resume_available = Some(false);
+                    } else if paid_failure_can_resume
+                        && db
+                            .run_state(&id)?
+                            .is_some_and(|run| run.session_id.is_some())
+                    {
+                        changes.resume_available = Some(true);
+                    }
                     // Late engine events still belong to the history, but cannot
                     // reattach a session to the environment already detached.
                     db.change_run(&id, changes)?;
                 }
                 if let Some(saved) = &saved {
                     saved.store_in(db, &id)?;
+                }
+                if antigravity_quota_refusal {
+                    db.record_antigravity_exhaustion(&id)?;
                 }
                 db.event(&id, &kind, &text, Some(&payload))?;
                 Ok(saved)
@@ -1053,6 +1809,21 @@ mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
     use serde_json::json;
+
+    #[test]
+    fn antigravity_no_start_requires_manager_evidence_for_the_current_input() {
+        let mut checkpoint = RunCheckpoint::default();
+        assert!(!checkpoint.antigravity_turn_never_started("input"));
+        checkpoint.record_launch(Some("prior".into()));
+        assert!(checkpoint.antigravity_turn_never_started("input"));
+        assert!(!checkpoint.antigravity_turn_never_started("prior"));
+        checkpoint.record_launch(Some("input".into()));
+        assert!(!checkpoint.antigravity_turn_never_started("input"));
+
+        checkpoint.launched = Some(false);
+        checkpoint.launched_turn = checkpoint.launched_turn_before.take();
+        assert!(checkpoint.antigravity_turn_never_started("input"));
+    }
 
     #[test]
     fn round_trips_named_checkpoint_fields_and_preserves_null_versus_absent() {
@@ -1536,5 +2307,84 @@ mod tests {
         checkpoint.account_pause("attempt", 30_000);
         assert_eq!(checkpoint.deadline(), None);
         assert!(!checkpoint.expired());
+    }
+
+    #[test]
+    fn manual_antigravity_resume_can_prove_input_unsent_before_recovery_is_recorded() {
+        let mut saved = RunCheckpoint {
+            launched: Some(true),
+            launched_turn: Some("previous".into()),
+            antigravity_manual_resume: Some(AntigravityManualResume {
+                message_id: "message".into(),
+                attempt_id: None,
+            }),
+            ..Default::default()
+        };
+        let plan = |message| serde_json::json!({ "execution": { "messageId": message, "recovery": false } });
+
+        let mut manual = plan("message");
+        saved
+            .authorize_antigravity_input(&mut manual, true)
+            .unwrap();
+        assert_eq!(manual["antigravityManualResume"], true);
+        assert_eq!(manual["antigravityInputNeverStarted"], true);
+        let error = saved
+            .authorize_antigravity_input(&mut plan("message"), false)
+            .unwrap_err();
+        assert_eq!(
+            error.code.as_deref(),
+            Some(crate::antigravity::SESSION_UNAVAILABLE_CODE)
+        );
+
+        let mut other = plan("other");
+        saved.authorize_antigravity_input(&mut other, true).unwrap();
+        assert!(other["antigravityManualResume"].is_null());
+        assert!(other["antigravityInputNeverStarted"].is_null());
+
+        saved.launched_turn = Some("message".into());
+        let mut started = plan("message");
+        saved
+            .authorize_antigravity_input(&mut started, true)
+            .unwrap();
+        assert_eq!(started["antigravityManualResume"], true);
+        assert!(started["antigravityInputNeverStarted"].is_null());
+    }
+
+    #[test]
+    fn manual_antigravity_resume_requires_a_matching_no_start_proof_to_rearm() {
+        let progress = |attempt: &str| {
+            super::super::progress::Progress::launched(
+                attempt.into(),
+                Some("runner".into()),
+                None,
+                Some("message".into()),
+                0,
+            )
+        };
+        let mut saved = RunCheckpoint {
+            antigravity_manual_resume: Some(AntigravityManualResume {
+                message_id: "message".into(),
+                attempt_id: None,
+            }),
+            runner_id: Some(Some("runner".into())),
+            ..Default::default()
+        };
+        assert!(saved.manual_antigravity_resume_pending("message"));
+        assert!(!saved.bind_manual_antigravity_resume("another-message", "attempt"));
+        assert!(saved.bind_manual_antigravity_resume("message", "attempt"));
+        assert!(!saved.bind_manual_antigravity_resume("message", "another-attempt"));
+
+        saved.progress = Some(progress("attempt"));
+        saved.restore_rejected_manual_antigravity_resume();
+        assert!(!saved.manual_antigravity_resume_pending("message"));
+
+        saved.start_rejected = Some(true);
+        saved.progress = Some(progress("another-attempt"));
+        saved.restore_rejected_manual_antigravity_resume();
+        assert!(!saved.manual_antigravity_resume_pending("message"));
+
+        saved.progress = Some(progress("attempt"));
+        saved.restore_rejected_manual_antigravity_resume();
+        assert!(saved.manual_antigravity_resume_pending("message"));
     }
 }

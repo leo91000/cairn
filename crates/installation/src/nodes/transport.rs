@@ -8,7 +8,7 @@ use crate::{
 use axum::{
     body::{Body, Bytes},
     extract::{Request, State},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Serialize;
@@ -23,8 +23,20 @@ use tokio::sync::{Notify, mpsc, oneshot};
 const FRAME_BYTES: usize = 65536;
 const MAX_CALLS_PER_NODE: usize = 64;
 const MAX_REQUEST_BYTES: usize = 2_000_000;
+const NODE_TRANSPORT_UNAVAILABLE: &str = "node_transport_unavailable";
+pub(crate) const NODE_TRANSPORT_UNAVAILABLE_HEADER: &str = "x-cairn-node-transport-unavailable";
+pub(crate) const RELAY_CONTROLLER_UNAVAILABLE: &[u8] = b"VM controller unavailable";
 
-type Head = (u16, Option<u64>, String);
+fn transport_unavailable(message: &str) -> Error {
+    Error::coded(503, NODE_TRANSPORT_UNAVAILABLE, message)
+}
+
+struct Head {
+    status: u16,
+    length: Option<u64>,
+    content_type: String,
+    transport_unavailable: bool,
+}
 
 /// An execution request as a node polls it.
 #[derive(Serialize)]
@@ -103,7 +115,7 @@ impl Transport {
         {
             let mut state = self.state.lock().unwrap();
             if state.calls.values().filter(|c| c.node == node).count() >= MAX_CALLS_PER_NODE {
-                return Err(Error::unavailable("Node transport is busy."));
+                return Err(transport_unavailable("Node transport is busy."));
             }
             let call = Call {
                 node: node.into(),
@@ -129,17 +141,16 @@ impl Transport {
             id,
         };
         self.changed.notify_waiters();
-        let (status, length, kind) =
-            tokio::time::timeout(head_timeout(method, path, native), head_rx)
-                .await
-                .map_err(|_| {
-                    if native && super::is_project_import_request(method, path) {
-                        Error::gateway_timeout("Project import node response timed out.")
-                    } else {
-                        Error::unavailable("Node did not acknowledge execution.")
-                    }
-                })?
-                .map_err(|_| Error::unavailable("Node disconnected."))?;
+        let head = tokio::time::timeout(head_timeout(method, path, native), head_rx)
+            .await
+            .map_err(|_| {
+                if native && super::is_project_import_request(method, path) {
+                    Error::gateway_timeout("Project import node response timed out.")
+                } else {
+                    transport_unavailable("Node did not acknowledge execution.")
+                }
+            })?
+            .map_err(|_| transport_unavailable("Node disconnected."))?;
         let stream = futures_util::stream::try_unfold(
             (body_rx, pending, false),
             |(mut rx, guard, done)| async move {
@@ -161,16 +172,19 @@ impl Transport {
                 }
             },
         );
-        let mut response = Response::builder().status(status);
-        if let Some(length) = length {
+        let mut response = Response::builder().status(head.status);
+        if let Some(length) = head.length {
             response = response.header("content-length", length);
             if method == "POST" && path.starts_with("/runs/") && path.ends_with("/artifact") {
                 // Proxies may remove HTTP framing; preserve the runner's snapshot length.
                 response = response.header(crate::artifacts::EXPORT_SIZE_HEADER, length);
             }
         }
-        if !kind.is_empty() {
-            response = response.header("content-type", kind);
+        if !head.content_type.is_empty() {
+            response = response.header("content-type", head.content_type);
+        }
+        if head.transport_unavailable {
+            response = response.header(NODE_TRANSPORT_UNAVAILABLE_HEADER, "1");
         }
         response
             .body(Body::from_stream(stream))
@@ -232,7 +246,7 @@ impl Transport {
             return Ok(ack(sequence));
         }
         if call.head.is_some() {
-            let head = parse_head(&value)?;
+            let head = parse_head(&value, &bytes)?;
             if let Some(reader) = call.head.take() {
                 // A reader that already gave up needs no head.
                 let _ = reader.send(head);
@@ -253,16 +267,25 @@ impl Transport {
     }
 }
 
-fn parse_head(value: &Value) -> Result<Head> {
+fn parse_head(value: &Value, bytes: &[u8]) -> Result<Head> {
     let status = value["status"]
         .as_u64()
         .filter(|v| (200..=599).contains(v))
         .ok_or_else(|| Error::bad("Invalid response status."))? as u16;
-    let kind = text(value, "contentType").to_owned();
-    if kind.len() > 128 || kind.contains(['\r', '\n']) {
+    let content_type = text(value, "contentType").to_owned();
+    if content_type.len() > 128 || content_type.contains(['\r', '\n']) {
         return Err(Error::bad("Invalid content type."));
     }
-    Ok((status, value["length"].as_u64(), kind))
+    // The node relay synthesizes a single terminal frame on controller I/O
+    // failure. A real HTTP controller response sends a separate status frame.
+    let transport_unavailable =
+        status == 503 && value["done"] == true && bytes == RELAY_CONTROLLER_UNAVAILABLE;
+    Ok(Head {
+        status,
+        length: value["length"].as_u64(),
+        content_type,
+        transport_unavailable,
+    })
 }
 
 fn ack(sequence: u64) -> Value {
@@ -298,6 +321,9 @@ fn head_timeout(method: &str, path: &str, native: bool) -> Duration {
     if native && crate::nodes::is_project_import_request(method, path) {
         return crate::nodes::PROJECT_OPEN_HEAD_TIMEOUT;
     }
+    if native && super::is_disk_delete_request(method, path) {
+        return super::NATIVE_DISK_DELETE_HEAD_TIMEOUT;
+    }
     let seconds = if method == "POST" && matches!(path, "/exclusive/acquire" | "/exclusive/release")
     {
         150
@@ -309,7 +335,7 @@ fn head_timeout(method: &str, path: &str, native: bool) -> Duration {
     {
         300
     } else {
-        30
+        return crate::nodes::EXECUTION_RELAY_HEAD_TIMEOUT;
     };
     Duration::from_secs(seconds)
 }
@@ -358,7 +384,8 @@ pub async fn proxy(State(app): State<App>, request: Request) -> Result<Response>
     let body = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES)
         .await
         .map_err(|_| Error::bad("Execution request too large."))?;
-    s.node_transport
+    let result = s
+        .node_transport
         .request_for_backend(
             &node,
             &method,
@@ -366,7 +393,18 @@ pub async fn proxy(State(app): State<App>, request: Request) -> Result<Response>
             body.to_vec(),
             crate::native::policy::node_native(&record),
         )
-        .await
+        .await;
+    match result {
+        Err(error) if error.code.as_deref() == Some(NODE_TRANSPORT_UNAVAILABLE) => {
+            let mut response = error.into_response();
+            response.headers_mut().insert(
+                NODE_TRANSPORT_UNAVAILABLE_HEADER,
+                axum::http::HeaderValue::from_static("1"),
+            );
+            Ok(response)
+        }
+        result => result,
+    }
 }
 
 /// All manager callers, including artifact and project operations, use the same destination.
@@ -389,6 +427,47 @@ pub(crate) fn url_for_node(s: &Service, node: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn relay_unavailability_is_distinguished_from_controller_503_at_response_headers() {
+        for relay_failure in [false, true] {
+            let hub = Arc::new(Transport::default());
+            let node = crate::config::id();
+            let (request_hub, request_node) = (hub.clone(), node.clone());
+            let response = tokio::spawn(async move {
+                request_hub
+                    .request(
+                        &request_node,
+                        "POST",
+                        "/runs/attempt/environment",
+                        Vec::new(),
+                    )
+                    .await
+                    .unwrap()
+            });
+            let command = hub.poll(&node).await.unwrap();
+            let mut first_frame = json!({"id":command["id"],"sequence":0,"status":503});
+            if relay_failure {
+                first_frame["done"] = true.into();
+                first_frame["data"] = STANDARD.encode(RELAY_CONTROLLER_UNAVAILABLE).into();
+            } else {
+                first_frame["contentType"] = "application/json".into();
+            }
+            hub.reply(&node, first_frame).await.unwrap();
+
+            let response = response.await.unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .contains_key(NODE_TRANSPORT_UNAVAILABLE_HEADER),
+                relay_failure
+            );
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn native_project_import_head_waits_for_the_route_budget_only() {
@@ -446,6 +525,43 @@ mod tests {
         tokio::time::advance(Duration::from_secs(31)).await;
         tokio::task::yield_now().await;
         assert_eq!(request.await.unwrap().unwrap_err().status, 503);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn native_disk_deletion_can_acknowledge_after_the_default_head_deadline() {
+        let hub = Arc::new(Transport::default());
+        let node = crate::config::id();
+        let path = format!("/disks/{}/delete", crate::config::id());
+        assert_eq!(head_timeout("POST", &path, false), Duration::from_secs(30));
+        let (request_hub, request_node) = (hub.clone(), node.clone());
+        let pending = tokio::spawn(async move {
+            request_hub
+                .request_for_backend(&request_node, "POST", &path, vec![], true)
+                .await
+        });
+        let command = hub.poll(&node).await.unwrap();
+        tokio::time::advance(Duration::from_secs(50)).await;
+        tokio::task::yield_now().await;
+        assert!(!pending.is_finished());
+        let receipt = br#"{"deleted":true}"#;
+        hub.reply(
+            &node,
+            json!({
+                "id": command["id"],
+                "sequence": 0,
+                "status": 200,
+                "length": receipt.len(),
+                "data": STANDARD.encode(receipt),
+                "done": true,
+            }),
+        )
+        .await
+        .unwrap();
+        let response = pending.await.unwrap().unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), receipt);
     }
 
     #[tokio::test(start_paused = true)]

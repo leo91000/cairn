@@ -102,6 +102,7 @@ pub struct Response {
     pub status: u16,
     pub headers: reqwest::header::HeaderMap,
     pub bytes: Vec<u8>,
+    pub private_network: bool,
 }
 
 impl Response {
@@ -118,6 +119,16 @@ pub async fn fetch(
     body: Option<Vec<u8>>,
     allow_private: bool,
 ) -> Result<Response> {
+    fetch_with_response_limit(url, method, headers, body, allow_private, None, |_, _| None).await
+}
+
+struct Endpoint {
+    url: url::Url,
+    hostname: String,
+    addresses: Vec<SocketAddr>,
+}
+
+async fn endpoint(url: &str) -> Result<Endpoint> {
     let url = url::Url::parse(url).map_err(|_| Error::bad("Unsupported MCP endpoint."))?;
     if !["https", "http"].contains(&url.scheme())
         || !url.username().is_empty()
@@ -131,26 +142,76 @@ pub async fn fetch(
         .ok_or_else(|| Error::bad("Unsupported MCP endpoint."))?
         .trim_matches(['[', ']'])
         .to_owned();
+    let port = url.port_or_known_default().unwrap();
+    let addresses = if let Ok(ip) = hostname.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((hostname.as_str(), port))
+            .await
+            .map_err(|_| Error::bad_gateway("Unable to resolve MCP endpoint."))?
+            .collect::<Vec<_>>()
+    };
+    Ok(Endpoint {
+        url,
+        hostname,
+        addresses,
+    })
+}
+
+fn needs_private_network(url: &url::Url, addresses: &[SocketAddr]) -> bool {
+    url.scheme() != "https" || addresses.iter().any(|a| private(a.ip()))
+}
+
+pub(crate) const PRIVATE_NETWORK_DISABLED: &str =
+    "Private network access is disabled for this connection.";
+
+const PRIVATE_NETWORK_CODE: &str = "mcp-private-network-disabled";
+
+pub(crate) fn private_network_disabled() -> Error {
+    Error::coded(400, PRIVATE_NETWORK_CODE, PRIVATE_NETWORK_DISABLED)
+}
+
+pub(crate) fn requires_private_network(error: &Error) -> bool {
+    error.code.as_deref() == Some(PRIVATE_NETWORK_CODE)
+}
+
+/// Whether connecting to `url` requires private network access: plain HTTP,
+/// or a name that resolves to a private address.
+pub(crate) async fn private_endpoint(url: &str) -> Result<bool> {
+    let resolved = tokio::time::timeout(Duration::from_secs(10), endpoint(url))
+        .await
+        .map_err(|_| Error::gateway_timeout("MCP endpoint timed out."))??;
+    if resolved.addresses.iter().any(|a| metadata(a.ip())) {
+        return Err(Error::bad("Instance metadata endpoints are unavailable."));
+    }
+    Ok(needs_private_network(&resolved.url, &resolved.addresses))
+}
+
+pub(crate) async fn fetch_with_response_limit(
+    url: &str,
+    method: reqwest::Method,
+    headers: reqwest::header::HeaderMap,
+    body: Option<Vec<u8>>,
+    allow_private: bool,
+    response_limit: Option<usize>,
+    on_headers: impl FnOnce(u16, &reqwest::header::HeaderMap) -> Option<Duration> + Send,
+) -> Result<Response> {
+    const MAX_RESPONSE: usize = 8 * 1024 * 1024;
     tokio::time::timeout(Duration::from_secs(60), async {
-        let port = url.port_or_known_default().unwrap();
-        let addresses = if let Ok(ip) = hostname.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, port)]
-        } else {
-            tokio::net::lookup_host((hostname.as_str(), port))
-                .await
-                .map_err(|_| Error::bad_gateway("Unable to resolve MCP endpoint."))?
-                .collect::<Vec<_>>()
-        };
-        if addresses.is_empty()
-            || (!allow_private
-                && (url.scheme() != "https" || addresses.iter().any(|a| private(a.ip()))))
-        {
-            return Err(Error::bad(
-                "Private network access is disabled for this connection.",
-            ));
+        let Endpoint {
+            url,
+            hostname,
+            addresses,
+        } = endpoint(url).await?;
+        if addresses.is_empty() {
+            return Err(Error::bad_gateway("Unable to resolve MCP endpoint."));
         }
         if addresses.iter().any(|a| metadata(a.ip())) {
             return Err(Error::bad("Instance metadata endpoints are unavailable."));
+        }
+        let private_network = needs_private_network(&url, &addresses);
+        if !allow_private && private_network {
+            return Err(private_network_disabled());
         }
         // DNS and network policy are checked on every request, before consulting
         // the pool. Connections are reusable only for the same validated IP set.
@@ -174,28 +235,59 @@ pub async fn fetch(
         }
         let status = response.status().as_u16();
         let headers = response.headers().clone();
-        let event_stream = is_event_stream(&headers);
-        let mut bytes = Vec::new();
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk =
-                chunk.map_err(|_| Error::bad_gateway("MCP response ended unexpectedly."))?;
-            if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
-                return Err(Error::bad_gateway("MCP response exceeds 8 MB."));
-            }
-            bytes.extend_from_slice(&chunk);
-            if event_stream
-                && request_id
-                    .as_ref()
-                    .is_some_and(|id| crate::mcp_client::sse_result(&bytes, id).is_ok())
-            {
-                break;
-            }
+        let body_limit = on_headers(status, &headers);
+        if response_limit.is_some() && matches!(status, 401 | 403) {
+            // Discovery uses the status and does not need an error document.
+            return Ok(Response {
+                status,
+                headers,
+                bytes: Vec::new(),
+                private_network,
+            });
         }
+        let event_stream = is_event_stream(&headers);
+        let read_body = async {
+            let mut bytes = Vec::new();
+            let mut stream = response.bytes_stream();
+            while let Some(chunk) = stream.next().await {
+                let chunk =
+                    chunk.map_err(|_| Error::bad_gateway("MCP response ended unexpectedly."))?;
+                if chunk.len()
+                    > response_limit
+                        .unwrap_or(MAX_RESPONSE)
+                        .min(MAX_RESPONSE)
+                        .saturating_sub(bytes.len())
+                {
+                    if response_limit.is_some() {
+                        return Err(Error::too_large(
+                            "MCP response exceeds the background byte limit.",
+                        ));
+                    }
+                    return Err(Error::bad_gateway("MCP response exceeds 8 MB."));
+                }
+                bytes.extend_from_slice(&chunk);
+                if event_stream
+                    && request_id
+                        .as_ref()
+                        .is_some_and(|id| crate::mcp_client::sse_result(&bytes, id).is_ok())
+                {
+                    break;
+                }
+            }
+            Ok(bytes)
+        };
+        let bytes = if let Some(limit) = body_limit {
+            tokio::time::timeout(limit, read_body)
+                .await
+                .map_err(|_| Error::gateway_timeout("MCP response body timed out."))??
+        } else {
+            read_body.await?
+        };
         Ok(Response {
             status,
             headers,
             bytes,
+            private_network,
         })
     })
     .await

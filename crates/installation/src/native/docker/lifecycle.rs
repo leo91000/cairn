@@ -6,6 +6,7 @@ use crate::{
 use futures_util::{StreamExt, stream};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
+use tokio::io::AsyncReadExt;
 
 async fn stop_socket(socket: &Path) -> Result<()> {
     let client = crate::native::controller_client(socket)?;
@@ -125,6 +126,23 @@ async fn stop_runtime(runtime: &Path) -> Result<()> {
 /// Observe only a daemon that already exists. Calling the lazy gateway here
 /// would start Docker merely to ask whether useful work exists.
 pub async fn active_current(guest: bool) -> Result<bool> {
+    let guest_activity = Path::new("/run/cairn-guest-docker/activity.sock");
+    if guest && tokio::fs::try_exists(guest_activity).await? {
+        let result = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut stream = tokio::net::UnixStream::connect(guest_activity).await?;
+            stream.read_u8().await
+        })
+        .await
+        .map_err(|_| Error::timeout("Guest Docker activity observation timed out."))??;
+        return match result {
+            b'0' => Ok(false),
+            b'1' => Ok(true),
+            _ => Err(Error::unavailable(
+                "Guest Docker activity could not be observed.",
+            )),
+        };
+    }
+
     let runtime = Path::new(super::RUNTIME);
     // The workload cannot traverse the root-owned private socket directory.
     // The public proxy is safe only after a positive daemon-start marker;

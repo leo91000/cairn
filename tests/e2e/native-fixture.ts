@@ -4,7 +4,6 @@ import type {
   Project,
   Run,
   RunEvent,
-  Task,
 } from '../../packages/contracts/contracts'
 import { execFileSync } from 'node:child_process'
 import path from 'node:path'
@@ -62,8 +61,10 @@ export class NativeFixture {
   })
 
   project = (input: unknown): Project => this.call('project', input)
-  task = (input: unknown, id?: string): Task => this.call('task', input, id)
-  enqueue = (id: string): Run => this.call('enqueue', id)
+  queueChat = (input: { agentId?: string, projectId?: string }, title: string, text: string): ChatDetail => this.call('queueChat', input, title, text)
+
+  /** An existing conversation owns the synthetic run used to seed timeline and artifacts. */
+  chatRun = (chatId: string, title: string): Run => this.call('chatRun', chatId, title)
   skills = { save: (name: string, content: string) => this.call('skill', name, content) }
   chats = { detail: (id: string): ChatDetail => this.call('detail', id) }
   questions = { list: (id: string) => this.chats.detail(id).questions }
@@ -79,6 +80,7 @@ export class NativeFixture {
     runs: (): any[] => this.call('runs'),
     addRun: (value: unknown) => this.call('addRun', value),
     updateRun: (id: string, patch: unknown) => this.call('updateRun', id, patch),
+    deferNativeCleanup: (id: string) => this.call('deferNativeCleanup', id),
     event: (id: string, type: string, text: string, payload?: unknown) => this.call('event', id, type, text, payload),
     seedEvents: (id: string, events: Pick<RunEvent, 'type' | 'text' | 'payload'>[]) => this.call('seedEvents', id, events),
     events: (id: string, after = 0, limit = 10000): RunEvent[] => this.call('events', id, after, limit),

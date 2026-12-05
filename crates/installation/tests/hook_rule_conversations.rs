@@ -1093,56 +1093,6 @@ async fn the_conversation_cap_suspends_a_rule_that_starts_too_many() {
     assert_eq!(current["blocks"][0]["kind"], "budgetExhausted", "{current}");
 }
 
-#[test]
-fn version_34_adds_the_conversation_tables_and_reopens_without_changing_them() {
-    let root = tempfile::tempdir().unwrap();
-    drop(cairn_installation::store::Store::open(root.path()).unwrap());
-    let db = rusqlite::Connection::open(root.path().join("manager.db")).unwrap();
-    db.execute_batch(
-        "DROP TABLE background_jobs;
-         DROP TABLE hook_rule_conversations;
-         DROP TABLE hook_rule_conversation_values;
-         DROP TABLE hook_rule_turn_origins;
-         DROP TABLE hook_rule_chain_depths;
-         DROP TABLE hook_rule_task_depths;
-         DROP TABLE hook_rule_run_depths;
-         DROP TABLE hook_rule_reported_questions;
-         DROP TABLE hook_rule_question_order;
-         DROP TABLE hook_rule_author_triggerings;
-         DROP TABLE hook_rule_conversation_counts;
-         PRAGMA user_version=34;",
-    )
-    .unwrap();
-    for _ in 0..2 {
-        drop(cairn_installation::store::Store::open(root.path()).unwrap());
-        assert_eq!(
-            db.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))
-                .unwrap(),
-            36
-        );
-        for table in [
-            "hook_rule_conversations",
-            "hook_rule_conversation_values",
-            "hook_rule_turn_origins",
-            "hook_rule_chain_depths",
-            "hook_rule_task_depths",
-            "hook_rule_run_depths",
-            "hook_rule_reported_questions",
-            "hook_rule_question_order",
-            "hook_rule_author_triggerings",
-            "hook_rule_conversation_counts",
-        ] {
-            assert_eq!(
-                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .unwrap(),
-                0
-            );
-        }
-    }
-}
-
 /// A person writes in the conversation from the apps.
 async fn person_sends(f: &Fixture, chat: &str, text: &str) -> String {
     let id = uuid::Uuid::new_v4().to_string();
@@ -1417,6 +1367,17 @@ async fn a_rule_cannot_resume_even_its_own_cancellation_without_a_person() {
     let latest = &triggerings(&f, &steering).await[0];
     assert_eq!(latest["status"], "failed", "{latest}");
     assert!(text(latest, "error").contains("paused"), "{latest}");
+
+    // A failed turn no longer pauses the conversation, yet rules still wait for a person.
+    f.s.chat_pause(&chat, false).await.unwrap();
+    emit(&f, "failed-unpaused", message("alice", "still there?")).await;
+    engine::tick(&f.s).await.unwrap();
+    let latest = &triggerings(&f, &steering).await[0];
+    assert_eq!(latest["status"], "failed", "{latest}");
+    assert!(
+        text(latest, "error").contains("last turn failed"),
+        "{latest}"
+    );
 }
 
 async fn set_status(f: &Fixture, run: &str, status: cairn_contracts::RunStatus) {
@@ -2549,197 +2510,6 @@ async fn manual_compaction_does_not_emit_reply_or_end_hooks_even_when_observed_l
         );
         assert_eq!(values(&f, &reply).await["reply"], "After compact");
     }
-}
-
-#[tokio::test]
-async fn a_mission_run_preserves_its_callers_chain_after_the_caller_starts_a_new_one() {
-    use common::{MissionFixture, run_fixture::RunFixture};
-    let f = granted().await;
-    rule_on(&f, OWNER, plugin(&f), json!([start("start")]), limits()).await;
-    emit(&f, "alice", message("alice", "hello")).await;
-    emit(&f, "bob", message("bob", "hello")).await;
-    emit(&f, "carol", message("carol", "hello")).await;
-    emit(&f, "dave", message("dave", "hello")).await;
-    engine::tick(&f.s).await.unwrap();
-    let chat = bound(&f, OWNER, "chat:alice").await.unwrap();
-    let target = bound(&f, OWNER, "chat:bob").await.unwrap();
-    let scheduled_target = bound(&f, OWNER, "chat:carol").await.unwrap();
-    let fresh_target = bound(&f, OWNER, "chat:dave").await.unwrap();
-    let run = launched(&f, &chat).await;
-    fixture::running_conversation(&f.s, &chat).await;
-    let looping = rule_on(
-        &f,
-        OWNER,
-        cairn("replyReady"),
-        json!([steer(
-            "again",
-            &json!({ "type": "formula", "expression": "key" }),
-            &json!({ "type": "literal", "value": "again" }),
-        )]),
-        json!({ "triggeringsPerHour": 600, "conversationsPerHour": 100 }),
-    )
-    .await;
-    for turn in 1..MAX_CHAIN_DEPTH {
-        replied(
-            &f,
-            &run,
-            &last_message(&f, &chat).await,
-            &format!("turn {turn}"),
-        )
-        .await;
-        engine::tick(&f.s).await.unwrap();
-    }
-    set_status(&f, &run, cairn_contracts::RunStatus::Succeeded).await;
-    let token = fixture::running_conversation(&f.s, &chat).await;
-    let run = text(&f.s.chat_detail(&chat).await.unwrap()["run"], "id").to_owned();
-    let task =
-        f.s.task_fixture(
-            json!({ "name": "Chain mission", "prompt": "Follow up", "agentId": MAIN_AGENT_ID }),
-            None,
-        )
-        .await
-        .unwrap();
-    let queued = f
-        .mcp(
-            "/mcp-installation",
-            &token,
-            "run_task",
-            json!({ "taskId": task["id"] }),
-        )
-        .await;
-    assert_ne!(queued["result"]["isError"], true, "{queued}");
-    let mission_run = text(&queued["result"]["structuredContent"]["result"], "id").to_owned();
-    let scheduled = f
-        .mcp(
-            "/mcp-installation",
-            &token,
-            "create_task",
-            json!({
-                "settings": {
-                    "name": "Scheduled chain", "prompt": "Continue later", "agentId": MAIN_AGENT_ID,
-                    "cron": "0 9 * * 1", "timezone": "UTC", "worktree": false,
-                },
-            }),
-        )
-        .await;
-    assert_ne!(scheduled["result"]["isError"], true, "{scheduled}");
-    let scheduled_task = text(&scheduled["result"]["structuredContent"]["result"], "id").to_owned();
-    // The source can now begin another chain; this mission keeps its admitted one.
-    let human = person_sends(&f, &chat, "A new human request").await;
-    event(&f, &run, "turn.completed", "", None).await;
-    set_status(&f, &run, cairn_contracts::RunStatus::Succeeded).await;
-    engine::tick(&f.s).await.unwrap();
-    fixture::running_conversation(&f.s, &chat).await;
-    let human_run = text(&f.s.chat_detail(&chat).await.unwrap()["run"], "id").to_owned();
-    replied(&f, &human_run, &human, "New chain").await;
-    engine::tick(&f.s).await.unwrap();
-    let scheduled_run =
-        f.s.enqueue(&scheduled_task, "schedule", None)
-            .await
-            .unwrap();
-    for (mission_run, target) in [
-        (mission_run, target),
-        (text(&scheduled_run, "id").to_owned(), scheduled_target),
-    ] {
-        set_status(&f, &mission_run, cairn_contracts::RunStatus::Running).await;
-        let stored = f.s.store.run(&mission_run).await.unwrap();
-        let config = f.s.mcps.run_configuration(&f.s, &stored).await.unwrap();
-        f.s.store
-            .save_checkpoint_boundary(&mission_run, json!({ "completed": true, "launched": true }))
-            .await
-            .unwrap();
-        let mission_token = text(&config["env"], "CAIRN_MCP_RUN_TOKEN");
-        let next = uuid::Uuid::new_v4().to_string();
-        let sent = f
-            .mcp(
-                "/mcp-installation",
-                mission_token,
-                "send_chat_message",
-                json!({
-                    "chatId": target,
-                    "message": { "id": next, "text": "The mission continues the old chain" },
-                }),
-            )
-            .await;
-        assert_ne!(sent["result"]["isError"], true, "{sent}");
-        f.s.store
-            .read(move |db| {
-                let depth: u32 = db.0.query_row(
-                    "SELECT depth FROM hook_rule_turn_origins WHERE message_id=?",
-                    [next],
-                    |row| row.get(0),
-                )?;
-                assert_eq!(u64::from(depth), MAX_CHAIN_DEPTH);
-                Ok(())
-            })
-            .await
-            .unwrap();
-        // Continuing this completed mission in chat reuses its run. Its next
-        // human turn starts a new chain without altering independent missions.
-        f.s.store
-            .change_run_fixture(
-                &mission_run,
-                json!({"status":"succeeded","sessionId":"saved-session"}),
-            )
-            .await
-            .unwrap();
-        f.s.store
-            .save_checkpoint_boundary(
-                &mission_run,
-                json!({
-                    "completed":true,"launched":true,"prepared":{"workspace":"/saved/workspace"},
-                }),
-            )
-            .await
-            .unwrap();
-        let converted = f.s.chat_from_run(&mission_run).await.unwrap();
-        let converted = text(&converted, "id").to_owned();
-        person_sends(&f, &converted, "A new human chain").await;
-        let checked = mission_run.clone();
-        f.s.store
-            .read(move |db| {
-                let depth: u32 = db.0.query_row(
-                    "SELECT depth FROM hook_rule_run_depths WHERE run_id=?",
-                    [checked],
-                    |row| row.get(0),
-                )?;
-                assert_eq!(
-                    u64::from(depth),
-                    MAX_CHAIN_DEPTH,
-                    "queuing is not launching a new turn"
-                );
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let converted_token = fixture::running_conversation(&f.s, &converted).await;
-        let message = uuid::Uuid::new_v4().to_string();
-        let sent = f
-            .mcp(
-                "/mcp-installation",
-                &converted_token,
-                "send_chat_message",
-                json!({
-                    "chatId": fresh_target,
-                    "message": { "id": message, "text": "From the new human turn" },
-                }),
-            )
-            .await;
-        assert_ne!(sent["result"]["isError"], true, "{sent}");
-        f.s.store
-            .read(move |db| {
-                let depth: u32 = db.0.query_row(
-                    "SELECT depth FROM hook_rule_turn_origins WHERE message_id=?",
-                    [message],
-                    |row| row.get(0),
-                )?;
-                assert_eq!(depth, 1);
-                Ok(())
-            })
-            .await
-            .unwrap();
-    }
-    assert!(!triggerings(&f, &looping).await.is_empty());
 }
 
 #[tokio::test]

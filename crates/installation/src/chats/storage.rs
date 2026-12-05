@@ -193,7 +193,7 @@ CREATE TABLE chat_messages(
     chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     revision TEXT NOT NULL CHECK(length(revision)>0),
     text TEXT NOT NULL,
-    provider TEXT NOT NULL CHECK(provider IN ('','codex','claude','opencode')),
+    provider TEXT NOT NULL CHECK(provider IN ('','codex','claude','opencode','antigravity')),
     model TEXT NOT NULL,
     reasoning TEXT NOT NULL,
     speed TEXT NOT NULL,
@@ -300,18 +300,26 @@ fn decode_enum(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<Conve
         .transpose()
 }
 
+const NATIVE_START_RESERVE: &str = "conversation-retention:native-start-reserve";
+
 impl Db<'_> {
     pub fn conversation_retention(&self) -> Result<cairn_contracts::ConversationRetention> {
-        Ok(self
+        let (days, starts): (Option<u32>, Option<String>) = self
             .0
-            .prepare_cached("SELECT inactivity_days FROM conversation_retention WHERE singleton=1")?
-            .query_row([], |r| {
-                Ok(cairn_contracts::ConversationRetention {
-                    inactivity_days: r.get(0)?,
-                })
-            })
-            .optional()?
-            .unwrap_or_default())
+            .prepare_cached(
+                "SELECT (SELECT inactivity_days FROM conversation_retention WHERE singleton=1),
+                    (SELECT data FROM kv WHERE key=?1)",
+            )?
+            .query_row([NATIVE_START_RESERVE], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let defaults = cairn_contracts::ConversationRetention::default();
+        Ok(cairn_contracts::ConversationRetention {
+            inactivity_days: days.unwrap_or(defaults.inactivity_days),
+            native_start_reserve: starts
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .or(defaults.native_start_reserve),
+        })
     }
 
     pub fn save_conversation_retention(
@@ -321,8 +329,14 @@ impl Db<'_> {
         if policy.inactivity_days > 36500 {
             return Err(Error::bad("Choose a whole number of days from 0 to 36500."));
         }
+        let starts = policy.native_start_reserve.unwrap_or_default();
+        if starts > 4 {
+            return Err(Error::bad(
+                "Choose a whole number of reserved starts from 0 to 4.",
+            ));
+        }
         self.0.prepare_cached("INSERT INTO conversation_retention VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET inactivity_days=excluded.inactivity_days")?.execute([policy.inactivity_days])?;
-        Ok(())
+        self.set_as(NATIVE_START_RESERVE, &starts, None)
     }
 
     pub fn conversation(&self, id: &str) -> Result<Option<Conversation>> {
@@ -394,14 +408,29 @@ impl Db<'_> {
     }
 
     pub fn conversation_for_run(&self, run: &str) -> Result<Option<Conversation>> {
-        let id: Option<String> = self
+        self.conversation_id_for_run(run)?
+            .map(|id| self.conversation(&id))
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    fn conversation_id_for_run(&self, run: &str) -> Result<Option<String>> {
+        Ok(self
             .0
             .prepare_cached("SELECT id FROM conversations WHERE run_id=?")?
             .query_row([run], |r| r.get(0))
-            .optional()?;
-        id.map(|id| self.conversation(&id))
-            .transpose()
-            .map(Option::flatten)
+            .optional()?)
+    }
+
+    pub(crate) fn conversation_has_pending_work(&self, run: &str) -> Result<bool> {
+        let Some(chat) = self.conversation_id_for_run(run)? else {
+            return Ok(false);
+        };
+        Ok(self.has_pending_messages(&chat)?
+            || self.pending_question_summary(&chat)?.0 > 0
+            || self
+                .engine_switch(&chat)?
+                .is_some_and(|change| change.pending))
     }
 
     pub fn chat_id_for_slug(&self, slug: &str) -> Result<Option<String>> {
@@ -506,7 +535,7 @@ impl Db<'_> {
             now(), c.agent_id, c.project_id
         ])?;
         self.save_lineage(&c.id, c.requested_by.as_ref())?;
-        self.save_wakeup(true, &c.id, c.wakeup.as_ref())?;
+        self.save_wakeup(&c.id, c.wakeup.as_ref())?;
         Ok(c)
     }
 
@@ -582,7 +611,8 @@ impl Db<'_> {
         } else {
             "chat_id=?1 AND ?2 IS NULL"
         };
-        let mut statement = self.0.prepare_cached(&format!("SELECT id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,NULL,plan FROM chat_messages WHERE {filter} ORDER BY created_at,rowid"))?;
+        // A message a failed or stopped turn returned names the person it went back to.
+        let mut statement = self.0.prepare_cached(&format!("SELECT id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,NULL,plan,CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-returned:'||chat_messages.id) END FROM chat_messages WHERE {filter} ORDER BY created_at,rowid"))?;
         let rows = statement
             .query_map(params![chat, message], |r| {
                 Ok((
@@ -601,6 +631,7 @@ impl Db<'_> {
                         question_id: r.get(11)?,
                         attachments: Vec::new(),
                         plan: r.get(13)?,
+                        returned_to: r.get(14)?,
                     },
                     decode::<std::collections::BTreeMap<String, MessageAnswer>>(r, 12)?,
                 ))
@@ -648,6 +679,16 @@ impl Db<'_> {
                 Message { content, answers }
             })
             .collect())
+    }
+
+    /// Whether the conversation has a message waiting to be sent, read from the pending index.
+    pub(crate) fn has_pending_messages(&self, chat: &str) -> Result<bool> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT 1 FROM chat_messages WHERE chat_id=? AND status IN ('queued','sending') LIMIT 1",
+            )?
+            .exists([chat])?)
     }
 
     pub fn messages(&self, chat: &str) -> Result<Vec<Value>> {

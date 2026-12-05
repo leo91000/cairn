@@ -2,14 +2,12 @@ import type {
   Agent,
   Project,
   Skill,
-  Task,
 } from '../../../packages/contracts/contracts'
 import type { McpView } from '../../../packages/contracts/mcp'
 import { reactive, watch } from 'vue'
 import { getInstallationOverview } from '../../../packages/contracts/generated/getInstallationOverview'
 import { listAgents } from '../../../packages/contracts/generated/listAgents'
 import { listMcps } from '../../../packages/contracts/generated/listMcps'
-import { listMissions } from '../../../packages/contracts/generated/listMissions'
 import { listProjects } from '../../../packages/contracts/generated/listProjects'
 import { listSkills } from '../../../packages/contracts/generated/listSkills'
 import { listUsableAgents } from '../../../packages/contracts/generated/listUsableAgents'
@@ -22,7 +20,7 @@ import {
   documentSignal,
   resumeDocument,
 } from './document-lifetime'
-import { clearHistoryCache } from './history-cache'
+import { clearEarlierHistory, clearHistoryCache } from './history-cache'
 import { InstallationTransport } from './installation-transport'
 import { observeTransport } from './transport-observation'
 
@@ -48,7 +46,6 @@ export const state = reactive({
   // Agents a member may use; null for the owner, who uses every agent (ADR-0075).
   usableAgents: null as string[] | null,
   projects: [] as Project[],
-  tasks: [] as Task[],
   skills: [] as Skill[],
   mcps: [] as McpView[],
   // Whether the lists above come from a successful load: until then nothing is reported gone.
@@ -60,8 +57,10 @@ watch(connectionScope, () => {
   state.protocolError = ''
 }, { flush: 'sync' })
 watch(() => state.signingOut || (state.ready && !state.authenticated), (clear) => {
-  if (clear)
-    void clearHistoryCache()
+  if (!clear)
+    return
+  void clearHistoryCache()
+  clearEarlierHistory()
 }, { flush: 'sync' })
 export const installationTransport = new InstallationTransport(state)
 watch(() => [state.ready, state.authenticated, state.installationId, state.signingOut, state.redirecting, state.installationOnline, documentLifetime.value.signal.aborted], () => {
@@ -83,7 +82,7 @@ export function notify(message: string) {
 }
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) { super(message) }
+  constructor(message: string, readonly status: number, readonly explained = !!message.trim()) { super(message) }
 }
 
 class ConnectionError extends Error {
@@ -266,7 +265,8 @@ async function apiResponse(url: string, options: RequestInit) {
 function failure(status: number, data: any) {
   if (status === 401)
     state.authenticated = false
-  return new ApiError(data?.error || 'Request failed. Please try again.', status)
+  const message = typeof data?.error === 'string' ? data.error : ''
+  return new ApiError(message || 'Request failed. Please try again.', status, !!message.trim())
 }
 
 async function requestOnce<T = any>(
@@ -297,7 +297,9 @@ async function requestOnce<T = any>(
   catch (error) {
     if (response.status >= 502 && response.status <= 504)
       throw new ConnectionError(error)
-    throw error
+    // A rate limiter outside Cairn may respond without a JSON error.
+    if (response.status !== 429)
+      throw error
   }
 
   if (!response.ok) {
@@ -308,7 +310,7 @@ async function requestOnce<T = any>(
     if (response.status === 403 && method !== 'GET' && method !== 'HEAD')
       void refreshUsableAgents()
     const message = typeof data?.error === 'string' ? data.error : ''
-    const failure = new ApiError(message || 'Request failed. Please try again.', response.status)
+    const failure = new ApiError(message || 'Request failed. Please try again.', response.status, !!message.trim())
     if (response.status >= 502 && response.status <= 504 && (!message || relayUnavailable.has(message.replace(/\.$/, ''))))
       throw new ConnectionError(failure)
     throw failure
@@ -467,7 +469,7 @@ export function apiResourceUrl(value: string) {
 }
 
 export function ownerPage(path: string) {
-  return ['/plugins', '/mcps', '/connections', '/nodes', '/authorize'].includes(path) || path.startsWith('/plugins/') || path.startsWith('/agents/')
+  return ['/plugins', '/mcps', '/connections', '/nodes', '/authorize'].includes(path) || path.startsWith('/plugins/') || path.startsWith('/mcps/') || path.startsWith('/agents/')
 }
 
 export async function refreshSkills() {
@@ -478,23 +480,122 @@ export async function refreshSkills() {
 }
 
 let mcpRefresh = 0
+let appliedMcpRefresh = 0
+let mcpHistory: {
+  scope: string
+  listed: Set<string>
+  removed: Map<string, number>
+  version: number
+} | undefined
+
+watch(() => state.authenticated && !state.signingOut, (active) => {
+  if (!active)
+    mcpHistory = undefined
+}, { flush: 'sync' })
+
+function mcpListHistory() {
+  const scope = connectionScope()
+  if (mcpHistory?.scope !== scope) {
+    mcpHistory = {
+      scope,
+      listed: new Set(),
+      removed: new Map(),
+      version: 0,
+    }
+  }
+
+  return mcpHistory
+}
+
+export function captureMcpRemovals() {
+  const history = mcpListHistory()
+  const started = history.version
+  return (id: string) => mcpHistory === history && (history.removed.get(id) ?? 0) > started
+}
+
+export function fenceMcpRefresh() {
+  appliedMcpRefresh = ++mcpRefresh
+}
+
+export function forgetDeletedMcp(id: string) {
+  const history = mcpListHistory()
+  history.listed.delete(id)
+  history.removed.set(id, ++history.version)
+  fenceMcpRefresh()
+  state.mcps = state.mcps.filter(item => item.id !== id)
+}
+
+export function rememberMcpView(view: McpView, { allowInsert = false } = {}): McpView | undefined {
+  const index = state.mcps.findIndex(item => item.id === view.id)
+  if (index < 0) {
+    if (!allowInsert)
+      return
+    fenceMcpRefresh()
+    state.mcps.push(view)
+    return view
+  }
+
+  const previous = state.mcps[index]!
+  if (previous.revision > view.revision || (previous.revision === view.revision
+    && (previous.checkedAt ?? 0) > (view.checkedAt ?? 0))) {
+    return previous
+  }
+
+  fenceMcpRefresh()
+  state.mcps.splice(index, 1, view)
+  return view
+}
+
 export async function refreshMcps() {
   const request = ++mcpRefresh
   const scope = connectionScope()
-  const mcps = state.installationRole === 'owner' ? (await listMcps(api, {})).mcps : []
-  if (request === mcpRefresh && connectionScope() === scope && state.authenticated && !state.signingOut)
+  const owner = state.installationRole === 'owner'
+  const mcps = owner ? (await listMcps(api, {})).mcps : []
+  if (request > appliedMcpRefresh && connectionScope() === scope && state.authenticated
+    && !state.signingOut && owner === (state.installationRole === 'owner')) {
+    appliedMcpRefresh = request
+    const history = mcpListHistory()
+    if (owner) {
+      // Only a list can establish that a previous create was visible on the server.
+      const currentIds = new Set(mcps.map(item => item.id))
+      for (const id of history.listed) {
+        if (!currentIds.has(id))
+          history.removed.set(id, ++history.version)
+      }
+
+      history.listed = currentIds
+    }
+
     state.mcps = mcps
+  }
+}
+
+let agentRefresh = 0
+let appliedAgentRefresh = 0
+
+function applyAgentList(scope: string, request: number, agents: Agent[]) {
+  if (request <= appliedAgentRefresh || connectionScope() !== scope || !state.authenticated || state.signingOut)
+    return
+  appliedAgentRefresh = request
+  state.agents = agents
+}
+
+export async function refreshAgentList() {
+  const scope = connectionScope()
+  const request = ++agentRefresh
+  const { agents } = await listAgents(api, {})
+  applyAgentList(scope, request, agents)
 }
 
 export async function refresh() {
   const scope = connectionScope()
-  let lists: [Agent[], Project[], Task[], Skill[], void, string[] | null]
+  const agentRequest = ++agentRefresh
+  let lists: [Agent[], Project[], Skill[], void, string[] | null]
   try {
     const owner = state.installationRole === 'owner'
     lists = await Promise.all([
       listAgents(api, {}).then(output => output.agents),
       listProjects(api, {}).then(output => output.projects),
-      listMissions(api, {}).then(output => output.tasks),
       listSkills(api, {}),
       refreshMcps(),
       // An older installation without the route offers every agent: the server decides.
@@ -516,11 +617,10 @@ export async function refresh() {
 
   if (connectionScope() !== scope || !state.authenticated || state.signingOut)
     return
-  const [agents, projects, tasks, skills, _mcps, usableAgents] = lists
+  const [agents, projects, skills, _mcps, usableAgents] = lists
+  applyAgentList(scope, agentRequest, agents)
   Object.assign(state, {
-    agents,
     projects,
-    tasks,
     skills,
     usableAgents,
     workspaceLoaded: true,

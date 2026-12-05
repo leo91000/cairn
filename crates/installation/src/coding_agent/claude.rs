@@ -139,12 +139,14 @@ impl ExecutionAdapter for Claude {
             "claudeMcps": mcp["claudeMcps"],
             "claudeDeniedTools": mcp["claudeDeniedTools"],
             "claudePlanTools": mcp["claudePlanTools"],
+            "claudeMcpSelections": mcp["claudeMcpSelections"],
         })
     }
 
     fn mcp_configuration(&self, configuration: &Configuration) -> Result<Value> {
         let mut servers = BTreeMap::new();
         let mut denied_tools = Vec::new();
+        let mut selections = BTreeMap::new();
         // A plan turn allows only these MCP tool names, or prefixes of HTTP servers
         // whose tools Cairn's gateway already restricts.
         let mut plan_tools = Vec::new();
@@ -166,6 +168,7 @@ impl ExecutionAdapter for Claude {
                     tools,
                 } => {
                     if let Some(selected) = enabled_tools {
+                        selections.insert(name, selected);
                         for tool in tools {
                             if !selected.contains(tool) {
                                 denied_tools.push(format!("mcp__{name}__{tool}"));
@@ -188,6 +191,7 @@ impl ExecutionAdapter for Claude {
             "args": [],
             "claudeMcps": { "mcpServers": servers },
             "claudeDeniedTools": denied_tools,
+            "claudeMcpSelections": selections,
         });
         if configuration.planning {
             rendered["claudePlanTools"] = json!(plan_tools);

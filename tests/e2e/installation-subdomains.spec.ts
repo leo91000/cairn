@@ -137,7 +137,15 @@ test('installation subdomains preserve browser drafts and canonical account acce
     const legacy = `${origin}/installations/${installation.id}/chats/${chat.id}?bookmark=yes#reply`
     await page.goto(origin)
     await expect(page).toHaveURL(`${hostedOrigin}/`)
-    await page.goto(`${origin}/installations/${installation.slug}/settings/account`)
+    const accountUrl = `${origin}/installations/${installation.slug}/settings/account`
+    await page.goto(accountUrl)
+    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await page.keyboard.press('Control+k')
+    await expect(page.getByRole('combobox', { name: 'Search', exact: true })).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(`${hostedOrigin}/chats`)
+    await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
+    await page.goto(accountUrl)
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
     await page.evaluate(({ id, chatId }) => sessionStorage.setItem(`cairn-chat-draft:${id}:${chatId}`, 'Keep this draft across origins'), { id: installation.id, chatId: chat.id })
     await page.goto(legacy)

@@ -248,7 +248,7 @@ pub struct ChatMessage {
     #[serde(default)]
     pub text: String,
     #[serde(default)]
-    #[schemars(pattern("^(|codex|claude|opencode)$"))]
+    #[schemars(pattern("^(|codex|claude|opencode|antigravity)$"))]
     #[ts(type = r#""" | import('../../accounts').Provider"#)]
     pub provider: String,
     #[serde(default)]
@@ -277,6 +277,11 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub question_id: Option<String>,
+    /// The person a failed or stopped turn returned this unsent message to. Only their
+    /// composer restores it; messages from rules and agents are returned to nobody.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub returned_to: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -330,9 +335,18 @@ pub struct ContextUsage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CodingAgentSwitch {
-    #[schemars(with = "String", pattern("^(codex|claude|opencode)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
     pub provider: AgentProvider,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatRuleOrigin {
+    pub rule_id: HookRuleId,
+    pub rule_name: String,
+    #[serde(default)]
+    pub schedule: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
@@ -405,6 +419,11 @@ pub struct Chat {
     pub session_restart_requested: bool,
     #[serde(default)]
     pub can_request_new_session: bool,
+    /// The last turn's own message went back to its author: that turn cannot be resumed,
+    /// and sending the message again continues the conversation (ADR-0091).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub turn_returned: bool,
     #[serde(default)]
     pub unread: bool,
     #[serde(default)]
@@ -434,9 +453,34 @@ pub struct Chat {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub requester: Option<ChatRequester>,
+    /// The hook rule (including a clock schedule) that started this conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub origin_rule: Option<ChatRuleOrigin>,
+    /// True once any person has written in this conversation.
+    #[serde(default)]
+    pub person_participated: bool,
+    /// Reported outcome of the conversation's latest turn (`completed` or `blocked`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<std::collections::BTreeMap<String, serde_json::Value>>", extend("x-kotlin-type" = "TaskOutcome"))]
+    #[ts(optional = nullable)]
+    #[ts(type = "import('../../contracts').TaskOutcome | null")]
+    pub outcome: Option<serde_json::Value>,
+    /// The calling account's snooze deadline, in epoch milliseconds, until it is acknowledged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "nullable_wire"
+    )]
+    #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
+    #[ts(optional = nullable, type = "number | null")]
+    pub snoozed_until: Option<i64>,
     #[serde(default)]
     #[ts(optional = nullable)]
-    #[schemars(with = "Option<String>", pattern("^(codex|claude|opencode)$"))]
+    #[schemars(
+        with = "Option<String>",
+        pattern("^(codex|claude|opencode|antigravity)$")
+    )]
     pub provider: Option<AgentProvider>,
     #[serde(default)]
     #[ts(optional = nullable)]
@@ -458,7 +502,10 @@ pub struct Chat {
     pub account_wait_reason: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
-    #[schemars(with = "Option<String>", pattern("^(codex|claude|opencode)$"))]
+    #[schemars(
+        with = "Option<String>",
+        pattern("^(codex|claude|opencode|antigravity)$")
+    )]
     pub account_required: Option<AgentProvider>,
     #[serde(default)]
     pub pending_questions: u32,
@@ -608,7 +655,7 @@ pub struct ChatMessageInput {
     #[schemars(with = "String", pattern("^(queue|steer)$"))]
     pub mode: MessageMode,
     #[serde(default)]
-    #[schemars(pattern("^(|codex|claude|opencode)$"))]
+    #[schemars(pattern("^(|codex|claude|opencode|antigravity)$"))]
     pub provider: String,
     #[serde(default)]
     #[schemars(length(max = 120), pattern(r"^[\w./:\[\]-]*$"))]
@@ -649,7 +696,10 @@ impl ChatMessageInput {
         if self.text.is_empty() && self.attachment_ids.is_empty() {
             return Err("Write a message or attach a file".into());
         }
-        if !matches!(self.provider.as_str(), "" | "codex" | "claude" | "opencode") {
+        if !matches!(
+            self.provider.as_str(),
+            "" | "codex" | "claude" | "opencode" | "antigravity"
+        ) {
             return Err("Invalid coding agent.".into());
         }
         if !self
@@ -736,7 +786,7 @@ pub struct EditChatMessage {
     #[schemars(with = "String", pattern("^(queue|steer)$"))]
     pub mode: MessageMode,
     #[serde(default)]
-    #[schemars(pattern("^(|codex|claude|opencode)$"))]
+    #[schemars(pattern("^(|codex|claude|opencode|antigravity)$"))]
     pub provider: String,
     #[serde(default)]
     #[schemars(length(max = 120), pattern(r"^[\w./:\[\]-]*$"))]
@@ -851,7 +901,7 @@ pub struct DeleteChatMessageOutput {
 )]
 pub enum ChatMessagePage {
     Complete {
-        message: ChatMessage,
+        message: Box<ChatMessage>,
     },
     Truncated {
         preview: ChatMessagePreview,
@@ -935,7 +985,7 @@ pub struct CompactionReply {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CodingAgentChoice {
-    #[schemars(with = "String", pattern("^(codex|claude|opencode)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
     pub provider: AgentProvider,
     pub label: String,
 }
@@ -948,7 +998,10 @@ pub struct CodingAgentOptions {
     #[serde(default)]
     pub turn_id: Option<String>,
     #[serde(default)]
-    #[schemars(with = "Option<String>", pattern("^(codex|claude|opencode)$"))]
+    #[schemars(
+        with = "Option<String>",
+        pattern("^(codex|claude|opencode|antigravity)$")
+    )]
     pub provider: Option<AgentProvider>,
     #[serde(default)]
     pub choices: Vec<CodingAgentChoice>,
@@ -966,7 +1019,7 @@ pub struct SwitchChatCodingAgentInput {
     pub request_id: String,
     #[schemars(length(min = 1, max = 200))]
     pub turn_id: String,
-    #[schemars(with = "String", pattern("^(codex|claude|opencode)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
     pub provider: AgentProvider,
 }
 
@@ -1060,11 +1113,39 @@ mod tests {
 pub struct ConversationRetention {
     #[schemars(range(min = 0, max = 36500))]
     pub inactivity_days: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 4))]
+    pub native_start_reserve: Option<u8>,
 }
 
 impl Default for ConversationRetention {
     fn default() -> Self {
-        Self { inactivity_days: 7 }
+        Self {
+            inactivity_days: 7,
+            native_start_reserve: Some(2),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetConversationRetentionInput {
+    #[schemars(range(min = 0, max = 36500))]
+    pub inactivity_days: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0, max = 4))]
+    pub native_start_reserve: Option<u8>,
+}
+
+impl SetConversationRetentionInput {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.inactivity_days > 36500 {
+            return Err("Choose a whole number of days from 0 to 36500.");
+        }
+        if self.native_start_reserve.is_some_and(|starts| starts > 4) {
+            return Err("Choose a whole number of reserved starts from 0 to 4.");
+        }
+        Ok(())
     }
 }
 

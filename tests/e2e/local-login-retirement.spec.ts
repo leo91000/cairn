@@ -29,6 +29,6 @@ test('the default built web entry uses Cairn account sign-in', async ({ page, wo
     await expect(page.getByLabel('Setup token', { exact: true })).toHaveCount(0)
   }
   finally {
-    await new Promise<void>((resolve, reject) => server.httpServer.close(error => error ? reject(error) : resolve()))
+    await server.close()
   }
 })

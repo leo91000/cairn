@@ -2,8 +2,13 @@ package build.cairn.app.ui
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import build.cairn.contracts.ConversationRetention
+import build.cairn.contracts.SetConversationRetentionInput
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -35,40 +40,122 @@ abstract class ConversationRetentionCases {
     }
 
     @Test
-    fun retentionLoadsConfirmsCustomDaysAndCanBeDisabled() {
-        val saves = CopyOnWriteArrayList<Int>()
+    fun retentionLoadsConfirmsTheDelayAndNativeReserveAndCanBeDisabled() {
+        val saves = CopyOnWriteArrayList<SetConversationRetentionInput>()
         compose.setContent {
             MaterialTheme {
                 Page {
-                    ConversationRetentionSettings(load = { 7 }, save = { saves += it })
+                    ConversationRetentionSettings(
+                        load = { ConversationRetention(7, 0) },
+                        save = {
+                            saves += it
+                            ConversationRetention(it.inactivityDays, it.nativeStartReserve ?: 0)
+                        },
+                    )
                 }
             }
         }
         compose.onNodeWithText("Jours d’inactivité").performScrollTo().assertTextContains("7")
         compose.onNodeWithText("Jours d’inactivité").performTextReplacement("14")
-        compose.onNodeWithText("Enregistrer le délai").performScrollTo().performClick()
-        compose.onNodeWithText("Enregistrer le délai ?").assertExists()
+        val reserve = compose.onNodeWithText("Démarrages en réserve par nœud natif")
+        val save = compose.onNodeWithText("Enregistrer les réglages")
+        reserve.performScrollTo().assertTextContains("0")
+        reserve.performTextReplacement("5")
+        save.performScrollTo().assertIsNotEnabled()
+        reserve.performScrollTo().performTextReplacement("3")
+        save.performScrollTo().performClick()
+        compose.onNodeWithText("Enregistrer les réglages ?").assertExists()
         compose
             .onNodeWithText(
                 "L’historique, les pièces jointes et les livrables sont conservés",
                 substring = true,
             )
             .assertExists()
-        assertEquals(emptyList<Int>(), saves.toList())
+        compose.onNodeWithText("avant un nouveau démarrage", substring = true).assertExists()
+        assertEquals(emptyList<SetConversationRetentionInput>(), saves.toList())
         compose.onNodeWithText("Annuler").performClick()
-        assertEquals(emptyList<Int>(), saves.toList())
-        compose.onNodeWithText("Enregistrer le délai").performClick()
+        assertEquals(emptyList<SetConversationRetentionInput>(), saves.toList())
+        save.performClick()
         compose.onNodeWithText("Confirmer").performClick()
         compose.waitUntil { saves.size == 1 }
-        assertEquals(listOf(14), saves.toList())
-        compose.onNodeWithText("Délai enregistré").assertExists()
-        compose.onNodeWithText("Jours d’inactivité").performTextReplacement("-1")
-        compose.onNodeWithText("Enregistrer le délai").assertIsNotEnabled()
-        compose.onNodeWithText("Jours d’inactivité").performTextReplacement("0")
-        compose.onNodeWithText("Enregistrer le délai").performClick()
+        assertEquals(listOf(SetConversationRetentionInput(14, 3)), saves.toList())
+        compose.onNodeWithText("Réglages enregistrés").assertExists()
+        compose.onNodeWithText("Jours d’inactivité").performScrollTo().performTextReplacement("-1")
+        save.performScrollTo().assertIsNotEnabled()
+        compose.onNodeWithText("Jours d’inactivité").performScrollTo().performTextReplacement("0")
+        save.performScrollTo().performClick()
         compose.onNodeWithText("Confirmer").performClick()
         compose.waitUntil { saves.size == 2 }
-        assertEquals(listOf(14, 0), saves.toList())
+        assertEquals(
+            listOf(SetConversationRetentionInput(14, 3), SetConversationRetentionInput(0, 3)),
+            saves.toList(),
+        )
+    }
+
+    @Test
+    fun recreationClosesConfirmationWhileTheRetentionPolicyReloads() {
+        val restoration = StateRestorationTester(compose)
+        val loaded = ConversationRetention(0, 3)
+        val reloaded = CompletableDeferred<ConversationRetention>()
+        val loads = AtomicInteger()
+        val saves = CopyOnWriteArrayList<SetConversationRetentionInput>()
+        restoration.setContent {
+            MaterialTheme {
+                Page {
+                    ConversationRetentionSettings(
+                        load = { if (loads.getAndIncrement() == 0) loaded else reloaded.await() },
+                        save = {
+                            saves += it
+                            ConversationRetention(it.inactivityDays, it.nativeStartReserve)
+                        },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("Jours d’inactivité").performScrollTo().performTextReplacement("7")
+        compose
+            .onNodeWithText("Démarrages en réserve par nœud natif")
+            .performScrollTo()
+            .performTextReplacement("0")
+        compose.onNodeWithText("Enregistrer les réglages").performScrollTo().performClick()
+        compose.onNodeWithText("Enregistrer les réglages ?").assertExists()
+
+        restoration.emulateSavedInstanceStateRestore()
+        compose.waitUntil { loads.get() == 2 }
+        compose.onNodeWithText("Enregistrer les réglages ?").assertDoesNotExist()
+        compose.onNodeWithText("Confirmer").assertDoesNotExist()
+        assertEquals(emptyList<SetConversationRetentionInput>(), saves.toList())
+
+        reloaded.complete(loaded)
+        compose.onNodeWithText("Jours d’inactivité").performScrollTo().assertTextContains("0")
+        compose
+            .onNodeWithText("Démarrages en réserve par nœud natif")
+            .performScrollTo()
+            .assertTextContains("3")
+    }
+
+    @Test
+    fun anOlderInstallationStillAcceptsInactivityChanges() {
+        val saves = CopyOnWriteArrayList<SetConversationRetentionInput>()
+        compose.setContent {
+            MaterialTheme {
+                Page {
+                    ConversationRetentionSettings(
+                        load = { ConversationRetention(7) },
+                        save = {
+                            saves += it
+                            ConversationRetention(it.inactivityDays)
+                        },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithText("Démarrages en réserve par nœud natif").assertDoesNotExist()
+        compose.onNodeWithText("Jours d’inactivité").performScrollTo().performTextReplacement("5")
+        compose.onNodeWithText("Enregistrer les réglages").performScrollTo().performClick()
+        compose.onNodeWithText("Confirmer").performClick()
+        compose.waitUntil { saves.isNotEmpty() }
+        assertEquals(listOf(SetConversationRetentionInput(5)), saves.toList())
     }
 
     @Test
@@ -78,19 +165,20 @@ abstract class ConversationRetentionCases {
             MaterialTheme {
                 Page {
                     ConversationRetentionSettings(
-                        load = { 7 },
+                        load = { ConversationRetention(7, 0) },
                         save = {
                             attempts++
                             if (attempts == 1) error("Enregistrement impossible")
+                            ConversationRetention(it.inactivityDays, it.nativeStartReserve ?: 0)
                         },
                     )
                 }
             }
         }
-        compose.onNodeWithText("Enregistrer le délai").performScrollTo().performClick()
+        compose.onNodeWithText("Enregistrer les réglages").performScrollTo().performClick()
         compose.onNodeWithText("Confirmer").performClick()
         compose.onNodeWithText("Enregistrement impossible").assertExists()
         compose.onNodeWithText("Confirmer").performClick()
-        compose.onNodeWithText("Délai enregistré").assertExists()
+        compose.onNodeWithText("Réglages enregistrés").assertExists()
     }
 }

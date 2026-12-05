@@ -14,7 +14,7 @@ vi.mock('../src/installation-transport', () => ({
     request(_path: string, url: string, options: RequestInit) { return fetch(url, options) }
   },
 }))
-vi.mock('../src/history-cache', () => ({ clearHistoryCache: async () => {} }))
+vi.mock('../src/history-cache', () => ({ clearHistoryCache: async () => {}, clearEarlierHistory: () => {} }))
 
 const request = vi.fn()
 let client: typeof import('../src/api')
@@ -97,6 +97,25 @@ it('preserves genuine application errors without starting recovery', async () =>
   await expect(client.api('/projects')).rejects.toMatchObject({ message: 'GitHub unavailable', status: 503 })
   expect(client.state.connectionLost).toBe(false)
   expect(vi.getTimerCount()).toBe(0)
+})
+
+it.each(['', '<h1>Too many requests</h1>'])('retries a plugin status read with an unparsable 429 body %j', async (body) => {
+  const { pluginRequest } = await import('../src/plugin-operations')
+  const page = { items: [], nextPage: null }
+  request
+    .mockResolvedValueOnce(json({ operation: 'job' }, 202))
+    .mockResolvedValueOnce(new Response(body, { status: 429 }))
+    .mockResolvedValueOnce(json({ state: 'completed', result: { kind: 'resourcePage', page } }))
+
+  const result = pluginRequest('/resource', { method: 'POST' })
+  await Promise.all([expect(result).resolves.toEqual(page), vi.advanceTimersByTimeAsync(1000)])
+
+  expect(request.mock.calls.map(([url, options]) => [url, options.method])).toEqual([
+    ['/api/installations/first/api/resource', 'POST'],
+    ['/api/installations/first/api/plugins/packages/operations/job', 'GET'],
+    ['/api/installations/first/api/plugins/packages/operations/job', 'GET'],
+  ])
+  expect(client.state.connectionLost).toBe(false)
 })
 
 it('cancels a pending read immediately while the shared connection probe can continue', async () => {
@@ -276,6 +295,35 @@ it('ignores an older MCP response that arrives after the page reload', async () 
   olderResponse.resolve(json({ mcps: [{ id: 'fixture-mcp', state: 'needs-auth' }] }))
   await older
   expect(client.state.mcps[0].state).toBe('connected')
+})
+
+it('applies a successful MCP response when the newer request failed', async () => {
+  client.state.installationRole = 'owner'
+  const olderResponse = Promise.withResolvers<Response>()
+  request.mockReturnValueOnce(olderResponse.promise)
+  request.mockResolvedValueOnce(json({ error: 'Too many requests' }, 429))
+  const older = client.refreshMcps()
+  await expect(client.refreshMcps()).rejects.toMatchObject({ status: 429 })
+  olderResponse.resolve(json({ mcps: [{ id: 'fixture-mcp', state: 'connected' }] }))
+  await older
+  expect(client.state.mcps).toEqual([{ id: 'fixture-mcp', state: 'connected' }])
+})
+
+it('ignores a pre-delete MCP list even when the subsequent read fails', async () => {
+  client.state.installationRole = 'owner'
+  const list = { mcps: [{ id: 'fixture-mcp', state: 'connected' }] }
+  request.mockResolvedValueOnce(json(list))
+  await client.refreshMcps()
+  const delayed = Promise.withResolvers<Response>()
+  request.mockReturnValueOnce(delayed.promise)
+  request.mockResolvedValueOnce(json({ error: 'Too many requests' }, 429))
+  const previous = client.refreshMcps()
+  client.fenceMcpRefresh()
+  client.state.mcps = []
+  await expect(client.refreshMcps()).rejects.toMatchObject({ status: 429 })
+  delayed.resolve(json(list))
+  await previous
+  expect(client.state.mcps).toEqual([])
 })
 
 it.each(['installation', 'account', 'sign-out'])('ignores an MCP response after changing %s', async (change) => {

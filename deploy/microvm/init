@@ -1,6 +1,7 @@
 #!/bin/sh
 # Minimal guest PID 1. The host never mounts this guest-controlled data disk.
 set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev || true
@@ -33,14 +34,47 @@ done
 ip link set lo up
 printf '127.0.0.1 localhost cairn\n' > /etc/hosts
 printf 'nameserver 1.1.1.1\noptions single-request-reopen\n' > /etc/resolv.conf
-export HOME=/home/node CODEX_HOME=/home/node/.codex
-export CAIRN_TOOLKIT_DIR=/opt/cairn-toolkit PNPM_HOME=/pnpm
-export PATH=/usr/local/bin:/home/node/.local/share/mise/shims:/usr/local/share/mise/shims:/pnpm/bin:/pnpm:/usr/bin:/bin:/usr/sbin:/sbin
 # /mnt is a separate read-only node control disk, preserved below oldroot by
-# pivot_root. Keep the retained image's bridge and tools; only trim is current.
+# pivot_root. Use its maintenance helpers with the retained bridge and data.
+control=/oldroot/mnt
+docker_pid=
+if [ -x /usr/bin/docker ] && [ -f "$control/docker-service.py" ]; then
+  mkdir -m 0755 /run/cairn-guest-docker
+  mkdir -m 0700 /run/cairn-guest-docker/privileged
+  /usr/bin/python3 -I -S "$control/docker-service.py" &
+  docker_pid=$!
+  attempts=0
+  while [ ! -f /run/cairn-guest-docker/ready ]; do
+    kill -0 "$docker_pid" 2>/dev/null || exit 1
+    attempts=$((attempts + 1))
+    [ "$attempts" -le 50 ] || exit 1
+    sleep 0.1
+  done
+  # Upgrade only the stock wrapper and leave the path writable in the overlay.
+  docker=/usr/local/bin/docker
+  if [ -x "$docker" ] && [ ! -L "$docker" ] && cmp -s "/oldroot$docker" "$docker"; then
+    temporary=
+    if temporary=$(mktemp /usr/local/bin/.cairn-docker.XXXXXX) &&
+       install -m 0755 "$control/docker-dispatch" "$temporary" &&
+       cp --attributes-only --preserve=mode,ownership "$docker" "$temporary" &&
+       mv -f "$temporary" "$docker"; then
+      :
+    else
+      [ -z "$temporary" ] || rm -f "$temporary" || true
+      # A full or read-only overlay can still run the guest. Use the current
+      # dispatcher for this boot without falling back to a turn-owned daemon.
+      echo "Using the guest Docker dispatcher for this boot only" >&2
+      fallback=/run/cairn-guest-docker/privileged/docker-dispatch
+      cp "$control/docker-dispatch" "$fallback"
+      cp --attributes-only --preserve=mode,ownership "$docker" "$fallback"
+      mount --bind "$fallback" "$docker"
+      mount -o remount,bind,ro "$docker"
+    fi
+  fi
+fi
 trim_pid=
-if [ -f /oldroot/mnt/trim.py ]; then
-  /usr/bin/python3 -I -S /oldroot/mnt/trim.py &
+if [ -f "$control/trim.py" ]; then
+  /usr/bin/python3 -I -S "$control/trim.py" &
   trim_pid=$!
   attempts=0
   while [ ! -f /run/cairn-trim.ready ]; do
@@ -50,7 +84,17 @@ if [ -f /oldroot/mnt/trim.py ]; then
     sleep 0.1
   done
 fi
-/usr/local/bin/cairn guest
+export HOME=/home/node CODEX_HOME=/home/node/.codex
+export CAIRN_TOOLKIT_DIR=/opt/cairn-toolkit PNPM_HOME=/pnpm
+# The image's ENV is not the guest's environment: agy must never update itself.
+export AGY_CLI_DISABLE_AUTO_UPDATE=true
+# Only the bridge and its agents need tool shims from the retained guest home.
+agent_path=/usr/local/bin:/home/node/.local/share/mise/shims:/usr/local/share/mise/shims:/pnpm/bin:/pnpm:/usr/bin:/bin:/usr/sbin:/sbin
+PATH="$agent_path" /usr/local/bin/cairn guest
+if [ -n "$docker_pid" ]; then
+  kill "$docker_pid" 2>/dev/null || true
+  wait "$docker_pid" 2>/dev/null || true
+fi
 if [ -n "$trim_pid" ]; then
   kill "$trim_pid" 2>/dev/null || true
   wait "$trim_pid" 2>/dev/null || true

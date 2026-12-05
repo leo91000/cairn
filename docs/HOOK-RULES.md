@@ -196,11 +196,23 @@ the limit. Only Cairn records the depth, beside the event and outside its payloa
 a plugin's payload cannot supply or lower it. A tool call that makes the service emit
 a plugin event again is not a chain Cairn can follow: the hourly caps bound it.
 
-The depth also follows mission runs started through `cairn_installation` and
-scheduled work created or edited by an agent. It is saved with that work and its
-run, independently of later input in the conversation that caused it. Manual
-context compaction is maintenance: it emits neither a new reply nor an end-of-turn
-hook, including when its events are observed after the next real turn starts.
+An agent's **Run now** carries the depth of its current turn into the Clock
+triggering. Automatic turns of migrated missions preserve the saved chain depth.
+A person who saves the migrated rule establishes a new origin for future turns.
+Manual context compaction leaves the chain and the turn's reported outcome intact.
+
+### Clock
+
+A Clock rule accepts a five-field cron or a single date in an IANA time zone.
+After an outage, it emits one triggering for missed slots and calculates its
+next slot from the time it runs. The event carries the scheduled time and the
+actual emission time. **Run now** triggers the same version immediately.
+
+**Schedule an agent** creates a Clock rule with the project, agent and brief.
+New turns start in fresh conversations. The overlap condition can skip the
+triggering while a conversation from the same rule is queued, working or waiting
+for a wakeup. A pending question leaves the next slot available. The complete
+editor can change that condition.
 
 ### History
 
@@ -225,8 +237,9 @@ with the values rules remembered on them: no rule reaches them anymore.
 
 Every action on the conversation of a key needs its creator's current access to that
 conversation's agent. Steering queues a message that Cairn delivers after the current
-turn, as for a person who writes again, also after a failed or stopped turn. A paused
-conversation cannot be steered or answered until a person resumes it.
+turn, as for a person who writes again. A paused conversation cannot be steered or
+answered until a person resumes it, nor can a conversation whose last turn failed until
+its next turn starts ([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)).
 `cancelConversation` stops the current turn like Stop in Cairn, which pauses the
 conversation. Only a person can resume it, including after a rule's cancellation.
 With nothing working, `cancelConversation` cancels scheduled wakeups and pending
@@ -389,13 +402,31 @@ and `cairn_installation`:
 
 `validate_hook_rule` checks a definition as saving would and returns problems located
 by JSON Pointer into the definition, with warnings. The catalog lists the hooks with
-their payload schemas and resource fields, the plugin tools with their input schemas,
+their title (the manifest's optional `title`, otherwise the hook's name), the plugin's
+brand, payload schemas and resource fields, the plugin tools with their input schemas,
 each action kind with its JSON Schema, the conditions, operators, Cairn functions,
 variables, the agents the caller may designate and the limits. A member is offered
 only the agents they may use.
 
 A rule created through the public MCP, which needs the manage scope, belongs to the
 owner who authorized the client.
+
+### The editor
+
+On the web and Android the rule is drawn on a canvas, from its starting node through
+its steps; the canvas fills the editor and is moved by dragging. A new rule starts from
+an empty starting node; touching it lists the events the person's agents may listen
+to, by plugin instance, with the plugin's mark and the hook's title, then asks whose
+rights to use when several agents hold the chosen hook and none was settled yet (by
+the page that opened the editor, an earlier choice, or an agent that holds it too). Choosing the Clock then asks
+when it runs; its starting node reopens that schedule. The starting node then shows
+the event, its instance (for the Clock, its schedule) and the execution agent. A plugin page that opens the editor
+for one of its instances starts from that instance's first hook. The « + » on each
+link adds a step; touching a step edits it in a panel. A rule being created is not
+judged before its first save attempt: until then its status reads Draft and its nodes
+carry no marks; only the editor of the step being edited lists that step's problems.
+Saving too early names what is missing and shakes the node concerned; an unnamed rule takes its
+event's title. Description and hourly limits are in a separate sheet.
 
 ### Agents with installation access
 
@@ -406,8 +437,7 @@ for one person who remains, when it writes, the owner or a member with access to
 conversation's agent, in a conversation that meets every provenance condition of
 ADR-0075:
 
-- the run belongs to a conversation, never to a task (scheduled, manual or delegated)
-  or a mission;
+- the run belongs to an active conversation a person started;
 - this person created the conversation from the web, Android or the public MCP, and
   wrote every entry since: messages, steers, answers to questions and edits of a
   queued message, which count as entries of whoever edits. An entry by a rule, an

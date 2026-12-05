@@ -25,6 +25,32 @@ fn origin_schema() -> Value {
     })
 }
 
+/// The payload Cairn emits for its Clock hook (ADR-0094).
+pub(crate) fn clock_payload() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "scheduledAt": {
+                "type": ["string", "null"],
+                "description": "The scheduled date and time in RFC 3339 format, or null when triggered with Run now.",
+            },
+            "emittedAt": {
+                "type": "string",
+                "description": "When Cairn emitted the event, in RFC 3339 format.",
+            },
+            "timezone": {
+                "type": "string",
+                "description": "The IANA timezone configured on the rule.",
+            },
+            "manual": {
+                "type": "boolean",
+                "description": "True when triggered with Run now instead of waiting for the clock.",
+            },
+        },
+        "required": ["emittedAt", "timezone", "manual"],
+    })
+}
+
 /// The payload Cairn emits for each of its hooks.
 pub(crate) fn cairn_payload(hook: CairnHookKind) -> Value {
     let mut properties = json!({
@@ -133,7 +159,7 @@ fn action(kind: &str) -> (&'static str, &'static str, bool) {
         ),
         "steerConversation" => (
             "Steer a conversation",
-            "Sends a message to the conversation bound to a key, after its current turn. Fails while it is paused, until a person resumes it.",
+            "Sends a message to the conversation bound to a key, after its current turn. Fails while it is paused, until a person resumes it, and after a failed turn, until its next turn starts.",
             true,
         ),
         "cancelConversation" => (
@@ -143,7 +169,7 @@ fn action(kind: &str) -> (&'static str, &'static str, bool) {
         ),
         "answerQuestion" => (
             "Answer a question",
-            "Answers the oldest pending question of the conversation bound to a key: a text for every question, or an object by question id. Fails while it is paused, until a person resumes it.",
+            "Answers the oldest pending question of the conversation bound to a key: a text for every question, or an object by question id. Fails while it is paused, until a person resumes it, and after a failed turn, until its next turn starts.",
             false,
         ),
         "storeValue" => (
@@ -235,6 +261,11 @@ fn conditions() -> Vec<RuleCatalogEntry> {
             "authorQuota",
             "Author quota",
             "The author triggered this rule fewer times than a limit within a window. Triggerings that acted count, once each, for the authors their quota conditions examined.",
+        ),
+        entry(
+            "ruleConversationWorking",
+            "A conversation started by this rule is working",
+            "True while any active conversation started by this rule has a turn queued, running or waiting for a wakeup. An unanswered question alone does not count.",
         ),
     ]
 }
@@ -387,10 +418,11 @@ pub(crate) async fn build(
                     instance_id,
                     hook: hook.name.clone(),
                 },
-                title: format!("{} · {}", instance.name, hook.name),
+                title: hook.title.clone().unwrap_or_else(|| hook.name.clone()),
                 description: hook.description.clone(),
                 plugin_id: Some(instance.plugin_id.clone()),
                 instance_name: Some(instance.name.clone()),
+                brand: manifest.brand.clone(),
                 payload_schema: hook.payload_schema.clone(),
                 resource_fields: hook.resource_fields.clone(),
                 agent_ids: holders,
@@ -421,6 +453,22 @@ pub(crate) async fn build(
         .iter()
         .map(|profile| profile.id)
         .collect::<Vec<_>>();
+    hooks.push(RuleCatalogHook {
+        trigger: HookRuleTrigger::Clock {
+            cron: Some("0 9 * * *".into()),
+            at: None,
+            timezone: "Europe/Paris".into(),
+        },
+        title: "Clock".into(),
+        description: "Runs on a 5-field cron schedule or at a single date, in an IANA timezone."
+            .into(),
+        plugin_id: None,
+        instance_name: None,
+        brand: None,
+        payload_schema: clock_payload(),
+        resource_fields: Vec::new(),
+        agent_ids: every.clone(),
+    });
     for hook in CairnHookKind::ALL {
         let (title, description) = cairn_hook(hook);
         hooks.push(RuleCatalogHook {
@@ -429,6 +477,7 @@ pub(crate) async fn build(
             description: description.into(),
             plugin_id: None,
             instance_name: None,
+            brand: None,
             payload_schema: cairn_payload(hook),
             resource_fields: Vec::new(),
             agent_ids: every.clone(),

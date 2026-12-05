@@ -8,6 +8,8 @@ use crate::{
 use serde_json::{Value, json};
 
 const MAX_AUTHORITY_DEPTH: usize = 16;
+const AUTHORITY_TTL_MS: i64 = 60_000;
+const AUTHORITY_REFRESH_MS: i64 = 15_000;
 
 tokio::task_local! { pub static CALLER: Option<String>; }
 
@@ -88,12 +90,55 @@ fn explicit(list: &Value, id: &str) -> bool {
         .is_some_and(|values| values.iter().any(|value| value == id))
 }
 
-fn current_account(db: &Db<'_>, account: &str) -> Result<bool> {
-    let authority = db.kv("native-authority")?.unwrap_or_default();
-    Ok(authority["observedAt"]
-        .as_i64()
-        .is_some_and(|at| (0..=60_000).contains(&(crate::config::now() - at)))
-        && authority["accounts"].get(account).is_some())
+pub(crate) struct AuthorityProof(Value);
+
+impl AuthorityProof {
+    pub(crate) fn load(db: &Db<'_>) -> Result<Self> {
+        Ok(Self(db.kv("native-authority")?.unwrap_or_default()))
+    }
+
+    fn age_at(&self, now: i64) -> Option<i64> {
+        now.checked_sub(self.0["observedAt"].as_i64()?)
+            .filter(|age| *age >= 0)
+    }
+
+    pub(crate) fn was_replaced(&self, db: &Db<'_>) -> Result<bool> {
+        Ok(self.0 != Self::load(db)?.0)
+    }
+
+    fn current_account(&self, account: &str) -> bool {
+        self.age_at(crate::config::now())
+            .is_some_and(|age| age <= AUTHORITY_TTL_MS)
+            && self.0["accounts"].get(account).is_some()
+    }
+
+    pub(crate) fn account_can_use_agent(
+        &self,
+        db: &Db<'_>,
+        account: &str,
+        agent: &str,
+    ) -> Result<bool> {
+        if !self.current_account(account) {
+            return Ok(false);
+        }
+        let Some(access) = self.0["accounts"][account]["accessId"].as_str() else {
+            return Ok(false);
+        };
+        // Beacon identifies owner access separately from a member's grant generation.
+        if access
+            .strip_prefix("owner:")
+            .and_then(|owner| owner.split_once(':'))
+            .is_some_and(|(_, owner)| owner == account)
+        {
+            return Ok(true);
+        }
+        db.membership_uses_agent(account, access, agent)
+    }
+
+    pub(crate) fn lease_remaining_ms(&self, now: i64) -> u64 {
+        self.age_at(now)
+            .map_or(0, |age| (AUTHORITY_TTL_MS - age).max(0) as u64)
+    }
 }
 
 /// These fields are written only after authenticated input parsing. Unknown
@@ -211,72 +256,23 @@ pub(crate) fn apply(record: &mut Value, grant: &Value) {
     }
 }
 
-/// Scheduled commitments retain their author and every directing editor. An
-/// edit cannot replace an earlier person's host authority with its own.
-pub(crate) fn task_grant(
-    db: &Db<'_>,
-    task: &Value,
-    previous: Option<&Value>,
-    source: &Origin,
-) -> Result<Value> {
-    let agent = db
-        .agent_snapshot(text(task, "agentId"))?
-        .unwrap_or_default();
-    let mut grant = provenance(db, source)?;
-    let mut people = principals(&grant).as_array().cloned().unwrap_or_default();
-    if let Some(previous) = previous {
-        merge_plugin_grants(&mut grant, previous);
-        for person in principals(previous).as_array().into_iter().flatten() {
-            if !people.contains(person) {
-                people.push(person.clone());
-            }
-        }
-        if previous["nativeProvenanceUnknown"] != false {
-            grant["nativeProvenanceUnknown"] = true.into();
-        }
-        if previous["nativeParentRunId"].is_string() {
-            if grant["nativeParentRunId"].is_string()
-                && grant["nativeParentRunId"] != previous["nativeParentRunId"]
-            {
-                if native(&agent) {
-                    return Err(Error::forbidden(
-                        "A task cannot combine unrelated native delegation grants.",
-                    ));
-                }
-                grant["nativeProvenanceUnknown"] = true.into();
-            }
-            grant["nativeParentRunId"] = previous["nativeParentRunId"].clone();
-            grant["nativeParentAccess"] = previous["nativeParentAccess"].clone();
-            let nodes = grant["nativeAuthorityNodes"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            grant["nativeAuthorityNodes"] = nodes
-                .into_iter()
-                .filter(|node| {
-                    node.as_str()
-                        .is_some_and(|node| explicit(&previous["nativeAuthorityNodes"], node))
-                })
-                .collect::<Vec<_>>()
-                .into();
-        }
-    }
-    if let Some(author) = task["authorId"].as_str()
-        && !people.iter().any(|person| person == author)
-    {
-        people.push(author.into());
-    }
-    grant["nativePrincipals"] = people.into();
-    authorize_origin(db, &agent, &Origin::Stored(grant))
-}
-
 /// Admission and renewal follow current grants all the way to the human origin.
 /// Parent node limits are a ceiling; descendants cannot add a node or caller.
 pub fn allows(db: &Db<'_>, run: &Value, node: &Value) -> Result<bool> {
     let agent = db
         .agent_snapshot(crate::nodes::run_agent(run))?
         .unwrap_or_default();
-    allows_agent(db, run, node, &agent, Admission::Execution)
+    allows_with_proof(db, run, node, &agent, &AuthorityProof::load(db)?)
+}
+
+pub(crate) fn allows_with_proof(
+    db: &Db<'_>,
+    run: &Value,
+    node: &Value,
+    agent: &Value,
+    proof: &AuthorityProof,
+) -> Result<bool> {
+    allows_agent(db, run, node, agent, Admission::Execution, proof)
 }
 
 pub(crate) fn merge_plugin_grants(grant: &mut Value, previous: &Value) {
@@ -297,7 +293,12 @@ pub(crate) fn merge_plugin_grants(grant: &mut Value, previous: &Value) {
 
 /// A plugin delegates its saved native grant, never an external person's claimed
 /// Cairn identity. Lease renewal follows that live connection and its owner.
-fn plugin_grants_allow(db: &Db<'_>, scope: &Value, node: &Value) -> Result<bool> {
+fn plugin_grants_allow(
+    db: &Db<'_>,
+    scope: &Value,
+    node: &Value,
+    proof: &AuthorityProof,
+) -> Result<bool> {
     let grants = &scope["nativePluginGrants"];
     if grants.is_null() {
         return Ok(true);
@@ -305,7 +306,6 @@ fn plugin_grants_allow(db: &Db<'_>, scope: &Value, node: &Value) -> Result<bool>
     let Some(grants) = grants.as_array() else {
         return Ok(false);
     };
-    let authority = db.kv("native-authority")?.unwrap_or_default();
     for grant in grants {
         let Some(value) = db.plugin_instance(text(grant, "connectionId"))? else {
             return Ok(false);
@@ -320,8 +320,8 @@ fn plugin_grants_allow(db: &Db<'_>, scope: &Value, node: &Value) -> Result<bool>
             || connection.revision != grant["revision"]
             || !connection.allows(text(grant, "authorId"))
             || connection.agent_id != scope["snapshot"]["agent"]["id"]
-            || !current_account(db, owner)?
-            || authority["accounts"][owner]["accessId"]
+            || !proof.current_account(owner)
+            || proof.0["accounts"][owner]["accessId"]
                 != serde_json::to_value(&connection.owner_access_id)?
             || connection
                 .native_authority
@@ -344,7 +344,14 @@ fn authority_allows(db: &Db<'_>, run: &Value, node: &Value) -> Result<bool> {
     let agent = db
         .agent_snapshot(crate::nodes::run_agent(run))?
         .unwrap_or_default();
-    allows_agent(db, run, node, &agent, Admission::Authority)
+    allows_agent(
+        db,
+        run,
+        node,
+        &agent,
+        Admission::Authority,
+        &AuthorityProof::load(db)?,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -359,6 +366,7 @@ fn allows_agent(
     node: &Value,
     agent: &Value,
     admission: Admission,
+    proof: &AuthorityProof,
 ) -> Result<bool> {
     if !supports(agent, "native")
         || !supports(&run["snapshot"]["agent"], "native")
@@ -371,14 +379,6 @@ fn allows_agent(
     {
         return Ok(false);
     }
-    if run["trigger"] == "schedule" {
-        let Some(author) = run["snapshot"]["task"]["authorId"].as_str() else {
-            return Ok(false);
-        };
-        if !explicit(&node["nativeAccounts"], author) || !current_account(db, author)? {
-            return Ok(false);
-        }
-    }
     let mut scope = run.clone();
     let mut seen = std::collections::HashSet::new();
     if let Some(id) = run["id"].as_str() {
@@ -390,7 +390,7 @@ fn allows_agent(
         if scope["nativeProvenanceUnknown"] == true
             || !explicit(&scope["nativeAuthorityNodes"], text(node, "id"))
             || principals(&scope).as_array().is_none_or(Vec::is_empty)
-            || !plugin_grants_allow(db, &scope, node)?
+            || !plugin_grants_allow(db, &scope, node, proof)?
         {
             return Ok(false);
         }
@@ -398,7 +398,7 @@ fn allows_agent(
             let Some(person) = person.as_str() else {
                 return Ok(false);
             };
-            if !explicit(&node["nativeAccounts"], person) || !current_account(db, person)? {
+            if !explicit(&node["nativeAccounts"], person) || !proof.current_account(person) {
                 return Ok(false);
             }
         }
@@ -451,11 +451,11 @@ pub(crate) fn authorize_origin_on_node(
         return Ok(grant);
     }
 
-    // Saved tasks and rules are stored origins. An edit never replaces unknown provenance,
+    // Saved rules are stored origins. An edit never replaces unknown provenance,
     // so a fresh authenticated commitment is the only way back to native execution.
     if matches!(source, Origin::Stored(_)) && grant["nativeProvenanceUnknown"] != false {
         return Err(Error::forbidden(
-            "This mission has no recorded native authority, so it cannot run on a native node. A trusted person must create it again, for example by duplicating it.",
+            "This rule has no recorded native authority, so it cannot reach a native node. Its creator must save or duplicate it again.",
         ));
     }
 
@@ -691,26 +691,16 @@ pub(crate) fn run_authorization(
     move |db| authorize_run_in(db, &id, &source)
 }
 
-fn authority_age(value: &Value) -> Option<i64> {
-    value["observedAt"]
-        .as_i64()
-        .map(|at| crate::config::now() - at)
-        .filter(|age| *age >= 0)
-}
-
 pub async fn refresh(s: &Service) -> Result<()> {
     let _refresh = s.native_authority_refresh.lock().await;
     refresh_locked(s).await
 }
 
 async fn refresh_locked(s: &Service) -> Result<()> {
-    let recent = s
-        .store
-        .kv("native-authority")
-        .await?
-        .as_ref()
-        .and_then(authority_age)
-        .is_some_and(|age| age < 15_000);
+    let proof = s.store.read(|db| AuthorityProof::load(db)).await?;
+    let recent = proof
+        .age_at(crate::config::now())
+        .is_some_and(|age| age < AUTHORITY_REFRESH_MS);
     if recent {
         return Ok(());
     }
@@ -727,20 +717,20 @@ async fn refresh_locked(s: &Service) -> Result<()> {
     Ok(())
 }
 
-/// A still-valid proof can renew existing work while its refresh runs in the
-/// background. The lease writer caps grants at that proof's original deadline.
-pub(crate) async fn refresh_for_heartbeat(s: &Service) -> Result<()> {
-    let age = s
-        .store
-        .kv("native-authority")
-        .await?
-        .as_ref()
-        .and_then(authority_age);
-    if !age.is_some_and(|age| age < 60_000) {
-        return refresh(s).await;
-    }
-    if age.is_some_and(|age| age < 15_000) {
-        return Ok(());
+/// Capture the Beacon proof used by this heartbeat before starting a background
+/// refresh. The lease writer checks live local grants and caps renewals at this
+/// proof's deadline even if Beacon publishes a replacement in the meantime.
+pub(crate) async fn proof_for_heartbeat(s: &Service) -> Result<AuthorityProof> {
+    let proof = s.store.read(|db| AuthorityProof::load(db)).await?;
+    let Some(age) = proof
+        .age_at(crate::config::now())
+        .filter(|age| *age < AUTHORITY_TTL_MS)
+    else {
+        refresh(s).await?;
+        return s.store.read(|db| AuthorityProof::load(db)).await;
+    };
+    if age < AUTHORITY_REFRESH_MS {
+        return Ok(proof);
     }
     if let Ok(guard) = s.native_authority_refresh.clone().try_lock_owned() {
         let s = s.clone();
@@ -754,12 +744,7 @@ pub(crate) async fn refresh_for_heartbeat(s: &Service) -> Result<()> {
             }
         });
     }
-    Ok(())
-}
-
-pub(crate) fn lease_remaining_ms(db: &Db<'_>) -> Result<u64> {
-    let authority = db.kv("native-authority")?.unwrap_or_default();
-    Ok(authority_age(&authority).map_or(0, |age| 60_000_i64.saturating_sub(age).max(0) as u64))
+    Ok(proof)
 }
 
 pub async fn refresh_agent(s: &Service, agent: &str) -> Result<()> {

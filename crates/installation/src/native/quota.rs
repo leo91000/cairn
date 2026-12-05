@@ -1,14 +1,21 @@
 //! Kernel project quotas for native directories, including their managed tmp and Docker data.
-use crate::error::{Error, Result};
+use crate::{
+    error::{Error, Result},
+    nodes::disk_capacity::WorkQuotaGeometry,
+};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::File,
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
+    sync::{Mutex, OnceLock},
 };
+
+pub(super) mod migration;
 
 #[repr(C)]
 #[derive(Default)]
@@ -57,6 +64,309 @@ fn filesystem_identity(file: &File) -> Result<Vec<u8>> {
     crate::storage::policy::filesystem_id(file).map_err(Into::into)
 }
 
+const EXT4_MAGIC: i64 = 0xef53;
+const XFS_MAGIC: i64 = 0x5846_5342;
+// XFS_IOC_FSGEOMETRY_V1 and Q_XGETQSTATV.
+const XFS_GEOMETRY: libc::c_ulong = 0x8070_5864;
+const QUOTA_STATE: u32 = 0x5808;
+const XFS_PROJECT_ID_32: u32 = 1 << 11;
+const XFS_REFLINK: u32 = 1 << 20;
+const PROJECT_ACCOUNTING: u16 = 0x10;
+const PROJECT_ENFORCEMENT: u16 = 0x20;
+
+/// The two filesystems whose project quotas the controller enforces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Pool {
+    Ext4,
+    Xfs,
+}
+
+impl Pool {
+    fn of(file: &File) -> Result<Option<Self>> {
+        Ok(match filesystem(file)?.f_type as i64 {
+            EXT4_MAGIC => Some(Self::Ext4),
+            XFS_MAGIC => Some(Self::Xfs),
+            _ => None,
+        })
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Xfs => "xfs",
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct XfsGeometry {
+    block_size: u32,
+    realtime_extent_size: u32,
+    group_blocks: u32,
+    group_count: u32,
+    log_blocks: u32,
+    sector_size: u32,
+    inode_size: u32,
+    inode_max_percent: u32,
+    data_blocks: u64,
+    realtime_blocks: u64,
+    realtime_extents: u64,
+    log_start: u64,
+    uuid: [u8; 16],
+    stripe_unit: u32,
+    stripe_width: u32,
+    version: i32,
+    flags: u32,
+    log_sector_size: u32,
+    realtime_sector_size: u32,
+    directory_block_size: u32,
+}
+
+fn xfs_geometry(file: &File) -> Result<XfsGeometry> {
+    let mut geometry = XfsGeometry::default();
+    if unsafe { libc::ioctl(file.as_raw_fd(), XFS_GEOMETRY, &mut geometry) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(geometry)
+}
+
+#[repr(C)]
+struct QuotaState {
+    version: i8,
+    padding: u8,
+    flags: u16,
+    remainder: [u8; 156],
+}
+
+/// Accounting alone is not enough: XFS can account project usage without
+/// enforcing it (`pqnoenforce`), which ext4 mounts never report as enforced.
+fn project_enforced(file: &File) -> bool {
+    let mut state = QuotaState {
+        version: 1,
+        padding: 0,
+        flags: 0,
+        remainder: [0; 156],
+    };
+    let queried = unsafe {
+        libc::syscall(
+            libc::SYS_quotactl_fd,
+            file.as_raw_fd(),
+            (QUOTA_STATE << 8) | 2,
+            0,
+            &mut state,
+        )
+    } == 0;
+    queried
+        && state.flags & (PROJECT_ACCOUNTING | PROJECT_ENFORCEMENT)
+            == PROJECT_ACCOUNTING | PROJECT_ENFORCEMENT
+}
+
+/// XFS reports its block device number as `f_fsid`, which a loop or device
+/// mapper device can change across reboots. Bind its records to the UUID
+/// instead; ext4 derives `f_fsid` from its UUID, so its records are unchanged.
+pub(in crate::native) fn pool_identity(file: &File) -> Result<Vec<u8>> {
+    if Pool::of(file)? != Some(Pool::Xfs) {
+        return filesystem_identity(file);
+    }
+    let uuid = xfs_geometry(file)?.uuid;
+    if uuid == [0; 16] {
+        return Err(Error::unavailable(
+            "Native data pool has no stable filesystem UUID.",
+        ));
+    }
+    Ok(uuid.to_vec())
+}
+
+/// Whether the pool shares blocks between clones. ext4 always copies.
+pub(super) fn reflink(file: &File) -> Result<bool> {
+    Ok(Pool::of(file)? == Some(Pool::Xfs) && xfs_geometry(file)?.flags & XFS_REFLINK != 0)
+}
+
+/// Inodes the pool can hold for workloads. ext4 fixes this at mkfs time. XFS
+/// allocates inodes dynamically and shrinks `f_files` as data fills the pool,
+/// so use its static ceiling: a grant's inode limit must not drop as the pool
+/// fills, or a later resize would reject an environment's existing inodes.
+fn inode_capacity(pool: &File, status: &libc::statfs) -> Result<u64> {
+    if Pool::of(pool)? != Some(Pool::Xfs) {
+        return Ok(status.f_files);
+    }
+    let geometry = xfs_geometry(pool)?;
+    Ok(xfs_inode_capacity(&geometry).max(status.f_files))
+}
+
+fn ext4_superblock_allocation_unit(
+    superblock: &[u8; 1024],
+    block_size: u64,
+    filesystem_id: &[u8],
+) -> Option<u64> {
+    const BIGALLOC: u32 = 0x200;
+    let read_u32 = |offset| u32::from_le_bytes(superblock[offset..offset + 4].try_into().unwrap());
+    let unit_at = |offset| 1u64.checked_shl(10u32.checked_add(read_u32(offset))?);
+    let magic = u16::from_le_bytes(superblock[0x38..0x3a].try_into().unwrap());
+    let unit = unit_at(0x1c)?;
+    let uuid_left = u64::from_le_bytes(superblock[0x68..0x70].try_into().unwrap());
+    let uuid_right = u64::from_le_bytes(superblock[0x70..0x78].try_into().unwrap());
+    // The kernel folds the ext4 UUID to two native-endian words in f_fsid.
+    let folded = uuid_left ^ uuid_right;
+    let mut expected_id = [0; 8];
+    expected_id[..4].copy_from_slice(&(folded as u32).to_ne_bytes());
+    expected_id[4..].copy_from_slice(&((folded >> 32) as u32).to_ne_bytes());
+    if i64::from(magic) != EXT4_MAGIC
+        || filesystem_id != expected_id
+        || unit_at(0x18)? != block_size
+        || unit < block_size
+        || unit >= 1 << 31
+        || (read_u32(0x64) & BIGALLOC == 0 && unit != block_size)
+    {
+        return None;
+    }
+    let clusters = u64::from(read_u32(0x24));
+    (clusters > 0 && clusters * (unit / block_size) == u64::from(read_u32(0x20))).then_some(unit)
+}
+
+fn read_allocation_unit(directory: &File, device: u64, filesystem_id: &[u8]) -> Option<u64> {
+    match Pool::of(directory).ok()?? {
+        Pool::Ext4 => {
+            // Resolve only the mounted filesystem's kernel device number and
+            // read its verified primary superblock without allocating locally.
+            let major = libc::major(device);
+            let minor = libc::minor(device);
+            let event =
+                std::fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/uevent")).ok()?;
+            let name = Path::new(
+                event
+                    .lines()
+                    .find_map(|line| line.strip_prefix("DEVNAME="))?,
+            );
+            if name.as_os_str().is_empty()
+                || !name
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            let block = open(&Path::new("/dev").join(name)).ok()?;
+            let metadata = block.metadata().ok()?;
+            if !metadata.file_type().is_block_device() || metadata.rdev() != device {
+                return None;
+            }
+            let mut superblock = [0; 1024];
+            block.read_exact_at(&mut superblock, 1024).ok()?;
+            let block_size = u64::try_from(filesystem(directory).ok()?.f_bsize).ok()?;
+            ext4_superblock_allocation_unit(&superblock, block_size, filesystem_id)
+        }
+        Pool::Xfs => {
+            const RTINHERIT: u32 = 0x100;
+            const EXTSZINHERIT: u32 = 0x1000;
+            let geometry = xfs_geometry(directory).ok()?;
+            let attrs = attributes(directory).ok()?;
+            let block_size = u64::from(geometry.block_size);
+            let unit = if attrs.flags & RTINHERIT != 0 {
+                block_size.checked_mul(u64::from(geometry.realtime_extent_size))?
+            } else {
+                block_size
+            };
+            if unit == 0 {
+                return None;
+            }
+            if attrs.flags & EXTSZINHERIT == 0 {
+                return Some(unit);
+            }
+            let hint = u64::from(attrs.extent_size);
+            (hint >= unit && hint.is_multiple_of(unit)).then_some(hint)
+        }
+    }
+}
+
+fn probe_allocation_unit(path: &Path, device: u64) -> Option<u64> {
+    let probe = tempfile::tempfile_in(path).ok()?;
+    if probe.metadata().ok()?.dev() != device
+        || unsafe { libc::fallocate(probe.as_raw_fd(), 0, 0, 1) } != 0
+    {
+        return None;
+    }
+    let unit = probe.metadata().ok()?.blocks().saturating_mul(512);
+    (unit > 0).then_some(unit)
+}
+
+/// Ordinary block size can understate an allocation cluster. Measure an extent
+/// when possible and recover geometry from the actual mount when it cannot allocate.
+pub(super) fn observed_allocation_unit(path: &Path) -> Option<u64> {
+    type MountUnits = Mutex<HashMap<(u64, Vec<u8>, u64), u64>>;
+    static UNITS: OnceLock<MountUnits> = OnceLock::new();
+
+    let directory = open(path).ok()?;
+    let mut status = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    if unsafe {
+        libc::statx(
+            directory.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_MNT_ID,
+            status.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return None;
+    }
+    let status = unsafe { status.assume_init() };
+    if status.stx_mask & libc::STATX_MNT_ID == 0 {
+        return None;
+    }
+    let metadata = directory.metadata().ok()?;
+    // XFS allocation hints may differ between directories on the same mount.
+    let mount = (
+        status.stx_mnt_id,
+        pool_identity(&directory).ok()?,
+        metadata.ino(),
+    );
+    let mut units = UNITS.get_or_init(MountUnits::default).lock().ok()?;
+    if let Some(&unit) = units.get(&mount) {
+        return Some(unit);
+    }
+    let unit = probe_allocation_unit(path, metadata.dev())
+        .or_else(|| read_allocation_unit(&directory, metadata.dev(), &mount.1))?;
+    units.insert(mount, unit);
+    Some(unit)
+}
+
+pub(super) fn project_quota_geometry(path: &Path) -> Result<WorkQuotaGeometry> {
+    let pool = open(path)?;
+    let status = filesystem(&pool)?;
+    let total_bytes = status.f_blocks.saturating_mul(status.f_bsize as u64).max(1);
+    let inodes = inode_capacity(&pool, &status)?;
+    Ok(WorkQuotaGeometry {
+        total_bytes,
+        workload_inodes: inodes.saturating_sub((inodes / 100).max(64)),
+        allocation_unit: observed_allocation_unit(path).unwrap_or(0),
+    })
+}
+
+fn xfs_inode_capacity(geometry: &XfsGeometry) -> u64 {
+    // mkfs.xfs maxpct=0 allows all data blocks to hold inodes.
+    let percentage = match geometry.inode_max_percent {
+        0 => 100,
+        limit => limit,
+    };
+    let ceiling =
+        u128::from(geometry.data_blocks) * u128::from(geometry.block_size) * u128::from(percentage)
+            / 100
+            / u128::from(geometry.inode_size.max(1));
+    u64::try_from(ceiling).unwrap_or(u64::MAX)
+}
+
+pub(super) fn describe(state: &Path) -> Result<serde_json::Value> {
+    let pool = open(&super::workspace::data_root(state))?;
+    let kind = Pool::of(&pool)?
+        .ok_or_else(|| Error::unavailable("Unsupported native data pool filesystem."))?;
+    Ok(serde_json::json!({
+        "filesystem": kind.name(),
+        "reflink": reflink(&pool)?,
+        "projectQuotaEnforced": project_enforced(&pool),
+    }))
+}
+
 /// This node owns project IDs on its dedicated state filesystem. No automatic
 /// remount, quota activation or filesystem conversion is performed here.
 pub(super) fn require(state: &Path) -> Result<()> {
@@ -73,11 +383,18 @@ pub(super) fn require(state: &Path) -> Result<()> {
             "Native data and controller state require separate filesystems so exhausted data inodes cannot block recovery.",
         ));
     }
-    if filesystem(&file)?.f_type != libc::EXT4_SUPER_MAGIC {
+    let Some(kind) = Pool::of(&file)? else {
         return Err(Error::unavailable(
-            "Native directories require a dedicated ext4 native-data filesystem with enforced project quotas.",
+            "Native directories require a dedicated XFS or ext4 native-data filesystem with enforced project quotas.",
+        ));
+    };
+    if kind == Pool::Xfs && xfs_geometry(&file)?.flags & XFS_PROJECT_ID_32 == 0 {
+        return Err(Error::unavailable(
+            "The XFS native-data filesystem must support 32-bit project IDs (mkfs.xfs -i projid32bit=1).",
         ));
     }
+    // Both filesystems list `prjquota` among their super options only when
+    // project quotas are enforced; XFS shows `pqnoenforce` for accounting only.
     let mounted = std::fs::read_to_string("/proc/self/mountinfo")?
         .lines()
         .any(|line| {
@@ -101,9 +418,9 @@ pub(super) fn require(state: &Path) -> Result<()> {
             &mut information,
         )
     } == 0;
-    if !mounted || !enabled {
+    if !mounted || !enabled || !project_enforced(&file) {
         return Err(Error::unavailable(
-            "Mount the native-data filesystem with enforced ext4 project quotas before starting this node; see docs/NATIVE-NODES.md.",
+            "Mount the native-data filesystem with enforced project quotas (-o prjquota) before starting this node; see docs/NATIVE-NODES.md.",
         ));
     }
     Ok(())
@@ -133,6 +450,10 @@ pub(in crate::native) fn project_io(file: &File) -> std::io::Result<u32> {
 }
 
 pub(in crate::native) fn owned_project(root: &Path, file: &File) -> Result<u32> {
+    Ok(quota_owner(root, file)?.project)
+}
+
+fn quota_owner(root: &Path, file: &File) -> Result<Ownership> {
     let parent = super::workspace::control_for_workload(root)?;
     let owner: Ownership =
         serde_json::from_slice(&std::fs::read(parent.join("quota-owner.json"))?)?;
@@ -140,7 +461,7 @@ pub(in crate::native) fn owned_project(root: &Path, file: &File) -> Result<u32> 
     if project_io(file)? != owner.project {
         return Err(Error::conflict("Native workload quota ownership changed."));
     }
-    Ok(owner.project)
+    Ok(owner)
 }
 
 fn set_project(file: &File, project: u32) -> Result<()> {
@@ -180,6 +501,122 @@ fn operation(file: &File, command: u32, project: u32, quota: &mut Quota) -> Resu
     })
 }
 
+/// XFS frees a project's quota record once it has no usage and no limits,
+/// where ext4 keeps an empty one. Both mean nothing is charged or limited.
+fn current(file: &File, project: u32) -> Result<Quota> {
+    let mut quota = Quota::default();
+    match control(file, 0x800007, project, &mut quota) {
+        Ok(()) => Ok(quota),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
+            Ok(Quota::default())
+        }
+        Err(error) => Err(Error::unavailable(format!(
+            "Native project quota operation failed: {error}"
+        ))),
+    }
+}
+
+/// Collect ext4 project usage without subtracting mutable active backing
+/// from an independent inventory of retained work. Charge the physical
+/// bytes used by filesystem bookkeeping to the shared pool.
+pub(super) fn exclusive_usage(
+    state: &Path,
+    active: impl Iterator<Item = (String, String)>,
+    sampled_pool_bytes: u64,
+) -> Result<Option<crate::nodes::disk_capacity::ExclusivePoolUsage>> {
+    let _guard = super::disk::try_storage_lock(
+        state,
+        "native_storage_distinct_quota_sample",
+        "",
+        "Native storage is busy.",
+    )?;
+    exclusive_usage_with_storage(state, active, sampled_pool_bytes)
+}
+
+/// The caller holds the storage gate throughout this sample.
+pub(super) fn exclusive_usage_with_storage(
+    state: &Path,
+    active: impl Iterator<Item = (String, String)>,
+    sampled_pool_bytes: u64,
+) -> Result<Option<crate::nodes::disk_capacity::ExclusivePoolUsage>> {
+    use crate::nodes::disk_capacity::ExclusivePoolUsage;
+    use std::collections::{HashMap, HashSet};
+
+    let path = super::workspace::data_root(state);
+    let pool = open(&path)?;
+    if Pool::of(&pool)? != Some(Pool::Ext4) || !project_enforced(&pool) {
+        return Ok(None);
+    }
+    let pool_device = pool.metadata()?.dev();
+    let mut owners = HashMap::new();
+    for (attempt, run) in active {
+        let marker = super::workspace::directory(state, &run)?.join("attempt");
+        if !std::fs::read_to_string(marker).is_ok_and(|owner| owner == attempt) {
+            continue;
+        }
+        let workload = super::workspace::workload(state, &run)?;
+        let Ok(file) = open(&workload) else {
+            continue;
+        };
+        if file.metadata()?.dev() != pool_device {
+            continue;
+        }
+        if let Ok(project) = owned_project(&workload, &file)
+            && project != 0
+            && owners.insert(project, attempt).is_some()
+        {
+            return Ok(None);
+        }
+    }
+    if owners.is_empty() {
+        return Ok(None);
+    }
+    let mut requested = 0;
+    let mut attributed = 0u64;
+    let mut unowned = 0u64;
+    let mut matched = HashSet::new();
+    loop {
+        let mut quota = Quota::default();
+        match control(&pool, 0x800009, requested, &mut quota) {
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => break,
+            Err(error) => return Err(error.into()),
+            Ok(()) if quota.id < requested => return Ok(None),
+            Ok(()) => {}
+        }
+        attributed = attributed.saturating_add(quota.space);
+        if let Some(attempt) = owners.remove(&quota.id) {
+            matched.insert(attempt);
+        } else {
+            unowned = unowned.saturating_add(quota.space);
+        }
+        let Some(next) = quota.id.checked_add(1) else {
+            break;
+        };
+        requested = next;
+    }
+    let Some(unattributed) = sampled_pool_bytes
+        .checked_sub(attributed)
+        .filter(|bytes| *bytes <= super::disk::METADATA_RESERVE)
+    else {
+        return Ok(None);
+    };
+    if matched.is_empty() || !owners.is_empty() {
+        return Ok(None);
+    }
+    let physical = super::workspace::filesystem(&path)?;
+    let usable = physical
+        .f_blocks
+        .saturating_sub(physical.f_bfree.saturating_sub(physical.f_bavail))
+        .saturating_mul(physical.f_frsize)
+        .saturating_sub(super::disk::METADATA_RESERVE);
+    Ok(Some(ExclusivePoolUsage {
+        unowned_pool_bytes: unowned.saturating_add(unattributed),
+        usable_pool_bytes: usable,
+        matched_attempts: matched,
+        outside_pool_bytes: 0,
+    }))
+}
+
 fn unused_project(file: &File, mut candidate: u32) -> Result<u32> {
     loop {
         if candidate == 0 {
@@ -202,38 +639,55 @@ fn unused_project(file: &File, mut candidate: u32) -> Result<u32> {
 
 pub(super) fn limit(root_path: &Path, bytes: u64) -> Result<()> {
     let root = open(root_path)?;
-    let project = owned_project(root_path, &root)?;
+    let owner = quota_owner(root_path, &root)?;
+    let project = owner.project;
     if project == 0 || bytes < 1024 {
         return Err(Error::conflict("Native directory has no project quota."));
     }
-    // ext4 statfs on a project-inheriting directory reports its quota-limited
-    // geometry. Derive new limits from the project-zero pool, never the old grant.
-    let pool = open(
-        root_path
-            .parent()
-            .ok_or_else(|| Error::bad("Missing native data pool."))?,
-    )?;
-    let status = filesystem(&pool)?;
-    let total_bytes = status.f_blocks.saturating_mul(status.f_bsize as u64).max(1);
-    let data_inodes = status
-        .f_files
-        .saturating_sub((status.f_files / 100).max(64));
-    let inode_limit =
-        ((u128::from(bytes) * u128::from(data_inodes)) / u128::from(total_bytes)).max(1) as u64;
-    let mut current = Quota::default();
-    operation(&root, 0x800007, project, &mut current)?;
-    if current.inodes > inode_limit {
-        return Err(Error::conflict(
-            "Native inode use exceeds the granted quota; retained data must be reconciled.",
-        ));
+    let current = current(&root, project)?;
+    let blocks = bytes / 1024;
+    let (block_soft, inode_hard, inode_soft) = match owner.migrated_limits {
+        Some(limits) if limits.block_hard == blocks => (
+            limits.block_soft,
+            limits.inode_limit().for_grant(bytes, current.inodes, 0),
+            limits.inode_soft,
+        ),
+        migrated => {
+            // Project statfs can report its restricted geometry. Calculate new
+            // allocations from the unrestricted data pool's inode capacity.
+            let pool = root_path
+                .parent()
+                .ok_or_else(|| Error::bad("Missing native data pool."))?;
+            let calculated = project_quota_geometry(pool)?.inode_limit(bytes);
+            let inode_limit = migrated.map_or(calculated, |limits| {
+                // A byte grant change can use the new pool's geometry, without
+                // stranding either migrated or subsequently admitted files.
+                limits
+                    .inode_limit()
+                    .for_grant(bytes, current.inodes, calculated)
+            });
+            if current.inodes > inode_limit {
+                return Err(Error::conflict(
+                    "Native inode use exceeds the granted quota; retained data must be reconciled.",
+                ));
+            }
+            (blocks, inode_limit, inode_limit)
+        }
+    };
+    if (
+        current.block_hard,
+        current.block_soft,
+        current.inode_hard,
+        current.inode_soft,
+    ) == (blocks, block_soft, inode_hard, inode_soft)
+    {
+        return Ok(());
     }
     let mut quota = Quota {
-        block_hard: bytes / 1024,
-        block_soft: bytes / 1024,
-        // Bound zero-length files as well as allocated data. This limit grows
-        // with the same grant and cannot consume the filesystem's inode pool.
-        inode_hard: inode_limit,
-        inode_soft: inode_limit,
+        block_hard: blocks,
+        block_soft,
+        inode_hard,
+        inode_soft,
         valid: 1 | 4,
         ..Default::default()
     };
@@ -241,14 +695,37 @@ pub(super) fn limit(root_path: &Path, bytes: u64) -> Result<()> {
 }
 
 pub(super) fn usage(root_path: &Path) -> Result<u64> {
+    usage_with_inodes(root_path).map(|(bytes, _)| bytes)
+}
+
+pub(super) fn usage_with_inodes(root_path: &Path) -> Result<(u64, u64)> {
     let root = open(root_path)?;
     let project = owned_project(root_path, &root)?;
     if project == 0 {
         return Err(Error::conflict("Native directory has no project quota."));
     }
-    let mut quota = Quota::default();
-    operation(&root, 0x800007, project, &mut quota)?;
-    Ok(quota.space)
+    let usage = current(&root, project)?;
+    Ok((usage.space, usage.inodes))
+}
+
+pub(super) fn retained_usage(
+    root_path: &Path,
+) -> Result<(
+    u64,
+    u64,
+    Option<crate::nodes::disk_capacity::MigratedInodeLimit>,
+)> {
+    let root = open(root_path)?;
+    let owner = quota_owner(root_path, &root)?;
+    if owner.project == 0 {
+        return Err(Error::conflict("Native directory has no project quota."));
+    }
+    let usage = current(&root, owner.project)?;
+    Ok((
+        usage.space,
+        usage.inodes,
+        owner.migrated_limits.map(MigratedLimits::inode_limit),
+    ))
 }
 
 async fn allocator_lock(state: &Path) -> Result<crate::file_lock::Guard> {
@@ -277,9 +754,9 @@ pub(super) async fn prepare(state: &Path, root: &Path, bytes: u64) -> Result<()>
     let _allocator = allocator_lock(state).await?;
     // Consumed IDs are never reused, including after interrupted creation.
     let file = open(root)?;
-    if filesystem(&file)?.f_type != libc::EXT4_SUPER_MAGIC {
+    if Pool::of(&file)?.is_none() {
         return Err(Error::unavailable(
-            "Native directories require a dedicated ext4 filesystem with project quota enforcement.",
+            "Native directories require a dedicated XFS or ext4 filesystem with project quota enforcement.",
         ));
     }
     let parent = super::workspace::control_for_workload(root)?;
@@ -322,18 +799,7 @@ pub(super) async fn prepare(state: &Path, root: &Path, bytes: u64) -> Result<()>
                 .ok_or_else(|| Error::unavailable("Native project quota IDs exhausted."))?;
             crate::skills::atomic_write(&counter, next.to_string().as_bytes()).await?;
             tokio::fs::File::open(state).await?.sync_all().await?;
-            let control_file = open(&parent)?;
-            let control = control_file.metadata()?;
-            let workload = file.metadata()?;
-            let owner = Ownership {
-                project,
-                filesystem: filesystem_identity(&file)?,
-                control_device: control.dev(),
-                control_inode: control.ino(),
-                control_filesystem: filesystem_identity(&control_file)?,
-                workload_device: workload.dev(),
-                workload_inode: workload.ino(),
-            };
+            let owner = Ownership::bind(&parent, &file, project)?;
             super::atomic_write(&marker, &serde_json::to_vec(&owner)?).await?;
             owner
         }
@@ -363,9 +829,45 @@ struct Ownership {
     control_filesystem: Vec<u8>,
     workload_device: u64,
     workload_inode: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    migrated_limits: Option<MigratedLimits>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct MigratedLimits {
+    block_hard: u64,
+    block_soft: u64,
+    inode_hard: u64,
+    inode_soft: u64,
+}
+
+impl MigratedLimits {
+    fn inode_limit(self) -> crate::nodes::disk_capacity::MigratedInodeLimit {
+        crate::nodes::disk_capacity::MigratedInodeLimit {
+            block_hard: self.block_hard,
+            inode_hard: self.inode_hard,
+        }
+    }
 }
 
 impl Ownership {
+    fn bind(parent: &Path, workload: &File, project: u32) -> Result<Self> {
+        let control_file = open(parent)?;
+        let control = control_file.metadata()?;
+        let data = workload.metadata()?;
+        Ok(Self {
+            project,
+            filesystem: pool_identity(workload)?,
+            control_device: control.dev(),
+            control_inode: control.ino(),
+            control_filesystem: filesystem_identity(&control_file)?,
+            workload_device: data.dev(),
+            workload_inode: data.ino(),
+            migrated_limits: None,
+        })
+    }
+
     fn validate(&self, parent: &Path, workload: &File) -> Result<()> {
         let control_file = open(parent)?;
         let control = control_file.metadata()?;
@@ -376,7 +878,7 @@ impl Ownership {
             || control.ino() != self.control_inode
             || filesystem_identity(&control_file)? != self.control_filesystem
             || metadata.ino() != self.workload_inode
-            || filesystem_identity(workload)? != self.filesystem
+            || pool_identity(workload)? != self.filesystem
         {
             return Err(Error::conflict(
                 "Native quota identity belongs to a replaced environment.",
@@ -384,6 +886,30 @@ impl Ownership {
         }
         Ok(())
     }
+}
+
+/// Transfer the record after an anonymous workload root is renamed. The
+/// directory, project and limits stay attached to the original inode.
+pub(super) async fn adopt_prepared(source: &Path, target: &Path, workload: &Path) -> Result<()> {
+    let file = open(workload)?;
+    let marker = target.join("quota-owner.json");
+    let project = project_io(&file)?;
+    if let Ok(bytes) = tokio::fs::read(&marker).await {
+        let owner: Ownership = serde_json::from_slice(&bytes)?;
+        owner.validate(target, &file)?;
+        if owner.project == project {
+            return Ok(());
+        }
+        return Err(Error::conflict("Claimed native quota project changed."));
+    }
+    let original: Ownership =
+        serde_json::from_slice(&tokio::fs::read(source.join("quota-owner.json")).await?)?;
+    original.validate(source, &file)?;
+    if original.project != project {
+        return Err(Error::conflict("Prepared native quota project changed."));
+    }
+    let owner = Ownership::bind(target, &file, project)?;
+    super::atomic_write(&marker, &serde_json::to_vec(&owner)?).await
 }
 
 /// Caller owns the conversation and environment locks and has fenced all
@@ -456,7 +982,7 @@ pub(super) async fn retire(control_root: &Path) -> Result<()> {
     }
     if metadata.ino() != retirement.control_inode
         || filesystem_identity(&control)? != retirement.control_filesystem
-        || filesystem_identity(&pool)? != retirement.filesystem
+        || pool_identity(&pool)? != retirement.filesystem
     {
         return Err(Error::conflict(
             "Native quota retirement no longer belongs to this environment.",
@@ -486,8 +1012,25 @@ pub(super) async fn retire(control_root: &Path) -> Result<()> {
         }
         set_project(&file, 0)?;
     }
-    let mut usage = Quota::default();
-    operation(&pool, 0x800007, retirement.project, &mut usage)?;
+    let mut usage = current(&pool, retirement.project)?;
+    if (usage.space != 0 || usage.inodes != 0) && Pool::of(&pool)? == Some(Pool::Xfs) {
+        // XFS releases unlinked inodes through its asynchronous inode GC.
+        // A sync submits pending work. The affected project may report the
+        // old counters for a short time after the syscall returns.
+        if unsafe { libc::syncfs(pool.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            usage = current(&pool, retirement.project)?;
+            if (usage.space == 0 && usage.inodes == 0) || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            // An open-unlinked consumer can retain quota indefinitely. Leave
+            // its durable retirement receipt in place if it remains charged.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
     if usage.space != 0 || usage.inodes != 0 {
         return Err(Error::conflict(
             "Native quota still has open or retained consumers; retirement will retry.",
@@ -522,6 +1065,47 @@ mod tests {
     use std::{fs::OpenOptions, io::Write};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
+    #[test]
+    fn ext4_readonly_geometry_requires_the_mounted_volume_identity() {
+        let mut sb = [0; 1024];
+        sb[0x38..0x3a].copy_from_slice(&(EXT4_MAGIC as u16).to_le_bytes());
+        sb[0x18..0x1c].copy_from_slice(&2u32.to_le_bytes());
+        sb[0x1c..0x20].copy_from_slice(&6u32.to_le_bytes());
+        sb[0x20..0x24].copy_from_slice(&32_768u32.to_le_bytes());
+        sb[0x24..0x28].copy_from_slice(&2_048u32.to_le_bytes());
+        sb[0x64..0x68].copy_from_slice(&0x200u32.to_le_bytes());
+        sb[0x68..0x70].copy_from_slice(&123u64.to_le_bytes());
+        let mut identity = [0; 8];
+        identity[..4].copy_from_slice(&123u32.to_ne_bytes());
+        assert_eq!(
+            ext4_superblock_allocation_unit(&sb, 4096, &identity),
+            Some(65_536)
+        );
+        assert_eq!(ext4_superblock_allocation_unit(&sb, 4096, &[0; 8]), None);
+        assert_eq!(ext4_superblock_allocation_unit(&sb, 1024, &identity), None);
+        sb[0x64..0x68].fill(0);
+        assert_eq!(ext4_superblock_allocation_unit(&sb, 4096, &identity), None);
+        sb[0x1c..0x20].copy_from_slice(&2u32.to_le_bytes());
+        sb[0x24..0x28].copy_from_slice(&32_768u32.to_le_bytes());
+        assert_eq!(
+            ext4_superblock_allocation_unit(&sb, 4096, &identity),
+            Some(4096)
+        );
+    }
+
+    #[test]
+    fn xfs_zero_maxpct_uses_geometry_instead_of_current_free_space() {
+        let mut geometry = XfsGeometry {
+            data_blocks: 8_192,
+            block_size: 4_096,
+            inode_size: 512,
+            ..XfsGeometry::default()
+        };
+        assert_eq!(xfs_inode_capacity(&geometry), 65_536);
+        geometry.inode_max_percent = 25;
+        assert_eq!(xfs_inode_capacity(&geometry), 16_384);
+    }
+
     #[tokio::test]
     async fn project_allocator_is_exclusive_across_independent_waiters() {
         let state = tempfile::tempdir().unwrap();
@@ -551,12 +1135,13 @@ mod tests {
         let data = open(&data_path).unwrap();
         let mut owner = Ownership {
             project: 1,
-            filesystem: filesystem_identity(&data).unwrap(),
+            filesystem: pool_identity(&data).unwrap(),
             control_device: u64::MAX,
             control_inode: control.metadata().unwrap().ino(),
             control_filesystem: filesystem_identity(&control).unwrap(),
             workload_device: u64::MAX,
             workload_inode: data.metadata().unwrap().ino(),
+            migrated_limits: None,
         };
         owner.validate(&control_path, &data).unwrap();
         owner.filesystem[0] ^= 0xff;
@@ -634,8 +1219,25 @@ mod tests {
         child
     }
 
+    #[test]
+    #[ignore = "requires a fresh process and a filled disposable native data mount"]
+    fn cold_full_pool_reads_allocation_geometry() {
+        assert_eq!(
+            std::env::var("CAIRN_NATIVE_DISPOSABLE_HOST").as_deref(),
+            Ok("1")
+        );
+        let state = std::path::PathBuf::from(
+            std::env::var_os("CAIRN_NATIVE_QUOTA_TEST_STATE").expect("dedicated fixture state"),
+        );
+        let pool = super::super::workspace::data_root(&state);
+        let directory = open(&pool).unwrap();
+        assert!(probe_allocation_unit(&pool, directory.metadata().unwrap().dev()).is_none());
+        let unit = observed_allocation_unit(&pool).expect("geometry on a full cold native pool");
+        println!("Cold full native allocation unit: {unit} bytes");
+    }
+
     #[tokio::test]
-    #[ignore = "requires the dedicated disposable ext4 quota fixture; scripts/qualify-native-quota.mjs"]
+    #[ignore = "requires the dedicated disposable ext4 quota fixture; scripts/ci/qualify-native-quota.mjs"]
     async fn kernel_quota_lifecycle_qualification() {
         assert_eq!(
             std::env::var("CAIRN_NATIVE_DISPOSABLE_HOST").as_deref(),
@@ -646,6 +1248,57 @@ mod tests {
             std::env::var_os("CAIRN_NATIVE_QUOTA_TEST_STATE").expect("dedicated fixture state"),
         );
         require(&state).unwrap();
+        {
+            use super::super::disk;
+            let pool = super::super::workspace::data_root(&state);
+            let geometry = project_quota_geometry(&pool).unwrap();
+            let directory = open(&pool).unwrap();
+            let stats = filesystem(&directory).unwrap();
+            assert!(geometry.allocation_unit >= stats.f_bsize as u64);
+            let device = directory.metadata().unwrap().dev();
+            let identity = pool_identity(&directory).unwrap();
+            assert_eq!(
+                read_allocation_unit(&directory, device, &identity),
+                Some(geometry.allocation_unit)
+            );
+            println!("Native allocation unit: {} bytes", geometry.allocation_unit);
+            let separate = tempfile::tempdir_in(&state).unwrap();
+            let control = tempfile::tempdir_in(&pool).unwrap();
+            let runs = control.path().join("runs");
+            std::fs::create_dir(&runs).unwrap();
+            let stage = tempfile::Builder::new()
+                .prefix(disk::SEED_TEMP_PREFIX)
+                .tempdir_in(&runs)
+                .unwrap();
+            let mut output = std::fs::File::create(stage.path().join("materialized")).unwrap();
+            output.write_all(&vec![17u8; disk::MIB as usize]).unwrap();
+            output.sync_all().unwrap();
+            let on_pool = disk::actual_usage_parts(control.path(), &state).unwrap();
+            let separate = disk::actual_usage_parts(separate.path(), &state).unwrap();
+            assert_eq!(on_pool.dedicated_pool, separate.dedicated_pool);
+            assert_eq!(on_pool.total, separate.total);
+
+            let receipt = disk::Preparation::reserve_staging(
+                &state,
+                &crate::config::id(),
+                2 * disk::MIB,
+                control.path(),
+                stage.path(),
+                None,
+            )
+            .await
+            .unwrap();
+            receipt.progress().unwrap().credit(disk::MIB).unwrap();
+            assert_eq!(
+                disk::usage_sync(control.path(), &state).unwrap(),
+                on_pool.total + disk::MIB,
+            );
+            assert_eq!(
+                disk::usage_except(control.path(), &state, &receipt.progress().unwrap().path)
+                    .unwrap(),
+                on_pool.total,
+            );
+        }
         let mut concurrent = Vec::new();
         for _ in 0..8 {
             let state = state.clone();
@@ -723,6 +1376,27 @@ mod tests {
             file.write_all(&buffer).unwrap();
             file.sync_all().unwrap();
             peak = peak.max(usage(&workload).unwrap());
+            if cycle == 0 {
+                let pool = super::super::workspace::data_root(&state);
+                if Pool::of(&open(&pool).unwrap()).unwrap() == Some(Pool::Ext4) {
+                    let attempt = crate::config::id();
+                    super::super::atomic_write(&root.join("attempt"), attempt.as_bytes())
+                        .await
+                        .unwrap();
+                    let data = state.join("unused-manager");
+                    let usage = super::super::disk::actual_usage_parts(&data, &state).unwrap();
+                    let run = root.file_name().unwrap().to_str().unwrap().to_owned();
+                    let basis = exclusive_usage(
+                        &state,
+                        std::iter::once((attempt.clone(), run)),
+                        usage.dedicated_pool.unwrap(),
+                    )
+                    .unwrap()
+                    .expect("exclusive project quota accounts for this quiescent pool");
+                    assert!(basis.matched_attempts.contains(&attempt));
+                    assert!(basis.unowned_pool_bytes >= self::usage(&foreign_data).unwrap());
+                }
+            }
             // An unlinked but open file retains quota. Persisted retirement
             // cannot acknowledge success until that last consumer is gone.
             assert!(retire(&root).await.is_err());

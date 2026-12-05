@@ -193,8 +193,11 @@ fun sectionOfError(message: String): AgentSection? {
         "project" in text -> AgentSection.Projects
         "sandbox" in text -> AgentSection.Sandbox
         "installation" in text -> AgentSection.Powers
-        "model" in text || "reasoning" in text || "provider" in text || "speed" in text ->
-            AgentSection.Engine
+        "model" in text ||
+            "reasoning" in text ||
+            "provider" in text ||
+            "speed" in text ||
+            "assistant de code" in text -> AgentSection.Engine
         "timeout" in text -> AgentSection.Advanced
         "name" in text || "instructions" in text || "description" in text -> AgentSection.Identity
         else -> null
@@ -813,7 +816,7 @@ fun agentReview(
         add(
             ReviewLine(
                 ReviewKind.Power,
-                "Ajout : gestion de l’installation. Cet agent pourra créer et modifier les agents (y compris leurs permissions), projets, skills, connexions MCP, missions et exécutions de toute l’installation.",
+                "Ajout : gestion de l’installation. Cet agent pourra créer et modifier les agents (y compris leurs permissions), projets, skills, connexions MCP et conversations de toute l’installation.",
             )
         )
     if (after.delegation == true && before.delegation != true)

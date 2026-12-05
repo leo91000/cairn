@@ -75,7 +75,7 @@ async function save() {
           max="50"
           required
         ></label>
-        <p>The larger free-space reserve applies. Working files stay on this node; executions wait when there is no room to grow.</p>
+        <p>The larger reserve applies to controller staging and nodes without negotiated native disk growth. A negotiated native work volume reserves space for active executions and can reclaim inactive environments when it needs room.</p>
       </fieldset><p v-if="error" role="alert" class="text-coral">
         {{ error }}
       </p>

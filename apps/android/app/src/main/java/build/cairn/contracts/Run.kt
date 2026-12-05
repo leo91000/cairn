@@ -30,8 +30,6 @@ data class Run(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val createdAt: Long = 0,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val dismissal: OutcomeDismissal? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val environmentExpirationCause: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val environmentExpiredAt: Long? = null,
@@ -48,6 +46,8 @@ data class Run(
     val isolated: Boolean = false,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val movementError: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val nativeCleanupPending: Boolean? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val nativeMode: NativeModeRequest? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
@@ -85,8 +85,6 @@ data class Run(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val snapshot: RunSnapshot? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val sourceTaskId: String? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val startedAt: Long? = null,
     val status: String,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
@@ -114,7 +112,9 @@ data class Run(
     val workspaces: List<RunWorkspace> = listOf(),
 ) {
     init {
-        accountRequired?.let { require(Regex("^(codex|claude|opencode)\$").containsMatchIn(it)) }
+        accountRequired?.let {
+            require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
+        }
         environmentExpirationCause?.let {
             require(
                 Regex("^(inactivity|node-change|node-revocation|storage-migration)\$")
@@ -122,7 +122,9 @@ data class Run(
             )
         }
         environmentState?.let { require(Regex("^(cleaning|expired)\$").containsMatchIn(it)) }
-        provider?.let { require(Regex("^(codex|claude|opencode)\$").containsMatchIn(it)) }
+        provider?.let {
+            require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
+        }
         require(resumeCount >= 0L)
         require(
             Regex("^(queued|running|waiting|succeeded|failed|cancelled|interrupted)\$")

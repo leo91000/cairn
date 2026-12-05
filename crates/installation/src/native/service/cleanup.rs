@@ -1,6 +1,9 @@
 //! Bridge the isolated physical worker to the authenticated attempt result.
+use super::super::cleanup::read_attempt_evidence;
 use super::*;
-use std::os::unix::fs::MetadataExt;
+
+// The manager can miss the underlying failure if this optional probe stalls.
+const WAIT_RETIREMENT_PROBE: Duration = Duration::from_millis(250);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +41,7 @@ impl super::super::cleanup::Work for CloseWork {
             self.mounted = self.mounts.lock().await.get(&self.run).cloned();
         }
         self.storage_close.drain().await?;
+        super::super::identity::Mapped::recover(&self.state, &self.attempt, &self.run)?;
         if !self.exported {
             let root = workspace::directory(&self.state, &self.run)?;
             let output = block::view(&self.state, &self.run)
@@ -141,20 +145,6 @@ async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
     Ok(())
 }
 
-async fn read_attempt_evidence(path: &Path, limit: usize) -> Option<Vec<u8>> {
-    let file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .await
-        .ok()?;
-    let metadata = file.metadata().await.ok()?;
-    if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > limit as u64 {
-        return None;
-    }
-    crate::process::read_bounded(file, limit).await.ok()
-}
-
 impl Controller {
     pub(super) async fn record_cleanup_pending(&self, id: &str, message: &str) -> Result<()> {
         record_pending(&self.state, id, message).await
@@ -164,37 +154,94 @@ impl Controller {
         let Ok(bytes) = tokio::fs::read(self.file(id, "exit")).await else {
             return json!({});
         };
-        let Ok(result) = serde_json::from_slice::<Value>(&bytes) else {
+        let Ok(mut result) = serde_json::from_slice::<Value>(&bytes) else {
             return json!({});
         };
         if crate::runner::client_cleanup_result(&result, id).is_some()
-            && self.cleanup_receipt_superseded(id).await
+            && self.cleanup_receipt_superseded(id, None).await
         {
-            // The earlier wait can keep its observed outcome. A new fence
-            // must not report that the verified close is still pending.
+            // A new fence must not report that the verified close is still pending.
             tracing::debug!(attempt = id, "Ignoring superseded native cleanup receipt");
-            return json!({});
+            return json!({ "NativeCleanupRetired": { "attemptId": id } });
+        }
+        if result["PhysicalFinalized"] == true
+            && result["FinalizationFailed"] != true
+            && self
+                .cleanup_status(id)
+                .await
+                .is_ok_and(|status| status["flushed"] == true)
+        {
+            // Physical finalization also covers an aborted disk. Keep the
+            // legacy exit fields and attest native flush separately.
+            result["NativeCleanupRetired"] = json!({ "attemptId": id });
         }
         result
     }
 
-    async fn cleanup_receipt_superseded(&self, id: &str) -> bool {
-        let Some(bytes) = read_attempt_evidence(&self.file(id, "cleanup-result"), 1024).await
+    pub(super) async fn reconcile_wait_result(&self, id: &str, mut result: Value) -> Value {
+        if crate::runner::client_cleanup_result(&result, id).is_some() {
+            result
+                .as_object_mut()
+                .unwrap()
+                .remove("NativeCleanupReusable");
+            let (retired, reusable_without_flush) =
+                tokio::time::timeout(WAIT_RETIREMENT_PROBE, async {
+                    if self.cleanup_flushed(id).await {
+                        (self.cleanup_reusable(id, Some(id)).await, false)
+                    } else {
+                        (false, self.cleanup_reusable(id, None).await)
+                    }
+                })
+                .await
+                .unwrap_or_default();
+            let cleanup = result["NativeCleanup"].as_object_mut().unwrap();
+            cleanup.remove("retired");
+            if retired {
+                // Older managers still need the original failure fields to
+                // suppress replay. The attempt-bound extension attests closure.
+                cleanup.insert("retired".into(), true.into());
+            }
+            if reusable_without_flush {
+                result["NativeCleanupReusable"] = json!({ "attemptId": id });
+            }
+        }
+        result
+    }
+
+    async fn cleanup_receipt_superseded(&self, id: &str, attempt: Option<&str>) -> bool {
+        self.cleanup_flushed(id).await && self.cleanup_reusable(id, attempt).await
+    }
+
+    pub(super) async fn cleanup_status(&self, id: &str) -> Result<Value> {
+        uuid(id)?;
+        let check = async {
+            let flushed = self.cleanup_flushed(id).await;
+            let reusable = self.cleanup_reusable(id, None).await;
+            (flushed && reusable, reusable)
+        };
+        let (flushed, reusable) = tokio::time::timeout(WAIT_RETIREMENT_PROBE, check)
+            .await
+            .unwrap_or_default();
+        Ok(json!({ "attemptId": id, "flushed": flushed, "reusable": reusable }))
+    }
+
+    async fn cleanup_flushed(&self, id: &str) -> bool {
+        let Ok(Some(bytes)) =
+            read_attempt_evidence(&self.file(id, "cleanup-result"), 1024, false).await
         else {
             return false;
         };
-        if !bytes.trim_ascii_start().starts_with(b"{")
-            || !matches!(
+        bytes.trim_ascii_start().starts_with(b"{")
+            && matches!(
                 serde_json::from_slice::<Completed>(&bytes),
                 Ok(Completed {
                     completion: block::Completion::Flushed,
                 })
             )
-        {
-            return false;
-        }
+    }
 
-        let Some(owner) = read_attempt_evidence(&self.file(id, "run"), 36).await else {
+    async fn cleanup_reusable(&self, id: &str, attempt: Option<&str>) -> bool {
+        let Ok(Some(owner)) = read_attempt_evidence(&self.file(id, "run"), 36, false).await else {
             return false;
         };
         let Ok(run) = std::str::from_utf8(&owner) else {
@@ -207,7 +254,7 @@ impl Controller {
                 tokio::fs::symlink_metadata(self.file(id, "active")).await,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
             )
-            && self.cleanup.retired(&self.state, run).await
+            && self.cleanup.retired(&self.state, run, attempt).await
     }
 }
 
@@ -332,6 +379,10 @@ impl super::super::cleanup::Work for RecoveryWork {
                 for (attempt, _) in &attempts {
                     systemd::stop(attempt).await?;
                 }
+            }
+            super::super::identity::Mapped::recover(&self.state, &self.attempt, &self.run)?;
+            for (attempt, _) in &attempts {
+                super::super::identity::Mapped::recover(&self.state, attempt, &self.run)?;
             }
             self.fenced = Some(attempts);
         }
@@ -653,12 +704,193 @@ mod tests {
         ));
         assert!(!controller.file(&attempt, "active").exists());
         assert!(controller.file(&attempt, "cleanup-result").exists());
-        assert_eq!(controller.stopped_result(&attempt).await, json!({}));
-        let response = controller.wait(&attempt);
+        assert_eq!(
+            controller.stopped_result(&attempt).await,
+            json!({ "NativeCleanupRetired": { "attemptId": attempt } })
+        );
+        let response = controller.wait(&attempt, true);
         let history = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
-        assert_eq!(serde_json::from_slice::<Value>(&history).unwrap(), value);
+        let history = serde_json::from_slice::<Value>(&history).unwrap();
+        let mut retired = value.clone();
+        retired["NativeCleanup"]["retired"] = true.into();
+        assert_eq!(history, retired);
+        // Legacy managers keep treating this as an execution failure.
+        let legacy = crate::runner::client_cleanup_result(&history, &attempt).unwrap();
+        assert!(legacy.finalization_failed);
+        assert!(!legacy.physical_finalized);
+        assert_eq!(
+            serde_json::from_slice::<Value>(
+                &std::fs::read(controller.file(&attempt, "exit")).unwrap()
+            )
+            .unwrap(),
+            value
+        );
+
+        let later_attempt = crate::config::id();
+        super::super::super::cleanup::quarantine(&controller.state, &run, &later_attempt).unwrap();
+        let historical_result =
+            axum::body::to_bytes(controller.wait(&attempt, true).into_body(), 4096)
+                .await
+                .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&historical_result).unwrap(),
+            history
+        );
+        // Stop still fences the whole conversation.
+        assert_eq!(controller.stopped_result(&attempt).await, value);
+    }
+
+    #[test]
+    fn wait_preserves_a_fenced_failure_when_retirement_io_stalls() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (_root, controller) = super::super::tests::fixture().await;
+            let attempt = crate::config::id();
+            let pending = json!({
+                "StatusCode": crate::runner::CONTROLLER_FAILED,
+                "FinalizationFailed": true,
+                "NativeCleanup": {
+                    "attemptId": attempt,
+                    "workloadFenced": true,
+                    "message": "Native disk cleanup is pending."
+                }
+            });
+            let (ready, started) = tokio::sync::oneshot::channel();
+            let (release, blocked) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = ready.send(());
+                let _ = blocked.blocking_recv();
+            });
+            started.await.unwrap();
+
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                controller.reconcile_wait_result(&attempt, pending.clone()),
+            )
+            .await;
+            let _ = release.send(());
+            blocker.await.unwrap();
+
+            assert_eq!(result.unwrap(), pending);
+        });
+    }
+
+    #[tokio::test]
+    async fn a_plain_native_exit_attests_flush_only_when_the_disk_was_flushed() {
+        let (_root, controller) = super::super::tests::fixture().await;
+        private_dir(&controller.state.join("native-cleanup"))
+            .await
+            .unwrap();
+        for completion in [block::Completion::Aborted, block::Completion::Flushed] {
+            let run = crate::config::id();
+            let attempt = crate::config::id();
+            std::fs::write(controller.file(&attempt, "run"), run).unwrap();
+            let exit = json!({ "StatusCode": 0, "PhysicalFinalized": true });
+            std::fs::write(controller.file(&attempt, "exit"), exit.to_string()).unwrap();
+            std::fs::write(
+                controller.file(&attempt, "cleanup-result"),
+                serde_json::to_vec(&Completed { completion }).unwrap(),
+            )
+            .unwrap();
+            let stopped = controller.stopped_result(&attempt).await;
+            let mut expected = exit;
+            if completion == block::Completion::Flushed {
+                expected["NativeCleanupRetired"] = json!({ "attemptId": attempt });
+            }
+            assert_eq!(stopped, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_status_distinguishes_reusable_workspace_from_clean_flush() {
+        let (_root, controller) = super::super::tests::fixture().await;
+        private_dir(&controller.state.join("native-cleanup"))
+            .await
+            .unwrap();
+        let run = crate::config::id();
+        let attempt = crate::config::id();
+        atomic_write(&controller.file(&attempt, "run"), run.as_bytes())
+            .await
+            .unwrap();
+        atomic_write(&controller.file(&attempt, "active"), run.as_bytes())
+            .await
+            .unwrap();
+        controller
+            .record_cleanup_pending(&attempt, "cleanup pending")
+            .await
+            .unwrap();
+        let exit = controller.stopped_result(&attempt).await;
+        super::super::super::cleanup::quarantine(&controller.state, &run, &attempt).unwrap();
+
+        let status = |flushed, reusable| json!({ "attemptId": attempt, "flushed": flushed, "reusable": reusable });
+        assert_eq!(
+            controller.cleanup_status(&attempt).await.unwrap(),
+            status(false, false)
+        );
+        assert_eq!(
+            controller
+                .reconcile_wait_result(&attempt, exit.clone())
+                .await,
+            exit
+        );
+        tokio::fs::remove_file(controller.file(&attempt, "active"))
+            .await
+            .unwrap();
+        assert_eq!(
+            controller.cleanup_status(&attempt).await.unwrap(),
+            status(false, false)
+        );
+        tokio::fs::remove_file(
+            controller
+                .state
+                .join("native-cleanup")
+                .join(format!("{run}.json")),
+        )
+        .await
+        .unwrap();
+
+        // On restart, orphan recovery can release the workspace without a
+        // receipt from the controller that attempted the original flush.
+        assert_eq!(
+            controller.cleanup_status(&attempt).await.unwrap(),
+            status(false, true)
+        );
+        for (completion, flushed) in [
+            (block::Completion::FailedFlush, false),
+            (block::Completion::Aborted, false),
+            (block::Completion::Flushed, true),
+        ] {
+            atomic_write(
+                &controller.file(&attempt, "cleanup-result"),
+                &serde_json::to_vec(&Completed { completion }).unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                controller.cleanup_status(&attempt).await.unwrap(),
+                status(flushed, true)
+            );
+            let observation = controller
+                .reconcile_wait_result(&attempt, exit.clone())
+                .await;
+            assert_eq!(observation["NativeCleanup"]["retired"] == true, flushed);
+            assert_eq!(
+                observation["NativeCleanupReusable"]["attemptId"].as_str(),
+                (!flushed).then_some(attempt.as_str()),
+            );
+        }
+        let other = crate::config::id();
+        super::super::super::cleanup::quarantine(&controller.state, &run, &other).unwrap();
+        assert_eq!(
+            controller.cleanup_status(&attempt).await.unwrap(),
+            status(false, false)
+        );
     }
 
     #[tokio::test]
@@ -679,21 +911,33 @@ mod tests {
             .unwrap();
         let pending = controller.stopped_result(&attempt).await;
         assert!(crate::runner::client_cleanup_result(&pending, &attempt).is_some());
+        let mut reusable = pending.clone();
+        reusable["NativeCleanupReusable"] = json!({ "attemptId": attempt });
+        let waiting = async || {
+            let body = axum::body::to_bytes(controller.wait(&attempt, true).into_body(), 4096)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        };
+        assert_eq!(waiting().await, reusable);
 
         let completion = controller.file(&attempt, "cleanup-result");
         let flushed = br#"{"completion":"Flushed"}"#;
         let other_completion = controller.file(&other_attempt, "cleanup-result");
         tokio::fs::write(&other_completion, flushed).await.unwrap();
         assert_eq!(controller.stopped_result(&attempt).await, pending);
+        assert_eq!(waiting().await, reusable);
         tokio::fs::hard_link(&other_completion, &completion)
             .await
             .unwrap();
         assert_eq!(controller.stopped_result(&attempt).await, pending);
+        assert_eq!(waiting().await, reusable);
         tokio::fs::remove_file(&completion).await.unwrap();
         tokio::fs::symlink(&other_completion, &completion)
             .await
             .unwrap();
         assert_eq!(controller.stopped_result(&attempt).await, pending);
+        assert_eq!(waiting().await, reusable);
         tokio::fs::remove_file(&completion).await.unwrap();
         for bytes in [
             b"malformed".as_slice(),
@@ -705,15 +949,18 @@ mod tests {
         ] {
             tokio::fs::write(&completion, bytes).await.unwrap();
             assert_eq!(controller.stopped_result(&attempt).await, pending);
+            assert_eq!(waiting().await, reusable);
         }
 
         tokio::fs::write(&completion, flushed).await.unwrap();
         let active = controller.file(&attempt, "active");
         tokio::fs::write(&active, &run).await.unwrap();
         assert_eq!(controller.stopped_result(&attempt).await, pending);
+        assert_eq!(waiting().await, pending);
         tokio::fs::remove_file(active).await.unwrap();
         super::super::super::cleanup::quarantine(&controller.state, &run, &attempt).unwrap();
         assert_eq!(controller.stopped_result(&attempt).await, pending);
+        assert_eq!(waiting().await, pending);
         tokio::fs::remove_file(
             controller
                 .state
@@ -722,12 +969,16 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(controller.stopped_result(&attempt).await, json!({}));
+        assert_eq!(
+            controller.stopped_result(&attempt).await,
+            json!({ "NativeCleanupRetired": { "attemptId": attempt } })
+        );
 
         let failure = json!({ "StatusCode": 70, "FinalizationFailed": true });
         tokio::fs::write(controller.file(&attempt, "exit"), failure.to_string())
             .await
             .unwrap();
         assert_eq!(controller.stopped_result(&attempt).await, failure);
+        assert_eq!(waiting().await, failure);
     }
 }

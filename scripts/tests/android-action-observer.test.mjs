@@ -27,7 +27,7 @@ import {
   parseProcStat,
   SAMPLE_OFFSETS_MS,
   startObservation,
-} from '../android-action-observer.mjs'
+} from '../android/android-action-observer.mjs'
 
 const repositoryRoot = fileURLToPath(new URL('../..', import.meta.url))
 const workflow = parse(readFileSync(new URL('../../.github/workflows/ci.yaml', import.meta.url), 'utf8'))
@@ -398,6 +398,7 @@ describe('android action closure observer', () => {
         actionNode: { pid: target.pid, startTicks: targetStartTicks },
       })
 
+      const observerExit = once(observer, 'exit')
       expect(observer.pid).toBeTruthy()
       expect(Date.now() - startedAt).toBeLessThan(500)
       expect(['0', '1', '2'].map(fd => classifyFdTarget(readlinkSync(`/proc/${observer.pid}/fd/${fd}`))))
@@ -414,25 +415,31 @@ describe('android action closure observer', () => {
       expect(snapshot.processes.some(process => process.pid === target.pid && process.comm === 'node')).toBe(true)
       expect(status).toEqual({ schema: 1, status: 'first-sample-written', sampleIndex: 0 })
       expect(readFileSync(firstSnapshotPath).length).toBeGreaterThan(0)
-      expect((await import('node:fs')).statSync(firstSnapshotPath).mode & 0o777).toBe(0o600)
+      expect(statSync(firstSnapshotPath).mode & 0o777).toBe(0o600)
 
-      const observerExit = new Promise(resolve => observer.once('exit', resolve))
+      // Stop between scheduled samples. The observer can only see the exit
+      // on a subsequent sample, which may be several seconds later.
+      await waitForFile(outputDirectory, 'sample-001.json')
+      const targetExit = once(target, 'exit', { signal: AbortSignal.timeout(3000) })
       target.kill('SIGTERM')
+      await targetExit
       await Promise.race([
         observerExit,
-        delay(2500).then(() => {
+        delay(SAMPLE_OFFSETS_MS[3] + 2500, undefined, { ref: false }).then(() => {
           throw new Error('observer did not stop')
         }),
       ])
       expect(observer.exitCode).toBe(0)
-      expect(readdirSync(outputDirectory).filter(name => /^sample-\d{3}\.json$/.test(name)).length).toBeGreaterThanOrEqual(1)
+      const files = readdirSync(outputDirectory).filter(name => /^sample-\d{3}\.json$/.test(name)).sort()
+      const finalSnapshot = JSON.parse(readFileSync(path.join(outputDirectory, files.at(-1)), 'utf8'))
+      expect(finalSnapshot.actionNode.status).toBe('absent')
     }
     finally {
       target.kill('SIGKILL')
       observer?.kill('SIGTERM')
       rmSync(root, { recursive: true, force: true })
     }
-  })
+  }, 25000)
 
   it.each([0, 7, 23])('preserves Python exit code %s through the pinned parser and per-command sh caller', (pythonExitCode) => {
     const step = workflow.jobs['android-direct'].steps.find(candidate => candidate.name === 'Observe native responses, network restart and revocation')

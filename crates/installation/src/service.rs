@@ -7,7 +7,6 @@ use crate::{
     validation::text,
     vault::Vault,
 };
-use cairn_contracts::EventKind;
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 use tokio_util::sync::CancellationToken;
@@ -16,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 pub struct Service {
     pub(crate) accepted_jobs: Arc<crate::authorization::Jobs>,
     pub(crate) node_move_operations: Arc<crate::nodes::move_operations::Operations>,
-    pub missions: Arc<crate::missions::Missions>,
+    pub memberships: Arc<crate::memberships::Memberships>,
     pub node_maintenance_tasks: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     pub node_lease_deadlines:
         Arc<tokio::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>>,
@@ -35,6 +34,7 @@ pub struct Service {
     pub accounts: Arc<crate::accounts::Accounts>,
     pub models: Arc<crate::models::Models>,
     pub opencode: Arc<crate::opencode::Catalog>,
+    pub antigravity: Arc<crate::antigravity::Catalog>,
     pub conversation_storage_lock: Arc<tokio::sync::Mutex<()>>,
     pub attachments: Arc<crate::attachments::Attachments>,
     pub conversation_lists: Arc<crate::live::ConversationLists>,
@@ -55,11 +55,16 @@ impl Service {
             ));
         }
         let store = Store::open(&config.data_dir)?;
+        store
+            .transaction(|db| {
+                crate::environment_expiration::restore_interrupted_deletion_fences(db)
+            })
+            .await?;
         let vault = Vault::new(store.clone(), &config.data_dir)?;
         let service = Arc::new(Self {
             accepted_jobs: Arc::default(),
             node_move_operations: Arc::default(),
-            missions: Arc::default(),
+            memberships: Arc::default(),
             node_maintenance_tasks: Arc::default(),
             node_lease_deadlines: Arc::default(),
             started: tokio::time::Instant::now(),
@@ -77,6 +82,7 @@ impl Service {
             accounts: Arc::default(),
             models: Arc::default(),
             opencode: Arc::default(),
+            antigravity: Arc::default(),
             conversation_storage_lock: Arc::default(),
             attachments: Arc::default(),
             conversation_lists: Arc::default(),
@@ -94,9 +100,12 @@ impl Service {
             vault,
             shutdown: CancellationToken::new(),
         });
+        service
+            .worker
+            .recover_workspace_cleanup_reservations(&service)
+            .await?;
         crate::chats::questions::retire_native(&service).await?;
         service.bootstrap_main_agent().await?;
-        crate::storage_migration::apply(&service).await?;
         service.avatars.recover(&service).await?;
         service.reconcile_attachments().await?;
         tokio::spawn(crate::artifacts::preview::recover(service.clone()));
@@ -231,7 +240,7 @@ impl Service {
                     if creation_id.is_some() { return Ok((current.clone(), false)); }
                     return Err(Error::conflict("Agent already exists."));
                 }
-                if db.0.query_row("SELECT EXISTS(SELECT 1 FROM records WHERE id=? UNION ALL SELECT 1 FROM projects WHERE id=? UNION ALL SELECT 1 FROM missions WHERE id=?)", rusqlite::params![agent.id.to_string(), agent.id.to_string(), agent.id.to_string()], |row| row.get::<_, bool>(0))? {
+                if db.0.query_row("SELECT EXISTS(SELECT 1 FROM records WHERE id=? UNION ALL SELECT 1 FROM projects WHERE id=? UNION ALL SELECT 1 FROM conversations WHERE id=?)", rusqlite::params![agent.id.to_string(), agent.id.to_string(), agent.id.to_string()], |row| row.get::<_, bool>(0))? {
                     return Err(Error::conflict("This creation identity belongs to a different resource."));
                 }
             } else {
@@ -486,13 +495,11 @@ impl Service {
                         .any(|p| Some(p.id.to_string().as_str()) == s["scope"].as_str())
             })
             .collect::<Vec<_>>();
-        let keys = task["skills"].as_array().cloned().unwrap_or_else(|| {
-            available
-                .iter()
-                .filter(|s| s["valid"] == true)
-                .map(|s| skill_key(s).into())
-                .collect()
-        });
+        let keys: Vec<Value> = available
+            .iter()
+            .filter(|s| s["valid"] == true)
+            .map(|s| skill_key(s).into())
+            .collect();
         let access = policy(&agent);
         let mut skills = Vec::new();
         for key in keys {
@@ -544,123 +551,6 @@ impl Service {
         });
         Ok(run)
     }
-
-    pub async fn enqueue(
-        &self,
-        task_id: &str,
-        trigger: &str,
-        dedupe: Option<String>,
-    ) -> Result<Value> {
-        let run = self.prepare_run(task_id, trigger).await?;
-        if trigger == "schedule" {
-            return self.missions.enqueue_scheduled(self, run, dedupe).await;
-        }
-        self.queue_run(run, dedupe, None).await
-    }
-
-    pub(crate) async fn prepare_run(&self, task_id: &str, trigger: &str) -> Result<Value> {
-        let run = self
-            .snapshot(
-                serde_json::to_value(required(
-                    self.store.mission(task_id).await?,
-                    "Mission not found",
-                )?)?,
-                trigger,
-            )
-            .await?;
-        crate::nodes::require_node(&run["snapshot"]["agent"])?;
-        Ok(run)
-    }
-
-    pub(crate) async fn queue_run(
-        &self,
-        run: Value,
-        dedupe: Option<String>,
-        bearer: Option<String>,
-    ) -> Result<Value> {
-        let authorize =
-            crate::installation_mcp::management_authorization(self, bearer.as_deref()).await?;
-        self.queue_run_live(run, dedupe, bearer, authorize).await
-    }
-
-    pub(crate) async fn queue_run_live(
-        &self,
-        run: Value,
-        dedupe: Option<String>,
-        bearer: Option<String>,
-        authorize: crate::authorization::Authorization,
-    ) -> Result<Value> {
-        authorize.recheck().await?;
-        let mut run = run;
-        let origin = if run["trigger"] == "schedule" {
-            crate::native::policy::Origin::Stored(run["snapshot"]["task"].clone())
-        } else {
-            crate::native::policy::origin()
-        };
-        crate::native::policy::refresh_for(self, &run["snapshot"]["agent"]).await?;
-        authorize.recheck().await?;
-        let result = self
-            .store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                required(
-                    db.agent_snapshot(text(&run["snapshot"]["agent"], "id"))?,
-                    "Agent no longer exists",
-                )?;
-                let grant = crate::native::policy::authorize_origin(
-                    db,
-                    &run["snapshot"]["agent"],
-                    &origin,
-                )?;
-                crate::native::policy::apply(&mut run, &grant);
-                if let Some(bearer) = bearer {
-                    let caller = crate::installation_mcp::authorize_task_in(
-                        db,
-                        &bearer,
-                        &run["snapshot"]["task"],
-                        None,
-                    )?;
-                    run["requestedBy"] = requester(&caller);
-                }
-                if run["trigger"] != "chat" {
-                    crate::coding_agent_configuration::freeze_message(
-                        db,
-                        &mut run,
-                        None,
-                        &Value::Null,
-                    )?;
-                }
-                let run = crate::runs::admit_prepared(db, &run, dedupe.as_deref())?;
-                crate::rules::engine::conversations::record_run(db, &run, &origin)?;
-                db.event(text(&run, "id"), &EventKind::Status, "Queued", None)?;
-                let detail = json!({
-                    "id": run["id"],
-                    "taskId": run["taskId"],
-                    "trigger": run["trigger"],
-                });
-                db.audit("run.queued", &detail)?;
-                Ok(run)
-            })
-            .await?;
-        self.worker.notify();
-        Ok(result)
-    }
-}
-
-/// The conversation or mission whose agent started a run. A conversation's runs carry its id as
-/// their task, so the requester is named without another lookup.
-fn requester(caller: &Value) -> Value {
-    if caller["trigger"] == "chat" {
-        json!({
-            "runId": caller["id"],
-            "chatId": caller["taskId"],
-        })
-    } else {
-        json!({
-            "runId": caller["id"],
-            "taskId": caller["taskId"],
-        })
-    }
 }
 
 fn skill_key(skill: &Value) -> String {
@@ -697,7 +587,7 @@ fn uses_project(run: &Value, id: &str) -> bool {
             .any(|w| w["projectId"] == id)
 }
 
-/// Refuses to remove a record still referenced by an agent, a task or active work.
+/// Refuses to remove a record still referenced by an agent, a schedule or active work.
 pub(crate) fn ensure_removable(db: &Db<'_>, kind: &str, id: &str) -> Result<()> {
     if kind == "agents" && id == MAIN_AGENT_ID {
         return Err(Error::conflict("The main agent cannot be removed."));
@@ -709,6 +599,11 @@ pub(crate) fn ensure_removable(db: &Db<'_>, kind: &str, id: &str) -> Result<()> 
     if kind == "projects" && db.agent_snapshots()?.iter().any(assigned) {
         return Err(Error::conflict(
             "This project is assigned to an agent. Update the agent first.",
+        ));
+    }
+    if kind == "projects" && crate::rules::clock_rule_uses_project(db, id)? {
+        return Err(Error::conflict(
+            "This project is used by a schedule. Update or delete that rule first.",
         ));
     }
     if matches!(kind, "agents" | "projects")
@@ -724,26 +619,7 @@ pub(crate) fn ensure_removable(db: &Db<'_>, kind: &str, id: &str) -> Result<()> 
             "This item is used by a plugin delegation. Update the instance first.",
         ));
     }
-    let task_field = if kind == "agents" {
-        "agentId"
-    } else {
-        "projectId"
-    };
-    if kind != "tasks"
-        && db.missions()?.iter().any(|t| {
-            if task_field == "agentId" {
-                t.settings.agent_id.to_string() == id
-            } else {
-                t.settings.project_id.is_some_and(|p| p.to_string() == id)
-            }
-        })
-    {
-        return Err(Error::conflict(
-            "This item is used by a task. Update or remove that task first.",
-        ));
-    }
     let busy = db.active()?.iter().any(|run| match kind {
-        "tasks" => run["taskId"] == id,
         "projects" => uses_project(run, id),
         _ => run["snapshot"]["agent"]["id"] == id,
     });
@@ -869,6 +745,12 @@ pub fn run_projects(run: &Value) -> Vec<Value> {
 pub fn next_occurrences(pattern: &str, zone: &str, time: i64, count: usize) -> Result<Vec<i64>> {
     use chrono::{Offset, TimeZone};
     use std::str::FromStr;
+
+    if pattern.chars().take(101).count() > 100 || zone.chars().take(101).count() > 100 {
+        return Err(Error::bad(
+            "Cron expressions and IANA timezones must be at most 100 characters.",
+        ));
+    }
     if pattern.split_whitespace().count() != 5 {
         return Err(Error::bad(
             "Enter a valid five-field cron expression and IANA timezone.",

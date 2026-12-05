@@ -303,14 +303,14 @@ impl StorageEntity for Continuation {
     }
 
     fn write(&self, db: &Db<'_>, _: bool) {
-        db.save_wakeup(true, &self.id, Some(self.wakeup.current()))
+        db.save_wakeup(&self.id, Some(self.wakeup.current()))
             .unwrap();
         db.save_lineage(&self.id, Some(&self.requester)).unwrap();
         db.audit(Self::SAVE, &json!({"id":self.id})).unwrap();
     }
 
     fn delete_candidate(db: &Db<'_>, id: &str) {
-        db.save_wakeup(true, id, None).unwrap();
+        db.save_wakeup(id, None).unwrap();
         db.save_lineage(id, None).unwrap();
     }
 
@@ -555,6 +555,7 @@ fn previous_answers(db: &Db<'_>, message: Option<&str>) -> Vec<PrivateAnswer> {
                     question_id: r.get(11)?,
                     attachments: vec![],
                     plan: false,
+                    returned_to: None,
                 };
                 let raw: String = r.get(12)?;
                 Ok(PrivateAnswer {
@@ -629,6 +630,7 @@ impl StorageEntity for PrivateAnswer {
                 attachments: vec![],
                 question_id: Some("question".into()),
                 plan: false,
+                returned_to: None,
             },
             answers: Some(answers.clone()),
         };

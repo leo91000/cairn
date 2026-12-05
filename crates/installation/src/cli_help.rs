@@ -137,6 +137,13 @@ const COMMANDS: &[Command] = &[
         internal: true,
     },
     Command {
+        name: "native-pool-migrate",
+        arguments: "<plan|prepare|commit|seal|switch|rollback|check> <state> [...]",
+        description: "Move native environments to another data pool offline.",
+        details: "Used by native-host.py migrate-pool while the node is stopped. Rewrites quota\nrecords; never run it while the native controller is running.",
+        internal: true,
+    },
+    Command {
         name: "native-watchdog",
         arguments: "<lease-file> <attempt>",
         description: "Watch a native execution lease.",
@@ -148,6 +155,13 @@ const COMMANDS: &[Command] = &[
         arguments: "",
         description: "Print the resolved toolkit environment as JSON.",
         details: "Used by the runtime. Output can contain sensitive environment values; do not\ncopy it into conversation history or logs.",
+        internal: true,
+    },
+    Command {
+        name: "mcp-stdio-allowlist",
+        arguments: "<selection-file> <executable> [arguments]",
+        description: "Run an MCP command with a selected tool list.",
+        details: "Used by the execution adapter. Mediates newline-delimited JSON-RPC on stdin and stdout.",
         internal: true,
     },
     Command {
@@ -211,6 +225,13 @@ const COMMANDS: &[Command] = &[
         arguments: "",
         description: "Run the isolated MCP code worker protocol.",
         details: "Private stdin/stdout protocol. Started by Cairn; not an interactive command.",
+        internal: true,
+    },
+    Command {
+        name: "antigravity-hook",
+        arguments: "<policy-path>",
+        description: "Decide one Antigravity tool call for Cairn's hook policy.",
+        details: "Run by the Antigravity CLI before each tool call; not an interactive command.",
         internal: true,
     },
 ];
@@ -290,6 +311,8 @@ pub fn render(args: &[String]) -> Result<Option<String>> {
     // --help must not become help for Cairn. Plugins have their own value-aware parser.
     let help_words = if mode == "plugin" || mode == "supervise" {
         &args[1..args.len().min(2)]
+    } else if mode == "mcp-stdio-allowlist" {
+        &args[1..args.len().min(3)]
     } else {
         &args[1..]
     };

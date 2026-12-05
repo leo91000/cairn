@@ -19,8 +19,13 @@ use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 pub(super) const MAX_CONTROLLER_RECOVERIES: u64 = 3;
+const RECEIPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const CODEX_RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
+// Job drain, guest sync, VMM shutdown and host image sync all precede the exit.
+pub(super) const CODEX_CLOSE_TIMEOUT: Duration = Duration::from_secs(90);
 const VM_STOP_WAIT_REASON: &str = "Waiting for the previous VM to stop.";
 const CONTROLLER_CAPACITY_RETRY_MS: i64 = 30_000;
+const MEASUREMENT_RETRY_MS: i64 = 1_000; // One worker scheduling tick.
 
 /// Executes a run, records how it ended and releases what it held once its
 /// process is confirmed stopped.
@@ -70,6 +75,27 @@ pub(super) async fn execute(
             Some(admission_revision),
         )
         .await?;
+    }
+    if s.shutdown.is_cancelled() {
+        // An otherwise finished relay may have lost the race to shutdown
+        // after emitting the provider failure but before reconciliation.
+        let _ = confirm_provider_failure(s, &checkpoint, &cancel).await;
+        let state = s.store.run_state(&checkpoint.id).await?;
+        if state.status == RunStatus::Queued
+            && state.recovery_pending
+            && state.cancel_requested_at.is_none()
+            && !cancel.is_cancelled()
+            && !checkpoint.expired()
+            && checkpoint
+                .read(RunCheckpoint::needs_codex_close_recovery)
+                .await
+        {
+            // Restart recovery owns the bounded graceful close. Forcing DELETE
+            // here could interrupt a healthy guest or host filesystem sync.
+            stop_heartbeat.cancel();
+            let _ = heartbeat.await;
+            return checkpoint.persist().await;
+        }
     }
     let fenced = fence(s, &checkpoint).await?;
     stop_heartbeat.cancel();
@@ -178,6 +204,14 @@ pub(super) async fn reconcile(
     {
         return Ok(());
     }
+    if saved.confirmed_provider_failure().is_some() {
+        return Ok(());
+    }
+    confirm_provider_failure(s, checkpoint, cancel).await?;
+    let saved = checkpoint.snapshot().await;
+    if saved.terminal_code.is_some() || saved.confirmed_provider_failure().is_some() {
+        return Ok(());
+    }
     let Some(attempt) = saved.runner_id() else {
         return Ok(());
     };
@@ -190,6 +224,7 @@ pub(super) async fn reconcile(
         saved.node_id.as_ref().and_then(|node| node.as_deref()),
         cancel,
         Duration::from_millis(remaining_ms as u64),
+        false,
         |action| {
             let attempt = attempt.to_owned();
             let shutdown = s.shutdown.clone();
@@ -222,7 +257,14 @@ pub(super) async fn reconcile(
                                     && current.settled().is_none()
                                     && (!shutdown.is_cancelled() || code.is_some())
                                 {
-                                    current.record_controller_result(_db, &id, &attempt, code)?;
+                                    current
+                                        .record_controller_observation(_db, &id, &attempt, code)?;
+                                }
+                            }
+                            recovery::ObservationAction::PublishCleanup(result) => {
+                                if !shutdown.is_cancelled() {
+                                    current
+                                        .publish_cleanup_observation(_db, &id, &attempt, result)?;
                                 }
                             }
                         }
@@ -233,6 +275,162 @@ pub(super) async fn reconcile(
         },
     )
     .await
+}
+
+pub(super) async fn confirm_provider_failure(
+    s: &Service,
+    checkpoint: &Checkpoint,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let saved = checkpoint.snapshot().await;
+    let receipt = tokio::select! {
+        () = cancel.cancelled() => return Ok(()),
+        () = s.shutdown.cancelled(), if saved.needs_codex_close_recovery() => return Ok(()),
+        receipt = read_provider_failure_receipt(s, &checkpoint.id, &saved, checkpoint.deadline()) => receipt,
+    };
+    if let Some(receipt) = receipt {
+        checkpoint
+            .decide(move |current, _| {
+                current.record_provider_retry_receipt(&receipt);
+                Ok(())
+            })
+            .await?;
+    }
+    let saved = checkpoint.snapshot().await;
+    let observation = tokio::select! {
+        () = cancel.cancelled() => return Ok(()),
+        result = observe_codex_failure_close(
+            s, &checkpoint.id, &saved, checkpoint.deadline()
+        ) => result,
+    };
+    let Some((attempt, result)) = observation else {
+        return Ok(());
+    };
+    let run_id = checkpoint.id.clone();
+    checkpoint
+        .decide(move |current, db| {
+            if current.codex_failure_close_attempt() == Some(attempt.as_str()) {
+                current.record_controller_observation(db, &run_id, &attempt, Some(result))?;
+            }
+            Ok(())
+        })
+        .await
+}
+
+pub(super) async fn read_provider_failure_receipt(
+    s: &Service,
+    run_id: &str,
+    saved: &RunCheckpoint,
+    deadline: Option<i64>,
+) -> Option<crate::background_jobs::controller::TurnReceipt> {
+    let turn = saved.provider_receipt_to_observe()?;
+    let nonblocking = saved.needs_codex_close_recovery();
+    let limit = if nonblocking {
+        CODEX_RECEIPT_TIMEOUT
+    } else {
+        RECEIPT_REQUEST_TIMEOUT
+    };
+    let budget = observation_budget(limit, deadline);
+    tokio::time::timeout(budget, async {
+        loop {
+            let request = super::held::turn_receipt(s, run_id, turn, nonblocking);
+            match tokio::time::timeout(RECEIPT_REQUEST_TIMEOUT, request).await {
+                Ok(Ok(receipt)) => return (receipt.code == 1).then_some(receipt),
+                Ok(Err(error)) if !super::held::observation_ended(&error) => return None,
+                _ => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        }
+    })
+    .await
+    .ok()?
+}
+
+fn observation_budget(limit: Duration, deadline: Option<i64>) -> Duration {
+    deadline.map_or(limit, |deadline| {
+        Duration::from_millis(deadline.saturating_sub(now()).max(0) as u64).min(limit)
+    })
+}
+
+/// Provider failure leaves the managed helper alive. Its normal Close request
+/// drains background work and publishes the environment's actual exit.
+pub(super) async fn observe_codex_failure_close(
+    s: &Service,
+    run_id: &str,
+    saved: &RunCheckpoint,
+    deadline: Option<i64>,
+) -> Option<(String, crate::runner::ControllerResult)> {
+    let close_deadline = [deadline, saved.codex_close_lease_until]
+        .into_iter()
+        .flatten()
+        .min();
+    let close_budget = observation_budget(CODEX_CLOSE_TIMEOUT, close_deadline);
+    let result = observe_codex_exit(s, run_id, saved, close_budget, true).await;
+    if result.is_some()
+        || saved
+            .codex_close_lease_until
+            .is_none_or(|until| now() < until)
+    {
+        return result;
+    }
+
+    // The runner can persist a healthy exit while the manager is offline.
+    // Once the lease expires, only read the result of that same attempt.
+    let read_budget = observation_budget(RECEIPT_REQUEST_TIMEOUT, deadline);
+    observe_codex_exit(s, run_id, saved, read_budget, false).await
+}
+
+async fn observe_codex_exit(
+    s: &Service,
+    run_id: &str,
+    saved: &RunCheckpoint,
+    budget: Duration,
+    request_close: bool,
+) -> Option<(String, crate::runner::ControllerResult)> {
+    use crate::background_jobs::protocol::Request;
+    if budget.is_zero() || s.shutdown.is_cancelled() {
+        return None;
+    }
+    let attempt = saved.codex_failure_close_attempt()?;
+    let observation = tokio::time::timeout(budget, async {
+        let url = crate::nodes::transport::url_for_node(
+            s,
+            saved.node_id.as_ref().and_then(|node| node.as_deref()),
+        );
+        let token = crate::execution::secret(&s.config.data_dir, "runner-secret").await?;
+        let url = format!("{url}/runs/{attempt}");
+        let retry_delay = Duration::from_millis(200);
+        let read_timeout = RECEIPT_REQUEST_TIMEOUT.min(budget);
+        let read_exit = || crate::runner::read_codex_close(&s.http, &url, &token, read_timeout);
+        if request_close {
+            let run = s.store.run(run_id).await?;
+            let request = Request::Close {
+                request_id: crate::config::id(),
+            };
+            // Send Close before polling so outstanding observations cannot
+            // take the relay slots needed to deliver the Close commands.
+            loop {
+                let outcome = super::held::request_bound(s, &run, Some(attempt), &request).await;
+                if !outcome.as_ref().is_err_and(super::held::observation_ended) {
+                    break;
+                }
+                if let Ok(Some(result)) = read_exit().await {
+                    return Ok::<_, Error>(result);
+                }
+                tokio::time::sleep(retry_delay).await;
+            }
+        }
+        loop {
+            if let Ok(Some(result)) = read_exit().await {
+                return Ok(result);
+            }
+            tokio::time::sleep(retry_delay).await;
+        }
+    });
+    let result = tokio::select! {
+        () = s.shutdown.cancelled() => return None,
+        result = observation => result.ok()?.ok()?,
+    };
+    Some((attempt.to_owned(), result))
 }
 
 #[cfg(test)]
@@ -276,8 +474,7 @@ async fn record_failure_for_revision(
         })
     });
     let error = provider_error.as_ref().unwrap_or(error);
-    let observation_deferred =
-        s.shutdown.is_cancelled() && saved.managed() && saved.terminal_code.is_none();
+    let observation_deferred = s.shutdown.is_cancelled() && saved.terminal_observation_pending();
     if !cancel.is_cancelled()
         && !observation_deferred
         && ((saved.terminal_code() == Some(0) && !saved.provider_failed())
@@ -290,10 +487,16 @@ async fn record_failure_for_revision(
         checkpoint
             .decide(move |current, db| {
                 let may_resume = super::schedule::finish_recovery(db, &id, Some(current))?;
-                if may_resume && let Some(paid) = RunCheckpoint::load_in(db, &id)? {
-                    current.controller_recoveries = paid.controller_recoveries;
-                    current.controller_recovery_reservation = paid.controller_recovery_reservation;
-                    current.provider_retry_reservation = paid.provider_retry_reservation;
+                if let Some(published) = RunCheckpoint::load_in(db, &id)? {
+                    // This decision will write `current` again. Keep the Stop
+                    // fence written by recovery even when it refused another launch.
+                    current.antigravity_fresh_input_for = published.antigravity_fresh_input_for;
+                    if may_resume {
+                        current.controller_recoveries = published.controller_recoveries;
+                        current.controller_recovery_reservation =
+                            published.controller_recovery_reservation;
+                        current.provider_retry_reservation = published.provider_retry_reservation;
+                    }
                 }
                 Ok(())
             })
@@ -307,6 +510,13 @@ async fn record_failure_for_revision(
     let summary = run_output::redact(&error.message, sensitive);
     let unavailable = error.is_unavailable();
     let capacity = crate::nodes::placement::is_no_capacity(error);
+    let capacity_retry_ms = if error.code.as_deref()
+        == Some(crate::nodes::placement::RECLAMATION_MEASUREMENT_PENDING)
+    {
+        MEASUREMENT_RETRY_MS
+    } else {
+        CONTROLLER_CAPACITY_RETRY_MS
+    };
     let cancel = cancel.clone();
     let shutdown = s.shutdown.clone();
     let capacity_detail = error.message.clone();
@@ -316,11 +526,13 @@ async fn record_failure_for_revision(
                 .run_record(&id)?
                 .ok_or_else(|| Error::not_found("Run not found"))?;
             let cancelled = cancel.is_cancelled() || run.state.cancel_requested_at.is_some();
-            let expired = matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)));
+            let restart_cleanup = shutdown.is_cancelled() && saved.cleanup_observation_pending();
+            let expired = matches!(saved.remaining_ms, Some(Some(i64::MIN..=0))) && !restart_cleanup;
             let selection_replaced = admission_revision.as_ref().is_some_and(|revision| run.boundary["environmentAdmissionRevision"] != *revision)
                 && run.boundary["environmentState"] == "expired"
                 && !crate::environment_expiration::pending(db, &id)?;
             if (capacity || selection_replaced) && !cancelled && !expired && !shutdown.is_cancelled() {
+                saved.restore_rejected_manual_antigravity_resume();
                 let mut restored_retry = None;
                 if saved.start_rejected == Some(true)
                     && let Some(mut paid) = saved.pending_paid_admission.take()
@@ -346,12 +558,15 @@ async fn record_failure_for_revision(
                         saved.pending_paid_admission = Some(paid);
                     }
                 }
-                saved.capacity_retry_at = Some(now() + CONTROLLER_CAPACITY_RETRY_MS);
+                saved.capacity_retry_at = Some(now() + capacity_retry_ms);
+                // Capacity can fail before the first reservation. An
+                // isolated plan alone owns no runner to fence.
+                let before_first_attempt = capacity && saved.before_first_attempt(db, &run)?;
                 db.change_run(
                     &id,
                     crate::runs::RunChanges {
                         status: Some(RunStatus::Queued),
-                        recovery_pending: Some(true),
+                        recovery_pending: Some(!before_first_attempt),
                         finished_at: Some(None),
                         retry: restored_retry.map(Some),
                         ..Default::default()
@@ -379,7 +594,14 @@ async fn record_failure_for_revision(
             } else {
                 RunStatus::Failed
             };
-            let message = if cancelled {
+            let turn = super::checkpoint::antigravity_execution_id(&run.boundary).or(Some(&id));
+            if cancelled {
+                saved.fence_unobserved_antigravity_stop(turn);
+            }
+            let replay_refused = saved.antigravity_replay_refused(turn);
+            let message = if cancelled && replay_refused {
+                "Run stopped. Send a new message to continue."
+            } else if cancelled {
                 "Run stopped. You can resume this conversation."
             } else if expired {
                 "Run exceeded its time limit."
@@ -391,8 +613,8 @@ async fn record_failure_for_revision(
                 saved.settled = Some(Some(Settled::failure(status, message)));
             }
             let mut patch = failure_changes(status, needs_fence, message);
-            if status != RunStatus::Queued {
-                patch.wakeup = Some(None);
+            if replay_refused {
+                patch.resume_available = Some(false);
             }
             let kind = if shutdown.is_cancelled() {
                 EventKind::Status
@@ -428,6 +650,7 @@ fn can_recover_controller(
         && !saved.provider_failed()
         && may_retry
         && (mode_change || run.state.session_id.is_some())
+        && !(run.state.session_id.is_none() && saved.antigravity_start_unconfirmed())
         && !stopped
 }
 
@@ -477,8 +700,8 @@ fn failure_changes(status: RunStatus, needs_fence: bool, summary: &str) -> crate
     }
 }
 
-/// Returns whether the execution is confirmed stopped. Otherwise the run is
-/// requeued for recovery with its outcome saved in the checkpoint.
+/// Returns whether the execution is confirmed stopped. Otherwise recovery
+/// still owes the fence, with the outcome saved in the checkpoint.
 async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
     let run_id = checkpoint.id.as_str();
     let has_runner = checkpoint
@@ -493,6 +716,7 @@ async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
         return Ok(true);
     }
     let current = s.store.run_state(run_id).await?;
+    let preserves_success = current.status == RunStatus::Succeeded && current.recovery_pending;
     if current.status != RunStatus::Queued {
         let settled = Settled::from_state(&current);
         checkpoint
@@ -500,9 +724,9 @@ async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
             .await?;
     }
     let patch = crate::runs::RunChanges {
-        status: Some(RunStatus::Queued),
+        status: (!preserves_success).then_some(RunStatus::Queued),
         recovery_pending: Some(true),
-        finished_at: Some(None),
+        finished_at: (!preserves_success).then_some(None),
         account_wait_reason: Some(Some(
             (if current
                 .account_wait_reason
@@ -530,7 +754,22 @@ async fn release(
 ) -> Result<()> {
     let run_id = checkpoint.id.as_str();
     let saved = checkpoint.snapshot().await;
-    if fenced && (saved.settled().is_some() || saved.finalization_failure_attempt.is_some()) {
+    let restart_cleanup = s.shutdown.is_cancelled()
+        && saved.cleanup_observation_pending()
+        && saved.settled().is_none();
+    if fenced && let Some(pending) = saved.pending_native_cleanup() {
+        // The live checkpoint has had its last write. Keep its active
+        // reservation while allowing deferred recovery to publish the verdict.
+        s.worker.held.lock().await.remove(run_id);
+        s.worker
+            .deferred_cleanup_observers
+            .lock()
+            .await
+            .accept_handoff(run_id, &pending.attempt);
+    } else if fenced
+        && !restart_cleanup
+        && (saved.settled().is_some() || saved.finalization_failure_attempt.is_some())
+    {
         let id = run_id.to_owned();
         let mut expected = saved.clone();
         expected.process = None;
@@ -587,1490 +826,5 @@ async fn clear_credentials(s: &Service, run_id: &str) {
 use crate::run_fixture::DbRunFixture;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn delete_cleanup_evidence_survives_live_checkpoint_persistence() {
-        use axum::{Json, Router, routing::any};
-        let attempt = crate::config::id();
-        let response_attempt = attempt.clone();
-        let app = Router::new().fallback(any(move || {
-            let attempt = response_attempt.clone();
-            async move {
-                Json(json!({
-                    "StatusCode": 70, "FinalizationFailed": true,
-                    "NativeCleanup": { "attemptId": attempt, "workloadFenced": true,
-                        "message": "Disk held by valkey pid 42" }
-                }))
-            }
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(
-            serde_json::from_value(json!({
-                "dataDir": root.path().join("data"), "home": root.path().join("home"),
-                "workspaceRoots": [root.path()], "publicUrl": "http://localhost:4310",
-                "host": "127.0.0.1", "port": 0, "codexBin": "unused", "concurrency": 1,
-                "runnerUrl": format!("http://{address}"), "workerEnabled": false, "logger": false,
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        let id = crate::config::id();
-        let fixture_id = id.clone();
-        service
-            .store
-            .transaction(move |db| {
-                db.add_run_fixture(
-                    &json!({ "id": fixture_id, "taskId": fixture_id,
-                "status": "running", "isolated": true }),
-                    None,
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let saved = RunCheckpoint::from_value(json!({
-            "runnerId": attempt, "prepared": {"backend":"native", "isolated":true},
-            "remainingMs": null,
-        }))
-        .unwrap();
-        saved.store(&service.store, &id).await.unwrap();
-        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-        checkpoint
-            .fence(&service, &service.store.run(&id).await.unwrap())
-            .await
-            .unwrap();
-        checkpoint.persist().await.unwrap();
-        release(&service, &checkpoint, None, true).await.unwrap();
-        let state = service.store.run_state(&id).await.unwrap();
-        assert_eq!(state.status, RunStatus::Failed);
-        assert!(state.summary.contains("Disk held by valkey pid 42"));
-        let persisted = RunCheckpoint::load(&service.store, &id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            persisted.finalization_error(),
-            Some("Disk held by valkey pid 42")
-        );
-        assert_eq!(persisted.terminal_code(), Some(70));
-        assert_eq!(
-            checkpoint.snapshot().await.finalization_error(),
-            persisted.finalization_error()
-        );
-        assert!(!persisted.has_controller_recovery_reservation());
-        checkpoint
-            .update(|saved| {
-                saved.settled = Some(Some(Settled::failure(
-                    RunStatus::Failed,
-                    "Earlier transport failure",
-                )));
-            })
-            .await
-            .unwrap();
-        release(&service, &checkpoint, None, true).await.unwrap();
-        assert!(
-            service
-                .store
-                .run_state(&id)
-                .await
-                .unwrap()
-                .summary
-                .contains("Disk held by valkey pid 42")
-        );
-        service
-            .store
-            .change_run(
-                &id,
-                crate::runs::RunChanges {
-                    cancel_requested_at: Some(Some(now())),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        release(&service, &checkpoint, None, true).await.unwrap();
-        assert_eq!(
-            service.store.run_state(&id).await.unwrap().status,
-            RunStatus::Cancelled
-        );
-        service.shutdown.cancel();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn a_superseded_preparation_error_retries_the_current_choice_unless_stopped() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(
-            serde_json::from_value(json!({
-                "dataDir": root.path().join("data"), "home": root.path().join("home"),
-                "workspaceRoots": [root.path()], "publicUrl": "http://localhost:4310",
-                "host": "127.0.0.1", "port": 0, "codexBin": "unused", "concurrency": 1, "runnerUrl": "", "workerEnabled": false, "logger": false,
-            }))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        for stopped in [false, true] {
-            let id = crate::config::id();
-            let owner = id.clone();
-            service.store.transaction(move |db| {
-                db.add_run_fixture(&json!({ "id": owner, "taskId": owner, "status": "running", "createdAt": now(), "environmentState": "expired", "environmentAdmissionRevision": "new-selection" }), None)?;
-                Ok(())
-            }).await.unwrap();
-            let checkpoint = Checkpoint::new(
-                service.store.clone(),
-                id.clone(),
-                RunCheckpoint::fresh(Some(60_000)),
-            );
-            checkpoint.persist().await.unwrap();
-            let cancel = CancellationToken::new();
-            if stopped {
-                cancel.cancel();
-            }
-            record_failure_for_revision(
-                &service,
-                &checkpoint,
-                &cancel,
-                &Error::forbidden("The calling execution ended or changed."),
-                &[],
-                Some(json!("old-selection")),
-            )
-            .await
-            .unwrap();
-            let run = service.store.run(&id).await.unwrap();
-            assert_eq!(run["status"], if stopped { "cancelled" } else { "queued" });
-            assert_eq!(run["environmentAdmissionRevision"], "new-selection");
-            assert_eq!(run["environmentState"], "expired");
-            assert!(checkpoint.snapshot().await.remaining_ms.flatten().unwrap() > 0);
-        }
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn provider_failure_with_lost_terminal_result_never_replays() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "unused".into(),
-            claude_bin: "unused".into(),
-            opencode_bin: "unused".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
-        })
-        .await
-        .unwrap();
-        for code in ["server_error", "authentication_error"] {
-            let id = crate::config::id();
-            let record = json!({
-                "id": id,
-                "taskId": id,
-                "status": "running",
-                "sessionId": "session",
-                "snapshot": {"agent": {"id": crate::config::MAIN_AGENT_ID, "provider": "codex"}},
-            });
-            service
-                .store
-                .transaction(move |db| db.add_run_fixture(&record, None).map(|_| ()))
-                .await
-                .unwrap();
-            let saved = RunCheckpoint::from_value(json!({
-                "prepared": {"backend": "native", "isolated": true},
-                "runnerId": "same-attempt",
-                "remainingMs": null,
-                "terminalCode": null,
-            }))
-            .unwrap();
-            saved.store(&service.store, &id).await.unwrap();
-            let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-            let mut activity =
-                crate::performance::Activity::new(&id, "fixture", "host", Provider::Codex);
-            let mut total = 0;
-            let event = json!({
-                "type": "turn.failed",
-                "error": {"code": code, "message": "Confirmed provider failure"},
-            });
-            super::super::output::record(
-                &service,
-                &super::super::output::Output {
-                    kind: super::super::output::OutputKind::Stdout,
-                    raw: event.to_string(),
-                    received: tokio::time::Instant::now(),
-                },
-                &checkpoint,
-                false,
-                &[],
-                &mut total,
-                &mut activity,
-            )
-            .await
-            .unwrap();
-            record_failure(
-                &service,
-                &checkpoint,
-                &CancellationToken::new(),
-                &Error::unavailable("Controller interrupted execution"),
-                &[],
-            )
-            .await
-            .unwrap();
-            let saved = checkpoint.snapshot().await;
-            assert_eq!(
-                saved.controller_recoveries(),
-                0,
-                "a confirmed provider outcome does not spend controller recoveries"
-            );
-            let state = service.store.run_state(&id).await.unwrap();
-            assert!(state.retry.is_none());
-            assert_eq!(saved.settled().unwrap().status, RunStatus::Failed);
-            assert_eq!(
-                saved.settled().unwrap().summary.as_deref(),
-                Some("Confirmed provider failure")
-            );
-        }
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn failure_settlement_rechecks_deadline_after_waiting_for_store() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
-        })
-        .await
-        .unwrap();
-        let id = crate::config::id();
-        let run = json!({ "id": id, "taskId": id, "status": "running" });
-        service
-            .store
-            .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
-            .await
-            .unwrap();
-        let saved = RunCheckpoint::from_value(json!({
-            "prepared": { "backend": "native", "isolated": true }, "runnerId": "attempt",
-            "completed": true, "terminalCode": 0, "remainingMs": 200,
-        }))
-        .unwrap();
-        saved.store(&service.store, &id).await.unwrap();
-        let checkpoint = Arc::new(Checkpoint::new(service.store.clone(), id.clone(), saved));
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let store = service.store.clone();
-        let blocker = tokio::spawn(async move {
-            store
-                .transaction(move |_| {
-                    let _ = entered_tx.send(());
-                    release_rx.recv().unwrap();
-                    Ok(())
-                })
-                .await
-                .unwrap();
-        });
-        entered_rx.await.unwrap();
-        let active_service = service.clone();
-        let active_checkpoint = checkpoint.clone();
-        let settlement = tokio::spawn(async move {
-            record_failure(
-                &active_service,
-                &active_checkpoint,
-                &CancellationToken::new(),
-                &Error::unavailable("transport interrupted"),
-                &[],
-            )
-            .await
-            .unwrap();
-        });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        release_tx.send(()).unwrap();
-        blocker.await.unwrap();
-        settlement.await.unwrap();
-        let state = service.store.run_state(&id).await.unwrap();
-        assert_eq!(state.status, RunStatus::Failed);
-        assert_eq!(state.error.as_deref(), Some("Run exceeded its time limit."));
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn generic_failure_settlement_rechecks_cancel_and_deadline_in_transaction() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
-        })
-        .await
-        .unwrap();
-        for can_recover in [false, true] {
-            for cancelled in [false, true] {
-                let id = crate::config::id();
-                let run = json!({ "id": id, "taskId": id, "status": "running", "sessionId": if can_recover { Some("session") } else { None } });
-                service
-                    .store
-                    .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
-                    .await
-                    .unwrap();
-                let saved = RunCheckpoint::from_value(json!({
-                    "prepared": { "backend": "native", "isolated": true }, "runnerId": "attempt",
-                    "completed": false, "terminalCode": null,
-                    "remainingMs": if cancelled { None } else { Some(200) },
-                }))
-                .unwrap();
-                saved.store(&service.store, &id).await.unwrap();
-                let checkpoint =
-                    Arc::new(Checkpoint::new(service.store.clone(), id.clone(), saved));
-                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-                let (release_tx, release_rx) = std::sync::mpsc::channel();
-                let store = service.store.clone();
-                let blocked_id = id.clone();
-                let blocker = tokio::spawn(async move {
-                    store
-                        .transaction(move |db| {
-                            let _ = entered_tx.send(());
-                            release_rx.recv().unwrap();
-                            if cancelled {
-                                db.change_run(
-                                    &blocked_id,
-                                    crate::runs::RunChanges {
-                                        cancel_requested_at: Some(Some(now())),
-                                        ..Default::default()
-                                    },
-                                )?;
-                            }
-                            Ok(())
-                        })
-                        .await
-                        .unwrap();
-                });
-                entered_rx.await.unwrap();
-                let active_service = service.clone();
-                let active_checkpoint = checkpoint.clone();
-                let settlement = tokio::spawn(async move {
-                    record_failure(
-                        &active_service,
-                        &active_checkpoint,
-                        &CancellationToken::new(),
-                        &Error::unavailable("controller unavailable"),
-                        &[],
-                    )
-                    .await
-                    .unwrap();
-                });
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                release_tx.send(()).unwrap();
-                blocker.await.unwrap();
-                settlement.await.unwrap();
-                let persisted = RunCheckpoint::load(&service.store, &id)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let settled = persisted.settled().unwrap();
-                assert_eq!(
-                    settled.status,
-                    if cancelled {
-                        RunStatus::Cancelled
-                    } else {
-                        RunStatus::Failed
-                    }
-                );
-                if !cancelled {
-                    assert!(
-                        settled
-                            .summary
-                            .as_deref()
-                            .unwrap_or_default()
-                            .contains("time limit")
-                    );
-                }
-                assert!(!persisted.has_controller_recovery_reservation());
-                assert_eq!(
-                    service.store.run_state(&id).await.unwrap().status,
-                    RunStatus::Queued
-                );
-            }
-        }
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn transport_failure_schedules_only_confirmed_provider_ending_for_current_attempt() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
-        })
-        .await
-        .unwrap();
-        for same in [true, false] {
-            let id = crate::config::id();
-            let run =
-                json!({ "id": id, "taskId": id, "status": "running", "sessionId": "session" });
-            service
-                .store
-                .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
-                .await
-                .unwrap();
-            let cause = crate::run_retry::Cause::classify(
-                &json!({ "code": "server_overloaded", "message": "Provider busy" }),
-            )
-            .unwrap();
-            let mut saved = RunCheckpoint::from_value(json!({
-                "prepared": { "backend": "firecracker", "isolated": true },
-                "runnerId": "current", "providerFailureAttempt": if same { "current" } else { "old" },
-                "completed": false, "terminalCode": 1, "outputInterrupted": true,
-                "remainingMs": null, "controllerRecoveries": 3,
-            })).unwrap();
-            saved.retry_cause = Some(Some(cause));
-            saved.store(&service.store, &id).await.unwrap();
-            let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-            record_failure(
-                &service,
-                &checkpoint,
-                &CancellationToken::new(),
-                &Error::unavailable("Transport lost"),
-                &[],
-            )
-            .await
-            .unwrap();
-            let state = service.store.run_state(&id).await.unwrap();
-            let saved = RunCheckpoint::load(&service.store, &id)
-                .await
-                .unwrap()
-                .unwrap();
-            if same {
-                assert_eq!(state.status, RunStatus::Queued);
-                assert_eq!(state.retry.unwrap().cause.message, "Provider busy");
-                assert!(saved.has_provider_retry_reservation());
-            } else {
-                assert_eq!(state.status, RunStatus::Failed);
-                assert!(state.retry.is_none());
-                assert!(!saved.has_provider_retry_reservation());
-            }
-            assert_eq!(saved.controller_recoveries(), 3);
-        }
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn capacity_refunds_only_paid_rejected_current_attempt() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
-        })
-        .await
-        .unwrap();
-        for (count, rejected, same_attempt, cancelled, expired, paid) in [
-            (3, true, true, false, false, true),
-            (4, true, true, false, false, true),
-            (3, false, true, false, false, true),
-            (3, true, false, false, false, true),
-            (3, true, true, true, false, true),
-            (3, true, true, false, true, true),
-            (3, true, true, false, false, false),
-        ] {
-            let id = crate::config::id();
-            let run = json!({ "id": id, "taskId": id, "status": "running" });
-            service
-                .store
-                .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
-                .await
-                .unwrap();
-            let mut saved = RunCheckpoint::from_value(json!({
-                "prepared": { "backend": "native", "isolated": true }, "runnerId": "current",
-                "completed": false, "terminalCode": null, "remainingMs": if expired { Some(0) } else { None },
-                "startRejected": rejected, "controllerRecoveries": count,
-            })).unwrap();
-            if paid {
-                saved.pending_paid_admission = Some(super::super::checkpoint::PaidAdmission {
-                    attempt: if same_attempt { "current" } else { "old" }.into(),
-                    controller: true,
-                    capacity_refused: false,
-                    provider_cause: None,
-                });
-            }
-            saved.store(&service.store, &id).await.unwrap();
-            let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-            let cancel = CancellationToken::new();
-            if cancelled {
-                cancel.cancel();
-            }
-            let error = Error::unavailable(format!(
-                "{} has no capacity",
-                crate::nodes::placement::NO_CAPACITY
-            ));
-            record_failure(&service, &checkpoint, &cancel, &error, &[])
-                .await
-                .unwrap();
-            let durable = RunCheckpoint::load(&service.store, &id)
-                .await
-                .unwrap()
-                .unwrap();
-            let expected = rejected && same_attempt && !cancelled && !expired && paid;
-            assert_eq!(
-                durable.has_controller_recovery_reservation(),
-                expected,
-                "count={count}, rejected={rejected}, same_attempt={same_attempt}, cancelled={cancelled}, expired={expired}, paid={paid}"
-            );
-            assert_eq!(durable.controller_recoveries(), count);
-            if expected {
-                let run = service.store.run_state(&id).await.unwrap();
-                assert_eq!(run.status, RunStatus::Queued);
-                let key = id.clone();
-                assert!(
-                    service
-                        .store
-                        .transaction(move |db| super::super::schedule::finish_recovery(
-                            db,
-                            &key,
-                            Some(&durable)
-                        ))
-                        .await
-                        .unwrap()
-                );
-            }
-        }
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn legacy_wait_one_paid_admission_refunds_confirmed_capacity_refusal() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
-        })
-        .await
-        .unwrap();
-        let captured: Value =
-            serde_json::from_str(include_str!("fixtures/legacy-provider-wait-one.json")).unwrap();
-        let mut retry: crate::run_retry::Retry =
-            serde_json::from_value(captured["retry"].clone()).unwrap();
-        let shift = now() - retry.started_at.unwrap();
-        retry.started_at = retry.started_at.map(|time| time + shift);
-        retry.deadline_at = retry.deadline_at.map(|time| time + shift);
-        retry.next_attempt_at = retry.next_attempt_at.map(|time| time + shift);
-        let id = crate::config::id();
-        let run = json!({"id":id,"taskId":id,"status":"queued"});
-        service
-            .store
-            .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
-            .await
-            .unwrap();
-        service
-            .store
-            .change_run(
-                &id,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Queued),
-                    session_id: Some(Some("session".into())),
-                    retry: Some(Some(retry.clone())),
-                    recovery_pending: Some(true),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let saved = RunCheckpoint::from_value(captured["checkpoint"].clone()).unwrap();
-        saved.store(&service.store, &id).await.unwrap();
-        let key = id.clone();
-        assert!(
-            service
-                .store
-                .transaction(move |db| super::super::schedule::finish_recovery(
-                    db,
-                    &key,
-                    Some(&saved)
-                ))
-                .await
-                .unwrap()
-        );
-        let mut admitted = RunCheckpoint::load(&service.store, &id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(admitted.has_provider_retry_reservation());
-        let state = service.store.run_state(&id).await.unwrap();
-        admitted.bind_paid_admission("paid-candidate", &state);
-        assert!(!admitted.has_provider_retry_reservation());
-        assert_eq!(
-            admitted
-                .pending_paid_admission
-                .as_ref()
-                .unwrap()
-                .provider_cause
-                .as_ref(),
-            Some(&retry.cause)
-        );
-        admitted.provider_failed = None;
-        admitted.start_rejected = Some(true);
-        admitted.terminal_code = None;
-        admitted.store(&service.store, &id).await.unwrap();
-        let mut consumed = retry.clone();
-        consumed.next_attempt_at = None;
-        service
-            .store
-            .change_run(
-                &id,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Running),
-                    retry: Some(Some(consumed)),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), admitted);
-        let error = Error::unavailable(format!(
-            "{} has no capacity",
-            crate::nodes::placement::NO_CAPACITY
-        ));
-        record_failure(
-            &service,
-            &checkpoint,
-            &CancellationToken::new(),
-            &error,
-            &[],
-        )
-        .await
-        .unwrap();
-        let after = RunCheckpoint::load(&service.store, &id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            after.provider_retry_reservation.as_deref(),
-            Some("paid-candidate")
-        );
-        let restored = service.store.run_state(&id).await.unwrap().retry.unwrap();
-        assert_eq!(restored.attempt, retry.attempt);
-        assert_eq!(restored.started_at, retry.started_at);
-        assert_eq!(restored.deadline_at, retry.deadline_at);
-        assert_eq!(restored.cause, retry.cause);
-        assert!(restored.next_attempt_at.is_some());
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn provider_capacity_refund_requires_same_attempt_and_retry_cause() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
-        })
-        .await
-        .unwrap();
-        let cause = crate::run_retry::Cause::classify(
-            &json!({ "code": "server_overloaded", "message": "busy" }),
-        )
-        .unwrap();
-        for (same_attempt, same_cause, rejected, cancelled, expired) in [
-            (true, true, true, false, false),
-            (false, true, true, false, false),
-            (true, false, true, false, false),
-            (true, true, false, false, false),
-            (true, true, true, true, false),
-            (true, true, true, false, true),
-        ] {
-            let id = crate::config::id();
-            let run = json!({ "id": id, "taskId": id, "status": "running" });
-            service
-                .store
-                .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
-                .await
-                .unwrap();
-            let retry_cause = if same_cause {
-                cause.clone()
-            } else {
-                crate::run_retry::Cause::classify(
-                    &json!({ "code": "request_timeout", "message": "different" }),
-                )
-                .unwrap()
-            };
-            let mut retry = crate::run_retry::Retry::next(None, retry_cause, now()).unwrap();
-            retry.next_attempt_at = None;
-            service
-                .store
-                .change_run(
-                    &id,
-                    crate::runs::RunChanges {
-                        retry: Some(Some(retry)),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            let mut saved = RunCheckpoint::from_value(json!({
-                "prepared": { "backend": "firecracker", "isolated": true }, "runnerId": "current",
-                "completed": false, "terminalCode": null, "remainingMs": if expired { Some(0) } else { None },
-                "startRejected": rejected, "controllerRecoveries": 3,
-            })).unwrap();
-            saved.pending_paid_admission = Some(super::super::checkpoint::PaidAdmission {
-                attempt: if same_attempt { "current" } else { "old" }.into(),
-                controller: false,
-                capacity_refused: false,
-                provider_cause: Some(cause.clone()),
-            });
-            saved.store(&service.store, &id).await.unwrap();
-            let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-            let cancel = CancellationToken::new();
-            if cancelled {
-                cancel.cancel();
-            }
-            let error = Error::unavailable(format!(
-                "{} has no capacity",
-                crate::nodes::placement::NO_CAPACITY
-            ));
-            record_failure(&service, &checkpoint, &cancel, &error, &[])
-                .await
-                .unwrap();
-            let durable = RunCheckpoint::load(&service.store, &id)
-                .await
-                .unwrap()
-                .unwrap();
-            let expected = same_attempt && same_cause && rejected && !cancelled && !expired;
-            assert_eq!(durable.has_provider_retry_reservation(), expected);
-            assert!(!durable.has_controller_recovery_reservation());
-            assert_eq!(durable.controller_recoveries(), 3);
-            if expected {
-                assert!(
-                    service
-                        .store
-                        .run_state(&id)
-                        .await
-                        .unwrap()
-                        .retry
-                        .unwrap()
-                        .next_attempt_at
-                        .is_some()
-                );
-                let key = id.clone();
-                assert!(
-                    service
-                        .store
-                        .transaction(move |db| super::super::schedule::finish_recovery(
-                            db,
-                            &key,
-                            Some(&durable)
-                        ))
-                        .await
-                        .unwrap()
-                );
-            }
-        }
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn failure_settlement_rechecks_deadline_after_waiting_for_store_reconciliation() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
-        })
-        .await
-        .unwrap();
-        let id = crate::config::id();
-        let run = json!({ "id": id, "taskId": id, "status": "running" });
-        service
-            .store
-            .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
-            .await
-            .unwrap();
-        let saved = RunCheckpoint::from_value(json!({
-            "prepared": { "backend": "native", "isolated": true }, "runnerId": "attempt",
-            "completed": true, "terminalCode": 0, "remainingMs": 200,
-        }))
-        .unwrap();
-        saved.store(&service.store, &id).await.unwrap();
-        let checkpoint = Arc::new(Checkpoint::new(service.store.clone(), id.clone(), saved));
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let store = service.store.clone();
-        let blocker = tokio::spawn(async move {
-            store
-                .transaction(move |_| {
-                    let _ = entered_tx.send(());
-                    release_rx.recv().unwrap();
-                    Ok(())
-                })
-                .await
-                .unwrap();
-        });
-        entered_rx.await.unwrap();
-        let active_service = service.clone();
-        let active_checkpoint = checkpoint.clone();
-        let settlement = tokio::spawn(async move {
-            record_failure(
-                &active_service,
-                &active_checkpoint,
-                &CancellationToken::new(),
-                &Error::unavailable("transport interrupted"),
-                &[],
-            )
-            .await
-            .unwrap();
-        });
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        release_tx.send(()).unwrap();
-        blocker.await.unwrap();
-        settlement.await.unwrap();
-        let state = service.store.run_state(&id).await.unwrap();
-        assert_eq!(state.status, RunStatus::Failed);
-        assert_eq!(state.error.as_deref(), Some("Run exceeded its time limit."));
-
-        let resumed_id = crate::config::id();
-        let run = json!({ "id": resumed_id, "taskId": resumed_id, "status": "running" });
-        service
-            .store
-            .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
-            .await
-            .unwrap();
-        let saved = RunCheckpoint::from_value(json!({
-            "prepared": { "backend": "native", "isolated": true }, "runnerId": "attempt",
-            "completed": true, "terminalCode": 0, "remainingMs": 60_000,
-        }))
-        .unwrap();
-        saved.store(&service.store, &resumed_id).await.unwrap();
-        let checkpoint = Checkpoint::new(service.store.clone(), resumed_id.clone(), saved);
-        checkpoint.account_pause("attempt", 30_000);
-        record_failure(
-            &service,
-            &checkpoint,
-            &CancellationToken::new(),
-            &Error::unavailable("transport interrupted"),
-            &[],
-        )
-        .await
-        .unwrap();
-        let persisted = RunCheckpoint::load(&service.store, &resumed_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let observation = persisted.administrative_pause_observation.unwrap();
-        assert_eq!(
-            (observation.attempt.as_str(), observation.total_ms),
-            ("attempt", 30_000)
-        );
-        assert!(persisted.remaining_ms.flatten().unwrap() > 89_000);
-        assert_eq!(
-            service.store.run_state(&resumed_id).await.unwrap().status,
-            RunStatus::Succeeded
-        );
-        // If the durable attempt loses its terminal evidence while settlement
-        // waits, finish_recovery must retain its newly paid reservation.
-        for existing_reservation in [false, true] {
-            let retry_id = crate::config::id();
-            let run = json!({ "id": retry_id, "taskId": retry_id, "status": "running" });
-            service
-                .store
-                .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
-                .await
-                .unwrap();
-            let saved = RunCheckpoint::from_value(json!({
-                "prepared": { "backend": "native", "isolated": true }, "runnerId": "attempt",
-                "completed": true, "terminalCode": 0, "remainingMs": 60_000,
-            }))
-            .unwrap();
-            saved.store(&service.store, &retry_id).await.unwrap();
-            let checkpoint = Arc::new(Checkpoint::new(
-                service.store.clone(),
-                retry_id.clone(),
-                saved,
-            ));
-            checkpoint.account_pause("attempt", 30_000);
-            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-            let (release_tx, release_rx) = std::sync::mpsc::channel();
-            let (store, changed_id) = (service.store.clone(), retry_id.clone());
-            let blocker = tokio::spawn(async move {
-                store
-                    .transaction(move |db| {
-                        let _ = entered_tx.send(());
-                        release_rx.recv().unwrap();
-                        let mut current = RunCheckpoint::load_in(db, &changed_id)?.unwrap();
-                        current.completed = Some(false);
-                        current.terminal_code = Some(None);
-                        if existing_reservation {
-                            current.controller_recoveries = Some(1);
-                            current.controller_recovery_reservation = Some("attempt".into());
-                        }
-                        current.store_in(db, &changed_id)
-                    })
-                    .await
-                    .unwrap();
-            });
-            entered_rx.await.unwrap();
-            let (running_service, running_checkpoint) = (service.clone(), checkpoint.clone());
-            let settlement = tokio::spawn(async move {
-                record_failure(
-                    &running_service,
-                    &running_checkpoint,
-                    &CancellationToken::new(),
-                    &Error::unavailable("transport interrupted"),
-                    &[],
-                )
-                .await
-                .unwrap();
-            });
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            release_tx.send(()).unwrap();
-            blocker.await.unwrap();
-            settlement.await.unwrap();
-            let paid = RunCheckpoint::load(&service.store, &retry_id)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(paid.controller_recoveries(), 1);
-            assert!(paid.has_controller_recovery_reservation());
-            assert_eq!(
-                paid.administrative_pause_observation.unwrap().total_ms,
-                30_000
-            );
-            assert!(paid.remaining_ms.flatten().unwrap() > 89_000);
-        }
-
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn generic_failure_settlement_rechecks_cancel_and_deadline_in_transaction_reconciliation()
-    {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
-        })
-        .await
-        .unwrap();
-        for can_recover in [false, true] {
-            for cancelled in [false, true] {
-                let id = crate::config::id();
-                let run = json!({ "id": id, "taskId": id, "status": "running", "sessionId": if can_recover { Some("session") } else { None } });
-                service
-                    .store
-                    .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
-                    .await
-                    .unwrap();
-                let saved = RunCheckpoint::from_value(json!({
-                    "prepared": { "backend": "native", "isolated": true }, "runnerId": "attempt",
-                    "completed": false, "terminalCode": null,
-                    "remainingMs": if cancelled { None } else { Some(200) },
-                }))
-                .unwrap();
-                saved.store(&service.store, &id).await.unwrap();
-                let checkpoint =
-                    Arc::new(Checkpoint::new(service.store.clone(), id.clone(), saved));
-                let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-                let (release_tx, release_rx) = std::sync::mpsc::channel();
-                let store = service.store.clone();
-                let blocked_id = id.clone();
-                let blocker = tokio::spawn(async move {
-                    store
-                        .transaction(move |db| {
-                            let _ = entered_tx.send(());
-                            release_rx.recv().unwrap();
-                            if cancelled {
-                                db.change_run(
-                                    &blocked_id,
-                                    crate::runs::RunChanges {
-                                        cancel_requested_at: Some(Some(now())),
-                                        ..Default::default()
-                                    },
-                                )?;
-                            }
-                            Ok(())
-                        })
-                        .await
-                        .unwrap();
-                });
-                entered_rx.await.unwrap();
-                let active_service = service.clone();
-                let active_checkpoint = checkpoint.clone();
-                let settlement = tokio::spawn(async move {
-                    record_failure(
-                        &active_service,
-                        &active_checkpoint,
-                        &CancellationToken::new(),
-                        &Error::unavailable("controller unavailable"),
-                        &[],
-                    )
-                    .await
-                    .unwrap();
-                });
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                release_tx.send(()).unwrap();
-                blocker.await.unwrap();
-                settlement.await.unwrap();
-                let persisted = RunCheckpoint::load(&service.store, &id)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let settled = persisted.settled().unwrap();
-                assert_eq!(
-                    settled.status,
-                    if cancelled {
-                        RunStatus::Cancelled
-                    } else {
-                        RunStatus::Failed
-                    }
-                );
-                if !cancelled {
-                    assert!(
-                        settled
-                            .summary
-                            .as_deref()
-                            .unwrap_or_default()
-                            .contains("time limit")
-                    );
-                }
-                assert!(!persisted.has_controller_recovery_reservation());
-                assert_eq!(
-                    service.store.run_state(&id).await.unwrap().status,
-                    RunStatus::Queued
-                );
-            }
-        }
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn remote_preparation_failures_stop_after_three_recoveries() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
-        })
-        .await
-        .unwrap();
-        let run = crate::config::id();
-        service
-            .store
-            .transaction({
-                let run = run.clone();
-                move |db| {
-                    let record = json!({
-                        "id": run,
-                        "taskId": run,
-                        "status": "running",
-                        "sessionId": "saved-session",
-                    });
-                    db.add_run_fixture(&record, None)?;
-                    Ok(())
-                }
-            })
-            .await
-            .unwrap();
-        let checkpoint = Checkpoint::new(
-            service.store.clone(),
-            run.clone(),
-            RunCheckpoint::from_value(json!({
-                "prepared": { "backend": "firecracker", "isolated": true },
-                "nodeId": crate::config::id(),
-                "runnerId": crate::config::id(),
-                "remainingMs": null,
-                "controllerRecoveries": MAX_CONTROLLER_RECOVERIES - 1,
-            }))
-            .unwrap(),
-        );
-        checkpoint.persist().await.unwrap();
-        let cancel = CancellationToken::new();
-        let error =
-            Error::unavailable("Remote workspace preparation failed; source files are preserved.");
-        record_failure(&service, &checkpoint, &cancel, &error, &[])
-            .await
-            .unwrap();
-        assert_eq!(
-            checkpoint.snapshot().await.controller_recoveries(),
-            MAX_CONTROLLER_RECOVERIES
-        );
-        assert!(checkpoint.snapshot().await.settled().is_none());
-        // The paid recovery is consumed by the replacement attempt. Its own
-        // failure must settle at the ceiling even when a session exists.
-        checkpoint
-            .update(|saved| {
-                saved.runner_id = Some(Some(crate::config::id()));
-                saved.controller_recovery_reservation = None;
-            })
-            .await
-            .unwrap();
-        record_failure(&service, &checkpoint, &cancel, &error, &[])
-            .await
-            .unwrap();
-        assert_eq!(
-            checkpoint
-                .snapshot()
-                .await
-                .settled()
-                .unwrap()
-                .run_changes()
-                .status,
-            Some(RunStatus::Failed)
-        );
-        assert_eq!(
-            checkpoint.snapshot().await.controller_recoveries(),
-            MAX_CONTROLLER_RECOVERIES
-        );
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn native_mode_recovery_is_paid_and_admitted_after_fencing() {
-        use axum::{Router, routing::any};
-        let app = Router::new().fallback(any(|| async { axum::http::StatusCode::NO_CONTENT }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: format!("http://{address}"),
-        })
-        .await
-        .unwrap();
-        for (count, forbidden, cancelled) in [
-            (3, false, false),
-            (4, false, false),
-            (3, true, false),
-            (3, false, true),
-        ] {
-            let id = crate::config::id();
-            let run = json!({ "id": id, "taskId": id, "status": "running", "createdAt": now(),
-                "nativeModeInterruption": crate::config::id(),
-                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } } });
-            service
-                .store
-                .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
-                .await
-                .unwrap();
-            let saved = RunCheckpoint::from_value(json!({
-                "prepared": { "backend": "native", "isolated": true }, "runnerId": crate::config::id(),
-                "completed": false, "terminalCode": null, "remainingMs": null,
-                "controllerRecoveries": count,
-            })).unwrap();
-            saved.store(&service.store, &id).await.unwrap();
-            let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
-            let cancel = CancellationToken::new();
-            if cancelled {
-                cancel.cancel();
-            }
-            let error = if forbidden {
-                Error::forbidden("Native admission revoked")
-            } else {
-                Error::unavailable("Controlled native stop")
-            };
-            record_failure(&service, &checkpoint, &cancel, &error, &[])
-                .await
-                .unwrap();
-            let reserved = RunCheckpoint::load(&service.store, &id)
-                .await
-                .unwrap()
-                .unwrap();
-            if forbidden || cancelled {
-                assert!(!reserved.has_controller_recovery_reservation());
-                assert!(reserved.settled().is_some());
-            } else {
-                assert_eq!(reserved.controller_recoveries(), count + 1);
-                assert!(reserved.has_controller_recovery_reservation());
-            }
-            // Fencing uses only the disposable controller; tick then settles the
-            // durable reservation before any new placement can be admitted.
-            service.worker.tick(&service).await.unwrap();
-            let current = service.store.run_state(&id).await.unwrap();
-            if forbidden || cancelled {
-                assert_eq!(
-                    current.status,
-                    if cancelled {
-                        RunStatus::Cancelled
-                    } else {
-                        RunStatus::Failed
-                    }
-                );
-            } else {
-                assert_eq!(current.status, RunStatus::Queued);
-                assert!(!current.recovery_pending);
-                let saved = RunCheckpoint::load(&service.store, &id)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert!(saved.has_controller_recovery_reservation());
-                assert_eq!(saved.controller_recoveries(), count + 1);
-            }
-        }
-        service.shutdown.cancel();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn native_mode_recovery_retries_pre_session_interruptions_but_not_revocations() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
-        })
-        .await
-        .unwrap();
-        let run = crate::config::id();
-        let record = json!({
-            "id": run, "taskId": crate::config::id(), "status": "running", "createdAt": now(),
-            "nativeModeInterruption": crate::config::id(),
-        });
-        service
-            .store
-            .transaction(move |db| db.add_run_fixture(&record, None).map(|_| ()))
-            .await
-            .unwrap();
-        let saved = RunCheckpoint::from_value(json!({
-            "prepared": { "backend": "native", "isolated": true },
-            "nodeId": crate::config::id(), "runnerId": crate::config::id(),
-            "controllerRecoveries": MAX_CONTROLLER_RECOVERIES + 1, "remainingMs": null,
-        }))
-        .unwrap();
-        let checkpoint = Checkpoint::new(service.store.clone(), run, saved.clone());
-        let cancel = CancellationToken::new();
-        assert!(
-            recovers_controller(
-                &service,
-                &checkpoint,
-                &saved,
-                &cancel,
-                &Error::unavailable("Controlled native stop")
-            )
-            .await
-            .unwrap()
-        );
-        for error in [
-            Error::forbidden("Native admission revoked"),
-            Error::conflict("Saved session unavailable"),
-        ] {
-            assert!(
-                !recovers_controller(&service, &checkpoint, &saved, &cancel, &error)
-                    .await
-                    .unwrap()
-            );
-        }
-        cancel.cancel();
-        assert!(
-            !recovers_controller(
-                &service,
-                &checkpoint,
-                &saved,
-                &cancel,
-                &Error::unavailable("Controlled native stop")
-            )
-            .await
-            .unwrap()
-        );
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn completed_turns_never_request_remote_publication() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().into()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "codex".into(),
-            claude_bin: "claude".into(),
-            opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
-        })
-        .await
-        .unwrap();
-        for (backend, status, fenced) in [
-            ("native", "succeeded", true),
-            ("native", "failed", true),
-            ("native", "cancelled", true),
-            ("native", "queued", true),
-            ("firecracker", "waiting", true),
-            ("native", "failed", false),
-            ("firecracker", "failed", true),
-            ("firecracker", "cancelled", true),
-        ] {
-            let run = crate::config::id();
-            service
-                .store
-                .transaction({
-                    let run = run.clone();
-                    move |db| {
-                        let record = json!({
-                            "id": run,
-                            "taskId": run,
-                            "status": status,
-                            "isolated": true,
-                            "storage": { "mode": "on-demand" },
-                        });
-                        db.add_run_fixture(&record, None)?;
-                        Ok(())
-                    }
-                })
-                .await
-                .unwrap();
-            let checkpoint = Checkpoint::new(
-                service.store.clone(),
-                run.clone(),
-                RunCheckpoint::from_value(json!({
-                    "prepared": { "backend": backend, "isolated": true },
-                    "runnerId": crate::config::id(),
-                }))
-                .unwrap(),
-            );
-            checkpoint.persist().await.unwrap();
-            release(&service, &checkpoint, None, fenced).await.unwrap();
-            let current = service.store.run(&run).await.unwrap();
-            assert!(current["backup"].is_null());
-        }
-        service.shutdown.cancel();
-    }
-}
+#[path = "execution_tests.rs"]
+mod tests;

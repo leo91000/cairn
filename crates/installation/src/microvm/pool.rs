@@ -1104,7 +1104,7 @@ impl Reservation {
             && _control.is_some()
             && !stop.is_cancelled()
             && !self.pool.stop.is_cancelled()
-            && retained::eligible(&plan)
+            && retained::eligible(&plan).await
             && !self.pool.retention.is_zero()
             && self
                 .pool

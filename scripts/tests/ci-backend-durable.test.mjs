@@ -28,7 +28,7 @@ import {
   readProof,
   runDurableBackend,
   UPLOADER_SHA,
-} from '../ci-backend-durable.mjs'
+} from '../ci/ci-backend-durable.mjs'
 
 function fixture(t, mode = 'success', periodicDelayMs = 0) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'cairn-durable-'))
@@ -53,7 +53,9 @@ function fixture(t, mode = 'success', periodicDelayMs = 0) {
       if(${periodicDelayMs}>0&&JSON.parse(data).acquisition==='periodic') await new Promise(resolve=>setTimeout(resolve,${periodicDelayMs}));
       if(mode==='periodic-failure'&&JSON.parse(data).acquisition==='periodic'){console.error(process.env.ACTIONS_RUNTIME_TOKEN);process.exit(7)}
       if(mode===JSON.parse(data).acquisition+'-hang'){hang();await new Promise(()=>{})}
-      fs.writeFileSync(${JSON.stringify(sink)}+'/'+process.env.INPUT_NAME+'.json', data, {flag:'wx'});
+      // The publisher closes the immutable snapshot before starting this uploader.
+      // Link it into the sink atomically while rejecting duplicate names.
+      fs.linkSync(file, ${JSON.stringify(sink)}+'/'+process.env.INPUT_NAME+'.json');
       fs.appendFileSync(process.env.GITHUB_OUTPUT,'artifact-id<<receipt\\n123\\nreceipt\\nartifact-digest<<digest\\n'+'a'.repeat(64)+'\\ndigest\\n');
     }
   `)
@@ -488,7 +490,7 @@ for (const mode of ['hang', 'periodic-hang', 'finished-hang']) {
 
 it('retains remote receipts when the foreground parent is killed, with fixture-owned descendants cleaned separately', async (t) => {
   const f = fixture(t)
-  const module = fileURLToPath(new URL('../ci-backend-durable.mjs', import.meta.url))
+  const module = fileURLToPath(new URL('../ci/ci-backend-durable.mjs', import.meta.url))
   const worker = path.join(f.root, 'worker.mjs')
   writeFileSync(worker, `
     import {artifactPublisher,runDurableBackend} from ${JSON.stringify(module)};
@@ -648,7 +650,8 @@ it('keeps exact normal/diagnostic commands, permissions and the cumulative artif
   const backend = yaml.jobs.backend
   const action = parse(readFileSync(new URL('../../.github/actions/backend-durable-evidence/action.yaml', import.meta.url), 'utf8'))
   const observer = parse(readFileSync(new URL('../../.github/actions/observe-rust-build/action.yaml', import.meta.url), 'utf8'))
-  assert.equal(backend['timeout-minutes'], 30)
+  // eslint-disable-next-line no-template-curly-in-string -- the diagnostic clock remains 30 minutes
+  assert.equal(backend['timeout-minutes'], '${{ inputs.ci-diagnostic == \'backend\' && 30 || 40 }}')
   assert.deepEqual(backend.permissions, { contents: 'read', actions: 'read' })
   assert.equal(action.runs.using, 'node24')
   const checkout = backend.steps.find(step => step.with?.repository === 'actions/upload-artifact')

@@ -14,21 +14,29 @@ pnpm test:e2e
 
 Set `CAIRN_BEACON_TEST_DATABASE_URL` to a disposable Postgres database.
 
+To collect diagnostics for a saved-chat resume failure, rebuild the test
+frontend with diagnostics enabled and rerun the affected journeys.
+
+```sh
+VITE_CAIRN_TEST_RESUME_DIAGNOSTICS=true pnpm build
+pnpm test:e2e --project=journeys-chats tests/e2e/chats.spec.ts \
+  --grep 'same-provider quota resume' --workers=1 --fail-on-flaky-tests
+```
+
 ## Rules in the native Android app
 
 `rules.spec.ts` and `rules-editor.spec.ts` exercise the visual editor, history,
 creator controls and member visibility against the real services on Chromium and
-WebKit. The `journeys-rules`, `layout-webkit-rules`, `journeys-rule-editor` and
-`layout-webkit-rule-editor` projects each own their installation and its production
-rate limiter. Splitting the list and editor journeys, and running typed-operand and author editor cases in a
-fresh Playwright process, keeps each fixture account within that limiter;
-the production limits are unchanged. The opt-in
-`rules-android` project drives the installed native app on a disposable Android 16
-emulator at 720 × 1280, density 320. It signs in through the actual email-code flow,
-edits a rule, uses its lifecycle controls and saves an integer wait. The services
-execute a local test plugin and use fixture mail delivery. The UI, execution
-records and captures come from the running applications. Captures go to the test
-output directory.
+WebKit. Each scenario starts its own installation, disposable Beacon schema
+and account, so earlier scenarios cannot consume its authenticated request
+quota.
+
+The opt-in `rules-android` project drives the installed native app on a disposable
+Android 16 emulator at 720 × 1280, density 320. It signs in through the actual
+email-code flow, edits a rule, uses its lifecycle controls and saves an integer
+wait. The services execute a local test plugin and use fixture mail delivery. The
+UI, execution records and captures come from the running applications. Captures
+go to the test output directory.
 
 With the normal browser binaries and disposable database ready:
 
@@ -82,5 +90,5 @@ existing backend fixture artifacts and is excluded from production images.
 CI qualifies the real TypeScript helper and distributed example against its
 disposable Postgres 17 service before the browser shard, covering raw multi-query
 batches, options, rollback, explicit commits and private failure output. Run
-`pnpm exec tsx scripts/qualify-beacon-sql-fixture.ts` against a disposable database
+`pnpm exec tsx scripts/ci/qualify-beacon-sql-fixture.ts` against a disposable database
 after building the fixtures to exercise that same contract locally.

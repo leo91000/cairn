@@ -1,81 +1,108 @@
 <script setup lang="ts">
-import type { McpInput, McpView } from '../../../../packages/contracts/mcp'
-import { twMerge } from 'tailwind-merge'
-import {
-  computed,
-  onMounted,
-  ref,
-} from 'vue'
+import type { McpView } from '../../../../packages/contracts/mcp'
+import type { ConnectionHealth } from '../mcp-tools'
+import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { beginMcpConnection } from '../../../../packages/contracts/generated/beginMcpConnection'
-import { cancelMcpConnection } from '../../../../packages/contracts/generated/cancelMcpConnection'
-import { createMcp } from '../../../../packages/contracts/generated/createMcp'
-import { deleteMcp } from '../../../../packages/contracts/generated/deleteMcp'
-import { disconnectMcp } from '../../../../packages/contracts/generated/disconnectMcp'
-import { testMcp } from '../../../../packages/contracts/generated/testMcp'
-import { updateMcp } from '../../../../packages/contracts/generated/updateMcp'
 import {
-  api,
-  date,
   notify,
-  redirect,
+  refreshAgentList,
   refreshMcps,
+  relative,
   state,
 } from '../api'
+import AgentAvatar from '../components/AgentAvatar.vue'
 import Empty from '../components/Empty.vue'
 import Icon from '../components/Icon.vue'
-import Modal from '../components/Modal.vue'
+import McpAddDialog from '../components/McpAddDialog.vue'
+import McpMark from '../components/McpMark.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
-import VirtualSelect from '../components/VirtualSelect.vue'
+import UiSegments from '../components/UiSegments.vue'
 import {
-  ArrowUpRight,
-  BrandMcp,
-  Check,
-  Copy,
+  ChevronRight,
   KeyRound,
   LoaderCircle,
-  MoreHorizontal,
+  LogIn,
   Plus,
+  RefreshCw,
   Search,
-  Server,
-  Terminal,
-  Trash2,
-  Wrench,
-  X,
+  TriangleAlert,
 } from '../icons'
-import { iconButton } from '../ui'
+import {
+  mcpActionRevision,
+  oauthMessages,
+  signIn,
+  testConnection,
+  useCurrentMcpPage,
+} from '../mcp-actions'
+import {
+  agentsWithAccess,
+  checkedLabel,
+  connectionFix,
+  connectionHealth,
+  credentialsReason,
+  enabledToolCount,
+  endpointLabel,
+  fixLabel,
+  fixSection,
+  needsAttention,
+} from '../mcp-tools'
 
-const callbackUrl = `${window.location.origin}/oauth/mcp/callback`
+type Filter = 'all' | 'attention' | 'connected' | 'off'
+
 const route = useRoute()
 const router = useRouter()
+const stillOnPage = useCurrentMcpPage()
 const query = ref('')
+const filter = ref<Filter>('all')
 const error = ref('')
-const formError = ref('')
 const loading = ref(false)
-const busy = ref<Record<string, string>>({})
-const open = ref(false)
-const editing = ref<McpView>()
-const removing = ref<McpView>()
-const disconnecting = ref<McpView>()
-const inspecting = ref<McpView>()
-const toolQuery = ref('')
-const selectedTools = ref<string[] | null>(null)
-const form = ref<McpInput>({} as McpInput)
-const argsText = ref('')
-const envRows = ref<{
-  key: string
-  value: string
-  saved: boolean
-}[]>([])
-const filtered = computed(() => state.mcps.filter(item => `${item.name} ${item.url} ${item.command}`.toLowerCase().includes(query.value.toLowerCase())))
-const tools = computed(() => inspecting.value?.tools.filter(tool => `${tool.name} ${tool.description || ''}`.toLowerCase().includes(toolQuery.value.toLowerCase())) || [])
-const labels = {
+const adding = ref(false)
+const busy = ref<Record<string, 'test' | 'connect'>>({})
+
+const healthLabels: Record<ConnectionHealth, string> = {
+  'error': 'Connection error',
+  'sign-in': 'Sign in required',
+  'credentials': 'Credentials required',
   'untested': 'Not tested',
   'connected': 'Connected',
-  'needs-auth': 'Sign in required',
-  'error': 'Connection error',
+  'off': 'Off',
 }
+const healthTones: Record<ConnectionHealth, string> = {
+  'error': 'text-coral',
+  'sign-in': 'text-warning',
+  'credentials': 'text-warning',
+  'untested': 'text-muted',
+  'connected': 'text-success',
+  'off': 'text-subtle',
+}
+
+function matches(connection: McpView) {
+  const text = query.value.trim().toLowerCase()
+  if (!text)
+    return true
+  const haystack = [connection.name, connection.url, connection.command, ...connection.args, ...connection.tools.map(tool => tool.name)]
+  return haystack.some(value => value.toLowerCase().includes(text))
+}
+
+const counts = computed(() => ({
+  all: state.mcps.length,
+  attention: state.mcps.filter(needsAttention).length,
+  connected: state.mcps.filter(item => connectionHealth(item) === 'connected').length,
+  off: state.mcps.filter(item => !item.enabled).length,
+}))
+const filters = computed(() => [
+  { value: 'all' as const, label: 'All', count: counts.value.all },
+  { value: 'attention' as const, label: 'Needs you', count: counts.value.attention },
+  { value: 'connected' as const, label: 'Connected', count: counts.value.connected },
+  { value: 'off' as const, label: 'Off', count: counts.value.off },
+])
+const visible = computed(() => state.mcps.filter(matches))
+const sections = computed(() => [
+  { key: 'attention', title: 'Needs you', items: visible.value.filter(needsAttention) },
+  { key: 'connected', title: 'Ready', items: visible.value.filter(item => connectionHealth(item) === 'connected') },
+  { key: 'off', title: 'Off', items: visible.value.filter(item => !item.enabled) },
+].filter(section => section.items.length && (filter.value === 'all' || filter.value === section.key)))
 
 async function load() {
   loading.value = true
@@ -91,108 +118,23 @@ async function load() {
 }
 
 onMounted(() => {
-  load()
-  if (route.query.oauth) {
-    const messages: Record<string, string> = {
-      connected: 'MCP connected',
-      denied: 'Authorization was cancelled',
-      failed: 'Authorization failed. Review the connection and try again.',
-      expired: 'Authorization expired. Connect again from this page.',
-    }
-    const message = messages[route.query.oauth as string]
-    if (message)
-      notify(message)
-    router.replace({ query: {} })
-  }
+  void load()
+  void refreshAgentList().catch(e => error.value = (e as Error).message)
+  const message = oauthMessages[String(route.query.oauth ?? '')]
+  if (message)
+    notify(message)
+  if (route.query.oauth)
+    void router.replace({ query: {} })
 })
 
-function edit(item?: McpView) {
-  editing.value = item
-  formError.value = ''
-  form.value = item
-    ? {
-        name: item.name,
-        transport: item.transport,
-        url: item.url,
-        command: item.command,
-        args: item.args,
-        auth: item.auth,
-        clientId: item.clientId,
-        scopes: item.scopes,
-        allowPrivateNetwork: item.allowPrivateNetwork,
-        enabled: item.enabled,
-        enabledTools: item.enabledTools,
-        removeEnv: [],
-      }
-    : {
-        name: '',
-        transport: 'http',
-        url: '',
-        command: '',
-        args: [],
-        auth: 'none',
-        clientId: '',
-        scopes: '',
-        allowPrivateNetwork: false,
-        enabled: true,
-        enabledTools: null,
-        removeEnv: [],
-      }
-  argsText.value = item?.args.join('\n') || ''
-  envRows.value = item?.envKeys.map(key => ({ key, value: '', saved: true })) || []
-  open.value = true
-}
-
-async function save() {
-  busy.value.form = 'Saving'
-  formError.value = ''
-  try {
-    const entries = envRows.value.filter(row => row.key.trim())
-    if (new Set(entries.map(row => row.key.trim())).size !== entries.length)
-      throw new Error('Environment variable names must be unique.')
-    const payload = {
-      ...form.value,
-      auth: form.value.transport === 'stdio' ? 'none' as const : form.value.auth,
-      args: argsText.value ? argsText.value.split('\n') : [],
-      env: Object.fromEntries(entries.filter(row => !row.saved || row.value).map(row => [row.key.trim(), row.value])),
-      removeEnv: editing.value?.envKeys.filter(key => !entries.some(row => row.key === key)) || [],
-    }
-    if (!payload.token)
-      delete payload.token
-    if (!payload.clientSecret)
-      delete payload.clientSecret
-    if (editing.value)
-      await updateMcp(api, { id: editing.value.id, revision: editing.value.revision, connection: payload })
-    else
-      await createMcp(api, payload)
-    open.value = false
-    form.value.token = ''
-    form.value.clientSecret = ''
-    envRows.value = []
-    await load()
-    notify('MCP saved')
-  }
-  catch (e) {
-    formError.value = (e as Error).message
-  }
-  finally {
-    delete busy.value.form
-  }
-}
-
-async function action(item: McpView, kind: 'test' | 'connect') {
+async function run(item: McpView, kind: 'test' | 'connect') {
   busy.value[item.id] = kind
   error.value = ''
   try {
-    if (kind === 'connect') {
-      const result = await beginMcpConnection(api, { id: item.id, native: false })
-      redirect(result.url)
-      return
-    }
-
-    const result = await testMcp(api, { id: item.id })
-    await load()
-    notify(result.state === 'connected' ? `${result.tools.length} tools available` : result.error)
+    if (kind === 'connect')
+      await signIn(item.id, mcpActionRevision(item), stillOnPage)
+    else
+      await testConnection(item.id, mcpActionRevision(item))
   }
   catch (e) {
     error.value = (e as Error).message
@@ -202,287 +144,223 @@ async function action(item: McpView, kind: 'test' | 'connect') {
   }
 }
 
-async function cancel(item: McpView) {
-  busy.value[item.id] = 'Cancelling'
-  try {
-    await cancelMcpConnection(api, { id: item.id })
-    await load()
-    notify('Authorization was cancelled')
-  }
-  catch (e) {
-    error.value = (e as Error).message
-  }
-  finally {
-    delete busy.value[item.id]
-  }
+function reason(item: McpView) {
+  const health = connectionHealth(item)
+  if (health === 'sign-in')
+    return item.error || `Sign in to ${item.name} so agents can discover and call its tools.`
+  if (health === 'untested')
+    return 'Test the connection to discover its tools.'
+  if (health === 'credentials')
+    return credentialsReason(item)
+
+  const when = item.checkedAt ? ` · ${relative(item.checkedAt)}` : ''
+  return `${item.error || 'The connection failed.'}${when}`
 }
 
-async function remove(item: McpView, disconnect = false) {
-  busy.value[item.id] = 'Removing'
-  try {
-    await (disconnect ? disconnectMcp(api, { id: item.id }) : deleteMcp(api, { id: item.id }))
-    removing.value = undefined
-    disconnecting.value = undefined
-    await load()
-    notify(disconnect ? 'Credentials removed' : 'MCP removed')
-  }
-  catch (e) {
-    error.value = (e as Error).message
-  }
-  finally {
-    delete busy.value[item.id]
-  }
-}
+const agentsOf = (item: McpView) => agentsWithAccess(state.agents, item)
 
-function inspect(item: McpView) {
-  inspecting.value = item
-  toolQuery.value = ''
-  selectedTools.value = item.enabledTools === null ? null : [...item.enabledTools]
-}
-
-async function saveTools() {
-  const item = inspecting.value!
-  busy.value.tools = 'Saving'
-  try {
-    await updateMcp(api, {
-      id: item.id,
-      revision: item.revision,
-      connection: {
-        name: item.name,
-        transport: item.transport,
-        url: item.url,
-        command: item.command,
-        args: item.args,
-        auth: item.auth,
-        clientId: item.clientId,
-        scopes: item.scopes,
-        allowPrivateNetwork: item.allowPrivateNetwork,
-        enabled: item.enabled,
-        enabledTools: selectedTools.value,
-        removeEnv: [],
-      },
-    })
-    inspecting.value = undefined
-    await load()
-    notify('Tool access updated')
-  }
-  catch (e) {
-    error.value = (e as Error).message
-  }
-  finally {
-    delete busy.value.tools
-  }
-}
-
-async function copyCallback() {
-  try {
-    await navigator.clipboard.writeText(editing.value?.callbackUrl || `${window.location.origin}/oauth/mcp/callback`)
-    notify('Callback URL copied')
-  }
-  catch {
-    formError.value = 'Clipboard unavailable. Select the callback URL to copy it.'
-  }
+function openFixSettings(item: McpView) {
+  const fix = connectionFix(item)
+  const oauthSettings = fix === 'oauth-settings' ? '1' : undefined
+  return router.push({ path: `/mcps/${item.id}`, query: { section: fixSection(fix), oauthSettings } })
 }
 </script>
 
 <template>
-  <div class="page-heading flex items-center justify-between gap-5 mb-[27px] phone:gap-2.5 phone:flex-wrap phone:mb-[21px]">
-    <h1>MCPs</h1><UiButton variant="primary" @click="edit()">
-      <Icon :name="Plus" :size="17" />Add MCP
+  <div class="page-heading mb-7 flex items-end justify-between gap-5 phone:mb-5 phone:items-center">
+    <div>
+      <h1>MCPs</h1>
+      <p class="mt-2 text-[13px] text-muted phone:hidden">
+        Tool servers your agents can call. Each agent sees only the servers and tools you grant it.
+      </p>
+    </div>
+    <UiButton variant="primary" aria-label="Add MCP" @click="adding = true">
+      <Icon :name="Plus" :size="16" /><span class="phone:hidden">Add MCP</span>
     </UiButton>
   </div>
-  <UiAlert v-if="error">
+  <UiAlert v-if="error" class="mb-4">
     {{ error }}
   </UiAlert>
-  <div v-if="state.mcps.length" class="toolbar flex items-center justify-between gap-5 mb-[23px] tablet:items-start tablet:flex-wrap phone:gap-4 phone:min-w-0">
-    <label class="search-field flex flex-row items-center gap-[7px] text-subtle bg-raised border border-line rounded-[7px] min-w-0 phone:w-full px-2.5 py-0"><Icon :name="Search" :size="17" /><input v-model="query" aria-label="Search MCPs" placeholder="Search connections"></label><span class="muted text-muted">{{ state.mcps.filter(item => item.state === 'connected' && item.enabled).length }} connected</span>
-  </div>
-  <div v-if="filtered.length" class="mcp-grid grid grid-cols-[repeat(auto-fill,_minmax(min(340px,_100%),_1fr))] gap-5.5">
-    <article
-      v-for="item in filtered"
-      :key="item.id"
-      class="mcp-card min-w-0 border-t border-line py-5.5 phone:py-4.5"
-      :class="{ disabled: !item.enabled }"
-    >
-      <header>
-        <span class="mcp-mark grid place-items-center w-[45px] h-[45px] shrink-0 text-accent bg-soft rounded-xl border border-line"><Icon v-if="item.transport === 'http'" :name="Server" :size="23" /><Icon v-else :name="Terminal" :size="23" /></span><div><h2>{{ item.name }}</h2><span class="mcp-transport text-muted text-2xs">{{ item.transport === 'http' ? 'Remote server' : 'Command server' }}</span></div><details class="task-action-menu relative" @click="($event.target as HTMLElement).closest('button') && (($event.currentTarget as HTMLDetailsElement).open = false)">
-          <summary :class="twMerge(iconButton, 'icon-button')" :aria-label="`Actions for ${item.name}`">
-            <Icon :name="MoreHorizontal" :size="19" />
-          </summary><div>
-            <button @click="edit(item)">
-              Edit connection
-            </button><button @click="disconnecting = item">
-              Remove credentials
-            </button><button @click="removing = item">
-              Delete connection
-            </button>
+
+  <template v-if="state.mcps.length">
+    <div class="mb-4 flex flex-wrap items-center gap-2.5">
+      <label class="search-field flex h-9 w-75 flex-row max-w-full items-center gap-2 rounded-lg border border-line bg-raised px-3 text-subtle phone:w-full">
+        <Icon :name="Search" :size="15" /><input
+          v-model="query"
+          class="min-w-0 flex-1 bg-transparent text-sm text-ink outline-none"
+          aria-label="Search MCPs"
+          placeholder="Search name, URL or tool"
+        >
+      </label>
+      <UiSegments
+        v-model="filter"
+        label="Show"
+        :options="filters"
+        compact
+      />
+    </div>
+
+    <div v-if="sections.length" class="overflow-hidden rounded-2xl border border-line bg-surface">
+      <section v-for="section in sections" :key="section.key" :aria-labelledby="`mcps-${section.key}`">
+        <h2
+          :id="`mcps-${section.key}`"
+          class="grid h-9 grid-cols-[minmax(0,1fr)_150px_150px_170px_20px] items-center gap-5 border-b border-line bg-inset px-4.5 text-3xs! font-bold! uppercase tracking-[.12em] text-subtle [&:not(:first-child)]:border-t tablet:grid-cols-1"
+        >
+          <span>{{ section.title }}</span>
+          <template v-if="section.key === 'connected'">
+            <span class="tablet:hidden">Tools enabled</span><span class="tablet:hidden">Agents</span><span class="tablet:hidden">Health</span>
+          </template>
+        </h2>
+        <article
+          v-for="item in section.items"
+          :key="item.id"
+          class="mcp-row relative grid min-h-17 items-center gap-x-5 gap-y-2 border-b border-line px-4.5 py-3.5 last:border-b-0 hover:bg-hover"
+          :class="[
+            section.key === 'attention' ? 'grid-cols-[minmax(0,1fr)_auto_20px] tablet:grid-cols-[minmax(0,1fr)_20px]' : 'grid-cols-[minmax(0,1fr)_150px_150px_170px_20px] tablet:grid-cols-[minmax(0,1fr)_20px]',
+            connectionHealth(item) === 'error' ? 'bg-[linear-gradient(90deg,color-mix(in_srgb,var(--color-coral)_7%,transparent),transparent_60%)]' : '',
+          ]"
+          :data-health="connectionHealth(item)"
+        >
+          <div class="flex min-w-0 items-center gap-3.5 tablet:items-start">
+            <McpMark
+              :name="item.name"
+              :identity="item.id"
+              :size="38"
+              :muted="!item.enabled"
+            />
+            <div class="min-w-0">
+              <RouterLink :to="`/mcps/${item.id}`" class="block truncate text-sm font-bold text-ink after:absolute after:inset-0 after:content-['']" :class="!item.enabled ? 'text-muted' : ''">
+                {{ item.name }}
+              </RouterLink>
+              <p class="mt-0.5 flex min-w-0 items-center gap-1.5 text-2xs text-muted">
+                <span class="truncate font-mono">{{ endpointLabel(item) }}</span>
+                <span class="shrink-0 text-subtle phone:hidden">·</span>
+                <span class="shrink-0 phone:hidden">{{ item.transport === 'stdio' ? 'Agent VM' : item.auth === 'oauth' ? 'OAuth' : item.auth === 'bearer' ? 'Token' : 'No sign-in' }}</span>
+              </p>
+              <template v-if="section.key === 'attention'">
+                <p
+                  class="mt-1.5 flex items-start gap-1.5 text-xs leading-snug"
+                  :class="healthTones[connectionHealth(item)]"
+                  role="status"
+                >
+                  <Icon :name="connectionHealth(item) === 'error' ? TriangleAlert : connectionHealth(item) === 'sign-in' ? LogIn : connectionHealth(item) === 'credentials' ? KeyRound : RefreshCw" :size="13" class="mt-0.5 shrink-0" />{{ reason(item) }}
+                </p>
+                <p v-if="connectionFix(item) !== 'oauth-settings' && item.auth === 'oauth' && !item.clientId && item.state !== 'connected'" class="relative z-1 mt-1 text-2xs leading-snug text-muted">
+                  If the provider stops sign-in, return here and enter its registered client ID in
+                  <button type="button" class="font-semibold text-accent hover:underline" @click="router.push({ path: `/mcps/${item.id}`, query: { section: 'sign-in', oauthSettings: '1' } })">
+                    OAuth settings
+                  </button>.
+                </p>
+              </template>
+              <p v-else class="mt-1.5 hidden flex-wrap items-center gap-x-2.5 gap-y-1 text-2xs text-muted tablet:flex">
+                <span class="inline-flex items-center gap-1.5 font-semibold" :class="healthTones[connectionHealth(item)]"><span class="size-1.5 rounded-full bg-current" />{{ healthLabels[connectionHealth(item)] }}</span>
+                <span v-if="item.enabled">{{ enabledToolCount(item) }}/{{ item.tools.length }} tools</span>
+                <span v-if="agentsOf(item).length">{{ agentsOf(item).length }} {{ agentsOf(item).length === 1 ? 'agent' : 'agents' }}</span>
+                <span v-if="item.checkedAt" class="text-subtle">{{ checkedLabel(item.checkedAt) }}</span>
+              </p>
+              <div v-if="section.key === 'attention'" class="relative z-1 mt-2.5 hidden gap-2 tablet:flex">
+                <UiButton
+                  v-if="connectionFix(item) === 'sign-in'"
+                  size="small"
+                  variant="primary"
+                  :disabled="!!busy[item.id]"
+                  @click="run(item, 'connect')"
+                >
+                  <Icon :name="busy[item.id] === 'connect' ? LoaderCircle : LogIn" :size="14" :class="{ 'animate-spin motion-reduce:animate-none': busy[item.id] === 'connect' }" />Sign in
+                </UiButton>
+                <UiButton
+                  v-else-if="connectionFix(item)"
+                  size="small"
+                  variant="primary"
+                  @click="openFixSettings(item)"
+                >
+                  <Icon :name="KeyRound" :size="14" />{{ fixLabel(connectionFix(item)) }}
+                </UiButton>
+                <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test')">
+                  <Icon
+                    v-if="busy[item.id] === 'test'"
+                    :name="LoaderCircle"
+                    :size="14"
+                    class="animate-spin motion-reduce:animate-none"
+                  />{{ connectionHealth(item) === 'untested' ? 'Test' : 'Retry' }}
+                </UiButton>
+              </div>
+            </div>
           </div>
-        </details>
-      </header>
-      <p class="mcp-endpoint text-muted [font:11px/1.8_ui-monospace,_monospace] whitespace-nowrap text-ellipsis overflow-hidden mt-5.5 mb-[17px] mx-0" :title="item.transport === 'http' ? item.url : item.command">
-        {{ item.transport === 'http' ? item.url : [item.command, ...item.args].join(' ') }}
-      </p>
-      <div class="mcp-state flex items-center gap-[7px] text-2xs" :data-state="item.enabled ? item.state : 'disabled'">
-        <span /><strong>{{ item.enabled ? labels[item.state] : 'Disabled' }}</strong><Icon v-if="item.auth !== 'none'" :name="KeyRound" :size="13" /><small v-if="item.auth !== 'none'">{{ item.auth === 'oauth' ? 'OAuth' : 'Token' }}</small>
-      </div>
-      <p v-if="item.error" class="mcp-error text-2xs leading-[1.7] mt-3.5 mb-0 text-[light-dark(#a24538,_#efac9b)] mx-0">
-        {{ item.error }}
-      </p>
-      <div class="mcp-tool-summary flex items-center gap-2 mt-[23px] border-t border-line text-muted text-2xs px-0 py-3.5">
-        <Icon :name="Wrench" :size="16" /><strong>{{ item.tools.length }}</strong><span>tools discovered</span><button class="text-button" :aria-label="`Browse tools for ${item.name}`" @click="inspect(item)">
-          Browse <Icon :name="ArrowUpRight" :size="14" />
-        </button>
-      </div>
-      <footer>
-        <small>{{ item.checkedAt ? `Checked ${date(item.checkedAt)}` : 'Ready to configure' }}</small><UiButton size="small" :disabled="!!busy[item.id]" @click="action(item, 'test')">
-          <Icon
-            v-if="busy[item.id] === 'test'"
-            :name="LoaderCircle"
-            :size="14"
-            class="activity-spinning [animation:activity-spin_1.5s_linear_infinite] [@media(prefers-reduced-motion:_reduce)]:[animation:none]"
-          />Test
-        </UiButton><UiButton
-          v-if="item.auth === 'oauth'"
-          variant="primary"
-          size="small"
-          :disabled="!!busy[item.id]"
-          @click="action(item, 'connect')"
-        >
-          <Icon
-            v-if="busy[item.id] === 'connect'"
-            :name="LoaderCircle"
-            :size="14"
-            class="activity-spinning [animation:activity-spin_1.5s_linear_infinite] [@media(prefers-reduced-motion:_reduce)]:[animation:none]"
-          /><Icon v-else :name="BrandMcp" :size="14" />{{ item.state === 'connected' ? 'Reconnect' : 'Connect' }}
-        </UiButton><UiButton
-          v-if="item.auth === 'oauth' && item.state === 'needs-auth'"
-          size="small"
-          :disabled="!!busy[item.id]"
-          @click="cancel(item)"
-        >
-          Cancel sign-in
-        </UiButton>
-      </footer>
-    </article>
-  </div>
-  <Empty v-else :title="loading ? 'Loading connections…' : query ? 'No matching connections' : 'Connect your tools'">
-    <p v-if="!loading && !query">
-      Add an MCP server, connect your account, and choose which agents can use it.
-    </p><UiButton v-if="!loading && !query" variant="primary" @click="edit()">
+
+          <div v-if="section.key === 'attention'" class="relative z-1 flex gap-2 tablet:hidden">
+            <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test')">
+              <Icon
+                v-if="busy[item.id] === 'test'"
+                :name="LoaderCircle"
+                :size="14"
+                class="animate-spin motion-reduce:animate-none"
+              />{{ connectionHealth(item) === 'untested' ? 'Test' : 'Retry' }}
+            </UiButton>
+            <UiButton
+              v-if="connectionFix(item) === 'sign-in'"
+              size="small"
+              variant="primary"
+              :disabled="!!busy[item.id]"
+              @click="run(item, 'connect')"
+            >
+              <Icon :name="busy[item.id] === 'connect' ? LoaderCircle : LogIn" :size="14" :class="{ 'animate-spin motion-reduce:animate-none': busy[item.id] === 'connect' }" />Sign in to {{ item.name }}
+            </UiButton>
+            <UiButton
+              v-else-if="connectionFix(item)"
+              size="small"
+              variant="primary"
+              @click="openFixSettings(item)"
+            >
+              <Icon :name="KeyRound" :size="14" />{{ fixLabel(connectionFix(item)) }}
+            </UiButton>
+          </div>
+          <template v-else>
+            <div class="text-xs text-muted tablet:hidden">
+              <template v-if="item.enabled">
+                <strong class="text-[13px] text-ink">{{ item.enabledTools === null ? `All ${item.tools.length}` : enabledToolCount(item) }}</strong>
+                {{ item.enabledTools === null ? '· new ones too' : `of ${item.tools.length}` }}
+                <span class="mt-1.5 block h-1 w-27 overflow-hidden rounded-full bg-hover"><span class="block h-full rounded-full bg-accent" :style="{ width: `${item.tools.length ? (enabledToolCount(item) / item.tools.length) * 100 : 0}%` }" /></span>
+              </template>
+              <template v-else>
+                {{ item.tools.length }} tools
+              </template>
+            </div>
+            <div class="flex min-w-0 items-center text-xs text-muted tablet:hidden">
+              <template v-if="agentsOf(item).length">
+                <span class="flex shrink-0">
+                  <AgentAvatar
+                    v-for="entry in agentsOf(item).slice(0, 3)"
+                    :key="entry.agent.id"
+                    :name="entry.agent.name"
+                    :identity="entry.agent.id"
+                    :size="22"
+                    class="-ml-1.5 rounded-[7px] ring-2 ring-surface first:ml-0"
+                  />
+                </span>
+                <span class="ml-2 truncate">{{ agentsOf(item).length }} {{ agentsOf(item).length === 1 ? 'agent' : 'agents' }}</span>
+              </template>
+              <span v-else>{{ item.enabled ? 'No agent yet' : 'Hidden from agents' }}</span>
+            </div>
+            <div class="text-xs tablet:hidden">
+              <span class="flex items-center gap-1.5 font-semibold" :class="healthTones[connectionHealth(item)]"><span class="size-1.5 rounded-full bg-current" />{{ healthLabels[connectionHealth(item)] }}</span>
+              <span v-if="item.checkedAt" class="mt-0.5 block pl-3 text-2xs text-subtle">{{ checkedLabel(item.checkedAt) }}</span>
+            </div>
+          </template>
+          <span class="text-subtle tablet:self-center"><Icon :name="ChevronRight" :size="17" /></span>
+        </article>
+      </section>
+    </div>
+    <Empty v-else title="No matching connections" />
+  </template>
+  <Empty v-else :title="loading ? 'Loading connections…' : 'Connect your tools'">
+    <p v-if="!loading">
+      Paste a server URL, a command or an mcpServers configuration. Then choose which agents can use it.
+    </p>
+    <UiButton v-if="!loading" variant="primary" @click="adding = true">
       <Icon :name="Plus" :size="16" />Add your first MCP
     </UiButton>
   </Empty>
-  <Modal v-if="open" :title="editing ? 'Edit MCP' : 'Add MCP'" @close="open = false">
-    <form @submit.prevent="save">
-      <div class="modal-body mcp-form grid gap-5 px-6.5 py-6 phone:p-5">
-        <UiAlert v-if="formError">
-          {{ formError }}
-        </UiAlert><label>Name<input
-          v-model="form.name"
-          required
-          maxlength="100"
-          placeholder="e.g. Design tools"
-        ></label><VirtualSelect v-model="form.transport" label="Connection type" :options="[{ value: 'http', label: 'Remote HTTP server', icon: Server }, { value: 'stdio', label: 'Command in agent VM', icon: Terminal }]" />
-        <template v-if="form.transport === 'http'">
-          <label>Server URL<input
-            v-model="form.url"
-            type="url"
-            required
-            placeholder="https://example.com/mcp"
-          ></label><VirtualSelect v-model="form.auth" label="Authentication" :options="[{ value: 'none', label: 'No authentication' }, { value: 'oauth', label: 'OAuth · sign in with your account' }, { value: 'bearer', label: 'Bearer token' }]" /><label v-if="form.auth === 'bearer'">Bearer token<input
-            v-model="form.token"
-            type="password"
-            autocomplete="new-password"
-            :placeholder="editing?.hasToken ? 'Saved · leave blank to keep' : 'Enter token'"
-          ></label><template v-if="form.auth === 'oauth'">
-            <div class="mcp-oauth-note flex gap-2.5 items-center bg-soft border border-line text-accent rounded-[10px] text-xs p-3.5">
-              <Icon :name="KeyRound" :size="19" /><span>Save, then Connect to sign in with your provider.</span>
-            </div><details class="mcp-advanced border border-line rounded-[10px] p-3.5">
-              <summary>OAuth settings</summary><label>Client ID<input v-model="form.clientId" placeholder="Automatic registration when supported"></label><label>Client secret<input
-                v-model="form.clientSecret"
-                type="password"
-                autocomplete="new-password"
-                :placeholder="editing?.hasClientSecret ? 'Saved · leave blank to keep' : 'Only if your provider requires it'"
-              ></label><label>Scopes<input v-model="form.scopes" placeholder="Optional, separated by spaces"></label><label>Callback URL<div class="copy-field flex border border-line rounded-lg items-center pr-[5px]"><input readonly :value="editing?.callbackUrl || callbackUrl"><button
-                type="button"
-                :class="twMerge(iconButton, 'icon-button')"
-                aria-label="Copy callback URL"
-                @click="copyCallback"
-              ><Icon :name="Copy" :size="15" /></button></div></label>
-            </details>
-          </template><label class="checkbox flex-row items-center gap-2 text-xs font-normal phone:text-xs phone:leading-[1.6] mx-0 my-[9px]"><input v-model="form.allowPrivateNetwork" type="checkbox">Allow private network endpoints</label><small v-if="form.allowPrivateNetwork">Allows this server and its OAuth provider to reach internal addresses. Use for trusted self-hosted services.</small>
-        </template>
-        <template v-else>
-          <label>Command<input v-model="form.command" required placeholder="e.g. pnpm"></label><label>Arguments<textarea v-model="argsText" rows="3" placeholder="One argument per line" /></label><small>Commands run in the agent’s environment. Test starts the command in the manager’s home.</small><fieldset class="mcp-env grid gap-2.5 min-w-0 border border-line rounded-[10px] p-3.5">
-            <legend>Environment variables</legend><div v-for="(row, index) in envRows" :key="index" class="mcp-env-row grid grid-cols-[minmax(0,_1fr)_minmax(0,_1fr)_36px] gap-[7px] phone:grid-cols-[minmax(0,_1fr)_36px]">
-              <input
-                v-model="row.key"
-                :readonly="row.saved"
-                :aria-label="`Variable ${index + 1} name`"
-                placeholder="NAME"
-              ><input
-                v-model="row.value"
-                type="password"
-                autocomplete="new-password"
-                :aria-label="`Variable ${index + 1} value`"
-                :placeholder="row.saved ? 'Saved · blank to keep' : 'Value'"
-              ><button
-                type="button"
-                :class="twMerge(iconButton, 'icon-button')"
-                :aria-label="`Remove variable ${index + 1}`"
-                @click="envRows.splice(index, 1)"
-              >
-                <Icon :name="X" :size="15" />
-              </button>
-            </div><UiButton type="button" size="small" @click="envRows.push({ key: '', value: '', saved: false })">
-              <Icon :name="Plus" :size="14" />Add variable
-            </UiButton>
-          </fieldset>
-        </template>
-        <label class="checkbox flex-row items-center gap-2 text-xs font-normal phone:text-xs phone:leading-[1.6] mx-0 my-[9px]"><input v-model="form.enabled" type="checkbox">Available to agents</label>
-      </div><footer class="modal-actions flex justify-end gap-2.5 bg-surface border-t border-line sticky bottom-0 phone:flex-wrap px-6.5 py-4.5 phone:px-5 phone:py-4">
-        <UiButton type="button" @click="open = false">
-          Cancel
-        </UiButton><UiButton variant="primary" type="submit" :disabled="!!busy.form">
-          <Icon
-            v-if="busy.form"
-            :name="LoaderCircle"
-            :size="15"
-            class="activity-spinning [animation:activity-spin_1.5s_linear_infinite] [@media(prefers-reduced-motion:_reduce)]:[animation:none]"
-          />Save MCP
-        </UiButton>
-      </footer>
-    </form>
-  </Modal>
-  <Modal v-if="inspecting" :title="`${inspecting.name} · tools`" @close="inspecting = undefined">
-    <div class="modal-body mcp-form grid gap-5 px-6.5 py-6 phone:p-5">
-      <label class="search-field flex flex-row items-center gap-[7px] text-subtle bg-raised border border-line rounded-[7px] min-w-0 phone:w-full px-2.5 py-0"><Icon :name="Search" :size="16" /><input v-model="toolQuery" aria-label="Search tools" placeholder="Search tools"></label><label class="checkbox flex-row items-center gap-2 text-xs font-normal phone:text-xs phone:leading-[1.6] mx-0 my-[9px]"><input type="checkbox" :checked="selectedTools === null" @change="selectedTools = ($event.target as HTMLInputElement).checked ? null : []">Enable all tools, including future tools</label><div class="mcp-tool-list max-h-[45dvh] overflow-auto overscroll-contain grid gap-2.5">
-        <label v-for="tool in tools" :key="tool.name" class="mcp-tool flex items-start gap-3 border border-line rounded-[10px] bg-soft p-[15px]"><input
-          v-if="selectedTools !== null"
-          v-model="selectedTools"
-          type="checkbox"
-          :value="tool.name"
-        ><Icon v-else :name="Check" :size="16" /><span><strong>{{ tool.title || tool.name }}</strong><code>{{ tool.name }}</code><p>{{ tool.description || 'No description provided.' }}</p></span></label><p v-if="!tools.length" class="muted text-muted">
-          {{ inspecting.tools.length ? 'No matching tools.' : 'Test the connection to discover its tools.' }}
-        </p>
-      </div>
-    </div><footer class="modal-actions flex justify-end gap-2.5 bg-surface border-t border-line sticky bottom-0 phone:flex-wrap px-6.5 py-4.5 phone:px-5 phone:py-4">
-      <UiButton @click="inspecting = undefined">
-        Cancel
-      </UiButton><UiButton variant="primary" :disabled="!!busy.tools" @click="saveTools">
-        Save tool access
-      </UiButton>
-    </footer>
-  </Modal>
-  <Modal v-if="removing || disconnecting" :title="removing ? 'Delete MCP?' : 'Remove credentials?'" @close="removing = undefined; disconnecting = undefined">
-    <div class="modal-body px-6.5 py-6 phone:p-5">
-      <p>{{ removing ? 'This connection will be removed from agent access.' : 'Saved tokens and environment secrets will be deleted. The connection settings stay available.' }} {{ (removing || disconnecting)?.transport === 'http' ? 'Active runs lose access to this remote connection immediately.' : 'Already running commands keep their environment until the run ends.' }}</p>
-    </div><footer class="modal-actions flex justify-end gap-2.5 bg-surface border-t border-line sticky bottom-0 phone:flex-wrap px-6.5 py-4.5 phone:px-5 phone:py-4">
-      <UiButton @click="removing = undefined; disconnecting = undefined">
-        Cancel
-      </UiButton><UiButton variant="danger" :disabled="!!busy[(removing || disconnecting)!.id]" @click="remove((removing || disconnecting)!, !!disconnecting)">
-        <Icon :name="Trash2" :size="15" />{{ removing ? 'Delete MCP' : 'Remove credentials' }}
-      </UiButton>
-    </footer>
-  </Modal>
+
+  <McpAddDialog v-if="adding" @close="adding = false" />
 </template>

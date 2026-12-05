@@ -90,6 +90,21 @@
   to { background-position: 0% 0; }
 }
 
+/* The working indicator's row opens and closes its height, so the conversation never jumps when
+   the agent starts or finishes. */
+.working-slot { display: grid; grid-template-rows: 1fr; }
+.working-slot > * { overflow: hidden; }
+.working-slot-enter-active, .working-slot-leave-active {
+  transition: grid-template-rows 0.26s var(--ease-signal), opacity 0.2s var(--ease-signal);
+}
+.working-slot-enter-from, .working-slot-leave-to { grid-template-rows: 0fr; opacity: 0; }
+/* The working indicator's detail line opens under its centred title. */
+.souffle-detail { grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows 0.22s var(--ease-signal), opacity 0.18s var(--ease-signal); }
+.souffle-detail.open { grid-template-rows: 1fr; opacity: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .working-slot-enter-active, .working-slot-leave-active, .souffle-detail { transition: none; }
+}
+
 /* « Veille »: an idle agent waiting for its background tasks. A slow dashed ring and a calm dot,
    never the breath, so a long wait reads as a process running rather than an agent thinking. */
 .veille-ring { position: relative; display: grid; place-items: center; }
@@ -137,6 +152,7 @@
   from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--color-accent) 50%, transparent); }
   to { box-shadow: 0 0 0 7px transparent; }
 }
+.side-question-spin { animation: veille-turn 1.2s linear infinite; }
 
 /* Finished work not read yet: a dot that pops in once and a faint wash of the accent on its card.
    Read in place, the dot folds away before the card moves to Recent. */
@@ -166,8 +182,39 @@
 .signal-veil-enter-active, .signal-veil-leave-active { transition: opacity 0.2s linear; }
 .signal-veil-enter-from, .signal-veil-leave-to { opacity: 0; }
 
+/* « Signal Pur » auth & OAuth stage: calm paper/obsidian canvas, subtle blue+amber beacon glow, crisp card. */
+.auth-stage {
+  position: relative;
+  overflow-x: clip;
+  background:
+    radial-gradient(640px 380px at 50% 14%, light-dark(rgba(20, 54, 90, 0.08), rgba(47, 110, 199, 0.16)), transparent 70%),
+    radial-gradient(420px 260px at 58% 10%, light-dark(rgba(184, 101, 10, 0.09), rgba(242, 169, 59, 0.1)), transparent 68%),
+    var(--color-canvas);
+}
+.auth-stage-card {
+  box-shadow: light-dark(
+    0 14px 40px -18px rgba(22, 21, 29, 0.16),
+    0 22px 54px -20px rgba(0, 0, 0, 0.7)
+  );
+}
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--color-subtle);
+  font-size: 12px;
+  font-weight: 500;
+}
+.auth-divider::before,
+.auth-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--color-line);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .souffle-halo::after, .souffle-halo > .souffle-core, .veille-ring::before, .veille-dot, .live-dot, .unread-dot, .avatar-orbit, .avatar-orbit::before { animation: none; }
+  .souffle-halo::after, .souffle-halo > .souffle-core, .veille-ring::before, .veille-dot, .live-dot, .side-question-spin, .unread-dot, .avatar-orbit, .avatar-orbit::before { animation: none; }
   .souffle-sweep { color: var(--color-ink); background: none; }
   .avatar-orbit { background: none; }
   .avatar-orbit::before { opacity: 0.35; }

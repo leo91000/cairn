@@ -1,3 +1,4 @@
+import type { Locator, Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { connectClaude } from './accounts'
 import {
@@ -12,7 +13,23 @@ import {
 // The fixture's first reply of a turn, which side questions refer to.
 const reply = 'I’ll trace the component boundaries and keyboard handling'
 
-// Only Claude Code answers side questions. The account belongs to this worker's workspace.
+/**
+ * Selects characters `start` to `end` of a reply's first paragraph and asks about them:
+ * replies offer no other action, so a question about one starts from a passage.
+ */
+async function askAboutSelection(page: Page, message: Locator, start = 5, end = 35) {
+  await message.locator('.markdown p').first().evaluate((paragraph, [from, to]) => {
+    const text = paragraph.firstChild!
+    const range = document.createRange()
+    range.setStart(text, from)
+    range.setEnd(text, to)
+    document.getSelection()!.removeAllRanges()
+    document.getSelection()!.addRange(range)
+  }, [start, end])
+  await page.getByRole('button', { name: 'Ask about selection' }).click()
+}
+
+// Claude Code answers most of these side questions. The account belongs to this worker's workspace.
 test.beforeAll(async ({ workspace }) => {
   const { accounts } = await workspace.api('/api/accounts')
   if (!accounts.some((account: { provider: string }) => account.provider === 'claude'))
@@ -50,11 +67,11 @@ test('an earlier response preserves a newer reply draft', async ({ page, workspa
     await panel.getByRole('button', { name: 'Ask', exact: true }).click()
     await started
     await panel.getByRole('button', { name: 'Close dialog' }).click()
-    await message.getByRole('button', { name: 'Ask about this reply' }).click()
-    await panel.getByRole('textbox', { name: 'Your question about this reply' }).fill('Later draft')
+    await askAboutSelection(page, message)
+    await panel.getByRole('textbox', { name: 'Your question about this passage' }).fill('Later draft')
     release()
     await expect(panel.getByRole('button', { name: 'Ask', exact: true })).toBeEnabled()
-    await expect(panel.getByRole('textbox', { name: 'Your question about this reply' })).toHaveValue('Later draft')
+    await expect(panel.getByRole('textbox', { name: 'Your question about this passage' })).toHaveValue('Later draft')
   }
   finally {
     release()
@@ -98,40 +115,36 @@ test('asks side questions about a running reply without steering, queuing or rec
   const message = page.locator('.activity-message').filter({ hasText: reply })
   await expect(message).toBeVisible()
 
-  // The whole reply: its header action opens the side panel.
-  await message.getByRole('button', { name: 'Ask about this reply' }).click()
+  // A reply carries no ask action of its own: the general button above the composer and
+  // a selected passage are the ways in.
+  await expect(message.getByRole('button', { name: /^Ask/ })).toHaveCount(0)
+  await askAboutSelection(page, message)
   const panel = page.getByRole('dialog', { name: 'Side questions' })
   await expect(panel.getByText('Claude Code answers from the conversation so far and denies requested tools')).toBeVisible()
-  await expect(panel.getByRole('textbox', { name: 'Your question about this reply' })).toBeFocused()
-  await panel.getByRole('textbox', { name: 'Your question about this reply' }).fill('Why trace the boundaries first?')
+  await expect(panel.getByText('trace the component boundaries', { exact: true })).toBeVisible()
+  await expect(panel.getByRole('textbox', { name: 'Your question about this passage' })).toBeFocused()
+  await panel.getByRole('textbox', { name: 'Your question about this passage' }).fill('Which boundaries?')
   await page.screenshot({ path: test.info().outputPath('side-question-desktop-light.png'), animations: 'disabled' })
   await panel.getByRole('button', { name: 'Ask', exact: true }).click()
-  // The agent received the start of the reply with the question (the fixture echoes it).
-  await expect(panel.getByText(/Side answer: About this reply of yours:/)).toBeVisible()
+  // The agent received the passage with the question (the fixture echoes it).
+  await expect(panel.getByText(/Side answer: About this passage of your reply:/)).toBeVisible()
   await expectSingleScroll(page)
   await page.emulateMedia({ colorScheme: 'dark' })
   await page.screenshot({ path: test.info().outputPath('side-question-answer-desktop-dark.png'), animations: 'disabled' })
   await page.emulateMedia({ colorScheme: 'light' })
 
-  // Following the answer back to its reply closes the panel; the reply counts it.
+  // Following the answer back to its reply closes the panel and focuses the reply.
   await panel.getByRole('button', { name: 'Show reply' }).click()
   await expect(panel).not.toBeVisible()
+  await expect(message).toBeFocused()
   await expect(message.getByRole('button', { name: 'Show 1 side question about this reply' })).toBeVisible()
 
-  // A passage selected in the reply can be asked about too.
-  await message.locator('.markdown p').first().evaluate((paragraph) => {
-    const text = paragraph.firstChild!
-    const range = document.createRange()
-    range.setStart(text, 5)
-    range.setEnd(text, 35)
-    document.getSelection()!.removeAllRanges()
-    document.getSelection()!.addRange(range)
-  })
-  await page.getByRole('button', { name: 'Ask about selection' }).click()
-  await expect(panel.getByText('trace the component boundaries', { exact: true })).toBeVisible()
-  await panel.getByRole('textbox', { name: 'Your question about this passage' }).fill('Which boundaries?')
+  // The reply's question count reopens its questions, and asking there is about the
+  // whole reply, which the agent receives with its start.
+  await message.getByRole('button', { name: 'Show 1 side question about this reply' }).click()
+  await panel.getByRole('textbox', { name: 'Your question about this reply' }).fill('Why trace the boundaries first?')
   await panel.getByRole('button', { name: 'Ask', exact: true }).click()
-  await expect(panel.getByText(/Side answer: About this passage of your reply:/)).toBeVisible()
+  await expect(panel.getByText(/Side answer: About this reply of yours:/)).toBeVisible()
   await panel.getByRole('button', { name: 'Close dialog' }).click()
 
   // Nothing joined the queue or the conversation, and the reply keeps running.
@@ -140,7 +153,8 @@ test('asks side questions about a running reply without steering, queuing or rec
   // Only the turn's own message, which this fixture never acknowledges as delivered.
   expect(detail.messages.map((queued: { text: string }) => queued.text)).toEqual(['Review the layout. fixture:chat-hang'])
   expect(detail.sideQuestions.map((question: { status: string }) => question.status)).toEqual(['answered', 'answered'])
-  expect(detail.sideQuestions[1].quote).toBe('trace the component boundaries')
+  expect(detail.sideQuestions[0].quote).toBe('trace the component boundaries')
+  expect(detail.sideQuestions[1].quote).toBe('')
   expect(detail.sideQuestions[0].itemId).toBe(detail.sideQuestions[1].itemId)
   const events = JSON.stringify(workspace.service.store.events(detail.run.id, 0, 200))
   for (const side of ['Why trace the boundaries first?', 'Which boundaries?', 'Side answer'])
@@ -150,10 +164,9 @@ test('asks side questions about a running reply without steering, queuing or rec
   const header = message.locator('p').first()
   const running = (await header.boundingBox())!.height
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('finish now')
-  await page.getByRole('button', { name: 'Steer now' }).click()
+  await page.getByRole('button', { name: 'Send now' }).click()
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
-  await expect(message.getByRole('button', { name: 'Ask about this reply' })).toHaveCount(0)
-  // The action leaving does not move the conversation, which keeps following its end.
+  // The end of the turn does not move the conversation, which keeps following its end.
   expect((await header.boundingBox())!.height).toBe(running)
   await message.getByRole('button', { name: 'Show 2 side questions about this reply' }).click()
   await expect(panel.getByText('Side questions are answered while the agent works on a reply. Send a message instead.')).toBeVisible()
@@ -217,11 +230,11 @@ test('keeps a reply filter when asking more than once', async ({ page, workspace
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const message = page.locator('.activity-message').filter({ hasText: reply })
-  await message.getByRole('button', { name: 'Ask about this reply' }).click()
+  await askAboutSelection(page, message)
   const panel = page.getByRole('dialog', { name: 'Side questions' })
   // Answers echo the prompt; select the question's own paragraph, even after completion.
   const questionTexts = panel.getByRole('list', { name: 'Asked side questions' }).getByRole('listitem').locator(':scope > p')
-  await panel.getByRole('textbox', { name: 'Your question about this reply' }).fill('First question')
+  await panel.getByRole('textbox', { name: 'Your question about this passage' }).fill('First question')
   await panel.getByRole('button', { name: 'Ask', exact: true }).click()
   await expect(panel.getByRole('status').filter({ hasText: 'Answered' })).toHaveCount(1)
   await expect(questionTexts.filter({ hasText: /^First question$/ })).toBeVisible()
@@ -294,9 +307,9 @@ test('links reused native item IDs to the selected reply', async ({ page, worksp
   const second = page.locator('.activity-message').filter({ hasText: 'Second distinct reply' })
   await expect(first).toBeVisible()
   await expect(second).toBeVisible()
-  await first.getByRole('button', { name: 'Ask about this reply' }).click()
+  await askAboutSelection(page, first, 0, 'First distinct reply'.length)
   const panel = page.getByRole('dialog', { name: 'Side questions' })
-  await panel.getByRole('textbox', { name: 'Your question about this reply' }).fill('Why the first reply?')
+  await panel.getByRole('textbox', { name: 'Your question about this passage' }).fill('Why the first reply?')
   await panel.getByRole('button', { name: 'Ask', exact: true }).click()
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).sideQuestions[0]?.answer).toContain('First distinct reply')
   await panel.getByRole('button', { name: 'Show reply' }).click()
@@ -307,27 +320,145 @@ test('links reused native item IDs to the selected reply', async ({ page, worksp
   await expect(second.getByRole('button', { name: /Show .* side question/ })).toHaveCount(0)
   await first.getByRole('button', { name: 'Show 1 side question about this reply' }).click()
   await expect(panel.getByText('Why the first reply?', { exact: true }).first()).toBeVisible()
-  await panel.getByRole('button', { name: 'Show reply' }).click()
+  // Asked from its count, a question is about the whole reply, whose start the server
+  // resolves itself: it must pick the first reply, not the one reusing its native ID.
+  await panel.getByRole('textbox', { name: 'Your question about this reply' }).fill('Which reply is this?')
+  await panel.getByRole('button', { name: 'Ask', exact: true }).click()
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).sideQuestions[1]?.answer).toContain('First distinct reply')
+  expect((await workspace.api(`/api/chats/${chat.id}`)).sideQuestions[1].answer).not.toContain('Second distinct reply')
+  await expect(second.getByRole('button', { name: /Show .* side question/ })).toHaveCount(0)
+  await panel.getByRole('button', { name: 'Show reply' }).first().click()
   await expect(panel).not.toBeVisible()
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
 })
 
 test('retained questions without a reply stay accessible after reopening', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
+  const messageId = randomUUID()
+  const text = 'Review. fixture:chat-hang'
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: messageId, text, provider: 'claude' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
   await workspace.api(`/api/chats/${chat.id}/side-questions`, 'POST', { id: randomUUID(), text: 'General question' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).sideQuestions[0]?.status).toBe('answered')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
-  await page.getByRole('button', { name: /Side question · Saved/ }).click()
+  const headerButton = page.locator('.chat-header').getByTestId('side-question-button')
+  // The agent is shown thinking from the moment the message leaves: the working row carries the
+  // trigger before the message is acknowledged.
+  const workingButton = page.locator('.activity-working').getByTestId('side-question-button')
+  await expect(workingButton).toHaveAccessibleName('Side question · Saved (1)')
+  await expect(headerButton).toHaveCount(0)
+  await workingButton.focus()
+
+  // The hanging CLI fixture omits the user-message echo. Record the acknowledgement
+  // explicitly: the row and its focused trigger stay where they are.
+  const { run } = await workspace.api(`/api/chats/${chat.id}`)
+  workspace.service.store.event(run.id, 'chat.user', text, { messageId, text })
+  await expect(workingButton).toHaveAccessibleName('Side question · Saved (1)')
+  await expect(workingButton).toBeFocused()
+  await page.screenshot({ path: test.info().outputPath('side-question-working-row.png'), animations: 'disabled' })
+  await workingButton.press('Enter')
   const panel = page.getByRole('dialog', { name: 'Side questions' })
   await expect(panel.getByText('General question', { exact: true })).toBeVisible()
-  await panel.getByRole('button', { name: 'Close dialog' }).click()
-  await page.reload()
-  await page.getByRole('button', { name: /Side question · Saved/ }).click()
-  await expect(panel.getByText('General question', { exact: true })).toBeVisible()
+
+  // When the turn stops with the drawer open, the trigger moves to the header.
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
+  await expect(workingButton).toHaveCount(0)
+  await expect(headerButton).toHaveCount(1)
+  await page.keyboard.press('Escape')
+  await expect(panel).toBeHidden()
+  await expect(headerButton).toBeFocused()
+  await page.screenshot({ path: test.info().outputPath('side-question-conversation-header.png'), animations: 'disabled' })
+
+  await page.reload()
+  await headerButton.click()
+  await expect(panel.getByText('General question', { exact: true })).toBeVisible()
+  await panel.getByRole('button', { name: 'Close dialog' }).click()
+
+  await page.getByRole('button', { name: 'Chat details', exact: true }).click()
+  await page.getByRole('menuitem', { name: 'Open activity fullscreen', exact: true }).click()
+  const fullscreen = page.getByRole('dialog', { name: 'Fullscreen activity' })
+  await expect(fullscreen.getByRole('status').and(page.getByTestId('side-question-status'))).toHaveCount(1)
+  const fullscreenButton = fullscreen.getByTestId('side-question-button')
+  await fullscreenButton.click()
+  await expect(panel.getByText('General question', { exact: true })).toBeVisible()
+  await panel.getByRole('button', { name: 'Close dialog' }).click()
+  await fullscreen.getByRole('button', { name: 'Exit fullscreen', exact: true }).click()
+})
+
+test('keyboard focus returns to the chat menu when the ask icon disappears', async ({ page, workspace }) => {
+  for (const openDrawer of [false, true]) {
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
+    await page.goto(workspacePath(`/chats/${chat.id}`))
+    await authenticateWorkspace(page)
+    const trigger = page.getByTestId('side-question-button')
+    const panel = page.getByRole('dialog', { name: 'Side questions' })
+    await expect(trigger).toHaveAccessibleName('Ask a side question')
+    if (openDrawer) {
+      await trigger.press('Enter')
+      await expect(panel).toBeVisible()
+    }
+    else {
+      await trigger.focus()
+    }
+
+    await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
+    await expect(trigger).toHaveCount(0)
+    if (openDrawer) {
+      await page.keyboard.press('Escape')
+      await expect(panel).toBeHidden()
+    }
+
+    await expect(page.getByRole('button', { name: 'Chat details', exact: true })).toBeFocused()
+  }
+})
+
+test('acknowledging a message keeps the side-question icon, focus and reading position in place', async ({ page, workspace }) => {
+  for (const follow of [false, true]) {
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    const messageId = randomUUID()
+    const text = 'Review. fixture:chat-hang'
+    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: messageId, text, provider: 'claude' })
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
+    try {
+      const { run } = await workspace.api(`/api/chats/${chat.id}`)
+      workspace.service.store.event(run.id, 'item.completed', '', {
+        item: { id: 'long-reply', type: 'agent_message', text: 'A line of earlier history.\n\n'.repeat(85) },
+      })
+      await page.goto(workspacePath(`/chats/${chat.id}`))
+      await authenticateWorkspace(page)
+
+      const scroller = page.getByRole('region', { name: 'Activity output' })
+      await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeGreaterThan(500)
+      // The message is still on its way, and the agent already thinking about it.
+      const workingButton = page.locator('.activity-working').getByTestId('side-question-button')
+      await expect(workingButton).toHaveCount(1)
+      await expect(page.locator('.chat-header').getByTestId('side-question-button')).toHaveCount(0)
+      if (follow) {
+        await workingButton.focus()
+      }
+      else {
+        await scroller.evaluate((element) => {
+          element.scrollTop = 0
+        })
+        await expect(page.getByRole('button', { name: 'Latest messages' })).toBeVisible()
+      }
+
+      workspace.service.store.event(run.id, 'chat.user', text, { messageId, text })
+      await expect.poll(() => workspace.service.store.events(run.id, 0, 500).some((event: { type: string }) => event.type === 'chat.user')).toBe(true)
+      // Let the live stream deliver the acknowledgement; nothing on screen may move for it.
+      await page.waitForTimeout(500)
+      await expect(workingButton).toHaveCount(1)
+      if (follow)
+        await expect(workingButton).toBeFocused()
+      else
+        expect(await scroller.evaluate(element => element.scrollTop)).toBe(0)
+    }
+    finally {
+      await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
+    }
+  }
 })
 
 test('a filtered panel leaves hidden answers unread', async ({ page, workspace }) => {
@@ -374,7 +505,7 @@ test('a pending side question can be withdrawn while the reply continues', async
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
-  // The card's button is named by its visible text.
+  // The icon-only trigger carries its status as its accessible name.
   await page.getByRole('button', { name: /^Side question · Claude Code is answering/ }).click()
   const panel = page.getByRole('dialog', { name: 'Side questions' })
   await expect(panel.getByText('Answering…')).toBeVisible()
@@ -387,18 +518,25 @@ test('a pending side question can be withdrawn while the reply continues', async
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
 })
 
-test('a Codex reply explains that it cannot take side questions', async ({ page, workspace }) => {
+test('a Codex reply answers side questions from its running turn', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review the layout. fixture:chat-hang', provider: 'codex' })
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const message = page.locator('.activity-message').filter({ hasText: reply })
   await expect(message).toBeVisible()
-  await expect(message.getByRole('button', { name: 'Ask about this reply' })).toHaveCount(0)
+  await askAboutSelection(page, message)
+  const panel = page.getByRole('dialog', { name: 'Side questions' })
+  await expect(panel.getByText('Codex answers in a single reply. If it tries to run a tool')).toBeVisible()
+  await panel.getByRole('textbox', { name: 'Your question about this passage' }).fill('Why trace the boundaries first?')
+  await panel.getByRole('button', { name: 'Ask', exact: true }).click()
+  await expect(panel.getByText('Side answer: Why trace the boundaries first?')).toBeVisible()
+  // The question neither steered nor joined the running turn.
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   expect(detail.run.status).toBe('running')
-  expect(detail.canAskSideQuestion).toBe(false)
-  expect(detail.sideQuestionReason).toContain('Codex cannot answer side questions')
-  await expect(workspace.api(`/api/chats/${chat.id}/side-questions`, 'POST', { id: randomUUID(), text: 'Why?' })).rejects.toThrow(/Codex cannot answer/)
+  expect(detail.sideQuestions.map((question: { status: string }) => question.status)).toEqual(['answered'])
+  const events = JSON.stringify(workspace.service.store.events(detail.run.id, 0, 200))
+  for (const side of ['Why trace the boundaries first?', 'Side answer'])
+    expect(events).not.toContain(side)
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
 })

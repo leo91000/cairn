@@ -11,10 +11,534 @@ use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
+#[tokio::test]
+async fn antigravity_probe_retry_only_survives_a_proven_capacity_rejection() {
+    for capacity_rejection in [false, true] {
+        check_antigravity_probe_rejection(capacity_rejection).await;
+    }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_antigravity_stop_disables_resume_for_the_current_attempt() {
+    let mut f = Fixture::new().await;
+    f.bind_progress().await;
+    f.checkpoint
+        .update(|saved| saved.record_launch(Some("progress-turn".into())))
+        .await
+        .unwrap();
+    f.service
+        .store
+        .change_run(
+            &f.id,
+            crate::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                session_id: Some(Some("saved-session".into())),
+                resume_available: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    for (provider, execution, message, blocked) in [
+        (false, "progress-execution", "progress-turn", false),
+        (true, "old-execution", "progress-turn", false),
+        (true, "progress-execution", "old-input", false),
+        (true, "progress-execution", "progress-turn", true),
+    ] {
+        record(
+            &f.service,
+            &Output::new(
+                false,
+                json!({
+                    "type": "antigravity.stop_disposition",
+                    "attemptId": execution,
+                    "messageId": message,
+                    "requiresFreshInput": true,
+                })
+                .to_string(),
+            ),
+            &f.checkpoint,
+            Attempt {
+                antigravity_adapter: provider,
+                ..Attempt::default()
+            },
+            &[],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+        let saved = f.checkpoint.snapshot().await;
+        assert_eq!(
+            saved.antigravity_replay_refused(Some("progress-turn")),
+            blocked
+        );
+        assert!(!saved.provider_failed());
+    }
+
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    crate::worker::execution::record_failure_fixture(
+        &f.service,
+        &f.checkpoint,
+        &cancel,
+        &crate::error::Error::unavailable("Execution stopped."),
+        &[],
+    )
+    .await
+    .unwrap();
+    let run = f.service.store.run(&f.id).await.unwrap();
+    assert_eq!(run["status"], "cancelled");
+    assert_eq!(run["resumeAvailable"], false);
+    let error = f
+        .service
+        .worker
+        .resume(&f.service, &f.id)
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, crate::antigravity::FRESH_INPUT_MESSAGE);
+}
+
+#[tokio::test]
+async fn controller_unstarted_proof_only_restores_the_matching_turn() {
+    let mut f = Fixture::new().await;
+    f.bind_progress().await;
+    f.service
+        .store
+        .change_run(
+            &f.id,
+            crate::runs::RunChanges {
+                session_id: Some(Some("saved-session".into())),
+                resume_available: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.checkpoint
+        .update(|saved| {
+            saved.record_launch(Some("previous-turn".into()));
+            saved.record_launch(Some("progress-turn".into()));
+            saved.antigravity_controller_turn = Some("controller-turn".into());
+            saved.antigravity_paid_turn = Some("progress-turn".into());
+        })
+        .await
+        .unwrap();
+
+    for (runner, turn, restored) in [
+        ("previous-attempt", "controller-turn", false),
+        ("progress-attempt", "old-controller-turn", false),
+        ("progress-attempt", "controller-turn", true),
+    ] {
+        record(
+            &f.service,
+            &Output::new(
+                false,
+                json!({
+                    "type": "antigravity.controller_unstarted", "runnerId": runner, "turnId": turn,
+                })
+                .to_string(),
+            ),
+            &f.checkpoint,
+            Attempt {
+                antigravity_adapter: true,
+                previously_launched: true,
+            },
+            &[],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+
+        let saved = f.checkpoint.snapshot().await;
+        assert_eq!(saved.start_rejected == Some(true), restored);
+        assert_eq!(saved.antigravity_paid_turn.is_none(), restored);
+        let run = f.service.store.run_state(&f.id).await.unwrap();
+        assert_eq!(run.resume_available, restored);
+        assert!(run.retry.is_none());
+        assert_eq!(
+            saved.launched_turn.as_deref(),
+            Some(if restored {
+                "previous-turn"
+            } else {
+                "progress-turn"
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn antigravity_stop_before_dispatch_restores_the_prior_launch_state() {
+    for previous in [None, Some("previous-turn"), Some("progress-turn")] {
+        let mut f = Fixture::new().await;
+        f.bind_progress().await;
+        f.checkpoint
+            .update(|saved| {
+                if let Some(previous) = previous {
+                    saved.record_launch(Some(previous.into()));
+                }
+                saved.record_launch(Some("progress-turn".into()));
+            })
+            .await
+            .unwrap();
+
+        for execution in ["stale-execution", "progress-execution"] {
+            record(
+                &f.service,
+                &Output::new(
+                    false,
+                    json!({
+                        "type": "antigravity.stop_disposition",
+                        "attemptId": execution,
+                        "messageId": "progress-turn",
+                        "requiresFreshInput": false,
+                        "inputNeverStarted": true,
+                    })
+                    .to_string(),
+                ),
+                &f.checkpoint,
+                Attempt {
+                    previously_launched: previous.is_some(),
+                    antigravity_adapter: true,
+                },
+                &[],
+                &mut f.log_total,
+                &mut f.activity,
+            )
+            .await
+            .unwrap();
+
+            let saved = f.checkpoint.snapshot().await;
+            if execution == "stale-execution" {
+                assert_eq!(saved.launched_turn.as_deref(), Some("progress-turn"));
+                assert_ne!(saved.start_rejected, Some(true));
+            } else {
+                assert_eq!(saved.launched_turn.as_deref(), previous);
+                assert_eq!(saved.launched(), previous.is_some());
+                assert_eq!(saved.start_rejected, Some(true));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn managed_antigravity_stop_requires_disposition_before_resume() {
+    for (observed, never_launched) in [(false, false), (true, false), (false, true)] {
+        let mut f = Fixture::new().await;
+        f.bind_progress().await;
+        f.checkpoint
+            .update(|saved| {
+                saved.record_launch(Some("progress-turn".into()));
+                saved.antigravity_controller_turn = Some("controller-turn".into());
+                if never_launched {
+                    assert!(!saved.reject_unstarted_antigravity_launch("old-execution", false));
+                    assert!(saved.reject_unstarted_antigravity_launch("progress-execution", false));
+                }
+            })
+            .await
+            .unwrap();
+        f.service
+            .store
+            .change_run(
+                &f.id,
+                crate::runs::RunChanges {
+                    status: Some(cairn_contracts::RunStatus::Running),
+                    session_id: Some(Some("saved-session".into())),
+                    resume_available: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        if observed {
+            record(
+                &f.service,
+                &Output::new(
+                    false,
+                    json!({
+                        "type": "antigravity.stop_disposition", "attemptId": "progress-execution",
+                        "messageId": "progress-turn", "requiresFreshInput": false,
+                    })
+                    .to_string(),
+                ),
+                &f.checkpoint,
+                Attempt {
+                    antigravity_adapter: true,
+                    ..Attempt::default()
+                },
+                &[],
+                &mut f.log_total,
+                &mut f.activity,
+            )
+            .await
+            .unwrap();
+        }
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        crate::worker::execution::record_failure_fixture(
+            &f.service,
+            &f.checkpoint,
+            &cancel,
+            &crate::error::Error::unavailable("Execution stopped."),
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let run = f.service.store.run(&f.id).await.unwrap();
+        assert_eq!(run["status"], "cancelled");
+        let can_resume = observed || never_launched;
+        assert_eq!(run["resumeAvailable"], can_resume);
+        let saved = f.checkpoint.snapshot().await;
+        assert_eq!(
+            saved.antigravity_replay_refused(Some("progress-turn")),
+            !can_resume
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_canonical_antigravity_start_rejection_can_restore_unsent_input() {
+    let message = "current-input";
+    for (prior, canonical) in [
+        (None, false),
+        (None, true),
+        (Some("earlier-input"), true),
+        (Some(message), true),
+    ] {
+        let mut f = Fixture::new().await;
+        f.service
+            .store
+            .change_run(
+                &f.id,
+                crate::runs::RunChanges {
+                    status: Some(cairn_contracts::RunStatus::Running),
+                    session_id: Some(prior.map(|_| "saved-session".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        f.service.store.update_run_boundary(&f.id, json!({
+            "chatExecution": { "messageId": message, "text": "Keep this input.", "recovery": true },
+        })).await.unwrap();
+        f.checkpoint
+            .update(|saved| {
+                saved.runner_id = Some(Some("candidate-attempt".into()));
+                saved.prepared = Some(Some(json!({ "backend": "firecracker", "isolated": true })));
+                if let Some(prior) = prior {
+                    saved.record_launch(Some(prior.into()));
+                }
+                saved.record_launch(Some(message.into()));
+            })
+            .await
+            .unwrap();
+
+        record(
+            &f.service,
+            &Output::new(
+                false,
+                json!({
+                    "type": "runner.start_rejected",
+                    "message": "The controller could not return a startup response.",
+                    "capacityRejection": canonical,
+                })
+                .to_string(),
+            ),
+            &f.checkpoint,
+            Attempt {
+                previously_launched: prior.is_some(),
+                antigravity_adapter: true,
+            },
+            &[],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+
+        if canonical {
+            let error = crate::error::Error::unavailable(format!(
+                "{} has no capacity",
+                crate::nodes::placement::NO_CAPACITY
+            ));
+            crate::worker::execution::record_failure_fixture(
+                &f.service,
+                &f.checkpoint,
+                &tokio_util::sync::CancellationToken::new(),
+                &error,
+                &[],
+            )
+            .await
+            .unwrap();
+        }
+        let durable = RunCheckpoint::load(&f.service.store, &f.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let run = f.service.store.run(&f.id).await.unwrap();
+        assert_eq!(durable.start_rejected, Some(canonical));
+        assert_eq!(
+            durable.launched_turn.as_deref(),
+            if canonical { prior } else { Some(message) }
+        );
+        if canonical {
+            assert_eq!(run["status"], "queued");
+        }
+        let mut next_plan = json!({ "execution": run["chatExecution"] });
+        durable
+            .authorize_antigravity_input(&mut next_plan, prior.is_some())
+            .unwrap();
+        let can_send = next_plan["execution"]["recovery"] == false
+            || next_plan["antigravityInputNeverStarted"] == true;
+        assert_eq!(can_send, canonical && prior != Some(message));
+        assert_eq!(next_plan["execution"]["text"], "Keep this input.");
+    }
+}
+
+async fn check_antigravity_probe_rejection(capacity_rejection: bool) {
+    let mut f = Fixture::new().await;
+    let message = "probe-turn";
+    f.service
+        .store
+        .update_run_boundary(
+            &f.id,
+            json!({ "chatExecution": { "messageId": message, "recovery": true } }),
+        )
+        .await
+        .unwrap();
+    f.checkpoint
+        .update(|saved| {
+            saved.runner_id = Some(Some("candidate-attempt".into()));
+            saved.prepared = Some(Some(json!({ "backend": "native" })));
+            saved.launched = Some(true);
+            saved.launched_turn = Some(message.into());
+            saved.antigravity_probe_retry =
+                Some(crate::worker::checkpoint::AntigravityProbeRetry {
+                    message_id: message.into(),
+                    started: false,
+                });
+            saved.record_launch(Some(message.into()));
+        })
+        .await
+        .unwrap();
+    let started = f.checkpoint.snapshot().await;
+    assert!(!started.retries_antigravity_without_session(Some(message)));
+
+    record(
+        &f.service,
+        &Output::new(
+            false,
+            json!({
+                "type": "runner.start_rejected",
+                "message": "No authorized node can accept this execution right now.",
+                "capacityRejection": capacity_rejection,
+            })
+            .to_string(),
+        ),
+        &f.checkpoint,
+        Attempt {
+            previously_launched: true,
+            ..Attempt::default()
+        },
+        &[],
+        &mut f.log_total,
+        &mut f.activity,
+    )
+    .await
+    .unwrap();
+
+    let durable = RunCheckpoint::load(&f.service.store, &f.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(durable.launched());
+    assert_eq!(durable.start_rejected, Some(true));
+    assert_eq!(
+        durable.retries_antigravity_without_session(Some(message)),
+        capacity_rejection
+    );
+    let run = f.service.store.run(&f.id).await.unwrap();
+    assert_eq!(run["chatExecution"]["recovery"], !capacity_rejection);
+}
+
+#[tokio::test]
+async fn only_a_canonical_rejection_of_the_current_paid_attempt_clears_the_fence() {
+    for (canonical, attempt_id, known) in [
+        (true, "current", true),
+        (false, "current", false),
+        (true, "older", false),
+    ] {
+        let mut f = Fixture::new().await;
+        f.service
+            .store
+            .change_run(
+                &f.id,
+                crate::runs::RunChanges {
+                    session_id: Some(Some("saved-session".into())),
+                    resume_available: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        f.checkpoint
+            .update(|saved| {
+                saved.runner_id = Some(Some("current".into()));
+                saved.launched_turn = Some("retry-turn".into());
+                saved.antigravity_paid_turn = Some("retry-turn".into());
+                saved.pending_paid_admission = Some(super::super::checkpoint::PaidAdmission {
+                    attempt: attempt_id.into(),
+                    controller: false,
+                    capacity_refused: false,
+                    provider_cause: Some(crate::run_retry::Cause {
+                        kind: crate::run_retry::FailureKind::Server,
+                        message: "The Antigravity model is temporarily unavailable.".into(),
+                        startup: false,
+                    }),
+                });
+            })
+            .await
+            .unwrap();
+        record(
+            &f.service,
+            &Output::new(
+                false,
+                json!({
+                    "type": "runner.start_rejected",
+                    "message": "The controller refused admission.",
+                    "capacityRejection": canonical,
+                })
+                .to_string(),
+            ),
+            &f.checkpoint,
+            Attempt {
+                previously_launched: true,
+                antigravity_adapter: true,
+            },
+            &[],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+        let saved = f.checkpoint.snapshot().await;
+        assert_eq!(saved.antigravity_replay_refused(Some("retry-turn")), !known);
+        assert_eq!(
+            f.service.store.run(&f.id).await.unwrap()["resumeAvailable"],
+            known
+        );
+    }
+}
+
 struct Fixture {
     _root: TempDir,
     service: Arc<Service>,
     id: String,
+    chat_id: String,
     checkpoint: Checkpoint,
     activity: Activity,
     log_total: usize,
@@ -35,6 +559,7 @@ impl Fixture {
             claude_bin: "unused".into(),
             opencode_bin: "opencode".into(),
             opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
+            antigravity_bin: "agy".into(),
             concurrency: 1,
             logger: false,
             worker_enabled: false,
@@ -42,23 +567,28 @@ impl Fixture {
         })
         .await
         .unwrap();
-        let task = service
-            .task_fixture(
-                json!({
-                    "name": "Tool activity test",
-                    "prompt": "Fixture only",
-                    "worktree": false,
-                    "agentId": MAIN_AGENT_ID,
-                }),
-                None,
-            )
+        let mut chat = service
+            .chat_create(json!({ "agentId": MAIN_AGENT_ID }))
             .await
             .unwrap();
-        let run = service
-            .enqueue(text(&task, "id"), "manual", None)
+        let chat_id = text(&chat, "id").to_owned();
+        let id = crate::config::id();
+        chat["runId"] = id.clone().into();
+        let record = json!({
+            "id": id,
+            "taskId": chat_id,
+            "status": "queued",
+            "trigger": "chat",
+            "snapshot": { "task": { "id": chat_id, "prompt": "Fixture only" } },
+        });
+        service
+            .store
+            .transaction(move |db| {
+                db.add_run_fixture(&record, None)?;
+                db.save_conversation_boundary(&chat)
+            })
             .await
             .unwrap();
-        let id = text(&run, "id").to_owned();
         let checkpoint = Checkpoint::new(
             service.store.clone(),
             id.clone(),
@@ -69,6 +599,7 @@ impl Fixture {
             _root: root,
             service,
             id,
+            chat_id,
             checkpoint,
             activity,
             log_total: 0,
@@ -78,7 +609,17 @@ impl Fixture {
     async fn bind_progress(&self) {
         self.service
             .store
-            .update_run_boundary(&self.id, json!({ "missionTurnId": "progress-turn" }))
+            .update_run_boundary(
+                &self.id,
+                json!({
+                    "chatExecution": {
+                        "messageId": "progress-turn",
+                        "text": "Fixture only",
+                        "attachments": [],
+                        "recovery": false,
+                    },
+                }),
+            )
             .await
             .unwrap();
         self.checkpoint
@@ -101,7 +642,7 @@ impl Fixture {
             &self.service,
             &output,
             &self.checkpoint,
-            false,
+            Attempt::default(),
             &["sensitive-tool-credential".into()],
             &mut self.log_total,
             &mut self.activity,
@@ -914,19 +1455,6 @@ async fn oversized_tool_frames_are_recorded_without_losing_the_following_event()
     assert_eq!(fixture.log_total, 0);
 }
 
-async fn question_chat(fixture: &Fixture) -> String {
-    let mut chat = fixture.service.chat_create(json!({})).await.unwrap();
-    chat["runId"] = fixture.id.clone().into();
-    let id = text(&chat, "id").to_owned();
-    fixture
-        .service
-        .store
-        .save_conversation_boundary(chat)
-        .await
-        .unwrap();
-    id
-}
-
 fn question_event(id: &str, blocking: bool) -> Value {
     json!({
         "type": "chat.question",
@@ -947,7 +1475,7 @@ async fn native_completion_closes_side_admission_before_worker_finalization() {
         "runner.failed",
     ] {
         let mut fixture = Fixture::new().await;
-        let chat = question_chat(&fixture).await;
+        let chat = fixture.chat_id.clone();
         let run = fixture.id.clone();
         fixture
             .service
@@ -1083,7 +1611,7 @@ async fn native_completion_closes_side_admission_before_worker_finalization() {
 async fn side_answers_are_stored_redacted() {
     for collision in ["unrelated-secret", "answered", "a1b2c3d4"] {
         let mut fixture = Fixture::new().await;
-        let chat = question_chat(&fixture).await;
+        let chat = fixture.chat_id.clone();
         let (run, key) = (fixture.id.clone(), format!("chat-side-question:{chat}:"));
         let (answered, failed) = (
             "a1b2c3d4-0000-4000-8000-000000000001",
@@ -1143,7 +1671,7 @@ async fn side_answers_are_stored_redacted() {
                 &fixture.service,
                 &Output::new(false, event.to_string()),
                 &fixture.checkpoint,
-                false,
+                Attempt::default(),
                 &["sensitive-tool-credential".into(), collision.into()],
                 &mut fixture.log_total,
                 &mut fixture.activity,
@@ -1179,7 +1707,7 @@ async fn side_answers_are_stored_redacted() {
 async fn common_questions_survive_native_closures_without_becoming_answers() {
     for blocking in [false, true] {
         let mut fixture = Fixture::new().await;
-        let chat = question_chat(&fixture).await;
+        let chat = fixture.chat_id.clone();
         let question = "a".repeat(64);
         fixture.event(question_event(&question, blocking)).await;
         assert_eq!(
@@ -1233,15 +1761,14 @@ async fn common_questions_survive_native_closures_without_becoming_answers() {
 }
 
 #[tokio::test]
-async fn a_completed_outcome_retires_questions_but_input_needed_and_old_reports_do_not() {
+async fn a_completed_outcome_retires_questions_but_blocked_and_old_reports_do_not() {
     for (status, message, pending) in [
         ("completed", "current", 0),
-        ("needs_input", "current", 1),
         ("blocked", "current", 1),
         ("completed", "previous", 1),
     ] {
         let mut fixture = Fixture::new().await;
-        let chat = question_chat(&fixture).await;
+        let chat = fixture.chat_id.clone();
         fixture
             .service
             .store
@@ -1273,7 +1800,7 @@ async fn a_completed_outcome_retires_questions_but_input_needed_and_old_reports_
 #[tokio::test]
 async fn releasing_a_session_preserves_common_questions_and_answers_in_delivery() {
     let mut fixture = Fixture::new().await;
-    let chat = question_chat(&fixture).await;
+    let chat = fixture.chat_id.clone();
     let pending = "a".repeat(64);
     let answering = "b".repeat(64);
     fixture
@@ -1560,9 +2087,6 @@ async fn terminal_styling_and_utf8_survive_long_diagnostic_fragments() {
     }
 }
 
-#[cfg(test)]
-use crate::mission_fixture::MissionFixture;
-
 #[tokio::test]
 async fn context_usage_survives_log_budget_and_keeps_the_latest_snapshot_on_the_run() {
     let mut fixture = Fixture::new().await;
@@ -1609,6 +2133,394 @@ async fn context_usage_survives_log_budget_and_keeps_the_latest_snapshot_on_the_
 }
 
 #[tokio::test]
+async fn antigravity_recovery_honors_the_provider_delay() {
+    let mut f = Fixture::new().await;
+    let service = &f.service;
+    for (code, allowed) in [
+        ("antigravity_request_refused", false),
+        ("antigravity_model_capacity", true),
+    ] {
+        f.checkpoint
+            .update(|saved| {
+                saved.provider_failed = None;
+                saved.last_error = None;
+            })
+            .await
+            .unwrap();
+        let at = crate::config::now();
+        let event = Output::new(
+            false,
+            json!({
+                "type": "turn.failed",
+                "error": {
+                    "code": code,
+                    "message": "Provider temporarily unavailable",
+                    "retryable": true,
+                    "automaticRecovery": true,
+                    "retryAfterMs": 42_000,
+                },
+            })
+            .to_string(),
+        );
+        assert!(
+            !record(
+                service,
+                &event,
+                &f.checkpoint,
+                Attempt {
+                    antigravity_adapter: true,
+                    ..Attempt::default()
+                },
+                &[],
+                &mut f.log_total,
+                &mut f.activity,
+            )
+            .await
+            .unwrap()
+        );
+        let durable = RunCheckpoint::load(&service.store, &f.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            durable.retry_cause.as_ref().is_some_and(Option::is_some),
+            allowed
+        );
+        if let Some(cause) = durable.retry_cause.clone().flatten() {
+            let id = f.id.clone();
+            service
+                .store
+                .transaction(move |db| {
+                    let run = db.run_state(&id)?.unwrap();
+                    let mut durable = durable;
+                    assert!(super::super::retry::schedule_in(
+                        db,
+                        &id,
+                        &mut durable,
+                        &run,
+                        cause,
+                    )?);
+                    assert!(
+                        db.run_state(&id)?
+                            .unwrap()
+                            .retry
+                            .unwrap()
+                            .next_attempt_at
+                            .unwrap()
+                            >= at + 42_000
+                    );
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn managed_quota_frame_can_publish_while_account_refresh_holds_its_lock() {
+    use crate::accounts::usage::Usage;
+
+    let mut f = Fixture::new().await;
+    let s = &f.service;
+    let account_id =
+        crate::accounts::broker::tests::add_account(s, Provider::Antigravity, "Quota").await;
+    let mut account = s.accounts.account(s, &account_id).await.unwrap();
+    account.usage = Some(Usage::from_value(&json!({
+        "allowed": true, "windows": [{ "id": "primary", "usedPercent": 99 }],
+    })));
+    s.store.save_coding_account(&account).await.unwrap();
+    let lease = crate::accounts::Lease {
+        account_id: account_id.clone(),
+        provider: Provider::Antigravity,
+        run_id: f.id.clone(),
+        model: "fixture-model".into(),
+        home: s.config.home.join("quota-fixture"),
+    };
+    s.store
+        .transaction(move |db| {
+            db.reserve_account_lease(&lease)?;
+            db.change_run(
+                &lease.run_id,
+                crate::runs::RunChanges {
+                    status: Some(crate::run_status::RunStatus::Running),
+                    // The quota frame was still in transit when Stop was accepted.
+                    cancel_requested_at: Some(Some(crate::config::now())),
+                    ..Default::default()
+                },
+            )
+        })
+        .await
+        .unwrap();
+
+    let _refresh = s.accounts.lock(&account_id).await;
+    let mut stale = s.accounts.account(s, &account_id).await.unwrap();
+    let frame = json!({
+        "type": "turn.failed",
+        "error": {
+            "code": "antigravity_request_refused",
+            "message": "Antigravity refused the request (429). Send a new message to continue.",
+            "accountQuotaExhausted": true,
+            "automaticRecovery": false,
+            "requiresFreshInput": true,
+            "refusalId": "841aa0bc-0c03-4d5a-9ca0-75d3372c4931",
+        }
+    });
+    let event = Output::new(false, frame.to_string());
+    let exhausted = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        record(
+            s,
+            &event,
+            &f.checkpoint,
+            Attempt {
+                antigravity_adapter: true,
+                ..Attempt::default()
+            },
+            &[],
+            &mut f.log_total,
+            &mut f.activity,
+        ),
+    )
+    .await
+    .expect("the quota frame waited for the account lock")
+    .unwrap();
+    assert!(
+        !exhausted,
+        "quota must not cause account rotation after a steer"
+    );
+    assert!(f.checkpoint.snapshot().await.provider_failed());
+    assert_eq!(s.store.run(&f.id).await.unwrap()["resumeAvailable"], false);
+    stale.usage = Some(Usage::from_value(&json!({
+        "allowed": true, "windows": [{ "id": "primary", "usedPercent": 100 }],
+    })));
+    s.store.save_coding_account(&stale).await.unwrap();
+    let account = s.accounts.account(s, &account_id).await.unwrap();
+    assert_eq!(account.usage().remaining("fixture-model"), Some(0.));
+    let exhaustion = account.exhausted.unwrap();
+    assert_eq!(exhaustion.model, "fixture-model");
+    assert_eq!(
+        exhaustion.usage.unwrap().remaining("fixture-model"),
+        Some(1.)
+    );
+    // Reprocessing the same terminal frame must not extend the cooldown.
+    f.checkpoint
+        .update(|saved| {
+            saved.provider_failed = None;
+            saved.last_error = None;
+        })
+        .await
+        .unwrap();
+    record(
+        s,
+        &event,
+        &f.checkpoint,
+        Attempt {
+            antigravity_adapter: true,
+            ..Attempt::default()
+        },
+        &[],
+        &mut f.log_total,
+        &mut f.activity,
+    )
+    .await
+    .unwrap();
+    let account = s.accounts.account(s, &account_id).await.unwrap();
+    assert_eq!(account.exhausted.unwrap().at, exhaustion.at);
+    let mut next = s.accounts.lease(s, &f.id).await.unwrap().unwrap();
+    next.run_id = crate::config::id();
+    let admission = s
+        .store
+        .transaction(move |db| db.reserve_account_lease(&next))
+        .await
+        .unwrap_err();
+    assert!(admission.is_conflict());
+}
+
+#[tokio::test]
+async fn a_paid_antigravity_outcome_requires_evidence_from_the_active_turn() {
+    for (event, still_unresolved, can_resume) in [
+        (
+            json!({ "type": "thread.started", "thread_id": "saved-session" }),
+            true,
+            false,
+        ),
+        (
+            json!({ "type": "turn.failed", "error": { "message": "Connection was lost." }}),
+            true,
+            false,
+        ),
+        (
+            json!({ "type": "turn.failed", "error": {
+                "code": "antigravity_model_capacity",
+                "message": "The Antigravity model is temporarily unavailable.",
+                "providerOutcomeConfirmed": true,
+            }}),
+            false,
+            true,
+        ),
+        (
+            json!({ "type": "turn.failed", "error": {
+                "code": crate::antigravity::CLI_UNAVAILABLE_CODE,
+                "message": crate::antigravity::CLI_UNAVAILABLE,
+            }}),
+            false,
+            true,
+        ),
+        (
+            json!({ "type": "turn.failed", "error": {
+                "code": crate::antigravity::PREFLIGHT_FAILED_CODE,
+                "message": "Unable to start the Antigravity CLI.",
+            }}),
+            false,
+            true,
+        ),
+        (json!({ "type": "turn.completed" }), false, false),
+    ] {
+        let mut f = Fixture::new().await;
+        f.service
+            .store
+            .change_run(
+                &f.id,
+                crate::runs::RunChanges {
+                    session_id: Some(Some("saved-session".into())),
+                    resume_available: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        f.checkpoint
+            .update(|saved| {
+                saved.launched_turn = Some("paid-turn".into());
+                saved.antigravity_paid_turn = Some("paid-turn".into());
+            })
+            .await
+            .unwrap();
+        record(
+            &f.service,
+            &Output::new(false, event.to_string()),
+            &f.checkpoint,
+            Attempt {
+                antigravity_adapter: true,
+                ..Attempt::default()
+            },
+            &[],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+        let saved = f.checkpoint.snapshot().await;
+        assert_eq!(
+            saved.antigravity_replay_refused(Some("paid-turn")),
+            still_unresolved
+        );
+        assert!(!saved.antigravity_replay_refused(Some("another-turn")));
+        let run = f.service.store.run(&f.id).await.unwrap();
+        assert_eq!(run["sessionId"], "saved-session");
+        assert_eq!(run["resumeAvailable"], can_resume);
+    }
+}
+
+#[tokio::test]
+async fn a_missing_antigravity_session_is_cleared_before_fresh_input() {
+    let mut f = Fixture::new().await;
+    f.service
+        .store
+        .change_run(
+            &f.id,
+            crate::runs::RunChanges {
+                session_id: Some(Some("old-session".into())),
+                resume_available: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.checkpoint
+        .update(|saved| {
+            saved.launched_turn = Some("old-input".into());
+            saved.antigravity_paid_turn = Some("old-input".into());
+        })
+        .await
+        .unwrap();
+    record(
+        &f.service,
+        &Output::new(
+            false,
+            json!({
+                "type": "turn.failed",
+                "error": {
+                    "code": crate::antigravity::SESSION_UNAVAILABLE_CODE,
+                    "message": "The saved Antigravity conversation is unavailable.",
+                },
+            })
+            .to_string(),
+        ),
+        &f.checkpoint,
+        Attempt {
+            previously_launched: true,
+            antigravity_adapter: true,
+        },
+        &[],
+        &mut f.log_total,
+        &mut f.activity,
+    )
+    .await
+    .unwrap();
+    let run = f.service.store.run(&f.id).await.unwrap();
+    let saved = f.checkpoint.snapshot().await;
+    assert!(run["sessionId"].is_null());
+    assert_eq!(run["resumeAvailable"], false);
+    assert!(saved.antigravity_paid_turn.is_none());
+    assert!(saved.antigravity_replay_refused(Some("old-input")));
+}
+
+#[tokio::test]
+async fn interrupted_antigravity_retry_durably_requires_a_new_message() {
+    let mut f = Fixture::new().await;
+    f.checkpoint
+        .update(|saved| {
+            saved.launched_turn = Some("old-message".into());
+        })
+        .await
+        .unwrap();
+    let failure = Output::new(false, json!({
+        "type": "turn.failed",
+        "error": {
+            "code": "antigravity_retry_unconfirmed",
+            "message": "Antigravity was interrupted during an automatic retry. Send a new message to continue.",
+            "requiresFreshInput": true,
+        },
+    }).to_string());
+    record(
+        &f.service,
+        &failure,
+        &f.checkpoint,
+        Attempt {
+            antigravity_adapter: true,
+            ..Attempt::default()
+        },
+        &[],
+        &mut f.log_total,
+        &mut f.activity,
+    )
+    .await
+    .unwrap();
+    let saved = RunCheckpoint::load(&f.service.store, &f.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.antigravity_replay_refused(Some("old-message")));
+    assert!(!saved.antigravity_replay_refused(Some("new-message")));
+    assert_eq!(
+        f.service.store.run(&f.id).await.unwrap()["resumeAvailable"],
+        false
+    );
+}
+
+#[tokio::test]
 async fn failed_event_publication_rolls_back_the_checkpoint_and_does_not_notify() {
     let mut fixture = Fixture::new().await;
     let before = fixture.service.store.revision();
@@ -1624,7 +2536,7 @@ async fn failed_event_publication_rolls_back_the_checkpoint_and_does_not_notify(
         &fixture.service,
         &output,
         &fixture.checkpoint,
-        false,
+        Attempt::default(),
         &[],
         &mut fixture.log_total,
         &mut fixture.activity,
@@ -1702,7 +2614,7 @@ async fn display_redaction_cannot_change_engine_lifecycle_or_session_identity() 
             &fixture.service,
             &output,
             &fixture.checkpoint,
-            false,
+            Attempt::default(),
             &["completed".into(), "text".into(), "session".into()],
             &mut fixture.log_total,
             &mut fixture.activity,
@@ -1746,7 +2658,9 @@ async fn durable_progress_is_atomic_bound_and_survives_restart_without_a_fresh_c
     fixture
         .service
         .store
-        .update_run_boundary(&fixture.id, json!({"missionTurnId":"progress-turn"}))
+        .update_run_boundary(&fixture.id, json!({
+            "chatExecution": { "messageId": "progress-turn", "text": "Review work", "attachments": [] }
+        }))
         .await
         .unwrap();
     fixture
@@ -1779,7 +2693,7 @@ async fn durable_progress_is_atomic_bound_and_survives_restart_without_a_fresh_c
         &fixture.service,
         &Output::new(false, json!({"type":"turn.started"}).to_string()),
         &fixture.checkpoint,
-        false,
+        Attempt::default(),
         &[],
         &mut fixture.log_total,
         &mut fixture.activity,
@@ -1827,7 +2741,7 @@ async fn durable_progress_is_atomic_bound_and_survives_restart_without_a_fresh_c
         &fixture.service,
         &Output::new(false, item.to_string()),
         &fixture.checkpoint,
-        false,
+        Attempt::default(),
         &["stable-private".into()],
         &mut fixture.log_total,
         &mut fixture.activity,
@@ -1852,7 +2766,7 @@ async fn durable_progress_is_atomic_bound_and_survives_restart_without_a_fresh_c
         .update(|saved| saved.completed = Some(false))
         .await
         .unwrap();
-    record(&fixture.service, &Output::new(false, json!({"type":"item.updated","item":{"id":"late","type":"agent_message","text":"late snapshot"}}).to_string()), &restarted, false, &[], &mut fixture.log_total, &mut fixture.activity).await.unwrap();
+    record(&fixture.service, &Output::new(false, json!({"type":"item.updated","item":{"id":"late","type":"agent_message","text":"late snapshot"}}).to_string()), &restarted, Attempt::default(), &[], &mut fixture.log_total, &mut fixture.activity).await.unwrap();
     restarted.persist().await.unwrap();
     record(
         &fixture.service,
@@ -1862,7 +2776,7 @@ async fn durable_progress_is_atomic_bound_and_survives_restart_without_a_fresh_c
                 .to_string(),
         ),
         &restarted,
-        false,
+        Attempt::default(),
         &[],
         &mut fixture.log_total,
         &mut fixture.activity,
@@ -1878,7 +2792,7 @@ async fn durable_progress_is_atomic_bound_and_survives_restart_without_a_fresh_c
             .finalized_at
             .is_none()
     );
-    record(&fixture.service, &Output::new(false, json!({"type":"runner.finalized","attemptId":"progress-attempt","physicalFinalized":true}).to_string()), &restarted, false, &[], &mut fixture.log_total, &mut fixture.activity).await.unwrap();
+    record(&fixture.service, &Output::new(false, json!({"type":"runner.finalized","attemptId":"progress-attempt","physicalFinalized":true}).to_string()), &restarted, Attempt::default(), &[], &mut fixture.log_total, &mut fixture.activity).await.unwrap();
     let mut saved = RunCheckpoint::load(&fixture.service.store, &fixture.id)
         .await
         .unwrap()
@@ -1895,7 +2809,7 @@ async fn durable_progress_is_atomic_bound_and_survives_restart_without_a_fresh_c
         &fixture.service,
         &Output::new(false, json!({"type":"turn.started"}).to_string()),
         &restarted,
-        false,
+        Attempt::default(),
         &[],
         &mut fixture.log_total,
         &mut fixture.activity,

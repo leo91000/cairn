@@ -7,6 +7,7 @@ import {
 } from './api'
 import {
   accountSettingsUrl,
+  beaconOrigin,
   centralAccount,
   installationSubdomains,
   installationUrl,
@@ -17,27 +18,43 @@ export function workspaceRouter(base = '/') {
     history: createWebHistory(base),
     routes: [
       { path: '/', component: () => import('./views/Fil.vue') },
-      { path: '/fil/runs/:id', component: () => import('./views/Fil.vue') },
+      {
+        path: '/tasks',
+        redirect: to => ({
+          path: '/rules',
+          query: typeof to.query.task === 'string' ? { mission: to.query.task } : {},
+          hash: to.hash,
+        }),
+      },
+      {
+        path: '/fil/runs/:id',
+        redirect: to => ({
+          name: 'run-detail',
+          params: to.params,
+          query: to.query,
+          hash: to.hash,
+        }),
+      },
       { path: '/atelier', component: () => import('./views/Atelier.vue') },
       { path: '/chats/:id?', component: () => import('./views/Chats.vue') },
       { path: '/plugins', component: () => import('./views/Plugins.vue') },
-      { path: '/plugins/oauth/callback', component: () => import('./views/PluginOAuthCallback.vue') },
+      { path: '/plugins/oauth/callback', component: () => import('./views/PluginOAuthCallback.vue'), props: { embedded: true } },
       { path: '/plugins/:id', component: () => import('./views/PluginGeneric.vue') },
       { path: '/mcps', component: () => import('./views/Mcps.vue') },
       { path: '/mcps/callback', component: () => import('./views/McpCallback.vue') },
-      { path: '/tasks', component: () => import('./views/Tasks.vue') },
+      { path: '/mcps/:id', component: () => import('./views/McpPage.vue') },
       { path: '/rules', component: () => import('./views/Rules.vue') },
       { path: '/rules/new', component: () => import('./views/RuleEditor.vue') },
       { path: '/rules/:id/edit', component: () => import('./views/RuleEditor.vue') },
       { path: '/runs', component: () => import('./views/Runs.vue') },
-      { path: '/runs/:id', component: () => import('./views/RunDetail.vue') },
+      { path: '/runs/:id', name: 'run-detail', component: () => import('./views/RunDetail.vue') },
       {
         path: '/agents',
         component: () => import('./views/Resources.vue'),
         props: { kind: 'agents' },
       },
       { path: '/agents/:id', component: () => import('./views/AgentPage.vue') },
-      { path: '/agents/:id/configuration/:provider(codex|claude|opencode)', component: () => import('./views/CodingAgentConfiguration.vue') },
+      { path: '/agents/:id/configuration/:provider(codex|claude|opencode|antigravity)', meta: { configurationActions: true }, component: () => import('./views/CodingAgentConfiguration.vue') },
       {
         path: '/projects',
         component: () => import('./views/Resources.vue'),
@@ -50,8 +67,21 @@ export function workspaceRouter(base = '/') {
       },
       { path: '/nodes', component: () => import('./views/Nodes.vue') },
       { path: '/settings/:section(account|installation|sensitive)?', component: () => import('./views/Settings.vue') },
-      { path: '/settings/coding-agents/:provider(codex|claude|opencode)', component: () => import('./views/CodingAgentConfiguration.vue') },
-      { path: '/authorize', component: () => import('./views/Authorize.vue') },
+      { path: '/settings/coding-agents/:provider(codex|claude|opencode|antigravity)', meta: { configurationActions: true }, component: () => import('./views/CodingAgentConfiguration.vue') },
+      // Consent belongs to the account, not an installation: Beacon's page shows the signed-in
+      // account and the installation it last used.
+      {
+        path: '/authorize',
+        component: { render: () => null },
+        beforeEnter: (to) => {
+          const target = new URL(to.fullPath, beaconOrigin)
+          // Beacon's own page renders consent itself; only leave an installation's copy.
+          if (target.origin === window.location.origin && target.pathname === window.location.pathname)
+            return true
+          redirect(target.href)
+          return false
+        },
+      },
       { path: '/:pathMatch(.*)*', redirect: '/' },
     ],
   })

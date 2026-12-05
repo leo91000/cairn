@@ -86,8 +86,6 @@ macro_rules! wire_fields {
     };
 }
 
-pub(crate) mod projections;
-
 // SQLite computes generated columns on every row update, including VIRTUAL ones.
 // Keep wire construction on the read side so scalar updates do not parse and
 // reconstruct the frozen snapshot.
@@ -133,7 +131,7 @@ pub(crate) const SCHEMA: &str = concat!(
   account_id TEXT,
   account_name TEXT,
   account_wait_reason TEXT,
-  account_required TEXT CHECK(account_required IN ('codex','claude','opencode')),
+  account_required TEXT CHECK(account_required IN ('codex','claude','opencode','antigravity')),
   capacity_wait_until INTEGER CHECK(capacity_wait_until BETWEEN 0 AND 9007199254740991),
   retry_attempt INTEGER CHECK(retry_attempt BETWEEN 1 AND 5),
   retry_limit INTEGER CHECK(retry_limit=5),
@@ -178,8 +176,6 @@ CREATE UNIQUE INDEX runs_active_task ON runs(task_id) WHERE status IN ('queued',
     projection_schema!()
 );
 
-pub(crate) const REBUILD_PROJECTIONS: &str = concat!("DROP VIEW run_views;", projection_schema!());
-
 const STATE_COLUMNS: &str = "id,task_id,project_id,status,trigger,created_at,started_at,finished_at,summary,error,session_id,workspace,workspace_cleaned_at,recovery_pending,resume_available,resume_count,cancel_requested_at,account_id,account_name,account_wait_reason,account_required,capacity_wait_until,retry_attempt,retry_limit,retry_next_at,retry_started_at,retry_deadline_at,retry_cause,requested_by";
 
 pub(crate) struct RunRecord {
@@ -188,6 +184,7 @@ pub(crate) struct RunRecord {
     pub boundary: Value,
     pub wakeup: Option<cairn_contracts::ChatWakeup>,
     pub placement: Box<crate::nodes::run_placement::RunPlacement>,
+    pub(crate) native_cleanup_pending: bool,
 }
 
 impl RunRecord {
@@ -208,6 +205,7 @@ impl RunRecord {
             .transpose()?
             .unwrap_or(Value::Null);
         value["wakeup"] = serde_json::to_value(self.wakeup)?;
+        value["nativeCleanupPending"] = self.native_cleanup_pending.into();
         Ok(value)
     }
 }
@@ -282,6 +280,7 @@ fn record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     let boundary: String = row.get(30)?;
     Ok(RunRecord {
         wakeup: None,
+        native_cleanup_pending: false,
         state: state_row(row)?,
         placement: Box::new(crate::nodes::run_placement::row(row, 31)?),
         snapshot: row.get(29)?,
@@ -319,6 +318,31 @@ impl Db<'_> {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn completed_recovery_ids(&self) -> Result<Vec<String>> {
+        Ok(self
+            .0
+            .prepare_cached(
+                "SELECT id FROM runs WHERE status='succeeded' AND recovery_pending=1
+                 AND NOT EXISTS (SELECT 1 FROM run_checkpoints WHERE run_id=runs.id
+                   AND json_type(state,'$.pendingNativeCleanup')='object')
+                 ORDER BY created_at",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn native_cleanup_recovery_ids(&self) -> Result<Vec<String>> {
+        Ok(self.0.prepare_cached(
+            "SELECT runs.id FROM runs JOIN run_checkpoints ON run_checkpoints.run_id=runs.id
+             WHERE (status='succeeded' AND recovery_pending=1
+                      AND json_type(run_checkpoints.state,'$.pendingNativeCleanup')='object')
+                OR (json_extract(run_checkpoints.state,'$.pendingNativeCleanup.state')='awaitingRetirement'
+                      AND ((status='queued' AND recovery_pending=1 AND cancel_requested_at IS NULL)
+                           OR status IN ('failed','cancelled','interrupted')))
+             ORDER BY created_at",
+        )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn run_record(&self, id: &str) -> Result<Option<RunRecord>> {
         if self.0.is_autocommit() {
             let tx = rusqlite::Transaction::new_unchecked(
@@ -339,6 +363,8 @@ impl Db<'_> {
             .optional()?;
         if let Some(record) = &mut record {
             record.wakeup = self.wakeup(false, id)?;
+            record.native_cleanup_pending =
+                crate::worker::control::native_cleanup_pending_in(self, &record.state)?;
         }
         Ok(record)
     }
@@ -347,7 +373,7 @@ impl Db<'_> {
     /// skill sources or other execution inputs in the snapshot. The turn's plan
     /// boundary stays, so plan decisions read the same values as the full run.
     pub(crate) fn conversation_run(&self, id: &str) -> Result<Option<Value>> {
-        Ok(self.json_rows(
+        let mut run = self.json_rows(
             "SELECT json_object(
                 'id',id, 'status',status, 'finishedAt',finished_at,
                 'sessionId',session_id, 'workspaceCleanedAt',workspace_cleaned_at,
@@ -355,6 +381,7 @@ impl Db<'_> {
                 'accountWaitReason',account_wait_reason, 'accountRequired',account_required,
                 'snapshot',json_object('agent',json_object('provider',provider)),
                 'contextUsage',json(boundary -> '$.contextUsage'),
+                'outcome',json(boundary -> '$.outcome'),
                 'environmentExpirationCause',json(boundary -> '$.environmentExpirationCause'),
                 'suspendedByExclusive',json(placement_suspended_by_exclusive),
                 'restoredAt',json(boundary -> '$.restoredAt'),
@@ -369,7 +396,19 @@ impl Db<'_> {
                 )
              ) FROM runs WHERE id=?",
             [id],
-        )?.pop())
+        )?.pop();
+        if let Some(view) = &mut run {
+            let pending = if view["status"] == RunStatus::Succeeded
+                && view["recoveryPending"] == true
+                && let Some(state) = self.run_state(id)?
+            {
+                crate::worker::control::native_cleanup_pending_in(self, &state)?
+            } else {
+                false
+            };
+            view["nativeCleanupPending"] = pending.into();
+        }
+        Ok(run)
     }
 
     /// Structural authority checks need only this edge, not the frozen prompt,
@@ -389,10 +428,6 @@ impl Db<'_> {
 
     pub(crate) fn queued_run_records(&self) -> Result<Vec<RunRecord>> {
         self.run_records(RunStatus::Queued)
-    }
-
-    pub(crate) fn waiting_run_records(&self) -> Result<Vec<RunRecord>> {
-        self.run_records(RunStatus::Waiting)
     }
 
     fn run_records(&self, status: RunStatus) -> Result<Vec<RunRecord>> {
@@ -466,7 +501,7 @@ impl Db<'_> {
             state.account_id,
             state.account_name,
             state.account_wait_reason,
-            state.account_required.as_ref().map(|p| match p { AgentProvider::Codex => "codex", AgentProvider::Claude => "claude", AgentProvider::Opencode => "opencode" }),
+            state.account_required.as_ref().map(|p| match p { AgentProvider::Codex => "codex", AgentProvider::Claude => "claude", AgentProvider::Opencode => "opencode", AgentProvider::Antigravity => "antigravity" }),
             state.capacity_wait_until,
             state.retry.as_ref().map(|r| i64::try_from(r.attempt)).transpose().map_err(|_| Error::bad("Invalid retry attempt"))?,
             state.retry.as_ref().map(|r| i64::try_from(r.limit)).transpose().map_err(|_| Error::bad("Invalid retry limit"))?,
@@ -505,7 +540,6 @@ impl Db<'_> {
         let result = (|| {
             let previous_state = required(self.run_state(id)?, "Run not found")?;
             let mut state = previous_state.clone();
-            let wakeup = change.wakeup.clone();
             let mut change = change;
             let placement_change = change.placement.take();
             let (snapshot, boundary) = change.apply(&mut state);
@@ -524,11 +558,15 @@ impl Db<'_> {
             if state != previous_state {
                 self.write_run_state(&state)?;
             }
-            if let Some(wakeup) = wakeup {
-                self.save_wakeup(false, id, wakeup.as_ref())?;
-            }
             if let Some(boundary) = boundary {
                 self.write_run_boundary(id, &boundary)?;
+            }
+            if state.status != previous_state.status
+                || state.finished_at != previous_state.finished_at
+                || state.recovery_pending != previous_state.recovery_pending
+                || state.retry != previous_state.retry
+            {
+                self.record_migrated_settlement(&state)?;
             }
             Ok(state)
         })();
@@ -544,6 +582,64 @@ impl Db<'_> {
                 Err(error)
             }
         }
+    }
+
+    /// Freezes the old mission occurrence while its live conversation continues to use the run.
+    pub(crate) fn record_migrated_settlement(&self, state: &RunState) -> Result<()> {
+        let Some(finished_at) = state.finished_at.filter(|_| {
+            !state.status.is_active()
+                && !state.recovery_pending
+                && state.trigger == "chat"
+                && state
+                    .retry
+                    .as_ref()
+                    .is_none_or(|retry| retry.next_attempt_at.is_none())
+        }) else {
+            return Ok(());
+        };
+        // A definitive failure ends the original occurrence and its wait. Keep
+        // a wait still owned by an environment retirement until that settles.
+        if matches!(state.status, RunStatus::Failed | RunStatus::Interrupted)
+            && !crate::environment_expiration::pending(self, &state.id)?
+        {
+            crate::chats::continuation::cancel_failed_migrated_wait(self, state)?;
+        }
+        self.0
+            .prepare_cached(
+                "UPDATE hook_rule_conversations
+             SET origin=json_set(origin,'$.legacyRun.status',?3,'$.legacyRun.finishedAt',?4,
+                 '$.legacyRun.summary',?5,'$.legacyRun.error',?6,
+                 '$.legacyRun.outcome',json((SELECT json_extract(boundary,'$.outcome') FROM runs
+                     WHERE id=?2 AND json_type(boundary,'$.outcome')='object')))
+             WHERE chat_id=?1 AND run_id=?2 AND json_type(origin,'$.legacyRun')='object'
+             AND json_extract(origin,'$.legacyRun.status') IS NULL
+             AND NOT EXISTS (SELECT 1 FROM durable_wakeups w JOIN conversations c ON c.id=w.chat_id
+                 WHERE w.chat_id=?1 AND c.run_id=?2)
+             AND NOT EXISTS (SELECT 1 FROM records WHERE id=?2 AND kind='environment-expirations'
+                 AND json_extract(data,'$.continueTurn')=1
+                 AND coalesce(json_extract(data,'$.cancelled'),0)=0)",
+            )?
+            .execute(params![
+                state.task_id,
+                state.id,
+                state.status.as_str(),
+                finished_at,
+                state.summary,
+                state.error
+            ])?;
+        Ok(())
+    }
+
+    /// Automatic continuation still belongs to the original v38 occurrence.
+    pub(crate) fn unsettled_migrated_occurrence(&self, chat: &str, run: &str) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hook_rule_conversations h JOIN conversations c ON c.id=h.chat_id
+             WHERE h.chat_id=?1 AND h.run_id=?2 AND c.run_id=h.run_id
+             AND json_type(h.origin,'$.legacyRun')='object'
+             AND json_extract(h.origin,'$.legacyRun.status') IS NULL)",
+            params![chat, run],
+            |row| row.get(0),
+        )?)
     }
 
     fn write_run_state(&self, state: &RunState) -> Result<()> {
@@ -567,7 +663,7 @@ impl Db<'_> {
             state.account_id,
             state.account_name,
             state.account_wait_reason,
-            state.account_required.as_ref().map(|p| match p { AgentProvider::Codex => "codex", AgentProvider::Claude => "claude", AgentProvider::Opencode => "opencode" }),
+            state.account_required.as_ref().map(|p| match p { AgentProvider::Codex => "codex", AgentProvider::Claude => "claude", AgentProvider::Opencode => "opencode", AgentProvider::Antigravity => "antigravity" }),
             state.capacity_wait_until,
             state.retry.as_ref().map(|r| i64::try_from(r.attempt)).transpose().map_err(|_| Error::bad("Invalid retry attempt"))?,
             state.retry.as_ref().map(|r| i64::try_from(r.limit)).transpose().map_err(|_| Error::bad("Invalid retry limit"))?,

@@ -1,14 +1,222 @@
 //! One logical disk pool includes retained conversations, archives and transfer
 //! staging. Controller and connector mutations share the same process-safe lock.
-use crate::error::{Error, Result};
-use std::{path::Path, time::Duration};
+use crate::{
+    error::{Error, Result},
+    nodes::disk_capacity::StagingCommitment,
+};
+use std::{
+    collections::HashMap,
+    io::Write,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 
 pub(crate) const MIB: u64 = 1_048_576;
+pub(crate) const SEED_TEMP_PREFIX: &str = ".cairn-seed-";
 
-const METADATA_RESERVE: u64 = MIB;
+/// Staging and retirement share the run's lock across the connector and the
+/// controller. Acquisition is nonblocking under the node-wide storage gate.
+pub(crate) async fn lock_staging(state: &Path, run: &str) -> Result<crate::file_lock::Guard> {
+    let path = staging_lock_path(state, run).await?;
+    crate::file_lock::exclusive(&path, "Native workspace staging is busy.")
+}
+
+/// Connector writers wait before acquiring the node-wide storage gate.
+pub(crate) async fn lock_staging_after_release(
+    state: &Path,
+    run: &str,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<crate::file_lock::Guard> {
+    let path = staging_lock_path(state, run).await?;
+    crate::file_lock::exclusive_after_release(
+        &path,
+        "Native staging ownership did not finish before its deadline.",
+        stop,
+        Duration::from_secs(300),
+    )
+    .await
+}
+
+async fn staging_lock_path(state: &Path, run: &str) -> Result<PathBuf> {
+    crate::validation::uuid(run)?;
+    let locks = state.join("native-staging-locks");
+    crate::skills::private_dir(&locks).await?;
+    Ok(locks.join(run))
+}
+
+pub(crate) const METADATA_RESERVE: u64 = MIB;
 
 pub(crate) fn available(limit: u64, used: u64) -> u64 {
     limit.saturating_sub(used).saturating_sub(METADATA_RESERVE)
+}
+
+pub(super) fn data_pool_headroom(
+    state: &Path,
+    fallback: &crate::storage::policy::Policy,
+    own_reservation: Option<&Path>,
+) -> Result<u64> {
+    physical_headroom(
+        state,
+        &super::workspace::data_root(state),
+        fallback,
+        own_reservation,
+    )
+}
+
+pub(super) fn physical_headroom(
+    state: &Path,
+    filesystem: &Path,
+    fallback: &crate::storage::policy::Policy,
+    own_reservation: Option<&Path>,
+) -> Result<u64> {
+    let peers = physical_preparations(state, filesystem, own_reservation)?;
+    physical_headroom_after_preparations(state, filesystem, fallback, peers)
+}
+
+pub(super) fn physical_headroom_after_preparations(
+    state: &Path,
+    filesystem: &Path,
+    fallback: &crate::storage::policy::Policy,
+    peers: u64,
+) -> Result<u64> {
+    Ok(physical_headroom_and_deficit(state, filesystem, fallback, peers)?.0)
+}
+
+pub(super) fn physical_headroom_and_deficit(
+    state: &Path,
+    filesystem: &Path,
+    fallback: &crate::storage::policy::Policy,
+    peers: u64,
+) -> Result<(u64, u64, u64)> {
+    let policy = match std::fs::read(state.join("storage-policy.json")) {
+        Ok(bytes) => crate::storage::policy::from_persisted(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
+        Err(error) => return Err(error.into()),
+    };
+    physical_headroom_for_policy(state, filesystem, &policy, peers)
+}
+
+pub(super) fn physical_headroom_for_policy(
+    state: &Path,
+    filesystem: &Path,
+    policy: &crate::storage::policy::Policy,
+    peers: u64,
+) -> Result<(u64, u64, u64)> {
+    policy.validate().map_err(Error::bad)?;
+    let (total, free) = crate::storage::policy::physical_space(filesystem)?;
+    let reserve = physical_reserve(state, filesystem, policy, total);
+    let committed = reserve
+        .saturating_add(crate::storage::cache::pending_write_bytes())
+        .saturating_add(peers);
+    Ok((
+        free.saturating_sub(committed),
+        committed.saturating_sub(free),
+        reserve,
+    ))
+}
+
+const ACTIVE_ALLOWANCES: &str = "native-active-allowances-only";
+const INDEPENDENT_WRITES: &str = "native-independent-storage.lock";
+const INDEPENDENT_GENERATION: &str = "native-independent-storage-generation";
+
+/// These writers can consume shared blocks without a manager-side allowance.
+/// The guard covers the entire write, including publication of its cache entry.
+pub(crate) async fn begin_independent_storage_write(
+    state: &Path,
+) -> Result<crate::file_lock::Guard> {
+    let path = state.join(INDEPENDENT_WRITES);
+    let guard = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match crate::file_lock::shared(&path, "Native independent storage is being observed.") {
+                Err(error) if error.is_conflict() => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                result => break result,
+            }
+        }
+    })
+    .await
+    .map_err(|_| Error::unavailable("Native independent storage observation did not finish."))??;
+    super::atomic_write(
+        &state.join(INDEPENDENT_GENERATION),
+        crate::config::id().as_bytes(),
+    )
+    .await?;
+    Ok(guard)
+}
+
+pub(super) fn independent_storage_generation(state: &Path) -> Option<String> {
+    let _guard = crate::file_lock::exclusive(
+        &state.join(INDEPENDENT_WRITES),
+        "Native independent storage is busy.",
+    )
+    .ok()?;
+    match std::fs::read_to_string(state.join(INDEPENDENT_GENERATION)) {
+        Ok(generation) => crate::validation::uuid(&generation)
+            .is_ok()
+            .then_some(generation),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
+    }
+}
+
+pub(super) async fn use_active_allowances(state: &Path) -> Result<()> {
+    let runtime = crate::nodes::component_runtime();
+    let marker = state.join(ACTIVE_ALLOWANCES);
+    if !tokio::fs::read_to_string(&marker)
+        .await
+        .is_ok_and(|saved| saved == runtime)
+    {
+        super::atomic_write(&marker, runtime.as_bytes()).await?;
+    }
+    Ok(())
+}
+
+/// Controller staging on the host still uses its configured operating reserve.
+pub(super) fn physical_reserve(
+    state: &Path,
+    filesystem: &Path,
+    policy: &crate::storage::policy::Policy,
+    total: u64,
+) -> u64 {
+    if filesystem == super::workspace::data_root(state) && active_allowances_only(state) {
+        0
+    } else {
+        policy.reserve(total)
+    }
+}
+
+pub(crate) fn active_allowances_only(state: &Path) -> bool {
+    std::fs::read_to_string(state.join(ACTIVE_ALLOWANCES))
+        .is_ok_and(|saved| saved == crate::nodes::component_runtime())
+}
+
+/// Opportunistic archives use the same storage gate as native startups.
+/// An already owned workload can write without taking that gate.
+pub(crate) fn archive_prefetch_allowed(state: &Path) -> Result<bool> {
+    if !active_allowances_only(state) {
+        return Ok(true);
+    }
+    let entries = match std::fs::read_dir(state.join("native")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let owner = entry.path().join("owner.lock");
+        if !entry.file_type()?.is_dir() || !owner.is_file() {
+            continue;
+        }
+        match crate::file_lock::exclusive(&owner, "Native workload owns its allowance.") {
+            Ok(_) => {}
+            Err(error) if error.status == 409 => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) async fn bytes_if_present(path: &Path) -> Result<u64> {
@@ -19,39 +227,130 @@ pub(crate) async fn bytes_if_present(path: &Path) -> Result<u64> {
 }
 
 pub(crate) async fn used(data: &Path, state: &Path) -> Result<u64> {
+    Ok(committed_usage_async(data, state, None).await?.total)
+}
+
+pub(super) async fn committed_usage_async(
+    data: &Path,
+    state: &Path,
+    active: Option<std::sync::Arc<super::capacity::Capacity>>,
+) -> Result<Usage> {
     let (data, state) = (data.to_owned(), state.to_owned());
-    tokio::task::spawn_blocking(move || usage_sync(&data, &state))
+    tokio::task::spawn_blocking(move || committed_usage(&data, &state, active.as_deref()))
         .await
         .map_err(Error::internal)?
 }
 
 pub(crate) async fn actual_used(data: &Path, state: &Path) -> Result<u64> {
     let (data, state) = (data.to_owned(), state.to_owned());
-    tokio::task::spawn_blocking(move || measure_usage(&data, &state, false))
+    tokio::task::spawn_blocking(move || actual_usage_sync(&data, &state))
         .await
         .map_err(Error::internal)?
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Usage {
+    pub total: u64,
+    pub dedicated_pool: Option<u64>,
+    covered_preparation_bytes: u64,
+    pub uncovered_pool_preparations: u64,
+}
+
+impl Usage {
+    pub(super) fn used_with_uncovered_preparations(self) -> u64 {
+        self.total.saturating_sub(self.covered_preparation_bytes)
+    }
+}
+
+impl From<u64> for Usage {
+    fn from(total: u64) -> Self {
+        Self {
+            total,
+            ..Self::default()
+        }
+    }
+}
+
+pub(super) fn actual_usage_parts(data: &Path, state: &Path) -> Result<Usage> {
+    measure_usage(data, state, false, None, None)
+}
+
+pub(super) fn actual_usage_sync(data: &Path, state: &Path) -> Result<u64> {
+    actual_usage_parts(data, state).map(|usage| usage.total)
 }
 
 /// Admission includes reserved incoming bytes; supervision uses only bytes
 /// already materialized, so a copy cannot be charged twice and stop a peer.
 pub(crate) fn usage_sync(data: &Path, state: &Path) -> Result<u64> {
-    measure_usage(data, state, true)
+    committed_usage(data, state, None).map(|usage| usage.total)
+}
+
+pub(super) fn committed_usage(
+    data: &Path,
+    state: &Path,
+    active: Option<&super::capacity::Capacity>,
+) -> Result<Usage> {
+    measure_usage(data, state, true, None, active)
+}
+
+pub(super) fn usage_except(data: &Path, state: &Path, preparation: &Path) -> Result<u64> {
+    measure_usage(data, state, true, Some(preparation), None).map(|usage| usage.total)
+}
+
+static USAGE_SCANS: AtomicU64 = AtomicU64::new(0);
+
+/// Full usage scans performed by this process, for bootstrap observations.
+pub(crate) fn usage_scans() -> u64 {
+    USAGE_SCANS.load(Ordering::Relaxed)
+}
+
+/// Tests share one process: count scans per controller state as well.
+#[cfg(test)]
+fn scans_by_state() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>>
+{
+    static SCANS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>>,
+    > = std::sync::OnceLock::new();
+    SCANS.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+pub(crate) fn usage_scans_of(state: &Path) -> u64 {
+    scans_by_state()
+        .lock()
+        .unwrap()
+        .get(state)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Count file-backed staging conservatively, but charge journal/cache blocks
 /// by allocated bytes. Mounted views refer to those same blocks and add no charge.
-fn measure_usage(data: &Path, state: &Path, include_reservations: bool) -> Result<u64> {
-    fn size(
+/// Base contents live on the data pool and are counted there; `native-bases`
+/// holds only their small control records.
+fn measure_usage(
+    data: &Path,
+    state: &Path,
+    include_reservations: bool,
+    except: Option<&Path>,
+    active: Option<&super::capacity::Capacity>,
+) -> Result<Usage> {
+    fn size_outside_pool(
         path: &Path,
         physical: bool,
         seen: &mut std::collections::HashSet<(u64, u64)>,
+        dedicated_device: Option<u64>,
     ) -> Result<u64> {
         use std::os::unix::fs::MetadataExt;
         match std::fs::symlink_metadata(path) {
             Ok(metadata) if metadata.is_dir() => {
-                super::workspace::measure_unique(path, physical, seen)
+                super::workspace::measure_unique(path, physical, seen, dedicated_device)
             }
-            Ok(metadata) if metadata.is_file() && seen.insert((metadata.dev(), metadata.ino())) => {
+            Ok(metadata)
+                if metadata.is_file()
+                    && Some(metadata.dev()) != dedicated_device
+                    && seen.insert((metadata.dev(), metadata.ino())) =>
+            {
                 Ok(if physical {
                     metadata.blocks().saturating_mul(512)
                 } else {
@@ -64,21 +363,76 @@ fn measure_usage(data: &Path, state: &Path, include_reservations: bool) -> Resul
         }
     }
     use std::os::unix::fs::MetadataExt;
+    USAGE_SCANS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        *scans_by_state()
+            .lock()
+            .unwrap()
+            .entry(state.to_owned())
+            .or_default() += 1;
+    }
+    let pool = work_filesystem(state)?;
+    let pool_device = std::fs::metadata(&pool)?.dev();
+    let dedicated_device = (pool_device != std::fs::metadata(state)?.dev()).then_some(pool_device);
+    let size = |path: &Path, physical, seen: &mut _| {
+        size_outside_pool(path, physical, seen, dedicated_device)
+    };
     let mut seen = std::collections::HashSet::new();
-    let mut used = size(data, false, &mut seen)?;
+    let mut used = 0u64;
+    let mut dedicated_pool = None;
+    let mut commitments = AllowanceCommitments::default();
+    if include_reservations {
+        for (path, reservation) in preparations(state)? {
+            let mut unspent_pool_staging = None;
+            let materialized = match &reservation.staging {
+                Some(staging) => {
+                    staging.validate_location(&data.join("runs"))?;
+                    unspent_pool_staging = reservation
+                        .physical
+                        .as_ref()
+                        .filter(|claim| Some(claim.device) == dedicated_device)
+                        .map(|claim| claim.remaining);
+                    if unspent_pool_staging.is_some() {
+                        // On this device the later statvfs includes written
+                        // blocks, including non-pathname allocations.
+                        0
+                    } else {
+                        size(&staging.path, false, &mut seen)?
+                    }
+                }
+                None => 0,
+            };
+            // Sample commitments before allocated bytes, with the same inode
+            // visited at most once by the off-pool inventory.
+            let outstanding = if except == Some(path.as_path()) {
+                0
+            } else {
+                unspent_pool_staging
+                    .unwrap_or_else(|| reservation.bytes.saturating_sub(materialized))
+            };
+            if active.is_some() {
+                commitments.record(&path, &reservation, outstanding, pool_device);
+            }
+            used = used
+                .saturating_add(materialized)
+                .saturating_add(outstanding);
+        }
+    }
+    used = used.saturating_add(size(data, false, &mut seen)?);
     for entry in std::fs::read_dir(state)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name == "native-data" && entry.metadata()?.dev() != std::fs::metadata(state)?.dev() {
+        if name == "native-data" && dedicated_device.is_some() {
             // The dedicated data filesystem accounts directories, deleted-open
             // inodes and all project payloads without rescanning every file.
             let filesystem = super::workspace::filesystem(&entry.path())?;
-            used = used.saturating_add(
-                filesystem
-                    .f_blocks
-                    .saturating_sub(filesystem.f_bfree)
-                    .saturating_mul(filesystem.f_frsize),
-            );
+            let pool_used = filesystem
+                .f_blocks
+                .saturating_sub(filesystem.f_bfree)
+                .saturating_mul(filesystem.f_frsize);
+            dedicated_pool = Some(pool_used);
+            used = used.saturating_add(pool_used);
         } else if name == "roots" {
             for plan in std::fs::read_dir(entry.path())? {
                 let plan = plan?;
@@ -112,34 +466,7 @@ fn measure_usage(data: &Path, state: &Path, include_reservations: bool) -> Resul
                 }
             }
         } else if name == "native-preparations" {
-            if !include_reservations {
-                continue;
-            }
-            for reservation in std::fs::read_dir(entry.path())? {
-                let reservation = reservation?;
-                if reservation
-                    .file_name()
-                    .to_str()
-                    .is_none_or(|name| crate::validation::uuid(name).is_err())
-                {
-                    continue;
-                }
-                let kind = match reservation.file_type() {
-                    Ok(kind) => kind,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                if !kind.is_file() {
-                    return Err(Error::conflict("Invalid native preparation reservation."));
-                }
-                let text = match std::fs::read_to_string(reservation.path()) {
-                    Ok(text) => text,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                let bytes = text.parse::<u64>().map_err(Error::internal)?;
-                used = used.saturating_add(bytes);
-            }
+            continue;
         } else {
             let physical = name == "native-bases"
                 || name == "native-data"
@@ -149,46 +476,550 @@ fn measure_usage(data: &Path, state: &Path, include_reservations: bool) -> Resul
             used = used.saturating_add(size(&entry.path(), physical, &mut seen)?);
         }
     }
-    Ok(used)
+    let (covered, pending_pool) = commitments.reconcile(active);
+    Ok(Usage {
+        total: used,
+        dedicated_pool,
+        covered_preparation_bytes: covered,
+        uncovered_pool_preparations: pending_pool,
+    })
+}
+
+pub(super) fn work_filesystem(state: &Path) -> Result<PathBuf> {
+    let pool = super::workspace::data_root(state);
+    if pool.try_exists()? {
+        Ok(pool)
+    } else {
+        Ok(state.to_owned())
+    }
+}
+
+/// Classify logical and physical receipt amounts in the same inventory used
+/// to charge them. A copy can complete and drop its receipt during the scan.
+#[derive(Default)]
+struct AllowanceCommitments {
+    pool: u64,
+    owned: std::collections::HashMap<String, (u64, u64)>,
+}
+
+impl AllowanceCommitments {
+    fn record(&mut self, path: &Path, record: &PreparationRecord, outstanding: u64, device: u64) {
+        let Some(claim) = record
+            .physical
+            .as_ref()
+            .filter(|claim| claim.device == device)
+        else {
+            return;
+        };
+        self.pool = self.pool.saturating_add(claim.remaining);
+        if record.staging.is_some() {
+            return;
+        }
+        let Some(attempt) = record
+            .workload_attempt
+            .as_deref()
+            .or_else(|| path.file_name().and_then(|name| name.to_str()))
+        else {
+            return;
+        };
+        let (logical, physical) = self.owned.entry(attempt.to_owned()).or_default();
+        *logical = logical.saturating_add(outstanding);
+        *physical = physical.saturating_add(claim.remaining);
+    }
+
+    fn reconcile(self, active: Option<&super::capacity::Capacity>) -> (u64, u64) {
+        let mut covered = 0u64;
+        let mut pending_pool = self.pool;
+        if let Some(active) = active {
+            for (attempt, (logical, physical)) in self.owned {
+                if let Some(grant) = active.attempts.get(&attempt) {
+                    covered = covered.saturating_add(logical.min(grant.bytes));
+                    pending_pool = pending_pool.saturating_sub(physical.min(grant.bytes));
+                }
+            }
+        }
+        (covered, pending_pool)
+    }
 }
 
 /// Incoming bytes remain charged while the copy's physical worker is alive.
-pub(super) struct Preparation {
-    path: std::path::PathBuf,
+pub(crate) struct Preparation {
+    path: PathBuf,
+    lease: PathBuf,
+    _owner: crate::file_lock::Guard,
     pub bytes: u64,
+    staging: Option<StagingReceipt>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct PreparationRecord {
+    bytes: u64,
+    physical: Option<PhysicalClaim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staging: Option<StagingReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workload_attempt: Option<String>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct StagingReceipt {
+    path: PathBuf,
+    filesystem: Vec<u8>,
+    inode: u64,
+}
+
+impl PreparationRecord {
+    /// A matching receipt covers the outstanding commitment and, only while
+    /// it identifies the staged tree, the blocks already charged as usage.
+    fn staging_coverage(&self, claim: &PhysicalClaim, stage: &StagingReceipt) -> u64 {
+        if claim.remaining < self.bytes && stage.owns_path().unwrap_or(false) {
+            self.bytes
+        } else {
+            claim.remaining
+        }
+    }
+}
+
+impl StagingReceipt {
+    fn open(&self) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.path)
+    }
+
+    fn owns(&self, file: &std::fs::File) -> Result<bool> {
+        Ok(file.metadata()?.ino() == self.inode
+            && super::quota::pool_identity(file)? == self.filesystem)
+    }
+
+    fn owns_path(&self) -> Result<bool> {
+        match self.open() {
+            Ok(file) => self.owns(&file),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn validate_location(&self, parent: &Path) -> Result<()> {
+        if self.path.parent() != Some(parent)
+            || !self
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(SEED_TEMP_PREFIX))
+        {
+            return Err(Error::conflict("Invalid native staging reservation path."));
+        }
+        Ok(())
+    }
+
+    fn remove(&self, parent: &Path) -> Result<()> {
+        self.validate_location(parent)?;
+        let file = match self.open() {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if !self.owns(&file)? || std::fs::canonicalize(parent)? != parent {
+            return Err(Error::conflict(
+                "The native staging tree no longer belongs to its reservation.",
+            ));
+        }
+        super::workspace::require_no_mounts(&self.path)?;
+        std::fs::remove_dir_all(&self.path)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct PhysicalClaim {
+    device: u64,
+    remaining: u64,
+}
+
+fn read_preparation(text: &str) -> Result<PreparationRecord> {
+    if let Ok(bytes) = text.parse::<u64>() {
+        return Ok(PreparationRecord {
+            bytes,
+            physical: None,
+            staging: None,
+            workload_attempt: None,
+        });
+    }
+    Ok(serde_json::from_str(text)?)
+}
+
+pub(super) struct PreparationProgress {
+    pub(super) path: PathBuf,
+    initial: u64,
+}
+
+impl PreparationProgress {
+    pub(super) fn credit(&self, consumed: u64) -> Result<()> {
+        let mut record = read_preparation(&std::fs::read_to_string(&self.path)?)?;
+        let Some(claim) = &mut record.physical else {
+            return Ok(());
+        };
+        let remaining = self.initial.saturating_sub(consumed);
+        if remaining >= claim.remaining {
+            return Ok(());
+        }
+        claim.remaining = remaining;
+        // Progress is only needed by concurrent writers. A crash reaps the
+        // owner's reservation, so an atomic replacement needs no flush here.
+        let mut file = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
+        file.write_all(&serde_json::to_vec(&record)?)?;
+        file.persist(&self.path).map_err(|error| error.error)?;
+        Ok(())
+    }
 }
 
 impl Preparation {
-    /// Caller serializes this publication with the native storage pool gate.
+    #[cfg(test)]
     pub async fn reserve(state: &Path, attempt: &str, bytes: u64) -> Result<Self> {
+        Self::publish(
+            state,
+            attempt,
+            PreparationRecord {
+                bytes,
+                physical: None,
+                staging: None,
+                workload_attempt: None,
+            },
+        )
+        .await
+    }
+
+    /// Caller serializes reservation publication with the storage pool gate.
+    pub(crate) async fn reserve_on(
+        state: &Path,
+        attempt: &str,
+        bytes: u64,
+        filesystem: &Path,
+    ) -> Result<Self> {
+        Self::reserve_target(state, attempt, bytes, filesystem, None, None).await
+    }
+
+    /// A work copy takes space inside an already granted project's quota.
+    pub(super) async fn reserve_work_copy(
+        state: &Path,
+        attempt: &str,
+        bytes: u64,
+        filesystem: &Path,
+    ) -> Result<Self> {
+        crate::validation::uuid(attempt)?;
+        Self::reserve_target(
+            state,
+            &crate::config::id(),
+            bytes,
+            filesystem,
+            None,
+            Some(attempt.to_owned()),
+        )
+        .await
+    }
+
+    pub(crate) async fn reserve_staging(
+        state: &Path,
+        attempt: &str,
+        bytes: u64,
+        data: &Path,
+        staging: &Path,
+        workload_attempt: Option<&str>,
+    ) -> Result<Self> {
+        if let Some(attempt) = workload_attempt {
+            crate::validation::uuid(attempt)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(staging)?;
+        let receipt = StagingReceipt {
+            path: staging.to_owned(),
+            filesystem: super::quota::pool_identity(&file)?,
+            inode: file.metadata()?.ino(),
+        };
+        receipt.validate_location(&data.join("runs"))?;
+        Self::reserve_target(
+            state,
+            attempt,
+            bytes,
+            data,
+            Some(receipt),
+            workload_attempt.map(str::to_owned),
+        )
+        .await
+    }
+
+    async fn reserve_target(
+        state: &Path,
+        attempt: &str,
+        bytes: u64,
+        filesystem: &Path,
+        staging: Option<StagingReceipt>,
+        workload_attempt: Option<String>,
+    ) -> Result<Self> {
+        let device = std::fs::metadata(filesystem)?.dev();
+        Self::publish(
+            state,
+            attempt,
+            PreparationRecord {
+                bytes,
+                physical: Some(PhysicalClaim {
+                    device,
+                    remaining: bytes,
+                }),
+                staging,
+                workload_attempt,
+            },
+        )
+        .await
+    }
+
+    async fn publish(state: &Path, attempt: &str, record: PreparationRecord) -> Result<Self> {
         crate::validation::uuid(attempt)?;
         let root = state.join("native-preparations");
         crate::skills::private_dir(&root).await?;
         let path = root.join(attempt);
+        let lease = root.join(format!("{attempt}.lease"));
+        let owner = crate::file_lock::exclusive(&lease, "Native preparation is already reserved.")?;
         if path.try_exists()? {
             return Err(Error::conflict("Native preparation is already reserved."));
         }
-        super::atomic_write(&path, bytes.to_string().as_bytes()).await?;
-        Ok(Self { path, bytes })
+        super::atomic_write(&path, &serde_json::to_vec(&record)?).await?;
+        Ok(Self {
+            path,
+            lease,
+            _owner: owner,
+            bytes: record.bytes,
+            staging: record.staging,
+        })
+    }
+
+    /// Credit a cumulative, durably published portion of a multi-file copy.
+    pub(crate) fn credit_completed(&self, bytes: u64) -> Result<()> {
+        PreparationProgress {
+            path: self.path.clone(),
+            initial: self.bytes,
+        }
+        .credit(bytes)
+    }
+
+    pub(super) fn progress(&self) -> Result<PreparationProgress> {
+        let record = read_preparation(&std::fs::read_to_string(&self.path)?)?;
+        Ok(PreparationProgress {
+            path: self.path.clone(),
+            initial: record.physical.map_or(0, |claim| claim.remaining),
+        })
     }
 }
 
 impl Drop for Preparation {
     fn drop(&mut self) {
+        if let Some(staging) = &self.staging
+            && let Err(error) = staging.remove(staging.path.parent().expect("owned staging parent"))
+        {
+            tracing::error!(%error, "Native staging cleanup deferred with its reservation");
+            return;
+        }
         if let Err(error) = std::fs::remove_file(&self.path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
             tracing::error!(%error, "Native preparation reservation remains retained");
         }
+        if let Err(error) = std::fs::remove_file(&self.lease)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::error!(%error, "Native preparation reservation lease remains retained");
+        }
     }
 }
 
+pub(super) fn physical_preparations(
+    state: &Path,
+    filesystem: &Path,
+    except: Option<&Path>,
+) -> Result<u64> {
+    let device = std::fs::metadata(filesystem)?.dev();
+    sum_preparations(state, except, |record| {
+        record
+            .physical
+            .filter(|claim| claim.device == device)
+            .map_or(0, |claim| claim.remaining)
+    })
+}
+
+/// Read matching seed receipts from the same inventory used to bound control
+/// headroom. The later work-pool observation has its own receipt sample.
+pub(super) fn control_preparations(
+    state: &Path,
+    filesystem: &Path,
+) -> Result<(u64, HashMap<String, u64>)> {
+    let device = std::fs::metadata(filesystem)?.dev();
+    let mut seeds = HashMap::<String, u64>::new();
+    let total = sum_preparations(state, None, |record| {
+        let Some(claim) = record
+            .physical
+            .as_ref()
+            .filter(|claim| claim.device == device)
+        else {
+            return 0;
+        };
+        if let Some(stage) = &record.staging
+            && let Some(attempt) = &record.workload_attempt
+        {
+            let bytes = seeds.entry(attempt.clone()).or_default();
+            *bytes = bytes.saturating_add(record.staging_coverage(claim, stage));
+        }
+        claim.remaining
+    })?;
+    Ok((total, seeds))
+}
+
+#[derive(Default)]
+pub(super) struct PreparationClaims {
+    pub workloads: HashMap<String, u64>,
+    pub staging_attempts: HashMap<String, StagingCommitment>,
+    pub pool_staging_bytes: u64,
+    pub other_preparation_bytes: u64,
+}
+
+pub(super) fn preparation_claims(state: &Path, filesystem: &Path) -> Result<PreparationClaims> {
+    let device = std::fs::metadata(filesystem)?.dev();
+    let mut totals = PreparationClaims::default();
+    for (path, record) in preparations(state)? {
+        match &record.physical {
+            Some(claim) if let Some(stage) = &record.staging => {
+                let shares_pool = claim.device == device;
+                let total = if shares_pool {
+                    &mut totals.pool_staging_bytes
+                } else {
+                    &mut totals.other_preparation_bytes
+                };
+                *total = total.saturating_add(claim.remaining);
+                if let Some(attempt) = &record.workload_attempt {
+                    totals
+                        .staging_attempts
+                        .entry(attempt.clone())
+                        .or_default()
+                        .add(shares_pool, record.staging_coverage(claim, stage));
+                }
+            }
+            Some(claim) if claim.device == device => {
+                let attempt = record
+                    .workload_attempt
+                    .as_deref()
+                    .or_else(|| path.file_name().and_then(|name| name.to_str()));
+                if let Some(attempt) = attempt {
+                    let bytes = totals.workloads.entry(attempt.to_owned()).or_default();
+                    *bytes = bytes.saturating_add(claim.remaining);
+                }
+            }
+            Some(claim) => {
+                totals.other_preparation_bytes = totals
+                    .other_preparation_bytes
+                    .saturating_add(claim.remaining);
+            }
+            None => {
+                totals.other_preparation_bytes =
+                    totals.other_preparation_bytes.saturating_add(record.bytes);
+            }
+        }
+    }
+    Ok(totals)
+}
+
+/// A bounded seed may have materialized data since its last receipt update.
+/// Use only exclusive, already allocated bytes from the recorded inode.
+pub(super) fn reconciled_physical_preparations(
+    state: &Path,
+    filesystem: &Path,
+    except: Option<&Path>,
+) -> Result<u64> {
+    let device = std::fs::metadata(filesystem)?.dev();
+    let mut bytes = 0_u64;
+    for (path, record) in preparations(state)? {
+        if except == Some(path.as_path()) {
+            continue;
+        }
+        let Some(claim) = record.physical.filter(|claim| claim.device == device) else {
+            continue;
+        };
+        let remaining = if let Some(staged) = record.staging
+            && staged.owns_path()?
+        {
+            claim.remaining.min(
+                record
+                    .bytes
+                    .saturating_sub(super::workspace::credit_bytes(&staged.path)?),
+            )
+        } else {
+            claim.remaining
+        };
+        bytes = bytes.saturating_add(remaining);
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+fn preparation_bytes(state: &Path) -> Result<u64> {
+    sum_preparations(state, None, |record| record.bytes)
+}
+
+fn sum_preparations(
+    state: &Path,
+    except: Option<&Path>,
+    mut bytes_for: impl FnMut(PreparationRecord) -> u64,
+) -> Result<u64> {
+    Ok(preparations(state)?
+        .into_iter()
+        .filter(|(path, _)| except != Some(path.as_path()))
+        .fold(0u64, |bytes, (_, record)| {
+            bytes.saturating_add(bytes_for(record))
+        }))
+}
+
+fn preparations(state: &Path) -> Result<Vec<(PathBuf, PreparationRecord)>> {
+    let entries = match std::fs::read_dir(state.join("native-preparations")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| crate::validation::uuid(name).is_ok())
+        {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => {}
+            Ok(_) => return Err(Error::conflict("Invalid native preparation reservation.")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+        let path = entry.path();
+        match std::fs::read_to_string(&path) {
+            Ok(amount) => records.push((path, read_preparation(&amount)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(records)
+}
+
 pub(super) fn recover_preparations(
+    data: &Path,
     state: &Path,
     pending: &std::collections::HashMap<String, String>,
 ) -> Result<()> {
     let root = state.join("native-preparations");
-    let entries = match std::fs::read_dir(root) {
+    let entries = match std::fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -199,14 +1030,44 @@ pub(super) fn recover_preparations(
         let Some(attempt) = name.to_str() else {
             continue;
         };
+        let attempt = attempt.strip_suffix(".lease").unwrap_or(attempt);
         if crate::validation::uuid(attempt).is_err() {
             continue;
         }
         if pending.values().any(|id| id == attempt) {
             continue;
         }
-        std::fs::remove_file(entry.path())?;
+        let lease = root.join(format!("{attempt}.lease"));
+        let _owner = match crate::file_lock::exclusive(&lease, "Native preparation is active.") {
+            Ok(owner) => owner,
+            Err(error) if error.is_conflict() => continue,
+            Err(error) => return Err(error),
+        };
+        let receipt = root.join(attempt);
+        match std::fs::read_to_string(&receipt) {
+            Ok(bytes) => {
+                if let Some(staging) = read_preparation(&bytes)?.staging {
+                    let parent = data.join("runs");
+                    staging.remove(&parent)?;
+                    match std::fs::File::open(&parent) {
+                        Ok(directory) => directory.sync_all()?,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        for path in [receipt, lease] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
+    std::fs::File::open(root)?.sync_all()?;
     Ok(())
 }
 
@@ -232,9 +1093,92 @@ pub(crate) async fn recover_exports(state: &Path) -> Result<()> {
 pub(crate) struct StorageGuard {
     _storage: crate::file_lock::Guard,
     _priority: crate::file_lock::Guard,
+    _observation: Option<StorageObservation>,
 }
 
+pub(crate) struct StorageOwnership {
+    _lock: crate::file_lock::Guard,
+    _observation: Option<StorageObservation>,
+}
+
+struct StorageObservation {
+    operation: &'static str,
+    id: String,
+    acquired: Instant,
+    acquired_at_ms: i64,
+    wait_ms: u64,
+}
+
+impl StorageObservation {
+    fn new(operation: &'static str, id: &str, started: Instant) -> Option<Self> {
+        if !tracing::level_enabled!(tracing::Level::INFO) {
+            return None;
+        }
+
+        let acquired = Instant::now();
+        let safe_id = if id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            id
+        } else {
+            crate::performance::identity(id)
+        };
+        Some(Self {
+            operation,
+            id: safe_id.to_owned(),
+            acquired,
+            acquired_at_ms: crate::config::now(),
+            wait_ms: acquired.duration_since(started).as_millis() as u64,
+        })
+    }
+}
+
+impl Drop for StorageObservation {
+    fn drop(&mut self) {
+        let operation = self.operation;
+        let id = std::mem::take(&mut self.id);
+        let acquired_at_ms = self.acquired_at_ms;
+        let wait_ms = self.wait_ms;
+        let held_ms = self.acquired.elapsed().as_millis() as u64;
+        crate::performance::try_record_detached(move |delivery| {
+            tracing::info!(
+                target: "cairn_performance",
+                operation = "native_storage_lock",
+                owner = operation,
+                id,
+                acquired_at_ms,
+                wait_ms,
+                held_ms,
+                dropped_reports_total = delivery.dropped_reports_total,
+                "Native storage ownership released"
+            );
+        });
+    }
+}
+
+pub(crate) fn try_storage_lock(
+    state: &Path,
+    operation: &'static str,
+    id: &str,
+    busy: &'static str,
+) -> Result<StorageOwnership> {
+    let started = Instant::now();
+    let lock = crate::file_lock::exclusive(&state.join("storage.lock"), busy)?;
+    Ok(StorageOwnership {
+        _lock: lock,
+        _observation: StorageObservation::new(operation, id, started),
+    })
+}
+
+#[cfg(test)]
 pub(crate) async fn lock(state: &Path) -> Result<StorageGuard> {
+    observed_lock(state, "native_storage_test", "").await
+}
+
+pub(crate) async fn observed_lock(
+    state: &Path,
+    operation: &'static str,
+    id: &str,
+) -> Result<StorageGuard> {
+    let started = Instant::now();
     tokio::time::timeout(Duration::from_secs(300), async {
         // Every foreground waiter holds shared intent, across processes. The
         // warmer probes this lock and cancels its network transfer promptly.
@@ -259,6 +1203,7 @@ pub(crate) async fn lock(state: &Path) -> Result<StorageGuard> {
                     return Ok(StorageGuard {
                         _storage: owner,
                         _priority: priority,
+                        _observation: StorageObservation::new(operation, id, started),
                     });
                 }
                 Err(error) if error.status == 409 => {
@@ -277,10 +1222,26 @@ pub(crate) async fn lock(state: &Path) -> Result<StorageGuard> {
 /// Called with the storage lock held, before receiving a temporary seed. A
 /// missing or incompatible controller cannot authorize unbounded staging.
 pub(crate) async fn staging_budget() -> Result<u64> {
-    staging_budget_from(&crate::nodes::local_client()?, "http://localhost").await
+    Ok(staging_sample().await?.available_bytes)
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StagingSample {
+    pub available_bytes: u64,
+    pub used_bytes: Option<u64>,
+}
+
+pub(crate) async fn staging_sample() -> Result<StagingSample> {
+    staging_sample_from(&crate::nodes::local_client()?, "http://localhost").await
+}
+
+#[cfg(test)]
 pub(super) async fn staging_budget_from(client: &reqwest::Client, origin: &str) -> Result<u64> {
+    Ok(staging_sample_from(client, origin).await?.available_bytes)
+}
+
+async fn staging_sample_from(client: &reqwest::Client, origin: &str) -> Result<StagingSample> {
     let started = std::time::Instant::now();
     let response = client
         .get(format!("{origin}/staging-budget"))
@@ -308,15 +1269,244 @@ pub(super) async fn staging_budget_from(client: &reqwest::Client, origin: &str) 
         );
         return Err(Error::unavailable("Native disk budget is unavailable."));
     }
-    let budget: serde_json::Value = response.json().await.map_err(Error::internal)?;
-    budget["availableBytes"]
-        .as_u64()
-        .ok_or_else(|| Error::unavailable("Native disk budget is unavailable."))
+    response.json().await.map_err(Error::internal)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn independent_storage_observation_requires_a_quiescent_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let initial = independent_storage_generation(state).unwrap();
+        let writing = begin_independent_storage_write(state).await.unwrap();
+        assert!(independent_storage_generation(state).is_none());
+        let another_writer = begin_independent_storage_write(state).await.unwrap();
+        drop(writing);
+        assert!(independent_storage_generation(state).is_none());
+        drop(another_writer);
+        let first = independent_storage_generation(state).unwrap();
+        assert_ne!(first, initial);
+        assert_eq!(
+            independent_storage_generation(state).as_deref(),
+            Some(first.as_str())
+        );
+        drop(begin_independent_storage_write(state).await.unwrap());
+        assert_ne!(
+            independent_storage_generation(state).as_deref(),
+            Some(first.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn project_ingress_is_attributed_to_the_workload_instead_of_its_receipt_id() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let attempt = crate::config::id();
+        let unrelated = crate::config::id();
+        let _startup = Preparation::reserve_on(state, &attempt, MIB, state)
+            .await
+            .unwrap();
+        let _copy = Preparation::reserve_work_copy(state, &attempt, 5 * MIB, state)
+            .await
+            .unwrap();
+        let _independent = Preparation::reserve_on(state, &unrelated, 3 * MIB, state)
+            .await
+            .unwrap();
+        let staging = state.join("runs/.cairn-seed-owned");
+        std::fs::create_dir_all(&staging).unwrap();
+        let seed = Preparation::reserve_staging(
+            state,
+            &crate::config::id(),
+            4 * MIB,
+            state,
+            &staging,
+            Some(&attempt),
+        )
+        .await
+        .unwrap();
+        let totals = preparation_claims(state, state).unwrap();
+        assert_eq!(totals.workloads.len(), 2);
+        assert_eq!(totals.workloads[&attempt], 6 * MIB);
+        assert_eq!(totals.workloads[&unrelated], 3 * MIB);
+        assert_eq!(
+            (totals.pool_staging_bytes, totals.other_preparation_bytes),
+            (4 * MIB, 0)
+        );
+        assert_eq!(totals.staging_attempts[&attempt].pool_bytes, 4 * MIB);
+        let (physical, seeds) = control_preparations(state, state).unwrap();
+        assert_eq!(physical, 13 * MIB);
+        assert_eq!(seeds[&attempt], 4 * MIB);
+
+        let mut materialized = std::fs::File::create(staging.join("written")).unwrap();
+        materialized
+            .write_all(&vec![12u8; 2 * MIB as usize])
+            .unwrap();
+        materialized.sync_all().unwrap();
+        seed.progress().unwrap().credit(2 * MIB).unwrap();
+        let totals = preparation_claims(state, state).unwrap();
+        assert_eq!(totals.pool_staging_bytes, 2 * MIB);
+        assert_eq!(totals.staging_attempts[&attempt].pool_bytes, 4 * MIB);
+        let (physical, seeds) = control_preparations(state, state).unwrap();
+        assert_eq!(physical, 11 * MIB);
+        assert_eq!(seeds[&attempt], 4 * MIB);
+
+        let prior = staging.with_extension("moved");
+        std::fs::rename(&staging, &prior).unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        let (_, seeds) = control_preparations(state, state).unwrap();
+        assert_eq!(seeds[&attempt], 2 * MIB);
+        std::fs::remove_dir(&staging).unwrap();
+        std::fs::rename(prior, staging).unwrap();
+    }
+
+    #[tokio::test]
+    async fn archive_download_batch_reserves_its_unwritten_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let id = crate::config::id();
+        let reservation = Preparation::reserve_on(state, &id, 10 * MIB, state)
+            .await
+            .unwrap();
+        assert_eq!(
+            preparation_claims(state, state).unwrap().workloads[&id],
+            10 * MIB
+        );
+        reservation.credit_completed(6 * MIB).unwrap();
+        assert_eq!(
+            preparation_claims(state, state).unwrap().workloads[&id],
+            4 * MIB
+        );
+        let (physical, matching_seeds) = control_preparations(state, state).unwrap();
+        assert_eq!(physical, 4 * MIB);
+        assert!(
+            matching_seeds.is_empty(),
+            "an archive does not cover a staged seed"
+        );
+        drop(reservation);
+        assert!(
+            preparation_claims(state, state)
+                .unwrap()
+                .workloads
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_removes_only_the_recorded_unpublished_seed_inode() {
+        let data = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let runs = data.path().join("runs");
+        let receipts = state.path().join("native-preparations");
+        std::fs::create_dir(&runs).unwrap();
+        std::fs::create_dir(&receipts).unwrap();
+        let mut published = None;
+        for (bytes, should_publish) in [(0, false), (0, true), (MIB, false), (MIB, true)] {
+            let temp = tempfile::Builder::new()
+                .prefix(SEED_TEMP_PREFIX)
+                .tempdir_in(&runs)
+                .unwrap()
+                .keep();
+            std::fs::write(temp.join("seed"), b"staging data").unwrap();
+            let metadata = temp.metadata().unwrap();
+            let record = PreparationRecord {
+                bytes,
+                physical: None,
+                staging: Some(StagingReceipt {
+                    path: temp.clone(),
+                    filesystem: crate::native::quota::pool_identity(
+                        &std::fs::File::open(&temp).unwrap(),
+                    )
+                    .unwrap(),
+                    inode: metadata.ino(),
+                }),
+                workload_attempt: None,
+            };
+            std::fs::write(
+                receipts.join(crate::config::id()),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+            if should_publish {
+                let target = runs.join(crate::config::id());
+                std::fs::rename(&temp, &target).unwrap();
+                published = Some(target);
+            }
+            recover_preparations(data.path(), state.path(), &std::collections::HashMap::new())
+                .unwrap();
+            assert!(!temp.exists());
+            assert_eq!(std::fs::read_dir(&receipts).unwrap().count(), 0);
+        }
+        assert_eq!(
+            std::fs::read(published.unwrap().join("seed")).unwrap(),
+            b"staging data"
+        );
+    }
+
+    #[tokio::test]
+    async fn physical_claims_charge_only_unspent_capacity_on_the_same_filesystem() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path();
+        let first = Preparation::reserve_on(path, &crate::config::id(), 40 * MIB, path)
+            .await
+            .unwrap();
+        let second = Preparation::reserve_on(path, &crate::config::id(), 40 * MIB, path)
+            .await
+            .unwrap();
+        let foreign = Preparation::publish(
+            path,
+            &crate::config::id(),
+            PreparationRecord {
+                bytes: 40 * MIB,
+                physical: Some(PhysicalClaim {
+                    device: std::fs::metadata(path).unwrap().dev().wrapping_add(1),
+                    remaining: 40 * MIB,
+                }),
+                staging: None,
+                workload_attempt: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let writer = first.progress().unwrap();
+        assert_eq!(
+            physical_preparations(path, path, Some(&writer.path)).unwrap(),
+            40 * MIB
+        );
+        second.progress().unwrap().credit(25 * MIB).unwrap();
+        writer.credit(25 * MIB).unwrap();
+        assert_eq!(
+            physical_preparations(path, path, Some(&writer.path)).unwrap(),
+            15 * MIB
+        );
+        assert_eq!(physical_preparations(path, path, None).unwrap(), 30 * MIB);
+        assert_eq!(preparation_bytes(path).unwrap(), 120 * MIB);
+        drop((first, second, foreign));
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_another_process_staging_reservation_until_its_lease_settles() {
+        let state = tempfile::tempdir().unwrap();
+        let attempt = crate::config::id();
+        let protected = Preparation::reserve(state.path(), &attempt, 42)
+            .await
+            .unwrap();
+        let stale = crate::config::id();
+        std::fs::write(state.path().join("native-preparations").join(&stale), b"10").unwrap();
+
+        recover_preparations(
+            state.path(),
+            state.path(),
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(preparation_bytes(state.path()).unwrap(), 42);
+        drop(protected);
+        assert_eq!(preparation_bytes(state.path()).unwrap(), 0);
+    }
 
     #[test]
     fn sparse_temporary_holes_never_reduce_future_host_space_promises() {

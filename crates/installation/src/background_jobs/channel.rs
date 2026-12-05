@@ -1,7 +1,10 @@
 //! A framed request multiplexer on the environment's inherited private socket.
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use tokio::{
@@ -9,7 +12,7 @@ use tokio::{
     net::UnixStream,
     sync::{mpsc, oneshot},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::protocol::{Event, Request};
 use crate::{
@@ -19,6 +22,7 @@ use crate::{
 
 struct Pending {
     replies: Mutex<HashMap<String, Option<oneshot::Sender<Event>>>>,
+    invalid_frame: AtomicBool,
 }
 
 struct RequestGuard {
@@ -48,14 +52,32 @@ pub struct Channel {
 
 impl Channel {
     pub fn attach(stream: UnixStream) -> (Self, mpsc::Receiver<Event>) {
+        Self::attach_with_event_stop(stream, None)
+    }
+
+    /// The Firecracker bridge owns the event reader through finalization. A
+    /// request failure still shuts down writes and fences new requests, but
+    /// events already sent by the helper may still describe workload failure.
+    pub(crate) fn attach_guest(stream: UnixStream) -> (Self, mpsc::Receiver<Event>, DropGuard) {
+        let event_stop = CancellationToken::new();
+        let (channel, events) = Self::attach_with_event_stop(stream, Some(event_stop.clone()));
+        (channel, events, event_stop.drop_guard())
+    }
+
+    fn attach_with_event_stop(
+        stream: UnixStream,
+        event_stop: Option<CancellationToken>,
+    ) -> (Self, mpsc::Receiver<Event>) {
         let (read, mut write) = stream.into_split();
         let (output, mut requests) = mpsc::channel(32);
         let (events, received) = mpsc::channel(32);
         let pending = Arc::new(Pending {
             replies: Mutex::new(HashMap::new()),
+            invalid_frame: AtomicBool::new(false),
         });
         let stop = CancellationToken::new();
         let writing_stop = stop.clone();
+        let writing_pending = event_stop.as_ref().map(|_| pending.clone());
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -70,9 +92,16 @@ impl Channel {
                     }
                 }
             }
+            drop(requests);
             writing_stop.cancel();
+            if let Some(pending) = writing_pending {
+                // Report request disconnection immediately even if the guest
+                // still has a backlog of control events to forward.
+                pending.replies.lock().unwrap().clear();
+            }
         });
-        let reading_stop = stop.clone();
+        let reading_stop = event_stop.unwrap_or_else(|| stop.clone());
+        let request_stop = stop.clone();
         let reading_pending = pending.clone();
         tokio::spawn(async move {
             let mut read = BufReader::new(read);
@@ -81,10 +110,14 @@ impl Channel {
                     () = reading_stop.cancelled() => break,
                     value = wire::read(&mut read) => value,
                 };
-                let Ok(Some(value)) = value else {
-                    break;
+                let event = match value {
+                    Ok(Some(value)) => serde_json::from_value::<Event>(value).ok(),
+                    Ok(None) => break,
+                    Err(error) if error.is_unavailable() => break,
+                    Err(_) => None,
                 };
-                let Ok(event) = serde_json::from_value::<Event>(value) else {
+                let Some(event) = event else {
+                    reading_pending.invalid_frame.store(true, Ordering::Release);
                     break;
                 };
                 let request = match &event {
@@ -116,7 +149,7 @@ impl Channel {
                     break;
                 }
             }
-            reading_stop.cancel();
+            request_stop.cancel();
             reading_pending.replies.lock().unwrap().clear();
         });
         (
@@ -129,12 +162,24 @@ impl Channel {
         )
     }
 
+    pub(crate) fn invalid_frame(&self) -> bool {
+        self.pending.invalid_frame.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn disconnect_error(&self) -> Error {
+        if self.invalid_frame() {
+            return super::protocol::invalid_control_frame();
+        }
+        Error::unavailable("Execution environment disconnected.")
+    }
+
     pub async fn request(&self, request: Request) -> Result<Event> {
         let id = match &request {
             Request::StartJob { request_id, .. }
             | Request::JobStatus { request_id, .. }
             | Request::LookupJob { request_id, .. }
             | Request::ResumeTurn { request_id, .. }
+            | Request::CancelTurn { request_id, .. }
             | Request::Close { request_id }
             | Request::Activity { request_id } => request_id.clone(),
         };
@@ -142,7 +187,7 @@ impl Channel {
         {
             let mut replies = self.pending.replies.lock().unwrap();
             if self.stop.is_cancelled() {
-                return Err(Error::unavailable("Execution environment disconnected."));
+                return Err(self.disconnect_error());
             }
             if replies.len() >= 32 {
                 return Err(Error::too_many_requests(
@@ -166,10 +211,8 @@ impl Channel {
             self.output
                 .send(request)
                 .await
-                .map_err(|_| Error::unavailable("Execution environment disconnected."))?;
-            receiver.await.map_err(|_| {
-                Error::unavailable("Execution environment did not acknowledge the request.")
-            })
+                .map_err(|_| self.disconnect_error())?;
+            receiver.await.map_err(|_| self.disconnect_error())
         })
         .await
         .map_err(|_| Error::timeout("Execution environment request timed out."));
@@ -186,11 +229,86 @@ impl Channel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn guest_drains_terminal_events_after_request_stream_disconnects() {
+        let (guest, mut helper) = UnixStream::pair().unwrap();
+        let (channel, mut incoming, _event_reader) = Channel::attach_guest(guest);
+
+        // Fill the guest's event queue, leaving the last frames in the socket.
+        for index in 0..40 {
+            wire::write(
+                &mut helper,
+                &Event::Output {
+                    turn_id: "turn".into(),
+                    stderr: false,
+                    data: index.to_string(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        wire::write(
+            &mut helper,
+            &Event::TurnFailed {
+                turn_id: "turn".into(),
+                message: "Synthetic workload termination failure.".into(),
+            },
+        )
+        .await
+        .unwrap();
+        drop(helper);
+
+        let error = channel
+            .request(Request::Activity {
+                request_id: "activity".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, "Execution environment disconnected.");
+
+        let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            for index in 0..40 {
+                assert!(matches!(
+                    incoming.recv().await,
+                    Some(Event::Output { data, .. }) if data == index.to_string()
+                ));
+            }
+            incoming.recv().await
+        })
+        .await
+        .unwrap();
+        assert!(matches!(terminal, Some(Event::TurnFailed { .. })));
+    }
+
+    #[tokio::test]
+    async fn pending_request_distinguishes_invalid_frames_from_transport_loss() {
+        for (reply, status) in [
+            (b"invalid\n".as_slice(), 502),
+            (b"{}\n".as_slice(), 502),
+            (b"{".as_slice(), 503),
+        ] {
+            let (host, guest) = UnixStream::pair().unwrap();
+            let (channel, _events) = Channel::attach(host);
+            let request = channel.request(Request::Activity {
+                request_id: "activity".into(),
+            });
+            let respond = async move {
+                let mut guest = BufReader::new(guest);
+                assert!(wire::read(&mut guest).await.unwrap().is_some());
+                guest.get_mut().write_all(reply).await.unwrap();
+            };
+            let (reply, ()) = tokio::join!(request, respond);
+            assert_eq!(reply.unwrap_err().status, status);
+        }
+    }
 
     #[test]
     fn replying_keeps_request_id_reserved_until_owner_finishes() {
         let pending = Arc::new(Pending {
             replies: Mutex::new(HashMap::new()),
+            invalid_frame: AtomicBool::new(false),
         });
         let (sender, _receiver) = oneshot::channel();
         pending

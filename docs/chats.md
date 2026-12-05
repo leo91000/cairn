@@ -1,6 +1,6 @@
 # Agent and project chats
 
-The composer lets you choose **Codex** or **Claude Code** per message. Changing providers preserves the same chat and files, and starts a fresh native session with the visible conversation context. Queued messages retain their provider; the current turn finishes before a switch. See [Claude Code](CLAUDE-CODE.md) for context limits and recovery behavior.
+The composer lets you choose **Codex**, **Claude Code**, **OpenCode** or **Antigravity** per message. Changing coding agents preserves the same chat and files, and starts a fresh native session with the visible conversation context. Queued messages retain their coding agent; the current turn finishes before a switch. See [Claude Code](CLAUDE-CODE.md) for context limits and recovery behavior.
 
 Agents can now publish [persistent deliverables](DELIVERABLES.md): screenshots, videos, audio, PDFs, Markdown, code and downloadable files. Open a card beside a response, or **Files** for the complete gallery. Versions, image comparison and a mobile fullscreen reader remain available after the VM stops.
 
@@ -41,9 +41,9 @@ the next save replaces it. A revision that moves between that read and the renam
 more; a second refusal from the installation is reported in the dialog. Public MCP
 and `cairn_installation` agents rename through `rename_chat`, with the same effect.
 
-When an agent reports completion, **Task completed** appears beneath the reply in the conversation. **View evidence** expands the report and supporting details, including clickable commit and workflow links; **Hide evidence** collapses it. Reports without evidence use **View details**. **Blocked** and **Your input needed** show their reason immediately. These are agent-reported outcomes, and a new reply clears the previous report. The composer remains available while reading the evidence.
+When an agent reports completion, **Task completed** appears beneath the reply in the conversation. **View evidence** expands the report and supporting details, including clickable commit and workflow links; **Hide evidence** collapses it. Reports without evidence use **View details**. **Blocked** shows its reason immediately. An agent can ask a question from the same conversation. These are agent-reported outcomes, and a new reply clears the previous report. The composer remains available while reading the evidence.
 
-The conversation reads like the Android app. Your messages sit in a tonal bubble; the agent's replies are plain text under its name. Short conversations sit just above the composer. The agent's actions between two messages collapse into one sentence (for example *Read 2 files, searched once, edited 2 files, ran 2 commands*) with the step count and any failures; expanding it shows a timeline where consecutive reads fold into one step, and each step opens a sheet with its command, output and technical details. While the agent works, the step in progress is left to the working indicator. Deliverables appear as a compact horizontal rail beside the reply. Connection status (**Reconnecting…**, **Updating…**) floats over the conversation instead of moving it. Mission runs use the same reader; see [missions](#missions).
+The conversation reads like the Android app. Your messages sit in a tonal bubble; the agent's replies are plain text under its name. Short conversations sit just above the composer. The agent's actions between two messages collapse into one sentence (for example *Read 2 files, searched once, edited 2 files, ran 2 commands*) with the step count and any failures; expanding it shows a timeline where consecutive reads fold into one step, and each step opens a sheet with its command, output and technical details. While the agent works, the step in progress is left to the working indicator. Deliverables appear as a compact horizontal rail beside the reply. Connection status (**Reconnecting…**, **Updating…**) floats over the conversation instead of moving it.
 
 Routine session updates (connecting, starting, finishing and success) are hidden from chat, including inside tool groups. The working indicator and completion footer provide that status. Failures and unresolved interruptions appear as inline notices; recovered connection retries disappear. Raw lifecycle events remain in run activity for troubleshooting.
 
@@ -51,7 +51,7 @@ The **Conversations** button opens a searchable conversation selector, grouped b
 
 Open **Chats**, or **Start chat** on an agent or project. Project chats select Main agent by default. Choose another agent before the first message; its project, skill, MCP, GitHub and sandbox restrictions still apply. A chat owns one persistent conversation and workspace. It does not create a scheduled task.
 
-Send starts a reply. An initial message appears directly in the conversation with **Sending…**, then **Starting agent…** until the agent accepts it. Steering appears there with **Sending to agent…**. These messages are not counted as queued. Follow-ups waiting their turn open the composer itself, as on Android: the headline says **Sent when the agent finishes**, or **Queue paused · nothing is sent** with a **Resume** button, and the next message shows with **Now** to steer it into the current turn. **+ N other messages** expands the rest. Selecting a queued message opens its actions: **Send now**, **Edit**, **Pause the queue** or **Resume the queue**, and **Remove from queue**. Reloading preserves in-flight sends without duplicating acknowledged messages. The round button at the end of the composer toolbar follows the Android app: **Send** (arrow) when idle, **Queue** (plus) during a reply or while paused, and **Save** (check) when editing. While the agent works, typing adds a **Steer now** (bolt) button that sends instructions into the active turn, and an empty field shows **Stop response** instead. Queued messages can be edited or removed until dispatch begins. Pause queue holds follow-ups without stopping the current reply. Stop response stops execution and pauses the queue; Resume continues the saved conversation. On desktop, Enter sends or queues, Shift+Enter adds a line, and Alt+Enter steers. Touch keyboards use Enter for a line break.
+Send starts a reply. An initial message appears directly in the conversation with **Sending…**, then **Starting agent…** until the agent accepts it. Steering appears there with **Sending to agent…**. These messages are not counted as queued. Follow-ups waiting their turn open the composer itself, as on Android: the headline says **Sent when the agent finishes**, or **Queue paused · nothing is sent** with a **Resume** button, and the next message shows with **Now** to steer it into the current turn. **+ N other messages** expands the rest. Selecting a queued message opens its actions: **Send now**, **Edit**, **Pause the queue** or **Resume the queue**, and **Remove from queue**. Reloading preserves in-flight sends without duplicating acknowledged messages. The round button at the end of the composer toolbar follows the Android app: **Send** (arrow) when idle, **Send now** (arrow) during a reply, which joins the agent's current turn, **Queue** (plus) while a paused queue holds messages, while a reply is being stopped or compacts, or when the message changes the agent, model, reasoning or speed, or asks for a plan, and **Save** (check) when editing, which keeps the message where it was unless its new choices need the next turn. While the agent works, typing adds a **Send after this turn** (clock) button that queues the message for the next turn, and an empty field shows **Stop response** instead. Queued messages can be edited or removed until dispatch begins. Pause queue holds follow-ups without stopping the current reply. Stop response stops execution: what the turn never delivered comes back to the composer of the person who wrote it, and their next message continues the conversation ([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)). On desktop, Enter sends (into the current turn while the agent works), Shift+Enter adds a line, and Alt+Enter queues for the next turn. Touch keyboards use Enter for a line break.
 
 The composer options contain searchable model and reasoning selectors for the next message. They use Codex's live `model/list` catalog, including descriptions and each model's supported reasoning levels. Agent settings use the same selectors. Changing model resets reasoning to that model's default; **Agent default** follows the agent configuration. Saved models absent from the current catalog remain visible. Model and reasoning changes need a new turn; they cannot change an already running turn. Queued edits preserve both choices. Drafts stay in the current browser tab across reloads. Submitted messages, queue state, transcripts and working files persist on the server.
 
@@ -74,8 +74,10 @@ proposes an approach without changing anything. Each such message shows a **Plan
 badge. The proposal appears as a **Proposed plan** card; **Implement** on the latest
 one queues an ordinary message in the same conversation, which runs with the agent's
 usual permissions. Turning **Plan** off and writing a message does the same.
+Historical proposals without an authored request ID remain visible. Ask for a
+fresh Plan proposal before approving one.
 
-A selected or saved Plan choice is never silently converted to an ordinary request. If the current engine cannot run Plan (OpenCode), sending is blocked until you choose Codex or Claude Code, or explicitly turn Plan off. The same rule applies after restoring a draft or switching engines.
+A selected or saved Plan choice is never silently converted to an ordinary request. If the current engine cannot run Plan (OpenCode), sending is blocked until you choose Codex, Claude Code or Antigravity, or explicitly turn Plan off. The same rule applies after restoring a draft or switching engines.
 
 Cairn enforces the boundary rather than asking the model to respect it. During a plan
 turn the engine's sandbox is read-only with no shell network access, whatever the
@@ -90,7 +92,7 @@ Builds and tests that write files fail. Claude Code runs in its plan permission 
 `plan` collaboration preset it lists. Subagents of either engine stay inside the
 same boundary, including Codex subagents an earlier turn started: the resident Codex
 process is replaced for a plan turn and the turn after it. Claude Code's auto-mode
-classifier never decides in place of Cairn. OpenCode cannot run plan turns. A plan request cannot steer a running turn
+classifier never decides in place of Cairn. Antigravity has no read-only sandbox: its plan turns have no shell, Cairn's hook allows only reading and searching, and they run in a fresh private home that shares only the conversation with the agent's usual state. They are refused in a repository whose working directory or a parent defines `.agents/hooks.json` or `.agents/mcp_config.json`, because Antigravity runs those commands even when Cairn refuses the tool. OpenCode cannot run plan turns. A plan request cannot steer a running turn
 that may change files: queue it. One sent to steer while no turn runs waits for its
 own plan turn rather than joining a later turn. See
 [the plan-turn decision](adr/0080-plan-turns.md), which also records the native
@@ -100,17 +102,17 @@ qualification of each engine release.
 
 Type `$` in the composer to list the skills this chat can use: global skills and those of the chat's project that the agent is allowed to access (all accessible projects when the chat has no project). The list filters as you type, matching the name first, then word starts, substrings, letters in order and the description. Each suggestion shows the name, description and Global/project scope. On the web, ↑/↓ move, Enter or Tab inserts and Escape dismisses; clicking works too. On Android, tap a suggestion; Back dismisses the list. The chosen skill is inserted as `$name ` and highlighted in the draft and in sent messages.
 
-The message is stored and displayed exactly as typed. When a reply starts, or a message steers the current turn, the server finds `$name` tokens that match a skill in the run (outside inline and fenced code, not after a letter, `$` or backslash) and appends an `<invoked_skills>` block. That block tells Codex or Claude Code to follow those skills' `SKILL.md` for the request. Tokens like `$HOME`, `$5` or unknown names are left unchanged. The same rules are implemented in `crates/installation/src/skills.rs`, `apps/web/src/skill-mentions.ts` and `SkillMentions.kt`.
+The message is stored and displayed exactly as typed. When a reply starts, or a message steers the current turn, the server finds `$name` tokens that match a skill in the run (outside inline and fenced code, not after a letter, `$` or backslash) and appends an `<invoked_skills>` block. That block tells Codex or Claude Code to follow those skills' `SKILL.md` for the request. Tokens like `$HOME`, `$5` or unknown names are left unchanged. The same rules are implemented in `crates/installation/src/skills/mod.rs`, `apps/web/src/skill-mentions.ts` and `SkillMentions.kt`.
 
 ## Execution and recovery
 
-All executions, including missions, use the chat protocol. Codex uses app-server `thread/start`, `thread/resume`, `turn/start` and `turn/steer`, tested against Codex 0.154.0. Steering includes the active `expectedTurnId`. If that turn has already finished, the message remains pending for the next turn.
+All executions use the conversation protocol. Codex uses app-server `thread/start`, `thread/resume`, `turn/start` and `turn/steer`, tested against Codex 0.154.0. Steering includes the active `expectedTurnId`. If that turn has already finished, the message remains pending for the next turn.
 
-`Chats` owns durable user messages and dispatch. `Worker` owns account selection, project locks, timeout budgets, restart fencing and execution. `chat-process.ts` adapts app-server notifications to the shared Activity artifact format. Each active reply has a supervised process; idle chats hold no account or worker slot. Restricted agents run the same adapter inside the isolated container, with a read-only inbox containing only that run's steering messages.
+`Chats` owns durable user messages and dispatch. `Worker` owns account selection, project locks, timeout budgets, restart fencing and execution. The Rust coding-agent adapters map engine notifications to the shared Activity format. Each active reply has a supervised process; idle chats hold no account or worker slot. Restricted agents run the same adapter inside the isolated environment, with a read-only inbox containing only that run's steering messages.
 
-Messages use client-generated IDs. Requests can be retried without duplicating submissions. On recovery, Codex's persisted user-message client IDs reconcile accepted messages, using paginated turn history when required. A completed saved reply is recovered without another model turn. Interrupted replies continue with the existing workspace and conversation. Failures pause follow-ups for review. Usage exhaustion follows the existing account failover path.
+Messages use client-generated IDs. Requests can be retried without duplicating submissions. On recovery, Codex's persisted user-message client IDs reconcile accepted messages, using paginated turn history when required. A completed saved reply is recovered without another model turn. Interrupted replies continue with the existing workspace and conversation. After a failed or stopped turn, the messages a person wrote that the agent never received come back to their composer; the next message starts a new turn in the same workspace. Messages from rules and agents stay queued behind a pause, as before, and after a failure rules wait until a person starts the next turn. Usage exhaustion follows the existing account failover path.
 
-A stopped chat can resume its saved run with a same-provider model, reasoning or Codex speed choice. An untouched blank model remains blank in the saved request, even while the picker displays the catalog default. If reasoning or speed changes, `preserveModel: true` keeps that blank model instead of replacing it with the displayed default. An empty model without that flag keeps its existing API meaning and resolves to the current catalog default. Failed turns that ended before process launch can also be retried without a saved session or selection.
+A stopped chat can resume its saved run with a same-provider model, reasoning or Codex speed choice. An untouched blank model remains blank in the saved request, even while the picker displays the catalog default. If reasoning or speed changes, `preserveModel: true` keeps that blank model instead of replacing it with the displayed default. An empty model without that flag keeps its existing API meaning and resolves to the current catalog default. A failed turn that ended before any process launched returns its message to the person who wrote it, when a person wrote it; send it again to continue. Messages from rules, agents and plugins are held behind a pause instead.
 
 SQLite schema version 4 adds indexed chat messages; records and task runs are preserved. Chat events are excluded from the normal 30-day task-event pruning and event-count cap. Workspace cleanup disables further messages in that conversation.
 
@@ -120,8 +122,7 @@ Validation includes authenticated API boundaries, restricted project access, liv
 
 Codex, Claude Code and OpenCode use the same `cairn_workspace.ask_questions`
 interface. It creates a questionnaire and immediately returns its ID. The agent
-can continue independent work, or report `needs_input` and end its turn while it
-waits. A **Your input** card opens the questionnaire on web; Android presents the
+can continue independent work or end its turn while it waits for the answer. A **Your input** card opens the questionnaire on web; Android presents the
 same choices in its native dialog.
 
 Each question defaults to single choice, or can allow multiple choices with
@@ -131,7 +132,7 @@ replace a missing choice. Recommendations are visible and never preselected.
 Every question needs a response before the group is submitted in one operation.
 
 Questionnaires survive navigation, restarts, turn completion and coding-agent
-changes. A `completed` outcome retires unanswered questionnaires; `needs_input`
+changes. A `completed` outcome retires unanswered questionnaires; `blocked`
 keeps them. Manual withdrawal supplies neither an answer nor approval. Answers
 steer an active turn or start a continuation, including when the ordinary queue
 is paused. Selected option IDs and labels remain separate from the comment in
@@ -145,15 +146,17 @@ contract and examples](USER-QUESTIONS.md) and [ADR-0074](adr/0074-common-agent-q
 
 ## Side questions
 
-While Claude Code works on a reply, you can ask a quick explanatory question
-without steering it. On the web, use the quote icon in an agent reply's header
-(**Ask about this reply**) or select a passage in the reply and choose **Ask about
-selection**. On Android, use the **Poser une question à côté** icon or **Demander à côté**
-in the text-selection menu. The question opens a side panel (a drawer on desktop, a
-bottom sheet on phones and Android) where the answer appears, linked back to its reply:
-**Show reply** scrolls the conversation to it (or, for a reply outside the loaded
-history, reopens the panel and says so), and each reply shows how many side
-questions it has. A card above the composer reports a pending or unread answer.
+While Claude Code, Codex or Antigravity works on a reply, you can ask a quick explanatory question
+without steering it. Use the side-question icon on the working row (**Ask a side
+question**; on Android, **Poser une question à côté**), or select a passage of an agent
+reply and choose **Ask about selection** (on Android, **Demander à côté** in the
+text-selection menu). Replies carry no ask action of their own. The question opens a
+side panel (a drawer on desktop, a bottom sheet on phones and Android) where the answer
+appears, linked back to its reply: **Show reply** scrolls the conversation to it (or,
+for a reply outside the loaded history, reopens the panel and says so). Each reply
+shows how many side questions it has; that count reopens them, and asking there is
+about the whole reply by default. The icon, on the working row or in the conversation header,
+reports a pending or unread answer.
 
 A side question never joins the queue, steers the turn, pauses or resumes it, or
 enters the conversation's history or native session. It is answered beside the
@@ -165,12 +168,14 @@ withdrawn; cancellation is best effort and cannot undo effects already performed
 | Coding agent | Side questions |
 | --- | --- |
 | Claude Code | The streaming CLI's `side_question` control request (the same one as `/btw`), with best-effort withdrawal using `control_cancel_request`. Claude Code denies every tool before it could run, answers in one response from the live conversation (an unfinished tool call is marked as still in progress) and skips its transcript. It still runs `PreToolUse` hooks before that denial; Cairn configures none and ignores user and project settings, so only an operator's managed-policy hooks could run. |
-| Codex | Unavailable. Its side conversations (`thread/fork`) keep tools Cairn cannot remove before the model runs, such as code-mode shell commands and subagents, and stopping a fork once a tool starts does not undo its effect ([ADR-0081](adr/0081-native-side-questions.md)). |
+| Codex | The app-server's `thread/sample` (Codex 0.172.0 or later): one response sampled from a copy of the running turn once Codex has recorded its request, withdrawn with `thread/sample/cancel`. A tool call the model attempts there never runs: the question fails instead. A web search enabled for the agent can still run, read-only, on OpenAI's servers within that response. The sample is not written to the thread. Its `/side` conversations (`thread/fork`) keep their tools and stay unused ([ADR-0093](adr/0093-engine-side-questions.md)). |
+| Antigravity | A private copy of the saved conversation resumed with every tool refused, then deleted. It answers from the conversation recorded up to the last finished step. |
 | OpenCode | Unavailable: it has no side mechanism. |
 
-Codex and OpenCode conversations never offer the action, nor does a Claude reply
-that is starting, stopping or compacting, one run by a Claude Code release other than
-2.1.308, or a conversation between replies. The
+OpenCode conversations never offer the action, nor does a reply that is starting,
+stopping or compacting, one run by a Claude Code release before 2.1.308 or a Codex
+release before 0.172.0, or a conversation between replies. CI qualifies the Claude Code
+and Codex releases each build ships ([ADR-0093](adr/0093-engine-side-questions.md)). The
 side-question panel, when its earlier questions open it, and the API and tools
 (`sideQuestionReason`) say why. No second coding agent with write access is started,
 and the conversation's own transcript never contains the side question.
@@ -213,32 +218,15 @@ The public app must use HTTPS. No notification SaaS account is required: VAPID k
 
 Tests cover common questionnaire creation, native-tool rejection, choices with comments, late answers, replay, restart, API authorization, notification retry and expiry, private push content, device enrollment/revocation, notification routing, and desktop/mobile question screens in Chromium and WebKit. Browser automation replaces the OS permission prompt and push provider; actual delivery to a phone requires opting in on that phone.
 
-## Missions
+## Scheduled conversations
 
-Missions follow the Android app. The list shows one card per mission: its agent and
-project, its name, the schedule in words (for example *Every Monday · 09:00*, or *Paused ·*
-before it) with the next date, and a strip of its last twelve runs in order (green
-succeeded, coral failed, accent running). A mission needing review says why: **Failed**,
-**Interrupted**, **Blocked** or **Your input needed**. The round button runs the mission;
-while it runs, the button shows the elapsed time instead. Running missions come first, then
-those needing review, then the next scheduled ones, then the rest by name.
+In **Rules**, **Schedule an agent** creates a Clock rule. Enter the agent,
+optional project, brief, time zone and a recurring cron or one-time date.
+**Run now** triggers the current version and opens its history. Each start
+opens a fresh conversation with the rule as its origin. From there a person
+can reply, answer a questionnaire or view the files and history.
 
-The title summarises how many missions are active and when the next one runs. **Search
-missions** filters by name and tags; the chips filter **All**, **Scheduled**, **One-off**,
-**Paused** and **Archived**, each with its count. **New mission** opens the editor.
-
-Selecting a card opens the mission: beside the list on wide screens, in a bottom sheet on
-screens up to 900 px. It shows the agent and project, the name and tags, the schedule with
-its time, cron expression, timezone and next two dates, the brief (three lines, expandable),
-and the last ten runs with their success rate. Each run opens its own page. The detail ends with
-**Edit mission**, **Pause schedule** / **Resume schedule** and **Run now**; the actions menu
-duplicates or archives the mission (both paused), opens the latest run, or deletes it. The
-selected mission stays in the URL across reloads.
-
-**Run now** opens the new run, as on Android. A run page opens on its **Conversation**, then
-offers **Result**, **Files** and **Mission brief**. The conversation reads like a chat: the
-agent's actions between messages collapse into one sentence, expand into a timeline and
-open each step's command, output and details in a sheet.
+## Plan turns
 
 During Plan, `ask_questions`, `pending_questions` and `withdraw_question` keep the
 common questionnaire lifecycle available. Withdrawal only retires a pending

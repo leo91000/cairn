@@ -7,11 +7,23 @@
 package build.cairn.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.content.contentReceiver
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -32,39 +44,36 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.withResumed
 import build.cairn.app.data.*
-import build.cairn.contracts.AnswerChatQuestionInput
 import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatMessageInput
 import build.cairn.contracts.ChatMessageReference
-import build.cairn.contracts.ChatQuestionInput
 import build.cairn.contracts.ConfirmChatInput
 import build.cairn.contracts.CreateChatInput
 import build.cairn.contracts.EditChatMessage
 import build.cairn.contracts.EditChatMessageInput
 import build.cairn.contracts.PlanApproval
-import build.cairn.contracts.QuestionAnswerInput
 import build.cairn.contracts.RenameChatInput
 import build.cairn.contracts.ResumeChatInput
 import build.cairn.contracts.ResumeExecutionSelection
 import build.cairn.contracts.SendChatMessageInput
 import build.cairn.contracts.SetChatPausedInput
-import build.cairn.contracts.answerChatQuestion
-import build.cairn.contracts.cancelChatQuestion
 import build.cairn.contracts.compactChat
 import build.cairn.contracts.createChat
 import build.cairn.contracts.deleteChatMessage
@@ -79,7 +88,9 @@ import build.cairn.contracts.setChatPaused
 import build.cairn.contracts.stopChat
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
 @Composable
@@ -96,263 +107,10 @@ fun ChatsScreen(vm: CairnViewModel, state: Workspace, open: (String) -> Unit, cr
     )
 }
 
-@Composable
-internal fun ConversationList(
-    activeChats: List<Chat>,
-    selected: String?,
-    loading: Boolean,
-    error: String?,
-    open: (String) -> Unit,
-    create: () -> Unit,
-    vm: CairnViewModel,
-) {
-    var view by rememberSaveable { mutableStateOf("active") }
-    var menu by remember { mutableStateOf(false) }
-    val usableAgents = vm.state.collectAsState().value.usableAgents
-    var other by remember { mutableStateOf<List<Chat>>(emptyList()) }
-    var revision by remember { mutableIntStateOf(0) }
-    var listError by remember { mutableStateOf<String?>(null) }
-    var fetching by remember { mutableStateOf(false) }
-    LaunchedEffect(view, revision) {
-        other = emptyList()
-        if (view != "active") {
-            fetching = true
-            try {
-                other = vm.api.get("/chats?view=$view")
-            } catch (e: Exception) {
-                listError = e.message
-            } finally {
-                fetching = false
-            }
-        }
-    }
-    // The list can sit in a bottom sheet, above the app snackbar: it hosts its own undo.
-    val snackbar = remember { SnackbarHostState() }
-    val trash = rememberConversationTrash(vm, snackbar) { revision++ }
-    val chats =
-        when (view) {
-            "active" -> activeChats.filter { it.id !in trash.hidden }
-            "trash" -> other
-            else -> other.filter { it.id !in trash.hidden }
-        }
-    var query by rememberSaveable { mutableStateOf("") }
-    val today =
-        java.time.LocalDate.now()
-            .atStartOfDay(java.time.ZoneId.systemDefault())
-            .toInstant()
-            .toEpochMilli()
-    val yesterday =
-        java.time.LocalDate.now()
-            .minusDays(1)
-            .atStartOfDay(java.time.ZoneId.systemDefault())
-            .toInstant()
-            .toEpochMilli()
-    val filtered =
-        chats
-            .filter {
-                "${it.title} ${it.agentName} ${it.projectName.orEmpty()}"
-                    .contains(query.trim(), true)
-            }
-            .sortedByDescending { it.updatedAt }
-    val groups =
-        listOf(
-            "Aujourd’hui" to filtered.filter { it.updatedAt >= today },
-            "Hier" to filtered.filter { it.updatedAt in yesterday until today },
-            "Plus tôt" to filtered.filter { it.updatedAt < yesterday },
-        )
-    Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "Conversations",
-                    Modifier.weight(1f),
-                    style = MaterialTheme.typography.headlineSmall,
-                )
-                Box {
-                    ActionIcon("Afficher les conversations", CairnIcons.More) { menu = true }
-                    DropdownMenu(menu, { menu = false }) {
-                        listOf("active" to "Actives", "trash" to "Corbeille").forEach { (key, label)
-                            ->
-                            DropdownMenuItem(
-                                text = { Text(label) },
-                                onClick = {
-                                    view = key
-                                    menu = false
-                                },
-                            )
-                        }
-                    }
-                }
-                ActionIcon("Nouvelle conversation", CairnIcons.Plus, onClick = create)
-            }
-            if (view != "active") Text("Corbeille", style = MaterialTheme.typography.labelMedium)
-            SearchField("Rechercher une conversation", query) { query = it }
-            if (loading || fetching) LinearProgressIndicator(Modifier.fillMaxWidth())
-            (listError ?: error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            LazyColumn(
-                Modifier.weight(1f),
-                contentPadding = PaddingValues(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                if (!loading && filtered.isEmpty())
-                    item {
-                        Empty(
-                            if (query.isBlank()) "Aucune conversation" else "Aucun résultat",
-                            if (query.isBlank()) "Confiez une mission à votre agent pour commencer."
-                            else "Essayez un autre titre, agent ou projet.",
-                        )
-                    }
-                groups
-                    .filter { it.second.isNotEmpty() }
-                    .forEach { (label, items) ->
-                        item(key = label) {
-                            Text(
-                                label,
-                                Modifier.padding(top = 12.dp, bottom = 8.dp, start = 8.dp),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        items(items, key = { it.id }) { chat ->
-                            Box(Modifier.animateItem()) {
-                                key(view) {
-                                    SwipeToTrashRow(
-                                        // Deleting needs access to the conversation's agent.
-                                        enabled =
-                                            view != "trash" &&
-                                                canUseAgent(usableAgents, chat.agentId),
-                                        onTrash = { trash.trash(chat.id) },
-                                    ) { swipe ->
-                                        Surface(
-                                            modifier = swipe,
-                                            onClick = { open(chat.id) },
-                                            color =
-                                                if (chat.id == selected)
-                                                    MaterialTheme.colorScheme.primaryContainer
-                                                else
-                                                    MaterialTheme.colorScheme.surfaceContainerLow
-                                                        .copy(alpha = 0f),
-                                            shape = RoundedCornerShape(16.dp),
-                                        ) {
-                                            Row(
-                                                Modifier.fillMaxWidth()
-                                                    .heightIn(min = 64.dp)
-                                                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                val working =
-                                                    chat.pendingQuestions == 0L &&
-                                                        !chat.paused &&
-                                                        !chat.exclusiveSuspended &&
-                                                        chat.status == "running"
-                                                if (working)
-                                                    WorkingAvatar(
-                                                        chat.agentName.ifBlank { chat.title },
-                                                        chat.agentId,
-                                                        40.dp,
-                                                    )
-                                                else
-                                                    AgentAvatar(
-                                                        chat.agentName.ifBlank { chat.title },
-                                                        chat.agentId,
-                                                        40.dp,
-                                                        when {
-                                                            chat.pendingQuestions > 0 ||
-                                                                chat.status in
-                                                                    setOf(
-                                                                        "failed",
-                                                                        "interrupted",
-                                                                    ) -> AvatarBadge.ATTENTION
-                                                            !chat.paused &&
-                                                                !chat.exclusiveSuspended &&
-                                                                chat.status == "queued" ->
-                                                                AvatarBadge.LIVE
-                                                            else -> null
-                                                        },
-                                                    )
-                                                Spacer(Modifier.width(12.dp))
-                                                Column(Modifier.weight(1f)) {
-                                                    Text(
-                                                        chat.title,
-                                                        style = MaterialTheme.typography.titleSmall,
-                                                        maxLines = 2,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                    )
-                                                    if (working)
-                                                        WorkingLabel(statusLabel(chat.status))
-                                                    else
-                                                        Text(
-                                                            when {
-                                                                chat.pendingQuestions > 0 ->
-                                                                    "${chat.pendingQuestions} question(s) en attente"
-                                                                chat.paused -> "En pause"
-                                                                chat.exclusiveSuspended ->
-                                                                    "Suspendue (exclusivité)"
-                                                                chat.status in
-                                                                    listOf(
-                                                                        "running",
-                                                                        "queued",
-                                                                        "failed",
-                                                                        "interrupted",
-                                                                    ) -> statusLabel(chat.status)
-                                                                chat.wakeup != null &&
-                                                                    chat.status == "succeeded" ->
-                                                                    waitTarget(chat.wakeup).short
-                                                                else ->
-                                                                    listOfNotNull(
-                                                                            chat.agentName.ifBlank {
-                                                                                null
-                                                                            },
-                                                                            chat.projectName,
-                                                                        )
-                                                                        .joinToString(" · ")
-                                                            },
-                                                            style =
-                                                                MaterialTheme.typography.bodySmall,
-                                                            color =
-                                                                if (
-                                                                    chat.pendingQuestions > 0 ||
-                                                                        chat.status in
-                                                                            setOf(
-                                                                                "failed",
-                                                                                "interrupted",
-                                                                            )
-                                                                )
-                                                                    signal.attention
-                                                                else
-                                                                    MaterialTheme.colorScheme
-                                                                        .onSurfaceVariant,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                        )
-                                                }
-                                                Spacer(Modifier.width(8.dp))
-                                                Text(
-                                                    shortStamp(chat.updatedAt),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color =
-                                                        MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-            }
-        }
-        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
-    }
-}
-
-/**
- * A saved conversation is current when the Fil shows nothing new since it was saved: the same
- * finished turn, no work in progress and no later change, as on the web.
- */
 internal fun savedIsCurrent(saved: CachedHistory, chats: List<Chat>?): Boolean {
     val chat = saved.state.chat ?: return true
-    val known = chats?.find { it.id == chat.id } ?: return true
+    if (chats.isNullOrEmpty()) return true
+    val known = chats.find { it.id == chat.id } ?: return false
     val run = saved.state.run
     return known.runId == run?.id &&
         known.status == (run?.status ?: "idle") &&
@@ -370,6 +128,7 @@ internal fun ChatPage(
     selected: Boolean = true,
     initialAgent: String = MAIN_AGENT_ID,
     initialProject: String = "",
+    composerFocusRequest: Int = 0,
     openChat: (String) -> Unit,
     openRun: (String) -> Unit,
     back: () -> Unit = {},
@@ -383,7 +142,7 @@ internal fun ChatPage(
             rememberLive(
                 vm,
                 state,
-                "/chats/${segment(id)}/stream",
+                savedChatPath(id),
                 streaming = selected,
                 current = { savedIsCurrent(it, conversations.state?.chats) },
             )
@@ -410,9 +169,8 @@ internal fun ChatPage(
     ReadWhileOpen(
         vm,
         chat
-            ?.run
             ?.takeIf { selected && live.synced && !live.catchingUp }
-            ?.let { chat.readAt ?: it.finishedAt }
+            ?.let { it.readAt ?: it.run?.finishedAt }
             ?.let { "chat:${chat.id}" to it },
     )
     var createdId by rememberSaveable(id) { mutableStateOf<String?>(null) }
@@ -485,7 +243,24 @@ internal fun ChatPage(
     var choosing by rememberSaveable(id) { mutableStateOf(false) }
     var details by rememberSaveable(id) { mutableStateOf(false) }
     var connection by rememberSaveable(id) { mutableStateOf(false) }
-    var outgoing by remember(id) { mutableStateOf<ChatMessage?>(null) }
+    // A conversation opened on the message just sent has nothing to show while it connects.
+    val firstMessage =
+        remember(id) {
+            id?.let { vm.firstMessages[it] }
+                ?.takeIf { System.currentTimeMillis() - it.openedAt < FIRST_MESSAGE_HANDOFF_MS }
+        }
+    var outgoing by remember(id) { mutableStateOf(firstMessage?.message) }
+    val handedOff = firstMessage != null
+    // A new conversation's first message rises from the composer to the top, where the reply is
+    // written, while the introduction gives way; the conversation then opens at the same place.
+    val launching = id == null && outgoing != null
+    val rise = remember(id) { Animatable(0f) }
+    LaunchedEffect(launching) {
+        if (launching) {
+            rise.snapTo(1f)
+            rise.animateTo(0f, tween(520, easing = FastOutSlowInEasing))
+        } else rise.snapTo(0f)
+    }
     fun persistDraft() {
         if (vm.state.value.session.authenticated && !vm.state.value.signingOut)
             vm.chatDrafts[draftKey] =
@@ -518,7 +293,12 @@ internal fun ChatPage(
         }
     }
     val timelineKeys = remember(id) { TimelineKeys() }
-    val quota = remember(chat?.run, live.entries) { chatQuota(chat?.run, live.entries) }
+    // A turn whose message went back to the composer is over: sending it again is the way on.
+    val returnedTurn = chat?.turnReturned == true
+    val quota =
+        remember(chat?.run, live.entries, returnedTurn) {
+            if (returnedTurn) null else chatQuota(chat?.run, live.entries)
+        }
     // A failed or interrupted turn never resumes its wakeup, even when the record lingers.
     val pendingWakeup = liveWakeup(chat)
     val history =
@@ -552,6 +332,9 @@ internal fun ChatPage(
 
     // A member the owner has not yet given any agent cannot start a conversation.
     val noAgent = id == null && state.usableAgents?.isEmpty() == true
+    val composerEnabled = !state.busy && !readOnly && !noAgent
+    val composerFocus = remember { FocusRequester() }
+    var focusedComposerRequest by rememberSaveable(id) { mutableIntStateOf(-1) }
     val timeline = remember(history, chats) { history.followingDelegations(chats) }
     // Approval uses the latest durable source, not the row chosen for reading.
     val implementable =
@@ -595,6 +378,7 @@ internal fun ChatPage(
             )
         }
     val sideScope = rememberCoroutineScope()
+    val inputMode = LocalInputModeManager.current
     var stopping by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<ChatMessage?>(null) }
     val listState = rememberLazyListState()
@@ -603,7 +387,7 @@ internal fun ChatPage(
         rememberHistoryPosition(
             vm,
             state,
-            if (id == null) "/chats/stream" else "/chats/${segment(id)}/stream",
+            if (id == null) "/chats/stream" else savedChatPath(id),
             live,
             listState,
             !gallery,
@@ -644,23 +428,118 @@ internal fun ChatPage(
         remember(timeline, requestPlan) {
             if (requestPlan == null) null else timeline.lastOrNull { it.plan != null }?.key
         }
+    val delivery = chatDelivery(chat, live.entries, outgoing)
+    // From the moment a message leaves, the agent is thinking about it, however its engine starts.
+    val awaiting =
+        quota == null &&
+            chat?.exclusiveSuspended != true &&
+            delivery.sending.any { !it.held && it.label.isEmpty() }
+    val awaitingSince =
+        if (awaiting) delivery.sending.first { !it.held && it.label.isEmpty() }.message.createdAt
+        else null
+    val queuedToStart = chat?.run?.status == "queued" && chatWaitNotice(chat.run) == null
     val working =
         remember(
             live.events,
+            live.entries,
             running,
+            awaitingSince,
+            queuedToStart,
             waitingTasks,
             currentSubagents,
             chat?.agentName,
+            agent,
             chat?.run?.startedAt,
         ) {
-            if (!running) null
+            if (!running && awaitingSince == null) null
             else
-                waitingTasks?.let {
-                    waitingStep(it)
-                        .copy(subagents = waitingForSubagents(it.taskIds, currentSubagents))
-                } ?: workingStep(live.events, chat?.agentName.orEmpty(), chat?.run?.startedAt)
+                waitingTasks
+                    ?.takeIf { awaitingSince == null }
+                    ?.let {
+                        waitingStep(it)
+                            .copy(subagents = waitingForSubagents(it.taskIds, currentSubagents))
+                    }
+                    ?: workingStep(
+                        live.events,
+                        chat?.agentName ?: state.agents.find { it.id == agent }?.name.orEmpty(),
+                        chat?.run?.startedAt,
+                        live.entries,
+                        awaitingSince,
+                        queuedToStart,
+                    )
         }
-    val conversationError = conversationError(chat)
+    val sideChat = chat?.let { if (readOnly) it.copy(canAskSideQuestion = false) else it }
+    val sideStatus = sideChat?.takeIf(::hasSideQuestionAction)?.let { SideQuestionStatus(it, side) }
+    // The reply being written is the agent's sign of life: the indicator steps aside meanwhile.
+    val streaming =
+        live.entries
+            .lastOrNull {
+                it.content is build.cairn.contracts.TimelineContent.A ||
+                    it.content is build.cairn.contracts.TimelineContent.B
+            }
+            ?.let {
+                (it.content as? build.cairn.contracts.TimelineContent.B)?.state == "running"
+            } == true
+    val wantsWorkingIndicator =
+        chat?.exclusiveSuspended != true &&
+            working != null &&
+            (!live.catchingUp || handedOff) &&
+            // A row carrying an action stays while the reply streams, with only its action shown,
+            // so the action never moves elsewhere and back.
+            (!streaming || sideStatus != null) &&
+            // The bar already shows the subagents it waits for.
+            !(subagentBar && working.subagents)
+    // After a reply streamed, the indicator returns only once the agent stays quiet for a moment,
+    // so the end of a reply or a pause between two sentences never makes it blink.
+    var showWorkingIndicator by remember(id) { mutableStateOf(wantsWorkingIndicator) }
+    var streamedLately by remember(id) { mutableStateOf(false) }
+    var quietWorking by remember(id) { mutableStateOf(false) }
+    LaunchedEffect(streaming) {
+        if (streaming) {
+            streamedLately = true
+            quietWorking = true
+        } else {
+            delay(1000)
+            quietWorking = false
+        }
+    }
+    LaunchedEffect(wantsWorkingIndicator) {
+        if (!wantsWorkingIndicator) {
+            showWorkingIndicator = false
+            if (working == null) streamedLately = false
+            return@LaunchedEffect
+        }
+        if (streamedLately) {
+            delay(1000)
+            streamedLately = false
+        }
+        showWorkingIndicator = true
+    }
+    // The indicator's row lives for the turn and for its closing animation after it.
+    var workingRow by remember(id) { mutableStateOf(working != null) }
+    LaunchedEffect(working != null) {
+        if (working != null) workingRow = true
+        else {
+            delay(320)
+            workingRow = false
+        }
+    }
+    // The last step stays on screen while the indicator closes.
+    val lastStep = remember(id) { arrayOfNulls<WorkingStep>(1) }
+    if (working != null) lastStep[0] = working
+    val shownStep = working ?: lastStep[0]
+    val sidePlacement =
+        when {
+            sideStatus == null -> null
+            showWorkingIndicator && working?.waiting != null -> SideQuestionPlacement.Waiting
+            showWorkingIndicator -> SideQuestionPlacement.Working
+            fullscreen -> SideQuestionPlacement.FullscreenHeader
+            else -> SideQuestionPlacement.Header
+        }
+    val sideFocusFallback = remember(id) { FocusRequester() }
+    val sideButtonFocus =
+        key(id) { rememberSideQuestionButtonFocus(sidePlacement, sideFocusFallback) }
+    val conversationError = conversationError(chat, readOnly)
     val error = conversationError?.takeUnless {
         quota != null && (isQuotaMessage(it) || it == quota.message)
     }
@@ -669,6 +548,8 @@ internal fun ChatPage(
         remember(error, chat?.id, chat?.run?.id, chat?.run?.finishedAt) { mutableStateOf(false) }
     val selectedAgent = state.agents.find { it.id == (chat?.agentId ?: agent) }
     val currentProvider = chat?.run?.snapshot?.agent?.provider ?: selectedAgent?.provider ?: "codex"
+    val editedMessage = chat?.messages?.firstOrNull { it.id == editing }
+    val editedProvider = editedMessage?.provider?.ifBlank { currentProvider }
     val chosenProvider = provider.ifBlank { currentProvider }
     val switchingProvider = chat?.run != null && chosenProvider != currentProvider
     val conversationAssistant = chat?.run?.snapshot?.agent
@@ -691,11 +572,12 @@ internal fun ChatPage(
     val defaultReasoning = inheritedAssistant?.reasoning.orEmpty()
     val defaultSpeed = inheritedAssistant?.speed.orEmpty()
     fun chooseProvider(value: String) {
+        val saved = editedMessage?.takeIf { editedProvider == value }
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
         provider = value
-        model = ""
-        reasoning = ""
-        speed = ""
+        model = saved?.model.orEmpty()
+        reasoning = saved?.reasoning.orEmpty()
+        speed = saved?.speed.orEmpty()
     }
     val planEnabled = live.state?.planTurnsEnabled == true
     // Editing an accepted queued Plan request preserves its existing boundary.
@@ -742,8 +624,31 @@ internal fun ChatPage(
             selectedAgent?.access?.projects == null ||
                 it.id in selectedAgent.access.projects.orEmpty()
         }
-    val delivery = chatDelivery(chat, live.entries, outgoing)
     val pending = delivery.queued
+    // The running turn keeps its coding agent, model, reasoning and speed: a message changing
+    // them waits for the next turn, as the server requires.
+    val runningAgent = chat?.run?.snapshot?.agent
+    val changesRunningAgent =
+        runningAgent != null &&
+            (switchingProvider ||
+                (model.isNotEmpty() && model != runningAgent.model) ||
+                (reasoning.isNotEmpty() && reasoning != runningAgent.reasoning) ||
+                (speed.isNotEmpty() && speed != runningAgent.speed.ifEmpty { "standard" }))
+    // While the agent works, a message joins its turn unless it must wait for the next one.
+    // A turn being stopped or compacting reads no steering: a message waits for the next turn.
+    val steerable =
+        chat?.run?.cancelRequestedAt == null && chat?.run?.chatExecution?.operation != "compact"
+    val steers =
+        active && steerable && chat?.paused != true && !changesRunningAgent && !steerBlocked
+    // After a Stop or a failed turn, the next message resumes an empty queue, whoever paused it.
+    // A queue paused after a successful turn, or holding messages, keeps holding what is added.
+    val resumesOnSend = resumesOnSend(chat, pending.size)
+    val held = chat?.paused == true && !resumesOnSend
+    // Saving an edit keeps the queued message where it was, unless its new choices must wait for
+    // the next turn.
+    val editedMode =
+        if (changesRunningAgent || steerBlocked) "queue"
+        else pending.find { it.id == editing }?.mode ?: "queue"
     val questions = chat?.questions.orEmpty().filter { it.status == "pending" }
     // Files over the limits stay visible as refused cards; the others join the draft.
     fun attach(
@@ -814,7 +719,7 @@ internal fun ChatPage(
         if (readOnly || noAgent) return
         vm.perform {
             require(!plan || (planAllowed && planAvailable)) {
-                "Le mode Plan nécessite Codex ou Claude Code. Désactivez Plan pour une demande ordinaire."
+                "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
             }
             val chatId =
                 id
@@ -888,6 +793,7 @@ internal fun ChatPage(
                         plan = plan,
                         speed = selectedSpeed,
                     )
+            val resumes = editing == null && resumesOnSend
             try {
                 val edited = editing
                 if (edited == null)
@@ -913,6 +819,7 @@ internal fun ChatPage(
                     api.editChatMessage(
                         EditChatMessageInput(chatId = chatId, messageId = edited, message = content)
                     )
+                if (resumes) api.setChatPaused(SetChatPausedInput(chatId = chatId, paused = false))
             } catch (e: Exception) {
                 outgoing = null
                 if (planApproval != null && e is ApiException && e.status == 409) {
@@ -926,6 +833,13 @@ internal fun ChatPage(
             if (id == null) {
                 // Plan mode follows the first message into the conversation it created.
                 if (plan) vm.chatDrafts[chatId] = ChatDraft(plan = true)
+                outgoing?.let {
+                    val now = System.currentTimeMillis()
+                    vm.firstMessages.values.removeAll {
+                        now - it.openedAt > FIRST_MESSAGE_HANDOFF_MS
+                    }
+                    vm.firstMessages[chatId] = FirstMessage(it, now)
+                }
                 openChat(chatId)
             }
         }
@@ -948,6 +862,86 @@ internal fun ChatPage(
         planning = message.plan == true
         speed = message.speed
         attachments = message.attachments.map { DraftAttachment(it) }
+    }
+    // A turn that failed or stopped returns the messages it never delivered to the person who
+    // wrote them: they come back to their composer, ahead of any draft, and leave the
+    // conversation so no other device restores them again. Restoring waits for an edit or a
+    // send to finish.
+    val restored = remember(id) { mutableSetOf<String>() }
+    val me = state.session.account?.id
+    val returned = returnedMessages(chat, me, restored)
+    LaunchedEffect(returned.map { it.id }, readOnly, editing, state.busy, selected) {
+        val current = chat ?: return@LaunchedEffect
+        // Only the conversation shown restores: a neighbouring page shows a cached copy.
+        if (
+            !selected ||
+                returned.isEmpty() ||
+                readOnly ||
+                state.busy ||
+                current.lifecycle != "active"
+        )
+            return@LaunchedEffect
+        // The message being edited came back: the edit becomes an ordinary draft, which
+        // already holds it, so only the returned copy is withdrawn.
+        returned
+            .find { it.id == editing }
+            ?.let { edited ->
+                restored += edited.id
+                editing = null
+                withContext(kotlinx.coroutines.NonCancellable) {
+                    try {
+                        vm.api.deleteChatMessage(
+                            ChatMessageReference(chatId = current.id, messageId = edited.id)
+                        )
+                    } catch (e: build.cairn.app.data.ApiException) {
+                        if (e.status != 404) vm.report(e)
+                    } catch (e: Exception) {
+                        vm.report(e)
+                    }
+                }
+                return@LaunchedEffect
+            }
+        if (editing != null) return@LaunchedEffect
+        returned.forEach { restored += it.id }
+        // A send whose response was lost and whose message came back starts over with a new
+        // identifier.
+        if (returned.any { it.id == submissionId }) {
+            submissionKey = ""
+            submissionId = ""
+        }
+        // The message comes back as written: its plan request and agent choices included.
+        // A draft already written keeps its own agent choices; a plan request stays one.
+        val empty = draft.isBlank() && attachments.isEmpty()
+        val restoredDraft = restoredComposer(returned, draft)
+        composer.setTextAndPlaceCursorAtEnd(restoredDraft.text)
+        val kept = attachments.map { it.attachment.id }.toSet()
+        attachments =
+            attachments +
+                restoredDraft.attachments.filter { it.id !in kept }.map { DraftAttachment(it) }
+        if (empty) {
+            provider = restoredDraft.provider.ifBlank { currentProvider }
+            model = restoredDraft.model
+            reasoning = restoredDraft.reasoning
+            speed = restoredDraft.speed
+        }
+        planning = planning || restoredDraft.plan
+        // Restoring recomposes this screen and restarts the effect: the withdrawal must finish.
+        withContext(kotlinx.coroutines.NonCancellable) {
+            try {
+                returned.forEach {
+                    try {
+                        vm.api.deleteChatMessage(
+                            ChatMessageReference(chatId = current.id, messageId = it.id)
+                        )
+                    } catch (e: build.cairn.app.data.ApiException) {
+                        // Another device of the same person restored and withdrew it first.
+                        if (e.status != 404) throw e
+                    }
+                }
+            } catch (e: Exception) {
+                vm.report(e)
+            }
+        }
     }
     // Leaving plan mode is explicit: this queues an ordinary turn in the same conversation, with
     // the agent's usual permissions.
@@ -1075,6 +1069,14 @@ internal fun ChatPage(
                             choosing = true
                         },
                     ) {
+                        if (sideChat != null && sideStatus != null && !showWorkingIndicator)
+                            SideQuestionButton(
+                                sideChat,
+                                side,
+                                sideButtonFocus,
+                                size = 40.dp,
+                                status = sideStatus,
+                            )
                         val files = live.state?.artifacts?.size ?: 0
                         if (id != null) {
                             Box {
@@ -1098,7 +1100,7 @@ internal fun ChatPage(
                                     }
                             }
                         }
-                        Box {
+                        Box(Modifier.focusRequester(sideFocusFallback)) {
                             ActionIcon("Options de la conversation", CairnIcons.More) {
                                 menu = true
                             }
@@ -1197,8 +1199,10 @@ internal fun ChatPage(
                                     },
                                 )
                                 chat?.let { current ->
-                                    // Resuming needs access; reading and stopping do not.
-                                    if (!(readOnly && current.paused))
+                                    // Resuming needs access; reading and stopping do not. After
+                                    // a Stop or failure with nothing waiting, the next message
+                                    // resumes the conversation, as on the web.
+                                    if (!(readOnly && current.paused) && !resumesOnSend)
                                         DropdownMenuItem(
                                             text = {
                                                 Text(
@@ -1259,7 +1263,7 @@ internal fun ChatPage(
                                     },
                                 )
                                 chat?.let { current ->
-                                    if (active || current.wakeup != null) {
+                                    if (current.run?.stoppable == true || current.wakeup != null) {
                                         HorizontalDivider()
                                         DropdownMenuItem(
                                             text = {
@@ -1294,8 +1298,18 @@ internal fun ChatPage(
                             Modifier.weight(1f).padding(start = 16.dp),
                             style = MaterialTheme.typography.titleSmall,
                         )
-                        ActionIcon("Quitter le plein écran", Icons.Default.Close) {
-                            fullscreen = false
+                        if (sideChat != null && sideStatus != null && !showWorkingIndicator)
+                            SideQuestionButton(
+                                sideChat,
+                                side,
+                                sideButtonFocus,
+                                size = 40.dp,
+                                status = sideStatus,
+                            )
+                        Box(Modifier.focusRequester(sideFocusFallback)) {
+                            ActionIcon("Quitter le plein écran", Icons.Default.Close) {
+                                fullscreen = false
+                            }
                         }
                     }
                 if (choosing) {
@@ -1415,8 +1429,10 @@ internal fun ChatPage(
                 if (error != null && !errorDismissed && isOpenCodePrivacyError(error))
                     OpenCodePrivacyNotice(
                         enabled = !state.busy,
+                        // A message that went back to the composer is retried by sending it again.
                         retry =
-                            if (readOnly) null else ({ if (chat != null) setPaused(chat, false) }),
+                            if (readOnly || returnedTurn) null
+                            else ({ if (chat != null) setPaused(chat, false) }),
                         create = if (readOnly) null else create,
                         dismiss = { errorDismissed = true },
                     )
@@ -1532,12 +1548,18 @@ internal fun ChatPage(
                             }
                         if (chat?.sessionRestartRequested == true && !readOnly)
                             Text(
-                                "Écrivez un nouveau message, puis reprenez la file pour continuer.",
+                                if (held) "Reprenez la file pour démarrer la nouvelle session."
+                                else "Votre prochain message démarre la nouvelle session.",
                                 Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                        val cancelled = chat?.messages.orEmpty().filter { it.status == "cancelled" }
+                        // Cancelled by a deletion and restored from the trash: returned messages
+                        // go to their author's composer instead.
+                        val cancelled =
+                            chat?.messages.orEmpty().filter {
+                                it.status == "cancelled" && it.returnedTo == null
+                            }
                         if (cancelled.isNotEmpty()) {
                             TextButton({ cancelledExpanded = !cancelledExpanded }) {
                                 Text("Messages annulés (${cancelled.size})")
@@ -1561,39 +1583,37 @@ internal fun ChatPage(
                                     }
                                 }
                         }
-                        if (live.catchingUp && id != null) {
-                            Column(
-                                Modifier.weight(1f).fillMaxWidth(),
-                                verticalArrangement =
-                                    Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                            ) {
-                                CircularProgressIndicator(Modifier.size(28.dp))
-                                Text(
-                                    live.error ?: live.status,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        } else {
-                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            if (live.catchingUp && id != null && !handedOff) {
+                                OpeningOutline(live.error ?: live.status, Modifier.fillMaxSize())
+                            } else {
                                 LazyColumn(
                                     Modifier.fillMaxSize()
-                                        .historyVisibility(positionReady)
+                                        // A conversation just created has no reading position to
+                                        // restore: it shows its first message rising at once.
+                                        .historyVisibility(positionReady || handedOff)
+                                        .firstMessageRise(listState) { rise.value }
                                         .testTag("conversation-history")
                                         .historyFollowGesture(followGesture),
                                     state = listState,
                                     overscrollEffect = rememberHistoryOverscroll(),
-                                    contentPadding = PaddingValues(16.dp),
-                                    // A short history sits above the composer, so older pages
-                                    // appear above it.
-                                    verticalArrangement =
-                                        Arrangement.spacedBy(
-                                            12.dp,
-                                            if (id == null) Alignment.Top else Alignment.Bottom,
+                                    // The indicator's row comes last: its spacing is part of
+                                    // the bottom padding, so adding or removing it moves nothing.
+                                    contentPadding =
+                                        PaddingValues(
+                                            start = 16.dp,
+                                            top = 16.dp,
+                                            end = 16.dp,
+                                            bottom =
+                                                if (workingRow && (id != null || launching)) 4.dp
+                                                else 16.dp,
                                         ),
+                                    // As on the web, a short conversation starts at the top,
+                                    // where its reply is written.
+                                    verticalArrangement =
+                                        Arrangement.spacedBy(12.dp, Alignment.Top),
                                 ) {
-                                    if (id == null)
+                                    if (id == null && !launching)
                                         item(key = "new-conversation") {
                                             NewConversationIntro(
                                                 // Members start conversations only with the
@@ -1612,46 +1632,48 @@ internal fun ChatPage(
                                                 chooseProject = { project = it },
                                             )
                                         }
-                                    items(timeline, key = { it.key }) {
-                                        CompositionLocalProvider(
-                                            LocalOpenSubagent provides openSubagent,
-                                            LocalSideQuestions provides sideActions,
-                                            LocalLiveWait provides
-                                                chat?.let {
-                                                    LiveWait(
-                                                        liveWakeup(it),
-                                                        it.paused,
-                                                        pauseWait,
-                                                        settled = it.run?.status == "succeeded",
-                                                        busy = state.busy,
-                                                        openRun = openRun,
-                                                        openChat = openChat,
-                                                    )
-                                                },
-                                        ) {
-                                            TimelineRow(
-                                                vm,
-                                                it,
-                                                chat?.agentName ?: "Cairn",
-                                                rendering,
-                                                hideRunning = chat?.run?.status == "running",
-                                                active = active,
-                                                livePlan = livePlan,
-                                                implement =
-                                                    if (it.key == implementable)
-                                                        ({ implementPlan(it) })
-                                                    else null,
-                                                canImplement =
-                                                    !readOnly &&
-                                                        !state.busy &&
-                                                        !active &&
-                                                        pending.isEmpty() &&
-                                                        delivery.sending.isEmpty() &&
-                                                        editing == null &&
-                                                        draft.isBlank() &&
-                                                        attachments.isEmpty() &&
-                                                        rejected.isEmpty(),
-                                            )
+                                    items(timeline, key = { messageKey(it) }) {
+                                        Box(Modifier.animateItem(arrivalFade, null, null)) {
+                                            CompositionLocalProvider(
+                                                LocalOpenSubagent provides openSubagent,
+                                                LocalSideQuestions provides sideActions,
+                                                LocalLiveWait provides
+                                                    chat?.let {
+                                                        LiveWait(
+                                                            liveWakeup(it),
+                                                            it.paused,
+                                                            pauseWait,
+                                                            settled = it.run?.status == "succeeded",
+                                                            busy = state.busy,
+                                                            openRun = openRun,
+                                                            openChat = openChat,
+                                                        )
+                                                    },
+                                            ) {
+                                                TimelineRow(
+                                                    vm,
+                                                    it,
+                                                    chat?.agentName ?: "Cairn",
+                                                    rendering,
+                                                    hideRunning = chat?.run?.status == "running",
+                                                    active = active,
+                                                    livePlan = livePlan,
+                                                    implement =
+                                                        if (it.key == implementable)
+                                                            ({ implementPlan(it) })
+                                                        else null,
+                                                    canImplement =
+                                                        !readOnly &&
+                                                            !state.busy &&
+                                                            !active &&
+                                                            pending.isEmpty() &&
+                                                            delivery.sending.isEmpty() &&
+                                                            editing == null &&
+                                                            draft.isBlank() &&
+                                                            attachments.isEmpty() &&
+                                                            rejected.isEmpty(),
+                                                )
+                                            }
                                         }
                                     }
                                     chat
@@ -1812,9 +1834,11 @@ internal fun ChatPage(
                                                 CompletionEvidence(outcome, chat.agentName)
                                             }
                                         }
-                                    items(delivery.sending, key = { "sending:${it.message.id}" }) {
-                                        sending ->
-                                        Column {
+                                    items(
+                                        delivery.sending,
+                                        key = { "message:${it.message.id}" },
+                                    ) { sending ->
+                                        Column(Modifier.animateItem(arrivalFade, null, null)) {
                                             MessageRow(
                                                 vm,
                                                 user = true,
@@ -1827,12 +1851,15 @@ internal fun ChatPage(
                                                 chat?.agentName ?: "Cairn",
                                                 planRequest = sending.message.plan == true,
                                             )
-                                            Text(
-                                                sending.label,
-                                                Modifier.align(Alignment.End).padding(end = 16.dp),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            )
+                                            if (sending.label.isNotEmpty())
+                                                Text(
+                                                    sending.label,
+                                                    Modifier.align(Alignment.End)
+                                                        .padding(end = 16.dp),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color =
+                                                        MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
                                         }
                                     }
                                     if (chat?.exclusiveSuspended == true)
@@ -1842,26 +1869,58 @@ internal fun ChatPage(
                                                 color = signal.warning,
                                             )
                                         }
-                                    else if (
-                                        working != null &&
-                                            !live.catchingUp &&
-                                            // The bar already shows the subagents it waits for.
-                                            !(subagentBar && working.subagents)
-                                    )
-                                        item(key = "agent-working") { WorkingIndicator(working) }
+                                    else if (workingRow && (id != null || launching))
+                                        item(key = "agent-working") {
+                                            // The indicator opens and closes its own height, so
+                                            // the conversation glides instead of jumping.
+                                            androidx.compose.animation.AnimatedVisibility(
+                                                showWorkingIndicator && shownStep != null,
+                                                enter =
+                                                    fadeIn(tween(200)) +
+                                                        expandVertically(tween(260)),
+                                                exit =
+                                                    fadeOut(tween(160)) +
+                                                        shrinkVertically(tween(260)),
+                                            ) {
+                                                shownStep?.let { step ->
+                                                    WorkingIndicator(
+                                                        step,
+                                                        quiet = quietWorking,
+                                                        action =
+                                                            if (
+                                                                sideChat != null &&
+                                                                    sideStatus != null
+                                                            ) {
+                                                                {
+                                                                    SideQuestionButton(
+                                                                        sideChat,
+                                                                        side,
+                                                                        sideButtonFocus,
+                                                                        status = sideStatus,
+                                                                    )
+                                                                }
+                                                            } else null,
+                                                    )
+                                                }
+                                            }
+                                        }
                                 }
                                 HistoryStatus(
                                     live,
                                     listState,
                                     loadOlder,
-                                    (live.error ?: live.status).takeIf {
-                                        live.status != "En direct"
-                                    },
+                                    // A conversation opened on the message just sent shows
+                                    // the agent thinking, not its connection.
+                                    live.error
+                                        ?: live.status.takeIf {
+                                            it != "En direct" && !(handedOff && live.catchingUp)
+                                        },
                                 )
                                 HistoryBottomButton(listState, follow, "Derniers messages") {
                                     follow = true
                                 }
                             }
+                            if (selected) SideQuestionAnnouncement(sideStatus)
                         }
                         if (!fullscreen) requestPlan?.let { PlanBar(it) }
                         if (subagentBar) SubagentBar(currentSubagents, active, openSubagent)
@@ -1925,11 +1984,6 @@ internal fun ChatPage(
                                 icon = CairnIcons.Shield,
                                 maxLines = 4,
                             )
-                        if (chat != null)
-                            SideQuestionCard(
-                                if (readOnly) chat.copy(canAskSideQuestion = false) else chat,
-                                side,
-                            )
                         if (!fullscreen)
                             Surface(
                                 Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -1987,7 +2041,7 @@ internal fun ChatPage(
                                     if (planBlocked)
                                         Text(
                                             if (planAllowed)
-                                                "Le mode Plan nécessite Codex ou Claude Code. Choisissez un assistant compatible ou désactivez Plan pour une demande ordinaire."
+                                                "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Choisissez un assistant compatible ou désactivez Plan pour une demande ordinaire."
                                             else
                                                 "Plan est désactivé pour cette installation. Activez-le dans les paramètres ou désactivez Plan pour une demande ordinaire.",
                                             Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
@@ -2038,9 +2092,30 @@ internal fun ChatPage(
                                                 selection = inserted.selection
                                             }
                                         }
+                                    val lifecycle = LocalLifecycleOwner.current.lifecycle
+                                    LaunchedEffect(
+                                        lifecycle,
+                                        composerEnabled,
+                                        composerFocusRequest,
+                                    ) {
+                                        if (
+                                            id == null &&
+                                                composerEnabled &&
+                                                focusedComposerRequest != composerFocusRequest
+                                        ) {
+                                            // Wait for the outgoing screen or dialog to release
+                                            // focus.
+                                            lifecycle.withResumed {
+                                                if (composerFocus.requestFocus()) {
+                                                    focusedComposerRequest = composerFocusRequest
+                                                }
+                                            }
+                                        }
+                                    }
                                     BasicTextField(
                                         composer,
                                         Modifier.fillMaxWidth()
+                                            .focusRequester(composerFocus)
                                             // Images pasted or inserted from the keyboard join the
                                             // attachments.
                                             .contentReceiver { content ->
@@ -2069,7 +2144,7 @@ internal fun ChatPage(
                                             SkillMentionHighlight(skillNames, skillMentionStyle()),
                                         lineLimits =
                                             TextFieldLineLimits.MultiLine(maxHeightInLines = 4),
-                                        enabled = !state.busy && !readOnly && !noAgent,
+                                        enabled = composerEnabled,
                                         decorator = { inner ->
                                             Box {
                                                 if (draft.isEmpty())
@@ -2080,12 +2155,14 @@ internal fun ChatPage(
                                                             "Réservé aux personnes ayant accès à cet agent"
                                                         else if (planRequested)
                                                             "Que faut-il planifier ? Rien ne sera modifié"
-                                                        else if (chat?.paused == true)
+                                                        else if (held)
                                                             if (liveWakeup(chat) != null)
                                                                 "Ajouter à la file — annule l’attente"
                                                             else "Ajouter à la file…"
                                                         else if (liveWakeup(chat) != null)
                                                             "Répondre maintenant annule l’attente"
+                                                        else if (steers)
+                                                            "Écrire à l’agent pendant qu’il travaille…"
                                                         else if (active) "Ajouter un message…"
                                                         else if (skillOptions.isNotEmpty())
                                                             "Votre message… $ pour les skills"
@@ -2143,6 +2220,13 @@ internal fun ChatPage(
                                                 defaultSpeed = defaultSpeed,
                                                 changeSpeed = { speed = it },
                                                 onReasoningIntent = ::setResumeReasoningIntent,
+                                                catalogs = state.modelCatalogs,
+                                                savedProvider = editedProvider ?: currentProvider,
+                                                refreshCatalog = {
+                                                    vm.refreshModels(it, availabilityOnly = true)
+                                                },
+                                                openConnections =
+                                                    openConnections.takeIf { state.isOwner },
                                             ) { m, r ->
                                                 model = m
                                                 reasoning = r
@@ -2180,24 +2264,25 @@ internal fun ChatPage(
                                         // stopping stays offered.
                                         val hasDraft =
                                             draft.isNotBlank() || attachments.isNotEmpty()
-                                        if (active && editing == null && hasDraft && !readOnly)
+                                        // During a reply, sending joins the agent's turn; the
+                                        // clock queues the message for the next one.
+                                        if (steers && editing == null && hasDraft && !readOnly)
                                             RoundAction(
-                                                "Intervenir maintenant",
-                                                CairnIcons.Steer,
+                                                "Envoyer après ce tour",
+                                                CairnIcons.Clock,
                                                 container =
                                                     MaterialTheme.colorScheme.primaryContainer,
                                                 content =
                                                     MaterialTheme.colorScheme.onPrimaryContainer,
                                                 outlined = false,
                                                 size = 40.dp,
-                                                enabled =
-                                                    canSend && !switchingProvider && !steerBlocked,
+                                                enabled = canSend,
                                             ) {
-                                                send(if (switchingProvider) "queue" else "steer")
+                                                send("queue")
                                             }
                                         if (
-                                            (active || chat?.wakeup != null) &&
-                                                (!hasDraft || readOnly)
+                                            (chat?.run?.stoppable == true ||
+                                                chat?.wakeup != null) && (!hasDraft || readOnly)
                                         )
                                             RoundAction(
                                                 "Arrêter",
@@ -2210,7 +2295,12 @@ internal fun ChatPage(
                                             }
                                         else
                                             IconButton(
-                                                onClick = { send("queue") },
+                                                onClick = {
+                                                    send(
+                                                        if (editing != null) editedMode
+                                                        else if (steers) "steer" else "queue"
+                                                    )
+                                                },
                                                 enabled = canSend,
                                                 modifier =
                                                     Modifier.size(48.dp)
@@ -2245,11 +2335,12 @@ internal fun ChatPage(
                                                     ) {
                                                         Icon(
                                                             if (editing != null) Icons.Default.Check
-                                                            else if (active || chat?.paused == true)
+                                                            else if (!steers && (active || held))
                                                                 Icons.Default.Add
                                                             else CairnIcons.Up,
                                                             if (editing != null) "Modifier"
-                                                            else if (active || chat?.paused == true)
+                                                            else if (steers) "Envoyer maintenant"
+                                                            else if (active || held)
                                                                 "Ajouter à la file"
                                                             else "Envoyer",
                                                             Modifier.size(18.dp),
@@ -2290,6 +2381,11 @@ internal fun ChatPage(
                         followGesture.syncFollow(false)
                         follow = false
                         sideScope.launch {
+                            if (inputMode.inputMode == InputMode.Keyboard) {
+                                // The working-row opener can scroll out of view with the reply.
+                                withFrameNanos {}
+                                runCatching { sideFocusFallback.requestFocus() }
+                            }
                             listState.animateScrollToItem(index + if (id == null) 1 else 0)
                         }
                     } else side.unreachable(itemId, replyEventId)
@@ -2383,348 +2479,59 @@ internal fun ChatPage(
     }
 }
 
+/**
+ * A conversation never read before opens on the outline of one, under the header the Fil names, as
+ * on the web, instead of a centred spinner.
+ */
 @Composable
-internal fun QuestionDialog(
-    vm: CairnViewModel,
-    state: Workspace,
-    question: ChatQuestion,
-    questions: List<ChatQuestion>,
-    select: (ChatQuestion) -> Unit,
-    close: () -> Unit,
-) {
-    val supported = question.fields.isNotEmpty() && question.fields.all { it.supportsAnswers }
-    // Private answers never enter SavedState or on-disk drafts.
-    var answers by remember(question.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
-    var selected by remember(question.id) { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
-    var submission by remember(question.id) { mutableStateOf("") }
-    var submissionKey by remember(question.id) { mutableStateOf("") }
-    Dialog(
-        onDismissRequest = { if (!state.busy) close() },
-        properties =
-            DialogProperties(
-                usePlatformDefaultWidth = false,
-                securePolicy =
-                    if (question.fields.any { it.secret }) SecureFlagPolicy.SecureOn
-                    else SecureFlagPolicy.Inherit,
-            ),
+internal fun OpeningOutline(status: String, modifier: Modifier = Modifier) {
+    val pulse = rememberInfiniteTransition(label = "opening")
+    val alpha by
+        pulse.animateFloat(
+            0.45f,
+            1f,
+            infiniteRepeatable(tween(900), RepeatMode.Reverse),
+            label = "opening-alpha",
+        )
+    val shade = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = alpha)
+    Column(
+        modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
     ) {
-        Scaffold(
-            modifier = Modifier.imePadding(),
-            topBar = { TopAppBar(title = { Text("Votre réponse") }) },
-        ) { padding ->
-            Column(Modifier.padding(padding).fillMaxSize()) {
-                ConnectionFeedbackNotice()
-                Box(Modifier.weight(1f)) {
-                    Page {
-                        Text(
-                            if (question.blocking) "L’agent attend votre réponse."
-                            else "Répondez quand vous êtes prêt."
-                        )
-                        if (questions.size > 1)
-                            Choice(
-                                "Question",
-                                question.id,
-                                questions.map {
-                                    it.id to it.fields.firstOrNull()?.title.orEmpty().take(100)
-                                },
-                            ) { key ->
-                                select(questions.first { it.id == key })
-                            }
-                        if (!supported)
-                            Text(
-                                "Cette question utilise un format non pris en charge. Mettez à jour l’installation Cairn, puis demandez à l’agent de reposer la question. Vous pouvez retirer cette demande ci-dessous.",
-                                color = MaterialTheme.colorScheme.error,
-                            )
-                        if (supported)
-                            question.fields.forEach { field ->
-                                Text(field.title, style = MaterialTheme.typography.titleMedium)
-                                field.options.forEach { option ->
-                                    val checked = selected[field.id].orEmpty().contains(option.id)
-                                    val toggle = {
-                                        val current = selected[field.id].orEmpty()
-                                        val next =
-                                            if (field.mode == "single") listOf(option.id)
-                                            else if (checked) current - option.id
-                                            else current + option.id
-                                        selected = selected + (field.id to next)
-                                    }
-                                    OutlinedCard(
-                                        onClick = toggle,
-                                        modifier = Modifier.fillMaxWidth(),
-                                        colors =
-                                            CardDefaults.outlinedCardColors(
-                                                containerColor =
-                                                    if (checked)
-                                                        MaterialTheme.colorScheme.secondaryContainer
-                                                    else MaterialTheme.colorScheme.surface
-                                            ),
-                                    ) {
-                                        Row(
-                                            Modifier.padding(12.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            if (field.mode == "multiple")
-                                                Checkbox(checked, { toggle() })
-                                            else RadioButton(checked, toggle)
-                                            Column {
-                                                Text(option.label)
-                                                if (option.recommended)
-                                                    Text(
-                                                        "Recommandé",
-                                                        color = MaterialTheme.colorScheme.primary,
-                                                    )
-                                                if (option.description.isNotBlank())
-                                                    Text(
-                                                        option.description,
-                                                        style = MaterialTheme.typography.bodySmall,
-                                                    )
-                                            }
-                                        }
-                                    }
-                                }
-                                if (field.options.isNotEmpty()) {
-                                    val minimum = field.minChoices ?: 1
-                                    val maximum =
-                                        if (field.mode == "single") 1
-                                        else field.maxChoices ?: field.options.size
-                                    val range =
-                                        if (minimum == maximum) "$minimum"
-                                        else "$minimum à $maximum"
-                                    Text(
-                                        if (field.mode == "multiple")
-                                            "Choisissez $range options, ou répondez en texte libre."
-                                        else "Choisissez une option, ou répondez en texte libre.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                    if (field.mode == "multiple") {
-                                        val count = selected[field.id].orEmpty().size
-                                        val detail =
-                                            when {
-                                                count > maximum ->
-                                                    " · Retirez ${count - maximum} choix"
-                                                count in 1 until minimum ->
-                                                    " · Encore ${minimum - count} choix"
-                                                else -> ""
-                                            }
-                                        Text(
-                                            "Choix sélectionnés : $count$detail",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color =
-                                                if (detail.isNotEmpty())
-                                                    MaterialTheme.colorScheme.error
-                                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    if (selected[field.id].orEmpty().isNotEmpty())
-                                        TextButton(
-                                            onClick = {
-                                                selected = selected + (field.id to emptyList())
-                                            }
-                                        ) {
-                                            Text("Effacer les choix")
-                                        }
-                                }
-                                if (field.secret)
-                                    OutlinedTextField(
-                                        answers[field.id].orEmpty(),
-                                        { answers = answers + (field.id to it.take(10000)) },
-                                        Modifier.fillMaxWidth(),
-                                        label = { Text("Réponse privée") },
-                                        visualTransformation = PasswordVisualTransformation(),
-                                        keyboardOptions = InputKeyboards.Password,
-                                    )
-                                else
-                                    Field(
-                                        if (field.options.isEmpty()) "Réponse"
-                                        else "Commentaire ou réponse libre",
-                                        answers[field.id].orEmpty(),
-                                        { answers = answers + (field.id to it.take(10000)) },
-                                        2,
-                                    )
-                            }
-                        state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                        TextButton(
-                            onClick = {
-                                vm.perform {
-                                    api.cancelChatQuestion(
-                                        ChatQuestionInput(
-                                            chatId = question.chatId,
-                                            questionId = question.id,
-                                        )
-                                    )
-                                    answers = emptyMap()
-                                    selected = emptyMap()
-                                    close()
-                                }
-                            },
-                            enabled = !state.busy,
-                        ) {
-                            Text("Ce n’est plus utile")
-                        }
-                    }
-                }
-                Row(
-                    Modifier.fillMaxWidth().padding(16.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    TextButton(onClick = close, enabled = !state.busy) { Text("Plus tard") }
-                    Button(
-                        onClick = {
-                            vm.perform {
-                                val values =
-                                    wireJson.encodeToJsonElement(
-                                        question.fields.associate { field ->
-                                            field.id to
-                                                QuestionAnswer(
-                                                    selected =
-                                                        field.options
-                                                            .filter {
-                                                                selected[field.id]
-                                                                    .orEmpty()
-                                                                    .contains(it.id)
-                                                            }
-                                                            .map { it.id },
-                                                    comment = answers[field.id].orEmpty().trim(),
-                                                )
-                                        }
-                                    )
-                                if (submissionKey != values.toString()) {
-                                    submissionKey = values.toString()
-                                    submission = UUID.randomUUID().toString()
-                                }
-                                api.answerChatQuestion(
-                                    AnswerChatQuestionInput(
-                                        chatId = question.chatId,
-                                        questionId = question.id,
-                                        answer =
-                                            QuestionAnswerInput(
-                                                id = submission,
-                                                answers = wireJson.decodeFromJsonElement(values),
-                                            ),
-                                    )
-                                )
-                                answers = emptyMap()
-                                selected = emptyMap()
-                                close()
-                            }
-                        },
-                        enabled =
-                            !state.busy &&
-                                supported &&
-                                question.fields.all {
-                                    it.accepts(selected[it.id].orEmpty(), answers[it.id].orEmpty())
-                                },
-                    ) {
-                        Text("Envoyer la réponse")
-                    }
-                }
-            }
-        }
-    }
-}
-
-/** Who and where, chosen directly on screen instead of through drop-down menus. */
-@Composable
-private fun NewConversationIntro(
-    agents: List<Agent>,
-    agent: String,
-    projects: List<Project>,
-    project: String,
-    enabled: Boolean,
-    chooseAgent: (String) -> Unit,
-    chooseProject: (String) -> Unit,
-) {
-    Column(Modifier.fillMaxWidth().testTag("new-conversation")) {
-        Text("On lance quoi ?", style = MaterialTheme.typography.headlineLarge)
-        Eyebrow("Avec", Modifier.padding(top = 20.dp, bottom = 10.dp))
-        androidx.compose.foundation.lazy.LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            items(agents, key = { it.id }) { item ->
-                AgentTile(item, item.id == agent, enabled) { chooseAgent(item.id) }
-            }
-        }
-        Eyebrow("Dans", Modifier.padding(top = 20.dp, bottom = 4.dp))
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SignalChip("Tous les projets autorisés", project.isEmpty()) {
-                if (enabled) chooseProject("")
-            }
-            projects.forEach {
-                SignalChip(it.name, project == it.id, leading = identityColor(it.id)) {
-                    if (enabled) chooseProject(it.id)
-                }
-            }
-        }
+        Box(
+            Modifier.align(Alignment.End)
+                .fillMaxWidth(0.45f)
+                .height(44.dp)
+                .background(shade, RoundedCornerShape(18.dp))
+        )
+        for (width in listOf(0.2f, 0.8f, 0.6f)) Box(
+            Modifier.fillMaxWidth(width).height(14.dp).background(shade, RoundedCornerShape(4.dp))
+        )
         Text(
-            "Écrivez votre message ou joignez un fichier pour commencer.",
-            Modifier.padding(top = 12.dp),
-            style = MaterialTheme.typography.bodyMedium,
+            status,
+            Modifier.fillMaxWidth().padding(top = 8.dp),
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
         )
     }
 }
 
-@Composable
-private fun AgentTile(agent: Agent, selected: Boolean, enabled: Boolean, choose: () -> Unit) {
-    val shape = RoundedCornerShape(22.dp)
-    Surface(
-        onClick = choose,
-        enabled = enabled,
-        shape = shape,
-        color =
-            if (selected) MaterialTheme.colorScheme.surface
-            else MaterialTheme.colorScheme.background,
-        border =
-            androidx.compose.foundation.BorderStroke(
-                if (selected) 2.dp else 1.dp,
-                if (selected) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.outlineVariant,
-            ),
-        modifier =
-            Modifier.width(104.dp).semantics {
-                this.selected = selected
-                role = androidx.compose.ui.semantics.Role.RadioButton
-            },
-    ) {
-        Column(
-            Modifier.padding(vertical = 14.dp, horizontal = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Box {
-                AgentAvatar(agent.name, agent.id, 48.dp)
-                if (selected)
-                    Box(
-                        Modifier.align(Alignment.BottomEnd)
-                            .offset(6.dp, 6.dp)
-                            .size(20.dp)
-                            .clip(androidx.compose.foundation.shape.CircleShape)
-                            .background(MaterialTheme.colorScheme.surface)
-                            .padding(2.dp)
-                            .clip(androidx.compose.foundation.shape.CircleShape)
-                            .background(MaterialTheme.colorScheme.primary),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            CairnIcons.Check,
-                            null,
-                            Modifier.size(11.dp),
-                            tint = MaterialTheme.colorScheme.onPrimary,
-                        )
-                    }
-            }
-            Text(
-                agent.name,
-                Modifier.padding(top = 10.dp),
-                style = MaterialTheme.typography.titleSmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                providerLabel(agent.provider),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-            )
-        }
+/** New rows of a conversation ease in; rows already shown never move or fade. */
+private val arrivalFade = tween<Float>(240, easing = FastOutSlowInEasing)
+
+private const val FIRST_MESSAGE_HANDOFF_MS = 5000L
+
+/**
+ * A new conversation rises as one, its first message and the agent thinking under it, from the
+ * composer to the top, where the reply is written.
+ */
+private fun Modifier.firstMessageRise(list: LazyListState, progress: () -> Float) = graphicsLayer {
+    val amount = progress()
+    if (amount > 0f) {
+        val info = list.layoutInfo
+        val bottom = info.visibleItemsInfo.lastOrNull()?.let { it.offset + it.size } ?: 0
+        translationY = (info.viewportEndOffset - bottom).coerceAtLeast(0) * amount
+        alpha = 1f - 0.5f * amount
     }
 }

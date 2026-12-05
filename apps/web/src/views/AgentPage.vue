@@ -6,7 +6,6 @@ import type { ReplaceAgentInput } from '../../../../packages/contracts/generated
 import type { ExecutionNode } from '../../../../packages/contracts/nodes'
 import type {
   AgentDraft,
-  ChipTone,
   Context,
   DelegationEffect,
   Preview,
@@ -29,6 +28,7 @@ import { providers as codingAgents } from '../../../../packages/contracts/accoun
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { createAgent } from '../../../../packages/contracts/generated/createAgent'
 import { deleteAgent } from '../../../../packages/contracts/generated/deleteAgent'
+import { getAgent } from '../../../../packages/contracts/generated/getAgent'
 import { getAgentPluginGrants } from '../../../../packages/contracts/generated/getAgentPluginGrants'
 import { listAgents } from '../../../../packages/contracts/generated/listAgents'
 import { listPluginPackages } from '../../../../packages/contracts/generated/listPluginPackages'
@@ -61,6 +61,13 @@ import {
   skillKey,
   skillLabel,
 } from '../agent-access'
+import {
+  grantChip as chip,
+  formatListNames as names,
+  AGENT_NAV_GROUPS as navGroups,
+  shortCount as short,
+  AGENT_SECTION_TITLES as titles,
+} from '../agent-page-meta'
 import { useAgentPeople } from '../agent-people'
 import { accessSummary } from '../agent-use'
 import {
@@ -83,6 +90,7 @@ import AgentSelection from '../components/AgentSelection.vue'
 import AssistantPicker from '../components/AssistantPicker.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import NewConversationLink from '../components/NewConversationLink.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiSwitch from '../components/UiSwitch.vue'
@@ -95,6 +103,7 @@ import {
   Trash2,
   TriangleAlert,
 } from '../icons'
+import { modelCatalogs } from '../models'
 import {
   grantDescription,
   grantDetails,
@@ -115,27 +124,6 @@ const isNew = computed(() => id.value === 'new')
 // A new agent keeps one creation identity, so retrying after a lost response never duplicates it.
 const creation = useResourceSave()
 const isMain = computed(() => id.value === MAIN_AGENT_ID)
-const titles: Record<SectionId, string> = {
-  identity: 'Identity & instructions',
-  model: 'Coding agent & model',
-  people: 'Who can use it',
-  projects: 'Projects',
-  skills: 'Skills',
-  mcps: 'MCP & tools',
-  plugins: 'Secrets & plugins',
-  nodes: 'Nodes',
-  sandbox: 'Execution mode',
-  powers: 'Elevated rights',
-  advanced: 'Limits',
-}
-const navGroups: { title: string, items: SectionId[] }[] = [
-  { title: 'Profile', items: ['identity', 'model'] },
-  { title: 'People', items: ['people'] },
-  { title: 'Resource access', items: ['projects', 'skills', 'mcps', 'plugins'] },
-  { title: 'Execution', items: ['nodes', 'sandbox'] },
-  { title: 'Elevated rights', items: ['powers'] },
-  { title: 'Advanced', items: ['advanced'] },
-]
 const section = computed<SectionId | undefined>(() => {
   const value = String(route.query.section ?? '')
   return value in titles ? value as SectionId : undefined
@@ -231,19 +219,6 @@ const skillItems = computed<SelectionItem[]>(() => {
     }
   })
 })
-
-function names(ids: string[], name: (id: string) => string, limit = 3) {
-  const listed = ids.slice(0, limit).map(name)
-  return ids.length > limit ? `${listed.join(', ')} +${ids.length - limit}` : listed.join(', ')
-}
-
-function short(value: string[] | null, total: number) {
-  return value === null ? 'All' : value.length ? `${value.length}/${Math.max(total, value.length)}` : 'None'
-}
-
-function chip(value: string[] | null): { tone: ChipTone, label: string } {
-  return value === null || value.length ? { tone: 'granted', label: 'Granted' } : { tone: 'none', label: 'None' }
-}
 
 const projectName = (project: string) => state.projects.find(item => item.id === project)?.name ?? 'Removed project'
 
@@ -361,7 +336,7 @@ const overview = computed(() => [
         section: 'powers' as const,
         title: 'Installation management',
         summary: access.value.installation ? 'On' : 'Off',
-        detail: access.value.installation ? 'Manages agents, projects, skills, MCP connections, missions and runs' : 'Cannot manage agents, projects or missions',
+        detail: access.value.installation ? 'Manages agents, projects, skills, MCP connections and conversations' : 'Cannot manage agents or projects',
         chip: access.value.installation ? { tone: 'power' as const, label: 'Power' } : undefined,
         power: true,
       },
@@ -803,11 +778,53 @@ function failed(e: unknown) {
     fieldErrors.value = { ...fieldErrors.value, [target]: message }
 }
 
-async function agentRequest<T>(_path: string, options: RequestInit): Promise<T> {
+async function requireCodingAgentConnection(value: AgentDraft['provider']) {
+  const models = modelCatalogs[value]
+  await models.checkConnection()
+  if (models.connection.failed)
+    throw new Error(`Couldn’t check the ${codingAgents[value].label} connection. Try saving again.`)
+  if (models.catalog.connected === false)
+    throw new Error(`Connect ${codingAgents[value].label} in Connections or choose another coding agent.`)
+}
+
+async function retryAgentCreation(input: CreateAgentInput, latest: (id: string) => CreateAgentInput): Promise<Agent> {
+  const agentId = input.creationId
+  if (agentId) {
+    try {
+      await requireCodingAgentConnection(input.settings.provider)
+    }
+    catch (connectionError) {
+      // Recover a committed identity without asking an unavailable engine to create it again.
+      try {
+        return await getAgent(api, { agentId })
+      }
+      catch (readError) {
+        if (!(readError instanceof ApiError && readError.status === 404))
+          throw readError
+      }
+
+      const current = latest(agentId)
+      if (current.settings.provider === input.settings.provider)
+        throw connectionError
+      await requireCodingAgentConnection(current.settings.provider)
+      return createAgent(api, current)
+    }
+  }
+
+  return createAgent(api, input)
+}
+
+async function agentRequest<T>(options: RequestInit, replaying: boolean, createBody: (id: string) => CreateAgentInput): Promise<T> {
   const payload = JSON.parse(options.body as string)
-  return (options.method === 'POST'
-    ? await createAgent(api, payload as CreateAgentInput)
-    : await replaceAgent(api, payload as ReplaceAgentInput)) as T
+  if (options.method === 'POST') {
+    const creation = payload as CreateAgentInput
+    return (replaying ? await retryAgentCreation(creation, createBody) : await createAgent(api, creation)) as T
+  }
+
+  const update = payload as ReplaceAgentInput
+  if (update.settings.provider !== agent.value?.provider)
+    await requireCodingAgentConnection(update.settings.provider)
+  return await replaceAgent(api, update) as T
 }
 
 async function commit(reapprove: string[]) {
@@ -820,15 +837,28 @@ async function commit(reapprove: string[]) {
   let result: Agent
   try {
     if (isNew.value) {
+      const replaying = creation.pendingCreation.value
+      if (!agent.value && !replaying)
+        await requireCodingAgentConnection(draft.value.provider)
+      const createBody = (creationId: string) => {
+        const profile = body(reapprove, nativeNodes)
+        return { creationId, settings: profile.settings, review: profile.review }
+      }
+
       result = await creation.save<Agent>('/agents', {
         body: () => body(reapprove, nativeNodes),
-        request: agentRequest,
-        createBody: creationId => ({ creationId, settings: body(reapprove, nativeNodes).settings, review: body(reapprove, nativeNodes).review }),
+        request: (_path, options) => agentRequest(options, replaying, createBody),
+        createBody,
         // A replayed creation updates the agent it created, at that agent's revision.
-        onCreated: (created) => { agent.value = created },
+        onCreated: (created) => {
+          agent.value = created
+          saved.value = draftOf(created)
+        },
       })
     }
     else if (profileChanged) {
+      if (draft.value.provider !== saved.value.provider)
+        await requireCodingAgentConnection(draft.value.provider)
       result = await replaceAgent(api, body(reapprove, nativeNodes))
     }
     else {
@@ -1061,9 +1091,9 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
         <RouterLink :to="{ path: '/rules', query: { agent: id } }" :class="linkButton" aria-label="Rules for this agent">
           Rules
         </RouterLink>
-        <RouterLink :to="{ path: '/chats', query: { agent: id } }" :class="linkButton" aria-label="Chat with this agent">
+        <NewConversationLink :query="{ agent: id }" :class="linkButton" aria-label="Chat with this agent">
           <Icon :name="MessageCircle" :size="15" /><span class="phone:hidden">Chat</span>
-        </RouterLink>
+        </NewConversationLink>
         <UiButton
           v-if="!isMain"
           size="small"
@@ -1223,6 +1253,8 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               v-model:speed="draft.speed"
               variant="field"
               :disabled="busy"
+              :saved-assistant="agent ? saved : undefined"
+              :require-connection="!agent || draft.provider !== saved.provider"
               :inherit="!!agent"
               :default-model="agent?.codingAgentDefaults?.[draft.provider]?.model || ''"
               :default-reasoning="agent?.codingAgentDefaults?.[draft.provider]?.reasoning || ''"
@@ -1456,7 +1488,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                   </AccessChip>
                 </p>
                 <p class="mt-1 text-xs leading-relaxed text-muted">
-                  Create and change agents (including their permissions), projects, skills, MCP connections, missions and runs across the whole installation, on behalf of the owner. Applies even when the access above is restricted. Exclusive reservations and plugin grants stay with you.
+                  Create and change agents (including their permissions), projects, skills, MCP connections and conversations across the whole installation, on behalf of the owner. Applies even when the access above is restricted. Exclusive reservations and plugin grants stay with you.
                 </p>
               </div>
               <UiSwitch v-model="draft.access.installation" power label="Installation management" />

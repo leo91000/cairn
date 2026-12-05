@@ -32,6 +32,22 @@ abstract class BackgroundWaitCases {
     protected open fun capture(name: String) {}
 
     @Test
+    fun stoppingDeferredCleanupUsesTheConversationStopAction() =
+        conversation("succeeded", recoveryPending = true) { server, _ ->
+            // The conversation can render while installation startup still disables its actions.
+            val stop = compose.onNode(hasContentDescription("Arrêter") and isEnabled())
+            compose.waitUntil(5000) { stop.isDisplayed() }
+            stop.performClick()
+            compose.onNodeWithText("Arrêter l’agent ?").assertIsDisplayed()
+            compose.onNodeWithText("Confirmer").performClick()
+            val request = generateSequence {
+                server.takeRequest(2, TimeUnit.SECONDS)
+            }
+                .firstOrNull { it.method == "POST" && it.path?.endsWith("/stop") == true }
+            assertTrue(request?.path?.contains("/api/chats/") == true)
+        }
+
+    @Test
     fun rejectedQuotaSwitchRemainsVisibleAfterOptionsRefresh() =
         conversation("running", quota = true, codingAgentChoices = true, rejectSwitch = true) { _, _
             ->
@@ -779,7 +795,7 @@ abstract class BackgroundWaitCases {
     fun savedCodexResumePreservesBlankModelForSpeedOnlyChange() =
         conversation("failed", quota = true, resumeBlankModelSpeedOnly = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose
                 .onNode(hasText("Modèle de la conversation") and isSelectable())
                 .assertIsSelected()
@@ -809,7 +825,7 @@ abstract class BackgroundWaitCases {
     fun savedCodexResumePreservesBlankModelForReasoningOnlyChange() =
         conversation("failed", quota = true, resumeBlankModelReasoning = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose
                 .onNode(hasText("Modèle de la conversation") and isSelectable())
                 .assertIsSelected()
@@ -837,6 +853,13 @@ abstract class BackgroundWaitCases {
             org.junit.Assert.assertEquals("high", selection["reasoning"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals("standard", selection["speed"]!!.jsonPrimitive.content)
         }
+
+    private fun openResumeModelPicker() {
+        // The quota card can render while installation startup still disables the picker.
+        val picker = compose.onNode(hasTestTag("model-picker") and isEnabled())
+        compose.waitUntil(10000) { picker.isDisplayed() }
+        picker.performClick()
+    }
 
     @Test
     fun relayedBackgroundWaitReplacesWorking() =
@@ -892,7 +915,7 @@ abstract class BackgroundWaitCases {
     fun failedResponseBannerCanBeDismissed() =
         conversation("failed") { _, _ ->
             val message =
-                "La réponse s’est arrêtée avant la fin. Reprenez la conversation pour continuer."
+                "La réponse s’est arrêtée avant la fin. Envoyez un message pour continuer."
             compose.onNodeWithText(message).assertIsDisplayed()
             compose
                 .onNode(
@@ -1219,6 +1242,7 @@ abstract class BackgroundWaitCases {
         usableAgents: (() -> List<String>)? = null,
         reason: String = "Attendre la CI",
         history: ((ChatWakeup?, Long) -> List<RunEvent>)? = null,
+        recoveryPending: Boolean = false,
         check: (MockWebServer, CairnViewModel) -> Unit,
     ) {
         MockWebServer().use { server ->
@@ -1248,6 +1272,9 @@ abstract class BackgroundWaitCases {
                         Run(
                             id = SAVED_RUN_ID,
                             status = status,
+                            executionBackend = if (recoveryPending) "firecracker" else null,
+                            nativeCleanupPending = recoveryPending.takeIf { it },
+                            recoveryPending = recoveryPending,
                             startedAt = now - 60_000,
                             resumeAvailable = hasSavedTurn && !resumePrelaunch,
                             sessionId =
@@ -1397,6 +1424,21 @@ abstract class BackgroundWaitCases {
 
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val path = request.path!!.substringBefore('?')
+                        if (recoveryPending && path.endsWith("/stop"))
+                            return MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody(
+                                    wireJson.encodeToString(
+                                        chat.copy(
+                                            paused = true,
+                                            run =
+                                                chat.run?.copy(
+                                                    status = "cancelled",
+                                                    recoveryPending = false,
+                                                ),
+                                        )
+                                    )
+                                )
                         if (codingAgentChoices && path.endsWith("/stop")) {
                             switching = false
                             return MockResponse()

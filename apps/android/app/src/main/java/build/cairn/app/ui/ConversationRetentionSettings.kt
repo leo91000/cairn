@@ -8,6 +8,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import build.cairn.app.data.CairnViewModel
 import build.cairn.contracts.ConversationRetention
 import build.cairn.contracts.GetConversationRetentionInput
+import build.cairn.contracts.SetConversationRetentionInput
 import build.cairn.contracts.getConversationRetention
 import build.cairn.contracts.setConversationRetention
 import kotlinx.coroutines.launch
@@ -15,28 +16,34 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun ConversationRetentionSettings(vm: CairnViewModel) {
     ConversationRetentionSettings(
-        load = {
-            vm.api.getConversationRetention(GetConversationRetentionInput()).inactivityDays
-        },
-        save = { days ->
-            vm.api.setConversationRetention(ConversationRetention(inactivityDays = days))
-        },
+        load = { vm.api.getConversationRetention(GetConversationRetentionInput()) },
+        save = { vm.api.setConversationRetention(it) },
     )
 }
 
 @Composable
-internal fun ConversationRetentionSettings(load: suspend () -> Int, save: suspend (Int) -> Unit) {
+internal fun ConversationRetentionSettings(
+    load: suspend () -> ConversationRetention,
+    save: suspend (SetConversationRetentionInput) -> ConversationRetention,
+) {
     var days by rememberSaveable { mutableStateOf("7") }
+    var reserve by rememberSaveable { mutableStateOf("0") }
+    var reserveSupported by remember { mutableStateOf(false) }
     var loaded by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    var confirming by rememberSaveable { mutableStateOf(false) }
+    var confirming by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var saved by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val valid = days.toIntOrNull()?.let { it in 0..36500 } == true
+    val valid =
+        days.toIntOrNull()?.let { it in 0..36500 } == true &&
+            (!reserveSupported || reserve.toIntOrNull()?.let { it in 0..4 } == true)
     LaunchedEffect(Unit) {
         try {
-            days = load().toString()
+            val policy = load()
+            days = policy.inactivityDays.toString()
+            reserve = (policy.nativeStartReserve ?: 0).toString()
+            reserveSupported = policy.nativeStartReserve != null
             loaded = true
         } catch (e: Exception) {
             error = e.message
@@ -48,7 +55,7 @@ internal fun ConversationRetentionSettings(load: suspend () -> Int, save: suspen
             style = MaterialTheme.typography.titleLarge,
         )
         Text(
-            "Supprime les environnements de travail après ce délai sans activité, y compris pour les conversations existantes. L’historique, les pièces jointes, toutes les versions des livrables et les liens partagés sont conservés. Les modifications non publiées, outils stockés dans l’environnement et autres fichiers de travail sont définitivement supprimés. Le prochain message crée un nouvel environnement et en informe l’agent. Indiquez 0 pour désactiver."
+            "Supprime les environnements de travail après ce délai sans activité, y compris pour les conversations existantes. Sur une node native qui manque de place pour démarrer une tâche, les environnements inactifs peuvent être supprimés plus tôt. L’historique, les pièces jointes, toutes les versions des livrables et les liens partagés sont conservés. Les modifications non publiées, outils stockés dans l’environnement et autres fichiers de travail sont définitivement supprimés. Le prochain message crée un nouvel environnement et en informe l’agent. Indiquez 0 pour désactiver."
         )
         Text(
             "Les agents actifs, messages en attente, questions ouvertes et réveils programmés sont protégés. Le délai part de la dernière activité ou de la fin du travail de l’agent. Lire une conversation ne relance pas le délai."
@@ -64,6 +71,21 @@ internal fun ConversationRetentionSettings(load: suspend () -> Int, save: suspen
                 enabled = !busy,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             )
+            if (reserveSupported) {
+                Field(
+                    "Démarrages en réserve par nœud natif",
+                    reserve,
+                    {
+                        reserve = it
+                        saved = false
+                    },
+                    enabled = !busy,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
+                Text(
+                    "Garde de la place pour jusqu’à quatre nouvelles conversations standard par nœud natif. Cairn peut faire expirer des environnements inactifs en arrière-plan. Indiquez 0 pour désactiver la réserve. Un délai d’inactivité de 0 suspend aussi la réserve."
+                )
+            }
             Button(
                 onClick = {
                     error = null
@@ -71,19 +93,32 @@ internal fun ConversationRetentionSettings(load: suspend () -> Int, save: suspen
                 },
                 enabled = !busy && valid,
             ) {
-                Text("Enregistrer le délai")
+                Text("Enregistrer les réglages")
             }
         } else if (error == null) LinearProgressIndicator()
         if (!confirming) error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        if (saved) Text("Délai enregistré")
+        if (saved) Text("Réglages enregistrés")
     }
     if (confirming) {
-        Confirm(
-            "Enregistrer le délai ?",
-            if (days.toIntOrNull() == 0)
+        val confirmation =
+            if (days.toIntOrNull() == 0) {
                 "Le nettoyage automatique sera désactivé. Les fichiers de travail déjà supprimés ne peuvent pas être récupérés."
-            else
-                "Les environnements inactifs depuis $days jours seront définitivement supprimés, y compris pour les conversations existantes. L’historique, les pièces jointes et les livrables sont conservés. Les modifications non publiées ne pourront pas être récupérées.",
+            } else {
+                "Les environnements inactifs depuis $days jours seront définitivement supprimés, y compris pour les conversations existantes. Sur un nœud natif qui manque de place pour démarrer une tâche, les environnements inactifs peuvent être supprimés plus tôt. L’historique, les pièces jointes et les livrables sont conservés. Les modifications non publiées ne pourront pas être récupérées."
+            }
+        val reserveWarning =
+            if (
+                reserveSupported &&
+                    (days.toIntOrNull() ?: 0) > 0 &&
+                    (reserve.toIntOrNull() ?: 0) > 0
+            ) {
+                "\n\nCairn peut supprimer définitivement des environnements de travail inactifs avant un nouveau démarrage pour garder de la place pour $reserve démarrages standard par nœud natif."
+            } else {
+                ""
+            }
+        Confirm(
+            "Enregistrer les réglages ?",
+            confirmation + reserveWarning,
             busy,
             error,
             { confirming = false },
@@ -92,7 +127,11 @@ internal fun ConversationRetentionSettings(load: suspend () -> Int, save: suspen
                 busy = true
                 error = null
                 try {
-                    save(days.toInt())
+                    val starts = reserve.toIntOrNull().takeIf { reserveSupported }
+                    val policy = save(SetConversationRetentionInput(days.toInt(), starts))
+                    days = policy.inactivityDays.toString()
+                    reserve = (policy.nativeStartReserve ?: 0).toString()
+                    reserveSupported = policy.nativeStartReserve != null
                     confirming = false
                     saved = true
                 } catch (e: Exception) {

@@ -1,9 +1,9 @@
 //! Commit an agent retry once; admission waits without retaining an account.
-use super::checkpoint::Checkpoint;
+use super::checkpoint::{Checkpoint, RunCheckpoint};
 use crate::{
     config::now,
     error::{Error, Result},
-    run_retry::Retry,
+    run_retry::{Cause, Retry},
     run_status::RunStatus,
     service::Service,
     store::Db,
@@ -11,6 +11,13 @@ use crate::{
 use cairn_contracts::EventKind;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
+
+fn unconfirmed_managed_failure(saved: &RunCheckpoint, cause: &Cause) -> bool {
+    saved.managed()
+        && saved.provider_failed()
+        && (!cause.startup || saved.controller_turn_id.is_some())
+        && saved.confirmed_provider_failure() != Some(cause)
+}
 
 pub(super) async fn schedule(
     s: &Service,
@@ -26,10 +33,7 @@ pub(super) async fn schedule(
         return Ok(false);
     };
     if saved.completed()
-        || (saved.managed()
-            && saved.provider_failed()
-            && !cause.startup
-            && saved.confirmed_provider_failure() != Some(cause))
+        || unconfirmed_managed_failure(&saved, cause)
         || saved.finalization_error().is_some()
         || (cause.message != error.message && saved.confirmed_provider_failure() != Some(cause))
     {
@@ -50,10 +54,7 @@ pub(super) async fn schedule(
                 || matches!(current.remaining_ms, Some(Some(i64::MIN..=0)))
                 || current.completed()
                 || current.finalization_error().is_some()
-                || (current.managed()
-                    && current.provider_failed()
-                    && !cause.startup
-                    && current.confirmed_provider_failure() != Some(&cause))
+                || unconfirmed_managed_failure(current, &cause)
                 || current.retry_cause.as_ref().and_then(Option::as_ref) != Some(&cause)
                 || (cause.message != error_message
                     && current.confirmed_provider_failure() != Some(&cause))
@@ -76,10 +77,19 @@ pub(super) fn schedule_in(
     run: &cairn_contracts::RunState,
     cause: crate::run_retry::Cause,
 ) -> Result<bool> {
-    let Some(retry) = Retry::next(run.retry.as_ref(), cause, now()) else {
+    let at = now();
+    let Some(mut retry) = Retry::next(run.retry.as_ref(), cause, at) else {
         return Ok(false);
     };
-    let delay_ms = retry.next_attempt_at.unwrap().saturating_sub(now());
+    if let Some(not_before) = current.provider_retry_not_before
+        && let Some(next) = &mut retry.next_attempt_at
+    {
+        *next = (*next).max(not_before);
+        if retry.deadline_at.is_some_and(|deadline| *next >= deadline) {
+            return Ok(false);
+        }
+    }
+    let delay_ms = retry.next_attempt_at.unwrap().saturating_sub(at);
     let seconds = (delay_ms + 999) / 1000;
     let reason = format!(
         "Temporary agent error. Retrying in {seconds} seconds (attempt {}/{}).",
@@ -119,9 +129,10 @@ pub(super) async fn expire(s: &Service, id: &str) -> Result<bool> {
 /// Admission calls this again after asynchronous preparation. Both callers have
 /// fenced the previous execution before entering the transaction.
 pub(super) fn expire_in(db: &Db<'_>, id: &str) -> Result<bool> {
-    let run = db
-        .run_state(id)?
+    let record = db
+        .run_record(id)?
         .ok_or_else(|| Error::not_found("Run not found"))?;
+    let run = record.state;
     if run.status != RunStatus::Queued
         || run.cancel_requested_at.is_some()
         || !Retry::expired(run.retry.as_ref(), now())
@@ -133,7 +144,16 @@ pub(super) fn expire_in(db: &Db<'_>, id: &str) -> Result<bool> {
         Err(error) if error.is_conflict() => return Ok(false),
         Err(error) => return Err(error),
     }
-    let message = "Automatic recovery reached its 10-minute limit. Your conversation and files are preserved; resume when ready.";
+    let turn = super::checkpoint::antigravity_execution_id(&record.boundary).or(Some(id));
+    let needs_input = super::checkpoint::RunCheckpoint::load_in(db, id)?
+        .is_some_and(|saved| saved.antigravity_replay_refused(turn));
+    let message = if needs_input {
+        crate::antigravity::RETRY_UNCONFIRMED_MESSAGE
+    } else if run.trigger == "chat" {
+        crate::run_retry::CHAT_RECOVERY_EXPIRED
+    } else {
+        "Automatic recovery reached its 10-minute limit. Your conversation and files are preserved; resume when ready."
+    };
     let mut retry = run.retry;
     if let Some(retry) = &mut retry {
         retry.next_attempt_at = None;
@@ -148,6 +168,7 @@ pub(super) fn expire_in(db: &Db<'_>, id: &str) -> Result<bool> {
             account_wait_reason: Some(None),
             recovery_pending: Some(false),
             retry: Some(retry),
+            resume_available: needs_input.then_some(false),
             ..Default::default()
         },
     )?;

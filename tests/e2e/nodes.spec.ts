@@ -1065,9 +1065,12 @@ test('previews node administrator powers and keeps failed transitions visibly bl
           warning: 'Unrestricted passwordless sudo on the real host. Root can read local credentials and alter Cairn. Returning to protected does not clean or restore this machine.',
           interruptions: 'Two conversations and their process descendants stop before restart. Files and history remain.',
           trustedAccounts: ['trusted'],
-          agents: [{ id: 'builder', name: 'Builder' }],
+          agents: [{ id: 'builder', name: 'Builder' }, { id: 'verifier', name: 'Verifier' }],
           conversations: [{ id: 'c1', name: 'First conversation', status: 'running' }, { id: 'c2', name: 'Second conversation', status: 'running' }],
-          tasks: [{ id: 't1', name: 'Nightly build' }],
+          tasks: [
+            { id: 't1', name: 'Nightly build', agentId: 'builder' },
+            { id: 't1', name: 'Nightly build', agentId: 'verifier' },
+          ],
         },
       },
     })
@@ -1084,7 +1087,7 @@ test('previews node administrator powers and keeps failed transitions visibly bl
   await expect(review).toContainText('real host')
   await expect(review).toContainText('First conversation')
   await expect(review).toContainText('Second conversation')
-  await expect(review).toContainText('Nightly build')
+  await expect(review.getByText('Nightly build', { exact: true })).toHaveCount(1)
   expect(requests).toEqual([{ mode: 'administrator', previewId: null, confirm: false }])
   await review.getByRole('button', { name: 'Confirm access and restart managed executions' }).click()
   await expect(review).toHaveCount(0)

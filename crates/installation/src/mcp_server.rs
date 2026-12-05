@@ -1,6 +1,7 @@
 mod chat_files;
 pub(crate) mod chat_tools;
 pub mod code_mode;
+pub(crate) mod gateway_catalog;
 mod model_result;
 
 use crate::{
@@ -575,11 +576,6 @@ pub(crate) fn operations() -> Vec<Value> {
             .map(crate::capabilities::ProjectOperation::descriptor),
     );
     operations.extend(
-        crate::capabilities::MISSION_OPERATIONS
-            .iter()
-            .map(crate::capabilities::MissionOperation::descriptor),
-    );
-    operations.extend(
         crate::rules::RULE_OPERATIONS
             .iter()
             .map(crate::rules::RuleOperation::descriptor),
@@ -665,18 +661,6 @@ pub(crate) async fn operation(
     }
     if name == "manage_plugin" {
         return crate::capabilities::MANAGE_PLUGIN
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-            )
-            .await;
-    }
-    if let Some(op) = crate::capabilities::mission_operation(name) {
-        return op
             .invoke(
                 s,
                 args,
@@ -1197,6 +1181,9 @@ async fn proxy(
     method: &str,
     params: Value,
 ) -> Result<Value> {
+    if method == "tools/list" {
+        return gateway_catalog::list(s, id, bearer).await;
+    }
     let _guard = s.mcps.lock(id).await;
     let (server, scope, authority) = s.mcps.grant_authorized(s, id, bearer).await?;
     let authorize = crate::authorization::Authorization::live(s, authority.clone());
@@ -1214,16 +1201,6 @@ async fn proxy(
             _ => false,
         };
         let result = match method {
-            "tools/list" => client.discover().await.and_then(|tools| {
-                for tool in &tools {
-                    model_result::validate_descriptor(tool)?;
-                }
-                let tools = tools
-                    .into_iter()
-                    .filter(|tool| scope.allows(text(tool, "name")))
-                    .collect::<Vec<_>>();
-                Ok(json!({ "tools": tools }))
-            }),
             _ if unsupported => Ok(empty_listing(method).unwrap_or_default()),
             "tools/call"
             | "resources/list"
@@ -1247,7 +1224,7 @@ async fn proxy(
     if let Err(error) = &result {
         // Recheck the same gateway grant before publishing a failure after network work.
         s.mcps
-            .record_discovery_live(s, server, &Err(error.clone()), authorize)
+            .record_discovery_live(s, server, Err(error.clone()), authorize)
             .await?;
     }
     result
@@ -1274,16 +1251,20 @@ pub async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
             if s.mcps.capture_native_callback(s, &parameters).await? {
                 return Ok(json!({ "result": "native" }));
             }
-            let result = s
+            let outcome = s
                 .mcps
-                .callback(s, &parameters, oauth_binding(input)?)
+                .callback_outcome(s, &parameters, oauth_binding(input)?)
                 .await?;
-            Ok(json!({ "result": result }))
+            Ok(json!({
+                "result": outcome.result,
+                "connectionId": outcome.connection_id,
+            }))
         }
         _ => {
             let (name, body) = match (input.method.as_str(), segments.as_slice()) {
                 ("GET", ["mcps"]) => ("list_mcps", json!({})),
                 ("POST", ["mcps"]) => ("create_mcp", input.body.clone()),
+                ("POST", ["mcps", "probe"]) => ("probe_mcp", input.body.clone()),
                 ("PUT", ["mcps", id]) => {
                     let command: cairn_contracts::UpdateMcpInput =
                         serde_json::from_value(input.body.clone())
@@ -1295,6 +1276,15 @@ pub async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
                 }
                 ("DELETE", ["mcps", id]) => ("delete_mcp", json!({"id":id})),
                 ("POST", ["mcps", id, "test"]) => ("test_mcp", json!({"id":id})),
+                ("POST", ["mcps", id, "test-at-revision"]) => {
+                    let command: cairn_contracts::TestMcpAtRevisionInput =
+                        serde_json::from_value(input.body.clone())
+                            .map_err(|e| Error::bad(e.to_string()))?;
+                    if command.id != *id {
+                        return Err(Error::bad("Connection identity does not match the path."));
+                    }
+                    ("test_mcp", input.body.clone())
+                }
                 ("POST", ["mcps", id, "disconnect"]) => ("disconnect_mcp", json!({"id":id})),
                 ("POST", ["mcps", id, "connect"]) => {
                     let mut body = input.body.clone();

@@ -65,7 +65,7 @@ permission alone.
 schemas, response schemas, descriptions and OAuth scopes. Regenerate deliberately:
 
 ```sh
-node scripts/generate-gmail-methods.mjs
+node scripts/dev/generate-gmail-methods.mjs
 ```
 
 `methods` lists operations; `methods` with `method` returns detailed schemas.
@@ -161,3 +161,37 @@ Sources: [Gmail REST reference](https://developers.google.com/workspace/gmail/ap
 [token expiry and revocation](https://developers.google.com/identity/protocols/oauth2/),
 [scopes](https://developers.google.com/workspace/gmail/api/auth/scopes),
 [threaded replies](https://developers.google.com/workspace/gmail/api/guides/threads).
+
+## Hooks for rules
+
+With “Mail for rules” (off by default, setup step **Rules**), the worker reads the
+mailbox history (`users.history.list`) every minute and emits
+[hooks](../../docs/HOOK-RULES.md) for rules of agents granted the mailbox. Gmail
+pushes changes only to an owner's Pub/Sub topic, which Cairn does not receive. The
+first read only records the mailbox's `historyId`; a position Gmail no longer keeps
+(404) starts again from the current one. Up to three pages of 100 records are read per
+minute, the rest a second later. When Cairn cannot take a change (a full hook queue, a
+store error), reading stops at the last record fully delivered and resumes from it 15 seconds later; the changes already
+delivered are deduplicated by their IDs. The setting is read as off unless it was
+saved on, which includes mailboxes added before it existed. Turned off, a mailbox
+forgets its position: turned on again, it starts from then rather than replaying the
+mail received meanwhile. A read stops after 80 of the 99 host calls a handler may make
+(requests, emits, storage) and resumes a second later from the last record delivered.
+
+| Hook | History record | Payload |
+| --- | --- | --- |
+| `message-received` | message added with `INBOX`, not `SPAM`, `DRAFT` or `SENT` | `messageId`, `threadId`, `from`, `fromEmail`, `fromName`, `to`, `cc`, `subject`, `date`, `snippet`, `labelIds`, `url` |
+| `message-sent` | message added with `SENT` | the same |
+| `label-added`, `label-removed` | labels added or removed | `messageId`, `threadId`, `labelIds`, `labelNames` |
+| `message-deleted` | permanent deletion | `messageId`, `threadId` |
+
+Headers come from a metadata read of at most 15 new messages per read (a backlog is read
+in several reads a second apart, each with its own 15); beyond that, a
+hook carries only identifiers and labels. Reading the history needs only the read-only
+scope. The worker keeps polling while the setting is on, whether or not a rule
+listens; the host records only the hooks a rule listens to.
+
+`from` and `fromEmail` repeat the message's From header, which any sender can forge:
+they are no proof of who wrote the mail. Gmail therefore declares no resources, so a
+hook grant cannot be restricted to senders, and a rule that tests `fromEmail` filters
+mail rather than authenticating it.

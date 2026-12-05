@@ -4,7 +4,7 @@ use common::run_fixture::*;
 use common::{PluginServiceFixture as _, PluginStoreFixture as _};
 
 use common::AgentFixture;
-use common::MissionFixture;
+use common::ChatRunFixture;
 use common::ProjectFixture;
 
 mod common;
@@ -975,6 +975,7 @@ async fn finish_turn(s: &Service, delivery: &Value, answer: &str) {
 #[tokio::test]
 async fn public_support_channels_accept_any_agent_and_stay_quiet_when_nothing_is_needed() {
     let (_root, s, connection) = fixture().await;
+    s.plugins.fix_rate_limit_time(now());
     let (mock, server) = mock(&s).await;
     let support = s
         .agent_fixture(
@@ -1177,6 +1178,7 @@ async fn public_support_channels_accept_any_agent_and_stay_quiet_when_nothing_is
 #[tokio::test]
 async fn access_requests_wait_for_approval_without_storing_content() {
     let (_root, s, connection) = fixture().await;
+    s.plugins.fix_rate_limit_time(now());
     let (mock, server) = mock(&s).await;
     let saved = common::save_plugin(
         &s,
@@ -1321,6 +1323,7 @@ async fn access_requests_wait_for_approval_without_storing_content() {
 #[tokio::test]
 async fn rate_limits_and_changed_agent_access_stop_admission() {
     let (root, s, connection) = fixture().await;
+    s.plugins.fix_rate_limit_time(now());
     let event = |id: &str| {
         json!({
             "name": "message",
@@ -2879,14 +2882,10 @@ async fn plugin_management_is_owner_only_and_mcp_never_returns_secret_reads() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let task = s
-        .task_fixture(
-            json!({ "name": "Inspect", "agentId": MAIN_AGENT_ID, "prompt": "Inspect" }),
-            None,
-        )
+    let (_, run) = s
+        .chat_run_fixture(MAIN_AGENT_ID, None, "Inspect")
         .await
         .unwrap();
-    let run = s.enqueue(text(&task, "id"), "manual", None).await.unwrap();
     s.store
         .change_run(
             text(&run, "id"),
@@ -3193,8 +3192,45 @@ return {
     let connection = connections::get(&s, "hook-probe", text(&saved, "id"))
         .await
         .unwrap();
+    common::listen(&s.store, &connection.id, "message").await;
     let package = registry::active(&s, "hook-probe").await.unwrap();
     (root, s, connection, package)
+}
+
+#[tokio::test]
+async fn hooks_without_a_listening_rule_are_not_recorded() {
+    let (_root, s, connection, package) = hooks_fixture().await;
+    let rule = connection.id.clone();
+    s.store
+        .transaction(move |db| {
+            db.0.execute("DELETE FROM hook_rule_uses WHERE instance_id=?1", [&rule])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut session = s
+        .plugins
+        .host
+        .start(&worker(), &package.manifest, &package.source)
+        .await
+        .unwrap();
+    let (link, _commands) = socket::Link::channel();
+    let emission = json!({ "name": "message", "id": "unheard", "payload": { "channel": "c" } });
+    assert_eq!(
+        socket::deliver(&s, &connection, &mut session, &link, emission.clone())
+            .await
+            .unwrap(),
+        false
+    );
+    common::listen(&s.store, &connection.id, "message").await;
+    // The ID was never recorded, so it is admitted once a rule listens.
+    assert_eq!(
+        socket::deliver(&s, &connection, &mut session, &link, emission)
+            .await
+            .unwrap(),
+        true
+    );
+    session.stop().await;
 }
 
 #[tokio::test]

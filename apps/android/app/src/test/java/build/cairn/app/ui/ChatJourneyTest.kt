@@ -11,4 +11,8 @@ import org.robolectric.annotation.GraphicsMode
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ChatJourneyTest : ChatJourneyCases() {
     @Test fun chatMessagesQuestionsAndArtifacts() = exercise(false)
+
+    @Test
+    @Config(qualifiers = "w800dp-h915dp-mdpi")
+    fun railRefocusesTheOpenComposer() = exercise(sharingOnly = false, reopenDraftFromRail = true)
 }

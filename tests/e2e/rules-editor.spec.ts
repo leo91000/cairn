@@ -1,3 +1,5 @@
+import type { Page } from '@playwright/test'
+import type { Workspace } from './fixtures'
 import {
   expect,
   signIn,
@@ -12,6 +14,12 @@ import {
   scalarRulesFixture,
   untypedTextRulesFixture,
 } from './rules-fixture'
+
+// A new rule starts from an empty node: its event is chosen from the picker.
+async function chooseStart(page: Page, title: string) {
+  await page.getByRole('button', { name: 'Choose what starts the rule', exact: true }).click()
+  await page.getByRole('dialog', { name: 'What starts the rule?', exact: true }).getByRole('button', { name: new RegExp(`^${title}`) }).first().click()
+}
 
 test('nullable nested options preserve null, omitted and false states through execution', async ({ page, workspace }) => {
   const fixture = await nullableOptionsRulesFixture(workspace)
@@ -465,8 +473,87 @@ test('new rules keep the agent whose page requested them', async ({ page, worksp
   const agent = workspace.service.agent({ name: 'Requested assistant without plugin access' })
   await page.goto(workspacePath(`/rules/new?agent=${agent.id}`))
   await signIn(page)
-  await expect(page.getByRole('combobox', { name: 'Execution agent', exact: true })).toHaveValue(agent.id)
-  await expect(page.getByRole('combobox', { name: 'Hook', exact: true })).toHaveValue(/^cairn:/)
+  await chooseStart(page, 'Reply ready')
+  await expect(page.getByRole('button', { name: 'Execution agent: Requested assistant without plugin access', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Change what starts the rule: Reply ready', exact: true })).toBeVisible()
+})
+
+test('choosing an event asks whose rights when nobody chose them', async ({ page, workspace }) => {
+  await rulesFixture(workspace)
+  workspace.service.agent({ name: 'Second assistant' })
+  await page.goto(workspacePath('/rules/new'))
+  await signIn(page)
+  // Every agent receives Cairn hooks: the event does not settle whose rights to use.
+  await chooseStart(page, 'Reply ready')
+  const picker = page.getByRole('dialog', { name: 'With whose rights?', exact: true })
+  await expect(picker).toBeVisible()
+  await picker.getByRole('button', { name: /^Second assistant/ }).click()
+  await expect(picker).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Execution agent: Second assistant', exact: true })).toBeVisible()
+  // Once chosen, another event keeps them when that agent holds it too.
+  await page.getByRole('button', { name: 'Change what starts the rule: Reply ready', exact: true }).click()
+  await page.getByRole('dialog', { name: 'What starts the rule?', exact: true }).getByRole('button', { name: /^Question asked/ }).click()
+  await expect(picker).toHaveCount(0)
+  // An agent that cannot listen to the event is offered but not selectable.
+  await page.getByRole('button', { name: 'Change what starts the rule: Question asked', exact: true }).click()
+  await page.getByRole('dialog', { name: 'What starts the rule?', exact: true }).getByRole('button', { name: /^message/ }).click()
+  await expect(page.getByRole('button', { name: 'Execution agent: Support assistant', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Execution agent: Support assistant', exact: true }).click()
+  await expect(picker.getByRole('button', { name: /^Second assistant/ })).toBeDisabled()
+})
+
+test('a new rule starts from an empty node and points at what is missing', async ({ page, workspace }) => {
+  const fixture = await rulesFixture(workspace)
+  await page.goto(workspacePath(`/rules/new?agent=${fixture.agent.id}`))
+  await signIn(page)
+  const start = page.getByRole('button', { name: 'Choose what starts the rule', exact: true })
+  await expect(start).toBeVisible()
+  // Nothing is judged before the person tries to save.
+  await expect(page.getByText(/to fix/)).toHaveCount(0)
+  const create = page.getByRole('button', { name: 'Create rule', exact: true })
+  await expect(create).toHaveAttribute('aria-disabled', 'true')
+  await create.click({ force: true })
+  await expect(page.getByRole('status').filter({ hasText: 'Start by choosing what starts the rule.' })).toBeAttached()
+  await expect(page.locator('.nudge', { hasText: 'Start by choosing what starts the rule.' })).toBeVisible()
+  // No step can be built against an event nobody chose yet.
+  await expect(page.getByRole('button', { name: 'Add the first step', exact: true })).toHaveCount(0)
+  await start.click()
+  const picker = page.getByRole('dialog', { name: 'What starts the rule?', exact: true })
+  await picker.getByRole('textbox', { name: 'Search events', exact: true }).fill('received')
+  await expect(picker.getByRole('button', { name: /^Reply ready/ })).toHaveCount(0)
+  await picker.getByRole('button', { name: /^message/ }).click()
+  await expect(page.getByRole('button', { name: 'Change what starts the rule: message', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Add the first step', exact: true }).click()
+  await page.getByRole('menuitem', { name: /Remember a value/ }).click()
+  await page.getByRole('button', { name: 'Close the step', exact: true }).click()
+  // Left unnamed, the rule takes its event's title.
+  await create.click({ force: true })
+  await expect(page.getByRole('textbox', { name: 'Rule name', exact: true })).toHaveValue('message')
+  await expect(create).not.toHaveAttribute('aria-disabled', 'true')
+  await create.click()
+  await expect(page.getByRole('heading', { name: 'message', exact: true })).toBeVisible()
+})
+
+test('choosing the clock asks when it runs, from its start node', async ({ page, workspace }) => {
+  const fixture = await rulesFixture(workspace)
+  await page.goto(workspacePath(`/rules/new?agent=${fixture.agent.id}`))
+  await signIn(page)
+  await chooseStart(page, 'Clock')
+  // Whose rights were settled by the page the editor came from: the schedule comes next.
+  const schedule = page.getByRole('dialog', { name: 'When does it run?', exact: true })
+  await expect(schedule).toBeVisible()
+  await schedule.getByRole('textbox', { name: 'Cron (five fields)' }).fill('15 10 * * 1')
+  await schedule.getByRole('button', { name: 'Close dialog', exact: true }).click()
+  await expect(schedule).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Change what starts the rule: Clock', exact: true })).toContainText('15 10 * * 1')
+  // The start node reopens it.
+  await page.getByRole('button', { name: 'Change the schedule', exact: true }).click()
+  await expect(schedule.getByRole('textbox', { name: 'Cron (five fields)' })).toHaveValue('15 10 * * 1')
+  await schedule.getByRole('button', { name: 'Close dialog', exact: true }).click()
+  // Choosing the Clock again keeps its schedule.
+  await page.getByRole('button', { name: 'Change what starts the rule: Clock', exact: true }).click()
+  await page.getByRole('dialog', { name: 'What starts the rule?', exact: true }).getByRole('button', { name: /^Clock/ }).click()
+  await expect(schedule.getByRole('textbox', { name: 'Cron (five fields)' })).toHaveValue('15 10 * * 1')
 })
 
 test('a catalog load failure explains disabled creation and can be retried', async ({ page, workspace }) => {
@@ -484,9 +571,9 @@ test('a catalog load failure explains disabled creation and can be retried', asy
   await expect(page.getByRole('alert').filter({ hasText: 'The rule catalog could not be loaded' })).toHaveCount(0)
 })
 
-test('loop insertion does not offer an unsupported wait', async ({ page, workspace }) => {
+async function emptyLoopRule(workspace: Workspace) {
   const fixture = await rulesFixture(workspace)
-  const rule = await workspace.api('/api/hook-rules', 'POST', {
+  return workspace.api('/api/hook-rules', 'POST', {
     definition: {
       ...fixture.definition,
       steps: [{
@@ -499,11 +586,195 @@ test('loop insertion does not offer an unsupported wait', async ({ page, workspa
     },
     enabled: false,
   })
+}
+
+test('loop insertion does not offer an unsupported wait', async ({ page, workspace }) => {
+  const rule = await emptyLoopRule(workspace)
   await page.goto(workspacePath(`/rules/${rule.id}/edit`))
   await signIn(page)
   await page.getByRole('region', { name: 'For each entry', exact: true }).getByRole('button', { name: 'Add the first step', exact: true }).click()
   await expect(page.getByRole('menuitem', { name: /^Wait/ })).toHaveCount(0)
   await expect(page.getByRole('menuitem', { name: /Remember a value/ })).toBeVisible()
+})
+
+test('loop insertion stays reachable when validation finishes during a press', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+
+  const rule = await emptyLoopRule(workspace)
+  const validation = { current: Promise.withResolvers<void>() }
+  await useRelayForHttpMocks(page)
+  await page.route('**/api/hook-rules/validate', async (route) => {
+    await validation.current.promise
+    await route.continue()
+  })
+
+  try {
+    await page.goto(workspacePath(`/rules/${rule.id}/edit`))
+    await signIn(page)
+    const status = page.getByRole('status').filter({ hasText: /Checking|Ready/ })
+    const insert = page.getByRole('region', { name: 'For each entry', exact: true })
+      .getByRole('button', { name: 'Add the first step', exact: true })
+    await expect(status).toHaveText('Checking…')
+    await insert.scrollIntoViewIfNeeded()
+    const position = await insert.boundingBox()
+    expect(position).not.toBeNull()
+    await page.mouse.move(position!.x + position!.width / 2, position!.y + position!.height / 2)
+    await page.mouse.down()
+    await answerCheck(page, validation)
+    await expect(status).toHaveText('Checking…')
+    await page.mouse.up()
+    await expect(page.getByRole('menuitem', { name: /Remember a value/ })).toBeVisible()
+    await expect(status).toHaveText('Ready')
+    await expect(page.getByRole('menuitem', { name: /^Wait/ })).toHaveCount(0)
+  }
+  finally {
+    validation.current.resolve()
+  }
+})
+
+test('a check answering while a slider is pressed is applied at once', async ({ page, workspace }) => {
+  const rule = await emptyLoopRule(workspace)
+  const validation = { current: Promise.withResolvers<void>() }
+  await useRelayForHttpMocks(page)
+  await page.route('**/api/hook-rules/validate', async (route) => {
+    await validation.current.promise
+    await route.continue()
+  })
+
+  try {
+    await page.goto(workspacePath(`/rules/${rule.id}/edit`))
+    await signIn(page)
+    // The limits live in their sheet, which leaves the header's status inert behind it.
+    const status = page.locator('[role="status"]', { hasText: /Checking|Ready/ })
+    await expect(status).toHaveText('Checking…')
+    await page.getByRole('button', { name: 'Limits and description', exact: true }).click()
+    // Dragging a slider has no click to protect. A synthetic press leaves its value as it is.
+    await page.getByRole('slider', { name: /Triggerings that act/ })
+      .dispatchEvent('pointerdown', {
+        pointerId: 7,
+        pointerType: 'touch',
+        isPrimary: true,
+        button: 0,
+      })
+    await answerCheck(page, validation)
+    // Well before a held check would be let through.
+    await expect(status).toHaveText('Ready', { timeout: 1000 })
+  }
+  finally {
+    validation.current.resolve()
+  }
+})
+
+async function openConditionStep(page: Page, workspace: Workspace) {
+  const fixture = await rulesFixture(workspace)
+  const validation = { current: Promise.withResolvers<void>() }
+  validation.current.resolve()
+  await useRelayForHttpMocks(page)
+  await page.route('**/api/hook-rules/validate', async (route) => {
+    await validation.current.promise
+    await route.continue()
+  })
+
+  await page.goto(workspacePath(`/rules/new?agent=${fixture.agent.id}&instance=${fixture.instanceId}`))
+  await signIn(page)
+  // A new rule is not judged before its first save: its pending problems read as a draft.
+  const status = page.locator('[role="status"]', { hasText: /Checking|Draft|Ready/ })
+  await expect(status).toHaveText(/Draft|Ready/)
+
+  // The new step's check is held, and its messages will grow the step sheet.
+  validation.current = Promise.withResolvers<void>()
+  await page.getByRole('button', { name: 'Add the first step', exact: true }).click()
+  await page.getByRole('menuitem', { name: /If \/ otherwise/ }).click()
+  await expect(status).toHaveText('Checking…')
+  const add = page.getByRole('button', { name: 'Add a condition', exact: true })
+  // The sheet slides in first: press once it rests.
+  let previous: number | undefined
+  await expect.poll(async () => {
+    const y = (await add.boundingBox())?.y
+    const resting = y !== undefined && y === previous
+    previous = y
+    return resting
+  }).toBe(true)
+  return { add, status, validation }
+}
+
+// Answers the held check and gives the page time to apply it: a held answer moves nothing.
+async function answerCheck(page: Page, validation: { current: PromiseWithResolvers<void> }) {
+  const answered = page.waitForResponse('**/api/hook-rules/validate')
+  validation.current.resolve()
+  await (await answered).finished()
+  await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 300)))
+}
+
+test('a check answering during a press waits for its click on a phone', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const { add, status, validation } = await openConditionStep(page, workspace)
+
+  try {
+    const before = (await add.boundingBox())!
+    await page.mouse.move(before.x + before.width / 2, before.y + before.height / 2)
+    await page.mouse.down()
+    await answerCheck(page, validation)
+    await expect(status).toHaveText('Checking…')
+    expect((await add.boundingBox())!.y).toBe(before.y)
+    await page.mouse.up()
+    await expect(page.getByRole('menuitem', { name: /The author is one/ })).toBeVisible()
+    await expect(status).toHaveText('Draft')
+  }
+  finally {
+    validation.current.resolve()
+  }
+})
+
+test('a check answering during a press is applied when the press is released elsewhere', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const { add, status, validation } = await openConditionStep(page, workspace)
+
+  try {
+    // A synthetic press, as a touch dragged off its control: it ends without any click.
+    const before = (await add.boundingBox())!
+    const pointer = {
+      pointerId: 7,
+      pointerType: 'touch',
+      isPrimary: true,
+      button: 0,
+    }
+    await add.dispatchEvent('pointerdown', pointer)
+    await answerCheck(page, validation)
+    await expect(status).toHaveText('Checking…')
+    // Released over the sheet above the button: there is no click on it to protect.
+    await add.dispatchEvent('pointerup', { ...pointer, clientX: before.x + before.width / 2, clientY: before.y - 40 })
+    // Well before a held check would be let through.
+    await expect(status).toHaveText('Draft', { timeout: 1000 })
+    await expect(page.getByRole('menuitem', { name: /The author is one/ })).toHaveCount(0)
+  }
+  finally {
+    validation.current.resolve()
+  }
+})
+
+test('a check answering during a tap waits for its click', async ({ page, workspace, hasTouch }) => {
+  test.skip(!hasTouch, 'Taps need a touch screen.')
+  const { add, status, validation } = await openConditionStep(page, workspace)
+
+  try {
+    // A touch press is reported before its tap: its pointer events come first, its click last.
+    const before = (await add.boundingBox())!
+    await add.dispatchEvent('pointerdown', {
+      pointerId: 7,
+      pointerType: 'touch',
+      isPrimary: true,
+      button: 0,
+    })
+    await answerCheck(page, validation)
+    await expect(status).toHaveText('Checking…')
+    await page.touchscreen.tap(before.x + before.width / 2, before.y + before.height / 2)
+    await expect(page.getByRole('menuitem', { name: /The author is one/ })).toBeVisible()
+    await expect(status).toHaveText('Draft')
+  }
+  finally {
+    validation.current.resolve()
+  }
 })
 
 test('a committed creation with an unavailable response keeps later edits for a new version', async ({ page, workspace }) => {
@@ -512,6 +783,7 @@ test('a committed creation with an unavailable response keeps later edits for a 
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath(`/rules/new?agent=${fixture.agent.id}`))
   await signIn(page)
+  await chooseStart(page, 'message')
   let unavailable = true
   let createdId = ''
   await page.route('**/api/hook-rules', async (route) => {
@@ -680,7 +952,7 @@ test('removing a branch asks before dropping its nested steps', async ({ page, w
   await page.goto(workspacePath(`/rules/${rule.id}/edit`))
   await signIn(page)
   const removeBranch = page.getByRole('button', { name: 'Remove this step', exact: true }).first()
-  await expect(page.getByRole('region', { name: 'When', exact: true })).toBeInViewport({ ratio: 1 })
+  await expect(page.getByRole('button', { name: /^Change what starts the rule/ })).toBeInViewport({ ratio: 1 })
   await expect(removeBranch).toBeInViewport()
   await removeBranch.click()
   await expect(page.getByRole('dialog', { name: 'Remove this step and its branches?', exact: true })).toBeVisible()
@@ -710,6 +982,7 @@ test('a rejected creation accepts the corrected form without a duplicate rule', 
   })
   await page.goto(workspacePath(`/rules/new?agent=${fixture.agent.id}`))
   await signIn(page)
+  await chooseStart(page, 'message')
   await page.getByRole('textbox', { name: 'Rule name', exact: true }).fill('Rejected draft')
   await page.getByRole('button', { name: 'Add the first step', exact: true }).click()
   await page.getByRole('menuitem', { name: /Remember a value/ }).click()

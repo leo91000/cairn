@@ -85,12 +85,6 @@
         },
         "runId": {
           "type": "string"
-        },
-        "taskId": {
-          "type": [
-            "string",
-            "null"
-          ]
         }
       },
       "required": [
@@ -117,7 +111,7 @@
     },
     "accountRequired": {
       "default": null,
-      "pattern": "^(codex|claude|opencode)$",
+      "pattern": "^(codex|claude|opencode|antigravity)$",
       "type": [
         "string",
         "null"

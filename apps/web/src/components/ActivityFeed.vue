@@ -25,6 +25,7 @@ import { latestArtifacts } from '../../../../packages/contracts/artifacts'
 import { activityEntries, ActivityGroups, proposedPlanApproval } from '../activity'
 import { currentPlan } from '../agent-plan'
 import { deliveryEntries } from '../deliverables'
+import { RISE_MS, riseOf } from '../first-send'
 import {
   ArrowDown,
   Hammer,
@@ -96,6 +97,12 @@ const props = defineProps<{
   sideQuestions?: Record<string, number>
   /** The composer can send an implementation request now. */
   canImplement?: boolean
+  /** A message is on its way to an agent that will answer it: the agent is already thinking. */
+  awaiting?: boolean
+  /** The turn still waits for a free slot to start. */
+  queued?: boolean
+  /** The working row carries an action, such as asking a side question. */
+  workingAction?: boolean
 }>()
 const emit = defineEmits<{
   load: []
@@ -132,6 +139,7 @@ const entries = computed(() => {
         kind: 'message',
         role: 'user',
         id: `sending:${message.id}`,
+        messageId: message.id,
         time: message.createdAt,
         text: questionAnswerText(message.text, message.questionId),
         attachments: message.attachments,
@@ -153,8 +161,70 @@ const working = computed(() => {
   const wait = backgroundWait(props.timeline)
   if (wait)
     return { ...waitingStep(wait), subagents: waitingForSubagents(wait.taskIds, subagents.value) }
-  return workingStep(activity.value, props.agent, props.events[0]?.createdAt ?? null)
+  return workingStep(activity.value, props.agent, props.events[0]?.createdAt ?? null, props.queued)
 })
+// The reply being written is the agent's sign of life: the indicator steps aside meanwhile.
+const streaming = computed(() => {
+  const last = activity.value.at(-1)
+  return last?.kind === 'message' && last.role !== 'user' && !!last.streaming
+})
+// A row carrying an action stays while the reply streams, with only its action shown, so the
+// action never moves elsewhere and back.
+const wantsWorkingIndicator = computed(() =>
+  (props.active || !!props.awaiting) && !props.suspended && (!streaming.value || !!props.workingAction) && !(props.subagentBar && working.value.subagents),
+)
+const quietWorking = ref(false)
+let unquiet: ReturnType<typeof setTimeout> | undefined
+watch(streaming, (value) => {
+  clearTimeout(unquiet)
+  if (value)
+    quietWorking.value = true
+  else
+    unquiet = setTimeout(() => quietWorking.value = false, 1000)
+})
+// After a reply streamed, the indicator returns only once the agent stays quiet for a moment,
+// so the end of a reply or a pause between two sentences never makes it blink.
+const showsWorkingIndicator = ref(wantsWorkingIndicator.value)
+let streamedLately = false
+let revealIndicator: ReturnType<typeof setTimeout> | undefined
+watch(streaming, (value) => {
+  if (value)
+    streamedLately = true
+})
+watch(wantsWorkingIndicator, (wanted) => {
+  clearTimeout(revealIndicator)
+  if (!wanted) {
+    showsWorkingIndicator.value = false
+    if (!props.active && !props.awaiting)
+      streamedLately = false
+    return
+  }
+
+  if (!streamedLately) {
+    showsWorkingIndicator.value = true
+    return
+  }
+
+  revealIndicator = setTimeout(() => {
+    streamedLately = false
+    showsWorkingIndicator.value = true
+  }, 1000)
+})
+onBeforeUnmount(() => {
+  clearTimeout(revealIndicator)
+  clearTimeout(unquiet)
+})
+
+// A message keeps its row from the moment it is sent to its delivered copy.
+function entryKey(entry: {
+  id: string
+  kind: string
+  role?: string
+  messageId?: string
+}) {
+  return entry.kind === 'message' && entry.role === 'user' && entry.messageId ? `user:${entry.messageId}` : entry.id
+}
+
 // Only the latest proposal, before any later request, offers to implement it.
 const implementable = computed(() => {
   const sourceId = proposedPlanApproval(props.events, props.timeline)
@@ -179,6 +249,39 @@ const fullscreenHost = ref<HTMLElement>()
 const fullscreenButton = ref<HTMLButtonElement>()
 const scroller = ref<HTMLElement>()
 const conversation = ref<HTMLElement>()
+// The first message of a new conversation rises from the composer to the top of the conversation.
+const latestRequest = computed(() => {
+  const request = activity.value.findLast(entry => entry.kind === 'message' && entry.role === 'user')
+  return request?.kind === 'message' ? request.messageId : undefined
+})
+watch(latestRequest, async (id) => {
+  if (!id || window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    return
+  await nextTick()
+  const rise = riseOf(id)
+  const message = conversation.value?.querySelector<HTMLElement>(`[data-message-id="${id}"]`)
+  if (!rise || !message)
+    return
+  const distance = rise.top - message.getBoundingClientRect().top
+  if (distance <= 0)
+    return
+  // The conversation rises as one, the agent thinking under the message. While it moves it must
+  // not extend the scrollable area, which following would chase.
+  const container = conversation.value!
+  const area = scroller.value
+  if (area)
+    area.style.overflow = 'clip'
+  const animation = container.animate(
+    [{ transform: `translateY(${distance}px)`, opacity: 0.5 }, { transform: 'none', opacity: 1 }],
+    { duration: RISE_MS, easing: 'cubic-bezier(0.2, 0.8, 0.2, 1)' },
+  )
+  animation.currentTime = rise.elapsed
+  animation.finished.catch(() => {}).finally(() => {
+    if (area)
+      area.style.overflow = ''
+  })
+}, { immediate: true, flush: 'post' })
+
 const atStart = ref(true)
 const scrolling = ref(false)
 const atEnd = ref(true)
@@ -199,6 +302,7 @@ let scrollEnd: ReturnType<typeof setTimeout> | undefined
 let pagingFrame: number | undefined
 let prependPending = false
 let resizeObserver: ResizeObserver | undefined
+let arrivals: MutationObserver | undefined
 // The browser keeps the text under the reader in place while content changes above or
 // below it (scroll anchoring); following pins the end after every change of size.
 // The position the feed set itself, whose scroll event is not the reader's.
@@ -247,10 +351,44 @@ watch([scroller, conversation], ([element, content]) => {
   if (content)
     resizeObserver.observe(content)
   schedulePaging()
+  arrivals?.disconnect()
+  if (content)
+    observeArrivals(content)
 })
+
+// What the feed opens with appears at once; what arrives at its end afterwards eases in. Older
+// pages and replaced rows never move, and reduced motion keeps every row still.
+let arrivalsFrom = 0
+watch(() => props.cacheKey, () => arrivalsFrom = Date.now() + 700, { immediate: true })
+
+function observeArrivals(content: HTMLElement) {
+  arrivals = new MutationObserver((records) => {
+    if (Date.now() < arrivalsFrom || props.loading || prependPending || window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+      return
+    for (const record of records) {
+      for (const node of record.addedNodes) {
+        if (!(node instanceof HTMLElement) || node.classList.contains('working-slot'))
+          continue
+        // Only the end of the conversation grows live.
+        let next = node.nextElementSibling
+        while (next && (next.classList.contains('working-slot') || next.classList.contains('activity-working') || next.matches('[role="status"]')))
+          next = next.nextElementSibling
+        if (next)
+          continue
+        node.animate(
+          [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }],
+          { duration: 240, easing: 'cubic-bezier(0.2, 0.7, 0.3, 1)' },
+        )
+      }
+    }
+  })
+  arrivals.observe(content, { childList: true })
+}
+
 onBeforeUnmount(() => {
   savePosition()
   resizeObserver?.disconnect()
+  arrivals?.disconnect()
   cancelIdle(settling)
   clearTimeout(scrollEnd)
   if (pagingFrame !== undefined)
@@ -481,10 +619,26 @@ function reveal(reference: { itemId: string, replyEventId: number | null }) {
   if (!reply)
     return false
   follow.value = false
-  reply.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  // The closing drawer restores its opener first. Focus the linked reply afterwards.
+  void nextTick(() => {
+    reply.focus({ preventScroll: true })
+    reply.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  })
   reply.classList.add('side-question-target')
   setTimeout(() => reply.classList.remove('side-question-target'), 1600)
   return true
+}
+
+function canFocusWorkingAction(element: HTMLElement) {
+  const scrollerElement = scroller.value
+  if (!scrollerElement || !element.isConnected)
+    return false
+
+  // The new row can extend the following feed before its resize observer runs.
+  stick()
+  const viewport = scrollerElement.getBoundingClientRect()
+  const bounds = element.getBoundingClientRect()
+  return bounds.height > 0 && bounds.top >= viewport.top && bounds.bottom <= viewport.bottom
 }
 
 onBeforeUnmount(() => viewer.value?.close())
@@ -493,6 +647,10 @@ defineExpose({
   teams,
   subagents,
   plan,
+  showsWorkingIndicator,
+  fullscreen,
+  fullscreenButton,
+  canFocusWorkingAction,
   openFiles: () => { artifactViewer.value = '' },
   enterFullscreen,
   followLatest,
@@ -513,11 +671,13 @@ defineExpose({
     </Teleport>
     <Teleport :to="fullscreenHost || 'body'" :disabled="!fullscreen">
       <section class="activity-feed flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden bg-transparent" :class="{ 'is-fullscreen': fullscreen }" aria-label="Run conversation">
+        <slot name="announcements" />
         <header v-if="!compactToolbar || fullscreen" :class="chat ? ['py-0! phone:py-0!', { 'phone:hidden!': !fullscreen }] : ''" class="activity-toolbar flex justify-between items-center gap-4.5 bg-transparent shrink-0 phone:gap-2.5 phone:flex-wrap px-6 py-[17px] phone:px-[15px] phone:py-[13px]">
           <div v-if="!chat" class="activity-toolbar-title flex items-center gap-[11px] font-semibold text-sm min-w-0 phone:[flex:1_1_160px]">
             <span class="activity-presence w-[7px] h-[7px] rounded-full bg-[light-dark(#8e8baa,_var(--dark-accent-surface))] shrink-0" :class="{ live: active && !suspended }" /><span>{{ active && suspended ? exclusiveSuspensionLabel : fullscreen ? task : chat ? (active ? 'Working' : 'Conversation') : 'Agent activity' }}</span>
           </div>
           <div class="activity-toolbar-controls ml-auto flex items-center gap-5 shrink-0 phone:flex-1 phone:justify-end phone:gap-4">
+            <slot v-if="fullscreen && !showsWorkingIndicator" name="fullscreen-action" />
             <button v-if="deliverables?.length" class="rounded-md px-2 py-2 text-xs text-muted hover:bg-hover hover:text-ink" @click="artifactViewer = ''">
               Files · {{ latestArtifacts(deliverables).length }}
             </button>
@@ -549,18 +709,19 @@ defineExpose({
             aria-label="Activity output"
             @scroll="scrolled"
           >
-            <!-- As on Android, a short conversation sits at the bottom, next to the composer or the latest activity. -->
-            <div ref="conversation" class="activity-conversation mt-auto w-full max-w-205 pt-5 pb-7 px-9 mx-auto my-0 phone:px-4 phone:py-6">
+            <!-- As on Android, a short conversation starts at the top, where its reply is written; a
+                 run's short activity sits at the bottom, next to the latest step. -->
+            <div ref="conversation" :class="chat ? '' : 'mt-auto'" class="activity-conversation w-full max-w-205 pt-5 pb-7 px-9 mx-auto my-0 phone:px-4 phone:py-6">
               <p v-if="trimmed" class="activity-retention text-2xs text-muted leading-[1.8]">
                 Showing the latest {{ events.length.toLocaleString() }} events. {{ trimmed.toLocaleString() }} earlier events are outside this view.
               </p>
-              <template v-for="entry in entries" :key="entry.id">
+              <template v-for="entry in entries" :key="entryKey(entry)">
                 <div v-if="entry.kind === 'deliverables'" class="my-3">
                   <ArtifactRail :items="entry.files" @open="artifactViewer = $event.id" />
                 </div>
                 <!-- Conversations and runs follow the Android reader: a tonal bubble for you, plain text for the agent. -->
                 <!-- As on Android, attachments sit above the bubble, right-aligned and outside it. -->
-                <article v-else-if="entry.kind === 'message' && entry.role === 'user'" class="activity-message chat-message ml-auto! my-3 flex w-fit max-w-[90%] flex-col items-end gap-1.5">
+                <article v-else-if="entry.kind === 'message' && entry.role === 'user'" class="activity-message chat-message ml-auto! my-3 flex w-fit max-w-[90%] flex-col items-end gap-1.5" :data-message-id="entry.messageId">
                   <span class="sr-only">You</span>
                   <MessageAttachments v-if="entry.attachments?.length" :attachments="entry.attachments" />
                   <div v-if="entry.text" class="user-bubble w-fit max-w-full rounded-2xl rounded-br-sm bg-variant px-4 py-3">
@@ -590,14 +751,15 @@ defineExpose({
                   v-else-if="entry.kind === 'message'"
                   class="activity-message chat-message my-3 py-2 rounded-lg transition-colors duration-500"
                   :class="visibleOutcome && entry.id === outcomeEntryId ? 'mb-1!' : ''"
+                  :tabindex="chat && entry.itemId ? -1 : undefined"
                   :data-item-id="chat ? entry.itemId : undefined"
                   :data-reply-event-id="entry.replyEventIds?.[0]"
                   :data-reply-events="entry.replyEventIds?.join(' ')"
                 >
-                  <!-- Its actions come and go with the reply's state: they never change the line's height, so the conversation does not move. -->
+                  <!-- Its question count comes and goes with the reply's questions: it never changes the line's height, so the conversation does not move. -->
                   <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
                     <span class="truncate">{{ agent }}<template v-if="entry.via"> · via {{ entry.via }}</template></span>
-                    <!-- On phones, each action's 44 px touch target stays clear of the other's. -->
+                    <!-- On phones, the count's 44 px touch target stays clear of the time. -->
                     <span class="flex shrink-0 items-center gap-1 phone:gap-6">
                       <button
                         v-if="chat && entry.itemId && replyCount(entry)"
@@ -607,16 +769,6 @@ defineExpose({
                         @click="emit('sideQuestions', { itemId: entry.itemId, replyEventId: entry.replyEventIds?.[0] ?? null, replyEventIds: entry.replyEventIds ?? [] })"
                       >
                         <Icon :name="MessageSquareQuote" :size="12" />{{ replyCount(entry) }}
-                      </button>
-                      <button
-                        v-if="chat && canAsk && entry.itemId"
-                        type="button"
-                        :class="twMerge(iconButton, 'relative -my-1 size-5 phone:min-h-0 phone:min-w-0 after:absolute after:-inset-2.5 after:content-[\'\'] phone:after:-inset-3')"
-                        aria-label="Ask about this reply"
-                        title="Ask about this reply without interrupting the agent"
-                        @click="emit('ask', { itemId: entry.itemId, replyEventId: entry.replyEventIds?.[0] ?? null, quote: '' })"
-                      >
-                        <Icon :name="MessageSquareQuote" :size="14" />
                       </button>
                       <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
                     </span>
@@ -692,13 +844,21 @@ defineExpose({
               <p v-if="active && suspended" role="status" class="mt-4 mb-0.5 text-xs text-muted">
                 {{ exclusiveSuspensionLabel }}. Work resumes automatically when the reservation and other pauses are cleared.
               </p>
-              <div v-else-if="active && !sending?.length && events.length && !(subagentBar && working.subagents)" class="activity-working mt-4 mb-0.5">
-                <WorkingIndicator :step="working" />
-              </div>
-              <div v-else-if="active && !sending?.length && !events.length" class="activity-working flex items-center justify-center gap-3 text-muted text-3xs mt-7.5 mb-0.5 mx-0">
-                <span class="activity-presence w-[7px] h-[7px] rounded-full bg-[light-dark(#8e8baa,_var(--dark-accent-surface))] shrink-0 live" />Waiting for the worker…
-              </div>
-              <div v-else-if="!chat && !events.length" class="activity-end flex items-center justify-center gap-3 text-muted text-3xs mt-7.5 mb-0.5 mx-0">
+              <!-- The indicator opens and closes its own height, so the conversation glides instead of jumping. -->
+              <Transition name="working-slot">
+                <div v-if="showsWorkingIndicator && !(active && suspended)" class="working-slot">
+                  <div class="min-h-0">
+                    <div class="activity-working pt-4 pb-0.5">
+                      <WorkingIndicator :step="working" :quiet="quietWorking">
+                        <template v-if="$slots['working-action']" #action>
+                          <slot name="working-action" />
+                        </template>
+                      </WorkingIndicator>
+                    </div>
+                  </div>
+                </div>
+              </Transition>
+              <div v-if="!chat && !events.length && !active" class="activity-end flex items-center justify-center gap-3 text-muted text-3xs mt-7.5 mb-0.5 mx-0">
                 <span />No activity recorded yet<span />
               </div>
             </div>

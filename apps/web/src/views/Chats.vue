@@ -55,7 +55,15 @@ import {
   MAX_MESSAGE_SIZE,
   validateSelection,
 } from '../attachments'
-import { chatDelivery, chatWaitNotice, scheduledWakeup } from '../chat-delivery'
+import {
+  chatDelivery,
+  chatWaitNotice,
+  failureReason,
+  restoredComposer,
+  resumesOnSend as resumesOnSendFor,
+  returnedMessages,
+  scheduledWakeup,
+} from '../chat-delivery'
 import {
   chatListCarried,
   chatPlanEnabled,
@@ -63,6 +71,11 @@ import {
   publishChats,
 } from '../chat-list'
 import { chatQuota, isQuotaMessage } from '../chat-quota'
+import {
+  createResumeDiagnosticReporter,
+  resumeDiagnosticProvider,
+  resumeDiagnosticRunStatus,
+} from '../chat-resume-diagnostics'
 import { liveWakeup, waitStatus } from '../chat-wait'
 import ActivityFeed from '../components/ActivityFeed.vue'
 import AgentAvatar from '../components/AgentAvatar.vue'
@@ -81,10 +94,12 @@ import Icon from '../components/Icon.vue'
 import MenuButton from '../components/MenuButton.vue'
 import MessageAttachments from '../components/MessageAttachments.vue'
 import Modal from '../components/Modal.vue'
+import NewConversationLink from '../components/NewConversationLink.vue'
 import NodeExecution from '../components/NodeExecution.vue'
 import PlanBar from '../components/PlanBar.vue'
 import QueueStrip from '../components/QueueStrip.vue'
 import RecoveryNotice from '../components/RecoveryNotice.vue'
+import SideQuestionButton from '../components/SideQuestionButton.vue'
 import SkillTextarea from '../components/SkillTextarea.vue'
 import SubagentBar from '../components/SubagentBar.vue'
 import SubagentPanel from '../components/SubagentPanel.vue'
@@ -92,12 +107,14 @@ import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
+import { launchFirstMessage } from '../first-send'
 import {
   ArrowUp,
   ArrowUpRight,
   Check,
   ChevronDown,
   ChevronLeft,
+  Clock,
   CornerDownRight,
   FolderGit2,
   Hourglass,
@@ -119,13 +136,17 @@ import {
   Trash2,
   TriangleAlert,
   X,
-  Zap,
 } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
 import { modelCatalogs } from '../models'
 import { useReadWhileOpen } from '../reads'
 import { useRetryState } from '../run-retry'
-import { exclusiveSuspensionLabel, headerStatus, isExclusivelySuspended } from '../run-status'
+import {
+  canStopRun,
+  exclusiveSuspensionLabel,
+  headerStatus,
+  isExclusivelySuspended,
+} from '../run-status'
 import { backgroundWait, identityColor } from '../signal'
 import { chatSkills } from '../skill-mentions'
 import {
@@ -140,76 +161,14 @@ import { iconButton } from '../ui'
 import { useLiveRun } from '../use-live-run'
 import { chatPath } from '../workspace-links'
 
-type ResumeDiagnosticStage
-  = | 'handler-entered'
-    | 'guard-no-detail'
-    | 'guard-busy'
-    | 'run-state'
-    | 'selection-start'
-    | 'catalog-state'
-    | 'selection-ready'
-    | 'resume-attempt'
-    | 'resume-returned'
-    | 'pause-attempt'
-    | 'pause-returned'
-    | 'caught'
-
-type ResumeDiagnosticRunStatus = 'missing' | 'other' | 'queued' | 'running' | 'failed' | 'interrupted' | 'cancelled' | 'succeeded' | 'idle'
-
-interface ResumeDiagnosticRecord {
-  stage: ResumeDiagnosticStage
-  runStatus?: ResumeDiagnosticRunStatus
-  resumeAvailable?: boolean
-  provider?: Provider | 'other'
-  catalogPresent?: boolean
-}
-
-type ResumeDiagnosticWindow = Window & {
-  __cairnTestResumeDiagnostic?: (record: ResumeDiagnosticRecord) => void
-}
-
-const resumeDiagnosticEnabled = import.meta.env.VITE_CAIRN_TEST_RESUME_DIAGNOSTICS === 'true'
-let resumeDiagnosticCount = 0
-
-function reportResumeDiagnostic(record: ResumeDiagnosticRecord) {
-  if (!resumeDiagnosticEnabled || resumeDiagnosticCount >= 16)
-    return
-  resumeDiagnosticCount++
-  try {
-    (window as ResumeDiagnosticWindow).__cairnTestResumeDiagnostic?.(record)
-  }
-  catch {
-    // The optional test probe must never affect the resume action.
-  }
-}
-
-function resumeDiagnosticRunStatus(status?: string): ResumeDiagnosticRunStatus {
-  switch (status) {
-    case 'queued':
-    case 'running':
-    case 'failed':
-    case 'interrupted':
-    case 'cancelled':
-    case 'succeeded':
-    case 'idle':
-      return status
-    default:
-      return status ? 'other' : 'missing'
-  }
-}
-
-function resumeDiagnosticProvider(provider: string): Provider | 'other' {
-  if (provider === 'codex' || provider === 'claude' || provider === 'opencode')
-    return provider
-  return 'other'
-}
-
 const router = useRouter()
 const route = useRoute()
 const detail = ref<ChatDetail | null>(null)
 const recoverable = computed(() => detail.value?.lifecycle === 'trash' && (detail.value?.purgeAt ?? 0) > Date.now())
 const inactive = computed(() => !!detail.value?.lifecycle && detail.value.lifecycle !== 'active')
 const chatId = computed(() => typeof route.params.id === 'string' ? route.params.id : undefined)
+const draftAgent = computed(() => !chatId.value && typeof route.query.agent === 'string' ? route.query.agent : '')
+const draftProject = computed(() => !chatId.value && typeof route.query.project === 'string' ? route.query.project : '')
 const selectedChatId = computed(() => {
   const key = chatId.value
   if (!key)
@@ -226,12 +185,15 @@ const listed = computed(() => chats.value.find(chat => chat.id === selectedChatI
 const heading = computed(() => detail.value ?? listed.value)
 
 // A saved conversation is current when the Fil shows nothing new since it was saved:
-// the same finished turn, no work in progress and no later change.
+// the same finished turn, no work in progress and no later change. One the Fil does not list
+// may have been deleted meanwhile: it says it is updating until its stream answers.
 function savedIsCurrent(saved: CachedHistory) {
   const chat = saved.state.chat
-  const known = chat && chats.value.find(item => item.id === chat.id)
-  if (!chat || !known)
+  if (!chat || !chats.value.length)
     return true
+  const known = chats.value.find(item => item.id === chat.id)
+  if (!known)
+    return false
   const run = saved.state.run
   return known.runId === (run?.id ?? null)
     && known.status === (run?.status ?? 'idle')
@@ -240,8 +202,8 @@ function savedIsCurrent(saved: CachedHistory) {
     && known.updatedAt <= chat.updatedAt
 }
 
-// The view shows the selected conversation only. A current saved copy shows at once;
-// otherwise a loader stands in until its first snapshot, which shows in one piece.
+// The view shows the selected conversation only. A saved copy shows at once, saying it is
+// updating when outdated; otherwise an outline stands in until its first snapshot.
 // A conversation the Fil knows opens under the slug the Fil links to, so a link by
 // identifier and one by slug share one saved copy.
 const streamPath = ref<string>()
@@ -310,6 +272,29 @@ const detailsOpen = ref(false)
 const detailsButton = ref<HTMLButtonElement>()
 const activity = ref<InstanceType<typeof ActivityFeed>>()
 const sideQuestions = ref<InstanceType<typeof ChatSideQuestions>>()
+const headerSideQuestionButton = ref<InstanceType<typeof SideQuestionButton>>()
+const workingSideQuestionButton = ref<InstanceType<typeof SideQuestionButton>>()
+const fullscreenSideQuestionButton = ref<InstanceType<typeof SideQuestionButton>>()
+const sideQuestionIndicator = computed(() => sideQuestions.value?.indicator ?? null)
+
+function sideQuestionFocusTarget() {
+  const workingButton = workingSideQuestionButton.value?.button
+  if (workingButton && activity.value?.canFocusWorkingAction(workingButton))
+    return workingButton
+
+  if (activity.value?.fullscreen)
+    return fullscreenSideQuestionButton.value?.button ?? activity.value.fullscreenButton
+
+  return headerSideQuestionButton.value?.button ?? visibleMenuTrigger()
+}
+
+async function moveSideQuestionFocus() {
+  const conversation = detail.value?.id
+  await nextTick()
+  if (detail.value?.id === conversation && document.activeElement === document.body)
+    sideQuestionFocusTarget()?.focus({ preventScroll: true })
+}
+
 // How many side questions each reply has, for its badge in the conversation.
 const sideQuestionCounts = computed(() => {
   const counts: Record<string, number> = {}
@@ -323,6 +308,8 @@ const sideQuestionCounts = computed(() => {
   return counts
 })
 const textarea = ref<InstanceType<typeof SkillTextarea>>()
+const assistantPicker = ref<InstanceType<typeof AssistantPicker>>()
+const composerForm = ref<HTMLFormElement>()
 const installation = inject(installationKey, null)
 const currentInstallation = computed(() => installation?.current.value ?? null)
 const connectionOpen = ref(false)
@@ -390,7 +377,9 @@ function switcherAnchor() {
 const readOnly = computed(() => !!detail.value && !canDirectChat(state.usableAgents, detail.value, chats.value))
 const error = ref('')
 const dismissedError = ref(false)
-const quota = computed(() => chatQuota(detail.value?.run, timeline.value))
+// A turn whose message went back to its author is over: sending it again is the way on.
+const returnedTurn = computed(() => !!detail.value?.turnReturned)
+const quota = computed(() => returnedTurn.value ? null : chatQuota(detail.value?.run, timeline.value))
 const visibleError = computed(() => {
   if (error.value)
     return error.value
@@ -398,7 +387,7 @@ const visibleError = computed(() => {
   if (quota.value && (!chatError || isQuotaMessage(chatError) || chatError === quota.value.message))
     return ''
   const failedRun = detail.value?.run?.status === 'failed' ? detail.value.run : null
-  return chatError || (failedRun ? failedRun.error || (readOnly.value ? 'The response stopped before finishing.' : 'The response stopped before finishing. Resume the conversation to continue.') : '')
+  return chatError || (failedRun ? failureReason(detail.value, failedRun.error || (readOnly.value ? 'The response stopped before finishing.' : 'The response stopped before finishing. Send a message to continue.'), readOnly.value) : '')
 })
 const openCodeRegionBlocked = computed(() => visibleError.value.startsWith('OpenCode Go requires Global regions for this model.'))
 // The conversation already shows a failed run's reason as its failure card.
@@ -419,12 +408,12 @@ const editing = ref<string | null>(null)
 
 // A link may name an agent the member cannot use: start on one they can.
 function requestedAgent() {
-  const requested = typeof route.query.agent === 'string' ? route.query.agent : ''
+  const requested = draftAgent.value
   return requested && canUseAgent(state.usableAgents, requested) ? requested : defaultAgent(state.usableAgents, state.agents)
 }
 
 const agentId = ref(requestedAgent())
-const projectId = ref(typeof route.query.project === 'string' ? route.query.project : '')
+const projectId = ref(draftProject.value)
 const attachments = ref<ChatAttachment[]>([])
 const previews = ref<Record<string, string>>({})
 // Per-item upload state (A'): uploading during send, failed (retried by the next send), or rejected locally.
@@ -527,7 +516,8 @@ function pasteFiles(event: ClipboardEvent) {
   addFiles(pasted)
 }
 
-const active = computed(() => !!detail.value?.run && ['queued', 'running'].includes(detail.value.run.status))
+// As on Android, a run waiting on its background work is still active.
+const active = computed(() => !!detail.value?.run && ['queued', 'running', 'waiting'].includes(detail.value.run.status))
 const suspended = computed(() => isExclusivelySuspended(detail.value?.run))
 // The plan of the current request stays in sight beside the composer while the agent follows it.
 const currentPlan = computed(() => runActive.value && !suspended.value ? activity.value?.plan : undefined)
@@ -561,7 +551,7 @@ const liveWait = computed<LiveWait | undefined>(() => detail.value
   : undefined)
 const backgroundTasks = computed(() => detail.value?.run?.status === 'running' ? backgroundWait(timeline.value)?.tasks.length ?? 0 : 0)
 const chatStatus = computed(() => {
-  if (quota.value && !detail.value?.paused)
+  if (quota.value && !quota.value.refusalTitle && !quota.value.requiresFollowUp && !detail.value?.paused)
     return 'Waiting for quota'
   const status = detail.value?.run?.status
   if (status === 'failed')
@@ -603,6 +593,8 @@ const outgoing = ref<ChatMessage | null>(null)
 const delivery = computed(() => chatDelivery(detail.value, timeline.value, outgoing.value))
 const pending = computed(() => delivery.value.queued)
 const responding = computed(() => active.value || delivery.value.sending.length > 0)
+// From the moment a message leaves, the agent is thinking about it, however its engine starts.
+const awaitingReply = computed(() => !quota.value && !suspended.value && delivery.value.sending.some(item => !item.held && !item.label))
 watch(timeline, (cards) => {
   if (outgoing.value && cards.some(card => card.content.kind === 'userMessage' && card.content.messageId === outgoing.value?.id))
     outgoing.value = null
@@ -623,16 +615,30 @@ watch(() => state.usableAgents, (usable) => {
     agentId.value = defaultAgent(usable, state.agents)
 })
 const currentProvider = computed(() => detail.value?.run?.snapshot.agent.provider || selectedAgent.value?.provider || 'codex')
+const savedAssistant = computed(() => {
+  const message = editing.value && detail.value?.messages.find(message => message.id === editing.value)
+  return message
+    ? {
+        provider: message.provider || currentProvider.value,
+        model: message.model,
+        reasoning: message.reasoning,
+        speed: message.speed,
+      }
+    : { provider: currentProvider.value }
+})
 const chosenProvider = computed({
   get: () => provider.value || currentProvider.value,
-  set: (value: Provider) => {
-    resumeReasoningIntent.value = { kind: 'untouched' }
-    provider.value = value
-    model.value = ''
-    reasoning.value = ''
-    speed.value = ''
-  },
+  set: (value: Provider) => { provider.value = value },
 })
+
+function switchedCodingAgent(value: Provider) {
+  resumeReasoningIntent.value = { kind: 'untouched' }
+  provider.value = value
+  model.value = ''
+  reasoning.value = ''
+  speed.value = ''
+}
+
 const switchingProvider = computed(() => !!detail.value?.run && chosenProvider.value !== currentProvider.value)
 const planEnabled = chatPlanEnabled
 // An accepted queued Plan request can still be edited without dropping its boundary.
@@ -641,10 +647,29 @@ const planAvailable = computed(() => providers[chosenProvider.value].planTurns)
 // Availability can block submission, but must not erase the requested boundary.
 const planRequested = computed(() => planning.value)
 const planBlocked = computed(() => planRequested.value && (!planAllowed.value || !planAvailable.value))
-const planUnavailableMessage = computed(() => planEnabled.value ? 'Plan requires Codex or Claude Code. Choose a compatible agent, or turn Plan off to send an ordinary request.' : 'Plan is disabled for this installation. Enable it in installation settings, or turn Plan off to send an ordinary request.')
+const planUnavailableMessage = computed(() => planEnabled.value ? 'Plan requires Codex, Claude Code or Antigravity. Choose a compatible agent, or turn Plan off to send an ordinary request.' : 'Plan is disabled for this installation. Enable it in installation settings, or turn Plan off to send an ordinary request.')
 const canSend = computed(() => !readOnly.value && !noAgent.value && !planBlocked.value && !inactive.value && (!route.params.id || (detail.value?.id === route.params.id || detail.value?.slug === route.params.id)) && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
 // A plan request cannot join a turn that can already change files.
 const steerBlocked = computed(() => planRequested.value && !detail.value?.run?.chatExecution?.plan)
+// The running turn keeps its coding agent, model, reasoning and speed: a message changing them
+// waits for the next turn, as the server requires.
+const changesRunningAgent = computed(() => {
+  const agent = detail.value?.run?.snapshot.agent
+  if (!agent)
+    return false
+  const differs = (value: string, current = '') => !!value && value !== current
+  return switchingProvider.value || differs(model.value, agent.model) || differs(reasoning.value, agent.reasoning) || (!!speed.value && speed.value !== (agent.speed || 'standard'))
+})
+// While the agent works, a message joins its turn unless it must wait for the next one.
+// A turn being stopped or compacting reads no steering: a message waits for the next turn.
+const steerable = computed(() => !detail.value?.run?.cancelRequestedAt && detail.value?.run?.chatExecution?.operation !== 'compact')
+const steers = computed(() => active.value && steerable.value && !detail.value?.paused && !changesRunningAgent.value && !steerBlocked.value)
+// Saving an edit keeps the queued message where it was, unless its new choices must wait for the next turn.
+const editedMode = computed(() => changesRunningAgent.value || steerBlocked.value ? 'queue' : pending.value.find(message => message.id === editing.value)?.mode ?? 'queue')
+// After a Stop or a failed turn, the next message resumes an empty queue, whoever paused it. A
+// queue paused after a successful turn, or holding messages, keeps holding what is added to it.
+const resumesOnSend = computed(() => resumesOnSendFor(detail.value, pending.value.length))
+const held = computed(() => !!detail.value?.paused && !resumesOnSend.value)
 const conversationAssistant = computed(() => detail.value?.run?.snapshot.agent)
 const inheritConversation = computed(() => chosenProvider.value === conversationAssistant.value?.provider)
 const inheritedAssistant = computed(() => {
@@ -715,7 +740,7 @@ watch([draft, planning], () => {
 watch(agentId, () => {
   if (!projects.value.some(project => project.value === projectId.value))
     projectId.value = ''
-})
+}, { flush: 'sync' })
 watch(live.snapshot, (value) => {
   detail.value = value?.chat ?? null
   if (value?.chats)
@@ -756,13 +781,38 @@ let submission: {
   }
 } | undefined
 
-function newConversation(text = '') {
+async function focusNewComposer(withContext = false) {
+  if (chatId.value)
+    return
+  const destination = route.fullPath
+  if (withContext) {
+    const agent = requestedAgent()
+    if (agentId.value !== agent || projectId.value !== draftProject.value)
+      loadConversation(undefined, undefined)
+  }
+
+  history.value = false
+  detailsOpen.value = false
+  connectionOpen.value = false
+  assistantPicker.value?.close()
+  await nextTick()
+
+  if (route.fullPath === destination)
+    textarea.value?.focus()
+}
+
+function replaceComposition() {
   const generation = ++compositionGeneration
   if (submitting.value) {
     busy.value = false
     submitting.value = false
   }
 
+  return generation
+}
+
+function newConversation(text = '', { focus = true } = {}) {
+  const generation = replaceComposition()
   if (chatId.value)
     saveDraft()
   else
@@ -792,6 +842,8 @@ function newConversation(text = '') {
     loadDraft()
     if (text)
       draft.value = text
+    if (focus)
+      void focusNewComposer()
   })
 }
 
@@ -800,7 +852,7 @@ function openConversations(view: 'active' | 'trash' = 'active') {
   history.value = true
 }
 
-defineExpose({ newConversation, openTrash: () => openConversations('trash') })
+defineExpose({ newConversation, focusNewComposer, openTrash: () => openConversations('trash') })
 
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
   const originalDraft = draft.value
@@ -823,7 +875,8 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   const origin = chatId.value
   const generation = compositionGeneration
   const currentComposition = () => generation === compositionGeneration && chatId.value === origin
-  const direct = !editing.value && ((mode === 'steer' && !detail.value?.paused) || (!responding.value && !detail.value?.paused && !pending.value.length))
+  const direct = !editing.value && !held.value && (mode === 'steer' || (!responding.value && !pending.value.length))
+  const resumes = !editing.value && resumesOnSend.value
   busy.value = true
   error.value = ''
   try {
@@ -888,6 +941,9 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
     }
 
     if (direct) {
+      // A new conversation's first message rises from the composer to the top.
+      if (!target && composerForm.value)
+        launchFirstMessage(submission.message.id, composerForm.value.getBoundingClientRect().top)
       outgoing.value = {
         ...submission.message,
         chatId: chat.id,
@@ -902,6 +958,8 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       await editChatMessage(api, { chatId: chat.id, messageId: editingMessage, message: submission.message })
     else
       await sendChatMessage(api, { chatId: chat.id, message: submission.message })
+    if (resumes)
+      await setChatPaused(api, { chatId: chat.id, paused: false })
     // Another conversation was opened meanwhile; its composer is not this message's.
     if (!currentComposition())
       return
@@ -1190,6 +1248,8 @@ async function action(name: 'pause' | 'stop' | 'restore' | 'new-session' | 'comp
   finally { busy.value = false }
 }
 
+const reportResumeDiagnostic = createResumeDiagnosticReporter()
+
 async function resumeQuota() {
   reportResumeDiagnostic({ stage: 'handler-entered' })
   const chat = detail.value
@@ -1318,6 +1378,61 @@ function edit(message: ChatMessage) {
   textarea.value?.focus()
 }
 
+// A turn that failed or stopped returns the messages it never delivered to the person who wrote
+// them: they come back to their composer, ahead of any draft, and leave the conversation so no
+// other device restores them again. Restoring waits for an edit or a send to finish.
+const restored = new Set<string>()
+watch([() => detail.value?.messages, () => state.accountId, readOnly, inactive, editing, busy], ([messages]) => {
+  const chat = detail.value
+  // While switching conversations the previous one is still loaded: its messages are not this draft's.
+  if (!chat || chat.id !== selectedChatId.value || !state.accountId || readOnly.value || inactive.value || busy.value)
+    return
+  // The message being edited came back: the edit becomes an ordinary draft, which already
+  // holds it, so only the returned copy is withdrawn.
+  const edited = returnedMessages({ ...chat, messages: messages ?? [] }, state.accountId, restored).find(message => message.id === editing.value)
+  if (edited) {
+    restored.add(edited.id)
+    editing.value = null
+    void deleteChatMessage(api, { chatId: chat.id, messageId: edited.id }).catch((e: unknown) => {
+      if (!(e instanceof ApiError && e.status === 404))
+        error.value = (e as Error).message
+    })
+  }
+
+  if (editing.value)
+    return
+  const returned = returnedMessages({ ...chat, messages: messages ?? [] }, state.accountId, restored)
+  if (!returned.length)
+    return
+  for (const message of returned)
+    restored.add(message.id)
+  // A send whose response was lost and whose message came back starts over with a new identifier.
+  if (returned.some(message => message.id === submission?.message.id))
+    submission = undefined
+  // The message comes back as written: its plan request and agent choices included.
+  // A draft already written keeps its own agent choices; a plan request stays one either way.
+  const empty = !hasDraft.value
+  const composer = restoredComposer(returned, draft.value)
+  draft.value = composer.text
+  const kept = new Set(attachments.value.map(attachment => attachment.id))
+  attachments.value = [...attachments.value, ...composer.attachments.filter(attachment => !kept.has(attachment.id))]
+  if (empty) {
+    provider.value = composer.provider || currentProvider.value
+    model.value = composer.model
+    reasoning.value = composer.reasoning
+    speed.value = composer.speed
+  }
+
+  planning.value = planning.value || composer.plan
+  // Another device of the same person may have restored and withdrawn it first.
+  void Promise.all(returned.map(message => deleteChatMessage(api, { chatId: chat.id, messageId: message.id })
+    .catch((e: unknown) => {
+      if (!(e instanceof ApiError && e.status === 404))
+        throw e
+    })))
+    .catch((e: Error) => error.value = e.message)
+}, { immediate: true })
+
 // Leaving plan mode is explicit: this queues an ordinary turn in the same conversation,
 // with the agent's usual permissions.
 async function implementPlan(sourceId: string) {
@@ -1327,12 +1442,17 @@ async function implementPlan(sourceId: string) {
   await send('queue', { sourceId, revision: detail.value!.revision })
 }
 
-// The view stays mounted across conversations: reset what belongs to the previous one.
-watch(chatId, (id) => {
+// The view stays mounted across conversations and across new drafts with different contexts.
+function loadConversation(id: string | undefined, previousId: string | undefined) {
+  if (!id && !previousId && draftKey)
+    replaceComposition()
+
   openedSubagent.value = null
   history.value = false
   sharing.value = false
   renaming.value = false
+  deletingConversation.value = undefined
+  compacting.value = false
   // Coming back to a conversation opens it again, so its current status is not news; the previous
   // conversation's status no longer applies.
   openedId = undefined
@@ -1360,12 +1480,15 @@ watch(chatId, (id) => {
     outgoing.value = null
   if (!id) {
     agentId.value = requestedAgent()
-    projectId.value = typeof route.query.project === 'string' ? route.query.project : ''
+    // Keep an explicit project so the server can validate it against the agent's access.
+    projectId.value = draftProject.value
   }
 
   // Plan mode follows the first message into the conversation it created.
   loadDraft(opening)
-})
+}
+
+watch([chatId, draftAgent, draftProject], ([id], [previousId]) => loadConversation(id, previousId))
 
 function key(event: KeyboardEvent) {
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing)
@@ -1374,7 +1497,7 @@ function key(event: KeyboardEvent) {
   if (window.matchMedia('(pointer: coarse)').matches && !event.ctrlKey && !event.metaKey)
     return
   event.preventDefault()
-  void send(event.altKey && active.value && !switchingProvider.value ? 'steer' : 'queue')
+  void send(editing.value ? editedMode.value : steers.value && !event.altKey ? 'steer' : 'queue')
 }
 </script>
 
@@ -1463,7 +1586,7 @@ function key(event: KeyboardEvent) {
     v-if="deletingConversation"
     :chat="deletingConversation"
     @close="closeDeletion"
-    @deleted="() => { deletingConversation = undefined; newConversation() }"
+    @deleted="() => { deletingConversation = undefined; newConversation('', { focus: false }) }"
   />
   <ConversationSharing
     v-if="sharing && detail"
@@ -1495,7 +1618,7 @@ function key(event: KeyboardEvent) {
         :anchor="switcherAnchor"
         @close="history = false"
         @create="newConversation"
-        @deleted="id => { if (id === selectedChatId) newConversation() }"
+        @deleted="id => { if (id === selectedChatId) newConversation('', { focus: false }) }"
       />
       <!-- One row, as on Android: who and what on the left, files and the ⋯ menu on the right. -->
       <header class="chat-header flex min-h-15 shrink-0 items-center gap-3 border-b border-line/70 pb-3 phone:h-15 phone:gap-2 phone:pb-0">
@@ -1597,6 +1720,14 @@ function key(event: KeyboardEvent) {
           </div>
         </div>
         <div class="flex shrink-0 items-center gap-1">
+          <SideQuestionButton
+            v-if="sideQuestionIndicator && !activity?.showsWorkingIndicator && !activity?.fullscreen"
+            ref="headerSideQuestionButton"
+            :indicator="sideQuestionIndicator"
+            header
+            @click="sideQuestions?.openDefault()"
+            @move-focus="moveSideQuestionFocus"
+          />
           <button
             v-if="detail?.run && fileCount"
             :class="iconButton"
@@ -1698,10 +1829,15 @@ function key(event: KeyboardEvent) {
           <p v-if="connectionNotice" role="status" class="pointer-events-none absolute top-3 left-1/2 z-10 m-0! -translate-x-1/2 rounded-full border border-line bg-surface/95 px-3 py-1.5 text-xs whitespace-nowrap text-muted shadow-[0_4px_16px_#0000000f] backdrop-blur-sm">
             {{ connectionNotice }}
           </p>
-          <!-- As on Android, a conversation opens on a centred loader. It appears only when
-               opening takes a moment, so a quick open goes straight to the conversation. -->
-          <div v-if="route.params.id && !detail" role="status" class="opening-loader flex flex-1 flex-col items-center justify-center gap-3 text-sm text-muted">
-            <Icon :name="LoaderCircle" :size="22" class="animate-spin" />Loading conversation…
+          <!-- As on Android, a conversation never read before opens on the outline of a
+               conversation under the header the Fil names. It appears only when opening takes
+               a moment, so a quick open goes straight to the conversation. -->
+          <div v-if="route.params.id && !detail" role="status" class="opening-loader mx-auto flex w-full max-w-3xl flex-1 flex-col justify-end gap-3 px-6 pb-10">
+            <span aria-hidden="true" class="ml-auto h-11 w-2/5 animate-pulse rounded-2xl bg-hover" />
+            <span aria-hidden="true" class="h-3.5 w-1/5 animate-pulse rounded bg-hover" />
+            <span aria-hidden="true" class="h-3.5 w-4/5 animate-pulse rounded bg-hover" />
+            <span aria-hidden="true" class="h-3.5 w-3/5 animate-pulse rounded bg-hover" />
+            <span class="mt-2 text-center text-xs text-muted">Loading conversation…</span>
           </div>
           <div v-else-if="inactive" class="m-auto w-full max-w-xl px-6 py-12 text-center">
             <h2 class="mb-3 text-xl">
@@ -1835,6 +1971,9 @@ function key(event: KeyboardEvent) {
             :busy="busy"
             :wakeup="liveWait"
             :active="detail?.run?.status === 'running' && !quota"
+            :awaiting="awaitingReply"
+            :queued="detail?.run?.status === 'queued' && !waitNotice"
+            :working-action="!!sideQuestionIndicator"
             :suspended="suspended"
             :agent-id="detail?.agentId || selectedAgent?.id"
             :agent="detail?.agentName || selectedAgent?.name || 'Main agent'"
@@ -1854,12 +1993,35 @@ function key(event: KeyboardEvent) {
             @ask="sideQuestions?.ask($event)"
             @side-questions="sideQuestions?.show($event)"
             @resume-quota="resumeQuota"
-            @coding-agent-switched="chosenProvider = $event"
+            @coding-agent-switched="switchedCodingAgent"
             @load="live.loadOlder"
             @position="live.savePosition"
             @implement="implementPlan"
             @pause-wait="busy || action('pause', { paused: true })"
-          />
+          >
+            <template #announcements>
+              <p class="sr-only" role="status" data-testid="side-question-status">
+                {{ sideQuestionIndicator && sideQuestionIndicator.kind !== 'idle' && sideQuestionIndicator.kind !== 'saved' ? sideQuestionIndicator.label : '' }}
+              </p>
+            </template>
+            <template v-if="sideQuestionIndicator" #working-action>
+              <SideQuestionButton
+                ref="workingSideQuestionButton"
+                :indicator="sideQuestionIndicator"
+                @click="sideQuestions?.openDefault()"
+                @move-focus="moveSideQuestionFocus"
+              />
+            </template>
+            <template v-if="sideQuestionIndicator" #fullscreen-action>
+              <SideQuestionButton
+                ref="fullscreenSideQuestionButton"
+                :indicator="sideQuestionIndicator"
+                header
+                @click="sideQuestions?.openDefault()"
+                @move-focus="moveSideQuestionFocus"
+              />
+            </template>
+          </ActivityFeed>
           <div v-if="!inactive" class="mx-auto w-full max-w-205 shrink-0 px-5 pb-1 pt-3 phone:px-0 phone:pt-2">
             <UiNotice
               v-if="detail?.environmentState"
@@ -1917,6 +2079,7 @@ function key(event: KeyboardEvent) {
               :can-ask="!readOnly && !!detail.canAskSideQuestion"
               :reason="detail.sideQuestionReason"
               :provider="detail.provider"
+              :default-trigger="sideQuestionFocusTarget"
               @reveal="activity?.reveal($event) || sideQuestions?.unreachable($event)"
             />
             <section
@@ -1952,8 +2115,9 @@ function key(event: KeyboardEvent) {
                   rel="noopener noreferrer"
                   class="inline-flex min-h-9 items-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-semibold text-surface"
                 >OpenCode settings<Icon :name="ArrowUpRight" :size="14" /></a>
+                <!-- A message that went back to the composer is retried by sending it again. -->
                 <UiButton
-                  v-if="!readOnly"
+                  v-if="!readOnly && !returnedTurn"
                   size="small"
                   :disabled="busy"
                   @click="action('pause', { paused: false })"
@@ -1962,9 +2126,9 @@ function key(event: KeyboardEvent) {
                 </UiButton>
               </div>
               <p v-if="!readOnly" class="mt-2.5 text-2xs text-muted">
-                To keep your current Privacy settings, <RouterLink :to="{ path: '/chats', query: { agent: detail?.agentId, project: detail?.projectId || undefined } }" class="font-medium text-accent underline">
+                To keep your current Privacy settings, <NewConversationLink :query="{ agent: detail?.agentId, project: detail?.projectId || undefined }" class="font-medium text-accent underline">
                   choose another model in a new conversation
-                </RouterLink>. This conversation and its files stay saved.
+                </NewConversationLink>. This conversation and its files stay saved.
               </p>
             </section>
             <UiNotice
@@ -2013,13 +2177,14 @@ function key(event: KeyboardEvent) {
               </UiButton>
             </div>
             <p v-if="detail?.sessionRestartRequested && !readOnly" class="mb-3 text-sm text-muted">
-              Ready for a fresh session. Write a new message, then resume the queue.
+              Ready for a fresh session. {{ held ? 'Resume the queue to start it.' : 'Your next message starts it.' }}
             </p>
-            <details v-if="detail?.messages.some(message => message.status === 'cancelled')" class="mb-3 rounded-lg border border-line p-3 text-xs">
+            <!-- Cancelled by a deletion and restored from the trash: returned messages go to their author's composer instead. -->
+            <details v-if="detail?.messages.some(message => message.status === 'cancelled' && !message.returnedTo)" class="mb-3 rounded-lg border border-line p-3 text-xs">
               <summary class="cursor-pointer text-muted">
                 Cancelled messages
               </summary>
-              <div v-for="message in detail.messages.filter(message => message.status === 'cancelled')" :key="message.id" class="mt-3">
+              <div v-for="message in detail.messages.filter(message => message.status === 'cancelled' && !message.returnedTo)" :key="message.id" class="mt-3">
                 <p class="whitespace-pre-wrap wrap-anywhere">
                   {{ message.text }}
                 </p>
@@ -2038,8 +2203,9 @@ function key(event: KeyboardEvent) {
               @open="openSubagent"
             />
             <form
+              ref="composerForm"
               class="chat-composer relative rounded-[26px] border border-line bg-surface p-1 focus-within:border-accent/50"
-              @submit.prevent="send()"
+              @submit.prevent="send(editing ? editedMode : steers ? 'steer' : 'queue')"
               @dragenter.prevent="dragging++"
               @dragover.prevent
               @dragleave.prevent="dragging = Math.max(0, dragging - 1)"
@@ -2047,7 +2213,8 @@ function key(event: KeyboardEvent) {
               @paste="pasteFiles"
             >
               <!-- Queued follow-ups open the composer itself, sharing its border and corners, as on Android. -->
-              <template v-if="pending.length || detail?.paused">
+              <!-- A pause that holds the queue keeps its Resume; after a Stop or failure the next message resumes instead. -->
+              <template v-if="pending.length || held">
                 <QueueStrip
                   :read-only="readOnly"
                   :pending="pending"
@@ -2099,7 +2266,7 @@ function key(event: KeyboardEvent) {
                   :skills="skills"
                   aria-label="Message"
                   :disabled="readOnly || noAgent"
-                  :placeholder="readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (detail?.paused ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : responding ? 'Add a follow-up…' : skills.length ? 'Message your agent… Type $ for skills' : 'Message your agent…'"
+                  :placeholder="readOnly || noAgent ? 'Only people with access to this agent can write here' : planRequested ? 'Describe what to plan… The agent proposes without changing anything' : liveWait?.wakeup ? (held ? 'Add to the queue — this cancels the wait' : 'Reply now — this cancels the wait') : steers ? 'Message the agent while it works…' : responding ? 'Add a follow-up…' : skills.length ? 'Message your agent… Type $ for skills' : 'Message your agent…'"
                   rows="2"
                   maxlength="50000"
                   @keydown="key"
@@ -2113,6 +2280,7 @@ function key(event: KeyboardEvent) {
                       @files="addFiles"
                     />
                     <AssistantPicker
+                      ref="assistantPicker"
                       v-model:provider="chosenProvider"
                       v-model:model="model"
                       v-model:reasoning="reasoning"
@@ -2123,6 +2291,7 @@ function key(event: KeyboardEvent) {
                       :default-speed="inheritedAssistant?.speed || ''"
                       :default-source="inheritConversation ? 'conversation' : 'agent'"
                       :switching="switchingProvider"
+                      :saved-assistant="savedAssistant"
                       :disabled="busy || readOnly || noAgent"
                       @reasoning-choice="setResumeReasoningIntent"
                     />
@@ -2141,26 +2310,27 @@ function key(event: KeyboardEvent) {
                       <Icon :name="NotebookPen" :size="15" />Plan
                     </button>
                   </div>
-                  <!-- As on Android: steer while typing during a reply, stop when the field is empty, otherwise send.
-                       Without access a leftover draft cannot be sent, so stopping stays offered. -->
+                  <!-- As on Android: during a reply, sending joins the agent's turn and the clock queues
+                       the message for the next one; stop when the field is empty. Without access a
+                       leftover draft cannot be sent, so stopping stays offered. -->
                   <div class="flex shrink-0 items-center gap-1">
                     <button
-                      v-if="active && !editing && hasDraft && !readOnly"
+                      v-if="steers && !editing && hasDraft && !readOnly"
                       type="button"
                       class="round-action bg-soft text-accent"
-                      aria-label="Steer now"
-                      title="Send into the current turn (Alt + Enter)"
-                      :disabled="busy || !canSend || switchingProvider || steerBlocked"
-                      @click="send('steer')"
+                      aria-label="Send after this turn"
+                      title="Send after this turn (Alt + Enter)"
+                      :disabled="busy || !canSend"
+                      @click="send('queue')"
                     >
-                      <Icon :name="Zap" :size="16" />
+                      <Icon :name="Clock" :size="16" />
                     </button>
                     <button
-                      v-if="(active || detail?.wakeup) && !editing && (!hasDraft || readOnly)"
+                      v-if="(canStopRun(detail?.run) || detail?.wakeup) && !editing && (!hasDraft || readOnly)"
                       type="button"
                       class="round-action border border-line text-coral"
                       :aria-label="scheduled ? 'Cancel scheduled wait' : 'Stop response'"
-                      :title="scheduled ? 'Cancel wakeup and pause queue' : 'Stop response and pause queue'"
+                      :title="scheduled ? 'Cancel wakeup and pause queue' : 'Stop response'"
                       :disabled="busy"
                       @click="action('stop')"
                     >
@@ -2171,8 +2341,8 @@ function key(event: KeyboardEvent) {
                       type="submit"
                       class="round-action"
                       :class="canSend && !busy ? 'bg-accent text-surface' : 'bg-ink/10 text-ink/40'"
-                      :aria-label="submitting ? 'Sending…' : editing ? 'Save' : responding || detail?.paused ? 'Queue' : 'Send'"
-                      :title="editing ? 'Save' : responding || detail?.paused ? 'Add to the queue' : 'Send'"
+                      :aria-label="submitting ? 'Sending…' : editing ? 'Save' : steers ? 'Send now' : responding || held ? 'Queue' : 'Send'"
+                      :title="editing ? 'Save' : steers ? 'Send now: the agent reads it during its turn' : responding || held ? 'Add to the queue' : 'Send'"
                       :disabled="busy || !canSend"
                     >
                       <Icon
@@ -2181,7 +2351,7 @@ function key(event: KeyboardEvent) {
                         :size="18"
                         class="animate-spin"
                       />
-                      <Icon v-else :name="editing ? Check : responding || detail?.paused ? Plus : ArrowUp" :size="18" />
+                      <Icon v-else :name="editing ? Check : !steers && (responding || held) ? Plus : ArrowUp" :size="18" />
                     </button>
                   </div>
                 </div>

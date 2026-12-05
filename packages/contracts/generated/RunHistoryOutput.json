@@ -185,7 +185,7 @@
         },
         "provider": {
           "default": "codex",
-          "pattern": "^(codex|claude|opencode)$",
+          "pattern": "^(codex|claude|opencode|antigravity)$",
           "type": "string"
         },
         "reasoning": {
@@ -747,26 +747,6 @@
       ],
       "type": "object"
     },
-    "MissionPluginGrant": {
-      "additionalProperties": false,
-      "properties": {
-        "authorId": {
-          "type": "string"
-        },
-        "connectionId": {
-          "type": "string"
-        },
-        "revision": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "connectionId",
-        "revision",
-        "authorId"
-      ],
-      "type": "object"
-    },
     "NativeConfigurationSnapshot": {
       "additionalProperties": false,
       "description": "Frozen per message. Contains editable settings only, never credentials.",
@@ -790,7 +770,7 @@
           "type": "string"
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode)$",
+          "pattern": "^(codex|claude|opencode|antigravity)$",
           "type": "string"
         },
         "revision": {
@@ -822,25 +802,6 @@
       "required": [
         "mode",
         "generation"
-      ],
-      "type": "object"
-    },
-    "OutcomeDismissal": {
-      "additionalProperties": false,
-      "description": "An outcome set aside by the calling account: dismissed (`until` null) or snoozed.",
-      "properties": {
-        "until": {
-          "format": "int64",
-          "maximum": 9007199254740991,
-          "minimum": 1,
-          "type": [
-            "integer",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "until"
       ],
       "type": "object"
     },
@@ -1011,7 +972,7 @@
         },
         "accountRequired": {
           "default": null,
-          "pattern": "^(codex|claude|opencode)$",
+          "pattern": "^(codex|claude|opencode|antigravity)$",
           "type": [
             "string",
             "null"
@@ -1071,17 +1032,6 @@
           "format": "int64",
           "type": "integer"
         },
-        "dismissal": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/OutcomeDismissal"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
         "environmentExpirationCause": {
           "default": null,
           "pattern": "^(inactivity|node-change|node-revocation|storage-migration)$",
@@ -1139,6 +1089,13 @@
           "default": null,
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "nativeCleanupPending": {
+          "description": "A completed chat can still be stopped while its native attempt closes.",
+          "type": [
+            "boolean",
             "null"
           ]
         },
@@ -1206,7 +1163,7 @@
         },
         "provider": {
           "default": null,
-          "pattern": "^(codex|claude|opencode)$",
+          "pattern": "^(codex|claude|opencode|antigravity)$",
           "type": [
             "string",
             "null"
@@ -1284,13 +1241,6 @@
             }
           ],
           "default": null
-        },
-        "sourceTaskId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
         },
         "startedAt": {
           "default": null,
@@ -1412,7 +1362,6 @@
         "retry",
         "requestedBy",
         "snapshot",
-        "sourceTaskId",
         "isolated",
         "workspaces",
         "taskName",
@@ -1425,7 +1374,6 @@
         "wakeup",
         "chatExecution",
         "outcome",
-        "dismissal",
         "resources",
         "nativeMode",
         "suspendedByExclusive",
@@ -1465,13 +1413,6 @@
           "maximum": 9007199254740991,
           "minimum": -9007199254740991,
           "type": "integer"
-        },
-        "legacyPlanApproval": {
-          "description": "Run-wide legacy approval eligibility, derived when an old root plan is read.\nThis is absent for authored request boundaries and non-plan events.",
-          "type": [
-            "boolean",
-            "null"
-          ]
         },
         "payload": {
           "additionalProperties": true,
@@ -1655,12 +1596,6 @@
         },
         "runId": {
           "type": "string"
-        },
-        "taskId": {
-          "type": [
-            "string",
-            "null"
-          ]
         }
       },
       "required": [
@@ -1769,176 +1704,28 @@
       "type": "object"
     },
     "RunTaskSnapshot": {
-      "description": "Presentation of task settings in a run snapshot. Chats synthesize the same typed\nsettings without creating a mission or a scheduled commitment.",
+      "description": "Frozen conversation prompt and identity metadata captured in a run snapshot.",
       "properties": {
         "agentId": {
-          "format": "uuid",
+          "default": "",
           "type": "string"
         },
-        "archived": {
-          "default": false,
-          "type": "boolean"
-        },
-        "authorAccessId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "authorId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "authorRemoved": {
-          "default": false,
-          "type": "boolean"
-        },
-        "createdAt": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "cron": {
-          "default": null,
-          "maxLength": 100,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "enabled": {
-          "default": true,
-          "type": "boolean"
-        },
         "id": {
-          "format": "uuid",
           "type": "string"
         },
         "name": {
-          "maxLength": 100,
-          "minLength": 1,
+          "default": "",
           "type": "string"
-        },
-        "nativeAuthorityNodes": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "nativeParentAccess": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "nativeParentRunId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "nativePluginGrants": {
-          "default": null,
-          "items": {
-            "$ref": "#/definitions/MissionPluginGrant"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "nativePrincipals": {
-          "default": [],
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "nativeProvenanceUnknown": {
-          "default": false,
-          "type": "boolean"
-        },
-        "nextRun": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
         },
         "projectId": {
           "default": null,
-          "format": "uuid",
           "type": [
             "string",
             "null"
           ]
         },
         "prompt": {
-          "maxLength": 50000,
-          "minLength": 1,
-          "type": "string"
-        },
-        "revision": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "scheduleFailure": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ScheduleFailure"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "scheduleWaitReason": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "skills": {
-          "default": null,
-          "items": {
-            "maxLength": 160,
-            "type": "string"
-          },
-          "maxItems": 100,
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "tags": {
-          "default": [],
-          "items": {
-            "maxLength": 30,
-            "type": "string"
-          },
-          "maxItems": 10,
-          "type": "array"
-        },
-        "timezone": {
-          "default": "Europe/Paris",
-          "maxLength": 100,
-          "minLength": 1,
+          "default": "",
           "type": "string"
         },
         "worktree": {
@@ -1952,27 +1739,7 @@
         "prompt",
         "agentId",
         "projectId",
-        "skills",
-        "tags",
-        "cron",
-        "timezone",
-        "enabled",
-        "archived",
-        "worktree",
-        "revision",
-        "createdAt",
-        "nextRun",
-        "authorId",
-        "authorAccessId",
-        "authorRemoved",
-        "scheduleWaitReason",
-        "scheduleFailure",
-        "nativePrincipals",
-        "nativeAuthorityNodes",
-        "nativeParentRunId",
-        "nativeParentAccess",
-        "nativeProvenanceUnknown",
-        "nativePluginGrants"
+        "worktree"
       ],
       "type": "object"
     },
@@ -2000,32 +1767,6 @@
         "path",
         "revision",
         "kind"
-      ],
-      "type": "object"
-    },
-    "ScheduleFailure": {
-      "additionalProperties": false,
-      "properties": {
-        "at": {
-          "format": "int64",
-          "maximum": 9007199254740991,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "message": {
-          "type": "string"
-        },
-        "scheduledFor": {
-          "format": "int64",
-          "maximum": 9007199254740991,
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "message",
-        "scheduledFor",
-        "at"
       ],
       "type": "object"
     },

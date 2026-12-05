@@ -5,18 +5,60 @@ use cairn_installation::background_jobs::{
     controller::TurnReceipt,
     protocol::{Event, Request as JobRequest},
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const QUOTA_FAILURE: &str =
+    "Usage limit reached for Antigravity. Check this account's quota or connect another account.";
+
+const CODEX_ROUTING_FAILURE: &str = "workspace routing discovery timed out";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObservationInterruption {
+    JobStatus,
+    Activity,
+}
 
 struct JobsController {
     legacy: Arc<Controller>,
     root: PathBuf,
     jobs: tokio::sync::Mutex<Registry>,
     turns: tokio::sync::Mutex<Vec<(Value, Vec<Value>, bool)>>,
+    turn_completed: tokio::sync::Notify,
+    quota_wait_started: tokio::sync::Notify,
+    activity: tokio::sync::Notify,
+    observation_interruption: tokio::sync::Mutex<Option<ObservationInterruption>>,
+    observation_interrupted: tokio::sync::Notify,
+    disconnect_activity: Option<tokio_util::sync::CancellationToken>,
+    close_started: tokio::sync::Notify,
+    hold_close: Option<tokio_util::sync::CancellationToken>,
+    deadline: Option<DeadlineCase>,
     closed: AtomicBool,
+    delete_requested: AtomicBool,
     deleted: AtomicBool,
+    leases: AtomicUsize,
+    receipt_requested: tokio::sync::Notify,
+}
+
+fn invalid_control_response() -> Response {
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({
+            "error": "Execution environment sent an invalid control frame.",
+            "code": "environment_invalid_control_frame",
+        })),
+    )
+        .into_response()
 }
 
 impl JobsController {
+    fn turn_failure(&self, index: usize) -> Option<Value> {
+        if self.root.join("fail-provider-quota").exists() {
+            return Some(json!({ "message": QUOTA_FAILURE }));
+        }
+        (index == 0 && self.root.join("fail-codex-routing").exists())
+            .then(|| json!({ "message": CODEX_ROUTING_FAILURE, "codexErrorInfo": "other" }))
+    }
+
     async fn start(self: &Arc<Self>, plan: Value) {
         let turn = text(&plan, "turnId").to_owned();
         let mut turns = self.turns.lock().await;
@@ -41,14 +83,24 @@ impl JobsController {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
-            let output = format!(
-                "{}\n{}\n",
-                json!({"type":"item.completed","item":{"id":"answer","type":"agent_message","text":if index == 0 {"Background work started"} else {"Background completion observed"}}}),
-                json!({"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}})
-            );
+            let item = if index == 0 && state.root.join("propose-plan").exists() {
+                json!({"id":"answer","type":"proposed_plan","text":"## Proposed plan"})
+            } else {
+                json!({"id":"answer","type":"agent_message","text":if index == 0 {"Background work started"} else {"Background completion observed"}})
+            };
+            let output = if let Some(error) = state.turn_failure(index) {
+                format!("{}\n", json!({"type":"turn.failed","error":error}))
+            } else {
+                format!(
+                    "{}\n{}\n",
+                    json!({"type":"item.completed","item":item}),
+                    json!({"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}})
+                )
+            };
             let mut turns = state.turns.lock().await;
             turns[index].1.push(json!({"offset":2,"event":{"type":"output","stderr":false,"data":STANDARD.encode(output)}}));
             turns[index].2 = true;
+            state.turn_completed.notify_waiters();
         });
     }
 }
@@ -92,6 +144,17 @@ async fn serve_jobs_controller(
                 job_id: state.jobs.lock().await.lookup(&call_id),
             },
             JobRequest::JobStatus { request_id, job_id } => {
+                if state.root.join("fail-codex-routing").exists() {
+                    // No observation is available before the manager fences this attempt.
+                    state.activity.notify_one();
+                    return std::future::pending().await;
+                }
+                if *state.observation_interruption.lock().await
+                    == Some(ObservationInterruption::JobStatus)
+                {
+                    state.observation_interrupted.notify_one();
+                    return StatusCode::GATEWAY_TIMEOUT.into_response();
+                }
                 let outcome = state.jobs.lock().await.status(&job_id).unwrap();
                 Event::JobStatus {
                     request_id,
@@ -99,49 +162,129 @@ async fn serve_jobs_controller(
                     outcome,
                 }
             }
-            JobRequest::Activity { request_id } => Event::Activity {
-                request_id,
-                jobs: state.jobs.lock().await.active(),
-                containers: false,
-            },
+            JobRequest::Activity { request_id } => {
+                if *state.observation_interruption.lock().await
+                    == Some(ObservationInterruption::Activity)
+                {
+                    state.observation_interrupted.notify_one();
+                    return std::future::pending().await;
+                }
+                if let Some(disconnect) = &state.disconnect_activity {
+                    use futures_util::StreamExt;
+
+                    let disconnect = disconnect.clone();
+                    state.activity.notify_one();
+                    if state.deadline == Some(DeadlineCase::InvalidActivity) {
+                        disconnect.cancelled().await;
+                        return invalid_control_response();
+                    }
+                    if state.deadline == Some(DeadlineCase::GatewayDuringActivity) {
+                        disconnect.cancelled().await;
+                        return StatusCode::BAD_GATEWAY.into_response();
+                    }
+                    if state.deadline == Some(DeadlineCase::GatewayTimeoutDuringActivity) {
+                        disconnect.cancelled().await;
+                        return StatusCode::GATEWAY_TIMEOUT.into_response();
+                    }
+                    let header =
+                        futures_util::stream::iter([Ok(axum::body::Bytes::from_static(b"{"))]);
+                    let disconnected = futures_util::stream::once(async move {
+                        disconnect.cancelled().await;
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "fixture disconnected",
+                        ))
+                    });
+                    return Body::from_stream(header.chain(disconnected)).into_response();
+                }
+                let jobs = state.jobs.lock().await.active();
+                state.activity.notify_one();
+                Event::Activity {
+                    request_id,
+                    jobs,
+                    containers: false,
+                }
+            }
             JobRequest::ResumeTurn {
                 request_id, plan, ..
             } => {
                 state.start(plan).await;
                 Event::Accepted { request_id }
             }
+            JobRequest::CancelTurn { request_id, .. } => Event::Refused {
+                request_id,
+                message: "The fixture does not run Antigravity turns.".into(),
+            },
             JobRequest::Close { request_id } => {
+                if let Some(hold) = &state.hold_close {
+                    state.close_started.notify_one();
+                    hold.cancelled().await;
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
                 state.jobs.lock().await.close().await.unwrap();
                 state.closed.store(true, Ordering::SeqCst);
+                if state.deadline == Some(DeadlineCase::InvalidClose) {
+                    return invalid_control_response();
+                }
+                if state.deadline == Some(DeadlineCase::MalformedClose) {
+                    return "{invalid".into_response();
+                }
+                if state.deadline == Some(DeadlineCase::UnexpectedCloseResponse) {
+                    return Json(Event::Activity {
+                        request_id,
+                        jobs: false,
+                        containers: false,
+                    })
+                    .into_response();
+                }
                 Event::Accepted { request_id }
             }
         };
         return Json(response).into_response();
     }
     if path.contains("/turn/") {
-        let parts: Vec<_> = path.split('/').collect();
-        let turn = parts[4];
-        let turns = state.turns.lock().await;
-        let Some((plan, _, done)) = turns.iter().find(|(plan, _, _)| plan["turnId"] == turn) else {
-            return StatusCode::ACCEPTED.into_response();
+        let turn = path.split('/').nth(4).unwrap();
+        let starting = path.ends_with("/start");
+        // As on the native controller, hold a completion request until the
+        // receipt is ready or the server's observation window expires.
+        let response = async {
+            loop {
+                let completed = state.turn_completed.notified();
+                if !starting && state.root.join("hold-codex-receipt").exists() {
+                    state.receipt_requested.notify_one();
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    continue;
+                }
+                {
+                    let turns = state.turns.lock().await;
+                    let Some((index, (plan, _, done))) = turns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (plan, _, _))| plan["turnId"] == turn)
+                    else {
+                        return StatusCode::ACCEPTED.into_response();
+                    };
+                    if starting {
+                        return Json(json!({"offset":0})).into_response();
+                    }
+                    if *done {
+                        return Json(TurnReceipt {
+                            attempt_id: text(plan, "id").into(),
+                            generation: "fixture-generation".into(),
+                            turn_id: turn.into(),
+                            code: i32::from(state.turn_failure(index).is_some()),
+                            log_start: 0,
+                            log_end: 2,
+                        })
+                        .into_response();
+                    }
+                }
+                completed.await;
+            }
         };
-        if path.ends_with("/start") {
-            return Json(json!({"offset":0})).into_response();
-        }
-        if !done {
-            drop(turns);
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            return StatusCode::ACCEPTED.into_response();
-        }
-        return Json(TurnReceipt {
-            attempt_id: text(plan, "id").into(),
-            generation: "fixture-generation".into(),
-            turn_id: turn.into(),
-            code: 0,
-            log_start: 0,
-            log_end: 2,
-        })
-        .into_response();
+        return tokio::time::timeout(Duration::from_secs(20), response)
+            .await
+            .unwrap_or_else(|_| StatusCode::ACCEPTED.into_response());
     }
     if path.ends_with("/logs") {
         let offset = request
@@ -173,12 +316,18 @@ async fn serve_jobs_controller(
     }
     if request.method() == "POST" && path.starts_with("/runs/") && path.split('/').count() == 3 {
         let attempt = path.split('/').nth(2).unwrap();
-        if let Some((original, _, _)) = state.turns.lock().await.first() {
-            assert_eq!(
-                original["id"], attempt,
-                "Managed job continuation replaced its environment"
+        if let Some((latest, _, _)) = state.turns.lock().await.last() {
+            if latest["id"] == attempt {
+                return Json(json!({})).into_response();
+            }
+            assert!(
+                state.root.join("fail-codex-routing").exists(),
+                "Managed job continuation replaced its environment",
             );
-            return Json(json!({})).into_response();
+            assert!(
+                state.deleted.load(Ordering::SeqCst),
+                "Provider retry admitted before fencing the previous environment",
+            );
         }
         {
             let plan: Value = serde_json::from_slice(
@@ -199,9 +348,75 @@ async fn serve_jobs_controller(
         return Json(json!({})).into_response();
     }
     if request.method() == "DELETE" && path.starts_with("/runs/") {
+        state.delete_requested.store(true, Ordering::SeqCst);
         state.jobs.lock().await.close().await.unwrap();
         state.deleted.store(true, Ordering::SeqCst);
+        if matches!(
+            state.deadline,
+            Some(
+                DeadlineCase::FlushFailedOnDelete
+                    | DeadlineCase::ShutdownDuringWaitWithFlushFailure
+            )
+        ) {
+            return Json(json!({ "StatusCode": 70, "FinalizationFailed": true })).into_response();
+        }
         return Json(json!({})).into_response();
+    }
+    if path.ends_with("/wait") {
+        let attempt = path.split('/').nth(2);
+        let failed_attempt = state
+            .turns
+            .lock()
+            .await
+            .first()
+            .is_some_and(|(plan, _, _)| {
+                plan["id"].as_str() == attempt && state.turn_failure(0).is_some()
+            });
+        if failed_attempt {
+            // The provider turn has a receipt, while its environment is still
+            // alive. The full wait only finishes when the environment is closed.
+            state.quota_wait_started.notify_one();
+            while !state.deleted.load(Ordering::SeqCst) {
+                if state.root.join("fail-codex-routing").exists()
+                    && state.closed.load(Ordering::SeqCst)
+                    && !state.root.join("hold-codex-close-exit").exists()
+                {
+                    let code = tokio::fs::read_to_string(state.root.join("codex-environment-exit"))
+                        .await
+                        .map_or(0, |text| text.parse::<i32>().unwrap());
+                    return Json(json!({ "StatusCode": code })).into_response();
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            return Json(json!({ "StatusCode": 143, "PhysicalFinalized": true })).into_response();
+        }
+    }
+    if path.ends_with("/wait")
+        && matches!(
+            state.deadline,
+            Some(DeadlineCase::FlushFailedOnWait | DeadlineCase::WaitingWithFlushFailure)
+        )
+        && state.deleted.load(Ordering::SeqCst)
+    {
+        return Json(json!({ "StatusCode": 70, "FinalizationFailed": true })).into_response();
+    }
+    if path.ends_with("/wait") && state.deadline == Some(DeadlineCase::OfflineAtDeadline) {
+        return Json(json!({ "StatusCode": 143, "PhysicalFinalized": true })).into_response();
+    }
+    if path.ends_with("/wait") && state.deadline == Some(DeadlineCase::RetiredNativeCleanup) {
+        return Json(json!({
+            "StatusCode": 70,
+            "FinalizationFailed": true,
+            "NativeCleanup": {
+                "attemptId": path.split('/').nth(2).unwrap(),
+                "workloadFenced": true,
+                "message": "The old cleanup receipt is stale.",
+            },
+        }))
+        .into_response();
+    }
+    if request.method() == "POST" && path.ends_with("/lease") {
+        state.leases.fetch_add(1, Ordering::SeqCst);
     }
     serve_controller(State(state.legacy.clone()), request).await
 }
@@ -229,10 +444,35 @@ async fn workspace_call(plan: &Value, name: &str, args: Value, call: u64) -> Val
     reply["result"]["structuredContent"].clone()
 }
 
-#[tokio::test]
-async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeadlineCase {
+    Completed,
+    DisconnectedDuringActivity,
+    GatewayDuringActivity,
+    GatewayTimeoutDuringActivity,
+    InvalidActivity,
+    InvalidClose,
+    MalformedClose,
+    UnexpectedCloseResponse,
+    Waiting,
+    FlushFailedOnDelete,
+    FlushFailedOnWait,
+    WaitingWithFlushFailure,
+    RestartDuringFence,
+    ShutdownDuringWait,
+    ShutdownDuringWaitWithFlushFailure,
+    OfflineAtDeadline,
+    RetiredNativeCleanup,
+}
+
+async fn jobs_fixture(
+    deadline: Option<DeadlineCase>,
+) -> (Fixture, Arc<JobsController>, tokio::task::JoinHandle<()>) {
     let mut fixture = Fixture::with_concurrency(1).await;
     fixture.stop(false).await;
+    if deadline.is_some() {
+        fixture.clock = Some(FixtureClock::new(fixture.root.path()));
+    }
     let service = fixture.service.clone();
     let mut account = serde_json::to_value(
         service
@@ -266,8 +506,37 @@ async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
             cairn_installation::background_jobs::boot_ms().unwrap() + 60_000,
         )),
         turns: tokio::sync::Mutex::new(Vec::new()),
+        turn_completed: tokio::sync::Notify::new(),
+        quota_wait_started: tokio::sync::Notify::new(),
+        activity: tokio::sync::Notify::new(),
+        observation_interruption: tokio::sync::Mutex::new(None),
+        observation_interrupted: tokio::sync::Notify::new(),
+        disconnect_activity: matches!(
+            deadline,
+            Some(
+                DeadlineCase::DisconnectedDuringActivity
+                    | DeadlineCase::GatewayDuringActivity
+                    | DeadlineCase::GatewayTimeoutDuringActivity
+                    | DeadlineCase::InvalidActivity
+            )
+        )
+        .then(tokio_util::sync::CancellationToken::new),
+        close_started: tokio::sync::Notify::new(),
+        hold_close: matches!(
+            deadline,
+            Some(
+                DeadlineCase::RestartDuringFence
+                    | DeadlineCase::ShutdownDuringWait
+                    | DeadlineCase::ShutdownDuringWaitWithFlushFailure
+            )
+        )
+        .then(tokio_util::sync::CancellationToken::new),
+        deadline,
         closed: AtomicBool::new(false),
+        delete_requested: AtomicBool::new(false),
         deleted: AtomicBool::new(false),
+        leases: AtomicUsize::new(0),
+        receipt_requested: tokio::sync::Notify::new(),
     });
     let (listener, address) = common::bind().await;
     drop(service);
@@ -275,7 +544,6 @@ async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
         config.runner_url = format!("http://{address}");
     })
     .await;
-    let service = fixture.service.clone();
     let server = common::serve(
         listener,
         Router::new()
@@ -285,6 +553,418 @@ async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
     cairn_installation::nodes::refresh_local(&fixture.service)
         .await
         .unwrap();
+    (fixture, state, server)
+}
+
+#[tokio::test]
+async fn managed_turn_quota_failure_exhausts_the_account_without_replaying() {
+    verify_managed_turn_quota_failure(false).await;
+}
+
+#[tokio::test]
+async fn managed_turn_quota_exhaustion_survives_manager_restart() {
+    verify_managed_turn_quota_failure(true).await;
+}
+
+async fn verify_managed_turn_quota_failure(restart: bool) {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    common::reconfigure(&mut fixture.service, |config| {
+        config.antigravity_bin = common::fixture("antigravity.mjs");
+    })
+    .await;
+    let service = fixture.service.clone();
+    let account = service
+        .accounts
+        .connect_api_key(
+            &service,
+            Provider::Antigravity,
+            "Antigravity fixture",
+            "gemini",
+            "synthetic-gemini-key-never-a-real-credential",
+            None,
+        )
+        .await
+        .unwrap();
+    let model = "gemini-4-neon";
+    let agent = service
+        .agent_fixture(
+            json!({
+                "name": "Antigravity fixture",
+                "provider": "antigravity",
+                "model": model,
+                "access": {"sandbox": "yolo", "backend": "firecracker"},
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let chat = service
+        .chat_create(json!({"agentId":agent["id"]}))
+        .await
+        .unwrap();
+    let chat = text(&chat, "id");
+    service
+        .chat_send(chat, message("Run a managed turn"))
+        .await
+        .unwrap();
+    fixture.start().await;
+    let run = fixture.chat_run(chat).await;
+    let running = fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+    assert_eq!(state.turns.lock().await[0].0["environmentProtocol"], 1);
+    tokio::fs::write(state.root.join("fail-provider-quota"), "")
+        .await
+        .unwrap();
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+
+    if restart {
+        tokio::time::timeout(Duration::from_secs(15), state.quota_wait_started.notified())
+            .await
+            .unwrap();
+        assert_eq!(fixture.checkpoint(&run).await["lastError"], QUOTA_FAILURE);
+        fixture.stop(true).await;
+        fixture.start().await;
+    }
+
+    let failed = fixture.until_finished(&run).await;
+    assert_eq!(failed["status"], RunStatus::Failed);
+    assert_eq!(failed["error"], QUOTA_FAILURE);
+    assert_eq!(failed["sessionId"], running["sessionId"]);
+    assert_eq!(failed["workspace"], running["workspace"]);
+    assert_eq!(failed["resumeAvailable"], true);
+    eventually(
+        Duration::from_secs(15),
+        Duration::from_millis(30),
+        async || {
+            let released = service
+                .accounts
+                .lease(&service, &run)
+                .await
+                .unwrap()
+                .is_none();
+            (released && state.deleted.load(Ordering::SeqCst)).then_some(())
+        },
+    )
+    .await;
+    assert_eq!(state.turns.lock().await.len(), 1);
+    let account = service
+        .accounts
+        .account(&service, &account.id)
+        .await
+        .unwrap();
+    let exhaustion = account
+        .exhausted
+        .expect("the failed turn must exhaust its account");
+    assert_eq!(exhaustion.model, model);
+    let next = service
+        .accounts
+        .acquire(&service, &id(), Provider::Antigravity, model)
+        .await
+        .unwrap_err();
+    assert!(next.is_conflict(), "{next:?}");
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn managed_codex_routing_retry_fences_jobs_and_reuses_the_session() {
+    verify_managed_codex_routing_retry(None).await;
+}
+
+#[tokio::test]
+async fn managed_codex_routing_retry_observes_close_after_graceful_restart() {
+    verify_managed_codex_routing_retry(Some(ManagedRetryRestart::Graceful)).await;
+}
+
+#[tokio::test]
+async fn managed_codex_routing_retry_observes_close_after_manager_crash() {
+    verify_managed_codex_routing_retry(Some(ManagedRetryRestart::Crash)).await;
+}
+
+#[tokio::test]
+async fn managed_codex_routing_retry_reads_a_pending_receipt_after_restart() {
+    verify_managed_codex_routing_retry(Some(ManagedRetryRestart::BeforeReceipt)).await;
+}
+
+#[tokio::test]
+async fn managed_codex_routing_retry_reads_a_pending_receipt_after_manager_crash() {
+    verify_managed_codex_routing_retry(Some(ManagedRetryRestart::CrashBeforeReceipt)).await;
+}
+
+#[tokio::test]
+async fn a_live_codex_failure_fences_the_guest_when_no_turn_receipt_arrives() {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    tokio::fs::write(state.root.join("hold-codex-receipt"), "")
+        .await
+        .unwrap();
+    tokio::fs::write(state.root.join("fail-codex-routing"), "")
+        .await
+        .unwrap();
+    let chat = fixture.start_chat(message("Start the managed turn")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    let running = fixture
+        .until(&run, |run| run["sessionId"].is_string())
+        .await;
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+
+    let failed = tokio::time::timeout(Duration::from_secs(40), fixture.until_finished(&run))
+        .await
+        .unwrap();
+    assert_eq!(failed["status"], RunStatus::Failed);
+    assert_eq!(failed["error"], CODEX_ROUTING_FAILURE);
+    assert_eq!(failed["sessionId"], running["sessionId"]);
+    assert_eq!(failed["workspace"], running["workspace"]);
+    assert!(failed["retry"].is_null());
+    assert!(state.deleted.load(Ordering::SeqCst));
+    assert_eq!(state.turns.lock().await.len(), 1);
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_manager_crash_stops_a_managed_codex_turn_without_a_recorded_failure() {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    tokio::fs::write(state.root.join("hold-codex-receipt"), "")
+        .await
+        .unwrap();
+    let chat = fixture.start_chat(message("Start the managed turn")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    fixture
+        .until(&run, |run| run["sessionId"].is_string())
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), state.receipt_requested.notified())
+        .await
+        .unwrap();
+    assert_ne!(fixture.checkpoint(&run).await["providerFailed"], true);
+
+    fixture.stop(true).await;
+    eventually(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        async || state.deleted.load(Ordering::SeqCst).then_some(()),
+    )
+    .await;
+    server.abort();
+}
+
+enum ManagedRetryRestart {
+    Graceful,
+    Crash,
+    BeforeReceipt,
+    CrashBeforeReceipt,
+}
+
+async fn verify_managed_codex_routing_retry(restart: Option<ManagedRetryRestart>) {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    let service = fixture.service.clone();
+    let held_exit = state.root.join("hold-codex-close-exit");
+    let held_receipt = state.root.join("hold-codex-receipt");
+    let before_receipt = matches!(
+        restart,
+        Some(ManagedRetryRestart::BeforeReceipt | ManagedRetryRestart::CrashBeforeReceipt)
+    );
+    if restart.is_some() {
+        tokio::fs::write(&held_exit, "").await.unwrap();
+    }
+    if before_receipt {
+        tokio::fs::write(&held_receipt, "").await.unwrap();
+    }
+    let chat = fixture.start_chat(message("Start a managed job")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    let running = fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+    let plan = state.turns.lock().await[0].0.clone();
+    assert_eq!(plan["environmentProtocol"], 1);
+    tokio::fs::write(state.root.join("fail-codex-routing"), "")
+        .await
+        .unwrap();
+    let job = workspace_call(
+        &plan,
+        "start_job",
+        json!({"name":"unfinished","command":"while true; do sleep 0.05; done"}),
+        71,
+    )
+    .await;
+    let job = text(&job, "jobId").to_owned();
+    tokio::time::timeout(Duration::from_secs(5), state.activity.notified())
+        .await
+        .unwrap();
+    if before_receipt {
+        tokio::time::timeout(Duration::from_secs(5), state.receipt_requested.notified())
+            .await
+            .unwrap();
+    }
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+
+    if let Some(restart) = restart {
+        eventually(
+            Duration::from_secs(15),
+            Duration::from_millis(20),
+            async || {
+                if before_receipt {
+                    (fixture.checkpoint(&run).await["providerFailed"] == true).then_some(())
+                } else {
+                    state.closed.load(Ordering::SeqCst).then_some(())
+                }
+            },
+        )
+        .await;
+        fixture
+            .stop(matches!(
+                restart,
+                ManagedRetryRestart::Crash | ManagedRetryRestart::CrashBeforeReceipt
+            ))
+            .await;
+        assert!(!state.delete_requested.load(Ordering::SeqCst));
+        if before_receipt {
+            tokio::fs::remove_file(held_receipt).await.unwrap();
+        }
+        let previous_leases = state.leases.load(Ordering::SeqCst);
+        fixture.start().await;
+        eventually(
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+            async || (state.leases.load(Ordering::SeqCst) > previous_leases).then_some(()),
+        )
+        .await;
+        assert!(!state.delete_requested.load(Ordering::SeqCst));
+        tokio::fs::remove_file(held_exit).await.unwrap();
+    }
+
+    let retry = fixture
+        .until(&run, |run| run["retry"]["attempt"] == 1)
+        .await;
+    assert_eq!(retry["retry"]["cause"]["message"], CODEX_ROUTING_FAILURE);
+    eventually(
+        Duration::from_secs(3),
+        Duration::from_millis(20),
+        async || {
+            let job = job.clone();
+            let outcome: Option<String> = service
+                .store
+                .read(move |db| {
+                    let outcome = db.0.query_row(
+                        "SELECT json_extract(outcome,'$.state') FROM background_jobs WHERE job_id=?",
+                        [job],
+                        |row| row.get(0),
+                    )?;
+                    Ok(outcome)
+                })
+                .await
+                .unwrap();
+            (state.deleted.load(Ordering::SeqCst) && outcome.as_deref() == Some("unknown"))
+                .then_some(())
+        },
+    )
+    .await;
+    let completed = fixture
+        .until(&run, |run| {
+            run["summary"] == "Background completion observed"
+        })
+        .await;
+    assert_eq!(completed["status"], RunStatus::Succeeded);
+    assert_eq!(completed["sessionId"], running["sessionId"]);
+    assert_eq!(completed["workspace"], running["workspace"]);
+    let turns = state.turns.lock().await;
+    assert_eq!(turns.len(), 2);
+    assert_ne!(turns[0].0["id"], turns[1].0["id"]);
+    let replacement = &turns[1].0;
+    assert_eq!(replacement["chat"]["sessionId"], running["sessionId"]);
+    assert_eq!(replacement["resumeWorkspace"], true);
+    assert_eq!(replacement["runId"], run);
+    assert_eq!(replacement["storage"]["owner"], run);
+    assert_eq!(replacement["cwd"], turns[0].0["cwd"]);
+    drop(turns);
+
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_failed_workspace_close_withdraws_the_scheduled_codex_retry() {
+    verify_codex_close_failure(
+        Some(DeadlineCase::FlushFailedOnDelete),
+        None,
+        "filesystem",
+        Some(1),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_unclean_environment_exit_prevents_the_codex_retry() {
+    for exit in [1, 143] {
+        verify_codex_close_failure(None, Some(exit), CODEX_ROUTING_FAILURE, None).await;
+    }
+}
+
+async fn verify_codex_close_failure(
+    deadline: Option<DeadlineCase>,
+    exit: Option<i32>,
+    expected_error: &str,
+    reserved_retry: Option<u64>,
+) {
+    let (mut fixture, state, server) = jobs_fixture(deadline).await;
+    let chat = fixture.start_chat(message("Start a managed turn")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+    tokio::fs::write(state.root.join("fail-codex-routing"), "")
+        .await
+        .unwrap();
+    if let Some(code) = exit {
+        tokio::fs::write(state.root.join("codex-environment-exit"), code.to_string())
+            .await
+            .unwrap();
+    }
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+
+    let failed = fixture.until_finished(&run).await;
+    assert_eq!(failed["status"], RunStatus::Failed);
+    assert!(text(&failed, "error").contains(expected_error), "{failed}");
+    assert_eq!(failed["retry"]["attempt"].as_u64(), reserved_retry);
+    assert!(failed["retry"]["nextAttemptAt"].is_null());
+    assert!(state.deleted.load(Ordering::SeqCst));
+    assert!(state.closed.load(Ordering::SeqCst));
+    assert_eq!(state.turns.lock().await.len(), 1);
+
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
+    verify_managed_job_wait(None).await;
+}
+
+#[tokio::test]
+async fn managed_job_wait_survives_a_temporary_gateway_timeout() {
+    verify_managed_job_wait(Some(ObservationInterruption::JobStatus)).await;
+}
+
+#[tokio::test]
+async fn managed_job_wait_survives_an_activity_request_timing_out_before_headers() {
+    verify_managed_job_wait(Some(ObservationInterruption::Activity)).await;
+}
+
+async fn verify_managed_job_wait(interruption: Option<ObservationInterruption>) {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    let service = fixture.service.clone();
     let chat = fixture
         .start_chat(message("Start and await a managed measurement"))
         .await;
@@ -359,6 +1039,29 @@ async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
         .await
         .unwrap();
     assert!(Path::new(&format!("/proc/{}", pid.trim())).exists());
+    if let Some(interruption) = interruption {
+        *state.observation_interruption.lock().await = Some(interruption);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            state.observation_interrupted.notified(),
+        )
+        .await
+        .expect("the controller receives an observation during the outage");
+        // Keep the failure active across the first missed observation. The
+        // activity request's 12-second timeout happens before any headers.
+        let outage = match interruption {
+            ObservationInterruption::JobStatus => Duration::from_secs(2),
+            ObservationInterruption::Activity => Duration::from_secs(14),
+        };
+        tokio::time::sleep(outage).await;
+        assert_eq!(
+            fixture.service.store.run(&run).await.unwrap()["status"],
+            "succeeded"
+        );
+        assert!(!state.closed.load(Ordering::SeqCst));
+        assert!(Path::new(&format!("/proc/{}", pid.trim())).exists());
+        *state.observation_interruption.lock().await = None;
+    }
     tokio::fs::write(state.root.join("finish-job"), "")
         .await
         .unwrap();
@@ -387,6 +1090,449 @@ async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
     .await;
     assert!(state.closed.load(Ordering::SeqCst));
     assert_eq!(state.legacy.plans.lock().await.len(), 1);
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn background_deadline_preserves_a_completed_chat_without_a_wait() {
+    check_background_deadline(DeadlineCase::Completed).await;
+}
+
+#[tokio::test]
+async fn background_deadline_preserves_success_when_the_controller_stream_disconnects() {
+    check_background_deadline(DeadlineCase::DisconnectedDuringActivity).await;
+}
+
+#[tokio::test]
+async fn background_deadline_preserves_success_when_the_gateway_loses_the_controller() {
+    for case in [
+        DeadlineCase::GatewayDuringActivity,
+        DeadlineCase::GatewayTimeoutDuringActivity,
+    ] {
+        check_background_deadline(case).await;
+    }
+}
+
+#[tokio::test]
+async fn background_deadline_keeps_an_observed_controller_protocol_failure() {
+    check_background_deadline(DeadlineCase::InvalidActivity).await;
+}
+
+#[tokio::test]
+async fn background_deadline_keeps_a_controller_protocol_failure_during_close() {
+    for case in [
+        DeadlineCase::InvalidClose,
+        DeadlineCase::MalformedClose,
+        DeadlineCase::UnexpectedCloseResponse,
+    ] {
+        check_background_deadline(case).await;
+    }
+}
+
+#[tokio::test]
+async fn background_deadline_reports_interruption_when_the_chat_is_waiting() {
+    check_background_deadline(DeadlineCase::Waiting).await;
+}
+
+#[tokio::test]
+async fn background_deadline_surfaces_a_flush_failure_in_the_delete_receipt() {
+    check_background_deadline(DeadlineCase::FlushFailedOnDelete).await;
+}
+
+#[tokio::test]
+async fn background_deadline_observes_a_flush_failure_after_delete() {
+    check_background_deadline(DeadlineCase::FlushFailedOnWait).await;
+}
+
+#[tokio::test]
+async fn background_deadline_keeps_a_confirmed_flush_failure_for_an_active_wait() {
+    check_background_deadline(DeadlineCase::WaitingWithFlushFailure).await;
+}
+
+#[tokio::test]
+async fn background_deadline_finishes_fencing_after_the_manager_restarts() {
+    check_background_deadline(DeadlineCase::RestartDuringFence).await;
+}
+
+#[tokio::test]
+async fn background_deadline_keeps_a_wait_during_graceful_manager_shutdown() {
+    check_background_deadline(DeadlineCase::ShutdownDuringWait).await;
+}
+
+#[tokio::test]
+async fn shutdown_at_deadline_keeps_the_already_confirmed_provider_reply() {
+    check_shutdown_after_receipt(ReceiptExit::Graceful).await;
+}
+
+#[tokio::test]
+async fn restart_at_deadline_keeps_the_confirmed_plan_without_an_agent_message() {
+    check_shutdown_after_receipt(ReceiptExit::Plan).await;
+}
+
+#[tokio::test]
+async fn restart_at_deadline_keeps_the_whole_confirmed_multipart_reply() {
+    check_shutdown_after_receipt(ReceiptExit::Multipart).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiptExit {
+    Graceful,
+    Plan,
+    Multipart,
+}
+
+async fn check_shutdown_after_receipt(exit: ReceiptExit) {
+    let (mut fixture, state, server) = jobs_fixture(Some(DeadlineCase::Completed)).await;
+    let summary = match exit {
+        ReceiptExit::Plan => {
+            tokio::fs::write(state.root.join("propose-plan"), "")
+                .await
+                .unwrap();
+            "## Proposed plan"
+        }
+        ReceiptExit::Multipart => "First part\nBackground work started",
+        ReceiptExit::Graceful => "Background work started",
+    };
+    let chat = fixture.start_chat(message("Start a background job")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    fixture
+        .until(&run, |run| run["sessionId"].is_string())
+        .await;
+    let plan = state.turns.lock().await[0].0.clone();
+    let clock = fixture.clock.as_mut().unwrap();
+    let deadline = clock.millis + 10_000;
+    let plan_path = fixture
+        .service
+        .config
+        .data_dir
+        .join("runner-plans")
+        .join(format!("{}.json", text(&plan, "id")));
+    let mut deadline_plan = plan;
+    deadline_plan["expires"] = deadline.into();
+    tokio::fs::write(plan_path, serde_json::to_vec(&deadline_plan).unwrap())
+        .await
+        .unwrap();
+    if exit == ReceiptExit::Multipart {
+        let path = fixture.run_directory(&run).join("output/result.md");
+        tokio::fs::write(path, summary).await.unwrap();
+    }
+    let gate =
+        tokio::net::UnixListener::bind(fixture.run_directory(&run).join("fixture-receipt.sock"))
+            .unwrap();
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+    let (_connection, _) = tokio::time::timeout(Duration::from_secs(10), gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = fixture.checkpoint(&run).await;
+    let reported_at = saved["retainedCompletion"]["finishedAt"].as_i64().unwrap();
+    if exit == ReceiptExit::Multipart {
+        assert_eq!(saved["retainedCompletion"]["outputSummary"], summary);
+    }
+
+    assert_eq!(
+        fixture.service.store.run(&run).await.unwrap()["status"],
+        "running"
+    );
+    let clock = fixture.clock.as_mut().unwrap();
+    clock.advance(deadline - clock.millis + 1);
+    let abrupt = exit != ReceiptExit::Graceful;
+    fixture.stop(abrupt).await;
+    let retired = if abrupt {
+        fixture.start().await;
+        fixture
+            .until(&run, |run| {
+                run["status"] == "succeeded"
+                    && run["recoveryPending"] == false
+                    && state.deleted.load(Ordering::SeqCst)
+            })
+            .await
+    } else {
+        fixture.service.store.run(&run).await.unwrap()
+    };
+    assert_eq!(retired["status"], "succeeded");
+    assert_eq!(retired["finishedAt"], reported_at);
+    assert_eq!(retired["summary"], summary);
+    assert!(state.deleted.load(Ordering::SeqCst));
+    assert_eq!(state.turns.lock().await.len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn background_deadline_clears_the_chat_wait_if_ordinary_close_confirms_failed_flush() {
+    check_background_deadline(DeadlineCase::ShutdownDuringWaitWithFlushFailure).await;
+}
+
+#[tokio::test]
+async fn background_deadline_retires_a_completed_chat_when_the_manager_missed_expiry() {
+    check_background_deadline(DeadlineCase::OfflineAtDeadline).await;
+}
+
+#[tokio::test]
+async fn background_deadline_trusts_confirmed_retirement_over_stale_native_cleanup() {
+    check_background_deadline(DeadlineCase::RetiredNativeCleanup).await;
+}
+
+async fn check_background_deadline(case: DeadlineCase) {
+    let (mut fixture, state, server) = jobs_fixture(Some(case)).await;
+    let chat = fixture.start_chat(message("Start a background job")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    fixture
+        .until(&run, |run| run["sessionId"].is_string())
+        .await;
+    let plan = state.turns.lock().await[0].0.clone();
+    let job = workspace_call(
+        &plan,
+        "start_job",
+        json!({"name":"measurement","command":"exec sleep 120"}),
+        71,
+    )
+    .await;
+    let job_id = text(&job, "jobId");
+    let waiting = matches!(
+        case,
+        DeadlineCase::Waiting
+            | DeadlineCase::WaitingWithFlushFailure
+            | DeadlineCase::ShutdownDuringWait
+            | DeadlineCase::ShutdownDuringWaitWithFlushFailure
+    );
+    if waiting {
+        let wait = workspace_call(
+            &plan,
+            "wait_for",
+            json!({"conditions":[{"type":"job_finished","jobId":job_id},{"type":"delay","seconds":45}],"mode":"any","timeoutSeconds":55,"reason":"Await measurement"}),
+            72,
+        )
+        .await;
+        assert_eq!(wait["deferred"], true);
+    }
+    // The controller's deadline comes before the wait's own timeout. Keep the
+    // worker clock fixed until the provider receipt and its success are saved.
+    let clock = fixture.clock.as_ref().unwrap();
+    let deadline = clock.millis + 10_000;
+    let plan_path = fixture
+        .service
+        .config
+        .data_dir
+        .join("runner-plans")
+        .join(format!("{}.json", text(&plan, "id")));
+    let mut deadline_plan = plan.clone();
+    deadline_plan["expires"] = deadline.into();
+    tokio::fs::write(&plan_path, serde_json::to_vec(&deadline_plan).unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+    let completed = fixture
+        .until(&run, |run| run["status"] == "succeeded")
+        .await;
+    assert_eq!(completed["summary"], "Background work started");
+    assert_eq!(fixture.worker_active_runs().await, Some(1));
+    let outcome = state.jobs.lock().await.status(job_id).unwrap();
+    assert!(
+        matches!(outcome, Outcome::Running),
+        "background job ended before advancing the fixture clock: {outcome:?}"
+    );
+
+    tokio::time::timeout(WORKER_FIXTURE_TIMEOUT, state.activity.notified())
+        .await
+        .expect("worker fixture did not observe the retained controller's activity");
+    if matches!(
+        case,
+        DeadlineCase::ShutdownDuringWait | DeadlineCase::ShutdownDuringWaitWithFlushFailure
+    ) {
+        let mut clock = fixture.clock.take().unwrap();
+        let release_close = async {
+            tokio::time::timeout(WORKER_FIXTURE_TIMEOUT, state.close_started.notified())
+                .await
+                .unwrap();
+            clock.advance(deadline - clock.millis + 1);
+            state.hold_close.as_ref().unwrap().cancel();
+        };
+        tokio::join!(fixture.stop(false), release_close);
+        let retired = fixture.service.store.run(&run).await.unwrap();
+        let flush_failed = case == DeadlineCase::ShutdownDuringWaitWithFlushFailure;
+        if flush_failed {
+            assert_eq!(retired["status"], "failed");
+            assert!(text(&retired, "error").contains("filesystem could not be flushed"));
+        } else {
+            assert_eq!(retired["status"], "succeeded");
+            assert_eq!(retired["finishedAt"], completed["finishedAt"]);
+        }
+        assert!(fixture.checkpoint(&run).await["heldEnvironment"].is_null());
+        let waiting = fixture
+            .service
+            .store
+            .read(move |db| Ok(db.conversation(&chat)?.unwrap().wakeup.is_some()))
+            .await
+            .unwrap();
+        assert_eq!(waiting, !flush_failed);
+        assert!(state.deleted.load(Ordering::SeqCst));
+        server.abort();
+        return;
+    }
+    if case == DeadlineCase::OfflineAtDeadline {
+        assert!(fixture.checkpoint(&run).await["heldEnvironment"].is_object());
+        fixture.stop(true).await;
+    }
+    let clock = fixture.clock.as_mut().unwrap();
+    clock.advance(deadline - clock.millis + 1);
+    if let Some(disconnect) = &state.disconnect_activity {
+        disconnect.cancel();
+    }
+    if let Some(hold) = &state.hold_close {
+        tokio::time::timeout(WORKER_FIXTURE_TIMEOUT, state.close_started.notified())
+            .await
+            .unwrap();
+        let recovering = fixture.service.store.run(&run).await.unwrap();
+        assert_eq!(recovering["recoveryPending"], true);
+        assert_eq!(recovering["status"], "succeeded");
+        assert_eq!(recovering["finishedAt"], completed["finishedAt"]);
+        let saved = fixture.checkpoint(&run).await;
+        assert_eq!(saved["settled"]["status"], "succeeded");
+        assert!(saved["heldEnvironment"].is_null());
+        assert!(!state.deleted.load(Ordering::SeqCst));
+        let relay = common::relay_fixture::context(&fixture.service).await;
+        reqwest::Client::new()
+            .post(format!("{}/api/chats/{chat}/stop", fixture.url))
+            .header("x-test-relay-token", text(&relay, "value"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(fixture.service.store.run(&run).await.unwrap()["cancelRequestedAt"].is_null());
+        fixture.stop(true).await;
+        hold.cancel();
+        fixture.start().await;
+    }
+    if case == DeadlineCase::OfflineAtDeadline {
+        fixture.start().await;
+    }
+    let expected_status = match case {
+        DeadlineCase::Completed
+        | DeadlineCase::DisconnectedDuringActivity
+        | DeadlineCase::GatewayDuringActivity
+        | DeadlineCase::GatewayTimeoutDuringActivity
+        | DeadlineCase::RestartDuringFence
+        | DeadlineCase::OfflineAtDeadline
+        | DeadlineCase::RetiredNativeCleanup => "succeeded",
+        DeadlineCase::InvalidActivity
+        | DeadlineCase::InvalidClose
+        | DeadlineCase::MalformedClose
+        | DeadlineCase::UnexpectedCloseResponse
+        | DeadlineCase::Waiting
+        | DeadlineCase::FlushFailedOnDelete
+        | DeadlineCase::FlushFailedOnWait
+        | DeadlineCase::WaitingWithFlushFailure => "failed",
+        DeadlineCase::ShutdownDuringWait | DeadlineCase::ShutdownDuringWaitWithFlushFailure => {
+            unreachable!("shutdown verified while worker is stopped")
+        }
+    };
+    let restarted = matches!(
+        case,
+        DeadlineCase::RestartDuringFence | DeadlineCase::OfflineAtDeadline
+    );
+    if restarted {
+        fixture
+            .until(&run, |run| {
+                matches!(run["status"].as_str(), Some("succeeded" | "failed"))
+                    && run["recoveryPending"] == false
+                    && state.deleted.load(Ordering::SeqCst)
+            })
+            .await;
+    }
+    fixture.until_worker_quiescent().await;
+    assert_eq!(state.closed.load(Ordering::SeqCst), !restarted);
+    assert!(state.deleted.load(Ordering::SeqCst));
+    assert_eq!(state.turns.lock().await.len(), 1);
+    assert!(fixture.checkpoint(&run).await["heldEnvironment"].is_null());
+
+    let retired = fixture.service.store.run(&run).await.unwrap();
+    assert_eq!(retired["status"], expected_status, "{}", retired["error"]);
+    assert_eq!(retired["recoveryPending"], false);
+    let control_fault = match case {
+        DeadlineCase::InvalidActivity | DeadlineCase::InvalidClose => {
+            Some("Execution controller failed to complete the control request.")
+        }
+        DeadlineCase::MalformedClose | DeadlineCase::UnexpectedCloseResponse => {
+            Some("Execution environment sent an invalid control frame.")
+        }
+        _ => None,
+    };
+    match case {
+        DeadlineCase::InvalidActivity
+        | DeadlineCase::InvalidClose
+        | DeadlineCase::MalformedClose
+        | DeadlineCase::UnexpectedCloseResponse => {
+            assert_eq!(retired["error"], control_fault.unwrap());
+        }
+        DeadlineCase::Waiting => assert_eq!(
+            retired["error"],
+            "Environment background work reached its time limit."
+        ),
+        DeadlineCase::FlushFailedOnDelete
+        | DeadlineCase::FlushFailedOnWait
+        | DeadlineCase::WaitingWithFlushFailure => {
+            assert!(text(&retired, "error").contains("filesystem could not be flushed"));
+        }
+        DeadlineCase::Completed
+        | DeadlineCase::DisconnectedDuringActivity
+        | DeadlineCase::GatewayDuringActivity
+        | DeadlineCase::GatewayTimeoutDuringActivity
+        | DeadlineCase::RestartDuringFence
+        | DeadlineCase::OfflineAtDeadline
+        | DeadlineCase::RetiredNativeCleanup => {
+            assert_eq!(retired["summary"], completed["summary"]);
+            assert_eq!(retired["finishedAt"], completed["finishedAt"]);
+            assert!(retired["error"].is_null());
+        }
+        DeadlineCase::ShutdownDuringWait | DeadlineCase::ShutdownDuringWaitWithFlushFailure => {
+            unreachable!("shutdown verified while worker is stopped")
+        }
+    }
+    assert_eq!(retired["sessionId"], completed["sessionId"]);
+    assert_eq!(retired["workspace"], completed["workspace"]);
+    let job_id = job_id.to_owned();
+    let (outcome, deadline_event): (String, String) = fixture
+        .service
+        .store
+        .read(move |db| {
+            let outcome = db.0.query_row(
+                "SELECT json_extract(outcome,'$.state') FROM background_jobs WHERE job_id=?",
+                [job_id],
+                |row| row.get(0),
+            )?;
+            let deadline_event = db.0.query_row(
+                "SELECT type FROM events WHERE run_id=? AND text=? ORDER BY id DESC LIMIT 1",
+                [
+                    run,
+                    control_fault
+                        .unwrap_or("Environment background work reached its time limit.")
+                        .into(),
+                ],
+                |row| row.get(0),
+            )?;
+            Ok((outcome, deadline_event))
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, "unknown");
+    assert_eq!(
+        deadline_event,
+        if waiting || control_fault.is_some() {
+            "error"
+        } else {
+            "diagnostic"
+        }
+    );
     fixture.stop(false).await;
     server.abort();
 }

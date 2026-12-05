@@ -10,7 +10,7 @@ import {
 
 async function expectSavedStream(page: Page, stream: string, savedAfter = 0) {
   await expect.poll(() => page.evaluate(({ stream, savedAfter }) => new Promise<boolean>((resolve) => {
-    const open = indexedDB.open('cairn-history-v2')
+    const open = indexedDB.open('cairn-history-v3')
     open.onsuccess = () => {
       const db = open.result
       const tx = db.transaction('entries')
@@ -98,7 +98,8 @@ for (const view of ['conversation', 'fil'] as const) {
       await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
       const detail = await workspace.api(`/api/chats/${chat.id}`)
       const path = view === 'conversation' ? `/chats/${detail.slug}` : '/'
-      const stream = view === 'conversation' ? `/chats/${detail.slug}/stream` : '/chats/stream'
+      // The Fil saves only its list; a conversation saves its own history.
+      const stream = view === 'conversation' ? `/chats/${detail.slug}/stream` : ':list'
       await page.setViewportSize({ width: 1440, height: 900 })
       await page.goto(workspacePath(path))
       await authenticateWorkspace(page)
@@ -106,6 +107,8 @@ for (const view of ['conversation', 'fil'] as const) {
       const row = page.locator(`.fil [data-fil-key="chat:${chat.id}"]`)
       await expect(row).toBeVisible()
       await expectSavedStream(page, stream)
+      // The list is saved once, apart from the conversations.
+      await expectSavedStream(page, ':list')
 
       await page.route('**/api/chats**', route => route.abort())
       await page.reload()
@@ -117,7 +120,9 @@ for (const view of ['conversation', 'fil'] as const) {
         window.dispatchEvent(new PageTransitionEvent('pagehide'))
         return now
       })
-      await expectSavedStream(page, stream, savedAfter)
+      // The Fil has nothing new to save offline: its saved list stays as it was.
+      if (view === 'conversation')
+        await expectSavedStream(page, stream, savedAfter)
       await page.reload()
       await page.getByRole('tab', { name: 'Tout', exact: true }).click()
       await expect(row).toBeVisible()
@@ -227,7 +232,8 @@ test('switching conversations never shows the previous one and reopens saved one
   await page.getByRole('tab', { name: 'Tout', exact: true }).click()
   await expect(page.locator('.activity-message').getByText('First conversation message', { exact: true }).first()).toBeVisible({ timeout: 30000 })
   const fil = page.getByRole('complementary', { name: 'Fil' })
-  await expect(fil.locator('[data-fil-key^="chat:"]')).toHaveCount(2)
+  for (const chat of [first, second])
+    await expect(fil.locator(`[data-fil-key="chat:${chat.id}"]`)).toBeVisible()
   const switches = [
     ['Beta conversation', 'Second conversation message', 'First conversation message', 'first visit'],
     ['Alpha conversation', 'First conversation message', 'Second conversation message', 'saved'],
@@ -315,7 +321,7 @@ test('a slow conversation opens on a loader, then returns to the previous readin
   await expect(page.getByRole('status').filter({ hasText: 'Loading conversation' })).toHaveCount(0)
 })
 
-test('an outdated saved conversation waits for its update instead of showing older output', async ({ page, workspace }) => {
+test('an outdated saved conversation shows at once and says it is updating', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const first = await workspace.api('/api/chats', 'POST', {})
   const second = await workspace.api('/api/chats', 'POST', {})
@@ -349,14 +355,19 @@ test('an outdated saved conversation waits for its update instead of showing old
   })
   try {
     await row.click()
-    // The Fil already shows the later turn: the saved copy only resumes the stream.
-    await expect(page.getByRole('status').filter({ hasText: 'Loading conversation' })).toBeVisible()
-    await expect(page.locator('.activity-message')).toHaveCount(0)
+    // The Fil already shows the later turn: the saved copy shows at once, says it is
+    // updating and resumes the stream from its cursor.
+    await expect(page.locator('.activity-message').getByText('Outdated conversation question', { exact: true }).first()).toBeVisible()
+    const updating = page.getByRole('status').filter({ hasText: 'Updating…' })
+    await expect(updating).toBeVisible()
+    await expect(page.getByRole('status').filter({ hasText: 'Loading conversation' })).toHaveCount(0)
+    await expect(page.locator('.activity-message').getByText('A later question', { exact: true })).toHaveCount(0)
     await expect.poll(() => streams.length).toBeGreaterThan(0)
     expect(Number(new URL(streams[0]!).searchParams.get('after'))).toBeGreaterThan(0)
+    expect(new URL(streams[0]!).searchParams.get('compact')).toBe('1')
     release()
     await expect(page.locator('.activity-message').getByText('A later question', { exact: true }).first()).toBeVisible()
-    await expect(page.locator('.activity-message').getByText('Outdated conversation question', { exact: true }).first()).toBeAttached()
+    await expect(updating).toHaveCount(0)
   }
   finally {
     release()
@@ -364,12 +375,12 @@ test('an outdated saved conversation waits for its update instead of showing old
   }
 })
 
-test('opening a mission from a conversation keeps the Fil mounted and visible', async ({ page, workspace }) => {
+test('opening a failed conversation from another conversation keeps the Fil mounted and visible', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  const run = workspace.service.store.runs().find(run => run.trigger !== 'chat')!
+  const failed = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.store.put('chats', { id: failed.id, title: 'Navigation failure' })
+  const run = workspace.service.chatRun(failed.id, 'Navigation failure')
   workspace.service.store.updateRun(run.id, { status: 'failed', error: 'Navigation fixture' })
-  const mission = workspace.service.store.get('tasks', run.taskId)!
-  workspace.service.store.put('tasks', { ...mission, name: 'Navigation mission' })
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Navigation shell proof' })
   await page.goto(workspacePath(`/chats/${chat.slug}`))
@@ -381,8 +392,8 @@ test('opening a mission from a conversation keeps the Fil mounted and visible', 
   await fil.getByRole('button', { name: 'Filter the Fil', exact: true }).click()
   await fil.getByRole('textbox', { name: 'Filter conversations' }).fill('Navigation')
   const width = (await fil.boundingBox())!.width
-  await page.locator(`[data-fil-key="task:${run.taskId}"]`).getByRole('button', { name: /^Open/ }).click()
-  await expect(page).toHaveURL(workspacePath(`/fil/runs/${run.id}`))
+  await page.locator(`[data-fil-key="chat:${failed.id}"]`).getByRole('button', { name: /^Open/ }).click()
+  await expect(page).toHaveURL(workspacePath(`/chats/${failed.slug}`))
   await expect(fil).toHaveAttribute('data-navigation-probe', 'mounted')
   await expect(fil.getByRole('textbox', { name: 'Filter conversations' })).toHaveValue('Navigation')
   expect((await fil.boundingBox())!.width).toBe(width)

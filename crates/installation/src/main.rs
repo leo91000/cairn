@@ -96,6 +96,13 @@ where
             Err(_) => ExitCode::FAILURE,
         };
     }
+    // Antigravity refuses the tool unless this prints an allow decision.
+    if args.first().is_some_and(|arg| arg == "antigravity-hook") {
+        return match cairn_installation::antigravity::hook::main(&args[1..]) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     cairn_installation::tls::install_provider();
 
     if args.first().is_some_and(|arg| arg == "native-enclave")
@@ -255,6 +262,7 @@ where
         }
         "native-docker" => cairn_installation::native::docker::ensure().await?,
         "native-docker-reset" => cairn_installation::native::docker::reset().await?,
+        "native-pool-migrate" => cairn_installation::native::pool_migration(&args[1..]).await?,
         "native-watchdog" => {
             cairn_installation::native::watchdog(
                 Path::new(arg(&args, 1, "Missing native lease file.")?),
@@ -271,6 +279,15 @@ where
             println!("{}", serde_json::to_string(&environment)?);
         }
         "runner-broker" => cairn_installation::runner::serve(stop).await?,
+        "mcp-stdio-allowlist" => {
+            return cairn_installation::rpc::serve_filtered_mcp(
+                Path::new(arg(&args, 1, "Missing MCP tool selection.")?),
+                arg(&args, 2, "Missing MCP executable.")?,
+                &args[3..],
+                stop,
+            )
+            .await;
+        }
         "runner-client" => {
             let runner = arg(&args, 1, "Missing runner identifier.")?;
             return cairn_installation::runner::client(runner, stop).await;
@@ -325,7 +342,7 @@ async fn chat_command(binary: Option<&String>, stop: CancellationToken) -> Resul
 
 async fn runner_entry(stop: CancellationToken) -> Result<i32> {
     let plan: Value = serde_json::from_slice(&tokio::fs::read("/run/cairn-plan.json").await?)?;
-    let launch = provider_launch(&plan).await?;
+    let launch = provider_launch(&plan, false).await?;
     let command = cairn_installation::process::command(
         &launch.program,
         &launch.args,
@@ -354,7 +371,12 @@ async fn environment_entry(stop: CancellationToken) -> Result<i32> {
         return Err(Error::internal(std::io::Error::last_os_error()));
     }
     let plan: Value = serde_json::from_slice(&tokio::fs::read("/run/cairn-plan.json").await?)?;
-    let launch = provider_launch(&plan).await?;
+    let _docker_activation = if plan["nativeMode"]["mode"] == "administrator" {
+        Some(cairn_installation::native::docker::administrator::activate_on_request()?)
+    } else {
+        None
+    };
+    let launch = provider_launch(&plan, false).await?;
     let remaining = plan["expires"].as_i64().map_or(86_400_000, |expiry| {
         expiry
             .saturating_sub(cairn_installation::config::now())
@@ -380,7 +402,7 @@ async fn environment_entry(stop: CancellationToken) -> Result<i32> {
     );
     cairn_installation::background_jobs::environment::serve(stream, plan, jobs, stop, |plan| {
         let plan = plan.clone();
-        Box::pin(async move { provider_launch(&plan).await })
+        Box::pin(async move { provider_launch(&plan, true).await })
     })
     .await?;
     Ok(0)
@@ -388,15 +410,22 @@ async fn environment_entry(stop: CancellationToken) -> Result<i32> {
 
 async fn provider_launch(
     plan: &Value,
+    environment_ready: bool,
 ) -> Result<cairn_installation::background_jobs::environment::Launch> {
     let prepared = std::time::Instant::now();
     let run_id = cairn_installation::performance::identity(text(plan, "runId"));
     let attempt_id = cairn_installation::performance::identity(text(plan, "id"));
-    let mut env = cairn_installation::toolkit::environment(
-        Path::new("/home/node"),
-        std::env::vars().collect(),
-    )
-    .await?;
+    let home = Path::new("/home/node");
+    let inherited = std::env::vars().collect();
+    let resumes_firecracker_session = plan["backend"] == "firecracker"
+        && plan["environmentProtocol"] == 1
+        && !text(&plan["chat"], "sessionId").is_empty();
+    let mut env = if resumes_firecracker_session {
+        cairn_installation::toolkit::environment_for_resume(home, inherited, environment_ready)
+            .await?
+    } else {
+        cairn_installation::toolkit::environment(home, inherited).await?
+    };
     tracing::info!(target: "cairn_performance", operation = "runner_entry", run_id, attempt_id,
         phase = "toolkit", elapsed_ms = prepared.elapsed().as_millis() as u64);
     for key in ["CAIRN_MCP_RUN_TOKEN", "CAIRN_MCP_ORIGIN"] {
@@ -421,7 +450,9 @@ async fn provider_launch(
     }
 
     adapter.configure_environment(&mut env, &state_home);
-    let args = vec!["chat".to_owned(), provider.as_str().to_owned()];
+    // The chat plan carries the provider. Leave the optional executable override
+    // unset so the runner uses its configured CLI (for example, Antigravity uses agy).
+    let args = vec!["chat".to_owned()];
     let binary = binary
         .to_str()
         .ok_or_else(|| Error::bad("Invalid executable path."))?;
@@ -614,12 +645,26 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
     if let Err(error) = &result
         && !stop.is_cancelled()
     {
-        let failure = json!({
+        let mut failure = json!({
             "type": "turn.failed",
             "error": {
                 "message": error.message
             }
         });
+        if matches!(
+            error.code.as_deref(),
+            Some(
+                cairn_installation::antigravity::CLI_UNAVAILABLE_CODE
+                    | cairn_installation::antigravity::PREFLIGHT_FAILED_CODE
+                    | cairn_installation::antigravity::SESSION_UNAVAILABLE_CODE
+            )
+        ) {
+            failure["error"]["code"] = json!(error.code);
+        }
+        if error.code.as_deref() == Some(cairn_installation::antigravity::SESSION_UNAVAILABLE_CODE)
+        {
+            failure["error"]["requiresFreshInput"] = true.into();
+        }
         // The output task only stops when stdout is gone; nobody would read the event.
         let _ = tx.send(failure).await;
     }
@@ -664,4 +709,28 @@ async fn agent_command(
     };
     signal_group(pid, libc::SIGKILL);
     Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn isolated_antigravity_launch_uses_the_runner_executable_configuration() {
+        let launch = provider_launch(
+            &json!({
+                "cwd": "/workspace",
+                "chat": { "provider": "antigravity" },
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // A second argument to `chat` overrides the configured executable.
+        // Antigravity's provider ID differs from its executable name (`agy`).
+        assert_eq!(launch.args, ["chat"]);
+        let plan: Value = serde_json::from_str(&launch.prompt).unwrap();
+        assert_eq!(plan["provider"], "antigravity");
+    }
 }

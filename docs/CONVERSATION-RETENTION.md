@@ -8,6 +8,49 @@ server-side. The default remains **7 days**; whole numbers from 0 to 36500 are
 accepted. **0 disables future automatic expiration**. Both apps confirm the
 irreversible loss of working files before saving.
 
+If a new task cannot fit on its preferred eligible native node, Cairn can
+expire inactive environments there before the configured delay. Only measured
+exclusive physical allocation counts towards the disk shortfall. Cairn selects
+the oldest eligible environment, waits for the node's deletion receipt and a
+subsequent capacity measurement, then checks placement again. The usual
+protections for active and pending work still apply. Setting the delay to 0
+also disables early expiration under disk pressure.
+Cairn checks staging headroom and free file entries on both filesystems before expiring a
+workspace. It requires a sample taken without overlapping independent writes
+and after the node has acknowledged the latest released disk allowance. It also uses those checks
+when deciding whether a report confirms the space from a deletion is usable.
+If no eligible runner is ready and the controller confirms reflink support, Cairn
+also checks whether active disk reservations and the queued run's mandatory
+preparation fit the observed free space and configured disk budget. With a ready
+fallback, the preferred node checks for a shortfall with the active allowances
+treated as already backed.
+The oldest environments needed for ordinary admission must also
+cover the peak shared budget while the staged source and its workspace copy
+coexist. Cairn measures an already prepared source when its size can change
+that decision and verifies the conversation's own disk and inode allowances.
+When the source is still being prepared, it uses the transfer limits. A shortfall on a separate staging filesystem cannot be covered by
+reclaiming the work volume.
+
+Set **Reserved starts per native node** in the same section on web or
+**Démarrages en réserve par nœud natif** on Android. The default is 2. Use 0
+to disable the reserve. Values from 1 to 4 reclaim space in the background for
+that many standard conversation disk allowances per eligible native node, even
+when no conversation is waiting.
+The target is limited by the node's available slots and applies to nodes where
+a currently authorized account can start a conversation with an eligible agent.
+It covers disk allowances for standard starts (up to 32 GiB each). Project
+and home staging still need their own space.
+The cleanup pass alternates which policy gets first priority every 15 seconds.
+Each pass processes at most one conversation. The reserve uses the same
+oldest-first eligibility checks and measured exclusive backing as admission.
+It accounts for the minimum startup metadata, waits for admitted executions to
+start, and waits for each disk retirement and a fresh observation before
+expiring another environment on that node. A new conversation can use a ready
+fallback during disk deletion or while the outcome of an interrupted request
+is unknown. A start can proceed between deletion requests when it fits a
+verified pre-delete budget and no ready fallback is available.
+The inactivity setting of zero also disables the reserve.
+
 Expiration removes the conversation's working environment: local run files,
 managed worktrees (including unpushed changes), tools stored in the environment, native provider
 session, node disks and local base blocks. It retains the conversation,
@@ -17,8 +60,10 @@ Explicit conversation deletion still removes all of them and revokes shared link
 Previously deleted conversations cannot be recovered by this policy change.
 
 Inactivity starts at `lastActivityAt` or the last run's `finishedAt`, whichever is
-later. Reading does not extend the delay. New empty chats and converted missions
-initialize their activity at creation. Queued/running agents, pending input,
+later. Reading does not extend the delay. New conversations initialize their
+activity at creation. For newly migrated mission workspaces, the upload and
+run history retain their original dates and inactivity starts at the upgrade
+or later activity. Queued/running agents, pending input,
 open questions (including nonblocking questions), scheduled wakeups, recovery,
 node movement, backend migration, coding-agent switches, run preparation and
 worker finalization protect the environment. Pausing alone does not protect it.
@@ -60,8 +105,8 @@ keeps those conversations trashed and paused without extending their restoration
 deadline. New conversation deletion retains ADR-0041 behavior with no recovery
 window.
 
-After expiration, send a new message (and resume the queue if paused) to recreate
-the environment. The same conversation and run retain their history and artifacts;
+After expiration, send a new message to recreate the environment, and resume the
+queue if it is still paused after a successful turn. The same conversation and run retain their history and artifacts;
 the old checkpoint, session and disk pointers are not reused. The fresh native
 session receives the bounded visible transcript, and uploaded attachments are
 copied back into its input directory. Every subsequent agent turn carries the
@@ -82,17 +127,19 @@ first destination. The checkpoint publication that transfers durable execution
 ownership consumes them, under revision and attempt checks. A failed preparation
 releases its capacity without requiring another discard confirmation. A new
 explicit choice replaces the destination while the environment is expired. Queued messages and scheduled or
-conditional waits retain their continuations. Active missions without a wait
-resume automatically; a chat otherwise waits for its next message. An agent moving
-its own conversation automatically continues there with the expiration warning.
+conditional waits retain their continuations. An agent moving its own
+conversation automatically continues there with the expiration warning.
+Other conversations wait for their next message.
 
 For an already expired environment, placement or `migrate_chat_backend` selects the
 next node/backend without a loss warning or `discardWorkingFiles`. The migration
 preview reports `environmentExpired`. Current management, destination and native
 provenance grants still apply. No old disk is read, transferred or converted.
 
-`GET /api/settings/conversations` returns `{ "inactivityDays": 7 }` by default;
-`PUT` accepts the same shape and records an audit entry. Existing owner-only HTTP
+`GET /api/settings/conversations` returns
+`{ "inactivityDays": 7, "nativeStartReserve": 2 }` by default.
+`PUT` accepts the same shape and records an audit entry. A request that omits
+`nativeStartReserve` keeps the saved reserve. Existing owner-only HTTP
 authorization is unchanged. Public MCP and `cairn_installation` expose
 `get_conversation_retention` (`read`) and `set_conversation_retention` (`manage`),
 with revocable installation grants rechecked at the database boundary.
@@ -107,9 +154,9 @@ release environment backing. See [local disk operations](CONVERSATION-STORAGE-OP
 Expiration metadata uses the existing `records` store: `environment-expirations`
 holds the detached environment while its interrupted worker finishes stopping;
 `environment-retirements` holds captured attempt/process/node identities, worktrees,
-projects, exact detached publications and retry/erasure progress. Schema 32
-separates detached publication acknowledgements from the active run slot; see
-[migration 0032](migrations/0032-detached-publication-acknowledgements.md). The run
+projects and retry/erasure progress. Schema 38 retires the historical
+publication-acknowledgement tables during the
+[installation upgrade](PRODUCTION-CAIRN.md#data-preserving-upgrades). The run
 boundary records an `environmentAdmissionRevision` to reject stale preparations
 when the first destination/backend is replaced, `environmentRetirementId` to scope
 cleanup notices, and `environmentExpirationCause` alongside `environmentExpiredAt`.

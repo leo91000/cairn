@@ -15,7 +15,7 @@ import {
   rollbackTargets,
   servedTools,
   verifyServed,
-} from '../served-tools.mjs'
+} from '../release/served-tools.mjs'
 
 const digestOf = body => `sha256:${createHash('sha256').update(body).digest('hex')}`
 
@@ -48,12 +48,13 @@ function registry({
 
 describe('served release tools', () => {
   it('reads the tool versions recorded in the installation image production serves', async () => {
-    const fetch = registry({ env: ['PATH=/usr/bin', 'APP_CODEX_VERSION=0.164.0', 'APP_GH_VERSION=2.103.2', 'APP_CLAUDE_VERSION=2.1.308', 'APP_OPENCODE_VERSION=1.19.4', 'APP_COMMIT=abc'] })
+    const fetch = registry({ env: ['PATH=/usr/bin', 'APP_CODEX_VERSION=0.164.0', 'APP_GH_VERSION=2.103.2', 'APP_CLAUDE_VERSION=2.1.308', 'APP_OPENCODE_VERSION=1.19.4', 'APP_ANTIGRAVITY_VERSION=1.5.14', 'APP_COMMIT=abc'] })
     expect(await servedTools('https://cairn.example', { fetch })).toEqual({
       codex: '0.164.0',
       gh: '2.103.2',
       claude: '2.1.308',
       opencode: '1.19.4',
+      antigravity: '1.5.14',
     })
   })
 
@@ -116,7 +117,7 @@ describe('served-tools command', () => {
       for (const [refType, status] of [['branch', 0], ['tag', 1]]) {
         writeFileSync(output, '')
         const { CAIRN_BEACON_ORIGIN: _, ...env } = process.env
-        const result = spawnSync(process.execPath, ['scripts/served-tools.mjs'], { encoding: 'utf8', env: { ...env, GITHUB_OUTPUT: output, GITHUB_REF_TYPE: refType }, timeout: 10000 })
+        const result = spawnSync(process.execPath, ['scripts/release/served-tools.mjs'], { encoding: 'utf8', env: { ...env, GITHUB_OUTPUT: output, GITHUB_REF_TYPE: refType }, timeout: 10000 })
         expect(result.status).toBe(status)
         expect(readFileSync(output, 'utf8')).toBe('found=false\nclaude=\nopencode=\n')
       }

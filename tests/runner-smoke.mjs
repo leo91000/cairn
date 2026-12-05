@@ -3,6 +3,8 @@ import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
+  chmod,
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -94,6 +96,16 @@ async function main() {
     await writeFile(path.join(source, 'home/.claude/.credentials.json'), JSON.stringify({ fixture: 'provisioned' }))
     await writeFile(path.join(source, 'chat-input/messages.json'), '[]')
     await writeFile(path.join(source, 'workspace/nested-kvm.c'), await readFile(new URL('./fixtures/nested-kvm.c', import.meta.url)))
+    await writeFile(path.join(source, 'workspace/guest-child-supervision.mjs'), await readFile(new URL('./fixtures/guest-child-supervision.mjs', import.meta.url)))
+    const activityBinary = process.env.CAIRN_SMOKE_VM_ACTIVITY_BINARY
+    const guestActivityBinary = activityBinary ? `${runRoot}/workspace/activity-cairn` : '/usr/local/bin/cairn'
+    if (activityBinary) {
+      // A retained-root qualification can supply the current entrypoint.
+      const target = path.join(source, 'workspace/activity-cairn')
+      await copyFile(activityBinary, target)
+      await chmod(target, 0o755)
+    }
+
     const networkProbe = await readFile(new URL('./fixtures/vm-network.mjs', import.meta.url))
     await writeFile(path.join(source, 'workspace/network-probe.mjs'), networkProbe)
     docker('network', 'create', '--internal', '--subnet', '93.184.216.0/29', networkName)
@@ -117,6 +129,7 @@ if(mode==='first'||mode==='resume')assert.match(execFileSync(root+'/workspace/ne
 assert.match(execFileSync('uname',['-r'],{encoding:'utf8'}),/^6\\.12\\.109/);
 assert.equal(fs.existsSync('/sys/bus/serio/devices/serio0'),false,'guest has no emulated PS/2 keyboard');
 if(mode==='first'){
+  execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs'],{timeout:15000});
   const templates='/opt/cairn-codex-state';
   const manifest=JSON.parse(fs.readFileSync(templates+'/manifest.json','utf8'));
   assert.equal(manifest.version,1);
@@ -139,6 +152,8 @@ if(mode==='first') {
   const env=JSON.parse(execFileSync('/usr/local/bin/cairn',['toolkit-env'],{encoding:'utf8'}));
   assert.equal(env.CAIRN_TOOLKIT_DIR,'/opt/cairn-toolkit');
   for(const tool of ['cargo','rustc','pnpm','python','uv','rg','fd','gh','codex','claude','opencode'])execFileSync(tool,['--version'],{env,timeout:30000});
+  // agy writes its state under HOME even for --version: keep the guest home unchanged.
+  execFileSync('agy',['--version'],{env:{...env,HOME:fs.mkdtempSync('/tmp/agy-version-'),AGY_CLI_DISABLE_AUTO_UPDATE:'true'},timeout:30000});
   const auth=await new Promise((resolve,reject)=>{const socket=net.connect('/run/cairn-auth.sock',()=>socket.write('{"refresh":false}\\n'));let data='';socket.on('data',chunk=>{data+=chunk;if(data.includes('\\n')){socket.end();resolve(JSON.parse(data))}});socket.on('error',reject);});
   assert.equal(auth.accessToken,'fixture-access-token');
   assert.equal(fs.existsSync(project),false,'unopened project is absent');
@@ -152,16 +167,37 @@ if(mode==='first') {
   console.log('project.edited');
   while(!inboxContains('/run/cairn-chat/messages.json','reopened')){assert.ok(Date.now()<deadline,'reopen response');await new Promise(r=>setTimeout(r,100));}
   assert.equal(fs.readFileSync(project+'/hello','utf8'),'guest edit','reopen must preserve edits');
+  // First use from a managed provider must produce a turn receipt while the VM owns the daemon.
+  execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','docker',${JSON.stringify(guestActivityBinary)}],{timeout:155000});
+  console.log('docker.turn.preserved');
   console.log(execFileSync('docker',['run','--rm','busybox:1.37','echo','nested-docker-ok'],{encoding:'utf8',timeout:120000}));
   fs.writeFileSync(root+'/workspace/compose.yaml',JSON.stringify({services:{probe:{image:'busybox:1.37',command:['echo','compose-ok']}}}));
   assert.match(execFileSync('docker',['compose','-f',root+'/workspace/compose.yaml','run','--rm','probe'],{encoding:'utf8',timeout:30000}),/compose-ok/);
   execFileSync('docker',['compose','-f',root+'/workspace/compose.yaml','down'],{timeout:30000});
   fs.writeFileSync(root+'/workspace/preserved','uncommitted work');
   fs.writeFileSync('/home/node/.codex/archive-session-probe.json','preserved session state');
+  // Restore the stock wrapper and force the next boot's atomic installation to fail.
+  execFileSync('sudo',['-n','cp','/oldroot/usr/local/bin/docker','/usr/local/bin/docker']);
+  execFileSync('sudo',['-n','chgrp','1000','/usr/local/bin/docker']);
+  execFileSync('sudo',['-n','chmod','0750','/usr/local/bin/docker']);
+  execFileSync('sudo',['-n','mv','/usr/bin/install','/usr/bin/install.cairn-smoke']);
 } else {
   assert.equal(fs.readFileSync(root+'/workspace/preserved','utf8'),'uncommitted work');
   assert.equal(fs.readFileSync('/home/node/.codex/archive-session-probe.json','utf8'),'preserved session state');
   assert.equal(fs.readFileSync(project+'/hello','utf8'),'guest edit','on-demand project survives restart');
+  const wrapper=fs.statSync('/usr/local/bin/docker');
+  assert.equal(wrapper.gid,1000,'Docker launchers keep the retained group');
+  assert.equal(wrapper.mode&0o777,0o750,'Docker launchers keep the retained mode');
+  if(mode==='resume'){
+    execFileSync('sudo',['-n','mv','/usr/bin/install.cairn-smoke','/usr/bin/install']);
+    execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','docker-fallback',${JSON.stringify(guestActivityBinary)}],{timeout:155000});
+    console.log('docker.fallback.turn.preserved');
+  }
+  if(mode==='recover'||mode==='managed-claude'){
+    const check=mode==='recover'?'legacy-allowlist':'legacy-terminal';
+    execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs',check],{timeout:35000});
+    console.log('docker.'+check+'.preserved');
+  }
   console.log(execFileSync('docker',['run','--rm','--pull=never','busybox:1.37','echo','cached-docker-ok'],{encoding:'utf8',timeout:30000}));
 }
 if(mode==='cancel'||mode==='crash') {
@@ -273,6 +309,7 @@ console.log('probe.done');
       const plan = {
         id,
         runId,
+        backend: 'firecracker',
         storage: { ...storage, owner: runId },
         resources: { cpu: 2, memoryMiB: 4096, diskMiB: mode === 'first' ? 1024 : 33792 },
         expires: Date.now() + 300000,

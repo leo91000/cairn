@@ -1,6 +1,12 @@
 package build.cairn.app.data
 
 import build.cairn.contracts.HookRuleCatalog
+import build.cairn.contracts.RuleCatalogHook
+import java.time.DateTimeException
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -76,6 +82,16 @@ val cairnHookTitles =
         "ended" to "Tour terminé",
     )
 
+/** A hook's title as people read it: the server names Cairn's own events in English. */
+fun ruleHookTitle(hook: RuleCatalogHook): String {
+    val trigger = wireJson.encodeToJsonElement(hook.trigger)
+    return when (trigger.text("type")) {
+        "cairn" -> cairnHookTitles[trigger.text("hook")] ?: hook.title
+        "clock" -> "Horloge"
+        else -> hook.title
+    }
+}
+
 val ruleBlockTitles =
     mapOf(
         "disabled" to "Désactivée",
@@ -132,19 +148,45 @@ internal fun JsonElement?.list(key: String): List<JsonElement> =
     ((this as? JsonObject)?.get(key) as? JsonArray).orEmpty()
 
 fun triggerKey(trigger: JsonElement?): String =
-    if (trigger.text("type") == "plugin")
-        "plugin:${trigger.text("instanceId")}:${trigger.text("hook")}"
-    else "cairn:${trigger.text("hook")}"
+    when (trigger.text("type")) {
+        "plugin" -> "plugin:${trigger.text("instanceId")}:${trigger.text("hook")}"
+        "clock" -> "clock"
+        else -> "cairn:${trigger.text("hook")}"
+    }
+
+internal fun clockDisplayZone(timezone: String): ZoneId =
+    try {
+        ZoneId.of(timezone)
+    } catch (_: DateTimeException) {
+        ZoneId.of("UTC")
+    }
+
+internal fun clockTimeFormatter(timezone: String): (Long) -> String {
+    val zone = clockDisplayZone(timezone)
+    val format = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM).withZone(zone)
+    return { timestamp ->
+        val date = format.format(Instant.ofEpochMilli(timestamp))
+        if (zone.id == timezone) date else "$date UTC"
+    }
+}
 
 /** Where the event comes from and what it is, for a trigger. */
 fun describeTrigger(trigger: JsonElement?, catalog: HookRuleCatalog?): Pair<String, String> {
+    if (trigger.text("type") == "clock") {
+        val timezone = trigger.text("timezone")
+        val timing =
+            trigger.text("cron").ifBlank {
+                trigger.text("at").toLongOrNull()?.let(clockTimeFormatter(timezone)).orEmpty()
+            }
+        return "Cairn" to if (timing.isBlank()) "Horloge" else "Programmation · $timing ($timezone)"
+    }
     if (trigger.text("type") == "cairn")
         return "Cairn" to (cairnHookTitles[trigger.text("hook")] ?: trigger.text("hook"))
     val hook =
         catalog?.hooks?.firstOrNull {
             triggerKey(wireJson.encodeToJsonElement(it.trigger)) == triggerKey(trigger)
         }
-    return (hook?.instanceName ?: "Plugin") to trigger.text("hook")
+    return (hook?.instanceName ?: "Plugin") to (hook?.title ?: trigger.text("hook"))
 }
 
 /** A value on one line: fixed text, text with insertions, or a formula. */
@@ -204,6 +246,7 @@ fun describeCondition(condition: JsonElement?): String =
         "authorStartedConversation" ->
             "${describeValue(condition.obj("author"))} a démarré ${quoted(condition.obj("key"))}"
         "conversationExists" -> "une conversation existe pour ${quoted(condition.obj("key"))}"
+        "ruleConversationWorking" -> "Une conversation démarrée par cette règle travaille"
         "authorQuota" ->
             "${describeValue(condition.obj("author"))} a déclenché moins de ${condition.text("limit")} fois"
         else -> ""

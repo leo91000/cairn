@@ -8,6 +8,40 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub(super) const CLAUDE_AUTH_DIRECTORY: &str = "/run/cairn-claude-auth";
+const CLAUDE_CREDENTIALS: &str = ".claude/.credentials.json";
+const FROZEN_SKILLS: &str = ".agents/skills";
+
+/// The durable home contains directories and empty bind targets. The skill
+/// bundle uses one directory target and Claude credentials have no target.
+pub(crate) fn persists_target(relative: &Path) -> bool {
+    relative != Path::new(CLAUDE_CREDENTIALS)
+        && (relative == Path::new(FROZEN_SKILLS) || !relative.starts_with(FROZEN_SKILLS))
+}
+
+/// Budget empty work-home targets while the runtime files stay in staging.
+pub(super) fn preparation_bytes(source: &Path) -> Result<u64> {
+    // The controller can add the home root, .agents and the skills mount.
+    let mut entries = 3u64;
+    let mut pending = vec![source.to_owned()];
+    while let Some(path) = pending.pop() {
+        let relative = path.strip_prefix(source).map_err(Error::internal)?;
+        if !persists_target(relative) {
+            continue;
+        }
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if path == source && error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error.into()),
+        };
+        entries = entries.saturating_add(1);
+        if metadata.is_dir() && relative != Path::new(FROZEN_SKILLS) {
+            for entry in std::fs::read_dir(path)? {
+                pending.push(entry?.path());
+            }
+        }
+    }
+    Ok(entries.saturating_mul(5120))
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Binding {
@@ -25,24 +59,28 @@ pub(super) async fn prepare_for_identity(
     identity: &super::identity::Identity,
     observation: &super::bootstrap::Trace,
 ) -> Result<Vec<Binding>> {
-    prepare_for_identity_admitted(source, data, identity, observation, &mut |_| Ok(())).await
+    prepare_for_identity_admitted(source, data, identity, identity, observation, &mut |_| {
+        Ok(())
+    })
+    .await
 }
 
 pub(super) async fn prepare_for_identity_admitted(
     source: &Path,
     data: &Path,
     identity: &super::identity::Identity,
+    storage: &super::identity::Identity,
     observation: &super::bootstrap::Trace,
     admit: &mut (impl FnMut(u64) -> Result<()> + Send),
 ) -> Result<Vec<Binding>> {
     observation.phase(super::bootstrap::Phase::IdentityReconcile);
-    super::identity::reconcile(data, identity, observation).await?;
+    super::identity::reconcile(data, storage, observation).await?;
     observation.phase(super::bootstrap::Phase::HomeRefresh);
     let bindings = prepare_admitted(
         source,
         &data.join("home"),
-        identity.uid(),
-        identity.gid(),
+        storage.uid(),
+        storage.gid(),
         admit,
     )
     .await?;
@@ -68,7 +106,7 @@ async fn prepare_admitted(
     for directory in [
         source.to_owned(),
         source.join(".agents"),
-        source.join(".agents/skills"),
+        source.join(FROZEN_SKILLS),
     ] {
         match tokio::fs::symlink_metadata(&directory).await {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
@@ -88,7 +126,7 @@ async fn prepare_admitted(
         if metadata.file_type().is_symlink() {
             return Err(Error::bad("Native runtime seed contains a symlink."));
         }
-        if relative == Path::new(".claude/.credentials.json") {
+        if relative == Path::new(CLAUDE_CREDENTIALS) {
             // The secure-store override reads this through transient storage.
             // Never bind a generated credential onto the journal.
             if !metadata.is_file() {
@@ -119,7 +157,7 @@ async fn prepare_admitted(
                     read_only: false,
                 });
             }
-            if relative == Path::new(".agents/skills") {
+            if relative == Path::new(FROZEN_SKILLS) {
                 bindings.push(Binding {
                     source: path.clone(),
                     target: Path::new("/home/node").join(relative),

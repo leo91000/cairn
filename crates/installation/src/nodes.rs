@@ -1,9 +1,6 @@
 //! Trusted node identities. Enrollment and revocation are serialized with heartbeats.
 pub mod alerts;
 pub mod attempts;
-pub(crate) mod attempts_migration;
-#[cfg(test)]
-mod attempts_migration_tests;
 pub mod connector;
 pub mod coordination;
 pub(crate) mod disk_capacity;
@@ -18,7 +15,6 @@ pub mod moves;
 pub mod native_mode;
 pub mod placement;
 pub mod relay;
-pub(crate) mod retired_publications;
 pub mod run_placement;
 pub(crate) mod settings;
 pub mod snapshots;
@@ -26,12 +22,15 @@ pub mod storage;
 pub mod transport;
 pub mod workspace;
 
+#[cfg(test)]
+mod heartbeat_tests;
+
 use crate::{
     auth::{digest, token},
     config::{id, now},
     error::{Error, Result},
     http::{App, Input},
-    run_status::RunStatus,
+    native::policy as native_policy,
     service::Service,
     storage::policy::Policy,
     store::Db,
@@ -40,7 +39,7 @@ use crate::{
 use axum::{
     Json,
     extract::{Request, State},
-    http::HeaderMap,
+    http::{HeaderMap, Method},
 };
 use cairn_contracts::{
     CreateNodeEnrollmentInput, ExecutionNode, NodeAgent, NodeBackend, NodeConfiguration,
@@ -49,12 +48,35 @@ use cairn_contracts::{
 pub use cairn_contracts::{NodeCapabilities as Capabilities, NodeResources as Resources};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 pub const LOCAL_NODE_ID: &str = "00000000-0000-4000-8000-000000000002";
 const HEARTBEAT_TIMEOUT_MS: i64 = 60_000;
 const HEARTBEAT_INTERVAL_MS: i64 = 10_000;
 const ENROLLMENT_TTL_MS: i64 = 600_000;
+
+pub(crate) const EXECUTION_RELAY_HEAD_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+/// Includes the separate retirement-protocol probe and the native relay exchange.
+pub(crate) const NATIVE_DISK_DELETE_REQUEST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(90);
+
+/// Native disk deletion can hold storage through the pressure-reclamation window.
+pub(crate) const NATIVE_DISK_DELETE_RELAY_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(65);
+
+/// The manager allows time for command delivery and the durable receipt frame.
+pub(crate) const NATIVE_DISK_DELETE_HEAD_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(75);
+
+pub(crate) fn is_disk_delete_request(method: &str, path: &str) -> bool {
+    method == "POST"
+        && path
+            .strip_prefix("/disks/")
+            .and_then(|path| path.strip_suffix("/delete"))
+            .is_some_and(|run| crate::validation::uuid(run).is_ok())
+}
 
 /// End-to-end ceiling for opening an on-demand project in a running execution.
 pub(crate) const PROJECT_OPEN_REQUEST_TIMEOUT: std::time::Duration =
@@ -1109,6 +1131,7 @@ pub(crate) async fn revoke_live(
                 }
             }
             db.save_node(&record)?;
+            crate::environment_expiration::abandon_revoked_reclaim(db, &node)?;
             // Agent revocation updates the authoritative grant relations in this transaction.
             record = db
                 .node(&node)?
@@ -1164,8 +1187,13 @@ fn release_placements(db: &Db<'_>, node: &str) -> Result<u64> {
 }
 
 pub async fn internal(State(app): State<App>, request: Request) -> Result<Json<Value>> {
-    let input = Input::read(request).await?;
     let s = &app.service;
+    if request.method() == Method::POST && request.uri().path() == "/internal/nodes/heartbeat" {
+        let node = transport::authenticate(s, request.headers()).await?;
+        let input = Input::read_authenticated_node_heartbeat(request).await?;
+        return Ok(Json(heartbeat(s, &input, &node).await?));
+    }
+    let input = Input::read(request).await?;
     if input.method != "POST" {
         return Err(Error::method_not_allowed("Method not allowed."));
     }
@@ -1183,7 +1211,6 @@ pub async fn internal(State(app): State<App>, request: Request) -> Result<Json<V
             s.node_transport.reply(&node, input.body).await?
         }
         "/internal/nodes/enroll" => enroll(s, input.body).await?,
-        "/internal/nodes/heartbeat" => heartbeat(s, &input).await?,
         "/internal/nodes/project-catalog" => {
             let node = transport::authenticate(s, &input.headers).await?;
             serde_json::to_value(crate::project_archives::catalog(s, &node).await?)?
@@ -1284,7 +1311,16 @@ struct Expectations {
 #[serde(rename_all = "camelCase")]
 struct Lease {
     id: String,
-    remaining_ms: u64,
+    #[serde(flatten)]
+    grant: LeaseGrant,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LeaseGrant {
+    pub remaining_ms: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_existing: bool,
 }
 
 #[derive(Serialize)]
@@ -1299,11 +1335,14 @@ struct HeartbeatReply {
     storage_policy: crate::storage::policy::Configuration,
     #[serde(skip_serializing_if = "Value::is_null")]
     disk_growth: Value,
+    native_capacity_report: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowance_release_epoch: Option<String>,
     heartbeat_interval_ms: i64,
     disconnect_timeout_ms: i64,
 }
 
-async fn heartbeat(s: &Service, input: &Input) -> Result<Value> {
+async fn heartbeat(s: &Service, input: &Input, node: &str) -> Result<Value> {
     let credential = bearer(&input.headers)
         .filter(|token| token.len() == 43)
         .ok_or_else(|| Error::unauthorized("Invalid node identity."))?;
@@ -1318,11 +1357,12 @@ async fn heartbeat(s: &Service, input: &Input) -> Result<Value> {
     } else {
         None
     };
-    let node = transport::authenticate(s, &input.headers).await?;
-    let native = crate::native::policy::node_native(&s.node_boundary(&node).await?);
-    if matching_version && native {
-        crate::native::policy::refresh_for_heartbeat(s).await?;
-    }
+    let native = native_policy::node_native(&s.node_boundary(node).await?);
+    let authority = if matching_version && native {
+        Some(native_policy::proof_for_heartbeat(s).await?)
+    } else {
+        None
+    };
     let expected = Expectations {
         data_root: s.config.data_dir.to_string_lossy().into_owned(),
         image: maintenance::release().ok().map(|release| release.image),
@@ -1331,10 +1371,12 @@ async fn heartbeat(s: &Service, input: &Input) -> Result<Value> {
     let body = input.body.clone();
     let reply = s
         .store
-        .transaction(move |db| record_heartbeat(db, &key, &body, capabilities, &expected))
+        .transaction(move |db| {
+            record_heartbeat(db, &key, &body, capabilities, &expected, authority.as_ref())
+        })
         .await??;
     for lease in &reply.leases {
-        record_lease(s, &lease.id, lease.remaining_ms).await;
+        record_lease(s, &lease.id, lease.grant.remaining_ms).await?;
     }
     Ok(serde_json::to_value(&reply)?)
 }
@@ -1345,6 +1387,7 @@ fn record_heartbeat(
     body: &Value,
     capabilities: Option<Value>,
     expected: &Expectations,
+    authority: Option<&native_policy::AuthorityProof>,
 ) -> Result<Result<HeartbeatReply>> {
     let node_id = db
         .kv(key)?
@@ -1403,17 +1446,42 @@ fn record_heartbeat(
     }
     node.execution_ready = execution_ready(&serde_json::to_value(&node)?, body, expected);
     let mut disk_boundary = serde_json::to_value(&node)?;
-    let disk_growth = disk_capacity::report(db, &mut disk_boundary, &body["diskGrowth"])?;
+    let report = disk_capacity::heartbeat_report(body);
+    if node.capabilities.backend == NodeBackend::Native {
+        disk_capacity::observe_initial_report_support(
+            db,
+            &node_id,
+            body["nativeCapacityReport"] == true,
+        )?;
+    }
+    let disk_growth = if disk_capacity::requires_extended_report(db, &disk_boundary, body, &report)?
+    {
+        disk_boundary["diskCapacity"] = Value::Null;
+        // An upgrade invalidates the controller's runtime-specific marker.
+        // Give it the negotiation response without granting from old capacity.
+        disk_capacity::request_extended_report(db, &node_id)?
+    } else {
+        disk_capacity::report(db, &mut disk_boundary, &report)?
+    };
     node.disk_growth_protocol = decode(disk_boundary["diskGrowthProtocol"].clone())?;
     node.disk_capacity = decode(disk_boundary["diskCapacity"].clone())?;
     db.save_node(&node)?;
-    let leases = renew_leases(db, &node_id, expected.lease_ms)?;
+    let leases = renew_leases(db, &node_id, expected.lease_ms, authority)?;
+    let allowance_release_epoch = if node.capabilities.backend == NodeBackend::Native
+        && body["nativeCapacityReport"] == true
+    {
+        disk_capacity::allowance_release_epoch(db, &node_id)?
+    } else {
+        None
+    };
     Ok(Ok(HeartbeatReply {
         storage_policy: db
             .node_storage_configuration(&node_id)?
             .ok_or_else(|| Error::not_found("Node missing."))?,
         native_mode: node.native_mode_request.clone().unwrap_or_default(),
         disk_growth,
+        native_capacity_report: node.capabilities.backend == NodeBackend::Native,
+        allowance_release_epoch,
         node_id,
         accepting: node.accepting,
         slots: u64::from(node.slots()),
@@ -1450,7 +1518,14 @@ fn execution_ready(node: &Value, body: &Value, expected: &Expectations) -> bool 
 }
 
 /// Extends the leases of attempts this node still owns and may keep running.
-fn renew_leases(db: &Db<'_>, node_id: &str, lease_ms: u64) -> Result<Vec<Lease>> {
+fn renew_leases(
+    db: &Db<'_>,
+    node_id: &str,
+    lease_ms: u64,
+    authority: Option<&native_policy::AuthorityProof>,
+) -> Result<Vec<Lease>> {
+    let node = db.node_boundary(node_id)?.unwrap_or_default();
+    let native = native_policy::node_native(&node);
     let mut leases = Vec::new();
     for mut attempt in db.attempts()? {
         if attempt.node_id != node_id || !is_active_attempt(&attempt) {
@@ -1460,37 +1535,64 @@ fn renew_leases(db: &Db<'_>, node_id: &str, lease_ms: u64) -> Result<Vec<Lease>>
         let run = db.run(run_id)?.unwrap_or_default();
         let checkpoint = db_checkpoint(db, run_id)?;
         let agent = db.agent_snapshot(run_agent(&run))?.unwrap_or_default();
-        let owns_execution = (run["status"] == RunStatus::Running
-            || crate::worker::held::authorized(db, &run, &attempt.id)?)
-            && run["cancelRequestedAt"].is_null()
-            && checkpoint["runnerId"] == attempt.id
-            && agent_allows(&agent, node_id);
-        let native_allowed =
-            !crate::native::policy::node_native(&db.node_boundary(node_id)?.unwrap_or_default())
-                || crate::native::policy::allows(
-                    db,
-                    &run,
-                    &db.node_boundary(node_id)?.unwrap_or_default(),
-                )?;
-        if !owns_execution || !native_allowed {
+        if checkpoint["runnerId"] != attempt.id || !agent_allows(&agent, node_id) {
             continue;
         }
-        let lease_ms = if crate::native::policy::node_native(
-            &db.node_boundary(node_id)?.unwrap_or_default(),
-        ) {
-            lease_ms.min(crate::native::policy::lease_remaining_ms(db)?)
+        let proof = if native {
+            let Some(proof) = authority else {
+                continue;
+            };
+            if !native_policy::allows_with_proof(db, &run, &node, &agent, proof)? {
+                continue;
+            }
+            Some(proof)
         } else {
-            lease_ms
+            None
         };
+        let lease_started_at = now();
+        let mut grant = crate::worker::held::execution_lease(
+            db,
+            &run,
+            &attempt.id,
+            lease_ms,
+            lease_started_at,
+        )?;
+        if let Some(proof) = proof {
+            grant.remaining_ms = grant
+                .remaining_ms
+                .min(proof.lease_remaining_ms(lease_started_at));
+            grant.preserve_existing = false;
+        }
+        let lease_ms = grant.remaining_ms;
         if lease_ms == 0 {
             continue;
         }
-        attempt.lease_expires_at = Some(now() + lease_ms as i64);
+        let expires_at = lease_started_at + lease_ms as i64;
+        // An overlapping heartbeat can publish a longer lease using a replacement
+        // proof. Leave that grant in place. A reservation with no granted
+        // lease duration does not count as an earlier renewal.
+        if let Some(proof) = proof
+            && attempt.lease_duration_ms.is_some()
+            && attempt
+                .lease_expires_at
+                .is_some_and(|until| until > expires_at)
+            && proof.was_replaced(db)?
+        {
+            continue;
+        }
+        attempt.lease_expires_at = Some(if grant.preserve_existing {
+            attempt
+                .lease_expires_at
+                .unwrap_or(expires_at)
+                .max(expires_at)
+        } else {
+            expires_at
+        });
         attempt.lease_duration_ms = Some(attempt.lease_duration_ms.unwrap_or(0).max(lease_ms));
         db.save_attempt(&attempt)?;
         leases.push(Lease {
             id: attempt.id.clone(),
-            remaining_ms: lease_ms,
+            grant,
         });
     }
     Ok(leases)
@@ -1657,12 +1759,33 @@ pub async fn daemon(
     result.map_err(Error::internal)?
 }
 
-pub(crate) async fn record_lease(s: &Service, attempt: &str, remaining_ms: u64) {
-    let until = tokio::time::Instant::now() + std::time::Duration::from_millis(remaining_ms);
+pub(crate) fn restart_lease_deadline(
+    s: &Service,
+    attempt: &attempts::Attempt,
+) -> tokio::time::Instant {
+    let lease_ms = attempt.lease_duration_ms.unwrap_or(60_000).min(300_000);
+    s.started + Duration::from_millis(lease_ms + 3_000)
+}
+
+pub(crate) async fn record_lease(s: &Service, attempt: &str, remaining_ms: u64) -> Result<()> {
+    let duration = Duration::from_millis(remaining_ms);
+    if let Some(deadline) = s.node_lease_deadlines.lock().await.get_mut(attempt) {
+        *deadline = (*deadline).max(tokio::time::Instant::now() + duration);
+        return Ok(());
+    }
+    let previous = s
+        .store
+        .attempt(attempt)
+        .await?
+        .ok_or_else(|| Error::conflict("Attempt removed."))?;
+    // Until delivery is acknowledged, a shorter grant can leave the lease
+    // issued by the previous manager in effect.
+    let until = (tokio::time::Instant::now() + duration).max(restart_lease_deadline(s, &previous));
     s.node_lease_deadlines
         .lock()
         .await
         .entry(attempt.into())
         .and_modify(|deadline| *deadline = (*deadline).max(until))
         .or_insert(until);
+    Ok(())
 }
