@@ -469,6 +469,16 @@ impl ObservationRequest<'_> {
     }
 }
 
+/// Observe the capture job from an active delegation call using normal fault settlement.
+pub(crate) async fn observe_job_status(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+    job: &str,
+) -> Result<crate::background_jobs::protocol::Event> {
+    observe(s, run, attempt, ObservationRequest::JobStatus(job), None).await
+}
+
 pub(super) async fn observe(
     s: &crate::service::Service,
     run: &serde_json::Value,

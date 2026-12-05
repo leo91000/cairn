@@ -1,0 +1,452 @@
+//! Private captures owned by the child conversation and imported through normal workspace preparation.
+use crate::{
+    config::Config,
+    error::{Error, Result},
+    store::Db,
+    validation::uuid,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs::{self, File},
+    io::{self, Read},
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::io::AsyncWriteExt;
+use zip::{CompressionMethod, ZipArchive};
+
+const PREFIX: &str = "delegated-project:";
+pub(super) const MAX_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_INDEX: u64 = 4 * 1024 * 1024;
+const MAX_FILES: usize = 20_000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Seed {
+    project: String,
+    revision: String,
+    bytes: u64,
+    extra: Vec<String>,
+}
+
+pub(super) struct Pending {
+    file: tempfile::NamedTempFile,
+    seed: Seed,
+}
+
+impl Pending {
+    pub(super) fn new(
+        file: tempfile::NamedTempFile,
+        project: &str,
+        revision: &str,
+        extra: &[String],
+    ) -> Result<Self> {
+        let bytes = file.as_file().metadata()?.len();
+        Ok(Self {
+            file,
+            seed: Seed {
+                project: project.into(),
+                revision: revision.into(),
+                bytes,
+                extra: extra.to_vec(),
+            },
+        })
+    }
+
+    pub(super) fn commit(self, db: &Db<'_>, chat: &str) -> Result<()> {
+        let existing = db.keys(PREFIX)?;
+        let bytes = existing
+            .iter()
+            .map(|(_, seed)| seed["bytes"].as_u64().unwrap_or(MAX_BYTES))
+            .sum::<u64>();
+        if existing.len() >= 128 || bytes + self.seed.bytes > 2 * 1024 * 1024 * 1024 {
+            return Err(Error::too_large(
+                "This installation has reached its retained project snapshot limit (128 snapshots or 2 GiB).",
+            ));
+        }
+        let parent = self.file.path().parent().ok_or_else(invalid)?.to_owned();
+        self.file
+            .persist_noclobber(parent.join(chat))
+            .map_err(|error| Error::from(error.error))?;
+        File::open(parent)?.sync_all()?;
+        db.set_as(&key(chat), &self.seed, None)
+    }
+}
+
+pub(crate) fn key(chat: &str) -> String {
+    format!("{PREFIX}{chat}")
+}
+
+pub(crate) fn directory(config: &Config) -> PathBuf {
+    config.data_dir.join("delegated-projects")
+}
+
+/// The manager's startup owns this directory before requests can begin.
+pub(crate) async fn recover(s: &crate::service::Service) -> Result<()> {
+    let directory = directory(&s.config);
+    let Ok(mut entries) = tokio::fs::read_dir(&directory).await else {
+        if tokio::fs::try_exists(directory).await? {
+            return Err(Error::unavailable(
+                "Could not reconcile private project snapshots.",
+            ));
+        }
+        return Ok(());
+    };
+    let retained = s
+        .store
+        .read(|db| {
+            db.keys(PREFIX).map(|values| {
+                values
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .collect::<HashSet<_>>()
+            })
+        })
+        .await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        if !retained.contains(&key(&name.to_string_lossy())) {
+            tokio::fs::remove_file(entry.path()).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_selection(paths: &[String]) -> Result<()> {
+    if paths.len() > 64 {
+        return Err(Error::bad("Select at most 64 additional untracked files."));
+    }
+    let mut unique = HashSet::new();
+    for path in paths {
+        if !valid_path(path) || !unique.insert(path) {
+            return Err(Error::bad(
+                "Select unique repository-relative file paths without private directories, traversal or Git metadata.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn private_component(part: &str) -> bool {
+    // Shared with the capture-side path filter in capture_project.py.
+    matches!(
+        part.to_ascii_lowercase().as_str(),
+        ".git"
+            | ".codex"
+            | ".claude"
+            | ".agents"
+            | ".config"
+            | ".ssh"
+            | ".gnupg"
+            | ".aws"
+            | ".cache"
+            | ".local"
+            | "node_modules"
+            | ".git-credentials"
+            | ".netrc"
+            | ".npmrc"
+            | ".pypirc"
+            | ".env"
+    )
+}
+
+fn valid_path(path: &str) -> bool {
+    path.len() <= 1024
+        && !path.contains(['\\', '\0'])
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !private_component(part))
+}
+
+fn invalid() -> Error {
+    Error::bad(
+        "The delegated project snapshot is incomplete or invalid. Capture the parent project again.",
+    )
+}
+
+pub(super) fn digest(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn zip_error(_: zip::result::ZipError) -> Error {
+    invalid()
+}
+
+fn entry(archive: &mut ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>> {
+    let file = archive.by_name(name).map_err(zip_error)?;
+    let size = file.size();
+    if size > limit || file.compression() != CompressionMethod::Stored {
+        return Err(invalid());
+    }
+    let mut data = Vec::new();
+    file.take(size + 1).read_to_end(&mut data)?;
+    if data.len() as u64 != size {
+        return Err(invalid());
+    }
+    Ok(data)
+}
+
+fn check_index(index: &[u8], hash_length: usize) -> Result<HashSet<&str>> {
+    let index = std::str::from_utf8(index).map_err(|_| invalid())?;
+    if !index.is_empty() && !index.ends_with('\0') {
+        return Err(invalid());
+    }
+    let mut paths = HashSet::new();
+    for record in index.split_terminator('\0') {
+        let (info, path) = record.split_once('\t').ok_or_else(invalid)?;
+        let (mode, rest) = info.split_once(' ').ok_or_else(invalid)?;
+        let (sha, stage) = rest.split_once(' ').ok_or_else(invalid)?;
+        if !matches!(mode, "100644" | "100755" | "120000")
+            || stage != "0"
+            || !digest(sha, hash_length)
+            || !valid_path(path)
+            || !paths.insert(path)
+        {
+            return Err(invalid());
+        }
+    }
+    if paths.len() > MAX_FILES {
+        return Err(invalid());
+    }
+    Ok(paths)
+}
+
+fn unpack(file: File, staging: &Path, extra: &[String]) -> Result<(String, Vec<u8>)> {
+    let mut archive = ZipArchive::new(file).map_err(zip_error)?;
+    if !(3..=MAX_FILES + 3).contains(&archive.len()) {
+        return Err(invalid());
+    }
+
+    let head = String::from_utf8(entry(&mut archive, "head", 64)?).map_err(|_| invalid())?;
+    if !matches!(head.len(), 40 | 64) || !digest(&head, head.len()) {
+        return Err(invalid());
+    }
+    let index = entry(&mut archive, "index", MAX_INDEX)?;
+    let tracked = check_index(&index, head.len())?;
+
+    // Check modes, lengths and ancestor collisions before extracting anything.
+    let mut total = 0u64;
+    let mut paths = HashSet::new();
+    for i in 0..archive.len() {
+        let file = archive.by_index(i).map_err(zip_error)?;
+        total = total.saturating_add(file.size());
+        if total > MAX_BYTES || file.compression() != CompressionMethod::Stored {
+            return Err(invalid());
+        }
+        let name = std::str::from_utf8(file.name_raw()).map_err(|_| invalid())?;
+        if matches!(name, "head" | "index" | "history.pack") {
+            continue;
+        }
+        let relative = name.strip_prefix("files/").ok_or_else(invalid)?;
+        if !valid_path(relative) || !paths.insert(relative.to_owned()) {
+            return Err(invalid());
+        }
+        match file.unix_mode() {
+            Some(0o100644 | 0o100755) => {}
+            Some(0o120777) if (1..=1024).contains(&file.size()) => {}
+            _ => return Err(invalid()),
+        }
+    }
+    let actual_extra = paths
+        .iter()
+        .filter(|path| !tracked.contains(path.as_str()))
+        .collect::<HashSet<_>>();
+    if actual_extra != extra.iter().collect::<HashSet<_>>() {
+        return Err(invalid());
+    }
+    let mut directories = HashSet::new();
+    for path in &paths {
+        for parent in Path::new(path).ancestors().skip(1) {
+            if paths.contains(parent.to_str().ok_or_else(invalid)?) {
+                return Err(invalid());
+            }
+            directories.insert(parent);
+            if directories.len() > MAX_FILES {
+                return Err(invalid());
+            }
+        }
+    }
+
+    let checkout = staging.join("checkout");
+    fs::create_dir(&checkout)?;
+    for path in paths {
+        let mut file = archive
+            .by_name(&format!("files/{path}"))
+            .map_err(zip_error)?;
+        let target = checkout.join(path);
+        fs::create_dir_all(target.parent().ok_or_else(invalid)?)?;
+        let mode = file.unix_mode().ok_or_else(invalid)?;
+        if mode == 0o120777 {
+            let mut reference = String::new();
+            file.read_to_string(&mut reference)?;
+            if reference.len() as u64 != file.size() || !valid_link(&reference) {
+                return Err(invalid());
+            }
+            symlink(reference, target)?;
+        } else {
+            let mut output = File::options().create_new(true).write(true).open(target)?;
+            let size = file.size();
+            if io::copy(&mut file.take(size + 1), &mut output)? != size {
+                return Err(invalid());
+            }
+            output.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        }
+    }
+    let pack = archive.by_name("history.pack").map_err(zip_error)?;
+    let size = pack.size();
+    let mut output = File::create(staging.join("history.pack"))?;
+    if io::copy(&mut pack.take(size + 1), &mut output)? != size {
+        return Err(invalid());
+    }
+    Ok((head, index))
+}
+
+fn valid_link(target: &str) -> bool {
+    !target.is_empty()
+        && !target.starts_with('/')
+        && !target.contains(['\\', '\0'])
+        && target
+            .split('/')
+            .all(|part| part != ".." && !private_component(part))
+}
+
+async fn git(checkout: &Path, args: &[&str], stdin: Stdio, input: &[u8]) -> Result<()> {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args(args)
+        .current_dir(checkout)
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdin(stdin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    // Git reads pack data from the workload. Bound object expansion independently
+    // of the encoded archive limit, and use only a freshly initialized repository.
+    unsafe {
+        command.pre_exec(|| {
+            let limits = libc::rlimit {
+                rlim_cur: 1536 * 1024 * 1024,
+                rlim_max: 1536 * 1024 * 1024,
+            };
+            if libc::setrlimit(libc::RLIMIT_AS, &limits) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn()?;
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
+        if let Some(mut pipe) = child.stdin.take() {
+            pipe.write_all(input).await?;
+        }
+        child.wait().await
+    })
+    .await
+    .map_err(|_| Error::bad("Timed out verifying the delegated project's Git objects."))??;
+    if !result.success() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(super) async fn restore(file: File, target: &Path, extra: Vec<String>) -> Result<String> {
+    let parent = target.parent().ok_or_else(invalid)?;
+    let staging = tempfile::tempdir_in(parent)?;
+    let staging = tokio::task::spawn_blocking(move || {
+        let captured = unpack(file, staging.path(), &extra)?;
+        Ok::<_, Error>((staging, captured))
+    })
+    .await
+    .map_err(Error::internal)??;
+    let (staging, (head, index)) = staging;
+    let checkout = staging.path().join("checkout");
+    let format = if head.len() == 64 {
+        "--object-format=sha256"
+    } else {
+        "--object-format=sha1"
+    };
+    git(
+        &checkout,
+        &["init", "--template=", format],
+        Stdio::null(),
+        &[],
+    )
+    .await?;
+    let pack = File::open(staging.path().join("history.pack"))?;
+    git(
+        &checkout,
+        &[
+            "index-pack",
+            "--stdin",
+            "--strict",
+            "--threads=2",
+            "--max-input-size=134217728",
+        ],
+        pack.into(),
+        &[],
+    )
+    .await?;
+    git(
+        &checkout,
+        &["cat-file", "-e", &format!("{head}^{{commit}}")],
+        Stdio::null(),
+        &[],
+    )
+    .await?;
+    git(
+        &checkout,
+        &["update-ref", "--no-deref", "HEAD", &head],
+        Stdio::null(),
+        &[],
+    )
+    .await?;
+    if !index.is_empty() {
+        git(
+            &checkout,
+            &["update-index", "-z", "--index-info"],
+            Stdio::piped(),
+            &index,
+        )
+        .await?;
+        git(&checkout, &["write-tree"], Stdio::null(), &[]).await?;
+    }
+    tokio::fs::rename(checkout, target).await?;
+    Ok(head)
+}
+
+pub(crate) async fn materialize(
+    config: &Config,
+    run: &serde_json::Value,
+    target: &Path,
+    project: &serde_json::Value,
+) -> Result<Option<String>> {
+    let Some(value) = run.get("delegatedProject") else {
+        return Ok(None);
+    };
+    let seed: Seed = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
+    if project["id"] != seed.project
+        || project["revision"] != seed.revision
+        || run["trigger"] != "chat"
+    {
+        return Err(Error::conflict(
+            "The selected project changed since this task was delegated.",
+        ));
+    }
+    let chat = crate::validation::text(run, "taskId");
+    uuid(chat)?;
+    let file = File::open(directory(config).join(chat)).map_err(|_| invalid())?;
+    if file.metadata()?.len() != seed.bytes || seed.bytes > MAX_BYTES {
+        return Err(invalid());
+    }
+    Ok(Some(restore(file, target, seed.extra).await?))
+}

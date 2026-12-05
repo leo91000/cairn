@@ -1,0 +1,269 @@
+"""Runs as the parent workload inside its admitted environment."""
+import contextlib
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import zipfile
+
+
+MAX_BYTES = 128 * 1024 * 1024
+MAX_FILES = 20_000
+BLOCK = 65536
+DIR = os.O_DIRECTORY | os.O_NOFOLLOW
+GIT_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "LC_ALL": "C",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_ALLOW_PROTOCOL": "",
+    "GIT_TERMINAL_PROMPT": "0",
+}
+
+
+class Refused(Exception):
+    pass
+
+
+def fail(code):
+    raise Refused(code)
+
+
+def git(args, data=None, allowed=(0,)):
+    with subprocess.Popen(
+        ["/usr/bin/git", "--git-dir=.git", "--work-tree=.", *args],
+        env=GIT_ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as child:
+        if data:
+            child.stdin.write(data)
+        child.stdin.close()
+        result = child.stdout.read(4 * 1024 * 1024 + 1)
+        if len(result) > 4 * 1024 * 1024:
+            child.kill()
+            fail(21)
+        if child.wait() not in allowed:
+            fail(22)
+        return child.returncode, result
+
+
+def entries(raw):
+    return raw.removesuffix(b"\0").split(b"\0") if raw else []
+
+
+def metadata(st):
+    return st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@contextlib.contextmanager
+def directory(root, components):
+    fd = os.dup(root)
+    try:
+        for component in components:
+            nested = os.open(component, DIR, dir_fd=fd)
+            os.close(fd)
+            fd = nested
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def allowed(path):
+    # Keep this denylist in sync with the private decoder.
+    parts = path.split(b"/")
+    private = {
+        b".git", b".codex", b".claude", b".agents", b".config", b".ssh",
+        b".gnupg", b".aws", b".cache", b".local", b"node_modules", b".git-credentials",
+        b".netrc", b".npmrc", b".pypirc", b".env",
+    }
+    return not any(part.lower() in private for part in parts)
+
+
+def relative(path):
+    if (len(path) > 1024 or any(p in (b"", b".", b"..") for p in path.split(b"/"))
+            or b"\\" in path or b"\0" in path):
+        fail(23)
+    try:
+        return path.decode("utf-8")
+    except UnicodeError:
+        fail(23)
+
+
+def link_target(target):
+    relative_target = target.decode("utf-8")
+    if target.startswith(b"/") or b"\\" in target or len(target) > 1024:
+        fail(23)
+    if b".." in target.split(b"/") or not allowed(target):
+        fail(23)
+    return relative_target.encode("utf-8")
+
+
+class Snapshot:
+    def __init__(self, archive):
+        self.archive = archive
+        self.remaining = MAX_BYTES
+
+    def write(self, entry, source, expected=None):
+        with self.archive.open(entry, "w") as out:
+            count = 0
+            while chunk := source.read(BLOCK):
+                self.remaining -= len(chunk)
+                if self.remaining < 0:
+                    fail(21)
+                out.write(chunk)
+                count += len(chunk)
+            if expected is not None and count != expected:
+                fail(24)
+
+    def file(self, root, path):
+        name = relative(path)
+        parts = path.split(b"/")
+        with contextlib.ExitStack() as stack:
+            try:
+                parent = stack.enter_context(directory(root, parts[:-1]))
+                info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            except (FileNotFoundError, NotADirectoryError):
+                return None
+            if stat.S_ISDIR(info.st_mode):
+                return None
+            entry = zipfile.ZipInfo("files/" + name)
+            if stat.S_ISLNK(info.st_mode):
+                target = link_target(os.readlink(parts[-1], dir_fd=parent))
+                entry.external_attr = (stat.S_IFLNK | 0o777) << 16
+                self.archive.writestr(entry, target)
+                self.remaining -= len(target)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                if info.st_size > self.remaining:
+                    fail(21)
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                with os.fdopen(os.open(parts[-1], flags, dir_fd=parent), "rb") as source:
+                    if metadata(os.fstat(source.fileno())) != metadata(info):
+                        fail(24)
+                    executable = bool(info.st_mode & stat.S_IXUSR)
+                    entry.external_attr = (stat.S_IFREG | (0o755 if executable else 0o644)) << 16
+                    self.write(entry, source, info.st_size)
+            else:
+                fail(23)
+            if self.remaining < 0:
+                fail(21)
+            if metadata(os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)) != metadata(info):
+                fail(24)
+            return metadata(info)
+
+
+def verify_file(root, path):
+    parts = path.split(b"/")
+    try:
+        with directory(root, parts[:-1]) as parent:
+            info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+            return None if stat.S_ISDIR(info.st_mode) else metadata(info)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def capture(root, destination, selected):
+    if git(["rev-parse", "--git-common-dir"])[1].strip() != b".git":
+        fail(22)
+    if git(["rev-parse", "--is-shallow-repository"])[1].strip() != b"false":
+        fail(22)
+    head = git(["rev-parse", "--verify", "HEAD^{commit}"])[1].strip()
+    if not re.fullmatch(rb"(?:[a-f0-9]{40}|[a-f0-9]{64})", head):
+        fail(22)
+    if any(record.startswith(b"S ") for record in entries(git(["ls-files", "-t", "-z"])[1])):
+        fail(22)
+    index = git(["ls-files", "--stage", "-z"])[1]
+    paths = set()
+    objects = {head}
+    kept = []
+    for record in entries(index):
+        details, path = record.split(b"\t", 1)
+        mode, digest, stage = details.split(b" ")
+        if mode not in (b"100644", b"100755", b"120000") or stage != b"0":
+            fail(22)
+        if not allowed(path):
+            continue
+        relative(path)
+        paths.add(path)
+        objects.add(digest)
+        kept.append(record)
+    extras = {path.encode("utf-8") for path in selected}
+    for path in extras:
+        relative(path)
+        if not allowed(path) or path in paths:
+            fail(23)
+    if extras and git(["check-ignore", "--no-index", "-z", "--stdin"],
+                      b"\0".join(sorted(extras)) + b"\0", (0, 1, 128))[0] != 1:
+        fail(23)
+    files = paths | extras
+    if len(files) > MAX_FILES:
+        fail(21)
+
+    with os.fdopen(os.open(destination, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600), "w+b") as output:
+        with zipfile.ZipFile(output, "w", allowZip64=False) as archive:
+            snapshot = Snapshot(archive)
+            archive.writestr("head", head)
+            staged = b"\0".join(kept) + b"\0" if kept else b""
+            archive.writestr("index", staged)
+            snapshot.remaining -= len(head) + len(staged)
+            # Revision and staged objects only. Never copy refs, reflogs,
+            # alternates, hooks, configs, or the Git object store directory.
+            with subprocess.Popen(
+                ["/usr/bin/git", "--git-dir=.git", "pack-objects", "--revs",
+                 "--stdout", "--delta-base-offset", "--threads=2"],
+                env=GIT_ENV, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ) as child:
+                # pack-objects consumes all revisions before producing its pack.
+                child.stdin.write(b"\n".join(sorted(objects)) + b"\n")
+                child.stdin.close()
+                try:
+                    snapshot.write("history.pack", child.stdout)
+                except BaseException:
+                    child.kill()
+                    raise
+                if child.wait() != 0:
+                    fail(22)
+            observed = {path: snapshot.file(root, path) for path in sorted(files)}
+            if any(observed[path] is None for path in extras):
+                fail(23)
+            if any(verify_file(root, path) != info for path, info in observed.items()):
+                fail(24)
+            if git(["rev-parse", "--verify", "HEAD^{commit}"])[1].strip() != head:
+                fail(24)
+            if git(["ls-files", "--stage", "-z"])[1] != index:
+                fail(24)
+        if output.tell() > MAX_BYTES:
+            fail(21)
+        output.seek(0)
+        checksum = hashlib.sha256()
+        while chunk := output.read(BLOCK):
+            checksum.update(chunk)
+        print(checksum.hexdigest())
+
+
+def main():
+    source, destination, selection = sys.argv[1:]
+    root = os.open("/", DIR)
+    try:
+        with directory(root, source.split("/")[1:]) as project:
+            os.fchdir(project)
+            if not stat.S_ISDIR(os.stat(".git", follow_symlinks=False).st_mode):
+                fail(22)
+            capture(project, destination, json.loads(selection))
+    finally:
+        os.close(root)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Refused as error:
+        sys.exit(error.args[0])
+    except (OSError, ValueError, UnicodeError, zipfile.LargeZipFile):
+        sys.exit(25)

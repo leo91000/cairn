@@ -108,6 +108,7 @@ impl Service {
         service.bootstrap_main_agent().await?;
         service.avatars.recover(&service).await?;
         service.reconcile_attachments().await?;
+        crate::delegation::snapshot::recover(&service).await?;
         tokio::spawn(crate::artifacts::preview::recover(service.clone()));
         Ok(service)
     }

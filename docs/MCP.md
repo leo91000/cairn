@@ -159,6 +159,51 @@ agent the caller covers, a project, a coding agent (`codex`, `claude`,
 delegated conversation; `task_status` with its `chatId` returns its state, outcome,
 pending questions and final report. See [delegated tasks](adr/0059-delegated-tasks.md).
 
+Omit `workspace` to use the project's normal checkout. To delegate an unpushed
+commit or working changes, select a Git project already open in the current
+workspace, or inherit it from the conversation. For example:
+
+```json
+{
+  "task": "Review the local commit and run the changed tests",
+  "project": {
+    "type": "selected",
+    "projectId": "00000000-0000-4000-8000-000000000001"
+  },
+  "workspace": {
+    "type": "parent_project",
+    "includeUntracked": ["tests/fixtures/new-case.json"]
+  }
+}
+```
+
+The child starts at the parent's exact Git commit in a detached checkout. It
+gets the commit's reachable history, staged Git contents and the current
+working copies of tracked files, including changes in file mode and deletions.
+Optional `includeUntracked` lists individual non-ignored files by exact
+repository-relative path. Both conversations keep their own writable state.
+The capture uses no remote Git push, and the child's edits stay with the
+child. The requester and target must both be authorized for the project.
+The snapshot is private to the delegated task and follows its deletion
+lifecycle. Reuse the same `requestId` when retrying after an uncertain reply.
+
+This option uses managed, writable Linux parent environments with Git and
+Python 3, and a managed Linux target. It accepts complete SHA-1 and SHA-256
+checkouts with locally available objects and a resolved index. Shallow or sparse
+checkouts, linked worktrees and submodules are refused. The capture accepts up
+to 64 extra paths, 20,000 files and 128 MiB of encoded data. Each path is at
+most 1,024 UTF-8 bytes. The local capture has a 50-second limit. An installation
+retains up to 128 snapshots and 2 GiB across delegated conversations.
+
+The capture selects repository files and Git objects. It excludes the parent
+home, Git refs and config, agent state, private directories, ignored untracked
+files, and credential and cache paths. Committed content remains part of Git
+history. Regular files and relative symbolic links are supported. Links with
+parent traversal or private targets, hardlinks and special files are refused.
+Pause edits during capture. Cairn reports detected concurrent changes, capture
+errors and unsupported environments. If the child cannot prepare the saved
+checkout, its task status shows the startup error.
+
 Before choosing a model, call `task_models` with the coding agent's `provider`.
 It returns the same catalog as public MCP and `cairn_installation`'s `list_models`,
 without granting installation management. For OpenCode, copy the entry's
