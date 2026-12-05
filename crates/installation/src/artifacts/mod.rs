@@ -139,7 +139,12 @@ struct Download {
     sample: Vec<u8>,
 }
 
-async fn receive(response: reqwest::Response, directory: &Path) -> Result<Download> {
+async fn receive(
+    response: reqwest::Response,
+    directory: &Path,
+    maximum: u64,
+    limit_message: &str,
+) -> Result<Download> {
     let snapshot_size = response
         .headers()
         .get(EXPORT_SIZE_HEADER)
@@ -162,8 +167,8 @@ async fn receive(response: reqwest::Response, directory: &Path) -> Result<Downlo
     let expected = snapshot_size.or(framing_size).ok_or_else(|| {
         Error::bad("Artifact size is unknown. The export must declare its snapshot size.")
     })?;
-    if expected > file::MAX_FILE {
-        return Err(Error::too_large("Artifact exceeds the 512 MiB file limit."));
+    if expected > maximum {
+        return Err(Error::too_large(limit_message));
     }
 
     crate::skills::private_dir(directory).await?;
@@ -176,8 +181,8 @@ async fn receive(response: reqwest::Response, directory: &Path) -> Result<Downlo
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|_| Error::unavailable(TRANSFER_INTERRUPTED))?;
         size += chunk.len() as u64;
-        if size > file::MAX_FILE {
-            return Err(Error::too_large("Artifact exceeds the 512 MiB file limit."));
+        if size > maximum {
+            return Err(Error::too_large(limit_message));
         }
         if size > expected {
             return Err(Error::bad(
@@ -251,7 +256,13 @@ impl Artifacts {
         uuid(attempt)?;
         let response = export(s, run_id, attempt, publication.path).await?;
         let directory = s.config.data_dir.join("artifacts");
-        let download = receive(response, &directory).await?;
+        let download = receive(
+            response,
+            &directory,
+            file::MAX_FILE,
+            "Artifact exceeds the 512 MiB file limit.",
+        )
+        .await?;
         // Recheck cancellation and permissions after the potentially long transfer.
         let current = crate::project_workspaces::authorize(s, bearer).await?;
         let current_checkpoint = s
@@ -346,6 +357,26 @@ impl Artifacts {
         });
         Ok(serde_json::to_value(artifact)?)
     }
+}
+
+/// Uses the runner's private export route without creating a deliverable.
+pub(crate) async fn download_private(
+    s: &Service,
+    run: &str,
+    attempt: &str,
+    path: &str,
+    directory: &Path,
+    maximum: u64,
+) -> Result<(tempfile::NamedTempFile, String)> {
+    let response = export(s, run, attempt, path).await?;
+    let download = receive(
+        response,
+        directory,
+        maximum,
+        "The project capture exceeds the 128 MiB transfer limit.",
+    )
+    .await?;
+    Ok((download.file, download.digest))
 }
 
 /// Streams a finished file out of the run's VM.

@@ -2,6 +2,7 @@
 import type { AgentId } from './AgentId'
 import type { AgentProvider } from './AgentProvider'
 import type { DelegationProject } from './DelegationProject'
+import type { DelegationWorkspace } from './DelegationWorkspace'
 
 export interface DelegateTaskInput {
   task: string
@@ -11,6 +12,10 @@ export interface DelegateTaskInput {
    * Omission inherits the requester project. An explicit choice can clear it.
    */
   project?: DelegationProject
+  /**
+   * Seed the selected project from the caller's open checkout. Omit for a fresh checkout.
+   */
+  workspace?: DelegationWorkspace
   provider?: AgentProvider
   model?: string
   reasoning?: string

@@ -21,6 +21,8 @@ data class DelegateTaskInput(
     val task: String,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val title: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val workspace: DelegationWorkspace? = null,
 ) {
     init {
         agentId?.let { java.util.UUID.fromString(it) }

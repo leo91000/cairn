@@ -180,6 +180,13 @@ async fn prepare_execution_with(
     let directory = run_directory(run, config);
     let microvm = uses_vm(run, config);
     let is_isolated = microvm || isolated(&run["snapshot"]["agent"]);
+    if let Some(seed) = run.get("delegatedProject")
+        && (!microvm || seed["project"] != run["snapshot"]["task"]["projectId"])
+    {
+        return Err(Error::conflict(
+            "A delegated project snapshot requires its selected project in a managed Linux workspace.",
+        ));
+    }
     if is_isolated && !microvm {
         return Err(Error::unavailable(
             "Isolated runner is not configured. This agent will not fall back to shared execution.",
