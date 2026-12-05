@@ -52,6 +52,12 @@ affected code and the full qualification workflows for specialist coverage:
 
 - UI changes require the relevant browser and Android device journeys;
   [Android validation](../../apps/android/VALIDATION.md) documents the device tools.
+  Run the affected Playwright projects against the committed PR source and
+  record the commands and results in the PR as part of local validation. Use
+  `pnpm validate:pr browser` when the affected browser coverage is uncertain.
+  If the local host cannot run the required browser journeys, dispatch
+  `gh workflow run ci.yaml --ref <branch> -f validation-only=true` and record
+  the successful run for that commit.
 - Networking changes require the affected topologies in
   `tests/e2e/network-qualification.spec.ts` and the native Android direct-network scenarios;
   use the commands and environment in `.github/workflows/ci.yaml`.
@@ -418,6 +424,7 @@ contracts and Android unit/lint checks when their inputs change. Its aggregate
 `PR validation required` check succeeds only when each selected job succeeds.
 Configure that check as required in the repository's main-branch rules. The
 targeted Firecracker regression workflow remains on relevant changes.
+The browser journeys run as part of local validation and the full qualification.
 
 The complete `Quality and container` and `Android` workflows run nightly, on
 manual dispatch, and on version tags. They retain the existing browser/device,
