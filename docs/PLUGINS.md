@@ -1008,7 +1008,8 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
   payload after the installation accepts it. Deliveries pending more than 24 hours
   expire. GitHub records deliveries that failed to reach Beacon. A repository admin
   can replay them from the webhook's Recent Deliveries page. Cairn deduplicates replayed
-  delivery IDs and workflow runs by run and attempt.
+  delivery IDs and workflow runs by run and attempt. A completed-workflow hook
+  requires the connected GitHub account to be able to read that workflow run.
 
   | Hook | GitHub event |
   | --- | --- |

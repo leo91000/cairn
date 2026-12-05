@@ -358,20 +358,17 @@ local function renew(firedId: string)
         return
     end
     local state = load("history")
-    local initial = not state.historyId
-    if initial then
+    if not state.historyId then
         state.historyId = answer.historyId
         save("history", state)
     end
+    schedule("read-history", 1)
     local delay = math.max(1, math.min(DAY, math.floor(expiration / 1000) - now - 60))
     local watch = load("watch")
     watch.generation, watch.topic, watch.mailbox = generation, settings.pushTopic, settings.email
     watch.renewAt, watch.expiresAt, watch.errorTopic = now + delay, expiration, nil
     save("watch", watch)
     schedule("renew-watch", delay, retry)
-    if initial then
-        schedule("read-history", 1)
-    end
 end
 
 local function reconcileAt(delay: number, firedId: string?)

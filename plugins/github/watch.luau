@@ -531,7 +531,14 @@ local function webhook(event: any)
         if not table.find(listeners, "workflow-run-completed") then
             return
         end
-        ensureRepositoryAccess(repository)
+        if slowUntil > os.time() then
+            cairn.fail("GitHub asked Cairn to wait before checking workflow access.")
+        end
+        local path = string.format("/repos/%s/actions/runs/%d", repository, run.id)
+        local access = conditionalGet(path, {})
+        if not access or access.status ~= 200 or type(access.json) ~= "table" or integer(access.json.id) ~= run.id then
+            cairn.fail("GitHub workflow access could not be verified.")
+        end
         run.actor = run.actor or payload.sender
         local key = string.format("%d:%d", run.id, integer(run.run_attempt) or 1)
         if not completed(repository, run, key) then

@@ -758,6 +758,8 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
             .is_empty()
     );
 
+    f.github
+        .respond("repos/octo/app/actions/runs/8", &json!({"id":8}));
     let events = [
         (
             "push",
@@ -774,6 +776,10 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
         (
             "workflow_run",
             json!({"action":"completed","workflow_run":{"id":8,"run_attempt":1,"status":"completed","conclusion":"failure","head_sha":"a".repeat(40),"pull_requests":[{"number":12}]}}),
+        ),
+        (
+            "workflow_run",
+            json!({"action":"completed","workflow_run":{"id":9,"run_attempt":1,"status":"completed","conclusion":"success","head_sha":"a".repeat(40)}}),
         ),
     ];
     for (index, (name, mut payload)) in events.into_iter().enumerate() {
@@ -814,6 +820,10 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
         "2026-11-28T10:01:00Z"
     );
     assert_eq!(hook("run:8:1")["payload"]["pullRequests"], json!([12]));
+    assert!(
+        queued.iter().all(|hook| hook["id"] != "run:9:1"),
+        "repository metadata access must not authorize delivery of an unreadable workflow run"
+    );
     for id in ["n2", "n3"] {
         let notification = hook(&format!("notification:{id}:2026-11-28T10:10:00Z"));
         assert_eq!(notification["payload"]["reason"], "review_requested");
@@ -822,9 +832,16 @@ async fn repository_webhooks_and_the_personal_notifications_feed_keep_their_hook
             "https://github.com/octo/app/pull/12"
         );
     }
-    assert!(f.github.calls().iter().all(|call| {
+    let calls = f.github.calls();
+    for run in [8, 9] {
+        assert!(calls.iter().any(|call| {
+            call["path"] == format!("repos/octo/app/actions/runs/{run}")
+                && call["token"] == "gho_watch"
+        }));
+    }
+    assert!(calls.iter().all(|call| {
         let path = text(call, "path");
-        !path.contains("/events") && !path.contains("/actions/runs")
+        !path.ends_with("/events") && !path.ends_with("/actions/runs")
     }));
     // A queued delivery survives a rename, while removing the repository revokes it.
     let secret = "fixture-signing-secret";

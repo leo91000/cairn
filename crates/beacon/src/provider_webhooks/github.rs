@@ -124,21 +124,24 @@ fn project(name: &str, body: &Value) -> Option<Value> {
             "opened" | "closed" | "reopened" | "synchronize" | "edited" | "ready_for_review"
             | "converted_to_draft",
         ) => &["number"],
-        ("pull_request_review", "submitted" | "dismissed" | "edited") => &["number"],
-        ("pull_request_review_comment", "created") => &["number"],
-        ("issues", "opened" | "closed" | "reopened" | "labeled") => &[],
-        ("issue_comment" | "commit_comment", "created") => &[],
-        ("release", "published") | ("star", "created") | ("fork", "") => &[],
-        ("workflow_run" | "check_run" | "check_suite", "completed") | ("status", "") => &["sha"],
+        ("status", "") => &["sha"],
+        ("pull_request_review", "submitted" | "dismissed" | "edited")
+        | (
+            "pull_request_review_comment" | "issue_comment" | "commit_comment" | "star",
+            "created",
+        )
+        | ("issues", "opened" | "closed" | "reopened" | "labeled")
+        | ("release", "published")
+        | ("fork", "")
+        | ("workflow_run" | "check_run" | "check_suite", "completed") => &[],
         _ => return None,
     };
     let mut payload = object(body, fields);
     if !action.is_empty() {
         payload.insert("action".into(), json!(action));
     }
-    payload.insert("sender".into(), json!(object(&body["sender"], &["login"])));
-    for (field, keys) in [
-        (
+    let documents: &[(&str, &[&str])] = match (name, action) {
+        ("pull_request", "opened" | "closed" | "reopened") => &[(
             "pull_request",
             &[
                 "number",
@@ -151,34 +154,44 @@ fn project(name: &str, body: &Value) -> Option<Value> {
                 "created_at",
                 "closed_at",
                 "updated_at",
-            ][..],
-        ),
-        (
-            "issue",
-            &[
-                "number",
-                "title",
-                "html_url",
-                "body",
-                "state_reason",
-                "created_at",
-                "closed_at",
-                "updated_at",
             ],
-        ),
-        ("review", &["state", "body", "html_url", "submitted_at"]),
-        (
+        )],
+        ("pull_request_review", _) => &[
+            ("pull_request", &["number", "title", "html_url"]),
+            ("review", &["state", "body", "html_url", "submitted_at"]),
+        ],
+        ("pull_request_review_comment", _) => &[
+            ("pull_request", &["number", "html_url"]),
+            (
+                "comment",
+                &["path", "line", "body", "html_url", "created_at"],
+            ),
+        ],
+        ("issues", _) => &[
+            (
+                "issue",
+                &[
+                    "number",
+                    "title",
+                    "html_url",
+                    "body",
+                    "state_reason",
+                    "created_at",
+                    "closed_at",
+                    "updated_at",
+                ],
+            ),
+            ("label", &["name"]),
+        ],
+        ("issue_comment", _) => &[
+            ("issue", &["number", "title"]),
+            ("comment", &["body", "html_url", "created_at"]),
+        ],
+        ("commit_comment", _) => &[(
             "comment",
-            &[
-                "path",
-                "line",
-                "body",
-                "html_url",
-                "commit_id",
-                "created_at",
-            ],
-        ),
-        (
+            &["path", "body", "html_url", "commit_id", "created_at"],
+        )],
+        ("release", _) => &[(
             "release",
             &[
                 "tag_name",
@@ -188,10 +201,9 @@ fn project(name: &str, body: &Value) -> Option<Value> {
                 "html_url",
                 "published_at",
             ],
-        ),
-        ("forkee", &["full_name"]),
-        ("label", &["name"]),
-        (
+        )],
+        ("fork", _) => &[("forkee", &["full_name"])],
+        ("workflow_run", _) => &[(
             "workflow_run",
             &[
                 "id",
@@ -202,51 +214,73 @@ fn project(name: &str, body: &Value) -> Option<Value> {
                 "head_sha",
                 "head_branch",
                 "html_url",
-                "created_at",
                 "updated_at",
                 "event",
             ],
-        ),
-        ("check_suite", &["head_sha"]),
-        ("check_run", &["head_sha"]),
-    ] {
-        let source = &body[field];
+        )],
+        ("check_suite", _) => &[("check_suite", &["head_sha"])],
+        ("check_run", _) => &[("check_run", &["head_sha"])],
+        _ => &[],
+    };
+    if !matches!(
+        (name, action),
+        ("status" | "check_run" | "check_suite", _)
+            | (
+                "pull_request",
+                "synchronize" | "edited" | "ready_for_review" | "converted_to_draft"
+            )
+    ) {
+        payload.insert("sender".into(), json!(object(&body["sender"], &["login"])));
+    }
+    for (field, keys) in documents {
+        let source = &body[*field];
         if !source.is_object() {
             continue;
         }
         let mut item = object(source, keys);
-        for (child, keys) in [
-            ("user", &["login"][..]),
-            ("actor", &["login"]),
-            ("triggering_actor", &["login"]),
-            ("base", &["ref", "sha"]),
-            ("head", &["ref", "sha"]),
-            ("pull_request", &[]),
-        ] {
-            if source[child].is_object() {
-                item.insert(child.into(), json!(object(&source[child], keys)));
+        let children: &[(&str, &[&str])] = match (name, *field) {
+            ("pull_request", "pull_request") => {
+                &[("user", &["login"]), ("base", &["ref"]), ("head", &["ref"])]
+            }
+            ("issues", "issue") => &[("user", &["login"])],
+            ("issue_comment", "issue") => &[("pull_request", &[])],
+            ("workflow_run", "workflow_run") => {
+                &[("actor", &["login"]), ("triggering_actor", &["login"])]
+            }
+            _ => &[],
+        };
+        for (child, keys) in children {
+            if source[*child].is_object() {
+                item.insert((*child).into(), json!(object(&source[*child], keys)));
             }
         }
-        for (child, key, max) in [("labels", "name", 50), ("pull_requests", "number", 30)] {
-            if let Some(values) = source[child].as_array() {
-                item.insert(
-                    child.into(),
-                    json!(
-                        values
-                            .iter()
-                            .take(max)
-                            .map(|value| object(value, &[key]))
-                            .collect::<Vec<_>>()
-                    ),
-                );
-            }
+        let array = match (name, *field) {
+            ("issues", "issue") => Some(("labels", "name", 50)),
+            ("workflow_run", "workflow_run") => Some(("pull_requests", "number", 30)),
+            _ => None,
+        };
+        if let Some((child, key, max)) = array
+            && let Some(values) = source[child].as_array()
+        {
+            item.insert(
+                child.into(),
+                json!(
+                    values
+                        .iter()
+                        .take(max)
+                        .map(|value| object(value, &[key]))
+                        .collect::<Vec<_>>()
+                ),
+            );
         }
-        payload.insert(field.into(), Value::Object(item));
+        payload.insert((*field).into(), Value::Object(item));
     }
-    if let Some(commits) = body["commits"].as_array() {
-        if name == "push" && commits.len() < 2048 {
+    if name == "push"
+        && let Some(commits) = body["commits"].as_array()
+    {
+        if commits.len() < 2048 {
             payload.insert("size".into(), json!(commits.len()));
-        } else if name == "push" && !payload.contains_key("size") {
+        } else if !payload.contains_key("size") {
             // GitHub caps this list at 2,048. Nonzero detail still has value, but
             // a possibly truncated list is not an exact count.
             payload.insert("commitCountUnknown".into(), json!(true));
@@ -294,4 +328,58 @@ fn object(value: &Value, fields: &[&str]) -> Map<String, Value> {
             Some((name.into(), val))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comment_and_review_projections_omit_unrelated_repository_content() {
+        let review = project(
+            "pull_request_review",
+            &json!({
+                "action": "submitted",
+                "sender": {"login": "ada", "email": "unused"},
+                "pull_request": {
+                    "number": 12, "title": "Title", "body": "private description",
+                    "base": {"ref": "private-ref"}, "user": {"login": "other"},
+                },
+                "review": {"state": "approved", "body": "review text", "submitted_at": "timestamp"},
+                "issue": {"body": "unrelated description"},
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            review,
+            json!({
+                "action": "submitted",
+                "sender": {"login": "ada"},
+                "pull_request": {"number": 12, "title": "Title"},
+                "review": {"state": "approved", "body": "review text", "submitted_at": "timestamp"},
+            })
+        );
+        let comment = project(
+            "issue_comment",
+            &json!({
+                "action": "created",
+                "issue": {
+                    "number": 12, "title": "Title", "body": "private description",
+                    "labels": [{"name": "private label"}], "pull_request": {"url": "unused"},
+                },
+                "comment": {"body": "comment text", "created_at": "timestamp", "commit_id": "unused"},
+                "commits": [{"message": "unrelated content"}],
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            comment,
+            json!({
+                "action": "created",
+                "sender": {},
+                "issue": {"number": 12, "title": "Title", "pull_request": {}},
+                "comment": {"body": "comment text", "created_at": "timestamp"},
+            })
+        );
+    }
 }
