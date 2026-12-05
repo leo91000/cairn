@@ -874,6 +874,48 @@ export function reconcileWorkspaceDrafts() {
     clearDrafts(key => deleted.some(conversation => conversationDraftMatches(key, conversation)))
 }
 
+function storedBatchDraftKeys(scope: DraftScope) {
+  const keys: string[] = []
+  const scopePrefix = workspaceDraftStorageScope(scope)
+  const draftScopePrefix = workspaceDraftPrefix(scope)
+  const legacyScopePrefix = legacyWorkspaceDraftPrefix(scope.installationId)
+  try {
+    for (const storageKey of storageKeys(localStorage)) {
+      if (storageKey.startsWith(snapshotPrefix + scopePrefix) || storageKey.startsWith(workingPrefix + scopePrefix)) {
+        const batch = readBatch(storageKey)
+        if (!batch || batch.expiresAt <= Date.now())
+          continue
+        for (const entry of batch.entries) {
+          if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[0].startsWith(draftScopePrefix))
+            keys.push(entry[0])
+        }
+      }
+      else if (storageKey.startsWith(transferPrefix + scopePrefix)) {
+        try {
+          const batch = JSON.parse(localStorage.getItem(storageKey) || 'null')
+          if (!batch || (typeof batch.expiresAt === 'number' && batch.expiresAt <= Date.now()))
+            continue
+          for (const field of Object.keys(batch.drafts ?? {})) {
+            const key = field.endsWith(':plan') ? field.slice(0, -5) : field
+            if (key.startsWith(draftScopePrefix) || key.startsWith(legacyScopePrefix))
+              keys.push(key)
+          }
+
+          const legacyChat = typeof batch.legacyDraft?.path === 'string'
+            ? /^\/chats\/([^/?#]+)\/?$/.exec(batch.legacyDraft.path)?.[1]
+            : undefined
+          if (legacyChat)
+            keys.push(`${draftScopePrefix}${legacyChat}`)
+        }
+        catch {}
+      }
+    }
+  }
+  catch {}
+
+  return keys
+}
+
 export async function reconcileMissingConversationDrafts(
   scope: DraftScope,
   chats: readonly { id: string, slug?: string | null }[],
@@ -884,7 +926,7 @@ export async function reconcileMissingConversationDrafts(
   const legacyPrefix = legacyWorkspaceDraftPrefix(scope.installationId)
   const listed = new Set(chats.flatMap(({ id, slug }) => slug ? [id, slug] : [id]))
   const absent = new Set<string>()
-  for (const key of [...sessionDraftKeys(), ...pendingDrafts.keys(), ...workingEntries().keys()]) {
+  for (const key of [...sessionDraftKeys(), ...pendingDrafts.keys(), ...workingEntries().keys(), ...storedBatchDraftKeys(scope)]) {
     if (!key.startsWith(prefix) && !key.startsWith(legacyPrefix))
       continue
 

@@ -1756,3 +1756,30 @@ isolatedWorkspaceTest('a legacy path-based draft reaches the composer without ap
     expect(request.headers().referer ?? '').not.toContain(text)
   }
 })
+
+isolatedWorkspaceTest('reloading Settings keeps a quota-backed draft and Plan choice through Back to Cairn', async ({ page, workspace }) => {
+  await enableChatPlan(workspace.api)
+  const chatsUrl = new URL(workspacePath('/chats'), workspace.url).href
+  await page.goto(chatsUrl)
+  await signIn(page)
+
+  const text = 'Draft kept across Settings gear and reload'
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  const plan = page.getByRole('button', { name: 'Plan first', exact: true })
+  await expect(plan).toBeEnabled()
+  await fillSessionStorage(page)
+  await composer.fill(text)
+  await plan.click()
+  await expect(plan).toHaveAttribute('aria-pressed', 'true')
+  expect(await page.evaluate(value => Object.values(sessionStorage).includes(value), text)).toBe(false)
+
+  await page.getByRole('complementary', { name: 'Sidebar' }).getByRole('link', { name: 'Settings', exact: true }).click()
+  await expect(page).toHaveURL(new URL(workspacePath('/settings'), workspace.url).href)
+  await page.reload()
+  await expect(page).toHaveURL(new URL(workspacePath('/settings'), workspace.url).href)
+
+  await page.getByRole('complementary', { name: 'Sidebar' }).getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+  await expect(page).toHaveURL(chatsUrl)
+  await expect(composer).toHaveValue(text)
+  await expect(plan).toHaveAttribute('aria-pressed', 'true')
+})

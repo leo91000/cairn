@@ -844,3 +844,22 @@ it('preserves another tab’s sole working backup when a quota-limited write fai
   restoreAccountDrafts(undefined, tab1WorkingId, scope)
   expect(readWorkspaceDraft(chat)).toEqual({ text: 'Tab 1 unsent draft', plan: 'true' })
 })
+
+it('reconciles purged conversation drafts held only in persisted Account snapshots', async () => {
+  saveWorkspaceDraft(chat, 'Stashed before remote deletion', 'true', { scope })
+  saveWorkspaceDraft(otherChat, 'Still active conversation', 'true', { scope })
+  const snapshotId = stashAccountDrafts(scope.accountId, scope.installationId)!
+  expect(snapshotId).toBeTruthy()
+
+  // Simulate a fresh workspace tab with empty sessionStorage and no active working pointer.
+  vi.stubGlobal('sessionStorage', storage())
+  clearPendingWorkspaceDrafts()
+
+  const confirmed = vi.fn(async (id: string) => id === 'chat-id')
+  await reconcileMissingConversationDrafts(scope, [{ id: 'chat-id-other' }], confirmed, new AbortController().signal)
+
+  expect(confirmed).toHaveBeenCalledExactlyOnceWith('chat-id')
+  restoreAccountDrafts(snapshotId, undefined, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: null, plan: null })
+  expect(readWorkspaceDraft(otherChat)).toEqual({ text: 'Still active conversation', plan: 'true' })
+})

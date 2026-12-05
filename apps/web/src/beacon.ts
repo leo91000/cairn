@@ -4,7 +4,6 @@ import {
   captureAccountDraftReturn,
   installationHost,
   rememberAccountDraftReturn,
-  rememberWorkingDraft,
 } from './beacon-location'
 import BeaconApp from './BeaconApp.vue'
 import { prepareDraftTransfer } from './draft-transfer'
@@ -12,7 +11,7 @@ import { captureLegacyDraft } from './legacy-draft-location'
 import { workspaceRouter } from './router'
 import DraftTransfer from './views/DraftTransfer.vue'
 import { startWebUpdates } from './web-update'
-import { activeWorkingDraftId, listenForDraftCleanup, reconcileWorkspaceDrafts } from './workspace-drafts'
+import { listenForDraftCleanup, reconcileWorkspaceDrafts } from './workspace-drafts'
 import '@fontsource-variable/dm-sans/wght.css'
 import '@fontsource-variable/manrope/wght.css'
 import './styles/index.css'
@@ -33,10 +32,6 @@ const router = workspaceRouter(base)
 // Wait for Vue Router to initialize the entry, then keep the lookup across an early reload.
 if (accountDraftReturn)
   rememberAccountDraftReturn(accountDraftReturn)
-router.afterEach((_to, _from, failure) => {
-  if (!failure && activeWorkingDraftId())
-    rememberWorkingDraft(activeWorkingDraftId())
-})
 
 // The beacon account shell renders these pages outside the workspace.
 if (!installationRoute) {

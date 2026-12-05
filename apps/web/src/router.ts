@@ -170,5 +170,9 @@ export function workspaceRouter(base = '/') {
 
     return state.installationRole === 'member' && ownerPage(to.path) ? '/settings' : true
   })
+  router.afterEach((_to, _from, failure) => {
+    if (!failure && activeWorkingDraftId())
+      rememberWorkingDraft(activeWorkingDraftId())
+  })
   return router
 }
