@@ -169,6 +169,8 @@ export function focusNavigationDestination(main: HTMLElement | undefined, path: 
 
   if (path === '/settings/installation' && focusHeading(main, '[data-installation-panel] h2'))
     return
+  if (path === '/settings/sensitive' && focusHeading(main, '[data-sensitive-panel] h2'))
+    return
   if (focusAndReveal(main?.querySelector<HTMLElement>('.integration-tabs [aria-current="page"]')))
     return
   if (path === '/chats' && focusAndReveal(main?.querySelector<HTMLTextAreaElement>('.chat-composer textarea')))

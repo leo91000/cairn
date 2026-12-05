@@ -218,6 +218,7 @@ async function copy(value: string) {
       ref="sectionPanel"
       class="min-w-0"
       :data-installation-panel="section === 'installation' ? '' : undefined"
+      :data-sensitive-panel="section === 'sensitive' ? '' : undefined"
       :data-responsive-nav-fallback="section ? undefined : '/settings/account'"
     >
       <UiButton

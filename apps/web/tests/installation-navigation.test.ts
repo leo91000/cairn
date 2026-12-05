@@ -214,3 +214,41 @@ it.each(['Private palette phrase', ''])('marks a keyboard conversation destinati
     vi.resetModules()
   }
 })
+
+it('marks keyboard settings destinations leaving central Account without marking pointer clicks', async () => {
+  vi.resetModules()
+  const location = new URL('https://cairn.test/installations/quiet-cedar/settings/account')
+  vi.stubGlobal('window', { location })
+  vi.stubGlobal('document', { getElementById: () => ({ getAttribute: (name: string) => name === 'data-beacon-subdomains' ? 'true' : null }) })
+  vi.doMock('../src/api', () => ({
+    installationRoute: 'quiet-cedar',
+    state: {
+      authenticated: true,
+      ready: true,
+      accountId: 'account',
+      installationId: 'install',
+    },
+    redirect: vi.fn(),
+  }))
+
+  try {
+    const { workspaceNavigationTarget } = await import('../src/router')
+    const resolved = {
+      path: '/connections',
+      fullPath: '/connections',
+      query: {},
+      hash: '',
+    } as any
+    expect(workspaceNavigationTarget(resolved, true)).toEqual({
+      path: '/connections',
+      query: { cairn_workspace_keyboard: 'destination' },
+      hash: '',
+    })
+    expect(workspaceNavigationTarget(resolved, false)).toBe('/connections')
+  }
+  finally {
+    vi.doUnmock('../src/api')
+    vi.unstubAllGlobals()
+    vi.resetModules()
+  }
+})

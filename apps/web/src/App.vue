@@ -356,6 +356,15 @@ async function openTrash(keyboard: boolean, opener: HTMLElement | null) {
 
 async function followWorkspacePage(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>, path: string) {
   const keyboard = event.detail === 0 && plainLinkActivation(event)
+  if (keyboard) {
+    const target = workspaceNavigationTarget(router.resolve(path), true)
+    if (typeof target !== 'string') {
+      event.preventDefault()
+      await router.push(target)
+      return
+    }
+  }
+
   await navigate(event)
   await nextTick()
   if (keyboard && route.path === path)
@@ -1251,9 +1260,25 @@ function submitSnooze() {
           :aria-description="index === 0 && filBadge ? filBadgeLabel : undefined"
           :data-responsive-nav="item.to"
           @click="(event) => {
-            if (item.to === '/settings') followSettings(event, navigate);
-            else if (navigationDisabled) event.preventDefault();
-            else navigate(event)
+            if (item.to === '/settings') {
+              followSettings(event, navigate)
+            }
+            else if (navigationDisabled) {
+              event.preventDefault()
+            }
+            else if (event.detail === 0 && plainLinkActivation(event)) {
+              const target = workspaceNavigationTarget(router.resolve(item.to), true)
+              if (typeof target !== 'string') {
+                event.preventDefault()
+                void router.push(target)
+              }
+              else {
+                navigate(event)
+              }
+            }
+            else {
+              navigate(event)
+            }
           }"
         >
           <span class="relative flex flex-col items-center gap-0.5">

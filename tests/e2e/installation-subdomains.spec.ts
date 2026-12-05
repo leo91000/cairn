@@ -728,6 +728,26 @@ async function runInstallationSubdomainJourney(
         await expect(composer).toHaveValue(text)
       }
 
+      const settingsDestinations = [
+        ['Integrations', '/connections', page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'Connections', exact: true })],
+        ['Sensitive zone', '/settings/sensitive', page.getByRole('heading', { name: 'Sensitive zone', exact: true, level: 2 })],
+      ] as const
+      for (const [label, path, focus] of settingsDestinations) {
+        const draftId = await openAccountWithDraft(text, workspace)
+        const link = page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: label, exact: true })
+        await link.focus()
+        const arrival = page.waitForRequest(request => request.isNavigationRequest() && request.url().startsWith(`${hostedOrigin}${path}?`))
+        await page.keyboard.press('Enter')
+        const url = new URL((await arrival).url())
+        expect(url.searchParams.get(opaqueDraftId)).toBe(draftId)
+        expect(url.searchParams.get('cairn_workspace_keyboard')).toBe('destination')
+        await expect(page).toHaveURL(`${hostedOrigin}${path}`)
+        await expect(focus).toBeFocused()
+
+        await page.getByRole('complementary', { name: 'Sidebar' }).getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+        await expect(composer).toHaveValue(text)
+      }
+
       return
     }
 

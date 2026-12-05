@@ -197,3 +197,105 @@ it('retries only pending draft confirmations after the server delay and backs of
     vi.unstubAllGlobals()
   }
 })
+
+it('rechecks trashed drafts after their purge deadline or recheck cap and clears purged records', async () => {
+  vi.resetModules()
+  vi.useFakeTimers()
+  vi.setSystemTime(new Date('2026-12-05T10:00:00Z'))
+  const { apiOnce, ApiError, state } = await import('../src/api')
+  const { publishChats } = await import('../src/chat-list')
+  const { captureWorkspaceDraftScope, workspaceDraftKey } = await import('../src/workspace-drafts')
+  const entries = new Map<string, string>()
+  vi.stubGlobal('localStorage', { length: 0, getItem: () => null })
+  vi.stubGlobal('sessionStorage', {
+    get length() { return entries.size },
+    key: (index: number) => [...entries.keys()][index],
+    getItem: (key: string) => entries.get(key) ?? null,
+    removeItem: (key: string) => entries.delete(key),
+  })
+
+  const scope = captureWorkspaceDraftScope(state.accountId, state.installationId)
+  const expiring = workspaceDraftKey(scope, 'expiring', '', '')
+  const earlyPurge = workspaceDraftKey(scope, 'early-purge', '', '')
+  const purging = workspaceDraftKey(scope, 'purging', '', '')
+  entries.set(expiring, 'Draft waiting for purge deadline')
+  entries.set(earlyPurge, 'Draft deleted early on another device')
+  entries.set(purging, 'Draft already purging')
+
+  const start = Date.now()
+  let expiringGone = false
+  let earlyPurgeGone = false
+  const request = vi.mocked(apiOnce).mockImplementation(async (path) => {
+    if (path === '/chats/expiring') {
+      if (expiringGone)
+        throw new ApiError('Chat not found', 404)
+      return { id: 'expiring', lifecycle: 'trash', purgeAt: start + 5000 } as never
+    }
+
+    if (path === '/chats/early-purge') {
+      if (earlyPurgeGone)
+        throw new ApiError('Chat not found', 404)
+      return { id: 'early-purge', lifecycle: 'trash', purgeAt: start + 86_400_000 } as never
+    }
+
+    if (path === '/chats/purging')
+      return { id: 'purging', lifecycle: 'purging' } as never
+
+    return {} as never
+  })
+  const calls = (id: string) => request.mock.calls.filter(([path]) => path === `/chats/${id}`).length
+
+  try {
+    publishChats([])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls('expiring')).toBe(1)
+    expect(calls('early-purge')).toBe(1)
+    expect(calls('purging')).toBe(1)
+    expect(entries.has(purging)).toBe(false)
+    expect(entries.get(expiring)).toBe('Draft waiting for purge deadline')
+    expect(entries.get(earlyPurge)).toBe('Draft deleted early on another device')
+
+    await vi.advanceTimersByTimeAsync(4999)
+    publishChats([])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls('expiring')).toBe(1)
+    expect(calls('early-purge')).toBe(1)
+
+    // At the purge deadline the server may still be sweeping; back off and keep the draft until confirmed gone.
+    await vi.advanceTimersByTimeAsync(1)
+    publishChats([])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls('expiring')).toBe(2)
+    expect(entries.get(expiring)).toBe('Draft waiting for purge deadline')
+
+    expiringGone = true
+    await vi.advanceTimersByTimeAsync(999)
+    publishChats([])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls('expiring')).toBe(2)
+
+    await vi.advanceTimersByTimeAsync(1)
+    publishChats([])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls('expiring')).toBe(3)
+    expect(entries.has(expiring)).toBe(false)
+
+    // Even with a distant purge deadline, another device's early Delete now is observed after the recheck cap.
+    earlyPurgeGone = true
+    await vi.advanceTimersByTimeAsync(53_999)
+    publishChats([])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls('early-purge')).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(1)
+    publishChats([])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(calls('early-purge')).toBe(2)
+    expect(entries.has(earlyPurge)).toBe(false)
+  }
+  finally {
+    request.mockReset()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  }
+})

@@ -23,12 +23,16 @@ let known = false
 // The list shown came from a server stream, not from storage.
 let served = false
 
+type DraftConfirmation
+  = | 'resolved'
+    | { kind: 'trash' | 'error', delay: number, retryAt: number }
+
 interface DraftCheck {
   session: string
   signal: AbortSignal
   running: boolean
   queued?: ChatView[]
-  confirmations: Map<string, 'resolved' | { delay: number, retryAt: number }>
+  confirmations: Map<string, DraftConfirmation>
 }
 
 let draftCheck: DraftCheck | undefined
@@ -121,7 +125,28 @@ async function checkConversationDrafts(chats: ChatView[]) {
         return false
 
       try {
-        await getChat((path, options) => apiOnce(path, { ...options, signal }), { chatId: id })
+        const chat = await getChat((path, options) => apiOnce(path, { ...options, signal }), { chatId: id })
+        if (chat?.lifecycle === 'purging') {
+          check.confirmations.set(id, 'resolved')
+          return true
+        }
+
+        if (chat?.lifecycle === 'trash') {
+          const now = Date.now()
+          const purgeAt = typeof chat.purgeAt === 'number' ? chat.purgeAt : 0
+          if (purgeAt > now) {
+            check.confirmations.set(id, { kind: 'trash', delay: 0, retryAt: Math.min(purgeAt, now + MAX_DRAFT_RETRY_DELAY) })
+          }
+          else {
+            const delay = previous?.kind === 'trash' && previous.delay > 0
+              ? Math.min(previous.delay * 2, MAX_DRAFT_RETRY_DELAY)
+              : DRAFT_RETRY_DELAY
+            check.confirmations.set(id, { kind: 'trash', delay, retryAt: now + delay })
+          }
+
+          return false
+        }
+
         check.confirmations.set(id, 'resolved')
         return false
       }
@@ -137,9 +162,11 @@ async function checkConversationDrafts(chats: ChatView[]) {
         }
 
         const now = Date.now()
-        const delay = previous ? Math.min(previous.delay * 2, MAX_DRAFT_RETRY_DELAY) : DRAFT_RETRY_DELAY
+        const delay = previous?.kind === 'error'
+          ? Math.min(previous.delay * 2, MAX_DRAFT_RETRY_DELAY)
+          : DRAFT_RETRY_DELAY
         const retryAfter = error instanceof ApiError ? retryAfterTime(error.retryAfter, now) : 0
-        check.confirmations.set(id, { delay, retryAt: Math.max(now + delay, retryAfter) })
+        check.confirmations.set(id, { kind: 'error', delay, retryAt: Math.max(now + delay, retryAfter) })
         return false
       }
     }, signal)

@@ -18,6 +18,7 @@ import {
 } from '../icons'
 import { installationKey } from '../installation-context'
 import { plainLinkActivation } from '../navigation-focus'
+import { workspaceNavigationTarget } from '../router'
 import { focusSettingsDestinationKey, integrationPaths, settingsKeyboardDestination } from '../settings-paths'
 import Icon from './Icon.vue'
 
@@ -109,6 +110,15 @@ async function followSection(event: MouseEvent, item: Item, navigate: (event: Mo
     event.preventDefault()
     focusDestination?.()
     return
+  }
+
+  if (focusInPage) {
+    const target = workspaceNavigationTarget(router.resolve(item.to), true)
+    if (typeof target !== 'string') {
+      event.preventDefault()
+      await router.push(target)
+      return
+    }
   }
 
   await navigate(event)

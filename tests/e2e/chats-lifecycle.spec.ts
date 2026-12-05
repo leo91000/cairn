@@ -1414,6 +1414,20 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
       if (readTrash) {
         expect((await readTrash).status()).toBe(200)
         expect(await page.evaluate(() => Object.values(sessionStorage))).toContain('Keep the recoverable trash draft')
+
+        if (limited && trashed) {
+          await page.route(`**/api/chats/${trashed.slug}`, route => route.fulfill({
+            status: 404,
+            json: { error: 'Chat not found' },
+          }), { times: 1 })
+          const now = await page.evaluate(() => Date.now())
+          await page.clock.setFixedTime(new Date(now + 61_000))
+          const purged = page.waitForResponse(response => response.status() === 404
+            && new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.slug}`))
+          await workspace.api('/api/chats', 'POST', {})
+          await purged
+          await expect.poll(() => page.evaluate(() => Object.values(sessionStorage))).not.toContain('Keep the recoverable trash draft')
+        }
       }
     }
     finally {
