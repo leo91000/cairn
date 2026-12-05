@@ -241,13 +241,19 @@ function openSnooze(item: FilItem) {
   snoozing.value = item
 }
 
+function closeSnooze() {
+  snoozing.value = null
+}
+
+defineExpose({ closeSnooze })
+
 function snooze() {
   const item = snoozing.value
   const deadline = snoozeDeadline.value
   if (!item || deadline === null || deadline <= Date.now())
     return
 
-  snoozing.value = null
+  closeSnooze()
   void snoozeConversation(item.chatId, item.snoozeAt ?? item.at, deadline)
 }
 
@@ -527,7 +533,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', key))
         </article>
       </template>
     </div>
-    <Modal v-if="snoozing" title="Snooze conversation" @close="snoozing = null">
+    <Modal v-if="snoozing" title="Snooze conversation" @close="closeSnooze">
       <form class="grid gap-4 p-5" @submit.prevent="snooze">
         <label>Until<input v-model="snoozeDate" type="datetime-local" required></label>
         <UiButton type="submit" variant="primary" :disabled="snoozeDeadline === null || snoozeDeadline <= now">

@@ -405,6 +405,16 @@ its existing native header search action; it has no web keyboard-listener startu
 dependency. Search operations and authorization on public MCP and
 `cairn_installation` are unchanged.
 
+## Composer focus for a new conversation
+
+Choosing **New conversation** puts focus in the message field. On the web this
+includes the default command in the Ctrl+K or Cmd+K palette, even when it opens
+from an existing message field or an empty conversation. Android requests native
+input focus when the new-conversation screen is active and its composer can be
+edited. On wide screens, selecting the rail action again focuses the open draft.
+Input focus is local to each app. The public MCP and `cairn_installation` expose
+the underlying conversation creation and messaging operations.
+
 ## One search button in the Android Fil (2026-11-08)
 
 Android drops the Fil's own filter button (« Filtrer le fil ») and its field,
