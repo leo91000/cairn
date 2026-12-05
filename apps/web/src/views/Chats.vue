@@ -96,6 +96,7 @@ import Icon from '../components/Icon.vue'
 import MenuButton from '../components/MenuButton.vue'
 import MessageAttachments from '../components/MessageAttachments.vue'
 import Modal from '../components/Modal.vue'
+import NewConversationLink from '../components/NewConversationLink.vue'
 import NodeExecution from '../components/NodeExecution.vue'
 import PlanBar from '../components/PlanBar.vue'
 import QueueStrip from '../components/QueueStrip.vue'
@@ -183,6 +184,8 @@ const detail = ref<ChatDetail | null>(null)
 const recoverable = computed(() => detail.value?.lifecycle === 'trash' && (detail.value?.purgeAt ?? 0) > Date.now())
 const inactive = computed(() => !!detail.value?.lifecycle && detail.value.lifecycle !== 'active')
 const chatId = computed(() => typeof route.params.id === 'string' ? route.params.id : undefined)
+const draftAgent = computed(() => !chatId.value && typeof route.query.agent === 'string' ? route.query.agent : '')
+const draftProject = computed(() => !chatId.value && typeof route.query.project === 'string' ? route.query.project : '')
 const resolvedChat = computed(() => {
   const key = chatId.value
   if (!key)
@@ -321,6 +324,7 @@ const sideQuestionCounts = computed(() => {
   return counts
 })
 const textarea = ref<InstanceType<typeof SkillTextarea>>()
+const assistantPicker = ref<InstanceType<typeof AssistantPicker>>()
 const installation = inject(installationKey, null)
 const currentInstallation = computed(() => installation?.current.value ?? null)
 const connectionOpen = ref(false)
@@ -419,12 +423,12 @@ const editing = ref<string | null>(null)
 
 // A link may name an agent the member cannot use: start on one they can.
 function requestedAgent() {
-  const requested = typeof route.query.agent === 'string' ? route.query.agent : ''
+  const requested = draftAgent.value
   return requested && canUseAgent(state.usableAgents, requested) ? requested : defaultAgent(state.usableAgents, state.agents)
 }
 
 const agentId = ref(requestedAgent())
-const projectId = ref(typeof route.query.project === 'string' ? route.query.project : '')
+const projectId = ref(draftProject.value)
 const attachments = ref<ChatAttachment[]>([])
 const previews = ref<Record<string, string>>({})
 // Per-item upload state (A'): uploading during send, failed (retried by the next send), or rejected locally.
@@ -797,7 +801,7 @@ watch([draft, planning], () => {
 watch(agentId, () => {
   if (!projects.value.some(project => project.value === projectId.value))
     projectId.value = ''
-})
+}, { flush: 'sync' })
 watch(live.snapshot, (value) => {
   detail.value = value?.chat ?? null
   if (value?.chats)
@@ -838,14 +842,41 @@ let submission: {
   }
 } | undefined
 
-function newConversation(text = '') {
+async function focusNewComposer(withContext = false) {
+  if (chatId.value)
+    return
+  const destination = route.fullPath
+  if (withContext) {
+    const agent = requestedAgent()
+    if (agentId.value !== agent || projectId.value !== draftProject.value)
+      loadConversation(undefined, undefined)
+  }
+
+  history.value = false
+  detailsOpen.value = false
+  connectionOpen.value = false
+  assistantPicker.value?.close()
+  await nextTick()
+
+  if (route.fullPath === destination)
+    textarea.value?.focus()
+}
+
+function replaceComposition() {
   const generation = ++compositionGeneration
   if (submitting.value) {
     busy.value = false
     submitting.value = false
   }
 
-  if (!chatId.value && (draft.value || planning.value))
+  return generation
+}
+
+function newConversation(text = '', { focus = true } = {}) {
+  const generation = replaceComposition()
+  if (chatId.value)
+    saveDraft()
+  else if (draft.value || planning.value)
     saveDraft(draftKey, '', false)
   // The composer resets belong to the destination, not the previous draft.
   draftKey = ''
@@ -872,6 +903,8 @@ function newConversation(text = '') {
     loadDraft()
     if (text)
       draft.value = text
+    if (focus)
+      void focusNewComposer()
   })
 }
 
@@ -882,6 +915,7 @@ function openConversations(view: 'active' | 'trash' = 'active') {
 
 defineExpose({
   newConversation,
+  focusNewComposer,
   setDraft: (text: string) => { draft.value = text },
   openTrash: () => openConversations('trash'),
 })
@@ -1484,12 +1518,17 @@ async function implementPlan(sourceId: string) {
   await send('queue', { sourceId, revision: detail.value!.revision })
 }
 
-// The view stays mounted across conversations: reset what belongs to the previous one.
-watch(chatId, (id) => {
+// The view stays mounted across conversations and across new drafts with different contexts.
+function loadConversation(id: string | undefined, previousId: string | undefined) {
+  if (!id && !previousId && draftKey)
+    replaceComposition()
+
   openedSubagent.value = null
   history.value = false
   sharing.value = false
   renaming.value = false
+  deletingConversation.value = undefined
+  compacting.value = false
   // Coming back to a conversation opens it again, so its current status is not news; the previous
   // conversation's status no longer applies.
   openedId = undefined
@@ -1517,12 +1556,15 @@ watch(chatId, (id) => {
     outgoing.value = null
   if (!id) {
     agentId.value = requestedAgent()
-    projectId.value = typeof route.query.project === 'string' ? route.query.project : ''
+    // Keep an explicit project so the server can validate it against the agent's access.
+    projectId.value = draftProject.value
   }
 
   // Plan mode follows the first message into the conversation it created.
   loadDraft({ keepPlanning: opening })
-})
+}
+
+watch([chatId, draftAgent, draftProject], ([id], [previousId]) => loadConversation(id, previousId))
 
 function key(event: KeyboardEvent) {
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing)
@@ -1620,7 +1662,7 @@ function key(event: KeyboardEvent) {
     v-if="deletingConversation"
     :chat="deletingConversation"
     @close="closeDeletion"
-    @deleted="() => { deletingConversation = undefined; newConversation() }"
+    @deleted="() => { deletingConversation = undefined; newConversation('', { focus: false }) }"
   />
   <ConversationSharing
     v-if="sharing && detail"
@@ -1652,7 +1694,7 @@ function key(event: KeyboardEvent) {
         :anchor="switcherAnchor"
         @close="history = false"
         @create="workspaceActions ? workspaceActions.followNewConversation($event) : newConversation()"
-        @deleted="id => { if (id === selectedChatId) newConversation() }"
+        @deleted="id => { if (id === selectedChatId) newConversation('', { focus: false }) }"
       />
       <!-- One row, as on Android: who and what on the left, files and the ⋯ menu on the right. -->
       <header class="chat-header flex min-h-15 shrink-0 items-center gap-3 border-b border-line/70 pb-3 phone:h-15 phone:gap-2 phone:pb-0">
@@ -2169,9 +2211,9 @@ function key(event: KeyboardEvent) {
                 </UiButton>
               </div>
               <p v-if="!readOnly" class="mt-2.5 text-2xs text-muted">
-                To keep your current Privacy settings, <RouterLink :to="{ path: '/chats', query: { agent: detail?.agentId, project: detail?.projectId || undefined } }" class="font-medium text-accent underline">
+                To keep your current Privacy settings, <NewConversationLink :query="{ agent: detail?.agentId, project: detail?.projectId || undefined }" class="font-medium text-accent underline">
                   choose another model in a new conversation
-                </RouterLink>. This conversation and its files stay saved.
+                </NewConversationLink>. This conversation and its files stay saved.
               </p>
             </section>
             <UiNotice
@@ -2322,6 +2364,7 @@ function key(event: KeyboardEvent) {
                       @files="addFiles"
                     />
                     <AssistantPicker
+                      ref="assistantPicker"
                       v-model:provider="chosenProvider"
                       v-model:model="model"
                       v-model:reasoning="reasoning"

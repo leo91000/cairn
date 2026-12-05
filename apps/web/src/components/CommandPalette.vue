@@ -54,6 +54,7 @@ const emit = defineEmits<{
   shortcuts: []
   navigate: [to: string, keyboard: boolean, opener: HTMLElement | null]
   create: [text: string, keyboard: boolean, opener: HTMLElement | null]
+  createForAgent: [agentId: string, keyboard: boolean, opener: HTMLElement | null]
   trash: [keyboard: boolean, opener: HTMLElement | null]
 }>()
 const dialog = ref<HTMLDialogElement>()
@@ -71,7 +72,7 @@ type Command = {
   avatar?: { name: string, key: string }
   keys?: string[]
   keywords?: string
-} & ({ to: string } | { create: string } | { trash: true } | { run: () => void })
+} & ({ to: string } | { create: string } | { createForAgent: string } | { trash: true } | { run: () => void })
 
 const commands = computed<Command[]>(() => {
   const items: Command[] = [
@@ -206,7 +207,7 @@ const commands = computed<Command[]>(() => {
       label: `New conversation with ${agent.name}`,
       hint: agent.description,
       avatar: { name: agent.name, key: agent.id },
-      to: `/chats?agent=${agent.id}`,
+      createForAgent: agent.id,
     })
   }
 
@@ -367,12 +368,14 @@ onMounted(() => {
 })
 
 function run(command: Command, keyboard = false) {
-  handOffFocus = keyboard && !('run' in command)
+  handOffFocus = ('create' in command || 'createForAgent' in command) || (keyboard && !('run' in command))
   emit('close')
   if ('to' in command)
     emit('navigate', command.to, keyboard, previous)
   else if ('create' in command)
     emit('create', command.create, keyboard, previous)
+  else if ('createForAgent' in command)
+    emit('createForAgent', command.createForAgent, keyboard, previous)
   else if ('trash' in command)
     emit('trash', keyboard, previous)
   else

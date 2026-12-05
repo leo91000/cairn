@@ -1,4 +1,4 @@
-import type { RouteLocationResolved } from 'vue-router'
+import type { LocationQueryRaw, RouteLocationResolved } from 'vue-router'
 import { createRouter, createWebHistory } from 'vue-router'
 import {
   installationRoute,
@@ -20,6 +20,7 @@ import {
   workspaceKeyboardReturnParam,
 } from './beacon-location'
 import { transferInstallationDrafts, transferParameter } from './draft-transfer'
+import { newComposerHash } from './workspace-actions'
 import {
   accountDraftReturnParam,
   activeWorkingDraftId,
@@ -35,12 +36,18 @@ function installationDestination(path: string) {
   return forwardWorkspaceReturn(new URL(installationUrl(installationRoute, path)), installationRoute)
 }
 
-export async function startConversationFromCentralAccount(text: string, keyboard: boolean) {
+export async function startConversationFromCentralAccount(text: string, keyboard: boolean, query?: LocationQueryRaw) {
   if (!leavesCentralAccount('/chats'))
     return false
 
   const { accountId, installationId } = state
   const destination = installationDestination('/chats')
+  for (const [key, value] of Object.entries(query ?? {})) {
+    if (typeof value === 'string' && value)
+      destination.searchParams.set(key, value)
+  }
+
+  destination.hash = newComposerHash
   if (keyboard)
     destination.searchParams.set(workspaceKeyboardReturnParam, workspaceKeyboardDestination)
 

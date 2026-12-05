@@ -3372,14 +3372,12 @@ async fn expiry_keeps_a_control_fault_delivered_late_only_while_its_turn_is_curr
         let observer = tokio::spawn({
             let service = service.clone();
             async move {
-                super::super::held::request_bound(
+                super::super::held::observe(
                     &service,
                     &observed_run,
-                    Some("attempt"),
-                    &Request::JobStatus {
-                        request_id: "request".into(),
-                        job_id: "job".into(),
-                    },
+                    "attempt",
+                    super::super::held::ObservationRequest::JobStatus("job"),
+                    None,
                 )
                 .await
                 .unwrap()

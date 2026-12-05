@@ -1024,6 +1024,7 @@ onMounted(async () => {
     <App
       v-if="!navigationPending && ((!installation.updateRequired && !state.protocolError) || router.currentRoute.value.path.startsWith('/settings'))"
       :key="`${state.accountId}:${installation.id}`"
+      @new-composer="showIdentityConfirmation = false"
     >
       <template #settings-account>
         <UiButton

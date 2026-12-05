@@ -851,11 +851,11 @@ async fn empty_conversations_start_their_inactivity_clock_at_creation() {
 }
 
 #[tokio::test]
-async fn retention_defaults_to_seven_days_and_validates_persisted_owner_settings() {
+async fn retention_defaults_to_seven_days_and_two_starts_and_persists_owner_settings() {
     let app = App::new().await;
     assert_eq!(
         app.get(RETENTION).await.1,
-        json!({ "inactivityDays": 7, "nativeStartReserve": 0 })
+        json!({ "inactivityDays": 7, "nativeStartReserve": 2 })
     );
     for invalid in [
         json!({}),
@@ -1245,6 +1245,10 @@ async fn retention_keeps_the_native_start_reserve_when_older_clients_save_the_de
             json!({ "inactivityDays": 7, "nativeStartReserve": 0 }),
             json!({ "inactivityDays": 7, "nativeStartReserve": 0 }),
         ),
+        (
+            json!({ "inactivityDays": 8 }),
+            json!({ "inactivityDays": 8, "nativeStartReserve": 0 }),
+        ),
     ] {
         let (status, policy) = app.request("PUT", RETENTION, input).await;
         assert_eq!(status, StatusCode::OK, "{policy}");
@@ -1262,7 +1266,7 @@ async fn retention_keeps_the_native_start_reserve_when_older_clients_save_the_de
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         app.get(RETENTION).await.1,
-        json!({ "inactivityDays": 7, "nativeStartReserve": 0 })
+        json!({ "inactivityDays": 8, "nativeStartReserve": 0 })
     );
 }
 

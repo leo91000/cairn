@@ -2005,7 +2005,7 @@ async fn installation_settings_and_audit_match_and_s3_settings_are_removed_on_ev
     assert_eq!(latest["action"], "conversation.retention.updated");
     assert_eq!(
         latest["detail"],
-        json!({ "inactivityDays": 9, "nativeStartReserve": 0 }).to_string()
+        json!({ "inactivityDays": 9, "nativeStartReserve": 2 }).to_string()
     );
     for internal in [false, true] {
         let settings = json!({

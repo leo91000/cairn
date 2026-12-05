@@ -193,7 +193,7 @@ it.each(['Private palette phrase', ''])('marks a keyboard conversation destinati
   try {
     const { startConversationFromCentralAccount } = await import('../src/router')
     const navigating = startConversationFromCentralAccount(text, true)
-    const expected = new URL('https://quiet-cedar.cairn.test/chats?cairn_workspace_keyboard=destination')
+    const expected = new URL('https://quiet-cedar.cairn.test/chats?cairn_workspace_keyboard=destination#new-message')
     if (text) {
       expect(handoff).toHaveBeenCalledWith('install', 'quiet-cedar', 'account', { conversationText: text })
       expect(redirect).not.toHaveBeenCalled()

@@ -12,6 +12,12 @@ const QUOTA_FAILURE: &str =
 
 const CODEX_ROUTING_FAILURE: &str = "workspace routing discovery timed out";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObservationInterruption {
+    JobStatus,
+    Activity,
+}
+
 struct JobsController {
     legacy: Arc<Controller>,
     root: PathBuf,
@@ -20,6 +26,8 @@ struct JobsController {
     turn_completed: tokio::sync::Notify,
     quota_wait_started: tokio::sync::Notify,
     activity: tokio::sync::Notify,
+    observation_interruption: tokio::sync::Mutex<Option<ObservationInterruption>>,
+    observation_interrupted: tokio::sync::Notify,
     disconnect_activity: Option<tokio_util::sync::CancellationToken>,
     close_started: tokio::sync::Notify,
     hold_close: Option<tokio_util::sync::CancellationToken>,
@@ -141,6 +149,12 @@ async fn serve_jobs_controller(
                     state.activity.notify_one();
                     return std::future::pending().await;
                 }
+                if *state.observation_interruption.lock().await
+                    == Some(ObservationInterruption::JobStatus)
+                {
+                    state.observation_interrupted.notify_one();
+                    return StatusCode::GATEWAY_TIMEOUT.into_response();
+                }
                 let outcome = state.jobs.lock().await.status(&job_id).unwrap();
                 Event::JobStatus {
                     request_id,
@@ -149,6 +163,12 @@ async fn serve_jobs_controller(
                 }
             }
             JobRequest::Activity { request_id } => {
+                if *state.observation_interruption.lock().await
+                    == Some(ObservationInterruption::Activity)
+                {
+                    state.observation_interrupted.notify_one();
+                    return std::future::pending().await;
+                }
                 if let Some(disconnect) = &state.disconnect_activity {
                     use futures_util::StreamExt;
 
@@ -489,6 +509,8 @@ async fn jobs_fixture(
         turn_completed: tokio::sync::Notify::new(),
         quota_wait_started: tokio::sync::Notify::new(),
         activity: tokio::sync::Notify::new(),
+        observation_interruption: tokio::sync::Mutex::new(None),
+        observation_interrupted: tokio::sync::Notify::new(),
         disconnect_activity: matches!(
             deadline,
             Some(
@@ -927,6 +949,20 @@ async fn verify_codex_close_failure(
 
 #[tokio::test]
 async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
+    verify_managed_job_wait(None).await;
+}
+
+#[tokio::test]
+async fn managed_job_wait_survives_a_temporary_gateway_timeout() {
+    verify_managed_job_wait(Some(ObservationInterruption::JobStatus)).await;
+}
+
+#[tokio::test]
+async fn managed_job_wait_survives_an_activity_request_timing_out_before_headers() {
+    verify_managed_job_wait(Some(ObservationInterruption::Activity)).await;
+}
+
+async fn verify_managed_job_wait(interruption: Option<ObservationInterruption>) {
     let (mut fixture, state, server) = jobs_fixture(None).await;
     let service = fixture.service.clone();
     let chat = fixture
@@ -1003,6 +1039,29 @@ async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
         .await
         .unwrap();
     assert!(Path::new(&format!("/proc/{}", pid.trim())).exists());
+    if let Some(interruption) = interruption {
+        *state.observation_interruption.lock().await = Some(interruption);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            state.observation_interrupted.notified(),
+        )
+        .await
+        .expect("the controller receives an observation during the outage");
+        // Keep the failure active across the first missed observation. The
+        // activity request's 12-second timeout happens before any headers.
+        let outage = match interruption {
+            ObservationInterruption::JobStatus => Duration::from_secs(2),
+            ObservationInterruption::Activity => Duration::from_secs(14),
+        };
+        tokio::time::sleep(outage).await;
+        assert_eq!(
+            fixture.service.store.run(&run).await.unwrap()["status"],
+            "succeeded"
+        );
+        assert!(!state.closed.load(Ordering::SeqCst));
+        assert!(Path::new(&format!("/proc/{}", pid.trim())).exists());
+        *state.observation_interruption.lock().await = None;
+    }
     tokio::fs::write(state.root.join("finish-job"), "")
         .await
         .unwrap();

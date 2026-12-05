@@ -40,6 +40,7 @@ import kotlinx.coroutines.launch
 
 /** Top-level destinations reached from the dock; everything else is a pushed screen. */
 private val topLevel = setOf("fil", "rules", "atelier")
+private const val NEW_CHAT_FOCUS_REQUEST = "new-chat-focus-request"
 
 /** Screens that take the whole height: no dock, no generic top bar. */
 private fun focusedRoute(route: String) =
@@ -406,7 +407,11 @@ private fun WorkspaceApp(
             restoreState = true
         }
     }
-    fun create() = nav.navigate("new-chat") { launchSingleTop = true }
+    fun create() {
+        nav.navigate("new-chat") { launchSingleTop = true }
+        val savedState = nav.currentBackStackEntry?.savedStateHandle ?: return
+        savedState[NEW_CHAT_FOCUS_REQUEST] = (savedState.get<Int>(NEW_CHAT_FOCUS_REQUEST) ?: 0) + 1
+    }
     CompositionLocalProvider(
         LocalFocusMode provides { focusedContent = it },
         LocalPerformanceScreen provides { detailScreen = it },
@@ -550,6 +555,10 @@ private fun WorkspaceApp(
                                 )
                             }
                             composable("new-chat?agent={agent}&project={project}") { entry ->
+                                val composerFocusRequest by
+                                    entry.savedStateHandle
+                                        .getStateFlow(NEW_CHAT_FOCUS_REQUEST, 0)
+                                        .collectAsStateWithLifecycle()
                                 ChatScreen(
                                     vm,
                                     state,
@@ -560,6 +569,7 @@ private fun WorkspaceApp(
                                         } ?: defaultAgent(state.usableAgents, state.agents),
                                     initialProject =
                                         entry.arguments?.getString("project").orEmpty(),
+                                    composerFocusRequest = composerFocusRequest,
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
                                     openRun = { nav.navigate("run/$it") },
                                     back = { nav.popBackStack() },

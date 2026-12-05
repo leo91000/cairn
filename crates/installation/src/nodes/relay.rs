@@ -1,5 +1,5 @@
 //! Node-side HTTP relay. The master can address only the private VM controller.
-use super::executor::Executor;
+use super::{executor::Executor, transport::RELAY_CONTROLLER_UNAVAILABLE};
 use crate::{
     error::{Error, Result},
     validation::text,
@@ -349,7 +349,7 @@ async fn forward(
             Err(_) if project_import => return master.send(&End::with_status(id, 504)).await,
             _ => {
                 let unavailable = End {
-                    data: Some(STANDARD.encode(b"VM controller unavailable")),
+                    data: Some(STANDARD.encode(RELAY_CONTROLLER_UNAVAILABLE)),
                     ..End::with_status(id, 503)
                 };
                 return master.send(&unavailable).await;

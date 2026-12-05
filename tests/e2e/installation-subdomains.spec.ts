@@ -972,7 +972,15 @@ async function runInstallationSubdomainJourney(
     const legacy = `${origin}/installations/${installation.id}/chats/${chat.id}?bookmark=yes#reply`
     await page.goto(origin)
     await expect(page).toHaveURL(`${hostedOrigin}/`)
-    await page.goto(`${origin}/installations/${installation.slug}/settings/account`)
+    const accountUrl = `${origin}/installations/${installation.slug}/settings/account`
+    await page.goto(accountUrl)
+    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+    await page.keyboard.press('Control+k')
+    await expect(page.getByRole('combobox', { name: 'Search', exact: true })).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(page).toHaveURL(`${hostedOrigin}/chats`)
+    await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
+    await page.goto(accountUrl)
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
     await page.evaluate(({ accountId, id, chatId }) => sessionStorage.setItem(`cairn-chat-draft:account:${accountId}:-:${id}:${chatId}`, 'Keep this draft across origins'), { accountId: session.account.id, id: installation.id, chatId: chat.id })
     await page.goto(legacy)
@@ -1018,9 +1026,9 @@ async function runInstallationSubdomainJourney(
     }, { accountId: session.account.id, id: installation.id, chatId: chat.id })
     await page.goto(`${hostedOrigin}/settings/account`)
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
-    const accountUrl = new URL(page.url())
-    expect(accountUrl.origin).toBe(origin)
-    expect(accountUrl.searchParams.get('workspace_return')).toBe(conversationUrl)
+    const redirectedAccountUrl = new URL(page.url())
+    expect(redirectedAccountUrl.origin).toBe(origin)
+    expect(redirectedAccountUrl.searchParams.get('workspace_return')).toBe(conversationUrl)
     const accountDraft = 'Keep this draft when returning from Account settings'
     await page.evaluate(({
       accountId,

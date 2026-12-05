@@ -1,11 +1,8 @@
 <script setup lang="ts">
-import { inject } from 'vue'
 import Icon from '../components/Icon.vue'
+import NewConversationLink from '../components/NewConversationLink.vue'
 import { Plus } from '../icons'
 import { modifier } from '../shortcuts'
-import { workspaceActionsKey } from '../workspace-actions'
-
-const workspaceActions = inject(workspaceActionsKey)
 </script>
 
 <template>
@@ -17,15 +14,9 @@ const workspaceActions = inject(workspaceActionsKey)
       <p class="max-w-sm text-sm text-muted">
         Open anything from the Fil, or start a new conversation.
       </p>
-      <RouterLink v-slot="{ href, navigate }" to="/chats" custom>
-        <a
-          :href="href"
-          class="press flex h-11 items-center gap-2 rounded-full bg-accent px-5 text-sm font-semibold text-surface"
-          @click="workspaceActions ? workspaceActions.followNewConversation($event) : navigate($event)"
-        >
-          <Icon :name="Plus" :size="18" />New conversation <kbd aria-hidden="true" class="keycap ml-1 border-surface/30! bg-transparent! text-surface!">C</kbd>
-        </a>
-      </RouterLink>
+      <NewConversationLink class="press flex h-11 items-center gap-2 rounded-full bg-accent px-5 text-sm font-semibold text-surface">
+        <Icon :name="Plus" :size="18" />New conversation <kbd aria-hidden="true" class="keycap ml-1 border-surface/30! bg-transparent! text-surface!">C</kbd>
+      </NewConversationLink>
       <p class="flex items-center gap-2 text-xs text-muted">
         <kbd class="keycap">{{ modifier }}</kbd><kbd class="keycap">K</kbd> search · <kbd class="keycap">?</kbd> shortcuts
       </p>

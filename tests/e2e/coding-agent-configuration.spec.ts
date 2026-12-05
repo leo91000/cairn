@@ -121,6 +121,8 @@ test('the palette shortcut leaves an open discard prompt and its editor focus in
   const discard = page.getByRole('dialog', { name: 'Discard configuration changes?' })
   await expect(discard).toBeVisible()
   await page.keyboard.press('Control+k')
+  await expect(palette).toBeVisible()
+  await page.keyboard.press('Escape')
   await expect(palette).toHaveCount(0)
   await expect(discard).toBeVisible()
   await page.keyboard.press('Escape')

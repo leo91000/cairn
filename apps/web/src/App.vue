@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { NavigationFailure } from 'vue-router'
+import type { LocationQueryRaw, NavigationFailure } from 'vue-router'
 import type { IconName } from './icons'
 import type { FilConversationOrigin } from './navigation-focus'
 import type Chats from './views/Chats.vue'
@@ -42,7 +42,6 @@ import {
   workspaceReturnParam,
 } from './beacon-location'
 import { useChatList } from './chat-list'
-import { paletteShortcutAllowed } from './command-palette-keys'
 import AccountMenu from './components/AccountMenu.vue'
 import CommandPalette from './components/CommandPalette.vue'
 import ConnectionSheet from './components/ConnectionSheet.vue'
@@ -106,7 +105,7 @@ import {
 } from './settings-paths'
 import { modifier, typingTarget } from './shortcuts'
 import { filOf, filSections, filViews } from './signal'
-import { activateNewConversation, workspaceActionsKey } from './workspace-actions'
+import { activateNewConversation, newComposerHash, workspaceActionsKey } from './workspace-actions'
 import {
   accountDraftReturnParam,
   activeWorkingDraftId,
@@ -114,6 +113,8 @@ import {
   restoreAccountDrafts,
   validAccountDraftReturn,
 } from './workspace-drafts'
+
+const emit = defineEmits<{ newComposer: [] }>()
 
 useAgentPortraits()
 const router = useRouter()
@@ -139,6 +140,13 @@ provide(workspaceActionsKey, {
   returnToPhoneFil,
 })
 
+function closeNewComposerDialogs() {
+  emit('newComposer')
+  shortcutsOpen.value = false
+  connectionOpen.value = false
+  filSnoozing.value = null
+}
+
 function connectionReturnFocus() {
   if (connectionOpener?.getClientRects().length)
     return connectionOpener
@@ -151,22 +159,51 @@ function trackConversationPointer(event: PointerEvent) {
   pointerOutsideConversation.value = !(event.target instanceof Element && event.target.closest('main, [data-fil-key]'))
 }
 
-async function newConversation(text: string, keyboard: boolean) {
-  if (route.path.startsWith('/chats') && conversationView.value?.newConversation)
+async function newConversation(text: string, keyboard: boolean, query?: LocationQueryRaw) {
+  if (!query && route.path.startsWith('/chats') && conversationView.value?.newConversation) {
+    closeNewComposerDialogs()
     return conversationView.value.newConversation(text)
+  }
 
-  if (await startConversationFromCentralAccount(text, keyboard))
+  if (await startConversationFromCentralAccount(text, keyboard, query))
     return
 
-  const failure = await router.push('/chats')
-  if (!failure && text) {
+  if (!conversationView.value?.focusNewComposer) {
+    // The destination may be replayed after a discard confirmation or opened on another origin.
+    const failure = await router.push({ path: '/chats', query, hash: newComposerHash })
+    if (!failure && text) {
+      await nextTick()
+      if (route.path === '/chats')
+        conversationView.value?.setDraft(text)
+    }
+
+    return failure
+  }
+
+  const failure = await router.push({ path: '/chats', query })
+  const duplicate = isNavigationFailure(failure, NavigationFailureType.duplicated)
+  if (!failure || duplicate) {
+    closeNewComposerDialogs()
     await nextTick()
-    if (route.path === '/chats')
+    if (text && route.path === '/chats')
       conversationView.value?.setDraft(text)
+    await conversationView.value?.focusNewComposer?.(duplicate && !!(query?.agent || query?.project))
   }
 
   return failure
 }
+
+const routerReady = ref(false)
+watch([routerReady, () => route.hash, conversationView], async ([ready, hash, view]) => {
+  if (!ready || hash !== newComposerHash || route.params.id || !view?.focusNewComposer)
+    return
+
+  const destination = { path: route.path, query: route.query }
+  closeNewComposerDialogs()
+  const failure = await router.replace(destination)
+  if (!failure && route.fullPath === router.resolve(destination).fullPath)
+    await view.focusNewComposer()
+}, { flush: 'post' })
 
 // One sidebar holds the whole navigation: the installation, new work, search, Rules, the run journal
 // and the Fil, with the account at its foot. The Settings mode replaces it with what equips the
@@ -208,6 +245,8 @@ void router.isReady().then(async () => {
       await restoreWorkspaceFocus()
     }
   }
+
+  routerReady.value = true
 })
 const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
 const backToWorkspaceUrl = computed(() => installation?.current.value?.returnTo)
@@ -334,9 +373,9 @@ async function navigateWorkspace(to: string, keyboard: boolean, opener?: HTMLEle
     focusDestination(route.path)
 }
 
-async function openNewConversation(text: string, keyboard: boolean, opener: HTMLElement | null) {
+async function openNewConversation(text: string, keyboard: boolean, opener: HTMLElement | null, query?: LocationQueryRaw) {
   try {
-    if (await handOffNavigation(() => newConversation(text, keyboard), keyboard, opener) && keyboard && route.path === '/chats')
+    if (await handOffNavigation(() => newConversation(text, keyboard, query), keyboard, opener) && keyboard && route.path === '/chats')
       focusDestination(route.path)
   }
   catch (error) {
@@ -381,9 +420,9 @@ function followSettings(event: MouseEvent, navigate: (event: MouseEvent) => Prom
   return followWorkspacePage(event, navigate, '/settings')
 }
 
-function followNewConversation(event: MouseEvent) {
+function followNewConversation(event: MouseEvent, query?: LocationQueryRaw) {
   activateNewConversation(event, navigationDisabled.value, (keyboard, opener) => {
-    void openNewConversation('', keyboard, opener)
+    void openNewConversation('', keyboard, opener, query)
   })
 }
 
@@ -860,13 +899,10 @@ function key(event: KeyboardEvent) {
     return
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
-    const palette = document.querySelector<HTMLDialogElement>('dialog.command-palette[open]')
-    if (paletteShortcutAllowed(document, palette)) {
-      if (paletteOpen.value)
-        closePalette()
-      else
-        paletteOpen.value = true
-    }
+    if (paletteOpen.value)
+      closePalette()
+    else
+      paletteOpen.value = true
 
     return
   }
@@ -1326,6 +1362,7 @@ function submitSnooze() {
     @shortcuts="openShortcuts"
     @navigate="navigateWorkspace"
     @create="openNewConversation"
+    @create-for-agent="(agent, keyboard, opener) => openNewConversation('', keyboard, opener, { agent })"
     @trash="openTrash"
   />
   <ShortcutSheet v-if="shortcutsOpen" @close="shortcutsOpen = false" />

@@ -1,6 +1,9 @@
 import type { InjectionKey, Ref } from 'vue'
+import type { LocationQueryRaw } from 'vue-router'
 import type { FilConversationOrigin } from './navigation-focus'
 import { plainLinkActivation } from './navigation-focus'
+
+export const newComposerHash = '#new-message'
 
 export function activateNewConversation(
   event: MouseEvent,
@@ -24,7 +27,7 @@ export const workspaceActionsKey: InjectionKey<{
   search: () => void
   connectionOpen: Readonly<Ref<boolean>>
   openConnection: (opener: HTMLButtonElement | undefined) => void
-  followNewConversation: (event: MouseEvent) => void
+  followNewConversation: (event: MouseEvent, query?: LocationQueryRaw) => void
   openPhoneFilConversation: (to: string, origin: FilConversationOrigin, keyboard: boolean) => Promise<void>
   returnToPhoneFil: (event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>) => Promise<void>
 }> = Symbol('workspace actions')
