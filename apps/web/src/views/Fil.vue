@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import Icon from '../components/Icon.vue'
+import NewConversationLink from '../components/NewConversationLink.vue'
 import { Plus } from '../icons'
 import { modifier } from '../shortcuts'
 </script>
@@ -13,9 +14,9 @@ import { modifier } from '../shortcuts'
       <p class="max-w-sm text-sm text-muted">
         Open anything from the Fil, or start a new conversation.
       </p>
-      <RouterLink to="/chats" class="press flex h-11 items-center gap-2 rounded-full bg-accent px-5 text-sm font-semibold text-surface">
+      <NewConversationLink class="press flex h-11 items-center gap-2 rounded-full bg-accent px-5 text-sm font-semibold text-surface">
         <Icon :name="Plus" :size="18" />New conversation <kbd class="keycap ml-1 border-surface/30! bg-transparent! text-surface!">C</kbd>
-      </RouterLink>
+      </NewConversationLink>
       <p class="flex items-center gap-2 text-xs text-subtle">
         <kbd class="keycap">{{ modifier }}</kbd><kbd class="keycap">K</kbd> search · <kbd class="keycap">?</kbd> shortcuts
       </p>

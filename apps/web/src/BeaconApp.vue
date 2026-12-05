@@ -855,7 +855,7 @@ onMounted(async () => {
     <p v-if="navigationPending" role="status" class="px-6 py-4 text-muted">
       Opening installation…
     </p>
-    <App v-if="!navigationPending && ((!installation.updateRequired && !state.protocolError) || router.currentRoute.value.path.startsWith('/settings'))">
+    <App v-if="!navigationPending && ((!installation.updateRequired && !state.protocolError) || router.currentRoute.value.path.startsWith('/settings'))" @new-composer="showIdentityConfirmation = false">
       <template #settings-account>
         <UiButton v-if="installationSubdomains && centralAccount" size="small" @click="openInstallation(installation)">
           Back to installation

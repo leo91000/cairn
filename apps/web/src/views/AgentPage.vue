@@ -90,6 +90,7 @@ import AgentSelection from '../components/AgentSelection.vue'
 import AssistantPicker from '../components/AssistantPicker.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import NewConversationLink from '../components/NewConversationLink.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiSwitch from '../components/UiSwitch.vue'
@@ -1090,9 +1091,9 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
         <RouterLink :to="{ path: '/rules', query: { agent: id } }" :class="linkButton" aria-label="Rules for this agent">
           Rules
         </RouterLink>
-        <RouterLink :to="{ path: '/chats', query: { agent: id } }" :class="linkButton" aria-label="Chat with this agent">
+        <NewConversationLink :query="{ agent: id }" :class="linkButton" aria-label="Chat with this agent">
           <Icon :name="MessageCircle" :size="15" /><span class="phone:hidden">Chat</span>
-        </RouterLink>
+        </NewConversationLink>
         <UiButton
           v-if="!isMain"
           size="small"
