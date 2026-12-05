@@ -311,17 +311,14 @@ impl Db<'_> {
                     (SELECT data FROM kv WHERE key=?1)",
             )?
             .query_row([NATIVE_START_RESERVE], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let defaults = cairn_contracts::ConversationRetention::default();
         Ok(cairn_contracts::ConversationRetention {
-            inactivity_days: days.unwrap_or_else(|| {
-                cairn_contracts::ConversationRetention::default().inactivity_days
-            }),
-            native_start_reserve: Some(
-                starts
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()?
-                    .unwrap_or_default(),
-            ),
+            inactivity_days: days.unwrap_or(defaults.inactivity_days),
+            native_start_reserve: starts
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .or(defaults.native_start_reserve),
         })
     }
 
@@ -339,12 +336,7 @@ impl Db<'_> {
             ));
         }
         self.0.prepare_cached("INSERT INTO conversation_retention VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET inactivity_days=excluded.inactivity_days")?.execute([policy.inactivity_days])?;
-        if starts == 0 {
-            self.delete(NATIVE_START_RESERVE)?;
-        } else {
-            self.set_as(NATIVE_START_RESERVE, &starts, None)?;
-        }
-        Ok(())
+        self.set_as(NATIVE_START_RESERVE, &starts, None)
     }
 
     pub fn conversation(&self, id: &str) -> Result<Option<Conversation>> {

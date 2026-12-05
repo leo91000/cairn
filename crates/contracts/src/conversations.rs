@@ -1122,7 +1122,7 @@ impl Default for ConversationRetention {
     fn default() -> Self {
         Self {
             inactivity_days: 7,
-            native_start_reserve: Some(0),
+            native_start_reserve: Some(2),
         }
     }
 }
