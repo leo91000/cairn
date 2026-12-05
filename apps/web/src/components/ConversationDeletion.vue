@@ -21,9 +21,10 @@ async function remove() {
   error.value = ''
   const { id, slug } = props.chat
   const installationId = state.installationId
+  const installationSlug = state.installationSlug
   try {
     await deleteChat(api, { chatId: id, confirm: true })
-    forgetConversationDrafts(installationId, id, slug)
+    forgetConversationDrafts(installationId, id, slug, installationSlug)
     // Its saved copy goes at once, as on Android; other devices drop it from list changes.
     const scope = await cacheScope(cacheSession()).catch(() => undefined)
     for (const key of new Set([slug || id, id])) {

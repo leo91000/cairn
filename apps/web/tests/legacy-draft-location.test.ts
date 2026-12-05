@@ -367,3 +367,38 @@ it('invalidates pending legacy sign-in handoffs when their conversation is perma
   restoreLegacyDraft('account-id')
   expect(takeLegacyDraft(remotePath)).toBeUndefined()
 })
+
+it('does not query or erase another installation’s legacy handoff in a path-based deployment', async () => {
+  const { forgetConversationDrafts, reconcileMissingConversationDrafts } = await import('../src/workspace-drafts')
+  const betaPath = '/installations/beta/chats/shared-chat'
+  const betaSource = new URL(`https://cairn.test${betaPath}?draft=Beta+unsent+draft`)
+  const betaTarget = new URL(betaPath, betaSource)
+  const history = {
+    state: null as Record<string, unknown> | null,
+    replaceState: vi.fn((state) => {
+      history.state = state
+    }),
+  }
+
+  // Session storage is full so beta's sign-in handoff lives in shared localStorage.
+  vi.stubGlobal('sessionStorage', storage(true))
+  vi.stubGlobal('localStorage', storage())
+  vi.stubGlobal('window', { location: betaSource, history })
+  captureLegacyDraft()
+  forwardLegacyDraft(betaTarget)
+
+  // Another tab opens installation alpha in the same origin and reconciles / deletes a same-named chat.
+  vi.stubGlobal('window', { location: new URL('https://cairn.test/installations/alpha/chats'), history: { state: null, replaceState: vi.fn() } })
+  const alphaScope = { accountId: 'account-id', installationId: 'alpha-id', installationSlug: 'alpha' }
+  const confirmed = vi.fn(async () => true)
+  await reconcileMissingConversationDrafts(alphaScope, [], confirmed, new AbortController().signal)
+  expect(confirmed).not.toHaveBeenCalled()
+
+  forgetConversationDrafts('alpha-id', 'shared-chat', undefined, 'alpha')
+
+  // Beta's tab completes sign-in and recovers its draft intact.
+  vi.stubGlobal('window', { location: betaTarget, history })
+  captureLegacyDraft()
+  restoreLegacyDraft('account-id', 'beta-id', 'beta')
+  expect(takeLegacyDraft(betaPath, 'beta-id', 'beta')).toBe('Beta unsent draft')
+})

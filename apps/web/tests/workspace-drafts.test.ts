@@ -898,3 +898,123 @@ it('retires superseded working-batch copies across history forks after Send with
   restoreAccountDrafts(undefined, otherTabWorkingId, scope)
   expect(readWorkspaceDraft(chat)).toEqual({ text: 'Independent second-tab draft', plan: 'false' })
 })
+
+it('preserves an original tab’s later in-place edit when a duplicated tab edits and sends under session quota', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  // Original tab writes its initial draft into an owned working batch.
+  saveWorkspaceDraft(chat, 'Initial shared draft', 'false', { scope })
+  const originalWorkingId = activeWorkingDraftId()!
+  expect(originalWorkingId).toBeTruthy()
+
+  const workingBatchKey = `cairn-working-drafts:account:member:-:installation:${originalWorkingId}`
+  // Simulate duplicating the tab before the original tab edits further:
+  // capture the inherited snapshot that the duplicate saw at attach time.
+  const duplicateSeen = localStorage.getItem(workingBatchKey)!
+  expect(duplicateSeen).toBeTruthy()
+
+  // Duplicate tab attaches while B1 still holds the initial draft.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  // Now original tab edits B1 in place (stamping a new revision).
+  const batchAfterDuplicateAttach = JSON.parse(duplicateSeen)
+  const originalUpdated = {
+    ...batchAfterDuplicateAttach,
+    entries: batchAfterDuplicateAttach.entries.map(([key, draft]: [string, Record<string, unknown>]) =>
+      key === chat
+        ? [key, {
+            ...draft,
+            text: 'Original tab unsent edit',
+            updatedAt: (Number(draft.updatedAt) || 0) + 10,
+            rev: crypto.randomUUID(),
+          }]
+        : [key, draft]),
+  }
+  localStorage.setItem(workingBatchKey, JSON.stringify(originalUpdated))
+
+  // Duplicate tab now edits (forking B2) and sends.
+  saveWorkspaceDraft(chat, 'Duplicate tab sent edit', 'false', { scope })
+  const duplicateWorkingId = activeWorkingDraftId()!
+  expect(duplicateWorkingId).not.toBe(originalWorkingId)
+  const accept = prepareWorkspaceDraftSend(scope, chat, { text: 'Duplicate tab sent edit', plan: false })
+  accept()
+
+  // Reloading the original tab must still recover its unsent edit from B1.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: 'Original tab unsent edit', plan: 'false' })
+})
+
+it('preserves the last durably saved session draft when a larger edit fails both session and local quota', () => {
+  const sessionData = new Map<string, string>()
+  const sessionLimit = 220
+  const sessionUsed = () => [...sessionData.entries()].reduce((sum, [key, value]) => sum + key.length + value.length, 0)
+  vi.stubGlobal('sessionStorage', {
+    get length() { return sessionData.size },
+    getItem: (key: string) => sessionData.get(key) ?? null,
+    key: (index: number) => [...sessionData.keys()][index] ?? null,
+    removeItem: (key: string) => sessionData.delete(key),
+    setItem(key: string, value: string) {
+      const next = sessionUsed() - (sessionData.has(key) ? key.length + sessionData.get(key)!.length : 0) + key.length + value.length
+      if (next > sessionLimit)
+        throw new DOMException('Session storage full', 'QuotaExceededError')
+      sessionData.set(key, value)
+    },
+  })
+  vi.stubGlobal('localStorage', storage(true))
+
+  saveWorkspaceDraft(chat, 'Short saved draft', 'true', { scope })
+  expect(sessionStorage.getItem(chat)).toBe('Short saved draft')
+
+  // Enlarging the draft beyond both sessionStorage and localStorage must keep the
+  // unsaved edit in memory without erasing the last durably saved session draft.
+  saveWorkspaceDraft(chat, 'x'.repeat(300), 'true', { scope })
+  expect(readWorkspaceDraft(chat)).toEqual({ text: 'x'.repeat(300), plan: 'true' })
+  expect(sessionStorage.getItem(chat)).toBe('Short saved draft')
+
+  // After a reload (clearing in-memory pendingDrafts), the last saved draft survives.
+  clearPendingWorkspaceDrafts()
+  expect(readWorkspaceDraft(chat)).toEqual({ text: 'Short saved draft', plan: 'true' })
+})
+
+it('never persists plugin OAuth callback secrets to localStorage and clears OAuth returns on sign-out and expiry', async () => {
+  const {
+    pruneBeaconOAuthReturns,
+    saveBeaconOAuthReturn,
+    takeBeaconOAuthReturn,
+  } = await import('../src/beacon-oauth-return')
+
+  vi.stubGlobal('sessionStorage', storage(true))
+  const local = storage()
+  vi.stubGlobal('localStorage', local)
+
+  const pluginId = crypto.randomUUID()
+  expect(saveBeaconOAuthReturn(pluginId, '/plugins/oauth/callback?state=s&code=secret-code')).toBe(false)
+  expect(local.length).toBe(0)
+
+  const workspaceReturnId = crypto.randomUUID()
+  expect(saveBeaconOAuthReturn(workspaceReturnId, '/installations/alpha/chats')).toBe(true)
+  expect(local.getItem(`cairn-installation-return:${workspaceReturnId}`)).not.toBeNull()
+
+  const expiredId = crypto.randomUUID()
+  local.setItem(`cairn-installation-return:${expiredId}`, JSON.stringify({ destination: '/claim', expiresAt: Date.now() - 1 }))
+  pruneBeaconOAuthReturns()
+  expect(local.getItem(`cairn-installation-return:${expiredId}`)).toBeNull()
+  expect(local.getItem(`cairn-installation-return:${workspaceReturnId}`)).not.toBeNull()
+
+  // Signing out clears remaining persisted OAuth return records.
+  finishAccountSignOut(scope.accountId)
+  expect(local.getItem(`cairn-installation-return:${workspaceReturnId}`)).toBeNull()
+  expect(takeBeaconOAuthReturn(workspaceReturnId)).toBeUndefined()
+
+  // Unauthenticated session revocation clears them too, while a signed-out page load only prunes expired ones.
+  const activeId = crypto.randomUUID()
+  const staleId = crypto.randomUUID()
+  expect(saveBeaconOAuthReturn(activeId, '/installations/alpha/chats')).toBe(true)
+  local.setItem(`cairn-installation-return:${staleId}`, JSON.stringify({ destination: '/claim', expiresAt: Date.now() - 1 }))
+  endUnauthenticatedBeaconSession({ preserveLegacyArrival: true })
+  expect(local.getItem(`cairn-installation-return:${staleId}`)).toBeNull()
+  expect(local.getItem(`cairn-installation-return:${activeId}`)).not.toBeNull()
+
+  endUnauthenticatedBeaconSession()
+  expect(local.getItem(`cairn-installation-return:${activeId}`)).toBeNull()
+})

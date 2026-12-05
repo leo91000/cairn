@@ -131,7 +131,7 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
       if (!importWorkspaceDrafts(scope, drafts))
         throw new Error('Unable to persist transferred drafts')
       if (validLegacyDraft(batch.legacyDraft))
-        acceptLegacyDraft(batch.legacyDraft)
+        acceptLegacyDraft(batch.legacyDraft, batch.id)
       if (window.location.pathname === '/chats' && validConversationText(batch.conversationText))
         transferredConversation = { installationId, accountId, text: batch.conversationText }
     }

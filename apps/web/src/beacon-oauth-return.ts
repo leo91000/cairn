@@ -21,16 +21,43 @@ function pruneOAuthReturns(storage: Storage) {
   }
 }
 
-export function saveBeaconOAuthReturn(id: string, destination: string) {
-  const saved = JSON.stringify({ destination, expiresAt: Date.now() + returnLifetime })
+export function pruneBeaconOAuthReturns() {
   for (const storage of ['sessionStorage', 'localStorage'] as const) {
     try {
       pruneOAuthReturns(globalThis[storage])
-      globalThis[storage].setItem(returnPrefix + id, saved)
-      return
     }
     catch {}
   }
+}
+
+export function clearBeaconOAuthReturns() {
+  for (const storageName of ['sessionStorage', 'localStorage'] as const) {
+    try {
+      const storage = globalThis[storageName]
+      for (let index = storage.length - 1; index >= 0; index--) {
+        const key = storage.key(index)
+        if (key?.startsWith(returnPrefix))
+          storage.removeItem(key)
+      }
+    }
+    catch {}
+  }
+}
+
+export function saveBeaconOAuthReturn(id: string, destination: string, { tabOnly = false } = {}) {
+  const saved = JSON.stringify({ destination, expiresAt: Date.now() + returnLifetime })
+  const sensitive = tabOnly || /^\/plugins\/oauth\/callback(?:\?|$)/.test(destination)
+  const storages = sensitive ? (['sessionStorage'] as const) : (['sessionStorage', 'localStorage'] as const)
+  for (const storage of storages) {
+    try {
+      pruneOAuthReturns(globalThis[storage])
+      globalThis[storage].setItem(returnPrefix + id, saved)
+      return true
+    }
+    catch {}
+  }
+
+  return false
 }
 
 export function takeBeaconOAuthReturn(id: string | null) {

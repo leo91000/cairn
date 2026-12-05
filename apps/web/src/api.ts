@@ -18,6 +18,7 @@ import {
   installationHost,
   installationSubdomains,
 } from './beacon-location'
+import { clearBeaconOAuthReturns, pruneBeaconOAuthReturns } from './beacon-oauth-return'
 import { clientPerformance } from './client-performance'
 import { ProtocolMismatch } from './direct-channel'
 import {
@@ -46,6 +47,7 @@ export const state = reactive({
   redirecting: false,
   csrf: '',
   installationId: '',
+  installationSlug: '',
   installationOnline: undefined as boolean | undefined,
   installationUpdateRequired: false,
   accountId: '',
@@ -707,6 +709,7 @@ export function finishAccountSignOut(accountId = state.accountId) {
   rotateDraftGeneration(accountId, installationSubdomains ? beaconOrigin : undefined)
   forgetAccountDrafts(accountId)
   forgetLegacyAccountDrafts(accountId)
+  clearBeaconOAuthReturns()
   clearTabWorkingDrafts()
   state.authenticated = false
   state.csrf = ''
@@ -715,6 +718,10 @@ export function finishAccountSignOut(accountId = state.accountId) {
 export function endUnauthenticatedBeaconSession({ preserveLegacyArrival = false } = {}) {
   const generationChanges = forgetUnauthenticatedWorkspaceDrafts(state.accountId, installationSubdomains ? beaconOrigin : undefined)
   forgetLegacyAccountDrafts(undefined, { preserveIncoming: preserveLegacyArrival, generationChanges })
+  if (preserveLegacyArrival)
+    pruneBeaconOAuthReturns()
+  else
+    clearBeaconOAuthReturns()
   clearTabWorkingDrafts()
   state.authenticated = false
   state.csrf = ''

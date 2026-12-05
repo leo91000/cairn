@@ -174,8 +174,8 @@ export function legacyDraftSignInReturnPath(destination: URL) {
   return `${destination.pathname}${destination.search}${destination.hash}`
 }
 
-export function acceptLegacyDraft(draft: LegacyDraft) {
-  if (!incomingDraft && draft.path === window.location.pathname && !isDeletedConversationPath(draft.path))
+export function acceptLegacyDraft(draft: LegacyDraft, installationId?: string, installationSlug?: string) {
+  if (!incomingDraft && draft.path === window.location.pathname && !isDeletedConversationPath(draft.path, installationId, installationSlug))
     incomingDraft = draft
 }
 
@@ -192,7 +192,7 @@ function consumePendingHandoff() {
   return id
 }
 
-export function restoreLegacyDraft(accountId: string) {
+export function restoreLegacyDraft(accountId: string, installationId?: string, installationSlug?: string) {
   const id = consumePendingHandoff()
 
   const key = id ? handoffPrefix + id : canonicalHandoffKey
@@ -208,8 +208,8 @@ export function restoreLegacyDraft(accountId: string) {
       const signedOutAt = Number(captureWorkspaceDraftScope(accountId, '').generation) || 0
       if (saved?.expiresAt > Date.now() && afterSignOut(saved, accountId, signedOutAt)
         && (!saved.accountId || saved.accountId === accountId) && validLegacyDraft(saved)
-        && !isDeletedConversationPath(saved.path)) {
-        acceptLegacyDraft(saved)
+        && !isDeletedConversationPath(saved.path, installationId, installationSlug)) {
+        acceptLegacyDraft(saved, installationId, installationSlug)
       }
 
       return
@@ -286,10 +286,10 @@ export function forgetLegacyAccountDrafts(
   }
 }
 
-export function takeLegacyDraft(path: string) {
+export function takeLegacyDraft(path: string, installationId?: string, installationSlug?: string) {
   const draft = incomingDraft
   incomingDraft = undefined
-  if (!draft || draft.path !== path || isDeletedConversationPath(draft.path))
+  if (!draft || draft.path !== path || isDeletedConversationPath(draft.path, installationId, installationSlug))
     return undefined
   return draft.text
 }

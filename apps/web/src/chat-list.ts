@@ -129,7 +129,7 @@ async function checkConversationDrafts(chats: ChatView[]) {
       check.confirmations.delete(slug)
   }
 
-  const scope = captureWorkspaceDraftScope(state.accountId, state.installationId)
+  const scope = captureWorkspaceDraftScope(state.accountId, state.installationId, state.installationSlug)
   const current = () => draftCheck === check && !signal.aborted && state.authenticated && !state.signingOut && state.accountId === scope.accountId && cacheSession() === session
   const seen = new Set<string>()
   check.running = true

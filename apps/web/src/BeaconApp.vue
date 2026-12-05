@@ -41,7 +41,12 @@ import {
   tabWorkingDraftId,
   workspaceReturn,
 } from './beacon-location'
-import { beaconOAuthReturnParam, saveBeaconOAuthReturn, takeBeaconOAuthReturn } from './beacon-oauth-return'
+import {
+  beaconOAuthReturnParam,
+  pruneBeaconOAuthReturns,
+  saveBeaconOAuthReturn,
+  takeBeaconOAuthReturn,
+} from './beacon-oauth-return'
 import {
   beaconAccountRequest,
   beaconInstallationRequest,
@@ -198,6 +203,7 @@ watch(session, (value) => {
     ? value.installations.find(item => item.id === requested || item.slug === requested) || null
     : null
   state.installationId = installation.value?.id || ''
+  state.installationSlug = installation.value?.slug || ''
   state.authenticated = value?.authenticated || false
   state.ready = ready.value
   if (!value?.authenticated || (previousAccount && state.accountId !== previousAccount) || (previousInstallation && state.installationId !== previousInstallation)) {
@@ -225,7 +231,7 @@ watch(session, (value) => {
     rememberDraftAccount(state.accountId)
 
   if (installation.value)
-    restoreLegacyDraft(state.accountId)
+    restoreLegacyDraft(state.accountId, installation.value.id, installation.value.slug)
 
   if (installationHost && accountPage) {
     const keyboard = accountUrlParams.get(accountKeyboardFocusParam) === '1'
@@ -620,18 +626,33 @@ async function addInstallation(event: MouseEvent) {
 async function oauth(provider: 'google' | 'github') {
   busy.value = true
   error.value = ''
+  let savedReturnId: string | undefined
   try {
     const wantsReturn = installationRoute || claimPage || authorizePage || pluginCallbackPage || (centralAccount && accountReturn)
     const returnId = wantsReturn ? crypto.randomUUID() : undefined
+    if (returnId && pluginCallbackPage) {
+      // Plugin OAuth callbacks carry provider codes and state: keep them in
+      // tab-scoped sessionStorage and never fall back to persistent localStorage.
+      if (!saveBeaconOAuthReturn(returnId, pluginCallbackLocation, { tabOnly: true })) {
+        error.value = 'Unable to preserve this sign-in return in browser session storage. Sign in with an email code or passkey on this page, or free session storage and try again.'
+        busy.value = false
+        return
+      }
+
+      savedReturnId = returnId
+    }
+
     const start = await accountRequest(`oauth/${provider}/start`, { returnId })
-    if (returnId) {
-      const destination = pluginCallbackPage ? pluginCallbackLocation : claimPage ? '/claim' : `${window.location.pathname}${window.location.search}${window.location.hash}`
+    if (returnId && !savedReturnId) {
+      const destination = claimPage ? '/claim' : `${window.location.pathname}${window.location.search}${window.location.hash}`
       saveBeaconOAuthReturn(returnId, legacyDraftSignInReturnPath(new URL(destination, window.location.origin)))
     }
 
     window.location.assign(start.url)
   }
   catch (cause) {
+    if (savedReturnId)
+      takeBeaconOAuthReturn(savedReturnId)
     error.value = cause instanceof Error ? cause.message : 'Unable to reach this sign-in provider.'
     busy.value = false
   }
@@ -854,6 +875,7 @@ onMounted(async () => {
     return
 
   const url = new URL(window.location.href)
+  pruneBeaconOAuthReturns()
   // OAuth callbacks return to the beacon root. Restore this tab's explicit
   // account or installation page before the session chooses an installation.
   try {

@@ -695,7 +695,7 @@ const projects = computed(() => [{
   value: '',
   label: 'All authorized projects',
 }, ...state.projects.filter(project => selectedAgent.value?.access.projects === null || selectedAgent.value?.access.projects.includes(project.id)).map(project => ({ value: project.id, label: project.name }))])
-const draftScope = captureWorkspaceDraftScope(state.accountId, state.installationId)
+const draftScope = captureWorkspaceDraftScope(state.accountId, state.installationId, state.installationSlug)
 let createdChat: Chat | undefined
 let draftKey = ''
 let restoringDraft = false
@@ -734,7 +734,7 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
     const conversationText = window.location.pathname === '/chats'
       ? takeTransferredConversationText(draftScope.accountId, draftScope.installationId)
       : undefined
-    const incomingText = takeLegacyDraft(window.location.pathname)
+    const incomingText = takeLegacyDraft(window.location.pathname, state.installationId, state.installationSlug)
     draft.value = conversationText ?? saved.text ?? incomingText ?? ''
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
