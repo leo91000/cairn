@@ -127,20 +127,53 @@ pub(super) fn claim_steering(
     Ok(Some(newly_claimed))
 }
 
+fn cancel_uncertain_message(db: &Db<'_>, chat_id: &str, message: &mut Message) -> Result<()> {
+    message.status = MessageStatus::Cancelled;
+    db.save_message(message)?;
+    if let Some(question_id) = message.question_id.as_deref()
+        && let Some(mut question) = find_question(db, chat_id, question_id)?
+        && question.status == QuestionStatus::Answering
+        && question.message_id.as_deref() == Some(message.id.as_str())
+    {
+        question.status = QuestionStatus::Cancelled;
+        question.blocking = false;
+        save_question(db, &question)?;
+    }
+    Ok(())
+}
+
 /// Requeues messages left sending by an interrupted turn and returns the next one.
 pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
-    let paused = conversation(db, chat_id)?.paused;
+    let chat = conversation(db, chat_id)?;
+    let guarded_success = if let Some(run_id) = &chat.run_id {
+        db.run_state(run_id)?
+            .is_some_and(|run| run.status == RunStatus::Succeeded)
+            && RunCheckpoint::native_replay_refused_in(db, run_id)?
+    } else {
+        false
+    };
     let mut messages = db.conversation_messages(chat_id)?;
     for message in &mut messages {
         if message.status == MessageStatus::Sending {
-            message.status = MessageStatus::Queued;
-            db.save_message(message)?;
+            if guarded_success {
+                cancel_uncertain_message(db, chat_id, message)?;
+            } else {
+                message.status = MessageStatus::Queued;
+                db.save_message(message)?;
+            }
+        }
+    }
+    if guarded_success && chat.wakeup.is_some() {
+        let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
+        if super::continuation::holds_queue(db, &chat, run.as_ref())? {
+            return Ok(None);
         }
     }
     messages
         .into_iter()
         .find(|message| {
-            message.status == MessageStatus::Queued && (!paused || message.question_id.is_some())
+            message.status == MessageStatus::Queued
+                && (!chat.paused || message.question_id.is_some())
         })
         .map(serde_json::to_value)
         .transpose()
@@ -357,17 +390,7 @@ pub(crate) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
         pause_in(db, chat_id, true)?;
     }
     for mut message in unsent.cancelled {
-        message.status = MessageStatus::Cancelled;
-        db.save_message(&message)?;
-        if let Some(question_id) = message.question_id.as_deref()
-            && let Some(mut question) = find_question(db, chat_id, question_id)?
-            && question.status == QuestionStatus::Answering
-            && question.message_id.as_deref() == Some(message.id.as_str())
-        {
-            question.status = QuestionStatus::Cancelled;
-            question.blocking = false;
-            save_question(db, &question)?;
-        }
+        cancel_uncertain_message(db, chat_id, &mut message)?;
     }
     for (mut message, author) in unsent.returning {
         // This turn cannot be replayed once its message went back to its author.
@@ -590,6 +613,15 @@ pub(super) fn continue_run(
             crate::run_output::INTERACTIVE,
             execution.text
         );
+    }
+    // A due wake can adopt this run without passing through next_queued.
+    // Close its possibly published steering before replacing its checkpoint.
+    if run["status"] == RunStatus::Succeeded && checkpoint.native_replay_refused() {
+        for mut message in db.conversation_messages(&chat.id)? {
+            if message.status == MessageStatus::Sending {
+                cancel_uncertain_message(db, &chat.id, &mut message)?;
+            }
+        }
     }
     checkpoint.completed = Some(false);
     checkpoint.output_interrupted = None;

@@ -1229,6 +1229,68 @@ async fn stopped_native_wake_keeps_the_steering_omitted_from_its_inbox() {
 }
 
 #[tokio::test]
+async fn successful_native_wake_keeps_ambiguous_steering_out_of_the_next_turn() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(
+                &json!({
+                    "id": "run", "taskId": "chat", "status": "succeeded", "trigger": "chat",
+                    "sessionId": "saved-session",
+                    "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
+                    "snapshot": {"agent": {"provider": "claude"}},
+                }),
+                None,
+            )?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run",
+                "wakeup": {
+                    "id": "timer", "messageId": "wake", "reason": "Wait", "seconds": 1,
+                    "createdAt": 3, "wakeAt": 4,
+                },
+            }))?;
+            db.put_message(&json!({
+                "id": "steering", "chatId": "chat", "text": "Report status",
+                "status": "sending", "mode": "steer", "createdAt": 2,
+            }))?;
+            db.put_message(&json!({
+                "id": "followup", "chatId": "chat", "text": "Next task",
+                "status": "queued", "mode": "queue", "createdAt": 3,
+            }))?;
+            RunCheckpoint::from_value(json!({
+                "runnerId": "attempt", "launched": true, "launchedTurn": "wake", "completed": true,
+                "prepared": {"backend": "native", "isolated": true},
+                "nativeRecoveryTurn": "provider-turn", "nativeSteeringReady": true,
+                "nativeResumeQuotaRequired": true,
+                "nativeResume": {"state": "dispatched", "deadline": now() + 60_000},
+            }))?
+            .store_in(db, "run")?;
+            assert!(
+                next_queued(db, "chat")?.is_none(),
+                "The timer retains priority over a follow-up"
+            );
+            assert_eq!(
+                find_message(db, "chat", "steering")?.unwrap().status,
+                MessageStatus::Cancelled
+            );
+            assert_eq!(
+                find_message(db, "chat", "followup")?.unwrap().status,
+                MessageStatus::Queued
+            );
+            assert!(super::continuation::ready(
+                db,
+                &conversation(db, "chat")?,
+                Some(&run),
+                now()
+            )?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adoption() {
     use crate::worker::checkpoint::{HeldEnvironment, NativeResume, RetiredNativeWake};
 
