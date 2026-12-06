@@ -36,21 +36,38 @@ impl Controller {
         job.and_then(|(job, _)| capacity.disk_failure_job(id, job))
     }
 
-    pub(super) async fn verify_resume_quota(&self, id: &str, deadline: u64) -> Result<()> {
+    pub(super) async fn verify_resume_quota(
+        &self,
+        id: &str,
+        boot: &str,
+        cutoff: u64,
+        storage_paused: impl Fn() -> bool,
+    ) -> Result<Option<u64>> {
         use crate::background_jobs::protocol::{
-            resume_paused_by_storage, resume_waiting_for_quota,
+            resume_deadline_elapsed, resume_paused_by_storage, resume_waiting_for_quota,
         };
         let sample = self.resume_quota_sample(id).await;
+        let deadline = self.continuation_deadline(id, boot, cutoff).await;
+        let mut capacity = self.capacity.lock().await;
+        let Some(deadline) = deadline.filter(|until| *until > crate::nodes::boot_ms()) else {
+            capacity.clear_resume_quota(id);
+            return Err(resume_deadline_elapsed());
+        };
+        if self.stop.is_cancelled() || !matches!(self.file(id, "stopped").try_exists(), Ok(false)) {
+            capacity.clear_resume_quota(id);
+            return Err(Error::conflict("The execution environment is stopping."));
+        }
+        if storage_paused() {
+            capacity.clear_resume_quota(id);
+            return Err(resume_paused_by_storage());
+        }
         // The live supervisor already acts on high byte usage. Kernel quota
         // pressure also covers workloads that have run out of project inodes.
-        self.capacity
-            .lock()
-            .await
-            .record_resume_quota(id, sample, deadline);
+        capacity.record_resume_quota(id, sample, deadline);
         match sample.map(|sample| sample.pressure) {
             Some(Pressure::Available {
                 quota_reached: false,
-            }) => Ok(()),
+            }) => Ok(Some(deadline)),
             Some(Pressure::Available {
                 quota_reached: true,
             }) => Err(resume_waiting_for_quota()),
@@ -952,6 +969,7 @@ impl Controller {
             // Close admission immediately, independently of storage writes.
             control.seal_native_admission().await;
         }
+        self.capacity.lock().await.clear_resume_quota(id);
         // Publish cancellation before waiting for an admission that may itself
         // be waiting for storage. Its waiter observes this durable marker.
         let written = tokio::time::timeout(
@@ -974,10 +992,7 @@ impl Controller {
             let stop = active
                 .get(id)
                 .map(|attempt| attempt.stop.clone().drop_guard());
-            let unregistered = stop.is_none()
-                && ["run", "active", "exit", "log"]
-                    .into_iter()
-                    .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)));
+            let unregistered = stop.is_none() && self.was_never_registered(id);
             (stop, unregistered)
         };
         if !self.stop.is_cancelled() {

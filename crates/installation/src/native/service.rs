@@ -780,6 +780,9 @@ impl Controller {
         let _attempt = self.starting.lock(id).await;
         let mut observation = self.bootstrap.begin(id);
         let active = self.active.lock().await.contains_key(id);
+        if !active {
+            self.require_unstarted(id)?;
+        }
         let mut retirements = self.disk_retirements.subscribe();
         let admission = tokio::select! {
             biased;
@@ -807,7 +810,10 @@ impl Controller {
             Some(&error.message),
             error.code.as_deref(),
         );
-        if !canonical || self.active.lock().await.contains_key(id) {
+        if !canonical
+            || self.active.lock().await.contains_key(id)
+            || self.require_unstarted(id).is_err()
+        {
             return;
         }
         let Ok(plan) = self.plan(id).await else {
@@ -841,15 +847,26 @@ impl Controller {
         .await;
     }
 
+    fn was_never_registered(&self, id: &str) -> bool {
+        ["run", "active", "exit", "log"]
+            .into_iter()
+            .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)))
+    }
+
+    fn require_unstarted(&self, id: &str) -> Result<()> {
+        if self.was_never_registered(id) && !self.file(id, "stopped").try_exists()? {
+            return Ok(());
+        }
+        Err(Error::conflict("Attempt has already stopped."))
+    }
+
     async fn start_observed(&self, id: &str, observation: &mut bootstrap::Scope) -> Result<()> {
         self.allow_exclusive_admission(id).await?;
         if self.active.lock().await.contains_key(id) {
             observation.already_running();
             return Ok(());
         }
-        if self.file(id, "exit").exists() || self.file(id, "stopped").exists() {
-            return Err(Error::conflict("Attempt has already stopped."));
-        }
+        self.require_unstarted(id)?;
         if !self.leased(id).await {
             return Err(Error::conflict(
                 "Native execution lease is missing or expired.",

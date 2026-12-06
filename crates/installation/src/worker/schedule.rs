@@ -1665,6 +1665,27 @@ fn finish_recovery_in(
             db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
         }
+        if checkpoint.native_recovery_capacity_refused() && current.recovery_pending {
+            let mut saved = checkpoint.clone();
+            saved
+                .capacity_retry_at
+                .get_or_insert_with(|| now() + super::execution::CONTROLLER_CAPACITY_RETRY_MS);
+            let reason = format!("{CAPACITY_WAIT_REASON} {}", saved.last_error());
+            saved.store_in(db, id)?;
+            db.change_run(
+                id,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Queued),
+                    recovery_pending: Some(false),
+                    finished_at: Some(None),
+                    error: Some(None),
+                    summary: Some(String::new()),
+                    account_wait_reason: Some(Some(reason)),
+                    ..Default::default()
+                },
+            )?;
+            return Ok(false);
+        }
     }
     if let Some(saved) = checkpoint
         && saved.managed()

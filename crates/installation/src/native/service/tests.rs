@@ -4062,6 +4062,32 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
         controller.start(&attempt).await.unwrap_err().message,
         "Attempt has already stopped."
     );
+
+    // A previous launch may have left the active map during cleanup without
+    // a final exit. Disk retirement must not claim this turn never started.
+    tokio::fs::remove_file(controller.file(&attempt, "stopped"))
+        .await
+        .unwrap();
+    tokio::fs::remove_file(controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE))
+        .await
+        .unwrap();
+    atomic_write(&controller.file(&attempt, "run"), run.as_bytes())
+        .await
+        .unwrap();
+    let _retirement = PendingDiskRetirement::begin(&controller.disk_retirements);
+    assert_eq!(
+        controller.start(&attempt).await.unwrap_err().message,
+        "Attempt has already stopped."
+    );
+    assert!(
+        native_recovery_refusal(
+            &controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE),
+            &attempt,
+            &turn,
+        )
+        .await
+        .is_none()
+    );
 }
 
 #[tokio::test]

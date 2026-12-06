@@ -79,6 +79,109 @@ async fn committed_stop_survives_interrupted_output_settlement() {
 }
 
 #[tokio::test]
+async fn live_fencing_returns_confirmed_no_start_to_bounded_capacity_wait() {
+    use axum::{Router, extract::Request, response::IntoResponse, routing::any};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let fenced = Arc::new(AtomicBool::new(false));
+    let app = Router::new().fallback(any({
+        let fenced = fenced.clone();
+        move |request: Request| {
+            let fenced = fenced.clone();
+            async move {
+                match (request.method().as_str(), request.uri().path()) {
+                    ("DELETE", "/runs/old-attempt") => {
+                        fenced.store(true, Ordering::SeqCst);
+                        axum::http::StatusCode::NO_CONTENT.into_response()
+                    }
+                    ("GET", "/runs/old-attempt/turn/controller-turn/native-recovery-refusal")
+                        if fenced.load(Ordering::SeqCst) =>
+                    {
+                        axum::Json(json!({
+                            "attemptId": "old-attempt", "turnId": "controller-turn",
+                            "message": crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
+                            "capacity": true,
+                        }))
+                        .into_response()
+                    }
+                    _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }
+    }));
+    let (_root, service, server) = fence_service(app).await;
+    let id = crate::config::id();
+    let fixture_id = id.clone();
+    let deadline = now() + 120_000;
+    let saved = service
+        .store
+        .transaction(move |db| {
+            db.add_run_fixture(
+                &json!({
+                    "id": fixture_id, "taskId": fixture_id, "status": "queued", "trigger": "chat",
+                    "sessionId": "previous-session", "recoveryPending": true,
+                    "error": "Provider delivery is uncertain.",
+                }),
+                None,
+            )?;
+            let mut saved = RunCheckpoint::from_value(json!({
+                "runnerId": "old-attempt", "prepared": {"backend": "native", "isolated": true},
+                "remainingMs": null, "launched": true, "launchedTurn": "current-input",
+                "launchedTurnBefore": "previous-input", "nativeRecoveryTurn": "controller-turn",
+                "nativeResume": { "state": "dispatched", "deadline": deadline },
+            }))?;
+            saved.settled = Some(Some(Settled::failure(
+                RunStatus::Failed,
+                "Provider delivery is uncertain.",
+            )));
+            saved.store_in(db, &fixture_id)?;
+            Ok(saved)
+        })
+        .await
+        .unwrap();
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved.clone());
+    assert!(
+        !settle_native_recovery_refusal(&service, &checkpoint, &saved)
+            .await
+            .unwrap()
+    );
+    assert!(fence(&service, &checkpoint).await.unwrap());
+    let saved = checkpoint.snapshot().await;
+    assert!(
+        settle_native_recovery_refusal(&service, &checkpoint, &saved)
+            .await
+            .unwrap()
+    );
+    checkpoint.persist().await.unwrap();
+    release(&service, &checkpoint, None, true).await.unwrap();
+
+    let run = service.store.run_state(&id).await.unwrap();
+    assert_eq!(run.status, RunStatus::Queued);
+    assert!(!run.recovery_pending);
+    assert!(run.error.is_none());
+    assert!(
+        run.account_wait_reason
+            .unwrap()
+            .starts_with(super::super::schedule::CAPACITY_WAIT_REASON)
+    );
+    let saved = RunCheckpoint::load(&service.store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.native_resume,
+        Some(super::super::checkpoint::NativeResume::Preparing { deadline })
+    );
+    assert!(
+        saved
+            .capacity_retry_at
+            .is_some_and(|retry| now() < retry && retry < deadline)
+    );
+    service.shutdown.cancel();
+    server.abort();
+}
+
+#[tokio::test]
 async fn delete_cleanup_evidence_survives_live_checkpoint_persistence() {
     use axum::{Json, Router, routing::any};
     let attempt = crate::config::id();

@@ -1231,10 +1231,7 @@ impl Execution<'_> {
                 .await?;
             return Ok(Attempt::Finished);
         }
-        if stopped_by_controller
-            && saved.native_preparation_refused_at.is_some()
-            && matches!(saved.native_resume, Some(NativeResume::Preparing { .. }))
-        {
+        if stopped_by_controller && saved.native_recovery_capacity_refused() {
             return Err(Error::unavailable(saved.last_error().to_owned()));
         }
         let interrupted = exit.code == Some(crate::runner::CONTROLLER_INTERRUPTED);

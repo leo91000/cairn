@@ -38,11 +38,15 @@ pub(super) struct Allowance {
 
 impl Allowance {
     fn requests_reactive_growth(&self) -> bool {
+        self.requests_reactive_growth_with(|| true)
+    }
+
+    fn requests_reactive_growth_with(&self, resume_allowed: impl FnOnce() -> bool) -> bool {
         !self.process_exited
             && ((self.recovery_requested && self.recovery.may_request())
                 || self
                     .resume_quota_until
-                    .is_some_and(|until| crate::nodes::boot_ms() < until))
+                    .is_some_and(|until| crate::nodes::boot_ms() < until && resume_allowed()))
     }
 
     fn requests_ordinary_growth(&self) -> bool {
@@ -598,7 +602,11 @@ impl Capacity {
         }
     }
 
-    pub fn filter_cached_reactive_requests(report: &mut Value, live: Option<&Self>) {
+    pub fn filter_cached_reactive_requests(
+        report: &mut Value,
+        live: Option<&Self>,
+        resume_allowed: impl Fn(&str, &Allowance) -> bool,
+    ) {
         let Some(reactive) = report["nativeDiskCapacity"]["reactiveGrowthAttempts"].as_array()
         else {
             return;
@@ -609,7 +617,9 @@ impl Capacity {
             .filter_map(Value::as_str)
             .filter(|id| {
                 let attempt = live.and_then(|capacity| capacity.attempts.get(*id));
-                if attempt.is_some_and(Allowance::requests_reactive_growth) {
+                if attempt.is_some_and(|attempt| {
+                    attempt.requests_reactive_growth_with(|| resume_allowed(id, attempt))
+                }) {
                     return true;
                 }
                 if !attempt.is_some_and(Allowance::requests_ordinary_growth) {
@@ -655,6 +665,12 @@ impl Capacity {
         let sample_window = NATIVE_CAPACITY_SAMPLE_PERIOD * 2;
         let fresh_until = crate::nodes::boot_ms().saturating_add(sample_window.as_millis() as u64);
         attempt.resume_quota_until = needs_growth.then(|| deadline.min(fresh_until));
+    }
+
+    pub fn clear_resume_quota(&mut self, id: &str) {
+        if let Some(attempt) = self.attempts.get_mut(id) {
+            attempt.resume_quota_until = None;
+        }
     }
 
     pub fn record_disk_failure(&mut self, id: &str, job: Option<(&str, &Receipt)>) {
@@ -1132,6 +1148,28 @@ mod tests {
         let attempt = &capacity.attempts["attempt"];
         assert!(!attempt.requests_ordinary_growth());
         assert!(attempt.requests_reactive_growth());
+        let mut health = json!({
+            "diskGrowth": {"requests": [
+                {"attemptId": "attempt", "currentMiB": bytes / MIB},
+                {"attemptId": "independent", "currentMiB": bytes / MIB}
+            ]},
+            "nativeDiskCapacity": {"reactiveGrowthAttempts": ["attempt"]}
+        });
+        Capacity::filter_cached_reactive_requests(&mut health, Some(&capacity), |_, _| false);
+        assert_eq!(
+            health["nativeDiskCapacity"]["reactiveGrowthAttempts"],
+            json!([])
+        );
+        assert_eq!(
+            health["diskGrowth"]["requests"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            health["diskGrowth"]["requests"][0]["attemptId"],
+            "independent"
+        );
+        capacity.clear_resume_quota("attempt");
+        assert!(!capacity.attempts["attempt"].requests_reactive_growth());
         capacity.record_resume_quota("attempt", Some(exhausted), 0);
         assert!(!capacity.attempts["attempt"].requests_reactive_growth());
         capacity.record_resume_quota("attempt", Some(exhausted), deadline);
@@ -1189,7 +1227,7 @@ mod tests {
             ]},
             "nativeDiskCapacity": {"reactiveGrowthAttempts": ["attempt"]}
         });
-        Capacity::filter_cached_reactive_requests(&mut report, Some(&capacity));
+        Capacity::filter_cached_reactive_requests(&mut report, Some(&capacity), |_, _| true);
         assert!(
             report["nativeDiskCapacity"]["reactiveGrowthAttempts"]
                 .as_array()

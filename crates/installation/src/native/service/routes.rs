@@ -549,6 +549,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     .await
                     .is_none()
             {
+                controller.capacity.lock().await.clear_resume_quota(id);
                 return Err(resume_deadline_elapsed());
             }
             let gated_resume = resume.is_some();
@@ -604,7 +605,10 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                         job_id: None,
                     })
                     .into_response()),
-                    Operation::ResumeTurn { .. } => Err(resume_paused_by_storage()),
+                    Operation::ResumeTurn { .. } => {
+                        controller.capacity.lock().await.clear_resume_quota(id);
+                        Err(resume_paused_by_storage())
+                    }
                     _ => Err(Error::coded(
                         504,
                         "environment_observation_delayed",
@@ -614,15 +618,11 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             }
             let mut response = if let Some((boot, resume_before)) = resume {
                 control
-                    .resume_with_storage_gate(operation, &storage_paused, async {
-                        let quota = controller.verify_resume_quota(id, resume_before).await;
-                        let deadline = controller
-                            .continuation_deadline(id, &boot, resume_before)
-                            .await
-                            .ok_or_else(resume_deadline_elapsed)?;
-                        quota?;
-                        Ok(Some(deadline))
-                    })
+                    .resume_with_storage_gate(
+                        operation,
+                        &storage_paused,
+                        controller.verify_resume_quota(id, &boot, resume_before, storage_paused),
+                    )
                     .await?
             } else {
                 control.request(operation).await?

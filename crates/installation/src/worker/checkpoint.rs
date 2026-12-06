@@ -686,6 +686,14 @@ impl RunCheckpoint {
         );
         self.start_rejected = Some(true);
         if refusal.capacity {
+            if let Some(paid) = self
+                .pending_paid_admission
+                .as_mut()
+                .filter(|paid| paid.controller && paid.attempt == refusal.attempt_id)
+            {
+                paid.capacity_refused = true;
+                self.controller_recovery_reservation = Some(paid.attempt.clone());
+            }
             self.native_preparation_refused_at = Some(now());
             let message = format!(
                 "{} can accept this execution right now. {}",
@@ -699,6 +707,12 @@ impl RunCheckpoint {
             self.settled = Some(Some(Settled::failure(RunStatus::Failed, &refusal.message)));
         }
         true
+    }
+
+    pub(super) fn native_recovery_capacity_refused(&self) -> bool {
+        self.start_rejected == Some(true)
+            && self.native_preparation_refused_at.is_some()
+            && matches!(self.native_resume, Some(NativeResume::Preparing { .. }))
     }
 
     pub(crate) fn native_replay_refused(&self) -> bool {

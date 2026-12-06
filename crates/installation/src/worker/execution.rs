@@ -24,7 +24,7 @@ pub(super) const CODEX_RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
 // Job drain, guest sync, VMM shutdown and host image sync all precede the exit.
 pub(super) const CODEX_CLOSE_TIMEOUT: Duration = Duration::from_secs(90);
 const VM_STOP_WAIT_REASON: &str = "Waiting for the previous VM to stop.";
-const CONTROLLER_CAPACITY_RETRY_MS: i64 = 30_000;
+pub(super) const CONTROLLER_CAPACITY_RETRY_MS: i64 = 30_000;
 const MEASUREMENT_RETRY_MS: i64 = 1_000; // One worker scheduling tick.
 
 /// Executes a run, records how it ended and releases what it held once its
@@ -795,7 +795,9 @@ async fn release(
             .accept_handoff(run_id, &pending.attempt);
     } else if fenced
         && !restart_cleanup
-        && (saved.settled().is_some() || saved.finalization_failure_attempt.is_some())
+        && (saved.settled().is_some()
+            || saved.finalization_failure_attempt.is_some()
+            || saved.native_recovery_capacity_refused())
     {
         let id = run_id.to_owned();
         let mut expected = saved.clone();

@@ -993,6 +993,11 @@ async fn a_new_message_supersedes_an_uncertain_native_wakeup() {
                     "launched": true,
                     "launchedTurn": "wake",
                     "runnerId": "retained-environment",
+                    "prepared": { "backend": "native", "isolated": true },
+                    "heldEnvironment": {
+                        "attempt": "retained-environment", "generation": "generation",
+                        "expiresAt": now() + 60_000,
+                    },
                     "nativeResume": { "state": "dispatched", "deadline": 1000 },
                 }),
             )?;

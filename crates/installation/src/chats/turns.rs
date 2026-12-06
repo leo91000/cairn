@@ -562,6 +562,7 @@ pub(super) fn continue_run(
         .as_ref()
         .filter(|held| {
             keeps_session
+                && run["status"] == RunStatus::Succeeded
                 && run["sessionId"].is_string()
                 && checkpoint.native_execution(run)
                 && checkpoint.runner_id() == Some(held.attempt.as_str())
