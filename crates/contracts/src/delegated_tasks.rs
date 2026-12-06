@@ -17,6 +17,10 @@ pub struct DelegateTaskInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub project: Option<DelegationProject>,
+    /// Seed the selected project from the caller's open checkout. Omit for a fresh checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub workspace: Option<DelegationWorkspace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
         with = "Option<String>",
@@ -51,6 +55,27 @@ pub enum DelegationProject {
     Selected { project_id: ProjectId },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DelegationWorkspace {
+    #[serde(rename = "type")]
+    // An absolute end assertion in both JSON Schema and the JVM regex engine.
+    #[schemars(with = "String", pattern(r"^parent_project(?![\s\S])"))]
+    #[ts(type = "\"parent_project\"")]
+    pub kind: DelegationWorkspaceType,
+    /// Exact repository-relative paths of additional untracked files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 64))]
+    #[ts(optional)]
+    pub include_untracked: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationWorkspaceType {
+    ParentProject,
+}
+
 impl DelegateTaskInput {
     pub fn validate(&self) -> Result<(), String> {
         if self.task.trim().is_empty()
@@ -78,6 +103,14 @@ impl DelegateTaskInput {
                         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c)))
         }) {
             return Err("Invalid model or reasoning choice.".into());
+        }
+        if let Some(workspace) = &self.workspace
+            && workspace
+                .include_untracked
+                .as_ref()
+                .is_some_and(|paths| paths.len() > 64)
+        {
+            return Err("Select at most 64 additional untracked files.".into());
         }
         if let Some(id) = &self.request_id {
             uuid::Uuid::parse_str(id).map_err(|_| "Invalid delegation request identity.")?;

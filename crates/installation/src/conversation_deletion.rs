@@ -511,6 +511,9 @@ async fn files(s: &Service, chat: &Value) -> Result<()> {
         detach_retired_worktrees(s, run, &workspaces, &projects).await?;
     }
     remove_run_files(s, run).await?;
+    let chat_id = text(chat, "id");
+    crate::validation::uuid(chat_id)?;
+    remove(&crate::delegation::snapshot::directory(&s.config).join(chat_id)).await?;
     s.attachments
         .purge(
             &s.store,
@@ -567,6 +570,7 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
         format!("turn-settled:{run}"),
         format!("environment-control-failure:{run}"),
         format!("chat-error:{cid}"),
+        crate::delegation::snapshot::key(cid),
     ]
     .into_iter()
     .chain(crate::chat_titles::keys(cid))
