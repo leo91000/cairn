@@ -285,8 +285,11 @@ absent (for example after the turn ends with saved or unread side questions, or 
 a subagent bar replaces the working row), the same icon-only trigger moves to the
 conversation header beside the Files action, disappearing completely when no side
 questions exist and asking is unavailable. Fullscreen moves the fallback into its own
-toolbar. Accessible labels and polite live-region
-announcements remain on both platforms (English on web, French on Android); the
+toolbar. When a focused trigger disappears, both apps move keyboard focus to its
+visible replacement or the conversation menu (the exit-fullscreen control in
+fullscreen). The web transfers focus while the working row is leaving. Android
+restores focus after Compose places the new controls. Accessible labels and polite
+live-region announcements remain on both platforms (English on web, French on Android); the
 side-question drawer/sheet, per-reply badges, text-selection quoting, public MCP and
 `cairn_installation` capabilities and authorization are unchanged.
 
