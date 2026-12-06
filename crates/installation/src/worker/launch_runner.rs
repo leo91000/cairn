@@ -365,16 +365,6 @@ impl Execution<'_> {
         };
         self.reservation = Some((runner.clone(), placement.clone()));
         timing.next("materialize");
-        if !self.run["environmentExpiredAt"].is_null() {
-            crate::conversation_deletion::require_retirement_protocol(
-                s,
-                text(&placement, "nodeId"),
-            )
-            .await
-            .map_err(|error| {
-                Error::unavailable(format!("{} {}", placement::NO_CAPACITY, error.message))
-            })?;
-        }
         workspace.authorization.recheck().await?;
         let node_id = placement["nodeId"].as_str().map(str::to_owned);
         let runtime_id = placement["runtimeId"].clone();
@@ -453,22 +443,9 @@ impl Execution<'_> {
         let runner_token = execution::secret(&s.config.data_dir, "runner-secret").await?;
         workspace.env.insert("RUNNER_URL".into(), runner_url);
         workspace.env.insert("RUNNER_TOKEN".into(), runner_token);
-        let plan: Value = serde_json::from_slice(
-            &tokio::fs::read(
-                s.config
-                    .data_dir
-                    .join("runner-plans")
-                    .join(format!("{runner}.json")),
-            )
-            .await?,
-        )?;
-        if plan["environmentProtocol"] == 1 {
-            workspace
-                .env
-                .insert("CAIRN_PROVIDER_TURN".into(), self.turn.clone());
-        } else {
-            workspace.env.remove("CAIRN_PROVIDER_TURN");
-        }
+        workspace
+            .env
+            .insert("CAIRN_PROVIDER_TURN".into(), self.turn.clone());
         launch.binary = current_exe()?;
         launch.args = vec!["runner-client".into(), runner];
         timing.finish();
@@ -550,9 +527,6 @@ impl Execution<'_> {
                 .checkpoint
                 .read(|saved| saved.workspace_initialized == Some(true))
                 .await;
-        let supports_environment = super::super::held::supported(s, self.run).await?;
-        // Existing fixtures and older controllers keep the single-turn path.
-        // New controllers explicitly advertise their environment protocol.
         let plan = RunnerPlan {
             id: runner,
             run_id: &self.id,
@@ -562,11 +536,10 @@ impl Execution<'_> {
             project_root: &prepared["projectRoot"],
             prompt,
             imports,
-            expires: crate::microvm::plan::execution_deadline(
+            expires: Some(crate::microvm::plan::execution_deadline(
                 self.checkpoint.deadline(),
-                supports_environment,
                 now(),
-            ),
+            )),
             sandbox: policy(&self.run["snapshot"]["agent"])["sandbox"].clone(),
             mcp_env: &workspace.mcp["env"],
             resources: &placement["resources"],
@@ -584,8 +557,8 @@ impl Execution<'_> {
                 .then_some(true),
             full_native_seed: (placement["fullNativeSeed"] == true).then_some(true),
             archive_only: (placement["archiveOnly"] == true).then_some(true),
-            environment_protocol: supports_environment.then_some(1),
-            turn_id: supports_environment.then_some(self.turn.as_str()),
+            environment_protocol: Some(1),
+            turn_id: Some(self.turn.as_str()),
         };
         workspace.authorization.recheck().await?;
         atomic_write(

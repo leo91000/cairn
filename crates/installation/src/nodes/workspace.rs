@@ -384,7 +384,6 @@ pub(crate) fn provider_home(plan: &Value) -> &'static str {
 struct AuthorizedWorkspace {
     run: Value,
     plan: Value,
-    held: bool,
 }
 
 async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedWorkspace> {
@@ -425,11 +424,7 @@ async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedW
     {
         return Err(Error::forbidden("Remote execution scope expired."));
     }
-    let held = checkpoint["heldEnvironment"]["attempt"] == attempt
-        && checkpoint["heldEnvironment"]["expiresAt"]
-            .as_i64()
-            .is_some_and(|expires| expires > crate::config::now());
-    Ok(AuthorizedWorkspace { run, plan, held })
+    Ok(AuthorizedWorkspace { run, plan })
 }
 
 pub async fn handle(State(app): State<App>, request: Request) -> Result<Response> {
@@ -457,7 +452,7 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         )
         .await;
     }
-    let AuthorizedWorkspace { run, plan, held } = authorize(s, &node, attempt).await?;
+    let AuthorizedWorkspace { run, plan } = authorize(s, &node, attempt).await?;
     let root = s.config.data_dir.join("runs").join(text(&run, "id"));
     match *operation {
         "lease" => {
@@ -471,9 +466,7 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
             }
             let mut descriptor = json!({ "plan": plan, "dataRoot": s.config.data_dir,
                 "credentialFiles": credential_files });
-            // Legacy connectors also request the plan during continuation.
-            // A retained same-attempt environment already has its files.
-            if !held && plan["backend"] == "native" && plan["fullNativeSeed"] != true {
+            if plan["backend"] == "native" && plan["fullNativeSeed"] != true {
                 match crate::project_archives::run_archives(s, &run, &root, &plan).await? {
                     Some(archives) => {
                         descriptor["projectArchives"] = serde_json::to_value(archives)?;
@@ -664,7 +657,7 @@ async fn seed_source(
     let source = match text(selection, "kind") {
         "initial" => root.to_path_buf(),
         "inbox" => root.join("chat-input"),
-        "runtime" if plan["environmentProtocol"] == 1 => root.join("home"),
+        "runtime" => root.join("home"),
         "project" => {
             let project = text(selection, "projectId");
             crate::validation::uuid(project)?;
@@ -1344,7 +1337,7 @@ pub(super) async fn seed_with_stop(
         }
         prepare_native_inbox(&temp.path().join("chat-input")).await?;
         timing.next("writeback");
-        crate::native::block::sync_opened(barrier).await?;
+        crate::native::directory::sync_opened(barrier).await?;
     }
     timing.next("publish");
     let _publish = match publication {

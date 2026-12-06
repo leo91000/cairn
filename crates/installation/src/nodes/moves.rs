@@ -332,9 +332,7 @@ async fn requested(
         .iter()
         .any(|key| args.get(key).is_some())
     {
-        return Err(Error::bad(
-            "Choose a node; resource requests are no longer supported.",
-        ));
+        return Err(Error::bad("Choose a node without resource overrides."));
     }
     validate_destination(args)?;
     if !expired {
@@ -550,55 +548,4 @@ pub(crate) async fn node_ready_for_attempt(
     };
     super::alerts::raise(s, run_id, "waiting", WAITING_TITLE, body).await?;
     Ok(false)
-}
-
-/// Moves and conversions of an earlier version cannot finish: the environment stays
-/// on its source and the destination's capacity is returned.
-pub(crate) fn abandon_legacy_moves(db: &Db<'_>) -> Result<()> {
-    let runs = db.json_rows(
-        "SELECT data FROM run_views AS runs
-         WHERE placement_move_request IS NOT NULL OR placement_move_reservation IS NOT NULL",
-        [],
-    )?;
-    for run in runs {
-        let id = text(&run, "id");
-        let placement = db.run_placement(id)?;
-        for reservation in [
-            placement
-                .move_request
-                .as_ref()
-                .map(|movement| movement.reservation.clone()),
-            placement.move_reservation.clone(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            super::placement::release_in(db, &reservation)?;
-        }
-        let mut changes = crate::runs::RunChanges {
-            placement: Some(Box::new(super::run_placement::PlacementChanges {
-                move_request: Some(None),
-                move_reservation: Some(None),
-                node_state: Some(None),
-                movement_error: Some(Some(
-                    "This move was stopped by an update. Changing node now discards the working files; confirm a new node change to continue elsewhere.".into(),
-                )),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        // An idle move had queued the stopped conversation only to transfer it.
-        if let Some(movement) = placement.move_request.as_ref()
-            && movement.idle == Some(true)
-        {
-            changes.status = Some(
-                movement
-                    .idle_status
-                    .unwrap_or(crate::run_status::RunStatus::Succeeded),
-            );
-            changes.recovery_pending = Some(false);
-        }
-        db.change_run(id, changes)?;
-    }
-    Ok(())
 }

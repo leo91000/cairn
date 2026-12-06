@@ -12,14 +12,11 @@ Use Linux x86-64 with systemd 255+, cgroup v2, Python 3, curl, useradd/usermod,
 e2fsprogs, rsync and a dedicated XFS or ext4 project-quota data pool. Protected
 XFS launch uses idmapped mounts with a compatible kernel and util-linux 2.39
 or later. A missing mount capability uses journaled host ownership.
-Legacy journal conversion also needs io_uring and a working `ublk_drv` driver.
 Host libraries must be
 compatible with the published coding engines. The installed GPU
 driver, render/video device permissions and application libraries must already
 work. Cairn does not install GPU drivers, detach a GPU or close a graphical session.
 Enrollment verifies the quota pool before starting or draining the controller.
-It loads/checks ublk only when legacy journals or attachment records require it;
-new directory environments do not require that driver.
 The installation manager must be configured; conversation disks require no S3 storage.
 
 As the installation owner, open Nodes, add a machine and choose Native process.
@@ -111,7 +108,6 @@ the whole host. Frozen processes keep their RAM and GPU allocations. Optional RA
 headroom is checked against real shared cgroup usage and host availability; native
 reservations fail when it is unavailable rather than reclaiming peer memory.
 Administrator enforcement remains cooperative because root can escape cgroups.
-Older native runtimes require an update before the reservation can be used.
 
 The controller defaults to one slot and supports configurable concurrent executions.
 All slots share the configured CPU/RAM ceiling through a systemd workload slice,
@@ -151,11 +147,8 @@ that detached environment. The controller stores completion receipts in
 checks them under its storage lock before deletion. Receipts must survive disk
 recreation and controller restarts: delayed requests become no-ops. A manager
 requires the matching receipt acknowledgement before admitting a new environment
-of the same run on this node. Older controllers that ignore this identity must be
-upgraded before that readmission. Support is advertised as
-`diskRetirementProtocol: 2`; the manager checks it before issuing deletion as well
-as validating the identity in the acknowledgement. An unqualified deletion must
-explicitly declare permanent conversation deletion. A manager-owned run namespace
+of the same run on this node. Permanent conversation deletion carries an explicit
+permanent-deletion flag. A manager-owned run namespace
 is never erased as native node staging, and its marker is excluded from remote
 seeds.
 
@@ -166,13 +159,12 @@ its consumers, flushes work and removes managed temporary files; retained worksp
 home, Docker images and volumes stay in place for resume. Expiration removes that
 environment's directories and kernel quota limits after confirming all consumers
 are gone. See [local disk operations](CONVERSATION-STORAGE-OPERATIONS.md) for
-capacity, crash-prefix handling, format migration and intentionally retained metadata.
+capacity, crash-prefix handling, data-pool migration and intentionally retained metadata.
 
 Root-private data is under `/var/lib/cairn-native`. Transfer staging is in `data/`;
 new retained files are in `state/native-data/<run>/data/`, with managed temporary
 files in `state/native-data/<run>/tmp/`. The controller socket is
-`state/controller.sock`. Only legacy conversion temporarily opens the old journal
-and its ublk filesystem. Do not remove ownership/active markers to force a writer.
+`state/controller.sock`. Ownership and active markers fence writers.
 Missing retained data fails explicitly rather than recreating the original seed.
 
 CPU/RAM/process limits and read/write IO rates use per-execution and shared cgroups.
@@ -247,7 +239,7 @@ Root can read local credentials and defeat its own supervisor and cooperative
 limits. See [privilege admission, APIs, recovery and limitations](NATIVE-ADMINISTRATOR.md).
 
 VM nodes provide a local image file directly to the VMM's block interface and
-use a single flat ext4 filesystem. Neither new backend needs ublk or FUSE. VM suspension and
+use a single flat ext4 filesystem. VM suspension and
 live memory reclamation preserve the running VMM; memory snapshots and the paired
 filesystem layout are no longer supported.
 
@@ -341,10 +333,7 @@ d’activation, l’outil vérifie que `/opt/cairn-native/host.py` correspond à
 version de l’outil exécuté.
 
 Une reprise rouvre l’arbre existant. Une source manquante ou inconnue est refusée,
-sans recréation silencieuse. La compatibilité ublk n’est chargée que pour des
-journaux ou périphériques historiques ; un environnement neuf ne l’utilise pas.
-Après vérification et bascule durable, le nettoyage efface ces anciennes ressources.
-Le retour à l’ancien format exige une sauvegarde antérieure à la conversion.
+sans recréation silencieuse.
 
 La fin d’un tour clôt ses producteurs et son temporaire géré, mais retient ses
 fichiers de travail et données Docker privées. L’expiration selon la politique

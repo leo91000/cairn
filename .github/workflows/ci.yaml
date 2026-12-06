@@ -150,8 +150,6 @@ jobs:
           path: target/ci-network-tools/
           retention-days: 1
       - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
-      - name: Install bindings toolchain for the required ublk transport
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libclang-dev
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
@@ -231,7 +229,7 @@ jobs:
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
-      - name: Check all Rust targets, including the required ublk transport
+      - name: Check all Rust targets
         run: pnpm validate:pr rust
       - uses: ./.github/actions/observe-rust-build
         if: always()
@@ -333,10 +331,6 @@ jobs:
       - name: Measure bounded Native terminal-reason metadata
         working-directory: ${{ env.CI_DIAGNOSTIC_SOURCE || github.workspace }}
         run: node "${CI_DIAGNOSTIC_BACKEND_LAUNCHER:-scripts/dev/test-backend.mjs}" --workspace --lib native::service::terminal_tests::terminal_reason_metadata_measurement -- --exact --ignored --nocapture
-      - name: Prepare ublk for native device observation qualification
-        uses: ./.github/actions/ensure-ublk
-        with:
-          update-apt: 'false'
       - name: Qualify native backend namespace isolation with ordinary private bind mounts
         working-directory: ${{ env.CI_DIAGNOSTIC_SOURCE || github.workspace }}
         run: node "${CI_DIAGNOSTIC_BACKEND_NAMESPACE:-scripts/ci/test-native-namespace.mjs}" --sudo
@@ -563,8 +557,6 @@ jobs:
       - uses: ./.github/actions/observe-rust-build
         with:
           phase: before-build
-      - name: Prepare the installation host's required ublk driver
-        uses: ./.github/actions/ensure-ublk
       - name: Build the frontend used by installer and update fixtures
         run: pnpm exec vite build --config apps/web/vite.config.ts
       - name: Validate node supervisor and local disk runtime
@@ -581,7 +573,7 @@ jobs:
           bash tests/installation-installer-container.sh
           python3 tests/installation_update_containers.py
           pnpm test:backend -p cairn-block-storage --lib
-          for selected in 'storage::' 'native::block::' 'microvm::pool::' 'runner::'; do
+          for selected in 'storage::' 'native::directory::' 'microvm::pool::' 'runner::'; do
             pnpm test:backend --workspace --lib "$selected"
           done
           pnpm test:backend -p cairn-installation --test worker
@@ -752,7 +744,7 @@ jobs:
           else
             sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence/reference" node scripts/ci/test-native-runtime.mjs --reference --repo "$reference_fixture" --native-runtime reference-native/cairn --qualifier reference-native/examples/native_storage_qualifier
           fi
-      - name: Qualify local disks, ublk, systemd ownership and crash recovery
+      - name: Qualify local disks, systemd ownership and crash recovery
         env:
           DIAGNOSTIC_CANDIDATE: ${{ inputs.ci-diagnostic == 'native' && inputs.diagnostic-candidate || '' }}
         run: |
@@ -769,10 +761,10 @@ jobs:
             python3 -B scripts/tests/native_admission_overlay.py "$candidate_fixture" candidate
           fi
           if test -n "$CI_DIAGNOSTIC_SOURCE"; then
-            sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_DOCKER_QUALIFY=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence" CI_JOB_STARTED_AT="$CI_JOB_STARTED_AT" node scripts/ci/ci-deadline.mjs "$PWD/native-diagnostics/candidate" 90 -- node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier --legacy-runtime reference-native/cairn
+            sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_DOCKER_QUALIFY=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence" CI_JOB_STARTED_AT="$CI_JOB_STARTED_AT" node scripts/ci/ci-deadline.mjs "$PWD/native-diagnostics/candidate" 90 -- node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier
           else
-            sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_DOCKER_QUALIFY=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier --legacy-runtime reference-native/cairn
-            sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_XFS_SMOKE=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence/xfs" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier --legacy-runtime reference-native/cairn
+            sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_DOCKER_QUALIFY=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier
+            sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_XFS_SMOKE=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence/xfs" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --native-runtime target/debug/cairn --qualifier target/debug/examples/native_storage_qualifier
             sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 CAIRN_NATIVE_CONNECTOR_REFERENCE=1 NATIVE_STORAGE_EVIDENCE_DIR="$PWD/native-storage-evidence/connector-reference" node scripts/ci/test-native-runtime.mjs --repo "$candidate_fixture" --reference --native-runtime reference-native/cairn --qualifier target/debug/examples/native_storage_qualifier
           fi
       - uses: actions/upload-artifact@v7.0.1

@@ -225,24 +225,22 @@ async fn handle(
                 .map_err(|_| Error::conflict("Guest already running."))?;
             let plan = Plan::new(plan);
             prepare_run(&plan).await?;
-            if plan.as_value()["environmentProtocol"] == 1 {
+            if plan.chat_provider()?.is_some() {
                 // Provider processes for this protocol must belong to the
                 // per-turn subreaper, including Codex's app-server process.
                 codex.retire().await;
                 return stream_environment(
                     &mut write,
                     &plan,
-                    &codex,
                     timing_endpoint.as_deref(),
                     environment,
                     stop,
                 )
                 .await;
             }
-            let (child, events, output) =
-                spawn_agent(&plan, &codex, timing_endpoint.as_deref(), None)?;
+            let (child, events) = spawn_agent(&plan, timing_endpoint.as_deref(), None)?;
             let result = tokio::select! {
-                result = stream_agent(&mut write, child, events, output, &plan) => result,
+                result = stream_agent(&mut write, child, events, &plan) => result,
                 () = stop.cancelled() => Ok(()),
             };
             if result.is_err() || stop.is_cancelled() {
@@ -692,15 +690,14 @@ async fn prepare_anonymous_codex_home(
 /// Starts the agent process and streams its output as run events.
 fn spawn_agent(
     plan: &Plan,
-    codex: &codex::Codex,
     timing_endpoint: Option<&str>,
     environment_fd: Option<std::os::fd::RawFd>,
-) -> Result<(Child, mpsc::Receiver<Event>, Option<codex::OutputLease>)> {
+) -> Result<(Child, mpsc::Receiver<Event>)> {
     let invocation = if environment_fd.is_some() {
         vec![super::plan::ENTRYPOINT, "environment-entry"]
     } else {
         plan.command()
-            .unwrap_or_else(|| vec!["/usr/local/bin/cairn", "runner-entry"])
+            .ok_or_else(|| Error::bad("Missing guest command."))?
     };
     let binary = invocation
         .first()
@@ -718,22 +715,6 @@ fn spawn_agent(
     if let Some(endpoint) = timing_endpoint {
         command.env("CAIRN_CODEX_TIMING_ENDPOINT", endpoint);
     }
-    let socket = if environment_fd.is_some() {
-        None
-    } else {
-        codex.socket()?
-    };
-    if let Some(socket) = socket {
-        if !plan.as_value()["chat"].is_object()
-            || plan.chat_provider()? != Some(crate::provider::Provider::Codex)
-            || plan.command() != Some(vec![super::plan::ENTRYPOINT, "runner-entry"])
-        {
-            return Err(Error::conflict(
-                "Prepared Codex VM requires a managed Codex chat.",
-            ));
-        }
-        command.env("CAIRN_CODEX_SERVICE", socket);
-    }
     if let Some(fd) = environment_fd {
         command.env("CAIRN_ENVIRONMENT_FD", "3");
         unsafe {
@@ -747,11 +728,10 @@ fn spawn_agent(
     }
     unprivileged(&mut command);
     let (tx, events) = mpsc::channel(32);
-    let output = socket.map(|_| codex.attach(tx.clone())).transpose()?;
     let mut child = command.spawn()?;
     forward_output(child.stdout.take().unwrap(), false, tx.clone());
     forward_output(child.stderr.take().unwrap(), true, tx);
-    Ok((child, events, output))
+    Ok((child, events))
 }
 
 fn unprivileged(command: &mut Command) {
@@ -819,7 +799,6 @@ async fn reply_to_environment_request(
 async fn stream_environment(
     write: &mut (impl AsyncWrite + Unpin),
     plan: &Plan,
-    codex: &codex::Codex,
     timing: Option<&str>,
     environment: Arc<Mutex<Option<crate::background_jobs::channel::Channel>>>,
     stop: CancellationToken,
@@ -828,8 +807,7 @@ async fn stream_environment(
     use std::os::fd::AsRawFd;
     let (parent, child_control) = std::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;
-    let (mut child, mut output, _lease) =
-        spawn_agent(plan, codex, timing, Some(child_control.as_raw_fd()))?;
+    let (mut child, mut output) = spawn_agent(plan, timing, Some(child_control.as_raw_fd()))?;
     drop(child_control);
     let (channel, mut events, event_reader) =
         Channel::attach_guest(tokio::net::UnixStream::from_std(parent)?);
@@ -947,13 +925,9 @@ async fn stream_agent(
     write: &mut (impl AsyncWrite + Unpin),
     child: Child,
     events: mpsc::Receiver<Event>,
-    output: Option<codex::OutputLease>,
     plan: &Plan,
 ) -> Result<()> {
-    let code = wait_agent(write, child, events, output)
-        .await?
-        .code()
-        .unwrap_or(1);
+    let code = wait_agent(write, child, events).await?.code().unwrap_or(1);
     finish_agent(write, plan, code, "/usr/bin/sync").await
 }
 
@@ -998,16 +972,13 @@ async fn wait_agent(
     write: &mut (impl AsyncWrite + Unpin),
     mut child: Child,
     mut events: mpsc::Receiver<Event>,
-    output: Option<codex::OutputLease>,
 ) -> Result<std::process::ExitStatus> {
-    let mut output = output;
     let mut status = None;
     let mut drained = false;
     while status.is_none() || !drained {
         tokio::select! {
             result = child.wait(), if status.is_none() => {
                 status = Some(result?);
-                drop(output.take());
             },
             event = events.recv(), if !drained => match event {
                 Some(event) => wire::write(write, &event).await?,

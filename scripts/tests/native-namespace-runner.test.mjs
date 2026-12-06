@@ -14,23 +14,10 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
 const launcher = fileURLToPath(new URL('../ci/test-native-namespace.mjs', import.meta.url))
-const blockStorageTests = [
-  { target: 'cairn_block_storage', name: 'ublk::namespace::tests::isolated_namespace_qualification' },
-  { target: 'cairn_block_storage', name: 'ublk::namespace::tests::recovery_template_drops_only_attested_private_copies' },
-]
 const installationTests = [
-  { target: 'cairn_installation', name: 'native::block::holders::tests::retained_namespace_without_procfs_still_reports_the_device' },
-  { target: 'cairn_installation', name: 'native::block::holders::tests::private_mount_outside_a_chroot_is_not_lost' },
-  { target: 'cairn_installation', name: 'native::block::holders::tests::covered_namespace_root_requires_independent_superblock_inventory' },
-  { target: 'cairn_installation', name: 'native::block::holders::tests::covered_network_namespace_does_not_block_filesystem_inventory' },
   { target: 'cairn_installation', name: 'native::systemd::directory_consumers::tests::persistent_mount_namespace_keeps_directory_ownership_without_tasks' },
 ]
-const namespaceTests = [...blockStorageTests, ...installationTests]
-const privilegedTests = [
-  { target: 'cairn_installation', name: 'native::block::holders::tests::raw_block_device_descriptor_is_a_holder' },
-  { target: 'cairn_installation', name: 'native::block::holders::tests::mapped_raw_block_node_is_a_holder_after_its_descriptor_closes' },
-  { target: 'cairn_block_storage', name: 'ublk::observation::tests::encoded_absence_is_not_replaced_by_a_legacy_opcode_error' },
-]
+const namespaceTests = installationTests
 
 function invoke(args, overrides = {}) {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'cairn-namespace-runner-'))
@@ -41,8 +28,8 @@ function invoke(args, overrides = {}) {
       cairn_installation: path.join(directory, 'installation-test'),
     }
     const testsByBinary = {
-      'block-storage-test': [...namespaceTests, ...privilegedTests].filter(test => test.target === 'cairn_block_storage').map(test => test.name),
-      'installation-test': [...namespaceTests, ...privilegedTests].filter(test => test.target === 'cairn_installation').map(test => test.name),
+      'block-storage-test': namespaceTests.filter(test => test.target === 'cairn_block_storage').map(test => test.name),
+      'installation-test': namespaceTests.filter(test => test.target === 'cairn_installation').map(test => test.name),
     }
     const fixture = `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -96,14 +83,13 @@ else process.exit(Number(process.env.CAIRN_NAMESPACE_QUALIFICATION_STATUS || '0'
 }
 
 describe('native namespace qualification launcher', () => {
-  it('retains the workspace feature graph and chooses both owning test binaries among workspace artifacts', () => {
+  it('retains the workspace feature graph and chooses the installation test binary among workspace artifacts', () => {
     const result = invoke(['--sudo'])
     expect(result.status).toBe(0)
     expect(result.calls).toEqual([
       { name: 'cargo', args: ['test', '--locked', '--workspace', '--lib', '--no-run', '--message-format=json'] },
-      { name: 'block-storage-test', args: ['--list', '--ignored'] },
       { name: 'installation-test', args: ['--list', '--ignored'] },
-      ...[...namespaceTests, ...privilegedTests].map(test => ({
+      ...namespaceTests.map(test => ({
         name: 'sudo',
         args: ['-n', 'unshare', '--mount', '--propagation', 'private', result.binaries[test.target], '--exact', test.name, '--ignored', '--nocapture'],
       })),
@@ -113,7 +99,7 @@ describe('native namespace qualification launcher', () => {
   it('retains the unprivileged namespace route', () => {
     const result = invoke([])
     expect(result.status).toBe(0)
-    expect(result.calls.slice(3)).toEqual(namespaceTests.map(test => ({
+    expect(result.calls.slice(2)).toEqual(namespaceTests.map(test => ({
       name: 'unshare',
       args: ['--user', '--map-root-user', '--mount', '--propagation', 'private', result.binaries[test.target], '--exact', test.name, '--ignored', '--nocapture'],
     })))
@@ -129,7 +115,7 @@ describe('native namespace qualification launcher', () => {
     const result = invoke(['--sudo'], { CAIRN_NAMESPACE_ABSENT: '1' })
     expect(result.status).not.toBe(0)
     expect(result.stderr).toContain('Namespace qualification test is absent')
-    expect(result.calls.map(call => call.name)).toEqual(['cargo', 'block-storage-test'])
+    expect(result.calls.map(call => call.name)).toEqual(['cargo', 'installation-test'])
   })
 
   it('propagates qualification failure', () => {
@@ -139,7 +125,7 @@ describe('native namespace qualification launcher', () => {
   })
 
   it('requires every selected case before entering a namespace', () => {
-    for (const missing of privilegedTests) {
+    for (const missing of namespaceTests) {
       const result = invoke(['--sudo'], { CAIRN_NAMESPACE_MISSING_TEST: missing.name })
       expect(result.status).not.toBe(0)
       expect(result.calls.filter(call => call.name === 'sudo')).toEqual([])

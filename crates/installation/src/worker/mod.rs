@@ -232,7 +232,6 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
     // Earlier versions removed an expired environment before the next message
     // and moved environments between nodes. Neither survives an update.
     crate::environment_expiration::finish_legacy_cleaning(db)?;
-    crate::nodes::moves::abandon_legacy_moves(db)?;
     crate::backend_migration::abandon_legacy_conversions(db)?;
     // A controller may still own jobs after manager loss. Fence its existing
     // environment before settling native receipts that did not arrive on startup.
@@ -815,7 +814,7 @@ mod tests {
                 if request.uri().path().ends_with("/storage-status") {
                     calls.fetch_add(1, Ordering::SeqCst);
                 }
-                axum::Json(json!({ "mode": "on-demand", "dirtyBytes": 1, "localBytes": 4096 }))
+                axum::Json(json!({ "mode": "on-demand", "localBytes": 4096 }))
             }
         });
         let (listener, address) = crate::common::bind().await;
@@ -823,12 +822,16 @@ mod tests {
         let mut config = crate::common::config(root.path());
         config.runner_url = format!("http://{address}");
         let service = Service::new(config).await.unwrap();
+        let run = crate::config::id();
         service
             .store
-            .put_node_fixture(json!({ "id": crate::nodes::LOCAL_NODE_ID, "revoked": false }))
+            .put_node_fixture(json!({
+                "id": crate::nodes::LOCAL_NODE_ID,
+                "revoked": false,
+                "retainedRuns": [run],
+            }))
             .await
             .unwrap();
-        let run = crate::config::id();
         service
             .store
             .transaction({
@@ -838,7 +841,7 @@ mod tests {
                         &json!({
                             "id": run, "taskId": run, "status": "succeeded", "createdAt": now(),
                             "isolated": true, "nodeId": crate::nodes::LOCAL_NODE_ID,
-                            "storage": { "mode": "on-demand", "dirtyBytes": 1 }
+                            "storage": { "mode": "on-demand" }
                         }),
                         None,
                     )?;

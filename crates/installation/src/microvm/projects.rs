@@ -16,12 +16,10 @@ const RECORDS: &str = "/var/lib/cairn/projects";
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Record {
-    #[serde(default)]
     path: PathBuf,
     /// Private data directory behind a restricted project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<PathBuf>,
-    #[serde(default)]
     read_only: bool,
 }
 
@@ -61,17 +59,20 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
     let mut record = match tokio::fs::read(record_file(target)).await {
         Ok(bytes) => serde_json::from_slice::<Record>(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if !target.exists() {
-                return Ok(false);
+            if target.try_exists()? {
+                return Err(Error::conflict(
+                    "Retained project has no publication record.",
+                ));
             }
-            Record {
-                path: target.to_owned(),
-                source: None,
-                read_only: false,
-            }
+            return Ok(false);
         }
         Err(error) => return Err(error.into()),
     };
+    if restricted && record.source.is_none() {
+        return Err(Error::conflict(
+            "Restricted project needs a private source.",
+        ));
+    }
     record.read_only = restricted;
     save(&record).await?;
     apply(&record).await?;
@@ -164,12 +165,6 @@ async fn apply(record: &Record) -> Result<()> {
         {
             return Err(Error::bad("Could not publish guest project."));
         }
-    } else if restricted {
-        // Compatibility with disks whose projects were stored at their public path.
-        if !mounted(target).await? {
-            bind(target, target).await?;
-        }
-        policy(target, true).await?;
     } else if mounted(target).await? {
         policy(target, false).await?;
     }

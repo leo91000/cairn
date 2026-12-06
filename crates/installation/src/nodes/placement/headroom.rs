@@ -81,7 +81,7 @@ fn select(
     };
     let slots = nodes::slots(node).min(node["runtimeSlots"].as_u64().unwrap_or(u64::MAX));
     let limit_mib = node["limits"]["diskMiB"].as_u64().unwrap_or(0);
-    let allowance_mib = native_default_disk_mib(limit_mib, 0);
+    let allowance_mib = native_default_disk_mib(limit_mib);
     if allowance_mib == 0 {
         return Ok(None);
     }
@@ -426,7 +426,7 @@ mod tests {
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, Some(Plan::Measure(vec![victim.clone()])));
             disk_capacity::request_headroom_measurement(db, &node_id, std::slice::from_ref(&victim))?;
             assert_eq!(
-                disk_capacity::request_extended_report(db, &node_id)?["reclaimableMeasurementRuns"],
+                disk_capacity::growth_reply_without_grants(db, &node_id)?["reclaimableMeasurementRuns"],
                 json!([victim]),
             );
 

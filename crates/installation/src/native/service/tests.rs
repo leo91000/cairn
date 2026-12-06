@@ -13,7 +13,7 @@ async fn an_empty_negotiation_reply_replaces_a_previous_runtime_marker() {
     assert!(!disk::active_allowances_only(&controller.state));
     controller
         .apply_growth(&json!({
-            "protocol": 1, "nativePoolActiveAllowancesOnly": true, "grants": [],
+            "protocol": 1, "grants": [],
         }))
         .await
         .unwrap();
@@ -87,16 +87,20 @@ async fn concurrent_copy_reservations_never_spend_the_same_pool_capacity() {
 #[tokio::test]
 async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     let (_root, controller) = fixture().await;
+    let policy = storage::policy::Policy {
+        reserve_mi_b: 64,
+        reserve_percent: 1,
+        ..storage::policy::Policy::default()
+    };
     let active = crate::config::id();
     let run = crate::config::id();
     let reply = json!({
         "protocol": 1,
-        "nativePoolActiveAllowancesOnly": true,
         "grants": [{ "attemptId": active, "allowanceMiB": 768, "reason": "granted" }],
     });
     controller
         .apply_growth(&json!({
-            "protocol": 1, "nativePoolActiveAllowancesOnly": true,
+            "protocol": 1,
         }))
         .await
         .unwrap();
@@ -119,12 +123,7 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
         "imports": [{ "source": project, "target": project }],
     });
     let (copy, bytes) = controller
-        .reserve_copy(
-            320 * disk::MIB,
-            &controller.state,
-            &storage::policy::Policy::default(),
-            None,
-        )
+        .reserve_copy(320 * disk::MIB, &controller.state, &policy, None)
         .await
         .unwrap();
     assert_eq!(bytes, 320 * disk::MIB);
@@ -152,12 +151,7 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
 
     // The same-sized work copy is charged to the already active allowance.
     let (owned, bytes) = controller
-        .reserve_copy(
-            320 * disk::MIB,
-            &controller.state,
-            &storage::policy::Policy::default(),
-            Some(&active),
-        )
+        .reserve_copy(320 * disk::MIB, &controller.state, &policy, Some(&active))
         .await
         .unwrap();
     assert_eq!(bytes, 320 * disk::MIB);
@@ -186,85 +180,6 @@ fn interrupted_admission_recovers_without_workspace_attempt_and_preserves_quaran
     assert_eq!(pending[&run], attempt);
 }
 
-#[tokio::test]
-async fn fenced_task_pressure_settles_an_admitted_write_before_draining_its_access() {
-    use crate::storage::Disk;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let (_root, controller) = fixture().await;
-    let directory = controller.state.join("disks").join(crate::config::id());
-    drop(
-        storage::runtime::create(
-            &directory.join("lazy"),
-            &json!({
-                "version": 1, "size": 4096, "blockSize": 4194304,
-                "blocks": [{ "offset": 0, "size": 4096, "hash": null }]
-            }),
-            &json!({
-                "master": "http://127.0.0.1:1/", "grant": "accepted-native-write",
-                "policy": { "reserveMiB": 64, "reservePercent": 1 }
-            }),
-        )
-        .await
-        .unwrap(),
-    );
-    let volume = storage::runtime::load(&directory).await.unwrap();
-    volume.write_at(0, b"acknowledged").unwrap();
-    volume.limit_backing(0).unwrap();
-    let pool = disk::lock(&controller.state).await.unwrap();
-    let live_access = Arc::new(Mutex::new(()));
-    let admitted = live_access.clone().lock_owned().await;
-    let mut storage_close = StorageClose::new(live_access);
-    let settled = Arc::new(AtomicBool::new(false));
-    let observed = settled.clone();
-    let writing = volume.clone();
-    let accepted = tokio::spawn(async move {
-        let _pool = pool;
-        let _admitted = admitted;
-        let result = tokio::task::spawn_blocking(move || writing.write_at(0, b"pending"))
-            .await
-            .unwrap();
-        observed.store(true, Ordering::Release);
-        result
-    });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while volume.status().unwrap()["performance"]["writeAdmission"]["inFlight"] != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let finalizing = volume.clone();
-    let mut finish = tokio::spawn(async move {
-        storage_close
-            .finish_budgeted(&finalizing, async move {
-                assert!(
-                    settled.load(Ordering::Acquire),
-                    "accepted access must actually drain"
-                );
-                Ok(block::Completion::Flushed)
-            })
-            .await
-    });
-    let result = tokio::time::timeout(Duration::from_secs(3), &mut finish).await;
-    if result.is_err() {
-        volume.stop.cancel();
-        let _ = finish.await;
-    }
-    let written = accepted.await.unwrap();
-    assert!(
-        result.is_ok(),
-        "quota handling must precede accepted-access drainage"
-    );
-    assert_eq!(
-        result.unwrap().unwrap().unwrap(),
-        block::Completion::Flushed
-    );
-    assert_eq!(written.unwrap_err().raw_os_error(), Some(libc::EIO));
-    let mut bytes = [0; 12];
-    volume.disk.read_at(0, &mut bytes).unwrap();
-    assert_eq!(&bytes, b"acknowledged");
-}
-
 pub(crate) async fn validate_staged_plan(data: &Path, id: &str) -> Result<Value> {
     let (_root, mut controller) = fixture().await;
     controller.data = data.to_owned();
@@ -272,7 +187,7 @@ pub(crate) async fn validate_staged_plan(data: &Path, id: &str) -> Result<Value>
 }
 
 /// Real output guard, completion-error branch and authenticated wait/client.
-/// Sparse bytes model an exhausted journal without storing child payloads.
+/// Sparse files model exhausted disk allowances without storing child payloads.
 pub(crate) async fn output_limit_completion(attempt: &str) -> crate::runner::ControllerResult {
     let (_root, controller) = fixture().await;
     let log = controller.file(attempt, "log");
@@ -716,119 +631,6 @@ async fn mixed_storage_policy_changes_still_wait_for_the_disk_gate() {
     applied.unwrap().unwrap();
     result.unwrap().unwrap().unwrap();
     assert_eq!(controller.storage_policy.current().await, Some(relief));
-}
-
-#[test]
-fn storage_policy_relief_reaches_a_writer_while_the_disk_gate_is_held() {
-    // Other storage tests deliberately hold process-global write admission.
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "native::service::tests::storage_policy_relief_child",
-            "--ignored",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[tokio::test]
-#[ignore = "isolated process-global write admission and pressure relief child"]
-async fn storage_policy_relief_child() {
-    use crate::storage::{
-        Disk,
-        policy::{Configuration, Policy},
-    };
-
-    let (_fixture, controller) = fixture().await;
-    let directory = controller
-        .state
-        .join("environments")
-        .join(crate::config::id());
-    let policy = Policy {
-        reserve_mi_b: 64,
-        reserve_percent: 1,
-        ..Policy::default()
-    };
-    drop(
-        storage::runtime::create_prepared(
-            &directory.join("lazy"),
-            &json!({
-                "version": 1,
-                "size": 4096,
-                "blockSize": 4194304,
-                "blocks": [{ "offset": 0, "size": 4096, "hash": null }]
-            }),
-            &json!({ "unassigned": true, "policy": policy }),
-        )
-        .await
-        .unwrap(),
-    );
-    let volume = storage::runtime::load(&directory).await.unwrap();
-    let blocked = Configuration {
-        generation: 1,
-        policy: Policy {
-            reserve_mi_b: 16 * 1024 * 1024,
-            ..policy.clone()
-        },
-    };
-    route(
-        controller.clone(),
-        request("/storage-policy", &json!(blocked)),
-    )
-    .await
-    .unwrap();
-
-    // Filesystem close holds this gate while syncfs waits for outstanding
-    // block writes. Keep its ownership until the route has relieved I/O.
-    let owner = disk::lock(&controller.state).await.unwrap();
-    let writing = volume.clone();
-    let mut writer = tokio::task::spawn_blocking(move || writing.write_at(0, b"preserved"));
-    let pressure = tokio::time::timeout(Duration::from_secs(5), async {
-        while volume.status().unwrap()["performance"]["writeAdmission"]["inFlight"] != 1 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    let blocked = !writer.is_finished();
-
-    let relief = Configuration {
-        generation: 2,
-        policy,
-    };
-    let updating = controller.clone();
-    let value = json!(relief);
-    let mut applying =
-        tokio::spawn(async move { route(updating, request("/storage-policy", &value)).await });
-    let applied = tokio::time::timeout(Duration::from_secs(2), &mut applying).await;
-    // A broken route must fail without retaining a blocked writer/thread.
-    if applied.is_err() {
-        applying.abort();
-        let _ = applying.await;
-        controller
-            .storage_policy
-            .apply(&controller.state, relief.clone())
-            .await
-            .unwrap();
-    }
-    let written = tokio::time::timeout(Duration::from_secs(5), &mut writer).await;
-    assert!(
-        crate::file_lock::exclusive(&controller.state.join("storage.lock"), "other owner").is_err()
-    );
-    drop(owner);
-    pressure.unwrap();
-    assert!(blocked, "the reserve must still protect the journal");
-    applied.unwrap().unwrap().unwrap();
-    written.unwrap().unwrap().unwrap();
-    assert_eq!(controller.storage_policy.current().await, Some(relief));
-    let mut bytes = [0; 9];
-    volume.read_at(0, &mut bytes).unwrap();
-    assert_eq!(&bytes, b"preserved");
 }
 
 pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
@@ -1307,7 +1109,7 @@ async fn busy_disk_fixture(controller: &Controller) -> (String, String, Value) {
     let root = workspace::directory(&controller.state, &run).unwrap();
     private_dir(&root).await.unwrap();
     // Stop before any privileged mount after ownership becomes available.
-    // This permanent missing-journal conflict must never be retried.
+    // This permanent missing-directory conflict must never be retried.
     atomic_write(&root.join("initialized"), b"1").await.unwrap();
     atomic_write(&root.join("block-initialized"), b"1")
         .await
@@ -1562,7 +1364,11 @@ async fn native_disk_admission_waits_without_holding_the_global_storage_lock() {
         .err()
         .unwrap();
     assert_eq!(error.status, 409);
-    assert!(error.message.starts_with("Native journal is missing"));
+    assert!(
+        error
+            .message
+            .starts_with("Native directory metadata is missing")
+    );
     assert!(!controller.file(&id, "exit").exists());
     assert!(
         storage::environment::ownership(&controller.state, &run, "probe")
@@ -1633,7 +1439,7 @@ async fn native_disk_admission_retries_physical_contention_during_bootstrap() {
         error.is_internal(),
         "invalid storage fixture must reject before image preparation"
     );
-    assert_ne!(error.message, block::DISK_BUSY);
+    assert_ne!(error.message, directory::DISK_BUSY);
 }
 
 #[tokio::test]
@@ -1878,7 +1684,11 @@ async fn native_disk_admission_does_not_retry_permanent_conflicts_or_expired_pla
     .unwrap()
     .err()
     .unwrap();
-    assert!(error.message.starts_with("Native journal is missing"));
+    assert!(
+        error
+            .message
+            .starts_with("Native directory metadata is missing")
+    );
     assert_eq!(
         tokio::fs::metadata(controller.file(&id, "log"))
             .await
@@ -2066,7 +1876,7 @@ async fn native_project_import_uses_the_current_generation_and_preserves_retaine
             )),
         },
     );
-    let view = block::view(&controller.state, &run).await.unwrap();
+    let view = directory::view(&controller.state, &run).await.unwrap();
     let retained = view.workspace.join(&project);
     private_dir(&retained).await.unwrap();
     tokio::fs::write(retained.join("file"), b"private edits")
@@ -2104,102 +1914,6 @@ async fn native_project_import_uses_the_current_generation_and_preserves_retaine
 }
 
 #[tokio::test]
-async fn scoped_close_contention_measurement() {
-    use std::os::fd::AsRawFd;
-
-    fn cpu_us() -> u64 {
-        let mut time: libc::timespec = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) },
-            0
-        );
-        time.tv_sec as u64 * 1_000_000 + time.tv_nsec as u64 / 1_000
-    }
-
-    let (_fixture, controller) = fixture().await;
-    let bytes = vec![0x5a; 4096];
-    let path = controller.state.join("measurement-file");
-    tokio::fs::write(&path, &bytes).await.unwrap();
-    let mut samples = Vec::new();
-    for trial in 0..8 {
-        for legacy in if trial % 2 == 0 {
-            [true, false]
-        } else {
-            [false, true]
-        } {
-            let held = disk::lock(&controller.state).await.unwrap();
-            let unrelated = tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                drop(held);
-            });
-            let started = std::time::Instant::now();
-            let cpu = cpu_us();
-            let mut sample = Value::Null;
-            let close_io = async {
-                let admission_us = started.elapsed().as_micros() as u64;
-                let writing = std::time::Instant::now();
-                let mut file = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&path)
-                    .await
-                    .unwrap();
-                file.write_all(&bytes).await.unwrap();
-                file.sync_all().await.unwrap();
-                let write_us = writing.elapsed().as_micros() as u64;
-                let advice = unsafe {
-                    libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED)
-                };
-                let reading = std::time::Instant::now();
-                let cold_hinted = tokio::fs::read(&path).await.unwrap();
-                let cold_hint_us = reading.elapsed().as_micros() as u64;
-                let reading = std::time::Instant::now();
-                let warm = tokio::fs::read(&path).await.unwrap();
-                let warm_us = reading.elapsed().as_micros() as u64;
-                assert_eq!(cold_hinted, bytes);
-                assert_eq!(warm, bytes);
-                sample = json!({
-                    "legacyGlobalDrain": legacy,
-                    "trial": trial,
-                    "admissionUs": admission_us,
-                    "writeAndFsyncUs": write_us,
-                    "coldHintReadUs": cold_hint_us,
-                    "warmReadUs": warm_us,
-                    "coldHintStatus": advice,
-                    "fileBytes": tokio::fs::metadata(&path).await.unwrap().len(),
-                    "processCpuUs": cpu_us().saturating_sub(cpu),
-                    "hash": blake3::hash(&warm).to_hex().to_string(),
-                });
-                Ok(block::Completion::Flushed)
-            };
-            if legacy {
-                // Exact admission sequence of ADR0077, under the same real
-                // pool lock as the candidate. No network latency model.
-                drop(disk::lock(&controller.state).await.unwrap());
-                close_io.await.unwrap();
-            } else {
-                StorageClose::default().finish(close_io).await.unwrap();
-            }
-            unrelated.await.unwrap();
-            samples.push(sample);
-        }
-    }
-    eprintln!(
-        "NATIVE_CLOSE_GATE_MEASUREMENT {}",
-        json!({
-            "samples": samples,
-            "unrelatedPoolHoldMs": 50,
-            "fixture": "4KiB raw host file, same bytes; no journal or object encoding changed",
-            "coldRead": "per-file DONTNEED hint after fsync; residency not asserted",
-            "host": std::env::var("ImageVersion").unwrap_or_else(|_| "unspecified".into()),
-            "cpus": std::thread::available_parallelism().unwrap().get(),
-            "kernel": std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap().trim(),
-            "cpuMeasurement": "process CPU; run this test alone (nextest or --exact)",
-            "scope": "controlled production-gate contention fixture, not production/ublk latency",
-        })
-    );
-}
-
-#[tokio::test]
 async fn first_close_drain_does_not_wait_for_an_unrelated_pool_operation() {
     let (_fixture, controller) = fixture().await;
     // This is the production pool gate used by seed transfers and policy
@@ -2208,7 +1922,7 @@ async fn first_close_drain_does_not_wait_for_an_unrelated_pool_operation() {
     let mut close = StorageClose::default();
     let result = tokio::time::timeout(
         Duration::from_millis(250),
-        close.finish(async { Ok(block::Completion::Flushed) }),
+        close.finish(async { Ok(directory::Completion::Flushed) }),
     )
     .await;
     drop(unrelated);
@@ -2216,7 +1930,7 @@ async fn first_close_drain_does_not_wait_for_an_unrelated_pool_operation() {
         result.is_ok(),
         "unrelated pool ownership blocked the first close drain"
     );
-    assert_eq!(result.unwrap().unwrap(), block::Completion::Flushed);
+    assert_eq!(result.unwrap().unwrap(), directory::Completion::Flushed);
 }
 
 #[tokio::test]
@@ -2260,7 +1974,7 @@ async fn close_drains_admitted_mutations_then_allows_policy_changes_and_refuses_
                 .finish(async {
                     entered.notify_one();
                     release.notified().await;
-                    Ok(block::Completion::Flushed)
+                    Ok(directory::Completion::Flushed)
                 })
                 .await
         }
@@ -2308,7 +2022,10 @@ async fn close_drains_admitted_mutations_then_allows_policy_changes_and_refuses_
     };
     let result = tokio::time::timeout(Duration::from_secs(2), result).await;
     release.notify_one();
-    assert_eq!(closing.await.unwrap().unwrap(), block::Completion::Flushed);
+    assert_eq!(
+        closing.await.unwrap().unwrap(),
+        directory::Completion::Flushed
+    );
     result.unwrap().unwrap();
 }
 
@@ -2377,7 +2094,7 @@ async fn failed_native_flush_survives_read_only_final_write_after_cleanup() {
     use std::os::unix::fs::PermissionsExt;
     let (_fixture, controller) = fixture().await;
     let attempt = crate::config::id();
-    let (code, failed) = completion_status(1, block::Completion::FailedFlush);
+    let (code, failed) = completion_status(1, directory::Completion::FailedFlush);
     let record = exit_record(code, failed, None);
     controller.active.lock().await.insert(
         attempt.clone(),
@@ -2471,7 +2188,7 @@ async fn failed_native_flush_survives_read_only_final_write_after_cleanup() {
             json!({ "StatusCode": 70, "FinalizationFailed": true })
         );
     }
-    let (code, failed) = completion_status(1, block::Completion::Flushed);
+    let (code, failed) = completion_status(1, directory::Completion::Flushed);
     assert_eq!(
         serde_json::from_str::<Value>(&exit_record(code, failed, None)).unwrap(),
         json!({ "StatusCode": 1, "PhysicalFinalized": true })
@@ -2612,7 +2329,7 @@ async fn artifact_fixture() -> (tempfile::TempDir, Controller, String, String, P
     let run = crate::config::id();
     let attempt = crate::config::id();
     let stage = controller.data.join("runs").join(&run);
-    let environment = workspace::directory(&controller.state, &run).unwrap();
+    let environment = workspace::workload(&controller.state, &run).unwrap();
     for directory in [
         stage.join("workspace"),
         stage.join("home"),
@@ -2741,7 +2458,7 @@ async fn queued_live_routes_do_not_delay_close_or_admit_after_cancellation() {
         let mut close = StorageClose::new(live_access);
         let closed = tokio::time::timeout(
             Duration::from_millis(250),
-            close.finish(async { Ok(block::Completion::Flushed) }),
+            close.finish(async { Ok(directory::Completion::Flushed) }),
         )
         .await;
         let still_held = crate::file_lock::exclusive(
@@ -2751,7 +2468,7 @@ async fn queued_live_routes_do_not_delay_close_or_admit_after_cancellation() {
         .is_err();
         drop(unrelated);
         let rejected = tokio::time::timeout(Duration::from_secs(2), pending).await;
-        assert_eq!(closed.unwrap().unwrap(), block::Completion::Flushed);
+        assert_eq!(closed.unwrap().unwrap(), directory::Completion::Flushed);
         assert!(still_held);
         assert_eq!(rejected.unwrap().unwrap_err().status, 403);
         assert!(!controller.state.join("exports").exists());
@@ -2851,7 +2568,7 @@ async fn assert_interrupted_artifact_drain(request_timeout: bool) {
             StorageClose::new(live_access)
                 .finish(async {
                     entered.notify_one();
-                    Ok(block::Completion::Flushed)
+                    Ok(directory::Completion::Flushed)
                 })
                 .await
         }
@@ -2873,7 +2590,7 @@ async fn assert_interrupted_artifact_drain(request_timeout: bool) {
     );
     assert_eq!(
         closed.unwrap().unwrap().unwrap(),
-        block::Completion::Flushed
+        directory::Completion::Flushed
     );
     assert_eq!(
         tokio::fs::read(path).await.unwrap(),
@@ -3561,72 +3278,6 @@ async fn identified_native_retirement_preserves_a_shared_manager_namespace() {
 }
 
 #[tokio::test]
-async fn legacy_native_cleanup_hints_preserve_the_completed_replacement() {
-    let (_fixture, controller) = fixture().await;
-    let (run, old, fresh, retirement) = (
-        crate::config::id(),
-        crate::config::id(),
-        crate::config::id(),
-        crate::config::id(),
-    );
-    tokio::fs::write(controller.file(&old, "log"), b"legacy private output")
-        .await
-        .unwrap();
-    let old_root = controller.state.join("roots").join(&old);
-    private_dir(&old_root).await.unwrap();
-    tokio::fs::write(old_root.join("home"), b"legacy private home")
-        .await
-        .unwrap();
-    let endpoint = format!("/disks/{run}/delete");
-    let body = json!({ "retirementId":retirement,"attempts":[old] });
-    assert_eq!(
-        route(controller.clone(), request(&endpoint, &body))
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
-    assert!(!controller.file(&old, "log").exists());
-    assert!(!old_root.exists());
-    let disk = workspace::directory(&controller.state, &run).unwrap();
-    tokio::fs::write(disk.join("replacement"), b"new disk")
-        .await
-        .unwrap();
-    tokio::fs::write(controller.file(&fresh, "run"), run.as_bytes())
-        .await
-        .unwrap();
-    tokio::fs::write(controller.file(&fresh, "log"), b"new private output")
-        .await
-        .unwrap();
-    let fresh_root = controller.state.join("roots").join(&fresh);
-    private_dir(&fresh_root).await.unwrap();
-    tokio::fs::write(fresh_root.join("home"), b"new private home")
-        .await
-        .unwrap();
-    assert_eq!(
-        route(controller.clone(), request(&endpoint, &body))
-            .await
-            .unwrap()
-            .status(),
-        200
-    );
-    assert_eq!(
-        tokio::fs::read(disk.join("replacement")).await.unwrap(),
-        b"new disk"
-    );
-    assert_eq!(
-        tokio::fs::read(controller.file(&fresh, "log"))
-            .await
-            .unwrap(),
-        b"new private output"
-    );
-    assert_eq!(
-        tokio::fs::read(fresh_root.join("home")).await.unwrap(),
-        b"new private home"
-    );
-}
-
-#[tokio::test]
 async fn late_retirement_retry_preserves_the_next_native_environment() {
     let (_fixture, controller) = fixture().await;
     let run = crate::config::id();
@@ -3665,90 +3316,6 @@ async fn late_retirement_retry_preserves_the_next_native_environment() {
         std::fs::read(root.join("data/new")).unwrap(),
         b"next environment"
     );
-}
-
-#[tokio::test]
-#[ignore = "requires privileged block-device and mount inventory access"]
-async fn native_retirement_recovers_an_orphaned_legacy_block_attachment() {
-    use std::{ffi::CString, os::unix::fs::FileTypeExt};
-
-    let (_fixture, controller) = fixture().await;
-    let run = crate::config::id();
-    let root = workspace::directory(&controller.state, &run).unwrap();
-    let jail = controller
-        .state
-        .join("native-block")
-        .join(&run)
-        .join("root");
-    private_dir(&root.join("data")).await.unwrap();
-    private_dir(&jail).await.unwrap();
-    tokio::fs::write(root.join("block-initialized"), b"1")
-        .await
-        .unwrap();
-    let attachment = jail.join("disk.blk");
-    let attachment_path = CString::new(attachment.as_os_str().as_encoded_bytes()).unwrap();
-    // Match a controller that lost its old device and journal before it
-    // could unlink the private attachment or write the retirement receipt.
-    let (major, minor) = (259, 1 << 19);
-    assert!(!Path::new(&format!("/sys/dev/block/{major}:{minor}")).exists());
-    assert_eq!(
-        unsafe {
-            libc::mknod(
-                attachment_path.as_ptr(),
-                libc::S_IFBLK | 0o600,
-                libc::makedev(major, minor),
-            )
-        },
-        0,
-        "{}",
-        std::io::Error::last_os_error()
-    );
-    assert!(
-        attachment
-            .symlink_metadata()
-            .unwrap()
-            .file_type()
-            .is_block_device()
-    );
-
-    let retirement = crate::config::id();
-    let path = format!("/disks/{run}/delete");
-    let body = json!({ "retirementId": retirement });
-    let owner = crate::file_lock::exclusive(&root.join("owner.lock"), "active").unwrap();
-    assert!(
-        route(controller.clone(), request(&path, &body))
-            .await
-            .unwrap_err()
-            .is_conflict()
-    );
-    assert!(attachment.symlink_metadata().is_ok());
-    assert!(
-        !controller
-            .state
-            .join("disk-retirements")
-            .join(&run)
-            .join(&retirement)
-            .exists()
-    );
-    drop(owner);
-
-    // A different receipt also exercises an interrupted unlink whose parent
-    // survives. The retry must synchronize it even though the run is gone.
-    let interrupted_after_unlink = crate::config::id();
-    for retirement in [&retirement, &retirement, &interrupted_after_unlink] {
-        let body = json!({ "retirementId": retirement });
-        let response = route(controller.clone(), request(&path, &body))
-            .await
-            .unwrap();
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let receipt: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(receipt["deleted"], true);
-        assert_eq!(receipt["retirementId"], retirement.as_str());
-        assert!(receipt["poolStamp"].is_object());
-        assert!(!jail.parent().unwrap().exists());
-    }
 }
 
 #[tokio::test]
@@ -3801,14 +3368,11 @@ async fn deleting_a_managed_workspace_does_not_follow_its_symlink_or_remove_unre
     tokio::fs::write(directory.join("unrelated"), b"preserved")
         .await
         .unwrap();
-    let stale = directory.join("stale-legacy");
     let stage = controller.data.join("runs").join(&run);
-    for tree in [&stale, &stage] {
-        tokio::fs::create_dir_all(tree).await.unwrap();
-        tokio::fs::write(tree.join("scratch"), b"retained bytes")
-            .await
-            .unwrap();
-    }
+    tokio::fs::create_dir_all(&stage).await.unwrap();
+    tokio::fs::write(stage.join("scratch"), b"retained bytes")
+        .await
+        .unwrap();
     for _ in 0..2 {
         let response = route(
             controller.clone(),
@@ -3825,7 +3389,6 @@ async fn deleting_a_managed_workspace_does_not_follow_its_symlink_or_remove_unre
         let receipt: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(receipt["deleted"], true);
         assert!(receipt["poolStamp"].is_object());
-        assert!(!stale.exists());
         assert!(!stage.exists());
     }
     assert_eq!(

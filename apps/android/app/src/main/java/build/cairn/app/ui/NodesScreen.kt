@@ -330,7 +330,7 @@ fun NodesScreen(
                             }
                             if (technical) {
                                 Text(
-                                    "Détecté : ${node.capabilities.cpu} CPU · ${formatMiB(node.capabilities.memoryMiB)} RAM · ${formatMiB(node.capabilities.diskMiB)} disque · ${if (node.capabilities.backend == NATIVE_BACKEND) "ublk ${if (node.capabilities.ublk) "disponible" else "indisponible"}" else "KVM ${if (node.capabilities.kvm) "disponible" else "indisponible"}"}",
+                                    "Détecté : ${node.capabilities.cpu} CPU · ${formatMiB(node.capabilities.memoryMiB)} RAM · ${formatMiB(node.capabilities.diskMiB)} disque${if (node.capabilities.backend == NATIVE_BACKEND) "" else " · KVM ${if (node.capabilities.kvm) "disponible" else "indisponible"}"}",
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                                 node.usage?.let {
@@ -448,7 +448,7 @@ fun NodesScreen(
                 }
             if (backend == "native")
                 Text(
-                    "Linux x86-64 avec systemd et le pilote noyau ublk. Le GPU reste utilisable par le bureau, mais les travaux intensifs peuvent le ralentir. L’isolation est plus faible qu’une VM."
+                    "Linux x86-64 avec systemd et un système de fichiers avec quotas de projet. Le GPU reste utilisable par le bureau, mais les travaux intensifs peuvent le ralentir. L’isolation est plus faible qu’une VM."
                 )
             val address = directAddress
             if (address == null)
@@ -494,7 +494,7 @@ fun NodesScreen(
                 if (command != null) {
                     Text(
                         if (it.backend == "native")
-                            "1. Sur la machine Linux x86-64 avec Python 3, curl, systemd, e2fsprogs et le module noyau ublk_drv, lancez :"
+                            "1. Sur la machine Linux x86-64 avec Python 3, curl, systemd et e2fsprogs, lancez :"
                         else
                             "1. Sur la machine Linux (x86-64 avec KVM, Docker, curl et systemd), lancez :"
                     )

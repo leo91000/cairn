@@ -1088,11 +1088,7 @@ large text wraps. It is a polite live region for accessibility services. At
 normal text size the pills keep their single-line capsule look and heights.
 `pagingErrorFitsANarrowScreenWithLargeText` checks a 320 dp width at 150% text.
 
-Native ublk storage and retention: native Linux and VM conversations use local
-journals and immutable local base blocks. Inactive environments retain their
-whole disk until expiration or deletion; same-node resume reopens it locally.
-Web and Android show storage pressure and local consolidation from the same
-backend status. History, attachments and published artifacts remain on the manager.
+Native Linux conversations keep local directories. VM conversations keep local ext4 images. Both apps show storage pressure and allow same-node resume.
 
 VM nodes no longer expose a FUSE capability or diagnostic. Web removes its stale
 FUSE message; Android already has no FUSE field or message. Both use the existing
@@ -1366,7 +1362,7 @@ or space reclaimable by evicting an inactive environment. The node and run
 responses used by public MCP and `cairn_installation` expose the same local
 accounting (`unconsolidatedBytes`) and omit the obsolete backup view. Android
 uses native French labels; web uses its execution panel and node capacity details.
-Both apps describe missing ublk as a prerequisite for local conversation disks.
+Both apps describe the native filesystem prerequisite and omit the ublk capability and diagnostic. Public MCP and `cairn_installation` expose the same node capability payload.
 
 ## Expiring conversation links
 

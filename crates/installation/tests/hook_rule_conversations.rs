@@ -1411,7 +1411,6 @@ async fn native_node(f: &Fixture, accounts: &Value) -> Value {
         "capabilities": {
             "nativeModeProtocol": 1,
             "backend": "native",
-            "ublk": true,
             "os": "linux",
             "arch": "x86_64",
             "cpu": 4,

@@ -15,6 +15,73 @@ use std::{
     time::Duration,
 };
 
+#[derive(Debug, PartialEq, Eq)]
+struct NamespaceMount {
+    path: std::path::PathBuf,
+    inode: u64,
+}
+
+impl NamespaceMount {
+    fn open(&self) -> io::Result<fs::File> {
+        let file = fs::File::open(&self.path).map_err(|error| {
+            io::Error::other(format!(
+                "Cannot open retained mount namespace at {}: {error}",
+                self.path.display()
+            ))
+        })?;
+        if file.metadata()?.ino() != self.inode
+            || unsafe { libc::ioctl(file.as_raw_fd(), 0xb703) } != libc::CLONE_NEWNS
+        {
+            return Err(io::Error::other(
+                "Retained mount namespace identity changed",
+            ));
+        }
+        Ok(file)
+    }
+}
+
+fn namespace_mounts(mounts: &str) -> io::Result<Vec<NamespaceMount>> {
+    let mut paths = Vec::new();
+    for line in mounts.lines() {
+        let Some((fields, filesystem)) = line.split_once(" - ") else {
+            return Err(io::Error::other("Invalid mount table"));
+        };
+        if filesystem.split_whitespace().next() != Some("nsfs") {
+            continue;
+        }
+        let fields = fields.split_whitespace().collect::<Vec<_>>();
+        let identity = fields
+            .get(3)
+            .ok_or_else(|| io::Error::other("Invalid namespace mount"))?;
+        let (kind, inode) = identity
+            .split_once(":[")
+            .and_then(|(kind, inode)| {
+                inode
+                    .strip_suffix(']')
+                    .and_then(|inode| inode.parse::<u64>().ok())
+                    .map(|inode| (kind, inode))
+            })
+            .filter(|(_, inode)| *inode > 0)
+            .ok_or_else(|| io::Error::other("Invalid namespace mount identity"))?;
+        match kind {
+            // Network and other non-mount namespaces retain no filesystem mount
+            // graph. Their paths can be hidden by a later /run overmount.
+            "net" | "uts" | "ipc" | "pid" | "pid_for_children" | "user" | "cgroup" | "time"
+            | "time_for_children" => continue,
+            "mnt" => {}
+            _ => return Err(io::Error::other("Unknown namespace mount type")),
+        }
+        let path = fields
+            .get(4)
+            .ok_or_else(|| io::Error::other("Invalid namespace mount"))?;
+        paths.push(NamespaceMount {
+            path: unescape(path)?,
+            inode,
+        });
+    }
+    Ok(paths)
+}
+
 struct Source {
     path: PathBuf,
     directory: File,
@@ -345,7 +412,7 @@ fn inspect_namespace(namespace: File, device: String, root: PathBuf) -> io::Resu
                     return Ok(true);
                 }
             }
-            for reference in crate::native::block::holders::namespace_mounts(&mounts)? {
+            for reference in namespace_mounts(&mounts)? {
                 pending.push(reference.open()?);
             }
         }
@@ -515,9 +582,7 @@ fn remaining(source: &Source) -> io::Result<usize> {
     let mut namespaces = BTreeMap::new();
     let mut remaining = 0;
     let current = std::process::id().to_string();
-    for reference in
-        crate::native::block::holders::namespace_mounts(&read(Path::new("/proc/self/mountinfo"))?)?
-    {
+    for reference in namespace_mounts(&read(Path::new("/proc/self/mountinfo"))?)? {
         let namespace = reference.open()?;
         let metadata = namespace.metadata()?;
         namespaces.insert((metadata.dev(), metadata.ino()), namespace);
@@ -562,25 +627,6 @@ async fn scopes(source: &Arc<Source>) -> Result<BTreeMap<String, Scope>> {
         .await
         .map_err(Error::internal)?
         .map_err(Into::into)
-}
-
-/// Legacy managed temporary files live on the control filesystem, without a
-/// project quota. After execution fencing, prove their exact pinned subtree is
-/// unused. This inventory never signals processes or shared-filesystem peers.
-pub(in crate::native) async fn require_unused_legacy_temporary(path: &Path) -> Result<()> {
-    let source = Arc::new(Source::open_tree(path, false)?);
-    source.revalidate()?;
-    let observing = source.clone();
-    let remaining = tokio::task::spawn_blocking(move || remaining(&observing))
-        .await
-        .map_err(Error::internal)??;
-    source.revalidate()?;
-    if remaining != 0 {
-        return Err(Error::conflict(
-            "Legacy native temporary files still have consumers; cleanup will retry.",
-        ));
-    }
-    Ok(())
 }
 
 /// Workload and daemon fencing precede this call. Only a positively attributed
@@ -961,34 +1007,6 @@ mod tests {
             .unwrap(),
             Path::new("/subtree/native/ours/workload")
         );
-    }
-
-    #[test]
-    fn legacy_temporary_identity_uses_its_exact_filesystem_subtree_without_a_project() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("tmp");
-        fs::create_dir(&path).unwrap();
-        let source = Source::open_tree(&path, false).unwrap();
-        assert!(source.project.is_none());
-        source.revalidate().unwrap();
-        let mounts = format!(
-            "1 0 {} {} /tmp rw - ext4 /dev/test rw\n",
-            source.device,
-            source.filesystem_root.display()
-        );
-        assert!(source.owns_mount(
-            &source.device,
-            &origin(Path::new("/tmp/work"), &source.device, &mounts).unwrap()
-        ));
-        let peer = source
-            .filesystem_root
-            .parent()
-            .unwrap()
-            .join("other/tmp/work");
-        assert!(!source.owns_mount(&source.device, &peer));
-        fs::rename(&path, root.path().join("retired")).unwrap();
-        fs::create_dir(&path).unwrap();
-        assert!(source.revalidate().is_err());
     }
 
     #[test]

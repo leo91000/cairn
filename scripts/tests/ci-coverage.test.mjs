@@ -573,19 +573,6 @@ describe('parallel CI coverage', () => {
     expect(runInNewContext(expression, { ...context, validationOnly: false })).toBe('pr-base')
   })
 
-  it('prepares the kernel driver before the native device observation test', () => {
-    const steps = quality.jobs.backend.steps
-    const driver = steps.findIndex(step => step.name === 'Prepare ublk for native device observation qualification')
-    const probe = steps.findIndex(step => step.run?.includes(`node "\${CI_DIAGNOSTIC_BACKEND_NAMESPACE:-scripts/ci/test-native-namespace.mjs}" --sudo`))
-    expect(driver).toBeGreaterThan(-1)
-    expect(probe).toBeGreaterThan(driver)
-    expect(steps[driver].uses).toBe('./.github/actions/ensure-ublk')
-    const action = parse(readFileSync(new URL('../../.github/actions/ensure-ublk/action.yaml', import.meta.url), 'utf8'))
-    const script = action.runs.steps.map(step => step.run ?? '').join('\n')
-    expect(script).toContain('sudo modprobe ublk_drv')
-    expect(script).toContain('test -c /dev/ublk-control')
-  })
-
   it('observes capacity around actual cold builds without introducing a cache or writer mode', () => {
     const action = parse(readFileSync(new URL('../../.github/actions/observe-rust-build/action.yaml', import.meta.url), 'utf8'))
     expect(Object.keys(action.inputs)).toEqual(['phase'])
@@ -609,7 +596,7 @@ describe('parallel CI coverage', () => {
   it('observes exact archived native fixtures symmetrically while keeping original binaries and qualification flags', () => {
     const steps = quality.jobs['native-runtime'].steps
     const reference = steps.find(step => step.name === 'Qualify the exact reference on the current disposable host')
-    const candidate = steps.find(step => step.name === 'Qualify local disks, ublk, systemd ownership and crash recovery')
+    const candidate = steps.find(step => step.name === 'Qualify local disks, systemd ownership and crash recovery')
     expect(reference.run).toContain('git archive "$REFERENCE_SHA" scripts/tests deploy/nodes/native-host.py')
     // eslint-disable-next-line no-template-curly-in-string -- literal shell fallback is the provenance contract
     expect(candidate.run).toContain('git archive "${DIAGNOSTIC_CANDIDATE:-HEAD}" scripts/tests deploy/nodes/native-host.py')

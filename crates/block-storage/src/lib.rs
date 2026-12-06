@@ -1,8 +1,3 @@
-//! Byte-addressed block devices, digests, metrics, and kernel ublk host disk plumbing.
-pub mod device;
+//! Content digests and sparse block layouts.
 pub mod digest;
 pub mod layout;
-pub mod metrics;
-pub mod ublk;
-
-pub use device::{Disk, DiskWrite, LocalDisk, export};

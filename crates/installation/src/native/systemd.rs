@@ -250,15 +250,6 @@ fn budget_properties(budget: &crate::microvm::budget::Budget) -> Vec<String> {
     ]
 }
 
-/// Begin fencing before aborting a dead backend's I/O. Completion is confirmed
-/// separately so a task blocked in that I/O can exit after the device is stopped.
-pub(super) async fn request_stop(attempt: &str) -> Result<()> {
-    let unit = unit(attempt)?;
-    let _ = output("/usr/bin/systemctl", &["thaw", &unit]).await?;
-    let _ = output("/usr/bin/systemctl", &["--no-block", "stop", &unit]).await?;
-    Ok(())
-}
-
 pub async fn stop_workload(attempt: &str) -> Result<()> {
     stop_workload_in(&super::state_dir(), attempt).await
 }
@@ -528,7 +519,7 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         property("AmbientCapabilities=CAP_DAC_READ_SEARCH".into());
     }
     // Namespace entry and administrator ambient capabilities require chdir
-    // after exec; runner-entry ultimately uses the unchanged agent-visible cwd.
+    // after exec; environment-entry uses the unchanged agent-visible cwd.
     property(format!(
         "WorkingDirectory={}",
         if administrator || launch.conversation.is_some() {
@@ -599,12 +590,10 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
             property(format!("ReadWritePaths=+{}", path_property(destination)?));
         }
     }
-    if launch.plan["environmentProtocol"] == 1 {
-        property(format!(
-            "BindReadOnlyPaths={}:/run/cairn-environment",
-            path_property(&launch.root.with_extension("e"))?
-        ));
-    }
+    property(format!(
+        "BindReadOnlyPaths={}:/run/cairn-environment",
+        path_property(&launch.root.with_extension("e"))?
+    ));
     let original = crate::microvm::plan::Plan::new(launch.plan.clone());
     let empty = launch
         .data
@@ -647,17 +636,7 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
                 path_property(&docker_runtime.join("docker"))?
             ));
         }
-        let channel = launch
-            .data
-            .join("runs")
-            .join(text(launch.plan, "runId"))
-            .join("home")
-            .join(crate::microvm::mcp::SOCKET);
-        let channel = if launch.plan["environmentProtocol"] == 1 {
-            launch.root.with_extension("r").join("mcp.sock")
-        } else {
-            channel
-        };
+        let channel = launch.root.with_extension("r").join("mcp.sock");
         if channel.exists() {
             property(format!(
                 "BindReadOnlyPaths={}:/run/cairn-mcp.sock",
@@ -787,7 +766,7 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
     } else {
         args.extend([
             "--setenv=PATH=/run/cairn-entrypoint:/opt/cairn-native-tools/bin:/home/node/.local/bin:/usr/local/bin:/usr/bin:/bin",
-            "--", "/run/cairn-entrypoint/cairn", if launch.plan["environmentProtocol"] == 1 { "environment-entry" } else { "runner-entry" },
+            "--", "/run/cairn-entrypoint/cairn", "environment-entry",
         ].map(String::from));
     }
     Ok(args)

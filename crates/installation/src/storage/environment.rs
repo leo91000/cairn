@@ -2,7 +2,7 @@
 //!
 //! Ownership is permanent. Reserve the conversation pointer before recording
 //! its physical owner; after the controller has fenced old VMMs, recovery
-//! finishes an interrupted claim. Never move a live journal or follow an alias.
+//! finishes an interrupted claim. Never move a live image or follow an alias.
 use crate::{
     error::{Error, Result},
     file_lock::{self, Guard},
@@ -332,14 +332,14 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let run = crate::config::id();
         let (environment, physical, physical_lock) = prepared(state.path()).await;
-        let journal = physical.join("journal-fixture");
-        std::fs::write(&journal, b"durable bytes").unwrap();
-        let open = std::fs::File::open(&journal).unwrap();
+        let image = physical.join("disk-fixture");
+        std::fs::write(&image, b"durable bytes").unwrap();
+        let open = std::fs::File::open(&image).unwrap();
         let logical_lock = assign(state.path(), &environment, &run).await.unwrap();
         assert_eq!(directory(state.path(), &run).unwrap(), physical);
         assert_eq!(
             open.metadata().unwrap().ino(),
-            std::fs::metadata(journal).unwrap().ino()
+            std::fs::metadata(image).unwrap().ino()
         );
         assert!(lock(state.path(), &run, "busy").await.is_err());
         assert!(file_lock::exclusive(&physical.join("lock"), "busy").is_err());
@@ -363,14 +363,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_mutation_fences_claim_and_existing_disk_is_never_overwritten() {
+    async fn disk_mutation_fences_claim_and_existing_disk_is_never_overwritten() {
         let state = tempfile::tempdir().unwrap();
         let run = crate::config::id();
         let (environment, physical, _lock) = prepared(state.path()).await;
-        let legacy = lock(state.path(), &run, "busy").await.unwrap();
+        let existing = lock(state.path(), &run, "busy").await.unwrap();
         assert!(assign(state.path(), &environment, &run).await.is_err());
-        std::fs::write(legacy.directory.join("runtime.json"), b"existing").unwrap();
-        drop(legacy);
+        std::fs::write(existing.directory.join("runtime.json"), b"existing").unwrap();
+        drop(existing);
         assert!(assign(state.path(), &environment, &run).await.is_err());
         assert!(!physical.join(OWNER).exists());
     }
@@ -418,11 +418,11 @@ mod tests {
         let run = crate::config::id();
         let (environment, physical, lock) = prepared(state.path()).await;
         persist(&physical.join(OWNER), &run).await.unwrap();
-        std::fs::write(physical.join("journal-fixture"), b"owned").unwrap();
+        std::fs::write(physical.join("disk-fixture"), b"owned").unwrap();
         drop(lock); // Controller's PID fence has completed.
         recover(state.path()).await.unwrap();
         assert_eq!(directory(state.path(), &run).unwrap(), physical);
-        assert!(physical.join("journal-fixture").exists());
+        assert!(physical.join("disk-fixture").exists());
         assert!(
             assign(state.path(), &environment, &crate::config::id())
                 .await
@@ -447,18 +447,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claimed_crash_conflicting_with_legacy_disk_preserves_both() {
+    async fn claimed_crash_conflicting_with_an_existing_disk_preserves_both() {
         let state = tempfile::tempdir().unwrap();
         let run = crate::config::id();
         let (_, physical, lock) = prepared(state.path()).await;
         persist(&physical.join(OWNER), &run).await.unwrap();
-        let legacy = state.path().join("disks").join(&run);
-        private_dir(&legacy).await.unwrap();
-        std::fs::write(legacy.join("lazy-fixture"), b"old").unwrap();
+        let existing = state.path().join("disks").join(&run);
+        private_dir(&existing).await.unwrap();
+        std::fs::write(existing.join("retained-fixture"), b"old").unwrap();
         drop(lock);
         assert!(recover(state.path()).await.is_err());
         assert!(physical.join(OWNER).exists());
-        assert_eq!(std::fs::read(legacy.join("lazy-fixture")).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(existing.join("retained-fixture")).unwrap(),
+            b"old"
+        );
     }
 
     #[tokio::test]

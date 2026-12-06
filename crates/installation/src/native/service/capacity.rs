@@ -245,18 +245,15 @@ impl Controller {
 
     pub(super) async fn apply_growth(&self, reply: &Value) -> Result<()> {
         let limit = self.disk_limit().await?;
-        let enable_active_only =
-            reply["protocol"] == 1 && reply["nativePoolActiveAllowancesOnly"] == true;
+        if reply["protocol"] != 1 {
+            return Ok(());
+        }
         {
             let mut current = self.capacity.lock().await;
             let mut proposed = current.clone();
             proposed.apply(reply, limit);
             let active_only = disk::active_allowances_only(&self.state);
-            let reconcile = if active_only {
-                proposed.promised_bytes() > current.promised_bytes()
-            } else {
-                enable_active_only
-            };
+            let reconcile = !active_only || proposed.promised_bytes() > current.promised_bytes();
             if !reconcile {
                 current.apply(reply, limit);
                 return Ok(());
@@ -281,9 +278,8 @@ impl Controller {
             }
             Err(error) => return Err(error),
         };
-        if enable_active_only {
-            disk::use_active_allowances(&self.state).await?;
-        }
+        // Persist the runtime's reconciliation under the same gate as admission.
+        disk::use_active_allowances(&self.state).await?;
         let limit = self.disk_limit().await?;
         let current = Arc::new(self.capacity.lock().await.clone());
         let mut proposed = (*current).clone();
@@ -488,20 +484,20 @@ impl Controller {
     ) -> Result<PreparationSpace> {
         let run = text(plan, "runId");
         let root = workspace::directory(&self.state, run)?;
-        let has_journal = block::exists(&self.state, run).await?;
-        let current = if has_journal {
-            0
+        let workload = workspace::workload(&self.state, run)?;
+        let retained = directory::exists(&self.state, run).await?;
+        let current = if retained {
+            super::super::quota::usage(&workload)?
         } else {
-            disk::bytes_if_present(&root.join("data")).await?
+            disk::bytes_if_present(&workload.join("data")).await?
         };
-        let assigned_base = has_journal && root.join("file-owner.json").exists();
         let mut base_key = None;
         let mut spare_key = None;
         let mut project_bytes = None;
-        let seed = if assigned_base {
-            0
-        } else if !root.join("initialized").exists()
-            && !root.join("data/.cairn-seed-complete").exists()
+        let prepared_base = retained && root.join("file-owner.json").exists();
+        let seed = if !prepared_base
+            && !root.join("initialized").exists()
+            && !workload.join("data/.cairn-seed-complete").exists()
         {
             let source = Plan::new(plan.clone())
                 .imports()
@@ -519,7 +515,7 @@ impl Controller {
                     .ok_or_else(|| Error::bad("Missing native disk size."))?;
                 if let Some(base) = self.bases().lookup(&descriptors, size).await? {
                     base_key = Some(base.key.clone());
-                    if !has_journal && self.bases().claimable_spare(run, &base.key)? {
+                    if !retained && self.bases().claimable_spare(run, &base.key)? {
                         spare_key = Some(base.key);
                         0
                     } else {
@@ -743,7 +739,7 @@ impl Controller {
             "Wrong native artifact scope.",
             move |controller, run, stop, admitted| async move {
                 let plan = controller.plan(&attempt).await?;
-                let view = block::view(&controller.state, &run).await?;
+                let view = directory::view(&controller.state, &run).await?;
                 let path = Path::new(text(&value, "path"));
                 let project_root = Path::new(text(&plan, "projectRoot"));
                 let (source, allowed) = if let Ok(relative) = path.strip_prefix(project_root) {
@@ -756,7 +752,7 @@ impl Controller {
                 ) {
                     (view.output.join(relative), view.output.clone())
                 } else if let Ok(relative) = path.strip_prefix("/tmp") {
-                    let temporary = block::temporary(&controller.state, &run).await?;
+                    let temporary = directory::temporary(&controller.state, &run)?;
                     (temporary.join(relative), temporary)
                 } else {
                     return Err(Error::forbidden(
@@ -824,7 +820,7 @@ impl Controller {
                     if tokio::fs::canonicalize(&source).await? != source {
                         return Err(Error::bad("Native project seed changed location."));
                     }
-                    let view = block::view(&controller.state, &run).await?;
+                    let view = directory::view(&controller.state, &run).await?;
                     let target = view.workspace.join(&project);
                     if !target.exists() {
                         let data = view.filesystem_of(&view.workspace)?;
@@ -832,7 +828,7 @@ impl Controller {
                         // rename, and do not walk all lazy files to estimate free space.
                         let staged = tempfile::tempdir_in(data)?;
                         let received = staged.path().join("project");
-                        let remaining = block::free_bytes(data)?;
+                        let remaining = directory::free_bytes(data)?;
                         let pool = workspace::data_root(&controller.state);
                         let policy = storage::policy::for_node(&plan["storage"]["policy"])?;
                         let (reservation, budget) = controller

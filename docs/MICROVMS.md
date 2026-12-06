@@ -67,11 +67,8 @@ command plans use the ordinary cold lifecycle. `/health` reports `retained` and
 Each resumed turn gets a new attempt lease, renewed managed-account login and
 thread/MCP configuration. CPU pause and retention share the attempt's safety-control lock;
 no guest process runs while retained. Background guest processes pause with the
-VM and can resume on its next turn. Repeated disk publication holds a per-VM
-capture barrier and leaves CPUs paused; it never closes the mounted source's
-read cancellation token. The persisted disk, journal and acknowledged publication
-remain the recovery authority after eviction or a controller crash. RAM retention
-is only an optimization. See [the retention decision](adr/0020-paused-conversation-retention.md).
+VM and can resume on its next turn. The retained ext4 image holds the durable
+workspace after eviction or a controller crash. RAM retention is an optimization. See [the retention decision](adr/0020-paused-conversation-retention.md).
 
 Archive imports use length-prefixed binary chunks of at most 64 KiB and an
 explicit zero-length end marker. Control messages remain bounded JSON. Imports
@@ -130,10 +127,8 @@ include the private project root in their writable roots.
 
 Loaded projects are also recorded on the run, independently of the worker's
 checkpoint writes. Resuming merges that catalog into the saved execution plan;
-the persistent guest disk retains edits, Git history and caches. Legacy VM
-conversations keep their existing eagerly prepared workspaces and can open
-additional authorized projects after resuming. A failed transfer
-can be retried with `open_project`. The manager never mounts or reads the guest's
+the persistent guest disk retains edits, Git history and caches. A failed
+transfer can be retried with `open_project`. The manager never mounts or reads the guest's
 writable filesystem. Independent VM disks do not take shared-host project locks;
 local development executions retain those locks.
 
@@ -198,7 +193,7 @@ that physical capacity. Free-page reporting and cooperative ballooning return
 unused guest memory to the host. Above 85% of the RAM budget, running guests
 give memory back while keeping 1 GiB available; below 75%, they get it back.
 This rebalancing skips a VM while idle retention owns its balloon, from its
-statistics read until the CPUs pause. Disk budgets bound local journals and caches;
+statistics read until the CPUs pause. Disk budgets bound direct images and their active reservations;
 retained disks keep their logical size. See [the shared-budget decision](adr/0012-shared-node-budgets.md).
 Guest RAM is anonymous memory; ballooning and free-page reporting let the guest
 return unused pages to the host. Without host swap, a peak above `memory.high` stalls every VM and can still
@@ -336,24 +331,12 @@ restart scenario. The supported lifecycle remains fresh guest boot from disk;
 VM suspension keeps the live process and nested KVM state; it does not serialize
 Firecracker memory snapshots.
 
-## Required block transport
+## VM disk format
 
-VM data disks use managed ublk devices through Firecracker native virtio-blk Async.
-A single flat ext4 filesystem keeps the existing journal, manifest, publication
-receipts and recovery rules. Transport changes do not convert persisted disks.
-Native host execution continues to mount ext4 on the same managed ublk backend.
+Firecracker attaches each retained `data.ext4` image through its asynchronous
+virtio-blk file backend. The controller reserves the image's writable capacity
+and checks its ext4 filesystem before boot. Guest discard returns unused extents
+to the host filesystem. On restart, project mounts are reconstructed from their
+durable publication records, including the private source of a restricted project.
 
-Every VM host needs `ublk_drv`, `/dev/ublk-control`, enabled io_uring and the
-runner's `SYS_RESOURCE` capability for I/O flusher progress. The host supervisors
-check these requirements and detect the character and block device classes before
-stopping an existing workload. Block transport and filesystem layout have no selector: VM disks always use
-ublk and a single flat ext4 filesystem.
-There is no fallback backend.
-
-For direct Compose deployments, load `ublk_drv` and set `CAIRN_UBLK_CHAR_MAJOR`
-from the `ublk-char` entry in `/proc/devices`, and `CAIRN_UBLK_BLOCK_MAJOR` from
-its block `ublk` or `blkext` entry. Compose requires these values and exposes only
-the controller and those dynamic device classes. Existing installations must
-refresh their host supervisor (rerunning the installer preserves their identity
-and storage), or provision these permissions before adopting an ublk-only image.
-See [the rollout decision](adr/0055-ublk-only-vm-storage.md).
+See [conversation storage operations](CONVERSATION-STORAGE-OPERATIONS.md).

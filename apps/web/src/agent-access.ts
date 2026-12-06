@@ -334,7 +334,6 @@ function currentRunner(): ExecutionNode {
     tags: [],
     capabilities: {
       backend: 'firecracker',
-      ublk: false,
 
       nativeModeProtocol: 0,
       diskTotalMiB: 0,

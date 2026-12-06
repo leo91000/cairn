@@ -137,8 +137,6 @@ pub(super) fn require_no_mounts(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A new execution invalidates restore idempotence after acquiring exclusive
-/// ownership. Retrying an old backup after later work must really restore it.
 pub async fn execution_ownership(state: &Path, run: &str) -> Result<crate::file_lock::Guard> {
     super::cleanup::check(state, run)?;
     let root = directory(state, run)?;
@@ -147,11 +145,6 @@ pub async fn execution_ownership(state: &Path, run: &str) -> Result<crate::file_
         &root.join("owner.lock"),
         "Native workspace is still active.",
     )?;
-    if root.join("block-restore.pending.json").exists() {
-        return Err(Error::conflict(
-            "Native block restore must finish before execution resumes.",
-        ));
-    }
     Ok(owner)
 }
 
@@ -190,7 +183,7 @@ pub(super) async fn copy_admitted(
 }
 
 /// Files received through nodes::files are already synced; sync each directory
-/// from leaves upward before a journal can name this prepared tree.
+/// from leaves upward before publishing the prepared tree.
 pub async fn sync_directories(root: &Path) -> Result<()> {
     let mut pending = vec![root.to_owned()];
     let mut directories = Vec::new();

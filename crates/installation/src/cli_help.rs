@@ -193,13 +193,6 @@ const COMMANDS: &[Command] = &[
         internal: true,
     },
     Command {
-        name: "runner-entry",
-        arguments: "",
-        description: "Start an execution from /run/cairn-plan.json.",
-        details: "Started inside a managed runtime; consumes its installed execution plan.",
-        internal: true,
-    },
-    Command {
         name: "codex-service",
         arguments: "<socket-path>",
         description: "Run the resident Codex service on a local socket.",

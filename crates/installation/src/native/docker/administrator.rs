@@ -125,7 +125,7 @@ fn parent(membership: &str, attempt: &str) -> Result<String> {
     Ok(format!("{prefix}/{unit}"))
 }
 
-/// Before starting a retained store, disable legacy policies offline. Docker
+/// Before starting a retained store, disable container restart policies offline. Docker
 /// must never activate a previous attempt's containers during daemon restore.
 async fn quarantine(store: &Path, entry: &Path) -> Result<()> {
     let directory = store.join("unavailable-containers");
@@ -352,9 +352,7 @@ pub async fn ready() -> Result<String> {
         &tokio::fs::read_to_string("/proc/self/cgroup").await?,
         text(&plan, "id"),
     )?;
-    if plan["environmentProtocol"] == 1 {
-        drop(UnixStream::connect(activation_socket()).await?);
-    }
+    drop(UnixStream::connect(activation_socket()).await?);
     let client = crate::native::controller_client(Path::new(super::SOCKET))?;
     tokio::time::timeout(Duration::from_secs(35), async {
         loop {

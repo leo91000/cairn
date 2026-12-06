@@ -1368,7 +1368,6 @@ async fn stale_disk_cleanup_reuses_retirement_and_refuses_a_current_environment(
         &change.owner.service,
         &change.run,
         &change.source,
-        true,
     )
     .await
     .unwrap_err();
@@ -1386,7 +1385,6 @@ async fn stale_disk_cleanup_reuses_retirement_and_refuses_a_current_environment(
             &change.owner.service,
             &change.run,
             &change.source,
-            true,
         )
         .await
         .is_err()

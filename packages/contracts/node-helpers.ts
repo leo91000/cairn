@@ -202,8 +202,6 @@ export function nodeHealth(node: ExecutionNode, now = Date.now(), clock: number 
   const native = node.capabilities.backend === 'native'
   if (!native && !node.capabilities.kvm)
     return { state: 'attention', label: 'Needs attention', detail: 'KVM is unavailable' }
-  if (native && !node.capabilities.ublk)
-    return { state: 'attention', label: 'Needs attention', detail: 'ublk is unavailable' }
   // A privilege change blocks placements until the supervisor confirms it. The server reports
   // a failure only for the current request; an older failed attempt is still pending.
   if (native && node.nativeModeStatus === 'failed')
@@ -309,8 +307,6 @@ export function nodeDiagnostics(node: ExecutionNode, now = Date.now(), clock: nu
     reasons.push(node.lastSeen != null ? `No contact since ${offlineAge(node.lastSeen, reference)}: check that the machine is on, online and that the ${node.capabilities.backend === 'native' ? 'cairn-native-node' : 'cairn-node'} service is running.` : 'The machine has never connected: run the installation command on it.')
   if (node.capabilities.backend !== 'native' && !node.capabilities.kvm)
     reasons.push('KVM is unavailable: enable virtualization in the BIOS and load the kvm module.')
-  if (node.capabilities.backend === 'native' && !node.capabilities.ublk)
-    reasons.push('ublk is unavailable: this node needs a current native runtime and the ublk_drv kernel module (/dev/ublk-control) to mount local conversation disks.')
   if ((node.local || node.status === 'online') && !node.executionReady)
     reasons.push(privilegeReason(node) ?? (node.budgetError != null ? `The shared budget could not be applied: ${node.budgetError}` : node.updateError != null ? `The runtime is not ready: ${node.updateError}` : 'The runtime is not ready yet or does not match the version approved by the master.'))
   if (node.maintenance != null)

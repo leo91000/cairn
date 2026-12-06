@@ -139,8 +139,9 @@ impl Admission {
         target: &Path,
         sample: Option<(u64, Instant)>,
     ) -> Result<Self> {
-        let policy =
-            storage::policy::from_persisted(&std::fs::read(state.join("storage-policy.json"))?)?;
+        let policy = serde_json::from_slice::<crate::storage::policy::Policy>(&std::fs::read(
+            state.join("storage-policy.json"),
+        )?)?;
         policy.validate().map_err(Error::bad)?;
         let budget =
             serde_json::from_slice(&std::fs::read(state.join(crate::microvm::budget::FILE))?)?;
@@ -253,7 +254,6 @@ impl Admission {
                 &self.policy,
                 total,
             ))
-            .saturating_sub(storage::cache::pending_write_bytes())
             .saturating_sub(peers);
         Ok(bytes.saturating_add(disk::MIB) <= available)
     }
@@ -291,7 +291,7 @@ impl Admission {
 
     pub fn admit(&mut self, allocation: u64) -> Result<()> {
         let policy = match std::fs::read(self.state.join("storage-policy.json")) {
-            Ok(bytes) => storage::policy::from_persisted(&bytes)?,
+            Ok(bytes) => serde_json::from_slice::<crate::storage::policy::Policy>(&bytes)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.policy.clone(),
             Err(error) => return Err(error.into()),
         };
@@ -340,7 +340,6 @@ impl Admission {
             };
         }
         let since = self.submitted.saturating_sub(self.observation.submitted);
-        let pending = storage::cache::pending_write_bytes();
         let projected = self
             .observation
             .used
@@ -354,7 +353,6 @@ impl Admission {
                 &policy,
                 total,
             ))
-            .saturating_sub(pending)
             // Even a serialized fallback can overlap peers that released
             // storage.lock after reserving a bounded transfer.
             .saturating_sub(self.observation.peer_reservations)
@@ -367,7 +365,7 @@ impl Admission {
                     storage::policy::physical_space(&self.filesystem).map_err(Error::from)
                 })?
                 .is_some_and(|headroom| required <= headroom);
-        if !enough_physical || projected.saturating_add(pending) > limit.saturating_sub(disk::MIB) {
+        if !enough_physical || projected > limit.saturating_sub(disk::MIB) {
             return Err(capacity_refusal());
         }
         self.submitted = self.submitted.saturating_add(allocation);
@@ -397,7 +395,6 @@ impl Admission {
                         policy,
                         total,
                     ))
-                    .saturating_sub(storage::cache::pending_write_bytes())
                     .saturating_sub(peers)
                     .saturating_sub(self.submitted.saturating_sub(growth)),
                 ));
@@ -673,7 +670,7 @@ mod tests {
     }
 
     // Admission subtracts process-wide pending cache writes. A concurrent
-    // legacy journal write in another test would consume these exact margins.
+    // storage write in another test would consume these exact margins.
     #[test]
     fn own_reservation_is_not_charged_twice_while_foreign_reservations_remain() {
         crate::test_process::run_ignored(

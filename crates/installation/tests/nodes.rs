@@ -545,30 +545,13 @@ async fn component_version_mismatches_are_explicitly_rejected() {
             owner.stored("nodes", node_id).await.unwrap()["executionReady"],
             true
         );
-        let (run_id, reservation, attempt) = (id(), id(), id());
+        let (run_id, attempt) = (id(), id());
         let mut run = run_record(&run_id, RunStatus::Queued);
         run["taskId"] = run_id.clone().into();
         run["snapshot"] = json!({ "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } });
         run["isolated"] = true.into();
         run["resources"] = limits(1, 512, 1024);
-        run["placementTransition"] = true.into();
         owner.add_run_fixture(&run).await;
-        placement::reserve(&owner.service, &run, &reservation)
-            .await
-            .unwrap();
-        run["placementTransition"] = false.into();
-        run["moveReservation"] = reservation.clone().into();
-        owner
-            .service
-            .store
-            .update_run_boundary_fixture(
-                &run_id,
-                json!({
-                    "placementTransition": false, "moveReservation": reservation,
-                }),
-            )
-            .await
-            .unwrap();
         let (status, error) = owner
             .call("POST", HEARTBEAT, request, identity["token"].as_str())
             .await;
@@ -581,13 +564,8 @@ async fn component_version_mismatches_are_explicitly_rejected() {
         let error = placement::reserve(&owner.service, &run, &attempt)
             .await
             .unwrap_err();
-        assert!(error.message.contains("not ready"), "{error:?}");
-        assert_eq!(
-            owner.stored("node-attempts", &reservation).await.unwrap()["released"],
-            false
-        );
+        assert!(placement::is_no_capacity(&error), "{error:?}");
         assert!(owner.stored("node-attempts", &attempt).await.is_none());
-        assert_eq!(owner.run(&run_id).await["moveReservation"], reservation);
         assert_eq!(
             owner
                 .call("POST", HEARTBEAT, valid.clone(), identity["token"].as_str())
@@ -1139,7 +1117,6 @@ async fn a_node_keeps_the_execution_backend_it_enrolled_with() {
     let vm = capabilities(true, 8, 16384, 65536);
     let mut native = capabilities(false, 8, 16384, 65536);
     native["backend"] = "native".into();
-    native["ublk"] = true.into();
 
     let identity = owner.enroll("Workstation", &vm).await;
     let token = identity["token"].as_str().unwrap();
@@ -1639,7 +1616,12 @@ async fn node_preparations_isolate_conversations_and_coalesce_duplicate_attempts
     }));
     let (manager_url, manager) = common::serve_locally(app).await;
     let controller = Router::new()
-        .route("/health", axum::routing::get(async || Json(json!({}))))
+        .route(
+            "/health",
+            axum::routing::get(async || {
+                Json(json!({ "runtimeId": "development", "nodeProtocol": 2 }))
+            }),
+        )
         .route(
             "/runs/{id}/lease",
             axum::routing::post(async || Json(json!({}))),
@@ -1754,7 +1736,12 @@ async fn prepared_node_disks_preserve_the_local_owner() {
     // The controller consumes the prepared plan through its existing start
     // contract; this fixture returns the disk configuration it would mount.
     let controller = Router::new()
-        .route("/health", axum::routing::get(async || Json(json!({}))))
+        .route(
+            "/health",
+            axum::routing::get(async || {
+                Json(json!({ "runtimeId": "development", "nodeProtocol": 2 }))
+            }),
+        )
         .route(
             "/runs/{id}/lease",
             axum::routing::post(async || Json(json!({}))),
@@ -2284,11 +2271,7 @@ async fn explicit_resource_requests_are_rejected_before_moving() {
         .await
         .unwrap_err();
     assert_eq!(error.status, 400);
-    assert!(
-        error
-            .message
-            .contains("resource requests are no longer supported")
-    );
+    assert!(error.message.contains("resource overrides"));
 }
 
 #[tokio::test]
@@ -3265,9 +3248,6 @@ async fn stale_node_disks_are_reported_and_freed_on_request() {
     let runner = Router::new().fallback(move |request: Request<Body>| {
         let recorded = recorded.clone();
         async move {
-            if request.uri().path() == "/health" {
-                return Json(json!({ "diskRetirementProtocol":2 }));
-            }
             recorded
                 .lock()
                 .unwrap()
@@ -3312,14 +3292,13 @@ async fn stale_node_disks_are_reported_and_freed_on_request() {
                     "nodeId": LOCAL_NODE_ID,
                     "materialized": true,
                     "diskMiB": total,
-                    "activeDiskMiB": 1024,
                 }),
             )
             .await;
     }
     let stale_disks =
         async || find_by_id(&owner.get("/api/nodes").await.1, LOCAL_NODE_ID)["staleDisks"].clone();
-    assert_eq!(stale_disks().await, json!({ "count": 2, "diskMiB": 3072 }));
+    assert_eq!(stale_disks().await, json!({ "count": 1, "diskMiB": 1024 }));
     let (status, freed) = owner
         .send(
             "POST",
@@ -3328,14 +3307,14 @@ async fn stale_node_disks_are_reported_and_freed_on_request() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{freed}");
-    assert_eq!(freed, json!({ "freedMiB": 3072, "failed": 0 }));
+    assert_eq!(freed, json!({ "freedMiB": 1024, "failed": 0 }));
     let calls = calls.lock().unwrap().clone();
     assert!(
         calls.contains(&format!("/disks/{moved}/delete")),
         "{calls:?}"
     );
     assert!(
-        calls.contains(&format!("/disks/{current}/prune")),
+        !calls.contains(&format!("/disks/{current}/delete")),
         "{calls:?}"
     );
     assert_eq!(stale_disks().await, json!({ "count": 0, "diskMiB": 0 }));

@@ -84,13 +84,6 @@ pub struct NodeCapabilities {
     pub backend: NodeBackend,
     pub kvm: bool,
     #[serde(default)]
-    pub ublk: bool,
-    /// Accepted from older supervisors during their update; no longer a capability.
-    #[serde(default, skip_serializing)]
-    #[schemars(skip)]
-    #[ts(skip)]
-    pub vm_disks: bool,
-    #[serde(default)]
     pub native_mode_protocol: u32,
     pub cpu: u32,
     #[ts(type = "number")]

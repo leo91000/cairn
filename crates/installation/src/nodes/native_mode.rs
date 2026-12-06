@@ -211,8 +211,6 @@ struct ReviewConversation {
     pinned_node_id: Option<String>,
     preferred_node_id: Option<String>,
     target_node_id: Option<String>,
-    // Explicit A10 movement boundary; the node approval has no movement writer.
-    move_request: Option<Value>,
     reservations: Vec<String>,
 }
 
@@ -265,7 +263,6 @@ fn snapshot(db: &Db<'_>, node: &ExecutionNode, mode: Mode) -> Result<ReviewSnaps
             || run["pinnedNodeId"] == node_id
             || run["preferredNodeId"] == node_id
             || run["targetNodeId"] == node_id
-            || run["moveRequest"]["nodeId"] == node_id
             || !reserved.is_empty();
         // Automatic queued work has no node yet. Include every potential first
         // placement covered by the displayed agent grants, even at capacity or
@@ -289,7 +286,7 @@ fn snapshot(db: &Db<'_>, node: &ExecutionNode, mode: Mode) -> Result<ReviewSnaps
                 "nativePrincipals": run["nativePrincipals"],
                 "nodeId": run["nodeId"], "checkpointNodeId": checkpoint["nodeId"],
                 "pinnedNodeId": run["pinnedNodeId"], "preferredNodeId": run["preferredNodeId"],
-                "targetNodeId": run["targetNodeId"], "moveRequest": run["moveRequest"],
+                "targetNodeId": run["targetNodeId"],
                 "reservations": reserved,
             }))?);
         }
@@ -364,9 +361,6 @@ pub(crate) async fn change_live(
         let mut node = db.node(&node_id)?.ok_or_else(|| Error::not_found("Node not found."))?;
         if node.revoked || node.capabilities.backend != cairn_contracts::NodeBackend::Native {
             return Err(Error::conflict("Choose an enrolled native node."));
-        }
-        if node.capabilities.native_mode_protocol != 1 {
-            return Err(Error::conflict("Update the native supervisor before changing host privileges."));
         }
         let view = snapshot(db, &node, change.mode)?;
         let wire_view = serde_json::to_value(&view)?;

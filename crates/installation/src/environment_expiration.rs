@@ -442,7 +442,6 @@ fn scheduled_fallback_deadline(db: &Db<'_>, node: &str) -> Result<Option<i64>> {
 }
 
 /// Remember a verified post-delete report, even if the node later disconnects.
-/// Basic reports can settle unstamped routine retirements from older controllers.
 pub(crate) fn observe_pressure_release(
     db: &Db<'_>,
     node: &str,
@@ -451,7 +450,7 @@ pub(crate) fn observe_pressure_release(
 ) -> Result<()> {
     let release = disk_release_key(node);
     if let Some(receipt) = db.get(DISK_RELEASES, &release)?
-        && (stamp.is_some() || receipt["releaseStamp"].is_null())
+        && stamp.is_some()
         && observed_after_release(&receipt, stamp, captured_at)
     {
         db.remove(DISK_RELEASES, &release)?;
@@ -1823,58 +1822,6 @@ fn save_progress(
 mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
-
-    #[tokio::test]
-    async fn startup_reconciles_a_legacy_purge_whose_run_and_retirement_were_forgotten() {
-        use crate::node_fixture::DbNodeFixture;
-        let directory = tempfile::tempdir().unwrap();
-        let config = crate::common::config(directory.path());
-        let store = crate::store::Store::open(&config.data_dir).unwrap();
-        let node = id();
-        let other_node = id();
-        let purged_key = disk_deletion_key(&id(), &node, Some(&id()));
-        let volume_run = id();
-        let volume_key = disk_deletion_key(&volume_run, &other_node, Some(&id()));
-        let unfinished_purge = disk_deletion_key(&id(), &other_node, None);
-        store.transaction({
-            let (node, other_node, purged_key, volume_key, unfinished_purge) = (
-                node.clone(), other_node, purged_key.clone(), volume_key.clone(), unfinished_purge.clone(),
-            );
-            move |db| {
-                for target in [&node, &other_node] {
-                    db.put_node_fixture(&json!({ "id": target, "capabilities": { "backend": "native" } }))?;
-                }
-                for (key, target) in [(&purged_key, &node), (&volume_key, &other_node), (&unfinished_purge, &other_node)] {
-                    db.put(DISK_DELETIONS, &json!({ "id": key, "nodeId": target, "before": null }))?;
-                }
-                db.put("node-volumes", &json!({
-                    "id": format!("{volume_run}:{other_node}"), "runId": volume_run, "nodeId": other_node,
-                }))?;
-                Ok(())
-            }
-        }).await.unwrap();
-        drop(store);
-
-        let service = Service::new(config).await.unwrap();
-        service
-            .store
-            .transaction(move |db| {
-                assert!(db.get(DISK_DELETIONS, &purged_key)?.is_none());
-                assert!(db.get(DISK_DELETIONS, &volume_key)?.is_some());
-                assert!(db.get(DISK_DELETIONS, &unfinished_purge)?.is_some());
-                let release = db.get(DISK_RELEASES, &disk_release_key(&node))?.unwrap();
-                assert!(release["releaseStamp"].is_null());
-                let at = release["releasedAt"].as_i64().unwrap();
-                observe_pressure_release(db, &node, None, at + 30_000)?;
-                assert!(!usable_capacity_sample(db, &node, None, at + 30_000)?);
-                observe_pressure_release(db, &node, None, at + 30_001)?;
-                assert!(usable_capacity_sample(db, &node, None, at + 30_001)?);
-                Ok(())
-            })
-            .await
-            .unwrap();
-        service.shutdown.cancel();
-    }
 
     #[tokio::test]
     async fn permanent_purge_settles_only_the_acknowledged_runs_deletions_on_that_node() {

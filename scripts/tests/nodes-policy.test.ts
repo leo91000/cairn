@@ -67,7 +67,6 @@ it('formats node sizes, recovery ages and blocking reasons for people', () => {
     tags: [],
     capabilities: {
       backend: 'firecracker',
-      ublk: false,
 
       nativeModeProtocol: 0,
       diskTotalMiB: 0,
@@ -90,7 +89,7 @@ it('formats node sizes, recovery ages and blocking reasons for people', () => {
   expect(nodeDiagnostics({ ...node, agents: [] })).toEqual(['No agent can use this machine yet.'])
   expect(nodeDiagnostics({ ...node, status: 'offline', lastSeen: 0 }, 10 * 60_000)[0]).toContain('No contact since 10 min ago')
 
-  // Native nodes need ublk without KVM, and run under their own service.
+  // Native nodes use their own service.
   const native = {
     ...node,
     nativeEnabled: true,
@@ -99,12 +98,8 @@ it('formats node sizes, recovery ages and blocking reasons for people', () => {
       ...node.capabilities,
       backend: 'native' as const,
       kvm: false,
-      ublk: true,
     },
   }
   expect(nodeDiagnostics(native)).toEqual([])
-  expect(nodeDiagnostics({ ...native, capabilities: { ...native.capabilities, ublk: false } })).toEqual([
-    'ublk is unavailable: this node needs a current native runtime and the ublk_drv kernel module (/dev/ublk-control) to mount local conversation disks.',
-  ])
   expect(nodeDiagnostics({ ...native, status: 'offline', lastSeen: 0 }, 10 * 60_000)[0]).toContain('the cairn-native-node service is running')
 })
