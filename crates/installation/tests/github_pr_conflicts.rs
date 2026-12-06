@@ -449,9 +449,11 @@ async fn native_deliveries_start_one_conversation_per_conflicting_pull_request_a
             "Resolve the merge conflict of https://github.com/octo/app/pull/12 (feature/rules into main): update the branch so that it merges cleanly, then push. Head {H1}, base {B1}."
         )]
     );
-    assert_eq!(f.reads("octo/app"), 3, "{:?}", f.github.calls());
+    // The author is checked on the event first: #14 is never read.
+    assert_eq!(f.reads("octo/app"), 2, "{:?}", f.github.calls());
+    // The unfollowed author's triggering ends without action and is not kept.
     let opened = f.triggerings(&rules["pull-request-opened"]).await;
-    assert_eq!(opened.len(), 2, "{opened:?}");
+    assert_eq!(opened.len(), 1, "{opened:?}");
     assert!(
         opened
             .iter()
@@ -591,6 +593,7 @@ async fn reads_outside_the_grant_or_unconfirmed_stop_before_any_agent() {
     f.github.state(&json!({
         "openPulls": { "octo/app:main": [[
             merged,
+            json!("unreadable"),
             pull(14, "mallory", H4, B1, "CONFLICTING"),
             pull(15, "ada", H1, B1, "MERGEABLE"),
             pull(16, "ada", H1, B1, "CONFLICTING"),
@@ -616,6 +619,7 @@ async fn reads_outside_the_grant_or_unconfirmed_stop_before_any_agent() {
     let actions = completed_actions(&listed);
     let result = &actions[0].1;
     assert_eq!(result["truncated"], true, "{result}");
+    assert_eq!(result["unreadable"], 1, "{result}");
     assert_eq!(result["pullRequests"].as_array().unwrap().len(), 3);
     let first = &result["pullRequests"][0];
     assert_eq!(

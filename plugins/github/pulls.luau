@@ -97,14 +97,16 @@ local function limited(response: any): number?
     return nil
 end
 
--- One GraphQL read: its data, or a reply asking Cairn to read again later.
-local function read(query: string, variables: any, instance: string?): (any, any)
+-- One GraphQL read: its data, or a reply asking Cairn to read again later. With `nodes`,
+-- errors about single pull requests of a listing (an inaccessible fork, a SAML-protected
+-- head) leave them out and are counted, instead of failing every other one.
+local function read(query: string, variables: any, instance: string?, nodes: boolean?): (any, any, number)
     local response, code = github.request("POST", "/graphql", { query = query, variables = variables }, instance)
     if not response then
         -- Only a busy or unreachable host is worth reading again; a refusal is final.
         local reason = code or ""
         if string.find(reason, "rate_limited", 1, true) or string.find(reason, "unavailable", 1, true) then
-            return nil, { retryAfter = UNAVAILABLE_RETRY, error = "GitHub is unavailable." }
+            return nil, { retryAfter = UNAVAILABLE_RETRY, error = "GitHub is unavailable." }, 0
         end
         if string.find(reason, "forbidden", 1, true) then
             cairn.fail("Cairn refused this read: the agent no longer holds this GitHub account or repository.")
@@ -113,31 +115,35 @@ local function read(query: string, variables: any, instance: string?): (any, any
     end
     local wait = limited(response)
     if wait then
-        return nil, { retryAfter = wait, error = "GitHub's rate limit for this account is reached." }
+        return nil, { retryAfter = wait, error = "GitHub's rate limit for this account is reached." }, 0
     end
     if response.status >= 500 then
-        return nil, { retryAfter = UNAVAILABLE_RETRY, error = "GitHub is unavailable." }
+        return nil, { retryAfter = UNAVAILABLE_RETRY, error = "GitHub is unavailable." }, 0
     end
     local failure = github.problem(response, code)
     if failure then
         cairn.fail(failure)
     end
     local errors = response.json.errors
-    if type(errors) == "table" and #errors > 0 then
-        for _, problem in errors do
-            if type(problem) == "table" and problem.type == "RATE_LIMITED" then
-                return nil, { retryAfter = 60, error = "GitHub's rate limit for this account is reached." }
-            elseif type(problem) == "table" and problem.type == "NOT_FOUND" then
-                cairn.fail("GitHub could not find this repository or pull request, or this account can't read it.")
-            end
+    local skipped = 0
+    for _, problem in if type(errors) == "table" then errors else {} do
+        problem = if type(problem) == "table" then problem else {}
+        local path = if type(problem.path) == "table" then problem.path else {}
+        if problem.type == "RATE_LIMITED" then
+            return nil, { retryAfter = 60, error = "GitHub's rate limit for this account is reached." }, 0
+        elseif nodes and path[1] == "repository" and path[2] == "pullRequests" and path[3] == "nodes" and #path >= 4 then
+            skipped += 1
+        elseif problem.type == "NOT_FOUND" then
+            cairn.fail("GitHub could not find this repository or pull request, or this account can't read it.")
+        else
+            cairn.fail("GitHub returned an incomplete response.")
         end
-        cairn.fail("GitHub returned an incomplete response.")
     end
     local repository = type(response.json.data) == "table" and response.json.data.repository
     if type(repository) ~= "table" then
         cairn.fail("GitHub could not find this repository, or this account can't read it.")
     end
-    return repository, nil
+    return repository, nil, skipped
 end
 
 local function target(input: any): (string, string, string)
@@ -164,15 +170,16 @@ end
 local function open(input: any, instance: string?): any
     local repository, owner, name = target(input)
     local limit = math.clamp(math.floor(tonumber(input.limit) or DEFAULT_LIMIT), 1, MAX_LIMIT)
-    local list, after, more = {}, nil, true
+    local list, after, more, unreadable = {}, nil, true, 0
     while more and #list < limit do
-        local found, retry = read(OPEN, {
+        local found, retry, skipped = read(OPEN, {
             owner = owner, name = name, base = input.base, head = input.head,
             first = math.min(PAGE, limit - #list), after = after,
-        }, instance)
+        }, instance, true)
         if retry then
             return retry
         end
+        unreadable += skipped
         repository = github.repository(found.nameWithOwner) or repository
         local page = if type(found.pullRequests) == "table" then found.pullRequests else {}
         for _, node in page.nodes or {} do
@@ -184,7 +191,7 @@ local function open(input: any, instance: string?): any
         more = info.hasNextPage == true and type(info.endCursor) == "string"
         after = info.endCursor
     end
-    return { repository = repository, pullRequests = cairn.array(list), truncated = more }
+    return { repository = repository, pullRequests = cairn.array(list), truncated = more, unreadable = unreadable }
 end
 
 return {

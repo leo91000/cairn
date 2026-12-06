@@ -1040,7 +1040,8 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
 - **Pull request reads.** `github_pull_request` (`repository`, `number`) and
   `github_open_pull_requests` (`repository`, optional `base`/`head` branch names and
   `limit`, default 50, at most 100, read by pages of 50 and newest updated first, with
-  `truncated` when more exist) read through GitHub's GraphQL API with the instance's
+  `truncated` when more exist and `unreadable` counting pull requests GitHub withheld,
+  such as a SAML-protected one) read through GitHub's GraphQL API with the instance's
   token. Each pull request has `repository`, `number`, `title`, `url`, `state`
   (`open`, `closed` or `merged`), `draft`, `authorLogin`, `base`, `head`, `baseSha`
   (the base branch's current commit), `headSha`, `headRepository`, `mergeable`
@@ -1065,12 +1066,16 @@ hooks `pull-request-opened`, `pull-request-reopened`, `pull-request-synchronized
 the repositories concerned. Those repositories are watched, and their webhooks send
 `pull_request` and `push`. It creates five ordinary rules:
 
-- One per pull request hook reads the pull request, reads it once more after the wait
-  while it is `unknown`, and acts on a confirmed conflict only.
+- One per pull request hook, for pull requests whose event names a chosen author,
+  reads the pull request, reads it once more after the wait while it is `unknown`,
+  and acts on a confirmed conflict only.
 - A `pushed` rule lists up to 100 open pull requests whose `base` is the pushed
   `branch`, so a push on the target branch finds them even if their own branch did not
   move. A loop cannot wait: the rule lists again once after the wait when one of them
-  is `unknown`, then loops.
+  is `unknown`, then loops. Beyond 100 open pull requests on one branch, the least
+  recently updated ones are left to their own next event (`truncated` in its history).
+  It runs for every branch push, so its triggering cap is the maximum, 600 an hour; a
+  busier repository suspends it until its creator or the owner lifts the budget.
 - Each action starts or steers the conversation keyed by pull request, once per pair
   of commits ([ADR-0095](adr/0095-start-or-steer-by-key-with-deduplication.md)), when
   the pull request is open, conflicting and opened by one of the chosen people:

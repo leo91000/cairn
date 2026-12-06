@@ -303,6 +303,9 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
                 )
                 .cloned()
         };
+        // A listed node spelled "unreadable" answers null with a node error, as GitHub
+        // does for a pull request this account may not read.
+        let mut errors = Vec::new();
         let data = if let Some(number) = variables["number"].as_u64() {
             answer(&state["pulls"][format!("{repository}#{number}")]).map(|pull| {
                 json!({ "repository": { "nameWithOwner": repository, "pullRequest": pull } })
@@ -316,14 +319,32 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
                     .map_or(0, |cursor| cursor.parse().unwrap());
                 let first = variables["first"].as_u64().unwrap() as usize;
                 let end = (start + first).min(nodes.len());
+                let page: Vec<Value> = nodes[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, node)| {
+                        if node != "unreadable" {
+                            return node.clone();
+                        }
+                        errors.push(json!({
+                            "type": "FORBIDDEN",
+                            "path": ["repository", "pullRequests", "nodes", index],
+                            "message": "Resource protected by organization SAML enforcement.",
+                        }));
+                        Value::Null
+                    })
+                    .collect();
                 json!({ "repository": { "nameWithOwner": repository, "pullRequests": {
                     "pageInfo": { "hasNextPage": end < nodes.len(), "endCursor": end.to_string() },
-                    "nodes": nodes[start..end],
+                    "nodes": page,
                 } } })
             })
         };
         return match data {
-            Some(data) => json_response(StatusCode::OK, &json!({ "data": data })),
+            Some(data) if errors.is_empty() => {
+                json_response(StatusCode::OK, &json!({ "data": data }))
+            }
+            Some(data) => json_response(StatusCode::OK, &json!({ "data": data, "errors": errors })),
             None => json_response(
                 StatusCode::OK,
                 &json!({ "data": { "repository": null }, "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository." }] }),
