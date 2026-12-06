@@ -1166,22 +1166,22 @@ async fn stopped_native_wake_keeps_the_steering_omitted_from_its_inbox() {
     tokio::fs::create_dir_all(directory.join("messages.json"))
         .await
         .unwrap();
-    let publish = || {
+    let publish = |selected: Vec<Value>| {
         super::side_questions::publish_inbox(
             &store,
             "run",
             "",
             &directory,
-            candidates[..1].to_vec(),
+            selected.clone(),
             Some(super::side_questions::SteeringClaim {
                 run: run.clone(),
                 chat_id: "chat".into(),
-                candidates: candidates[..1].to_vec(),
+                candidates: selected,
             }),
         )
     };
     assert!(
-        publish().await.is_err(),
+        publish(candidates[..1].to_vec()).await.is_err(),
         "rename over a directory must fail"
     );
     let status = store
@@ -1192,7 +1192,12 @@ async fn stopped_native_wake_keeps_the_steering_omitted_from_its_inbox() {
     tokio::fs::remove_dir(directory.join("messages.json"))
         .await
         .unwrap();
-    publish().await.unwrap();
+    let claim_run = run.clone();
+    let candidates = store
+        .read(move |db| steering_candidates(db, "chat", false, &claim_run))
+        .await
+        .unwrap();
+    publish(candidates[..1].to_vec()).await.unwrap();
     store
         .transaction(|db| {
             assert_eq!(

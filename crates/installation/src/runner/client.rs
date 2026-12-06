@@ -40,6 +40,7 @@ const TURN_RECEIPT_UNAVAILABLE: &str = "Provider turn completion is unavailable.
 pub(crate) const RECONCILE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const NATIVE_CLEANUP_RETIREMENT_QUERY: &str = "cleanupRetirement=1";
 pub(crate) const CODEX_CLOSE_WAIT_QUERY: &str = "observe=codex-close";
+pub(crate) const NATIVE_START_OBSERVE_UNTIL_ENV: &str = "CAIRN_NATIVE_START_OBSERVE_UNTIL_MS";
 pub(crate) const MANAGED_CODEX_RUN_ENV: &str = "CAIRN_MANAGED_CODEX_RUN";
 pub(crate) const MANAGED_CODEX_RECOVERY_DIR_ENV: &str = "CAIRN_MANAGED_CODEX_RECOVERY_DIR";
 pub(crate) const MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV: &str = "CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN";
@@ -220,7 +221,18 @@ impl Controller {
     async fn observe_turn(&self, turn: &str) -> Result<i32> {
         uuid(turn)?;
         let start_url = format!("{}/turn/{turn}/start", self.url);
-        let offset = tokio::time::timeout(TURN_START_TIMEOUT, async {
+        let budget = std::env::var(NATIVE_START_OBSERVE_UNTIL_ENV)
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .map_or(TURN_START_TIMEOUT, |until| {
+                Duration::from_millis(
+                    until
+                        .saturating_sub(crate::config::now())
+                        .clamp(0, crate::microvm::plan::MAX_ENVIRONMENT_MS)
+                        as u64,
+                )
+            });
+        let offset = tokio::time::timeout(budget, async {
             loop {
                 let response = self
                     .http

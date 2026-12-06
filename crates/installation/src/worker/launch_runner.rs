@@ -355,6 +355,9 @@ impl Execution<'_> {
         workspace
             .env
             .insert("CAIRN_PROVIDER_TURN".into(), self.turn.clone());
+        workspace
+            .env
+            .remove(crate::runner::NATIVE_START_OBSERVE_UNTIL_ENV);
         launch.binary = current_exe()?;
         launch.args = vec!["runner-client".into(), held.attempt];
         Ok(())
@@ -614,6 +617,25 @@ impl Execution<'_> {
         } else {
             workspace.env.remove("CAIRN_PROVIDER_TURN");
         }
+        let observer_key = crate::runner::NATIVE_START_OBSERVE_UNTIL_ENV;
+        workspace.env.remove(observer_key);
+        if plan["nativeRecoveryBeforeBootMs"].is_u64()
+            && let Some(until) = self
+                .checkpoint
+                .read(|saved| saved.native_resume.and_then(NativeResume::preparing_until))
+                .await
+        {
+            // The replacement can wait through generic pauses under its original
+            // startup cutoff. A short readout grace covers a start at that edge.
+            let grace = until.saturating_add(30_000);
+            let observe_until = self
+                .checkpoint
+                .deadline()
+                .map_or(grace, |deadline| deadline.min(grace));
+            workspace
+                .env
+                .insert(observer_key.into(), observe_until.to_string());
+        }
         launch.binary = current_exe()?;
         launch.args = vec!["runner-client".into(), runner];
         timing.finish();
@@ -698,8 +720,8 @@ impl Execution<'_> {
         let supports_environment = super::super::held::supported(s, self.run).await?;
         // Existing fixtures and older controllers keep the single-turn path.
         // New controllers explicitly advertise their environment protocol.
-        // The original hold has been retired. A replacement gets a single
-        // read-only quota gate under the old preparation deadline.
+        // The original hold has been retired. Its replacement keeps the old
+        // admission deadline while verifying quota.
         let mut native_recovery_before_boot_ms = None;
         let mut native_recovery_boot_id = None;
         let mut native_resume_quota_required = None;

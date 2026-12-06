@@ -96,21 +96,21 @@ impl Controller {
         &self,
         id: &str,
         boot: &str,
-        mut cutoff: u64,
+        cutoff: &mut u64,
         quota_required: bool,
         storage_paused: impl Fn() -> bool,
+        stop: &CancellationToken,
     ) -> Result<Option<u64>> {
         use crate::background_jobs::protocol::{
             NATIVE_RECOVERY_ADMISSION_REFUSED, RESUME_PAUSED_BY_STORAGE,
         };
-        let mut waiting = false;
         loop {
             let mut observed_cutoff = None;
             let error = match self
                 .verify_resume_quota(
                     id,
                     boot,
-                    cutoff,
+                    *cutoff,
                     quota_required,
                     &storage_paused,
                     &mut observed_cutoff,
@@ -121,19 +121,23 @@ impl Controller {
                 Err(error) => error,
             };
             if let Some(observed) = observed_cutoff {
-                cutoff = cutoff.min(observed);
-                waiting = true;
-            } else if !waiting || error.code.as_deref() != Some(RESUME_PAUSED_BY_STORAGE) {
+                *cutoff = (*cutoff).min(observed);
+            } else if error.code.as_deref() != Some(RESUME_PAUSED_BY_STORAGE) {
                 return Err(Error::coded(
                     409,
                     NATIVE_RECOVERY_ADMISSION_REFUSED,
                     error.message,
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(
-                cutoff.saturating_sub(crate::nodes::boot_ms()).min(250),
-            ))
-            .await;
+            tokio::select! {
+                () = stop.cancelled() => return Err(Error::coded(
+                    409, NATIVE_RECOVERY_ADMISSION_REFUSED,
+                    "Execution stopped before the native continuation started.",
+                )),
+                () = tokio::time::sleep(Duration::from_millis(
+                    cutoff.saturating_sub(crate::nodes::boot_ms()).min(250)
+                )) => {}
+            }
         }
     }
 

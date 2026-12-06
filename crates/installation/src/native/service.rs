@@ -421,13 +421,15 @@ impl Controller {
         let turn = plan["turnId"]
             .as_str()
             .ok_or_else(|| Error::bad("Missing provider turn identity."))?;
-        let start = EnvironmentRequest::ResumeTurn {
+        let start = || EnvironmentRequest::ResumeTurn {
             request_id: format!("start-{turn}"),
             turn_id: turn.into(),
             plan: plan.clone(),
         };
-        let initial = if let Some(until) = plan["nativeRecoveryBeforeBootMs"].as_u64() {
-            use crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED;
+        let initial = if let Some(mut until) = plan["nativeRecoveryBeforeBootMs"].as_u64() {
+            use crate::background_jobs::protocol::{
+                NATIVE_RECOVERY_ADMISSION_REFUSED, RESUME_PAUSED_BY_STORAGE,
+            };
 
             let storage = self.attempt_storage(id).await;
             let paused = || {
@@ -437,32 +439,37 @@ impl Controller {
                         .as_ref()
                         .is_some_and(|storage| storage.blocks_control())
             };
-            let check = self.wait_for_recovered_quota(
-                id,
-                text(plan, "nativeRecoveryBootId"),
-                until,
-                plan["nativeResumeQuotaRequired"] == true,
-                paused,
-            );
-            // Storage pause still fails closed, including a pause that races the quota sample.
-            match control
-                .resume_with_storage_gate(start, &paused, check)
-                .await
-            {
-                Err(error)
-                    if error.code.as_deref()
-                        == Some(crate::background_jobs::protocol::RESUME_PAUSED_BY_STORAGE) =>
+            loop {
+                let check = self.wait_for_recovered_quota(
+                    id,
+                    text(plan, "nativeRecoveryBootId"),
+                    &mut until,
+                    plan["nativeResumeQuotaRequired"] == true,
+                    paused,
+                    &stop,
+                );
+                match control
+                    .resume_with_storage_gate(start(), &paused, check)
+                    .await
                 {
-                    return Err(Error::coded(
-                        409,
-                        NATIVE_RECOVERY_ADMISSION_REFUSED,
-                        "Native storage protection paused the recovered workspace before startup.",
-                    ));
+                    Err(error) if error.code.as_deref() == Some(RESUME_PAUSED_BY_STORAGE) => {
+                        // This refusal happened before dispatch, after the last
+                        // readback. Retry under the same (possibly shortened) cutoff.
+                        tokio::select! {
+                            () = stop.cancelled() => return Err(Error::coded(
+                                409, NATIVE_RECOVERY_ADMISSION_REFUSED,
+                                "Execution stopped before the native continuation started.",
+                            )),
+                            () = tokio::time::sleep(Duration::from_millis(
+                                until.saturating_sub(crate::nodes::boot_ms()).min(250)
+                            )) => {}
+                        }
+                    }
+                    response => break response?,
                 }
-                response => response?,
             }
         } else {
-            control.request(start).await?
+            control.request(start()).await?
         };
         if let EnvironmentEvent::Refused { message, .. } =
             self.retain_native_resume_refusal(id, turn, initial).await?

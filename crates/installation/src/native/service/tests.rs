@@ -1038,6 +1038,35 @@ async fn foreground_recovery_activity_survives_the_provider_and_reports_the_resu
 }
 
 #[tokio::test]
+async fn recovered_wake_can_wait_through_a_generic_storage_pause() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_fixture, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let clock = crate::nodes::disk_capacity::PoolStamp::capture().unwrap();
+    let mut cutoff = clock.boot_ms + 5_000;
+    controller
+        .leases
+        .lock()
+        .await
+        .insert(attempt.clone(), cutoff);
+    let paused = AtomicBool::new(true);
+    let stop = CancellationToken::new();
+    let waiting = controller.wait_for_recovered_quota(
+        &attempt,
+        &clock.boot_id,
+        &mut cutoff,
+        false,
+        || paused.load(Ordering::Acquire),
+        &stop,
+    );
+    let (result, ()) = tokio::join!(waiting, async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        paused.store(false, Ordering::Release);
+    });
+    assert_eq!(result.unwrap(), Some(clock.boot_ms + 5_000));
+}
+
+#[tokio::test]
 async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
     use crate::background_jobs::{
         channel::Channel,

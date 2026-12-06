@@ -4,7 +4,10 @@ use std::{
     fs,
     io::{self, Read, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-    os::unix::{fs::OpenOptionsExt, net::UnixStream},
+    os::unix::{
+        fs::OpenOptionsExt,
+        net::{UnixDatagram, UnixStream},
+    },
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
@@ -271,6 +274,7 @@ fn require_start_before_exec(
     pool: Option<fs::File>,
     startup: Option<fs::File>,
     control: Option<RawFd>,
+    quota_observed: Option<UnixDatagram>,
 ) {
     use std::os::unix::process::CommandExt;
 
@@ -295,6 +299,19 @@ fn require_start_before_exec(
                 match crate::native::starting_headroom(directory.as_raw_fd()) {
                     Some(true) => {}
                     Some(false) if pool_ready() => {
+                        let stamp = boot_ms()?.to_ne_bytes();
+                        // The datagram completes before the spawn error reaches
+                        // the parent, including if either process is frozen.
+                        if !quota_observed.as_ref().is_some_and(|report| {
+                            libc::send(
+                                report.as_raw_fd(),
+                                stamp.as_ptr().cast(),
+                                stamp.len(),
+                                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                            ) == stamp.len() as isize
+                        }) {
+                            return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+                        }
                         return Err(io::Error::from_raw_os_error(libc::EDQUOT));
                     }
                     _ => return Err(io::Error::from_raw_os_error(libc::EAGAIN)),
@@ -378,6 +395,13 @@ fn supervise(
             .filter(|(key, _)| !crate::process::storage_key(key)),
     );
     let launch_cutoff = Arc::new(AtomicU64::new(startup_deadline));
+    let (quota_observation, report_quota) = if request.startup_project.is_some() {
+        let (receipt, report) = UnixDatagram::pair()?;
+        receipt.set_nonblocking(true)?;
+        (Some(receipt), Some(report))
+    } else {
+        (None, None)
+    };
     if request.start_before_boot_ms.is_some() {
         let directory = |path: &std::path::Path| {
             fs::OpenOptions::new()
@@ -407,10 +431,10 @@ fn supervise(
             pool,
             startup,
             Some(control.as_raw_fd()),
+            report_quota,
         );
     }
     let mut child = loop {
-        let checked_at = boot_ms()?;
         match command.spawn() {
             Err(error)
                 if request.startup_project.is_some()
@@ -422,8 +446,15 @@ fn supervise(
                 // A failed exec cannot have started the provider. Only positive
                 // project pressure shortens its admission window.
                 if error.raw_os_error() == Some(libc::EDQUOT) {
-                    let until =
-                        checked_at.saturating_add(super::protocol::DISK_RECOVERY_WINDOW_MS as u64);
+                    let mut stamp = [0; 8];
+                    if !quota_observation
+                        .as_ref()
+                        .is_some_and(|receipt| receipt.recv(&mut stamp).ok() == Some(stamp.len()))
+                    {
+                        return Ok(stopped_startup(false));
+                    }
+                    let until = u64::from_ne_bytes(stamp)
+                        .saturating_add(super::protocol::DISK_RECOVERY_WINDOW_MS as u64);
                     launch_cutoff.fetch_min(until, Ordering::AcqRel);
                 }
                 let remaining = launch_cutoff
@@ -451,6 +482,7 @@ fn supervise(
             result => break result?,
         }
     };
+    drop(command);
     let root = child.id();
     let mut output = Vec::new();
     if !provider {
@@ -856,6 +888,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert_eq!(
             command.spawn().unwrap_err().raw_os_error(),
@@ -875,6 +908,7 @@ mod tests {
             None,
             None,
             Some(fs::File::open(control.path()).unwrap()),
+            None,
             None,
         );
         assert!(command.status().unwrap().success());
