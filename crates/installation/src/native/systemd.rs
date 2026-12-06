@@ -173,11 +173,11 @@ pub(super) async fn apply_budget(budget: &crate::microvm::budget::Budget) -> Res
             "Shared native RAM budget is below current usage.",
         ));
     }
+    let pool = super::workspace::data_root(&super::state_dir());
+    bound_pool_writeback(&pool).await;
+
     let mut properties = budget_properties(budget);
-    properties.extend(io_properties(
-        &super::workspace::data_root(&super::state_dir()),
-        256 * 1_048_576,
-    )?);
+    properties.extend(io_properties(&pool, 256 * 1_048_576)?);
     let mut args = vec!["set-property", "--runtime", &slice];
     args.extend(properties.iter().map(String::as_str));
     if !output("/usr/bin/systemctl", &args).await?.status.success() {
@@ -226,6 +226,83 @@ pub(super) async fn wait_started(
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }).await.map_err(|_| Error::timeout("Native workload startup was not confirmed."))?
+}
+
+/// Each attempt's read/write ceiling on the shared data pool.
+const ATTEMPT_IO_BYTES_PER_SECOND: u64 = 64 * 1_048_576;
+
+/// Dirty pages the data pool may hold: about four seconds of one attempt's
+/// write ceiling.
+const POOL_DIRTY_BYTES: u64 = 4 * ATTEMPT_IO_BYTES_PER_SECOND;
+
+/// Close, recovery and base seeding call syncfs on the whole shared pool. That
+/// call waits for every attempt's dirty pages, written back at the owning
+/// attempt's capped rate: gigabytes left by one build stalled other
+/// conversations for minutes. A strict per-device bound instead throttles the
+/// writer itself, at the rate it is already capped to.
+async fn bound_pool_writeback(pool: &Path) {
+    use std::os::unix::fs::MetadataExt;
+
+    let device = match tokio::fs::metadata(pool).await {
+        Ok(metadata) => metadata.dev(),
+        Err(error) => {
+            tracing::warn!(%error, "Native data pool writeback remains unbounded");
+            return;
+        }
+    };
+    if let Err(error) = bound_writeback_in(Path::new("/sys"), device, POOL_DIRTY_BYTES).await {
+        tracing::warn!(%error, "Native data pool writeback remains unbounded");
+    }
+}
+
+async fn bound_writeback_in(sys: &Path, device: u64, bytes: u64) -> std::io::Result<()> {
+    let block =
+        sys.join("dev/block")
+            .join(format!("{}:{}", libc::major(device), libc::minor(device)));
+    if !tokio::fs::try_exists(&block).await? {
+        return Err(std::io::Error::other("the pool is not on a block device"));
+    }
+
+    // A partition shares its disk's writeback state with its siblings, which
+    // can include the host root filesystem. Leave that device to its owner.
+    if tokio::fs::try_exists(block.join("partition")).await? {
+        return Err(std::io::Error::other(
+            "the pool is a partition whose disk writeback is shared",
+        ));
+    }
+
+    // An operator's strict bound at or below this one already keeps syncfs
+    // short: never loosen it. The kernel stores max_bytes as a share of the
+    // global dirty limit, so its readback drifts with available memory.
+    let bdi = block.join("bdi");
+    let strict = tokio::fs::read_to_string(bdi.join("strict_limit")).await?;
+    let current = tokio::fs::read_to_string(bdi.join("max_bytes")).await?;
+    let within = current
+        .trim()
+        .parse::<u64>()
+        .is_ok_and(|current| current <= bytes);
+    if strict.trim() == "1" && within {
+        return Ok(());
+    }
+
+    // max_bytes (Linux 6.2+) only binds when strict_limit is set; otherwise the
+    // global dirty threshold applies first. Set the bound before enabling it,
+    // so a failure never leaves a strict share of the default ratio.
+    write_knob(&bdi.join("max_bytes"), &bytes.to_string()).await?;
+    write_knob(&bdi.join("strict_limit"), "1").await
+}
+
+/// A sysfs attribute either exists or the kernel lacks it: never create one.
+async fn write_knob(path: &Path, value: &str) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut knob = tokio::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .await?;
+    knob.write_all(value.as_bytes()).await?;
+    knob.flush().await
 }
 
 /// Apply rate caps to the actual backing filesystem, including buffered ext4
@@ -517,7 +594,7 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
     ));
     property(format!("CPUQuota={}%", cpu * 100));
     property(format!("MemoryMax={}M", memory));
-    for limit in io_properties(launch.workspace, 64 * 1_048_576)? {
+    for limit in io_properties(launch.workspace, ATTEMPT_IO_BYTES_PER_SECOND)? {
         property(limit);
     }
     property(format!("Slice={}", workload_slice()?));
@@ -892,6 +969,171 @@ mod tests {
         assert!(properties.contains(&format!("MemoryMax={}", 32768_u64 * 1_048_576)));
         assert!(properties.contains(&"MemorySwapMax=0".into()));
         assert!(workload_slice().unwrap().ends_with("-workloads.slice"));
+    }
+
+    #[tokio::test]
+    async fn pool_writeback_is_bounded_only_on_its_own_device() {
+        let sys = tempfile::tempdir().unwrap();
+        let loop_device = libc::makedev(7, 1);
+        let bdi = sys.path().join("dev/block/7:1/bdi");
+        tokio::fs::create_dir_all(&bdi).await.unwrap();
+        tokio::fs::write(bdi.join("max_bytes"), b"23879987200")
+            .await
+            .unwrap();
+        tokio::fs::write(bdi.join("strict_limit"), b"0")
+            .await
+            .unwrap();
+
+        bound_writeback_in(sys.path(), loop_device, POOL_DIRTY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read_to_string(bdi.join("max_bytes"))
+                .await
+                .unwrap(),
+            "268435456"
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(bdi.join("strict_limit"))
+                .await
+                .unwrap(),
+            "1"
+        );
+
+        let partition = sys.path().join("dev/block/259:2");
+        tokio::fs::create_dir_all(partition.join("bdi"))
+            .await
+            .unwrap();
+        tokio::fs::write(partition.join("partition"), b"2")
+            .await
+            .unwrap();
+        bound_writeback_in(sys.path(), libc::makedev(259, 2), POOL_DIRTY_BYTES)
+            .await
+            .unwrap_err();
+        assert!(
+            !tokio::fs::try_exists(partition.join("bdi/strict_limit"))
+                .await
+                .unwrap()
+        );
+    }
+
+    async fn fake_bdi(sys: &Path, device: &str, max_bytes: &str, strict: &str) -> PathBuf {
+        let bdi = sys.join("dev/block").join(device).join("bdi");
+        tokio::fs::create_dir_all(&bdi).await.unwrap();
+        tokio::fs::write(bdi.join("max_bytes"), max_bytes)
+            .await
+            .unwrap();
+        tokio::fs::write(bdi.join("strict_limit"), strict)
+            .await
+            .unwrap();
+        bdi
+    }
+
+    async fn knobs(bdi: &Path) -> (String, String) {
+        (
+            tokio::fs::read_to_string(bdi.join("max_bytes"))
+                .await
+                .unwrap(),
+            tokio::fs::read_to_string(bdi.join("strict_limit"))
+                .await
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn pool_writeback_never_loosens_an_existing_strict_bound() {
+        let sys = tempfile::tempdir().unwrap();
+
+        // A stricter operator bound, or this bound's own drifted readback, stays.
+        let stricter = fake_bdi(sys.path(), "7:1", "134217728", "1").await;
+        bound_writeback_in(sys.path(), libc::makedev(7, 1), POOL_DIRTY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(knobs(&stricter).await, ("134217728".into(), "1".into()));
+
+        // A looser strict bound is tightened.
+        let looser = fake_bdi(sys.path(), "7:2", "1073741824", "1").await;
+        bound_writeback_in(sys.path(), libc::makedev(7, 2), POOL_DIRTY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(knobs(&looser).await, ("268435456".into(), "1".into()));
+
+        // A smaller max_bytes without strict_limit does not bind: replace it.
+        let lenient = fake_bdi(sys.path(), "7:3", "244205971", "0").await;
+        bound_writeback_in(sys.path(), libc::makedev(7, 3), POOL_DIRTY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(knobs(&lenient).await, ("268435456".into(), "1".into()));
+    }
+
+    #[tokio::test]
+    async fn unavailable_writeback_knobs_leave_the_device_untouched() {
+        let sys = tempfile::tempdir().unwrap();
+
+        // Not a block device, e.g. an anonymous or network filesystem.
+        bound_writeback_in(sys.path(), libc::makedev(0, 52), POOL_DIRTY_BYTES)
+            .await
+            .unwrap_err();
+        assert!(!tokio::fs::try_exists(sys.path().join("dev")).await.unwrap());
+
+        // A kernel without the knobs (before Linux 6.2): nothing is created.
+        let bdi = sys.path().join("dev/block/7:4/bdi");
+        tokio::fs::create_dir_all(&bdi).await.unwrap();
+        bound_writeback_in(sys.path(), libc::makedev(7, 4), POOL_DIRTY_BYTES)
+            .await
+            .unwrap_err();
+        let mut entries = tokio::fs::read_dir(&bdi).await.unwrap();
+        assert!(entries.next_entry().await.unwrap().is_none());
+
+        // An unusable strict_limit: the bound is neither set nor enabled.
+        let failing = fake_bdi(sys.path(), "7:5", "23879987200", "0").await;
+        tokio::fs::remove_file(failing.join("strict_limit"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir(failing.join("strict_limit"))
+            .await
+            .unwrap();
+        bound_writeback_in(sys.path(), libc::makedev(7, 5), POOL_DIRTY_BYTES)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            tokio::fs::read_to_string(failing.join("max_bytes"))
+                .await
+                .unwrap(),
+            "23879987200"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root and an explicitly disposable loop-backed pool"]
+    async fn pool_writeback_bound_reaches_a_disposable_loop_device() {
+        use std::os::unix::fs::MetadataExt;
+
+        let pool = PathBuf::from(std::env::var_os("CAIRN_NATIVE_WRITEBACK_TEST_POOL").unwrap());
+        let device = std::fs::metadata(&pool).unwrap().dev();
+        assert_eq!(libc::major(device), 7, "Only a loop device is disposable.");
+        let bdi = PathBuf::from(format!(
+            "/sys/dev/block/{}:{}/bdi",
+            libc::major(device),
+            libc::minor(device)
+        ));
+
+        bound_writeback_in(Path::new("/sys"), device, POOL_DIRTY_BYTES)
+            .await
+            .unwrap();
+        let (bound, strict) = knobs(&bdi).await;
+        let bound = bound.trim().parse::<u64>().unwrap();
+        assert_eq!(strict.trim(), "1");
+        assert!(bound.abs_diff(POOL_DIRTY_BYTES) <= POOL_DIRTY_BYTES / 100);
+
+        // Applying it again, as every budget update does, keeps the bound.
+        bound_writeback_in(Path::new("/sys"), device, POOL_DIRTY_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(knobs(&bdi).await.1.trim(), "1");
+
+        write_knob(&bdi.join("strict_limit"), "0").await.unwrap();
+        write_knob(&bdi.join("max_ratio"), "100").await.unwrap();
     }
 
     #[tokio::test]
