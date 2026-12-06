@@ -990,6 +990,16 @@ type = "authorIn"
 author = { type = "formula", expression = "steps.reread.authorLogin" }
 people = { "$parameter" = "people" }
 
+[[ruleTemplates.rules.steps.then.then.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.reread.headSha" }
+operator = "present"
+
+[[ruleTemplates.rules.steps.then.then.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.reread.baseSha" }
+operator = "present"
+
 [[ruleTemplates.rules.steps.then.then.then]]
 type = "action"
 id = "again"
@@ -1025,6 +1035,16 @@ right = { type = "literal", value = true }
 type = "authorIn"
 author = { type = "formula", expression = "steps.read.authorLogin" }
 people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.then.otherwise.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.read.headSha" }
+operator = "present"
+
+[[ruleTemplates.rules.steps.then.otherwise.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.read.baseSha" }
+operator = "present"
 
 [[ruleTemplates.rules.steps.then.otherwise.then]]
 type = "action"
@@ -1120,6 +1140,16 @@ type = "authorIn"
 author = { type = "formula", expression = "steps.reread.authorLogin" }
 people = { "$parameter" = "people" }
 
+[[ruleTemplates.rules.steps.then.then.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.reread.headSha" }
+operator = "present"
+
+[[ruleTemplates.rules.steps.then.then.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.reread.baseSha" }
+operator = "present"
+
 [[ruleTemplates.rules.steps.then.then.then]]
 type = "action"
 id = "again"
@@ -1155,6 +1185,16 @@ right = { type = "literal", value = true }
 type = "authorIn"
 author = { type = "formula", expression = "steps.read.authorLogin" }
 people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.then.otherwise.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.read.headSha" }
+operator = "present"
+
+[[ruleTemplates.rules.steps.then.otherwise.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.read.baseSha" }
+operator = "present"
 
 [[ruleTemplates.rules.steps.then.otherwise.then]]
 type = "action"
@@ -1250,6 +1290,16 @@ type = "authorIn"
 author = { type = "formula", expression = "steps.reread.authorLogin" }
 people = { "$parameter" = "people" }
 
+[[ruleTemplates.rules.steps.then.then.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.reread.headSha" }
+operator = "present"
+
+[[ruleTemplates.rules.steps.then.then.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.reread.baseSha" }
+operator = "present"
+
 [[ruleTemplates.rules.steps.then.then.then]]
 type = "action"
 id = "again"
@@ -1285,6 +1335,16 @@ right = { type = "literal", value = true }
 type = "authorIn"
 author = { type = "formula", expression = "steps.read.authorLogin" }
 people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.then.otherwise.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.read.headSha" }
+operator = "present"
+
+[[ruleTemplates.rules.steps.then.otherwise.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.read.baseSha" }
+operator = "present"
 
 [[ruleTemplates.rules.steps.then.otherwise.then]]
 type = "action"
@@ -1380,6 +1440,16 @@ type = "authorIn"
 author = { type = "formula", expression = "steps.reread.authorLogin" }
 people = { "$parameter" = "people" }
 
+[[ruleTemplates.rules.steps.then.then.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.reread.headSha" }
+operator = "present"
+
+[[ruleTemplates.rules.steps.then.then.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.reread.baseSha" }
+operator = "present"
+
 [[ruleTemplates.rules.steps.then.then.then]]
 type = "action"
 id = "again"
@@ -1415,6 +1485,16 @@ right = { type = "literal", value = true }
 type = "authorIn"
 author = { type = "formula", expression = "steps.read.authorLogin" }
 people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.then.otherwise.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.read.headSha" }
+operator = "present"
+
+[[ruleTemplates.rules.steps.then.otherwise.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.read.baseSha" }
+operator = "present"
 
 [[ruleTemplates.rules.steps.then.otherwise.then]]
 type = "action"
@@ -1509,6 +1589,16 @@ type = "authorIn"
 author = { type = "formula", expression = "pr.authorLogin" }
 people = { "$parameter" = "people" }
 
+[[ruleTemplates.rules.steps.then.then.body.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "pr.headSha" }
+operator = "present"
+
+[[ruleTemplates.rules.steps.then.then.body.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "pr.baseSha" }
+operator = "present"
+
 [[ruleTemplates.rules.steps.then.then.body.then]]
 type = "action"
 id = "again"
@@ -1550,6 +1640,16 @@ right = { type = "literal", value = true }
 type = "authorIn"
 author = { type = "formula", expression = "pr.authorLogin" }
 people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.then.otherwise.body.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "pr.headSha" }
+operator = "present"
+
+[[ruleTemplates.rules.steps.then.otherwise.body.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "pr.baseSha" }
+operator = "present"
 
 [[ruleTemplates.rules.steps.then.otherwise.body.then]]
 type = "action"

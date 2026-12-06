@@ -1024,9 +1024,10 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
             }
             // A start its conversation already received, or one holding a conversation
             // that waits for a person, sends nothing: it does not use the conversation cap.
-            let duplicate = conversations::duplicate(db, &row, &effect, &input)?;
-            let meters =
-                meters && duplicate.is_none() && !conversations::holds(db, &row, &effect, &input)?;
+            let duplicate = conversations::duplicate(db, &row, &version, depth, &effect, &input)?;
+            let meters = meters
+                && duplicate.is_none()
+                && !conversations::holds(db, &row, &version, depth, &effect, &input)?;
             if meters && !conversations::count_conversation(db, &row, &version)? {
                 let error = "The rule reached its hourly limit of conversations.";
                 return Ok((refuse(db, &triggering, error)?, None));

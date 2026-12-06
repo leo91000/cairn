@@ -731,7 +731,7 @@ fn start(
         && bound(db, &row.creator_account_id, key)?.is_some()
     {
         let prompt = text_input(input, "prompt", "prompt")?;
-        if let Some((chat, reason)) = held(db, row, key)? {
+        if let Some((chat, reason)) = held(db, row, version, acting.depth, key)? {
             return Ok(json!({
                 "conversationId": chat, "key": key, "started": false,
                 "held": true, "reason": reason,
@@ -830,9 +830,16 @@ fn record_delivery(db: &Db<'_>, chat: &str, deduplication: &str) -> Result<()> {
 }
 
 /// Whether a start that steers would hold its bound conversation, which waits for a
-/// person: nothing is sent, so the conversation cap is not used. Without access to that
-/// conversation's agent, the action proceeds and fails as usual.
-pub(super) fn holds(db: &Db<'_>, row: &RuleRow, action: &RuleAction, input: &Json) -> Result<bool> {
+/// person: nothing is sent, so the conversation cap is not used. When reaching that
+/// conversation would be refused, the action proceeds and fails as usual.
+pub(super) fn holds(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+    depth: u32,
+    action: &RuleAction,
+    input: &Json,
+) -> Result<bool> {
     let RuleAction::StartAgent { .. } = action else {
         return Ok(false);
     };
@@ -842,32 +849,62 @@ pub(super) fn holds(db: &Db<'_>, row: &RuleRow, action: &RuleAction, input: &Jso
     else {
         return Ok(false);
     };
-    Ok(held(db, row, key)?.is_some())
+    Ok(held(db, row, version, depth, key)?.is_some())
 }
 
-/// The conversation bound to a key, and why, when it waits for a person and its
-/// creator may still use its agent. Holding it reaches nothing.
-fn held(db: &Db<'_>, row: &RuleRow, key: &str) -> Result<Option<(String, &'static str)>> {
+/// The conversation bound to a key, and why, when it waits for a person and the rule
+/// could otherwise reach it. Holding it reaches nothing.
+fn held(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+    depth: u32,
+    key: &str,
+) -> Result<Option<(String, &'static str)>> {
     let Some(bound) = bound(db, &row.creator_account_id, key)? else {
         return Ok(None);
     };
+    let Some(chat) = quietly_reachable(db, row, version, depth, &bound)? else {
+        return Ok(None);
+    };
+    Ok(waiting_for_person(db, &chat)?.map(|reason| (bound.chat, reason)))
+}
+
+/// The bound conversation when every check of reaching it passes, without recording
+/// anything: an action that then sends nothing (a held conversation, a repeated
+/// deduplication key) still refuses whatever reaching it would refuse, by proceeding
+/// to the effect, which fails.
+fn quietly_reachable(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+    depth: u32,
+    bound: &Bound,
+) -> Result<Option<Conversation>> {
     let creator = Creator {
         account: row.creator_account_id.clone(),
         owner: row.creator_owner,
     };
-    if !creator.uses_agent(db, &bound.agent)? {
+    if depth > MAX_CHAIN_DEPTH || !creator.uses_agent(db, &bound.agent)? {
         return Ok(None);
     }
     let chat = crate::chats::conversation(db, &bound.chat)?;
-    Ok(waiting_for_person(db, &chat)?.map(|reason| (bound.chat, reason)))
+    let origin = native_origin(db, row, version)?;
+    let (agent, node) = conversation_environment(db, &chat)?;
+    if require_native(db, version, &agent, &origin, node.as_deref()).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(chat))
 }
 
 /// The result of a start whose deduplication key the conversation of its key already
-/// received: nothing is sent and the conversation cap is not used. Without access to
-/// that conversation's agent, the action proceeds and fails as usual.
+/// received: nothing is sent and the conversation cap is not used. When reaching that
+/// conversation would be refused, the action proceeds and fails as usual.
 pub(super) fn duplicate(
     db: &Db<'_>,
     row: &RuleRow,
+    version: &VersionRow,
+    depth: u32,
     action: &RuleAction,
     input: &Json,
 ) -> Result<Option<Json>> {
@@ -882,11 +919,7 @@ pub(super) fn duplicate(
     let Some(bound) = bound(db, &row.creator_account_id, key)? else {
         return Ok(None);
     };
-    let creator = Creator {
-        account: row.creator_account_id.clone(),
-        owner: row.creator_owner,
-    };
-    if !creator.uses_agent(db, &bound.agent)? {
+    if quietly_reachable(db, row, version, depth, &bound)?.is_none() {
         return Ok(None);
     }
     let delivered: bool = db.0.query_row(
