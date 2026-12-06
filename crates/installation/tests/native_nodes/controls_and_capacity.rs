@@ -1046,6 +1046,7 @@ async fn reactive_native_disk_growth_respects_current_project_access() {
             "sharedResources": true, "pool": { "capacity": 1 },
             "budget": { "slots": 1, "limits": node["limits"] },
             "diskGrowth": { "protocol": 1, "capturedAt": now(), "usedBytes": 0,
+                "stamp": { "bootId": node["id"], "bootMs": 1 },
                 "freeBytes": 90 * gib, "ownedBytes": {},
                 "requests": [{ "attemptId": attempt, "currentMiB": current }],
                 "reactiveGrowthAttempts": [attempt],

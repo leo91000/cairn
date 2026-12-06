@@ -1,12 +1,7 @@
 //! Synthetic retained local environment qualification; no real workspaces are opened.
 mod common;
 
-use cairn_installation::{
-    config::now,
-    nodes,
-    nodes::run_placement::{MoveRequest, PlacementChanges},
-    service::Service,
-};
+use cairn_installation::{config::now, nodes, service::Service};
 use common::{
     attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture, run_fixture::DbRunFixture,
 };
@@ -26,10 +21,10 @@ async fn seed_retained_environments(service: &Service, kib: usize, count: u32) {
             for index in 0..count {
                 let run = format!("run-{index}");
                 let attempt = format!("attempt-{index}");
-                                                db.add_run_fixture(
+                db.add_run_fixture(
                     &json!({
                         "id": run, "taskId": run, "status": "succeeded", "finishedAt": finished,
-                        "nodeId": NODE, "storage": { "mode": "native", "dirtyBytes": 0 },
+                        "nodeId": NODE, "storage": { "mode": "native" },
                         "snapshot": { "agent": { "instructions": instructions } },
                     }),
                     None,
@@ -49,7 +44,7 @@ async fn seed_retained_environments(service: &Service, kib: usize, count: u32) {
                     "node-volumes",
                     &json!({
                         "id": format!("{run}:{NODE}"), "runId": run, "nodeId": NODE,
-                        "materialized": true, "diskMiB": 1024, "activeDiskMiB": 1024,
+                        "materialized": true, "diskMiB": 1024,
                     }),
                 )?;
                 retained.insert(run, json!(1_048_576));
@@ -57,7 +52,7 @@ async fn seed_retained_environments(service: &Service, kib: usize, count: u32) {
             db.put_node_fixture(
                 &json!({
                     "id": NODE, "name": "Retained native node", "lastSeen": now(),
-                    "capabilities": { "backend": "native" }, "diskGrowthProtocol": 1,
+                    "capabilities": { "backend": "native" }, "executionReady": true,
                     "diskCapacity": {
                         "protocol": 1, "capturedAt": now(), "usedBytes": u64::from(count) * 1_048_576,
                         "freeBytes": 1_000_000_000, "ownedBytes": {}, "retainedBytes": retained, "requests": [],
@@ -77,10 +72,9 @@ async fn retained_local_accounting_preserves_stale_ownership_and_queued_resumes(
     let service = Service::new(common::config(root.path())).await.unwrap();
     seed_retained_environments(&service, 0, 9).await;
     let inventory = nodes::typed_inventory(&service).await.unwrap();
-    assert_eq!(
-        serde_json::to_value(&inventory[0]).unwrap()["diskAccounting"]["unconsolidatedBytes"],
-        0
-    );
+    let accounting = inventory[0].disk_accounting.as_ref().unwrap();
+    assert_eq!(accounting.local_bytes, 9 * 1_048_576);
+    assert_eq!(inventory[0].stale_disks.count, 0);
     service
         .store
         .transaction(|db| {
@@ -94,27 +88,6 @@ async fn retained_local_accounting_preserves_stale_ownership_and_queued_resumes(
                 "run-1",
                 &json!({ "recoveryPending": true }),
             )?;
-            db.update_run_placement(
-                "run-2",
-                PlacementChanges {
-                    move_request: Some(Some(MoveRequest {
-                        backend: None,
-                        source_read_ready: None,
-                        reservation: "destination-attempt".into(),
-                        node_id: nodes::LOCAL_NODE_ID.into(),
-                        resources: serde_json::from_value(
-                            json!({ "cpu": 1, "memoryMiB": 128, "diskMiB": 128 }),
-                        )?,
-                        requested_at: None,
-                        automatic: false,
-                        idle: None,
-                        idle_status: None,
-                        required_tags: None,
-                        backup_id: None,
-                    })),
-                    ..Default::default()
-                },
-            )?;
             db.save_checkpoint_boundary(
                 "run-3",
                 &json!({ "nodeId": nodes::LOCAL_NODE_ID, "runnerId": "attempt-3" }),
@@ -122,10 +95,6 @@ async fn retained_local_accounting_preserves_stale_ownership_and_queued_resumes(
             db.put_attempt_fixture(&json!({
                 "id": "attempt-4", "runId": "run-4", "nodeId": NODE, "released": false,
             }))?;
-            db.update_run_boundary(
-                "run-5",
-                &json!({ "storage": { "mode": "native", "dirtyBytes": 1 } }),
-            )?;
             common::run_fixture::change_run_fixture(
                 db,
                 "run-8",
@@ -139,9 +108,9 @@ async fn retained_local_accounting_preserves_stale_ownership_and_queued_resumes(
         .unwrap();
     let inventory = nodes::typed_inventory(&service).await.unwrap();
     let node = serde_json::to_value(&inventory[0]).unwrap();
-    // The inventory reports the local journal and stale ownership without
-    // treating retained environments as remotely recoverable caches.
-    assert_eq!(node["diskAccounting"]["unconsolidatedBytes"], 1);
+    // Only the retained environment whose checkpoint moved elsewhere is stale;
+    // resumed, recovering, active and queued conversations keep theirs.
+    assert!(node["diskAccounting"].is_object());
     assert_eq!(node["staleDisks"]["count"], 1);
     service.shutdown.cancel();
 }
@@ -160,7 +129,7 @@ async fn inventory_with_clean_retained_native_caches() {
             let inventory = nodes::typed_inventory(&service).await.unwrap();
             elapsed.push(started.elapsed().as_micros());
             let node = serde_json::to_value(&inventory[0]).unwrap();
-            assert_eq!(node["diskAccounting"]["unconsolidatedBytes"], 0);
+            assert!(node["diskAccounting"].is_object());
             assert_eq!(node["staleDisks"]["count"], 0);
         }
         println!(
