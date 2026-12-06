@@ -738,12 +738,14 @@ test('finishing the first step keeps an agent allowed while it was open', async 
   await expect(night).toBeDisabled()
   await expect(grant.locator('label').filter({ hasText: 'Night shift' })).toContainText('Already allowed on this machine')
 
-  const finishing = page.waitForRequest(request => request.method() === 'PUT' && new URL(request.url()).pathname.endsWith(`/nodes/${nodeId}/agents`))
+  const finishing = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith(`/nodes/${nodeId}/agents`))
   await grant.getByRole('checkbox', { name: 'Main agent', exact: true }).check()
   await grant.getByRole('button', { name: 'Finish', exact: true }).click()
+  const granted = await finishing
+  expect(granted.ok()).toBe(true)
   await expect(grant).toHaveCount(0)
   // Finishing only adds the chosen agents: it never replaces the machine's list.
-  expect((await finishing).postDataJSON()).toEqual({ agentIds: [MAIN_AGENT_ID], add: true })
+  expect(granted.request().postDataJSON()).toEqual({ agentIds: [MAIN_AGENT_ID], add: true })
   const saved = (await workspace.api('/api/nodes')).find((node: { id: string }) => node.id === nodeId)
   expect(saved.agents.map((item: { id: string }) => item.id).sort()).toEqual([MAIN_AGENT_ID, nightShift.id].sort())
 })
@@ -812,7 +814,9 @@ test('native enrollment requires explicit people and native agent grants', async
   expect(callers.length).toBeGreaterThan(0)
   await dialog.getByLabel(callers[0].email, { exact: true }).check()
   await dialog.getByLabel('Enable native execution').check()
+  const saving = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith(`/nodes/${desktop}`))
   await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+  expect((await saving).ok()).toBe(true)
   await expect(dialog).toHaveCount(0)
   const configured = (await workspace.api('/api/nodes')).find((value: { id: string }) => value.id === desktop)
   expect(configured).toMatchObject({ nativeEnabled: true, nativeAccounts: [callers[0].id], slots: 6 })
@@ -822,11 +826,13 @@ test('native enrollment requires explicit people and native agent grants', async
   const main = grant.getByRole('checkbox', { name: /^Main agent/ })
   await expect(main).toBeDisabled()
   await expect(grant.locator('label').filter({ hasText: 'Main agent' })).toContainText('Runs in a Firecracker VM: set it to native execution on its page first')
-  const finishing = page.waitForRequest(request => request.method() === 'PUT' && new URL(request.url()).pathname.endsWith(`/nodes/${desktop}/agents`))
+  const finishing = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith(`/nodes/${desktop}/agents`))
   await grant.getByRole('checkbox', { name: /^Native worker/ }).check()
   await grant.getByRole('button', { name: 'Finish', exact: true }).click()
+  const granted = await finishing
+  expect(granted.ok()).toBe(true)
   await expect(grant).toHaveCount(0)
-  expect((await finishing).postDataJSON()).toEqual({ agentIds: [agent.id], add: true })
+  expect(granted.request().postDataJSON()).toEqual({ agentIds: [agent.id], add: true })
   const node = await openNode(page, 'Native desktop')
   await expect(node).toContainText('Native process')
   // Native directories honor the node storage policy.
