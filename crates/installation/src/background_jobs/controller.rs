@@ -474,6 +474,8 @@ impl Control {
                     updated["mcpEnv"] = plan["mcpEnv"].clone();
                     if storage_paused.is_some() {
                         updated["resumeBeforeBootMs"] = plan["resumeBeforeBootMs"].clone();
+                        updated["nativeResumeQuotaRequired"] =
+                            plan["nativeResumeQuotaRequired"].clone();
                     }
                     if let Some(origin) =
                         canonical["mcpEnv"][crate::plugins::cli::ORIGIN_ENV].as_str()

@@ -10,6 +10,7 @@ mod terminal_tests;
 use super::{atomic_write, bootstrap, directory as block, disk, mode, systemd, workspace};
 use crate::runner::exclusive::{Ledger, Reservations};
 use crate::{
+    background_jobs::protocol::Event as EnvironmentEvent,
     error::{Error, Result},
     microvm::{plan::Plan, protocol::Event, wire},
     skills::private_dir,
@@ -368,10 +369,7 @@ impl Controller {
         control: crate::background_jobs::controller::Control,
         stop: CancellationToken,
     ) -> Result<()> {
-        use crate::background_jobs::{
-            channel::Channel,
-            protocol::{Event as EnvironmentEvent, Request as EnvironmentRequest},
-        };
+        use crate::background_jobs::{channel::Channel, protocol::Request as EnvironmentRequest};
         let (stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
             .await
             .map_err(|_| Error::timeout("Execution environment did not connect."))??;
@@ -443,13 +441,21 @@ impl Controller {
             let check = async {
                 let refused =
                     |message| Error::coded(409, NATIVE_RECOVERY_ADMISSION_REFUSED, message);
-                let quota = self.resume_quota_sample(id).await;
+                let quota_required = plan["nativeResumeQuotaRequired"] == true;
+                let quota = if quota_required {
+                    self.resume_quota_sample(id).await
+                } else {
+                    None
+                };
                 let deadline = self.continuation_deadline(id, text(plan, "nativeRecoveryBootId"), until)
                     .await.ok_or_else(|| refused("The original native continuation deadline elapsed or its node rebooted."))?;
                 if stop.is_cancelled() || self.native_stop_pending(id) {
                     return Err(refused(
                         "Execution stopped before the native continuation started.",
                     ));
+                }
+                if !quota_required {
+                    return Ok(Some(deadline));
                 }
                 match quota.map(|sample| sample.pressure) {
                     Some(Pressure::Available {
@@ -485,7 +491,9 @@ impl Controller {
         } else {
             control.request(start).await?
         };
-        if let EnvironmentEvent::Refused { message, .. } = initial {
+        if let EnvironmentEvent::Refused { message, .. } =
+            self.retain_native_resume_refusal(id, turn, initial).await?
+        {
             if plan["nativeRecoveryBeforeBootMs"].is_u64() {
                 return Err(Error::coded(
                     409,
@@ -874,6 +882,30 @@ impl Controller {
             false,
         )
         .await;
+    }
+
+    async fn retain_native_resume_refusal(
+        &self,
+        id: &str,
+        expected_turn: &str,
+        reply: EnvironmentEvent,
+    ) -> Result<EnvironmentEvent> {
+        let EnvironmentEvent::TurnRefused {
+            request_id,
+            turn_id,
+            message,
+        } = reply
+        else {
+            return Ok(reply);
+        };
+        if turn_id != expected_turn {
+            return Err(crate::background_jobs::protocol::invalid_control_frame());
+        }
+        self.record_native_no_start(id, expected_turn).await;
+        Ok(EnvironmentEvent::Refused {
+            request_id,
+            message,
+        })
     }
 
     fn was_never_registered(&self, id: &str) -> bool {

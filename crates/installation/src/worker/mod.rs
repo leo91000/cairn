@@ -321,6 +321,9 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 // receipt. Fencing the environment still cannot undo it.
                 saved.settled = Some(Some(checkpoint::Settled::from_state(&current)));
             }
+            if can_harvest_at_fence && !closing && !expired {
+                saved.remember_native_wake(db, &id, &held.attempt, held.expires_at)?;
+            }
             if can_harvest_at_fence
                 && !closing
                 && !expired
@@ -611,6 +614,59 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retirement_and_restart_keep_the_parked_native_wakeup_cutoff() {
+        use crate::run_fixture::DbRunFixture;
+
+        for restarting in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let store = Store::open(root.path()).unwrap();
+            store
+            .transaction(move |db| {
+                let deadline = now() + 60_000;
+                db.add_run_fixture(
+                    &json!({
+                        "id": "run", "taskId": "chat", "status": "succeeded", "trigger": "chat",
+                        "sessionId": "saved-session",
+                        "chatExecution": {"messageId": "previous-turn", "text": "Wait", "attachments": []},
+                    }),
+                    None,
+                )?;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run",
+                    "wakeup": {
+                        "id": "wake", "messageId": "previous-turn", "reason": "Wait for the build",
+                        "createdAt": now(), "wakeAt": now() + 100, "seconds": 1,
+                    },
+                }))?;
+                db.save_checkpoint_boundary("run", &json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "runnerId": "attempt", "completed": true,
+                    "heldEnvironment": { "attempt": "attempt", "generation": "generation", "expiresAt": deadline },
+                }))?;
+
+                if restarting {
+                    restore_after_restart(db)?;
+                } else {
+                    let mut saved = checkpoint::RunCheckpoint::load_in(db, "run")?.unwrap();
+                    saved.held_environment = None;
+                    held::settle_retirement(db, "run", &mut saved, held::Retirement::Close, deadline, None)?;
+                    saved.store_in(db, "run")?;
+                }
+                let saved = checkpoint::RunCheckpoint::load_in(db, "run")?.unwrap();
+                assert!(saved.held_environment.is_none());
+                assert_eq!(
+                    saved.retired_native_wake,
+                    Some(checkpoint::RetiredNativeWake { id: "wake".into(), deadline }),
+                );
+                assert!(db.conversation("chat")?.unwrap().wakeup.is_some());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]

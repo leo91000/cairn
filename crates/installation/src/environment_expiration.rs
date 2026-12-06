@@ -1368,6 +1368,7 @@ fn detach_environment_in(
         fresh.native_resume = checkpoint
             .native_resume
             .filter(|resume| matches!(resume, NativeResume::Preparing { .. }));
+        fresh.native_resume_quota_required = checkpoint.native_resume_quota_required;
         if !keep_budget {
             fresh.remaining_ms = Some(crate::run_limits::budget_ms(&run["snapshot"]["agent"]));
         }

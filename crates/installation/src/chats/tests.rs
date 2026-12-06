@@ -1103,13 +1103,19 @@ async fn steering_waits_for_the_recovered_native_turn_to_acknowledge_input() {
 
 #[tokio::test]
 async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adoption() {
-    use crate::worker::checkpoint::{HeldEnvironment, NativeResume};
+    use crate::worker::checkpoint::{HeldEnvironment, NativeResume, RetiredNativeWake};
 
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            for handoff in [false, true] {
+            for (handoff, wakeup, retired) in [
+                (false, None, false),
+                (false, Some("wakeup"), false),
+                (true, Some("wakeup"), false),
+                (false, Some("wakeup"), true),
+                (false, Some("other-wakeup"), true),
+            ] {
                 let id = crate::config::id();
                 let run = db.add_run_fixture(
                     &json!({
@@ -1125,26 +1131,39 @@ async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adop
                 let mut saved = RunCheckpoint::fresh(None);
                 saved.runner_id = Some(Some("attempt".into()));
                 saved.prepared = Some(Some(json!({"backend": "native", "isolated": true})));
-                saved.held_environment = Some(HeldEnvironment {
-                    attempt: "attempt".into(),
-                    generation: "generation".into(),
-                    expires_at: deadline,
-                });
+                if retired {
+                    saved.retired_native_wake = Some(RetiredNativeWake {
+                        id: "wakeup".into(),
+                        deadline,
+                    });
+                } else {
+                    saved.held_environment = Some(HeldEnvironment {
+                        attempt: "attempt".into(),
+                        generation: "generation".into(),
+                        expires_at: deadline,
+                    });
+                }
                 saved.fresh_session = handoff.then_some(true);
                 saved.store_in(db, &id)?;
                 let execution = serde_json::from_value(json!({
                     "messageId": "new-input", "text": "Continue", "attachments": [],
                 }))?;
-                continue_run(db, &chat, &run, &run, execution)?;
+                super::continue_run(db, &fixture_chat(&chat), &run, &run, execution, wakeup)?;
 
                 let queued = db.run(&id)?.unwrap();
                 assert_eq!(queued["status"], RunStatus::Queued);
                 assert_eq!(queued["sessionId"].is_null(), handoff);
                 let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
                 assert_eq!(saved.turn_pending, Some(true));
+                assert!(saved.retired_native_wake.is_none());
+                let guarded = !handoff && (!retired || wakeup == Some("wakeup"));
+                assert_eq!(
+                    saved.native_resume_quota_required,
+                    (guarded && wakeup.is_some()).then_some(true)
+                );
                 assert_eq!(
                     saved.native_resume,
-                    (!handoff).then_some(NativeResume::Preparing { deadline })
+                    guarded.then_some(NativeResume::Preparing { deadline })
                 );
             }
             Ok(())

@@ -743,6 +743,7 @@ pub(crate) fn requeue(
         checkpoint.output_interrupted = None;
         checkpoint.provider_failed = None;
         checkpoint.native_resume = None;
+        checkpoint.native_resume_quota_required = None;
         checkpoint.native_recovery_turn = None;
         checkpoint.antigravity_manual_resume = if resumable
             && state.session_id.is_some()

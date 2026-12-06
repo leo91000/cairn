@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     fs::File,
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, RawFd},
         unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
@@ -20,6 +20,26 @@ pub(super) mod migration;
 // A retained turn needs space for launch files and the provider's first local writes.
 pub(super) const RESUME_HEADROOM_BYTES: u64 = super::disk::MIB;
 pub(super) const RESUME_HEADROOM_INODES: u64 = 4;
+
+/// A project-inheriting directory reports its quota-limited capacity on ext4
+/// and XFS. The forked provider child can recheck it without allocating.
+pub(crate) fn project_has_starting_headroom(fd: RawFd) -> bool {
+    let mut status = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::fstatfs(fd, status.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    let status = unsafe { status.assume_init() };
+    let unit = if status.f_frsize > 0 {
+        status.f_frsize
+    } else {
+        status.f_bsize
+    };
+    status
+        .f_bavail
+        .saturating_mul(u64::try_from(unit).unwrap_or(0))
+        >= RESUME_HEADROOM_BYTES
+        && status.f_ffree >= RESUME_HEADROOM_INODES
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -1493,6 +1513,10 @@ mod tests {
                 }
             };
             let full = observe();
+            let project_directory = open(&workload).unwrap();
+            assert!(!project_has_starting_headroom(
+                project_directory.as_raw_fd()
+            ));
             assert!(matches!(
                 (full.pressure, full.quota_bytes),
                 (
@@ -1565,6 +1589,7 @@ mod tests {
             ));
             prepare(&state, &workload, 8 * 1024 * 1024).await.unwrap();
             let grown = observe();
+            assert!(project_has_starting_headroom(project_directory.as_raw_fd()));
             assert!(matches!(
                 (grown.pressure, grown.quota_bytes),
                 (

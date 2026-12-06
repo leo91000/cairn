@@ -1043,10 +1043,11 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
         channel::Channel,
         controller::Control,
         protocol::{
-            RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE,
+            Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE,
             Request as Operation,
         },
     };
+    use crate::microvm::wire;
     use tokio::io::AsyncReadExt;
 
     let (_root, controller) = fixture().await;
@@ -1075,31 +1076,82 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
     let boot = crate::nodes::disk_capacity::PoolStamp::capture()
         .unwrap()
         .boot_id;
-    for (sampled_boot, expected) in [
-        (boot, RESUME_PAUSED_BY_STORAGE),
-        (crate::config::id(), RESUME_DEADLINE_ELAPSED),
-    ] {
-        let request = Request::builder()
+    let request = |sampled_boot: &str, quota_required| {
+        Request::builder()
             .method("POST")
             .uri(format!("/runs/{attempt}/environment"))
             .header("authorization", "Bearer synthetic-private-controller-token")
-            .body(Body::from(serde_json::to_vec(&Operation::ResumeTurn {
-                request_id: format!("{RESUME_WITH_STORAGE_GATE}{turn}"),
-                turn_id: turn.clone(),
-                plan: json!({ "id": attempt, "runId": run, "resumeBootId": sampled_boot, "resumeBeforeBootMs": crate::nodes::boot_ms() + 10_000 }),
-            }).unwrap()))
-            .unwrap();
-        let error =
-            tokio::time::timeout(Duration::from_secs(2), route(controller.clone(), request))
-                .await
-                .expect("pre-dispatch refusal must not wait for the guest")
-                .unwrap_err();
+            .body(Body::from(
+                serde_json::to_vec(&Operation::ResumeTurn {
+                    request_id: format!("{RESUME_WITH_STORAGE_GATE}{turn}"),
+                    turn_id: turn.clone(),
+                    plan: json!({
+                        "id": attempt, "runId": run, "resumeBootId": sampled_boot,
+                        "resumeBeforeBootMs": crate::nodes::boot_ms() + 10_000,
+                        "nativeResumeQuotaRequired": quota_required,
+                    }),
+                })
+                .unwrap(),
+            ))
+            .unwrap()
+    };
+    for (sampled_boot, expected) in [
+        (boot.clone(), RESUME_PAUSED_BY_STORAGE),
+        (crate::config::id(), RESUME_DEADLINE_ELAPSED),
+    ] {
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            route(controller.clone(), request(&sampled_boot, true)),
+        )
+        .await
+        .expect("pre-dispatch refusal must not wait for the guest")
+        .unwrap_err();
         assert_eq!(error.code.as_deref(), Some(expected));
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(100), guest.read_u8())
             .await
             .is_err()
+    );
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(route(controller.clone(), request(&boot, false)), async {
+            let mut peer = tokio::io::BufReader::new(guest);
+            let frame = wire::read(&mut peer).await.unwrap().unwrap();
+            assert_eq!(frame["plan"]["nativeResumeQuotaRequired"], false);
+            wire::write(
+                &mut peer,
+                &Event::TurnRefused {
+                    request_id: format!("{RESUME_WITH_STORAGE_GATE}{turn}"),
+                    turn_id: turn.clone(),
+                    message: "The cutoff elapsed inside the environment.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        })
+    })
+    .await
+    .unwrap();
+    let response = result.unwrap();
+    assert!(response.status().is_success());
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&body).unwrap(),
+        Event::Refused { .. }
+    ));
+    assert!(
+        crate::background_jobs::controller::native_recovery_refusal(
+            &controller.file(
+                &attempt,
+                crate::background_jobs::controller::NATIVE_RECOVERY_REFUSAL_FILE
+            ),
+            &attempt,
+            &turn,
+        )
+        .await
+        .is_some()
     );
 }
 

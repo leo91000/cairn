@@ -534,16 +534,20 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             // Existing managers do not recognize a pre-dispatch refusal.
             let resume = match &operation {
                 Operation::ResumeTurn {
-                    request_id, plan, ..
+                    request_id,
+                    turn_id,
+                    plan,
                 } if request_id.starts_with(RESUME_WITH_STORAGE_GATE) => Some((
                     text(plan, "resumeBootId").to_owned(),
                     plan["resumeBeforeBootMs"]
                         .as_u64()
                         .ok_or_else(|| Error::bad("Missing native continuation deadline."))?,
+                    plan["nativeResumeQuotaRequired"] == true,
+                    turn_id.clone(),
                 )),
                 _ => None,
             };
-            if let Some((boot, deadline)) = &resume
+            if let Some((boot, deadline, _, _)) = &resume
                 && controller
                     .continuation_deadline(id, boot, *deadline)
                     .await
@@ -612,13 +616,22 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     )),
                 };
             }
-            let mut response = if let Some((boot, resume_before)) = resume {
-                control
+            let mut response = if let Some((boot, resume_before, quota_required, turn)) = resume {
+                let reply = control
                     .resume_with_storage_gate(
                         operation,
                         &storage_paused,
-                        controller.verify_resume_quota(id, &boot, resume_before, storage_paused),
+                        controller.verify_resume_quota(
+                            id,
+                            &boot,
+                            resume_before,
+                            quota_required,
+                            storage_paused,
+                        ),
                     )
+                    .await?;
+                controller
+                    .retain_native_resume_refusal(id, &turn, reply)
                     .await?
             } else {
                 control.request(operation).await?

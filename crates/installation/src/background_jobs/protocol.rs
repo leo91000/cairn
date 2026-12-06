@@ -174,6 +174,11 @@ pub enum Event {
     Accepted {
         request_id: String,
     },
+    TurnRefused {
+        request_id: String,
+        turn_id: String,
+        message: String,
+    },
     Refused {
         request_id: String,
         message: String,

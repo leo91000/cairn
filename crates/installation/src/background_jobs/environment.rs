@@ -26,6 +26,7 @@ use super::{
 use crate::{
     error::{Error, Result},
     microvm::wire,
+    validation::text,
 };
 
 pub struct Launch {
@@ -272,9 +273,15 @@ pub async fn serve(
                         Ok(Request::ResumeTurn { request_id, turn_id, plan }) => {
                             let start_before_boot_ms = native_resume_cutoff(&plan);
                             let expired = || start_before_boot_ms.is_some_and(|until| crate::nodes::boot_ms() >= until);
-                            let deadline_refusal = |request_id| Event::Refused {
-                                request_id,
-                                message: "The native continuation deadline elapsed before provider startup.".into(),
+                            let before_submit = |request_id, message| {
+                                if start_before_boot_ms.is_some() {
+                                    Event::TurnRefused { request_id, turn_id: turn_id.clone(), message }
+                                } else {
+                                    Event::Refused { request_id, message }
+                                }
+                            };
+                            let deadline_refusal = |request_id| {
+                                before_submit(request_id, "The native continuation deadline elapsed before provider startup.".into())
                             };
                             if let Some(previous) = turns.get(&turn_id) {
                                 if previous == &plan { Event::Accepted { request_id } }
@@ -288,7 +295,7 @@ pub async fn serve(
                                 Event::Refused { request_id, message: "Environment is busy, full or its execution policy changed.".into() }
                             } else {
                                 match prepare(&plan).await {
-                                    Err(error) => Event::Refused { request_id, message: error.message },
+                                    Err(error) => before_submit(request_id, error.message),
                                     Ok(command) => {
                                         if poisoned.is_cancelled() { return Err(Error::unavailable("Workload ownership is unknown; environment fencing is required.")); }
                                         let credentials = TurnCredentials::capture(&plan, &command)?;
@@ -301,7 +308,7 @@ pub async fn serve(
                                         wire::write(&mut write, &Event::TurnStarted { turn_id: turn_id.clone() }).await?;
                                         if expired() {
                                             wire::write(&mut write, &Event::TurnFinished {
-                                                turn_id,
+                                                turn_id: turn_id.clone(),
                                                 code: 124,
                                                 provider_never_started: true,
                                             }).await?;
@@ -313,7 +320,10 @@ pub async fn serve(
                                             graceful: CancellationToken::new(),
                                             unstarted_output: unstarted_turn_output(&plan),
                                         };
-                                        let helper = spawn_turn((command, credentials), &executable, (deadline, start_before_boot_ms), turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
+                                        let startup_project = (start_before_boot_ms.is_some()
+                                            && plan["nativeResumeQuotaRequired"] == true)
+                                            .then(|| PathBuf::from(text(&plan, "projectRoot")));
+                                        let helper = spawn_turn((command, credentials), &executable, (deadline, start_before_boot_ms, startup_project), turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
                                         turn = Some((turn_id.clone(), helper));
                                         job_admission = plan["chat"]["planning"] != true && plan["chat"]["sandbox"] != "read-only";
                                         turns.insert(turn_id, plan);
@@ -391,14 +401,14 @@ fn native_resume_cutoff(plan: &Value) -> Option<u64> {
 fn spawn_turn(
     prepared: (Launch, TurnCredentials),
     executable: &std::path::Path,
-    deadlines: (u64, Option<u64>),
+    admission: (u64, Option<u64>, Option<PathBuf>),
     turn_id: String,
     events: mpsc::Sender<Event>,
     stop: TurnStop,
     poisoned: CancellationToken,
 ) -> Result<tokio::task::JoinHandle<Result<()>>> {
     let (launch, credentials) = prepared;
-    let (deadline_boot_ms, start_before_boot_ms) = deadlines;
+    let (deadline_boot_ms, start_before_boot_ms, startup_project) = admission;
     let args = [vec![launch.program], launch.args].concat();
     let (parent, child_control) = std::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;
@@ -424,6 +434,7 @@ fn spawn_turn(
         environment: launch.environment,
         program: Some(args),
         start_before_boot_ms,
+        startup_project,
         deadline_boot_ms,
     };
     helper
@@ -656,7 +667,7 @@ mod credential_tests {
         let turn = spawn_turn(
             (launch, TurnCredentials(None)),
             &std::env::current_exe().unwrap(),
-            (super::super::process::boot_ms().unwrap() + 5000, None),
+            (super::super::process::boot_ms().unwrap() + 5000, None, None),
             "provider-turn".into(),
             events,
             stop,

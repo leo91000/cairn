@@ -568,21 +568,34 @@ pub(super) fn continue_run(
     checkpoint.provider_failed = None;
     // Queue the cutoff with the input, before the held worker can lose its
     // environment to shutdown and leave a replacement to finish the turn.
-    checkpoint.native_resume = checkpoint
-        .held_environment
-        .as_ref()
-        .filter(|held| {
-            keeps_session
-                && run["status"] == RunStatus::Succeeded
-                && run["sessionId"].is_string()
-                && checkpoint.native_execution(run)
-                && checkpoint.runner_id() == Some(held.attempt.as_str())
-                && checkpoint.closing_held_generation.as_deref() != Some(held.generation.as_str())
-                && now() < held.expires_at
-        })
-        .map(|held| crate::worker::checkpoint::NativeResume::Preparing {
-            deadline: held.expires_at,
-        });
+    let retired_wake = checkpoint.retired_native_wake.take();
+    let native_continuation = keeps_session
+        && run["status"] == RunStatus::Succeeded
+        && run["sessionId"].is_string()
+        && checkpoint.native_execution(run);
+    let native_deadline = if native_continuation {
+        checkpoint
+            .held_environment
+            .as_ref()
+            .filter(|held| {
+                checkpoint.runner_id() == Some(held.attempt.as_str())
+                    && checkpoint.closing_held_generation.as_deref()
+                        != Some(held.generation.as_str())
+                    && now() < held.expires_at
+            })
+            .map(|held| held.expires_at)
+            .or_else(|| {
+                retired_wake
+                    .filter(|wake| Some(wake.id.as_str()) == wakeup_id)
+                    .map(|wake| wake.deadline)
+            })
+    } else {
+        None
+    };
+    checkpoint.native_resume = native_deadline
+        .map(|deadline| crate::worker::checkpoint::NativeResume::Preparing { deadline });
+    checkpoint.native_resume_quota_required =
+        (checkpoint.native_resume.is_some() && wakeup_id.is_some()).then_some(true);
     checkpoint.native_recovery_turn = None;
     checkpoint.native_steering_ready = None;
     checkpoint.antigravity_probe_retry = None;
@@ -616,7 +629,10 @@ pub(super) fn continue_run(
     let resumes_migrated_wait = wakeup_id.is_some()
         && (wakeup_id == migrated_wakeup_id.as_deref()
             || db.unsettled_migrated_occurrence(&chat.id, run_id)?);
-    if checkpoint.held_environment.is_none() && !resumes_migrated_wait {
+    if checkpoint.held_environment.is_none()
+        && checkpoint.native_resume.is_none()
+        && !resumes_migrated_wait
+    {
         checkpoint.remaining_ms = Some(crate::run_limits::budget_ms(agent));
     }
     checkpoint.last_message = None;

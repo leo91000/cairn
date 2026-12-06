@@ -290,6 +290,8 @@ struct RunnerPlan<'a> {
     native_recovery_before_boot_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_recovery_boot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_resume_quota_required: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1554,11 +1556,17 @@ impl Execution<'_> {
         } else {
             let attempt = held.attempt.clone();
             let generation = held.generation.clone();
+            let shutdown = s.shutdown.is_cancelled();
+            let until = expires_at();
+            let id = self.id.clone();
             self.checkpoint
-                .decide(move |state, _db| {
+                .decide(move |state, db| {
                     if state.held_environment.as_ref().is_some_and(|current| {
                         current.attempt == attempt && current.generation == generation
                     }) {
+                        if shutdown && native {
+                            state.remember_native_wake(db, &id, &attempt, until)?;
+                        }
                         state.closing_held_generation = Some(generation);
                     }
                     Ok(())

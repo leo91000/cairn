@@ -56,6 +56,8 @@ impl Execution<'_> {
             let mut native_chat = chat;
             run_output::native_chat_privileges(&mut native_chat, &context, &plan["nativeMode"]);
             plan["chat"] = native_chat;
+            plan["nativeResumeQuotaRequired"] =
+                (saved.native_resume_quota_required == Some(true)).into();
         } else {
             plan["chat"] = chat;
         }
@@ -652,6 +654,7 @@ impl Execution<'_> {
         // read-only quota gate under the old preparation deadline.
         let mut native_recovery_before_boot_ms = None;
         let mut native_recovery_boot_id = None;
+        let mut native_resume_quota_required = None;
         if prepared["backend"] == "native"
             && let Some(until) = self
                 .checkpoint
@@ -680,6 +683,10 @@ impl Execution<'_> {
                 .as_millis() as u64;
             native_recovery_before_boot_ms = Some(sample.boot_ms.saturating_add(boot_budget));
             native_recovery_boot_id = Some(sample.boot_id);
+            native_resume_quota_required = self
+                .checkpoint
+                .read(|saved| saved.native_resume_quota_required)
+                .await;
         }
         let plan = RunnerPlan {
             id: runner,
@@ -716,6 +723,7 @@ impl Execution<'_> {
             turn_id: supports_environment.then_some(self.turn.as_str()),
             native_recovery_before_boot_ms,
             native_recovery_boot_id,
+            native_resume_quota_required,
         };
         workspace.authorization.recheck().await?;
         atomic_write(

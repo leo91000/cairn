@@ -274,6 +274,9 @@ pub(super) fn settle_retirement(
             Settled::failure(RunStatus::Failed, message)
         }
     } else if run.status == RunStatus::Succeeded && run.trigger == "chat" {
+        if let Some(attempt) = saved.runner_id().map(str::to_owned) {
+            saved.remember_native_wake(db, id, &attempt, held_deadline)?;
+        }
         saved.retired_environment_deadline = Some(held_deadline);
         Settled::from_state(&run)
     } else {

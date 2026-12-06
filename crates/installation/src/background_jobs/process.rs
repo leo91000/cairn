@@ -4,7 +4,8 @@ use std::{
     fs,
     io::{self, Read, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-    os::unix::net::UnixStream,
+    os::unix::{fs::OpenOptionsExt, net::UnixStream},
+    path::PathBuf,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -29,6 +30,9 @@ pub struct Request {
     /// Optional startup cutoff. Once started, the provider has the original lifetime.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_before_boot_ms: Option<u64>,
+    /// Project-inheriting directory whose quota is rechecked in the provider child.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_project: Option<PathBuf>,
     /// Absolute CLOCK_BOOTTIME deadline shared by this environment and helper.
     pub deadline_boot_ms: u64,
 }
@@ -240,20 +244,36 @@ fn read_request(control: &mut UnixStream) -> io::Result<Request> {
     let request: Request = serde_json::from_slice(&bytes)?;
     if (request.command.is_empty() && request.program.as_ref().is_none_or(Vec::is_empty))
         || request.deadline_boot_ms > boot_ms()?.saturating_add(86_400_000)
+        || request.startup_project.as_ref().is_some_and(|path| {
+            !path.is_absolute()
+                || request.start_before_boot_ms.is_none()
+                || request.program.is_none()
+        })
     {
         return Err(io::Error::other("Invalid job command or lifetime"));
     }
     Ok(request)
 }
 
-fn require_start_before_exec(command: &mut Command, deadline_boot_ms: u64) {
+fn require_start_before_exec(
+    command: &mut Command,
+    deadline_boot_ms: u64,
+    project: Option<fs::File>,
+) {
     use std::os::unix::process::CommandExt;
 
     // Check in the forked child so a freeze while building the command or
     // scheduling the fork cannot permit startup after the retained cutoff.
-    // clock_gettime is async-signal-safe and the callback does no allocation.
+    // The pinned directory also lets a child that thawed after admission
+    // observe the current project capacity. Neither syscall allocates here.
     unsafe {
         command.pre_exec(move || {
+            if project
+                .as_ref()
+                .is_some_and(|dir| !crate::native::project_has_starting_headroom(dir.as_raw_fd()))
+            {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
             if boot_ms()? >= deadline_boot_ms {
                 return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
             }
@@ -315,14 +335,29 @@ fn supervise(
             .filter(|(key, _)| !crate::process::storage_key(key)),
     );
     if request.start_before_boot_ms.is_some() {
-        require_start_before_exec(&mut command, startup_deadline);
+        let project = match &request.startup_project {
+            Some(path) => {
+                let opened = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(path);
+                let Ok(directory) = opened else {
+                    return Ok(stopped_startup(false));
+                };
+                Some(directory)
+            }
+            None => None,
+        };
+        require_start_before_exec(&mut command, startup_deadline, project);
     }
     let mut child = match command.spawn() {
         Err(error)
             if request.start_before_boot_ms.is_some()
-                && error.raw_os_error() == Some(libc::ETIMEDOUT) =>
+                && matches!(error.raw_os_error(), Some(libc::ETIMEDOUT | libc::ENOSPC)) =>
         {
-            return Ok(stopped_startup(true));
+            return Ok(stopped_startup(
+                error.raw_os_error() == Some(libc::ETIMEDOUT),
+            ));
         }
         result => result?,
     };
@@ -654,6 +689,7 @@ mod tests {
                 program: None,
                 environment,
                 start_before_boot_ms: None,
+                startup_project: None,
                 deadline_boot_ms: boot_ms().unwrap() + remaining_ms,
             },
         )
@@ -710,6 +746,7 @@ mod tests {
             program: Some(vec!["/bin/true".into()]),
             environment: crate::process::Environment::new(),
             start_before_boot_ms: Some(now),
+            startup_project: None,
             deadline_boot_ms: now + 60_000,
         };
         let result = supervise(&mut control, &request, |_, _| unreachable!()).unwrap();
@@ -720,7 +757,7 @@ mod tests {
     #[test]
     fn retained_provider_deadline_is_enforced_at_exec() {
         let mut command = Command::new("/bin/true");
-        require_start_before_exec(&mut command, boot_ms().unwrap());
+        require_start_before_exec(&mut command, boot_ms().unwrap(), None);
         assert_eq!(
             command.spawn().unwrap_err().raw_os_error(),
             Some(libc::ETIMEDOUT)

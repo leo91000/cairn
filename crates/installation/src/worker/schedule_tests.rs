@@ -3893,6 +3893,43 @@ fn native_dispatch_disallows_replay_after_failure_or_completion() {
     assert!(!unsent.native_replay_refused());
 }
 
+#[tokio::test]
+async fn confirmed_native_startup_retry_keeps_quota_gate_and_cutoff() {
+    use crate::{run_fixture::DbRunFixture, worker::checkpoint::NativeResume};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store.transaction(|db| {
+        let run = db.add_run_fixture(
+            &json!({
+                "id": "run", "taskId": "chat", "status": "running", "trigger": "chat",
+                "sessionId": "saved-session",
+            }),
+            None,
+        )?;
+        let state = db.run_state(text(&run, "id"))?.unwrap();
+        let deadline = now() + 120_000;
+        let mut saved = RunCheckpoint::from_value(json!({
+            "prepared": { "backend": "native", "isolated": true },
+            "runnerId": "attempt", "launched": true, "launchedTurn": "current",
+            "launchedTurnBefore": "previous", "completed": false, "providerFailed": true,
+            "providerFailureAttempt": "attempt", "terminalCode": 1,
+            "nativeResume": { "state": "dispatched", "deadline": deadline },
+            "nativeResumeQuotaRequired": true,
+            "nativeRecoveryTurn": "controller-turn",
+            "retryCause": { "kind": "connection", "message": "Startup disconnected.", "startup": true },
+        }))?;
+        let cause = saved.confirmed_provider_failure().unwrap().clone();
+        assert!(super::super::retry::schedule_in(db, "run", &mut saved, &state, cause)?);
+        assert_eq!(saved.native_resume, Some(NativeResume::Preparing { deadline }));
+        assert_eq!(saved.native_resume_quota_required, Some(true));
+        assert!(saved.native_recovery_turn.is_none());
+        assert_eq!(saved.launched_turn.as_deref(), Some("previous"));
+        assert_eq!(db.run_state("run")?.unwrap().status, RunStatus::Queued);
+        Ok(())
+    }).await.unwrap();
+}
+
 #[test]
 fn authenticated_capacity_refusal_restores_original_native_preparation() {
     use crate::{

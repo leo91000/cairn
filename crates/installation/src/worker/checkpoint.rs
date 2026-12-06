@@ -72,6 +72,9 @@ pub struct RunCheckpoint {
     /// Input at or after this deadline cannot belong to the retired turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) retired_environment_deadline: Option<i64>,
+    /// A scheduled wake that still belonged to a live native hold at shutdown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) retired_native_wake: Option<RetiredNativeWake>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launched: Option<bool>,
     /// The chat message (or wakeup) whose turn last launched a process, empty for a launch
@@ -148,6 +151,9 @@ pub struct RunCheckpoint {
     /// Retained native continuation for this checkpoint's current environment and input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) native_resume: Option<NativeResume>,
+    /// Automatic wakeups require fresh project headroom before they dispatch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_resume_quota_required: Option<bool>,
     /// Exact controller turn whose authenticated receipt may settle native dispatch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) native_recovery_turn: Option<String>,
@@ -310,6 +316,13 @@ pub(crate) enum NativeResume {
     Dispatched { deadline: i64 },
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct RetiredNativeWake {
+    pub(crate) id: String,
+    pub(crate) deadline: i64,
+}
+
 impl NativeResume {
     pub(super) const PREPARATION_EXPIRED: &'static str =
         "The original native continuation deadline elapsed before startup.";
@@ -374,6 +387,46 @@ impl Settled {
 }
 
 impl RunCheckpoint {
+    pub(super) fn remember_native_wake(
+        &mut self,
+        db: &Db<'_>,
+        run_id: &str,
+        attempt: &str,
+        deadline: i64,
+    ) -> Result<()> {
+        if self.runner_id() != Some(attempt) || now() >= deadline {
+            return Ok(());
+        }
+        let Some(run) = db.run(run_id)? else {
+            return Ok(());
+        };
+        if run["status"] != cairn_contracts::RunStatus::Succeeded
+            || !run["sessionId"].is_string()
+            || !run["cancelRequestedAt"].is_null()
+            || !self.native_execution(&run)
+        {
+            return Ok(());
+        }
+        if let Some(chat) = db.conversation_for_run(run_id)?
+            && chat.lifecycle == cairn_contracts::ConversationLifecycle::Active
+            && !chat.session_restart_requested
+            && !chat.paused
+            && let Some(wake) = chat.wakeup
+            && wake.message_id.as_deref() == run["chatExecution"]["messageId"].as_str()
+        {
+            let deadline = self
+                .retired_native_wake
+                .as_ref()
+                .filter(|saved| saved.id == wake.id)
+                .map_or(deadline, |saved| deadline.min(saved.deadline));
+            self.retired_native_wake = Some(RetiredNativeWake {
+                id: wake.id,
+                deadline,
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn manual_antigravity_resume_pending(&self, message_id: &str) -> bool {
         self.antigravity_manual_resume
             .as_ref()

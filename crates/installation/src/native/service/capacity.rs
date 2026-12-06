@@ -41,12 +41,17 @@ impl Controller {
         id: &str,
         boot: &str,
         cutoff: u64,
+        quota_required: bool,
         storage_paused: impl Fn() -> bool,
     ) -> Result<Option<u64>> {
         use crate::background_jobs::protocol::{
             resume_deadline_elapsed, resume_paused_by_storage, resume_waiting_for_quota,
         };
-        let sample = self.resume_quota_sample(id).await;
+        let sample = if quota_required {
+            self.resume_quota_sample(id).await
+        } else {
+            None
+        };
         let deadline = self.continuation_deadline(id, boot, cutoff).await;
         let Some(deadline) = deadline.filter(|until| *until > crate::nodes::boot_ms()) else {
             return Err(resume_deadline_elapsed());
@@ -56,6 +61,9 @@ impl Controller {
         }
         if storage_paused() {
             return Err(resume_paused_by_storage());
+        }
+        if !quota_required {
+            return Ok(Some(deadline));
         }
         match sample.map(|sample| sample.pressure) {
             Some(Pressure::Available {
