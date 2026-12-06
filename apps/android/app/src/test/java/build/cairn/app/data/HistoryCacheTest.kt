@@ -18,7 +18,8 @@ import org.robolectric.annotation.Config
 class HistoryCacheTest {
     @get:Rule val directory = TemporaryFolder()
 
-    private fun cache() = HistoryCache(directory.root, { _, bytes -> bytes }, { _, bytes -> bytes })
+    private fun cache(root: File = directory.root) =
+        HistoryCache(root, { _, bytes -> bytes }, { _, bytes -> bytes })
 
     private fun record() =
         CachedHistory(
@@ -363,5 +364,53 @@ class HistoryCacheTest {
         assertTrue(directory.root.listFiles()!!.size <= 60)
         assertNull(cache.read("key0"))
         assertNotNull(cache.read("key61"))
+    }
+
+    @Test
+    fun `disk eviction breaks timestamp ties by successful write order`() = runBlocking {
+        val sameTime = System.currentTimeMillis() / 1000 * 1000
+        val root =
+            object : File(directory.root.path) {
+                override fun listFiles(): Array<File> {
+                    val files = super.listFiles()!!
+                    files.forEach { assertTrue(it.setLastModified(sameTime)) }
+                    assertEquals(1, files.map { it.lastModified() }.distinct().size)
+                    return files.sortedBy { it.name }.toTypedArray()
+                }
+            }
+        val cache = cache(root)
+
+        val keys = (0..60).map { "key-${it.toString().padStart(2, '0')}" }
+        for (key in keys.take(60)) cache.save(key, record(), force = true)
+        cache.save(keys[0], record(), force = true)
+        assertNotNull(cache.read(keys[1]))
+        cache.save(keys[60], record(), force = true)
+
+        val reopened = cache()
+        assertNull(reopened.read(keys[1]))
+        assertNotNull(reopened.read(keys[0]))
+        assertNotNull(reopened.read(keys[60]))
+        assertEquals(60, directory.root.listFiles()!!.size)
+    }
+
+    @Test
+    fun `disk eviction preserves timestamp priority across cache instances`() = runBlocking {
+        val previous = cache()
+        val time = System.currentTimeMillis() / 1000 * 1000 - 10_000
+        repeat(59) {
+            val key = "previous-$it"
+            previous.save(key, record(), force = true)
+            assertTrue(directory.root.resolve(key).setLastModified(time))
+        }
+
+        val cache = cache()
+        cache.save("older", record(), force = true)
+        assertTrue(directory.root.resolve("older").setLastModified(time - 10_000))
+        cache.save("newest", record(), force = true)
+
+        val reopened = cache()
+        assertNull(reopened.read("older"))
+        assertNotNull(reopened.read("newest"))
+        repeat(59) { assertNotNull(reopened.read("previous-$it")) }
     }
 }

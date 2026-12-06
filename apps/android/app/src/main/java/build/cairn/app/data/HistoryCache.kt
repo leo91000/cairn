@@ -58,6 +58,8 @@ class HistoryCache(
 
     private data class Position(val history: String, val value: ReadingPosition)
 
+    private data class DiskEntry(val file: File, val modifiedAt: Long)
+
     internal class PendingSave(val key: String, val value: CachedHistory, val generation: Long)
 
     private val memory = linkedMapOf<String, Entry>()
@@ -67,6 +69,9 @@ class HistoryCache(
     private val forgotten = mutableSetOf<String>()
     private val positions = mutableMapOf<String, Position>()
     private val written = mutableMapOf<String, Long>()
+    // Files can share a timestamp. Disk write order outlives eviction from memory.
+    private val diskWriteOrder = linkedMapOf<String, Long>()
+    private var diskWriteSequence = 0L
     private val dirty = mutableSetOf<String>()
     private val maxEntry = 4 * 1024 * 1024
     private val maxTotal = 20L * 1024 * 1024
@@ -311,6 +316,7 @@ class HistoryCache(
                 positions.clear()
                 memory.clear()
                 written.clear()
+                diskWriteOrder.clear()
                 dirty.clear()
                 root.listFiles()?.forEach { it.delete() }
                 // Nothing saved before run logs were named apart remains.
@@ -326,6 +332,7 @@ class HistoryCache(
         positions.remove(key)
         // Passive cleanup preserves newer requests offered while a disk operation was in flight.
         written.remove(key)
+        diskWriteOrder.remove(key)
         dirty.remove(key)
         AtomicFile(File(root, key)).delete()
     }
@@ -378,24 +385,36 @@ class HistoryCache(
                 atomic.failWrite(stream)
                 throw e
             }
-            written[key] = System.currentTimeMillis()
+            val now = System.currentTimeMillis()
+            written[key] = now
+            diskWriteOrder.remove(key)
+            diskWriteOrder[key] = ++diskWriteSequence
+            // Allow one new entry beyond capacity even if a directory scan fails.
+            if (diskWriteOrder.size > MAX_COUNT + 1)
+                diskWriteOrder.remove(diskWriteOrder.keys.first())
             dirty.remove(key)
+
+            val files = root.listFiles() ?: return
             var total = 0L
-            root
-                .listFiles()
-                .orEmpty()
+            val retained = mutableSetOf<String>()
+            files
                 // Markers are not saved conversations.
                 .filterNot { it.name.startsWith(".") }
-                .sortedByDescending { it.lastModified() }
-                .forEachIndexed { index, file ->
+                .map { DiskEntry(it, it.lastModified()) }
+                .sortedWith(
+                    compareByDescending<DiskEntry> { it.modifiedAt }
+                        .thenByDescending { diskWriteOrder[it.file.name] ?: 0L }
+                        .thenBy { it.file.name }
+                )
+                .forEachIndexed { index, (file, modifiedAt) ->
                     total += file.length()
-                    if (
-                        index >= MAX_COUNT ||
-                            total > maxTotal ||
-                            System.currentTimeMillis() - file.lastModified() >= ttl
-                    )
+                    if (index >= MAX_COUNT || total > maxTotal || now - modifiedAt >= ttl) {
                         file.delete()
+                    } else {
+                        retained.add(file.name)
+                    }
                 }
+            diskWriteOrder.keys.retainAll(retained)
         } // Storage/key invalidation is a cache miss, never a failed conversation.
     }
 
