@@ -1,10 +1,14 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelStore
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
@@ -55,6 +59,38 @@ abstract class ResourceSaveCases {
 
     @Test
     fun projectBaseBranchCanBeReplaced() = saveAfterFailure("projects", false, editBranch = true)
+
+    @Test
+    fun editorRevealsTheSameErrorOnRetry() {
+        val message = "Échec de l’enregistrement."
+        compose.setContent {
+            var error by remember { mutableStateOf<String?>(null) }
+            CairnTheme {
+                Editor(
+                    "Modifier",
+                    busy = false,
+                    error = error,
+                    close = {},
+                    save = { error = message },
+                ) {
+                    Spacer(Modifier.height(1200.dp))
+                    Field("Nom", "Projet", {})
+                }
+            }
+        }
+
+        val field = compose.onNodeWithText("Nom")
+        val feedback = compose.onNodeWithText(message)
+        val save = compose.onNodeWithText("Enregistrer")
+        field.performScrollTo().assertIsDisplayed()
+        save.performClick()
+        feedback.assertIsDisplayed()
+
+        field.performScrollTo().assertIsDisplayed()
+        feedback.assertIsNotDisplayed()
+        save.performClick()
+        feedback.assertIsDisplayed()
+    }
 
     private fun saveAfterFailure(
         kind: String,
@@ -293,11 +329,16 @@ abstract class ResourceSaveCases {
                         .onNodeWithText("Saisissez un nom de branche de base valide.")
                         .assertExists()
                     assertTrue(mutations.isEmpty())
-                    compose.onNodeWithText("Branche de base").performTextReplacement("develop")
+                    compose
+                        .onNodeWithText("Branche de base")
+                        .performScrollTo()
+                        .performClick()
+                        .performTextReplacement("develop")
                 }
                 compose
                     .onNode(hasScrollAction() and hasAnyDescendant(hasText("Nom")))
                     .performTouchInput { swipeUp() }
+                if (editBranch) compose.onNodeWithText("Branche de base").assertIsFocused()
                 compose.onNodeWithText("Enregistrer").performClick()
                 waitFor { mutations.isNotEmpty() && !vm.state.value.busy }
                 assertFalse(closed.get())
@@ -309,6 +350,7 @@ abstract class ResourceSaveCases {
                         )
                         .assertIsDisplayed()
                 }
+                if (editBranch) compose.onNodeWithText("Branche de base").assertIsNotFocused()
                 if (uncertainResponse)
                     compose.onNodeWithText("Sauvegarde", substring = true).assertIsDisplayed()
                 captureFailure("$kind-${if (uncertainResponse) "uncertain" else "reload"}")
