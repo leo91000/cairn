@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn native_mode_confirmation_covers_incoming_moves_and_reservations() {
+async fn native_mode_confirmation_covers_targets_and_reservations() {
     let f = Fixture::new().await;
     let node_id = text(&f.node, "id");
     let mut node = f.node.clone();
@@ -9,11 +9,11 @@ async fn native_mode_confirmation_covers_incoming_moves_and_reservations() {
     f.service.store.put_node_fixture(node).await.unwrap();
     let source = id();
     let mut incoming = Vec::new();
-    for selection in ["move", "reservation", "later"] {
+    for selection in ["target", "reservation", "later"] {
         let mut run = f.run();
         run["nodeId"] = source.clone().into();
-        if selection == "move" {
-            run["moveRequest"] = json!({ "nodeId": node_id, "reservation": id() });
+        if selection == "target" {
+            run["targetNodeId"] = node_id.into();
         }
         common::add_run(&f.service.store, &run).await;
         if selection == "reservation" {
@@ -42,7 +42,7 @@ async fn native_mode_confirmation_covers_incoming_moves_and_reservations() {
         .update_run_boundary_fixture(
             text(&incoming[2], "id"),
             json!({
-                "moveRequest": { "nodeId": node_id, "reservation": id() },
+                "targetNodeId": node_id,
             }),
         )
         .await
