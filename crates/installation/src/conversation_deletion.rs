@@ -751,22 +751,17 @@ mod retirement_tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let (request_seen, release_response) = (entered.clone(), release.clone());
-        let app = axum::Router::new()
-            .route(
-                &format!("/internal/execution/{node}/health"),
-                axum::routing::get(|| async { axum::Json(json!({ "diskRetirementProtocol": 2 })) }),
-            )
-            .route(
-                &format!("/internal/execution/{node}/disks/{run}/delete"),
-                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
-                    let (entered, release) = (request_seen.clone(), release_response.clone());
-                    async move {
-                        entered.notify_one();
-                        release.notified().await;
-                        axum::Json(json!({ "deleted": true, "retirementId": body["retirementId"] }))
-                    }
-                }),
-            );
+        let app = axum::Router::new().route(
+            &format!("/internal/execution/{node}/disks/{run}/delete"),
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let (entered, release) = (request_seen.clone(), release_response.clone());
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    axum::Json(json!({ "deleted": true, "retirementId": body["retirementId"] }))
+                }
+            }),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let root = tempfile::tempdir().unwrap();
         let mut config = crate::common::config(root.path());
@@ -830,24 +825,19 @@ mod retirement_tests {
         let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let count = Arc::new(AtomicUsize::new(0));
         let observed = requests.clone();
-        let app = axum::Router::new()
-            .route(
-                "/health",
-                axum::routing::get(|| async { axum::Json(json!({ "diskRetirementProtocol":2 })) }),
-            )
-            .fallback(move |axum::Json(body): axum::Json<Value>| {
-                let (count, observed) = (count.clone(), observed.clone());
-                async move {
-                    observed.lock().await.push(body.clone());
-                    let reply = match count.fetch_add(1, Ordering::SeqCst) {
-                        0 => json!({ "deleted": true }),
-                        1 => json!({ "deleted": true, "retirementId": crate::config::id() }),
-                        2 => json!({ "deleted": false, "retirementId": body["retirementId"] }),
-                        _ => json!({ "deleted": true, "retirementId": body["retirementId"] }),
-                    };
-                    axum::Json(reply)
-                }
-            });
+        let app = axum::Router::new().fallback(move |axum::Json(body): axum::Json<Value>| {
+            let (count, observed) = (count.clone(), observed.clone());
+            async move {
+                observed.lock().await.push(body.clone());
+                let reply = match count.fetch_add(1, Ordering::SeqCst) {
+                    0 => json!({ "deleted": true }),
+                    1 => json!({ "deleted": true, "retirementId": crate::config::id() }),
+                    2 => json!({ "deleted": false, "retirementId": body["retirementId"] }),
+                    _ => json!({ "deleted": true, "retirementId": body["retirementId"] }),
+                };
+                axum::Json(reply)
+            }
+        });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

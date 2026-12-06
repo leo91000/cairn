@@ -785,7 +785,7 @@ mod tests {
                 if request.uri().path().ends_with("/storage-status") {
                     calls.fetch_add(1, Ordering::SeqCst);
                 }
-                axum::Json(json!({ "mode": "on-demand", "dirtyBytes": 1, "localBytes": 4096 }))
+                axum::Json(json!({ "mode": "on-demand", "localBytes": 4096 }))
             }
         });
         let (listener, address) = crate::common::bind().await;
@@ -793,12 +793,16 @@ mod tests {
         let mut config = crate::common::config(root.path());
         config.runner_url = format!("http://{address}");
         let service = Service::new(config).await.unwrap();
+        let run = crate::config::id();
         service
             .store
-            .put_node_fixture(json!({ "id": crate::nodes::LOCAL_NODE_ID, "revoked": false }))
+            .put_node_fixture(json!({
+                "id": crate::nodes::LOCAL_NODE_ID,
+                "revoked": false,
+                "retainedRuns": [run],
+            }))
             .await
             .unwrap();
-        let run = crate::config::id();
         service
             .store
             .transaction({
@@ -808,7 +812,7 @@ mod tests {
                         &json!({
                             "id": run, "taskId": run, "status": "succeeded", "createdAt": now(),
                             "isolated": true, "nodeId": crate::nodes::LOCAL_NODE_ID,
-                            "storage": { "mode": "on-demand", "dirtyBytes": 1 }
+                            "storage": { "mode": "on-demand" }
                         }),
                         None,
                     )?;

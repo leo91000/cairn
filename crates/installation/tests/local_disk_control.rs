@@ -196,7 +196,7 @@ async fn check_monitor(
             assert!(!stop.is_cancelled());
         }
         _ => {
-            result.unwrap();
+            assert_eq!(result.unwrap_err().status, 408);
             assert_eq!(
                 paused.load(Ordering::SeqCst),
                 !case.resume_ack(),
