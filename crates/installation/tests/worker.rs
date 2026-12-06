@@ -1059,7 +1059,7 @@ async fn serve_workspace_probe(
     request: Request,
 ) -> Response {
     let path = request.uri().path().to_owned();
-    if path.starts_with("/runs/") && path.ends_with("/wait") {
+    if path.starts_with("/runs/") && path.contains("/turn/") && !path.ends_with("/start") {
         let attempt = path.split('/').nth(2).unwrap();
         let plan = state
             .controller
@@ -1067,8 +1067,10 @@ async fn serve_workspace_probe(
             .join("runner-plans")
             .join(format!("{attempt}.json"));
         let plan: Value = serde_json::from_slice(&tokio::fs::read(plan).await.unwrap()).unwrap();
-        let call = state.call(&plan).await;
-        state.calls.lock().await.push(call);
+        let mut calls = state.calls.lock().await;
+        if calls.is_empty() {
+            calls.push(state.call(&plan).await);
+        }
     }
     serve_controller(State(state.controller.clone()), request).await
 }

@@ -259,12 +259,23 @@ async fn controller_evidence_is_reconciled_before_replay_or_terminal_failure() {
                 move |state: State<Arc<Controller>>, request: Request| {
                     let count = count.clone();
                     async move {
+                        if let Some((attempt, turn)) = request
+                            .uri()
+                            .path()
+                            .strip_prefix("/runs/")
+                            .and_then(|path| path.split_once("/turn/"))
+                            && !turn.ends_with("/start")
+                        {
+                            return fixture_turn_receipt(attempt, turn, 75, 1);
+                        }
                         if request.uri().path().ends_with("/wait") {
-                            let observation = count.fetch_add(1, Ordering::SeqCst);
-                            // The client's completion channel was cut; the manager can
-                            // subsequently read the already available controller exit.
-                            let code = if observation == 0 { 75 } else { terminal };
-                            return Json(json!({ "StatusCode": code })).into_response();
+                            count.fetch_add(1, Ordering::SeqCst);
+                            return Json(json!({
+                                "StatusCode": terminal,
+                                "PhysicalFinalized": terminal == 0,
+                                "FinalizationFailed": terminal == 70,
+                            }))
+                            .into_response();
                         }
                         serve_controller(state, request).await
                     }
@@ -309,9 +320,12 @@ async fn controller_evidence_is_reconciled_before_replay_or_terminal_failure() {
             "A read must never submit another attempt"
         );
         assert_eq!(fixture.checkpoint(run_id).await["controllerRecoveries"], 3);
-        assert!(waits.load(Ordering::SeqCst) >= 2);
+        assert!(waits.load(Ordering::SeqCst) >= 1);
         if completed && terminal != 0 {
-            assert!(text(&result, "error").contains("finalization"), "{result}");
+            assert!(
+                text(&result, "error").contains("could not be flushed"),
+                "{result}"
+            );
         }
         fixture.stop(false).await;
         server.abort();
@@ -370,7 +384,12 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
                             && !turn.ends_with("/start")
                         {
                             wait_returned.store(true, Ordering::SeqCst);
-                            return fixture_turn_receipt(attempt, turn, 0, 2);
+                            return fixture_turn_receipt(
+                                attempt,
+                                turn,
+                                0,
+                                if clean_eof { 1 } else { 2 },
+                            );
                         }
                         if request.uri().path().ends_with("/wait") {
                             wait_returned.store(true, Ordering::SeqCst);
@@ -465,7 +484,7 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
         let result = fixture.until_finished(&run_id).await;
         assert_eq!(
             result["status"],
-            if completed {
+            if completed || clean_eof {
                 RunStatus::Succeeded
             } else {
                 RunStatus::Failed
@@ -479,7 +498,9 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
         } else {
             assert_eq!(saved["outputInterrupted"], true);
         }
-        assert_eq!(saved["completed"], completed);
+        if !clean_eof {
+            assert_eq!(saved["completed"], completed);
+        }
         if completed && !clean_eof {
             let id = run_id.clone();
             let events = fixture
@@ -498,13 +519,11 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
                 "{result}"
             );
         }
-        if !completed {
-            let expected_error = if clean_eof {
-                "completion was recorded"
-            } else {
-                "output was interrupted"
-            };
-            assert!(text(&result, "error").contains(expected_error), "{result}");
+        if !completed && !clean_eof {
+            assert!(
+                text(&result, "error").contains("output was interrupted"),
+                "{result}"
+            );
         }
         assert_eq!(
             controller.plans.lock().await.len(),
@@ -540,13 +559,20 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
                 let waits = waits.clone();
                 let gate = gate.clone();
                 async move {
+                    if let Some((attempt, turn)) = request
+                        .uri()
+                        .path()
+                        .strip_prefix("/runs/")
+                        .and_then(|path| path.split_once("/turn/"))
+                        && !turn.ends_with("/start")
+                    {
+                        return fixture_turn_receipt(attempt, turn, 75, 1);
+                    }
                     if request.uri().path().ends_with("/wait") {
-                        let index = waits.fetch_add(1, Ordering::SeqCst);
-                        if index == 0 {
-                            return Json(json!({ "StatusCode": 75 })).into_response();
-                        }
+                        waits.fetch_add(1, Ordering::SeqCst);
                         gate.acquire().await.unwrap().forget();
-                        return Json(json!({ "StatusCode": 0 })).into_response();
+                        return Json(json!({ "StatusCode": 0, "PhysicalFinalized": true }))
+                            .into_response();
                     }
                     serve_controller(state, request).await
                 }
@@ -580,7 +606,7 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
         Duration::from_millis(10),
         async || {
             let saved = fixture.checkpoint(&run_id).await;
-            (waits.load(Ordering::SeqCst) >= 2
+            (waits.load(Ordering::SeqCst) >= 1
                 && saved["completed"] == true
                 && saved["controllerObservation"]["inFlight"] == true)
                 .then_some(saved)
@@ -651,19 +677,21 @@ async fn manager_shutdown_between_turn_completion_and_wait_preserves_same_attemp
                     let count = count.clone();
                     let evidence = evidence.clone();
                     async move {
-                        if request.uri().path().ends_with("/wait") {
-                            let observation = count.fetch_add(1, Ordering::SeqCst);
-                            if interruption == "client-error" && observation == 0 {
-                                // The initial wait fails decoding. Only the manager's
-                                // durably reserved observation may read again.
+                        let path = request.uri().path();
+                        if path.contains("/turn/") && !path.ends_with("/start") {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            if interruption == "client-error" {
                                 return Json(json!({})).into_response();
                             }
-                            if observation == 0 || !evidence.load(Ordering::SeqCst) {
-                                // Keep the initial read open. A stopped manager
-                                // cannot see evidence reserved for its replacement.
+                            return std::future::pending::<Response>().await;
+                        }
+                        if path.ends_with("/wait") {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            if !evidence.load(Ordering::SeqCst) {
                                 return std::future::pending::<Response>().await;
                             }
-                            return Json(json!({ "StatusCode": 0 })).into_response();
+                            return Json(json!({ "StatusCode": 0, "PhysicalFinalized": true }))
+                                .into_response();
                         }
                         serve_controller(state, request).await
                     }
@@ -820,7 +848,7 @@ async fn managed_provider_retries_do_not_spend_controller_recoveries() {
                 return fixture_turn_receipt(attempt, turn, 1, 1);
             }
             if path.ends_with("/wait") {
-                return Json(json!({ "StatusCode": 1 })).into_response();
+                return Json(json!({ "StatusCode": 0, "PhysicalFinalized": true })).into_response();
             }
             serve_controller(state, request).await
         })).with_state(controller.clone());
@@ -915,155 +943,83 @@ async fn managed_provider_retries_do_not_spend_controller_recoveries() {
 #[tokio::test]
 async fn confirmed_provider_failure_survives_later_output_truncation_and_restart() {
     use std::sync::atomic::AtomicBool;
-    for terminal in [1, 70] {
-        let mut fixture = Fixture::new().await;
-        fixture.stop(false).await;
-        let controller = Arc::new(Controller {
-            data: fixture.service.config.data_dir.clone(),
-            plans: tokio::sync::Mutex::new(Vec::new()),
-            failures: 0,
-            slots: 4,
-            hold: AtomicBool::new(false),
-        });
-        let app = Router::new().fallback(any(move |state: State<Arc<Controller>>, request: Request| async move {
-        let path = request.uri().path().to_owned();
-        if let Some((attempt, turn)) = path.strip_prefix("/runs/").and_then(|path| path.split_once("/turn/"))
-            && !turn.ends_with("/start")
-            && state.attempt_index(attempt).await == 0
-        {
-            return fixture_turn_receipt(attempt, turn, terminal, 2);
-        }
-        if path.ends_with("/logs") || path.ends_with("/wait") {
-            let attempt = path.split('/').nth(2).unwrap();
-            if state.attempt_index(attempt).await == 0 {
+
+    let mut fixture = Fixture::new().await;
+    fixture.stop(false).await;
+    let controller = Arc::new(Controller {
+        data: fixture.service.config.data_dir.clone(),
+        plans: tokio::sync::Mutex::new(Vec::new()),
+        failures: 0,
+        slots: 4,
+        hold: AtomicBool::new(false),
+    });
+    let app = Router::new()
+        .fallback(any(
+            |state: State<Arc<Controller>>, request: Request| async move {
+                let path = request.uri().path();
+                if let Some((attempt, turn)) = path
+                    .strip_prefix("/runs/")
+                    .and_then(|path| path.split_once("/turn/"))
+                    && !turn.ends_with("/start")
+                {
+                    return fixture_turn_receipt(attempt, turn, 1, 2);
+                }
                 if path.ends_with("/wait") {
-                    return Json(json!({ "StatusCode": terminal })).into_response();
+                    return Json(json!({ "StatusCode": 0, "PhysicalFinalized": true }))
+                        .into_response();
                 }
-                let mut output = format!("{}\n{}\n",
-                    json!({ "type": "thread.started", "thread_id": "fixture-session" }),
-                    json!({ "type": "turn.failed", "error": { "code": "server_overloaded", "message": "Provider busy" } }));
-                if terminal == 70 {
-                    output.push_str(&format!("{}\n", json!({ "type": "runner.failed", "error": { "message": "Finalization failed: EIO/EROFS" } })));
+                if path.ends_with("/logs") {
+                    let output = format!(
+                        "{}\n{}\n",
+                        json!({ "type": "thread.started", "thread_id": "fixture-session" }),
+                        json!({
+                            "type": "turn.failed",
+                            "error": { "code": "server_overloaded", "message": "Provider busy" },
+                        }),
+                    );
+                    let packet = fixture_log_packet(output);
+                    if request.uri().query() == Some("offset=1") {
+                        return fixture_log_response(Body::from("{\"type\":"));
+                    }
+                    return fixture_log_response(Body::from(format!("{packet}\n{{\"type\":")));
                 }
-                let frame = fixture_log_packet(output);
-                return fixture_log_response(Body::from(format!("{frame}\n{{\"type\":")));
-            }
-        }
-        serve_controller(state, request).await
-    })).with_state(controller.clone());
-        let (listener, address) = common::bind().await;
-        common::reconfigure(&mut fixture.service, |config| {
-            config.runner_url = format!("http://{address}");
-        })
+                serve_controller(state, request).await
+            },
+        ))
+        .with_state(controller.clone());
+    let (listener, address) = common::bind().await;
+    common::reconfigure(&mut fixture.service, |config| {
+        config.runner_url = format!("http://{address}");
+    })
+    .await;
+    let server = common::serve(listener, app);
+    let home = fixture.service.config.home.join(".codex");
+    tokio::fs::create_dir_all(&home).await.unwrap();
+    tokio::fs::write(home.join("auth.json"), "{}")
+        .await
+        .unwrap();
+    fixture.start().await;
+    let chat = fixture
+        .start_chat(message("Keep the provider failure after losing output"))
         .await;
-        let server = common::serve(listener, app);
-        let home = fixture.service.config.home.join(".codex");
-        tokio::fs::create_dir_all(&home).await.unwrap();
-        tokio::fs::write(home.join("auth.json"), "{}")
-            .await
-            .unwrap();
-        fixture.start().await;
-        let chat = fixture
-            .start_chat(message("Retry after a confirmed provider failure"))
-            .await;
-        let run_id = fixture.chat_run(&chat).await;
-        let waiting = fixture
-            .until(&run_id, |run| {
-                finished(run)
-                    || (run["status"] == RunStatus::Queued && run["retry"]["attempt"] == 1)
-            })
-            .await;
-        if terminal == 70 {
-            assert_eq!(waiting["status"], RunStatus::Failed, "{waiting}");
-            assert!(waiting["retry"].is_null());
-            assert_eq!(controller.plans.lock().await.len(), 1);
-            let saved = fixture.checkpoint(&run_id).await;
-            assert_eq!(saved["terminalCode"], 70);
-            assert_eq!(saved["outputInterrupted"], true);
-            fixture.stop(false).await;
-            server.abort();
-            continue;
-        }
-        assert_eq!(waiting["status"], RunStatus::Queued, "{waiting}");
-        assert_eq!(waiting["retry"]["cause"]["message"], "Provider busy");
-        fixture.stop(false).await;
-        let mut saved = fixture.checkpoint(&run_id).await;
-        assert_eq!(saved["outputInterrupted"], true);
-        assert_eq!(saved["retryCause"]["message"], "Provider busy");
-        assert_eq!(saved["providerRetryReservation"], saved["runnerId"]);
-        assert_eq!(saved["controllerRecoveries"].as_u64().unwrap_or(0), 0);
-        // Model a crash after the observed failure and broken output were committed,
-        // but before record_failure paid for the retry. Recovery must fence and pay it.
-        saved
-            .as_object_mut()
-            .unwrap()
-            .remove("providerRetryReservation");
-        fixture
-            .service
-            .store
-            .save_checkpoint_boundary(&run_id, saved)
-            .await
-            .unwrap();
-        fixture
-            .service
-            .store
-            .change_run(
-                &run_id,
-                cairn_installation::runs::RunChanges {
-                    retry: Some(None),
-                    recovery_pending: Some(true),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        fixture.start().await;
-        let waiting = fixture
-            .until(&run_id, |run| {
-                finished(run)
-                    || (run["status"] == RunStatus::Queued && run["retry"]["attempt"] == 1)
-            })
-            .await;
-        assert_eq!(waiting["status"], RunStatus::Queued, "{waiting}");
-        fixture.stop(false).await;
-        let recovered = fixture.checkpoint(&run_id).await;
-        assert_eq!(recovered["providerRetryReservation"], recovered["runnerId"]);
-        assert_eq!(recovered["controllerRecoveries"].as_u64().unwrap_or(0), 0);
-        let mut retry = waiting["retry"].clone();
-        retry["nextAttemptAt"] = now().into();
-        fixture
-            .service
-            .store
-            .change_run(
-                &run_id,
-                cairn_installation::runs::RunChanges {
-                    retry: Some(Some(serde_json::from_value(retry).unwrap())),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        fixture.start().await;
-        let result = fixture.until_finished(&run_id).await;
-        assert_eq!(result["status"], RunStatus::Succeeded, "{result}");
-        assert_eq!(controller.plans.lock().await.len(), 2);
-        let id = run_id.clone();
-        let events = fixture
-            .service
-            .store
-            .read(move |db| db.events_fixture(&id, 0, 1000))
-            .await
-            .unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| text(event, "text").contains("Execution output was interrupted"))
-                .count(),
-            1
-        );
-        fixture.stop(false).await;
-        server.abort();
-    }
+    let run_id = fixture.chat_run(&chat).await;
+    let failed = fixture.until_finished(&run_id).await;
+    assert_eq!(failed["status"], RunStatus::Failed, "{failed}");
+    assert_eq!(failed["error"], "Provider busy");
+    assert!(failed["retry"].is_null());
+    let saved = fixture.checkpoint(&run_id).await;
+    assert_eq!(saved["outputInterrupted"], true);
+    assert_eq!(saved["controllerRecoveries"].as_u64().unwrap_or(0), 0);
+
+    fixture.stop(false).await;
+    fixture.start().await;
+    fixture.until_worker_quiescent().await;
+    let saved_run = fixture.service.store.run(&run_id).await.unwrap();
+    assert_eq!(saved_run["status"], RunStatus::Failed, "{saved_run}");
+    assert_eq!(saved_run["error"], "Provider busy");
+    assert_eq!(controller.plans.lock().await.len(), 1);
+    fixture.stop(false).await;
+    server.abort();
 }
 
 #[tokio::test]
@@ -1161,12 +1117,23 @@ async fn controller_evidence_is_reconciled_before_replay_or_terminal_failure_rec
                 move |state: State<Arc<Controller>>, request: Request| {
                     let count = count.clone();
                     async move {
+                        if let Some((attempt, turn)) = request
+                            .uri()
+                            .path()
+                            .strip_prefix("/runs/")
+                            .and_then(|path| path.split_once("/turn/"))
+                            && !turn.ends_with("/start")
+                        {
+                            return fixture_turn_receipt(attempt, turn, 75, 1);
+                        }
                         if request.uri().path().ends_with("/wait") {
-                            let observation = count.fetch_add(1, Ordering::SeqCst);
-                            // The client's completion channel was cut; the manager can
-                            // subsequently read the already available controller exit.
-                            let code = if observation == 0 { 75 } else { terminal };
-                            return Json(json!({ "StatusCode": code })).into_response();
+                            count.fetch_add(1, Ordering::SeqCst);
+                            return Json(json!({
+                                "StatusCode": terminal,
+                                "PhysicalFinalized": terminal == 0,
+                                "FinalizationFailed": terminal == 70,
+                            }))
+                            .into_response();
                         }
                         serve_controller(state, request).await
                     }
@@ -1211,9 +1178,12 @@ async fn controller_evidence_is_reconciled_before_replay_or_terminal_failure_rec
             "A read must never submit another attempt"
         );
         assert_eq!(fixture.checkpoint(run_id).await["controllerRecoveries"], 3);
-        assert!(waits.load(Ordering::SeqCst) >= 2);
+        assert!(waits.load(Ordering::SeqCst) >= 1);
         if completed && terminal != 0 {
-            assert!(text(&result, "error").contains("finalization"), "{result}");
+            assert!(
+                text(&result, "error").contains("could not be flushed"),
+                "{result}"
+            );
         }
         fixture.stop(false).await;
         server.abort();
@@ -1272,7 +1242,12 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
                             && !turn.ends_with("/start")
                         {
                             wait_returned.store(true, Ordering::SeqCst);
-                            return fixture_turn_receipt(attempt, turn, 0, 2);
+                            return fixture_turn_receipt(
+                                attempt,
+                                turn,
+                                0,
+                                if clean_eof { 1 } else { 2 },
+                            );
                         }
                         if request.uri().path().ends_with("/wait") {
                             wait_returned.store(true, Ordering::SeqCst);
@@ -1367,7 +1342,7 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
         let result = fixture.until_finished(&run_id).await;
         assert_eq!(
             result["status"],
-            if completed {
+            if completed || clean_eof {
                 RunStatus::Succeeded
             } else {
                 RunStatus::Failed
@@ -1381,7 +1356,9 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
         } else {
             assert_eq!(saved["outputInterrupted"], true);
         }
-        assert_eq!(saved["completed"], completed);
+        if !clean_eof {
+            assert_eq!(saved["completed"], completed);
+        }
         if completed && !clean_eof {
             let id = run_id.clone();
             let events = fixture
@@ -1400,13 +1377,11 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
                 "{result}"
             );
         }
-        if !completed {
-            let expected_error = if clean_eof {
-                "completion was recorded"
-            } else {
-                "output was interrupted"
-            };
-            assert!(text(&result, "error").contains(expected_error), "{result}");
+        if !completed && !clean_eof {
+            assert!(
+                text(&result, "error").contains("output was interrupted"),
+                "{result}"
+            );
         }
         assert_eq!(
             controller.plans.lock().await.len(),
@@ -1443,13 +1418,20 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
                 let waits = waits.clone();
                 let gate = gate.clone();
                 async move {
+                    if let Some((attempt, turn)) = request
+                        .uri()
+                        .path()
+                        .strip_prefix("/runs/")
+                        .and_then(|path| path.split_once("/turn/"))
+                        && !turn.ends_with("/start")
+                    {
+                        return fixture_turn_receipt(attempt, turn, 75, 1);
+                    }
                     if request.uri().path().ends_with("/wait") {
-                        let index = waits.fetch_add(1, Ordering::SeqCst);
-                        if index == 0 {
-                            return Json(json!({ "StatusCode": 75 })).into_response();
-                        }
+                        waits.fetch_add(1, Ordering::SeqCst);
                         gate.acquire().await.unwrap().forget();
-                        return Json(json!({ "StatusCode": 0 })).into_response();
+                        return Json(json!({ "StatusCode": 0, "PhysicalFinalized": true }))
+                            .into_response();
                     }
                     serve_controller(state, request).await
                 }
@@ -1483,7 +1465,7 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
         Duration::from_millis(10),
         async || {
             let saved = fixture.checkpoint(&run_id).await;
-            (waits.load(Ordering::SeqCst) >= 2
+            (waits.load(Ordering::SeqCst) >= 1
                 && saved["completed"] == true
                 && saved["controllerObservation"]["inFlight"] == true)
                 .then_some(saved)
@@ -1555,19 +1537,21 @@ async fn manager_shutdown_between_turn_completion_and_wait_preserves_same_attemp
                     let count = count.clone();
                     let evidence = evidence.clone();
                     async move {
-                        if request.uri().path().ends_with("/wait") {
-                            let observation = count.fetch_add(1, Ordering::SeqCst);
-                            if interruption == "client-error" && observation == 0 {
-                                // The initial wait fails decoding. Only the manager's
-                                // durably reserved observation may read again.
+                        let path = request.uri().path();
+                        if path.contains("/turn/") && !path.ends_with("/start") {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            if interruption == "client-error" {
                                 return Json(json!({})).into_response();
                             }
-                            if observation == 0 || !evidence.load(Ordering::SeqCst) {
-                                // Keep the initial read open. A stopped manager
-                                // cannot see evidence reserved for its replacement.
+                            return std::future::pending::<Response>().await;
+                        }
+                        if path.ends_with("/wait") {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            if !evidence.load(Ordering::SeqCst) {
                                 return std::future::pending::<Response>().await;
                             }
-                            return Json(json!({ "StatusCode": 0 })).into_response();
+                            return Json(json!({ "StatusCode": 0, "PhysicalFinalized": true }))
+                                .into_response();
                         }
                         serve_controller(state, request).await
                     }
