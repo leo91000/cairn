@@ -30,6 +30,10 @@ test('installation subdomains preserve browser drafts and canonical account acce
   await runInstallationSubdomainJourney(page, browser, testInfo, 'account-access')
 })
 
+test('installation subdomains preserve passkey reauthentication, deep links and access changes', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'account-reauth')
+})
+
 test('Back to Cairn recovers Plan under quota and clearing only the text keeps Plan across reload', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'plan-draft')
 })
@@ -122,7 +126,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'account-shortcuts' | 'account-palette' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-quota' | 'legacy-session-error' | 'legacy-transfer-deletion' | 'legacy-sign-in' | 'legacy-oauth' | 'legacy-reload-google' | 'legacy-reload-email' | 'concurrent-oauth' | 'newer-slug-transfer' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
+  scenario: 'account-access' | 'account-reauth' | 'account-shortcuts' | 'account-palette' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-quota' | 'legacy-session-error' | 'legacy-transfer-deletion' | 'legacy-sign-in' | 'legacy-oauth' | 'legacy-reload-google' | 'legacy-reload-email' | 'concurrent-oauth' | 'newer-slug-transfer' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -968,7 +972,205 @@ async function runInstallationSubdomainJourney(
       return
     }
 
+    const desktopViewport = page.viewportSize()!
     const chat = await page.evaluate(async ({ id, headers }) => (await fetch(`/api/installations/${id}/api/chats`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: '{}' })).json(), { id: installation.id, headers: csrf })
+    if (scenario === 'account-reauth') {
+      await page.goto(`${hostedOrigin}/chats/${chat.slug}`)
+      await page.getByLabel('Message', { exact: true }).fill('Keep this draft across origins')
+      await page.getByRole('button', { name: /^(Send|Queue)$/, exact: true }).click()
+      await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+
+      if (browserName !== 'webkit') {
+        await page.goto(`${hostedOrigin}/settings`)
+        await expect(page.getByRole('button', { name: 'Add passkey', exact: true })).toHaveCount(0)
+        await expect(page.getByRole('button', { name: 'Send confirmation code', exact: true })).toHaveCount(0)
+        await page.getByRole('button', { name: 'Open account settings', exact: true }).click()
+        await expect(page).toHaveURL(new RegExp(`^${origin}/installations/${installation.slug}/settings/account\\?return_to=`))
+        const cdp = await page.context().newCDPSession(page)
+        await cdp.send('WebAuthn.enable')
+        await cdp.send('WebAuthn.addVirtualAuthenticator', {
+          options: {
+            protocol: 'ctap2',
+            transport: 'internal',
+            hasResidentKey: true,
+            hasUserVerification: true,
+            isUserVerified: true,
+            automaticPresenceSimulation: true,
+          },
+        })
+        await page.getByRole('button', { name: 'Add passkey', exact: true }).click()
+        await expect(page.getByText('My passkey', { exact: true })).toBeVisible()
+        await page.getByRole('button', { name: 'Add Google', exact: true }).click()
+        await expect(page.getByRole('button', { name: 'Remove Google subdomain-owner@example.test', exact: true })).toBeVisible()
+        await page.goto(`${hostedOrigin}/chats/${chat.slug}`)
+        await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+      }
+
+      // Opening Settings then Account from a conversation preserves the conversation as Back to Cairn across origins.
+      await page.getByRole('link', { name: 'Settings', exact: true }).click()
+      await expect(page.getByRole('button', { name: 'Open account settings', exact: true })).toBeVisible()
+      await page.getByRole('button', { name: 'Open account settings', exact: true }).click()
+      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      expect(new URL(page.url()).origin).toBe(origin)
+      await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+      await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.slug}`)
+      await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+      // Account settings also open directly from the account menu on the canonical origin,
+      // and moving from there to an installation Settings section preserves Back to Cairn.
+      await page.getByRole('button', { name: /^Account: subdomain-owner@example\.test$/ }).press('Enter')
+      await expect(page.getByRole('menuitem', { name: 'Account settings', exact: true })).toBeFocused()
+      await page.keyboard.press('Enter')
+      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeFocused()
+      await expect(page).toHaveURL(url => !url.searchParams.has('cairn_account_focus'))
+      expect(new URL(page.url()).origin).toBe(origin)
+      await page.addInitScript((workspaceOrigin) => {
+        if (location.origin !== workspaceOrigin || !['/agents', '/projects'].includes(location.pathname))
+          return
+        const prefix = 'cairn-workspace-return:'
+        for (const key of Object.keys(sessionStorage).filter(key => key.startsWith(prefix)))
+          sessionStorage.removeItem(key)
+        const set = Storage.prototype.setItem
+        Storage.prototype.setItem = function (key, value) {
+          if (this === sessionStorage && key.startsWith(prefix))
+            throw new DOMException('Storage full', 'QuotaExceededError')
+          return set.call(this, key, value)
+        }
+      }, hostedOrigin)
+      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+      await expect(page).toHaveURL(`${hostedOrigin}/agents`)
+      await expect(page.getByRole('heading', { name: 'Agents', exact: true, level: 1 })).toBeVisible()
+      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
+      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
+      await expect(page).toHaveURL(`${hostedOrigin}/projects`)
+      await page.goBack()
+      await expect(page).toHaveURL(`${hostedOrigin}/agents`)
+      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
+      // Reloading after moving through Settings preserves the cross-origin return when session storage is full.
+      await page.reload()
+      await expect(page.getByRole('heading', { name: 'Projects', exact: true, level: 1 })).toBeVisible()
+      await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+      await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.slug}`)
+      await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+
+      const accountBookmark = `${origin}/installations/${installation.slug}/settings/account`
+      if (browserName === 'webkit') {
+        for (const layout of ['desktop', 'phone'] as const) {
+          await test.step(`keyboard return from a bookmarked Account page on ${layout}`, async () => {
+            await page.setViewportSize(layout === 'phone' ? { width: 390, height: 844 } : desktopViewport)
+            await page.goto(accountBookmark)
+            await expect(page).toHaveURL(accountBookmark)
+            const back = layout === 'phone'
+              ? page.getByRole('button', { name: 'Back to installation', exact: true })
+              : page.getByRole('link', { name: 'Back to Cairn', exact: true })
+            await back.press('Enter')
+            await expect(page).toHaveURL(`${hostedOrigin}/`)
+            const heading = layout === 'phone' ? 'Fil' : 'Pick up where your agents are.'
+            await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeFocused()
+            const arrived = await page.evaluate(() => performance.getEntriesByType('navigation')[0]!.name)
+            expect(new URL(arrived).searchParams.get('cairn_workspace_keyboard')).toBe('1')
+          })
+        }
+
+        return
+      }
+
+      executeBeaconSql(isolated, 'UPDATE web_sessions SET last_proof_at=clock_timestamp() - interval \'1 hour\'')
+      await page.getByRole('link', { name: 'Settings', exact: true }).click()
+      await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
+      await page.getByRole('button', { name: 'Revoke and forget installation', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm identity', exact: true }).click()
+      await expect(page.getByRole('dialog', { name: 'Confirm identity', exact: true })).toBeVisible()
+      expect(new URL(page.url()).origin).toBe(origin)
+      await page.getByRole('button', { name: 'Confirm with a passkey', exact: true }).click()
+      await expect(page).toHaveURL(`${hostedOrigin}/settings/sensitive`)
+      await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
+      await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.slug}`)
+      await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+      await signOutFromMenu(page)
+      await expect(page).toHaveURL(`${origin}/`)
+      await page.goto(`${hostedOrigin}/beacon.html`)
+      await expect(page.getByLabel('Email address')).toBeVisible()
+      expect(new URL(page.url()).origin).toBe(origin)
+      await page.goto(`${hostedOrigin}/chats/${chat.slug}`)
+      await expect(page.getByLabel('Email address')).toBeVisible()
+      expect(new URL(page.url()).origin).toBe(origin)
+      await page.getByRole('button', { name: 'Sign in with a passkey', exact: true }).click()
+      await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.slug}`)
+      await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
+      await signOutFromMenu(page)
+      await expect(page).toHaveURL(`${origin}/`)
+      const oauthDeepLink = `${hostedOrigin}/chats/${chat.slug}?source=oauth#reply`
+      await page.goto(oauthDeepLink)
+      await expect(page.getByLabel('Email address')).toBeVisible()
+      await page.getByRole('button', { name: 'Continue with Google', exact: true }).click()
+      await expect(page).toHaveURL(oauthDeepLink)
+      await expect(page.getByLabel('Message', { exact: true })).toHaveValue('')
+
+      // Establish a fresh proof on the canonical origin before changing access.
+      await page.goto(`${hostedOrigin}/settings/sensitive`)
+      await page.getByRole('button', { name: 'Revoke and forget installation', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm identity', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm with a passkey', exact: true }).click()
+      await expect(page).toHaveURL(`${hostedOrigin}/settings/sensitive`)
+      await page.goto(`${origin}/installations/${installation.slug}/settings/account`)
+      const extra = await page.evaluate(async (protocol) => {
+        const session = await (await fetch('/api/account/session')).json()
+        const headers = { 'X-CSRF-Token': session.csrf, 'Content-Type': 'application/json' }
+        const claimed: string[] = []
+        for (const name of ['Detached installation', 'Shared installation']) {
+          const code = await (await fetch('/api/installations/claim-code', { method: 'POST', headers, body: '{}' })).json()
+          const identity = await (await fetch('/api/relay/claim', { method: 'POST', headers, body: JSON.stringify({ code: code.code, name, protocol }) })).json()
+          claimed.push(identity.installationId)
+        }
+
+        const listed = await (await fetch('/api/account/session')).json()
+        return listed.installations.filter((item: { id: string }) => claimed.includes(item.id))
+      }, relayProtocolVersion)
+      const detached = extra.find((item: { name: string }) => item.name === 'Detached installation')
+      const shared = extra.find((item: { name: string }) => item.name === 'Shared installation')
+      const secondOwner = crypto.randomUUID()
+      executeBeaconSql(isolated, `INSERT INTO cairn_accounts (id,email) VALUES ('${secondOwner}','second-owner@example.test'); UPDATE installations SET owner_id='${secondOwner}' WHERE id='${shared.id}'; INSERT INTO installation_members (installation_id,account_id) VALUES ('${shared.id}','${session.account.id}')`)
+      const detachedOrigin = origin.replace('cairn.localhost', `${detached.slug}.cairn.localhost`)
+      const sharedOrigin = origin.replace('cairn.localhost', `${shared.slug}.cairn.localhost`)
+      await page.goto(`${sharedOrigin}/settings/sensitive`)
+      await page.getByRole('button', { name: 'Leave installation', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm leaving', exact: true }).click()
+      await expect(page).toHaveURL(`${hostedOrigin}/`)
+      await page.goto(`${detachedOrigin}/settings/sensitive`)
+      await page.getByRole('button', { name: 'Detach installation', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm detachment', exact: true }).click()
+      await expect(page).toHaveURL(`${hostedOrigin}/`)
+
+      for (const layout of ['desktop', 'phone'] as const) {
+        await test.step(`keyboard return from a bookmarked Account page on ${layout}`, async () => {
+          await page.setViewportSize(layout === 'phone' ? { width: 390, height: 844 } : desktopViewport)
+          await page.goto(accountBookmark)
+          await expect(page).toHaveURL(accountBookmark)
+          const back = layout === 'phone'
+            ? page.getByRole('button', { name: 'Back to installation', exact: true })
+            : page.getByRole('link', { name: 'Back to Cairn', exact: true })
+          await back.press('Enter')
+          await expect(page).toHaveURL(`${hostedOrigin}/`)
+          const heading = layout === 'phone' ? 'Fil' : 'Pick up where your agents are.'
+          await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeFocused()
+          const arrived = await page.evaluate(() => performance.getEntriesByType('navigation')[0]!.name)
+          expect(new URL(arrived).searchParams.get('cairn_workspace_keyboard')).toBe('1')
+        })
+      }
+
+      await page.setViewportSize(desktopViewport)
+
+      await page.goto(`${hostedOrigin}/settings/sensitive`)
+      await page.getByRole('button', { name: 'Revoke and forget installation', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm revocation', exact: true }).click()
+      await expect(page).toHaveURL(`${origin}/`)
+      await expect(page.getByRole('heading', { name: 'No installations yet', exact: true })).toBeVisible()
+      const afterAccessChanges = await page.evaluate(async () => (await fetch('/api/account/session')).json())
+      expect(afterAccessChanges.installations).toEqual([])
+      return
+    }
+
     const legacy = `${origin}/installations/${installation.id}/chats/${chat.id}?bookmark=yes#reply`
     await page.goto(origin)
     await expect(page).toHaveURL(`${hostedOrigin}/`)
@@ -1206,7 +1408,6 @@ async function runInstallationSubdomainJourney(
     await expect(page).toHaveURL(rulesUrl)
     await expect(rulesHeading).toBeFocused()
 
-    const desktopViewport = page.viewportSize()!
     await page.setViewportSize({ width: 390, height: 844 })
     const phoneConversationUrl = `${conversationUrl}?source=account#reply`
     await page.goto(phoneConversationUrl)
@@ -1274,180 +1475,11 @@ async function runInstallationSubdomainJourney(
 
     await page.setViewportSize(desktopViewport)
 
-    if (browserName === 'webkit') {
-      await signOutFromMenu(page)
-      await expect(page).toHaveURL(`${origin}/`)
-      await page.goto(`${hostedOrigin}/beacon.html`)
-      await expect(page.getByLabel('Email address')).toBeVisible()
-      await expect(page).toHaveURL(url => url.origin === origin)
-      return
-    }
-
-    await page.goto(`${hostedOrigin}/settings`)
-    await expect(page.getByRole('button', { name: 'Add passkey', exact: true })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: 'Send confirmation code', exact: true })).toHaveCount(0)
-    await page.getByRole('button', { name: 'Open account settings', exact: true }).click()
-    await expect(page).toHaveURL(new RegExp(`^${origin}/installations/${installation.slug}/settings/account\\?return_to=`))
-    const cdp = await page.context().newCDPSession(page)
-    await cdp.send('WebAuthn.enable')
-    await cdp.send('WebAuthn.addVirtualAuthenticator', {
-      options: {
-        protocol: 'ctap2',
-        transport: 'internal',
-        hasResidentKey: true,
-        hasUserVerification: true,
-        isUserVerified: true,
-        automaticPresenceSimulation: true,
-      },
-    })
-    await page.getByRole('button', { name: 'Add passkey', exact: true }).click()
-    await expect(page.getByText('My passkey', { exact: true })).toBeVisible()
-    await page.getByRole('button', { name: 'Add Google', exact: true }).click()
-    await expect(page.getByRole('button', { name: 'Remove Google subdomain-owner@example.test', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: 'Back to installation', exact: true }).click()
-    await expect(page).toHaveURL(phoneConversationUrl)
-    await page.goto(`${hostedOrigin}/chats/${chat.slug}`)
-    await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
-    // Opening Settings then Account from a conversation preserves the conversation as Back to Cairn across origins.
-    await page.getByRole('link', { name: 'Settings', exact: true }).click()
-    await expect(page.getByRole('button', { name: 'Open account settings', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: 'Open account settings', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
-    expect(new URL(page.url()).origin).toBe(origin)
-    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
-    await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.slug}`)
-    await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
-    // Account settings also open directly from the account menu on the canonical origin,
-    // and moving from there to an installation Settings section preserves Back to Cairn.
-    await page.getByRole('button', { name: /^Account: subdomain-owner@example\.test$/ }).press('Enter')
-    await expect(page.getByRole('menuitem', { name: 'Account settings', exact: true })).toBeFocused()
-    await page.keyboard.press('Enter')
-    await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
-    await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeFocused()
-    await expect(page).toHaveURL(url => !url.searchParams.has('cairn_account_focus'))
-    expect(new URL(page.url()).origin).toBe(origin)
-    await page.addInitScript((workspaceOrigin) => {
-      if (location.origin !== workspaceOrigin || !['/agents', '/projects'].includes(location.pathname))
-        return
-      const prefix = 'cairn-workspace-return:'
-      for (const key of Object.keys(sessionStorage).filter(key => key.startsWith(prefix)))
-        sessionStorage.removeItem(key)
-      const set = Storage.prototype.setItem
-      Storage.prototype.setItem = function (key, value) {
-        if (this === sessionStorage && key.startsWith(prefix))
-          throw new DOMException('Storage full', 'QuotaExceededError')
-        return set.call(this, key, value)
-      }
-    }, hostedOrigin)
-    await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
-    await expect(page).toHaveURL(`${hostedOrigin}/agents`)
-    await expect(page.getByRole('heading', { name: 'Agents', exact: true, level: 1 })).toBeVisible()
-    await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true }).click()
-    await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
-    await expect(page).toHaveURL(`${hostedOrigin}/projects`)
-    await page.goBack()
-    await expect(page).toHaveURL(`${hostedOrigin}/agents`)
-    await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Projects', exact: true }).click()
-    // Reloading after moving through Settings preserves the cross-origin return when session storage is full.
-    await page.reload()
-    await expect(page.getByRole('heading', { name: 'Projects', exact: true, level: 1 })).toBeVisible()
-    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
-    await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.slug}`)
-    await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
-    executeBeaconSql(isolated, 'UPDATE web_sessions SET last_proof_at=clock_timestamp() - interval \'1 hour\'')
-    await page.getByRole('link', { name: 'Settings', exact: true }).click()
-    await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
-    await page.getByRole('button', { name: 'Revoke and forget installation', exact: true }).click()
-    await page.getByRole('button', { name: 'Confirm identity', exact: true }).click()
-    await expect(page.getByRole('dialog', { name: 'Confirm identity', exact: true })).toBeVisible()
-    expect(new URL(page.url()).origin).toBe(origin)
-    await page.getByRole('button', { name: 'Confirm with a passkey', exact: true }).click()
-    await expect(page).toHaveURL(`${hostedOrigin}/settings/sensitive`)
-    await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
-    await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.slug}`)
-    await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
     await signOutFromMenu(page)
     await expect(page).toHaveURL(`${origin}/`)
     await page.goto(`${hostedOrigin}/beacon.html`)
     await expect(page.getByLabel('Email address')).toBeVisible()
-    expect(new URL(page.url()).origin).toBe(origin)
-    await page.goto(`${hostedOrigin}/chats/${chat.slug}`)
-    await expect(page.getByLabel('Email address')).toBeVisible()
-    expect(new URL(page.url()).origin).toBe(origin)
-    await page.getByRole('button', { name: 'Sign in with a passkey', exact: true }).click()
-    await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.slug}`)
-    await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
-    await signOutFromMenu(page)
-    await expect(page).toHaveURL(`${origin}/`)
-    const oauthDeepLink = `${hostedOrigin}/chats/${chat.slug}?source=oauth#reply`
-    await page.goto(oauthDeepLink)
-    await expect(page.getByLabel('Email address')).toBeVisible()
-    await page.getByRole('button', { name: 'Continue with Google', exact: true }).click()
-    await expect(page).toHaveURL(oauthDeepLink)
-    await expect(page.getByLabel('Message', { exact: true })).toHaveValue('')
-
-    // Establish a fresh proof on the canonical origin before changing access.
-    await page.goto(`${hostedOrigin}/settings/sensitive`)
-    await page.getByRole('button', { name: 'Revoke and forget installation', exact: true }).click()
-    await page.getByRole('button', { name: 'Confirm identity', exact: true }).click()
-    await page.getByRole('button', { name: 'Confirm with a passkey', exact: true }).click()
-    await expect(page).toHaveURL(`${hostedOrigin}/settings/sensitive`)
-    await page.goto(`${origin}/installations/${installation.slug}/settings/account`)
-    const extra = await page.evaluate(async (protocol) => {
-      const session = await (await fetch('/api/account/session')).json()
-      const headers = { 'X-CSRF-Token': session.csrf, 'Content-Type': 'application/json' }
-      const claimed: string[] = []
-      for (const name of ['Detached installation', 'Shared installation']) {
-        const code = await (await fetch('/api/installations/claim-code', { method: 'POST', headers, body: '{}' })).json()
-        const identity = await (await fetch('/api/relay/claim', { method: 'POST', headers, body: JSON.stringify({ code: code.code, name, protocol }) })).json()
-        claimed.push(identity.installationId)
-      }
-
-      const listed = await (await fetch('/api/account/session')).json()
-      return listed.installations.filter((item: { id: string }) => claimed.includes(item.id))
-    }, relayProtocolVersion)
-    const detached = extra.find((item: { name: string }) => item.name === 'Detached installation')
-    const shared = extra.find((item: { name: string }) => item.name === 'Shared installation')
-    const secondOwner = crypto.randomUUID()
-    executeBeaconSql(isolated, `INSERT INTO cairn_accounts (id,email) VALUES ('${secondOwner}','second-owner@example.test'); UPDATE installations SET owner_id='${secondOwner}' WHERE id='${shared.id}'; INSERT INTO installation_members (installation_id,account_id) VALUES ('${shared.id}','${session.account.id}')`)
-    const detachedOrigin = origin.replace('cairn.localhost', `${detached.slug}.cairn.localhost`)
-    const sharedOrigin = origin.replace('cairn.localhost', `${shared.slug}.cairn.localhost`)
-    await page.goto(`${sharedOrigin}/settings/sensitive`)
-    await page.getByRole('button', { name: 'Leave installation', exact: true }).click()
-    await page.getByRole('button', { name: 'Confirm leaving', exact: true }).click()
-    await expect(page).toHaveURL(`${hostedOrigin}/`)
-    await page.goto(`${detachedOrigin}/settings/sensitive`)
-    await page.getByRole('button', { name: 'Detach installation', exact: true }).click()
-    await page.getByRole('button', { name: 'Confirm detachment', exact: true }).click()
-    await expect(page).toHaveURL(`${hostedOrigin}/`)
-
-    const accountBookmark = `${origin}/installations/${installation.slug}/settings/account`
-    for (const layout of ['desktop', 'phone'] as const) {
-      await test.step(`keyboard return from a bookmarked Account page on ${layout}`, async () => {
-        await page.setViewportSize(layout === 'phone' ? { width: 390, height: 844 } : desktopViewport)
-        await page.goto(accountBookmark)
-        await expect(page).toHaveURL(accountBookmark)
-        const back = layout === 'phone'
-          ? page.getByRole('button', { name: 'Back to installation', exact: true })
-          : page.getByRole('link', { name: 'Back to Cairn', exact: true })
-        await back.press('Enter')
-        await expect(page).toHaveURL(`${hostedOrigin}/`)
-        const heading = layout === 'phone' ? 'Fil' : 'Pick up where your agents are.'
-        await expect(page.getByRole('heading', { name: heading, exact: true, level: 1 })).toBeFocused()
-        const arrived = await page.evaluate(() => performance.getEntriesByType('navigation')[0]!.name)
-        expect(new URL(arrived).searchParams.get('cairn_workspace_keyboard')).toBe('1')
-      })
-    }
-
-    await page.setViewportSize(desktopViewport)
-
-    await page.goto(`${hostedOrigin}/settings/sensitive`)
-    await page.getByRole('button', { name: 'Revoke and forget installation', exact: true }).click()
-    await page.getByRole('button', { name: 'Confirm revocation', exact: true }).click()
-    await expect(page).toHaveURL(`${origin}/`)
-    await expect(page.getByRole('heading', { name: 'No installations yet', exact: true })).toBeVisible()
-    const afterAccessChanges = await page.evaluate(async () => (await fetch('/api/account/session')).json())
-    expect(afterAccessChanges.installations).toEqual([])
+    await expect(page).toHaveURL(url => url.origin === origin)
   }
   finally {
     await proxyContext?.close()
