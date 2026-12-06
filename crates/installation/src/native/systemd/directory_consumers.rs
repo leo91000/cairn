@@ -370,8 +370,146 @@ fn task_descriptors(task: &File) -> io::Result<Vec<(PathBuf, bool)>> {
     Ok(descriptors)
 }
 
+type NamespaceKey = (u64, u64);
+
+// Keep only the first handle per mount namespace. Every thread usually shares
+// one namespace, so buffering a handle per thread can exhaust descriptors.
+fn retain_namespace(
+    namespace: File,
+    known: &BTreeMap<NamespaceKey, File>,
+    held: &mut BTreeMap<NamespaceKey, File>,
+) -> io::Result<()> {
+    let metadata = namespace.metadata()?;
+    let key = (metadata.dev(), metadata.ino());
+    if !known.contains_key(&key) && !held.contains_key(&key) {
+        held.insert(key, namespace);
+    }
+    Ok(())
+}
+
+/// One process's consumers. Namespaces stay separate from `known` until the
+/// whole process has been scanned, so a vanished process contributes none.
+struct Inventory<'a> {
+    source: &'a Source,
+    controller: bool,
+    mounts: String,
+    known: &'a BTreeMap<NamespaceKey, File>,
+    held: BTreeMap<NamespaceKey, File>,
+    files: bool,
+}
+
+impl<'a> Inventory<'a> {
+    fn new(
+        source: &'a Source,
+        process: &Path,
+        controller: bool,
+        known: &'a BTreeMap<NamespaceKey, File>,
+    ) -> io::Result<Self> {
+        let mounts = if source.project.is_none() {
+            read(&process.join("mountinfo"))?
+        } else {
+            String::new()
+        };
+        Ok(Self {
+            source,
+            controller,
+            mounts,
+            known,
+            held: BTreeMap::new(),
+            files: false,
+        })
+    }
+
+    // Inspect each task while only its own proc directory is pinned. Holding
+    // every task until the end would scale open descriptors with its threads.
+    fn tasks(&mut self, process: &Path) -> io::Result<()> {
+        for task in fs::read_dir(process.join("task"))? {
+            let task = task?;
+            let task = match directory(&task.path()) {
+                Ok(task) => task,
+                Err(error) if vanished(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            let descriptors = match task_descriptors(&task) {
+                Ok(paths) => paths,
+                Err(error) if vanished(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            match File::open(descriptor(&task).join("ns/mnt")) {
+                Ok(namespace) => retain_namespace(namespace, self.known, &mut self.held)?,
+                Err(error) if vanished(&error) => {}
+                Err(error) => return Err(error),
+            }
+            for (path, filesystem_reference) in descriptors {
+                self.consume(path, filesystem_reference)?;
+            }
+        }
+        Ok(())
+    }
+
+    // Include task-less namespaces pinned only by an FD, even those
+    // held by the controller. Snapshot names before opening duplicates.
+    fn mappings(&mut self, process: &Path) -> io::Result<()> {
+        let mappings = fs::read_dir(process.join("map_files"))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        for path in mappings {
+            self.consume(path, true)?;
+        }
+        Ok(())
+    }
+
+    fn consume(&mut self, path: PathBuf, filesystem_reference: bool) -> io::Result<()> {
+        let target = match fs::read_link(&path) {
+            Ok(target) => target,
+            Err(error) if vanished(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if target.as_os_str().as_encoded_bytes().starts_with(b"mnt:[") {
+            match File::open(&path) {
+                Ok(namespace) => retain_namespace(namespace, self.known, &mut self.held)?,
+                Err(error) if vanished(&error) => {}
+                Err(error) => return Err(error),
+            }
+            return Ok(());
+        }
+        let source = self.source;
+        if self.controller && !filesystem_reference || source.project == Some(0) {
+            return Ok(());
+        }
+        let metadata = match fs::metadata(&path) {
+            Ok(value) => value,
+            Err(error) if vanished(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if metadata.dev() != source.directory.metadata()?.dev()
+            || !(metadata.is_file() || metadata.is_dir())
+        {
+            return Ok(());
+        }
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(error) if vanished(&error) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let owned = match source.project {
+            Some(project) => crate::native::quota::project_io(&file)? == project,
+            None => source.owns_mount(
+                &source.device,
+                &origin(&target, &source.device, &self.mounts)?,
+            ),
+        };
+        self.files |= owned;
+        Ok(())
+    }
+}
+
 fn remaining(source: &Source) -> io::Result<usize> {
-    let mut namespaces = std::collections::BTreeMap::new();
+    let mut namespaces = BTreeMap::new();
     let mut remaining = 0;
     let current = std::process::id().to_string();
     for reference in
@@ -387,98 +525,19 @@ fn remaining(source: &Source) -> io::Result<usize> {
         if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
             continue;
         }
-        let inspect = || -> io::Result<(Vec<File>, bool)> {
+        let inspect = || -> io::Result<(BTreeMap<NamespaceKey, File>, bool)> {
             let process_file = directory(&process.path())?;
             let path = descriptor(&process_file);
-            let mut held = Vec::new();
-            let mut descriptors = Vec::new();
-            let mut pinned_tasks = Vec::new();
-            for task in fs::read_dir(path.join("task"))? {
-                let task = task?;
-                let task = match directory(&task.path()) {
-                    Ok(task) => task,
-                    Err(error) if vanished(&error) => continue,
-                    Err(error) => return Err(error),
-                };
-                match task_descriptors(&task) {
-                    Ok(paths) => descriptors.extend(paths),
-                    Err(error) if vanished(&error) => continue,
-                    Err(error) => return Err(error),
-                }
-                match File::open(descriptor(&task).join("ns/mnt")) {
-                    Ok(namespace) => held.push(namespace),
-                    Err(error) if vanished(&error) => {}
-                    Err(error) => return Err(error),
-                }
-                pinned_tasks.push(task);
-            }
-            // Include task-less namespaces pinned only by an FD, even those
-            // held by the controller. Snapshot names before opening duplicates.
-            descriptors.extend(
-                fs::read_dir(path.join("map_files"))?
-                    .map(|entry| entry.map(|entry| (entry.path(), true)))
-                    .collect::<io::Result<Vec<_>>>()?,
-            );
-            let mut files = false;
-            let mounts = if source.project.is_none() {
-                read(&path.join("mountinfo"))?
-            } else {
-                String::new()
-            };
-            for (path, filesystem_reference) in descriptors {
-                let target = match fs::read_link(&path) {
-                    Ok(target) => target,
-                    Err(error) if vanished(&error) => continue,
-                    Err(error) => return Err(error),
-                };
-                if target.as_os_str().as_encoded_bytes().starts_with(b"mnt:[") {
-                    match File::open(&path) {
-                        Ok(namespace) => held.push(namespace),
-                        Err(error) if vanished(&error) => {}
-                        Err(error) => return Err(error),
-                    }
-                    continue;
-                }
-                if name == current.as_str() && !filesystem_reference || source.project == Some(0) {
-                    continue;
-                }
-                let metadata = match fs::metadata(&path) {
-                    Ok(value) => value,
-                    Err(error) if vanished(&error) => continue,
-                    Err(error) => return Err(error),
-                };
-                if metadata.dev() != source.directory.metadata()?.dev()
-                    || !(metadata.is_file() || metadata.is_dir())
-                {
-                    continue;
-                }
-                let file = match OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(path)
-                {
-                    Ok(file) => file,
-                    Err(error) if vanished(&error) => continue,
-                    Err(error) => return Err(error),
-                };
-                let owned = match source.project {
-                    Some(project) => crate::native::quota::project_io(&file)? == project,
-                    None => source
-                        .owns_mount(&source.device, &origin(&target, &source.device, &mounts)?),
-                };
-                files |= owned;
-            }
-            Ok((held, files))
+            let mut inventory =
+                Inventory::new(source, &path, name == current.as_str(), &namespaces)?;
+            inventory.tasks(&path)?;
+            inventory.mappings(&path)?;
+            Ok((inventory.held, inventory.files))
         };
         match inspect() {
             Ok((held, files)) => {
                 remaining += usize::from(files);
-                for namespace in held {
-                    let metadata = namespace.metadata()?;
-                    namespaces
-                        .entry((metadata.dev(), metadata.ino()))
-                        .or_insert(namespace);
-                }
+                namespaces.extend(held);
             }
             Err(error) if vanished(&error) => {}
             Err(error) => return Err(error),
@@ -699,6 +758,139 @@ mod tests {
             !leader_has_payload,
             "fixture did not separate descriptor tables"
         );
+    }
+
+    #[test]
+    fn many_threads_keep_the_inventory_descriptor_budget() {
+        crate::test_process::run_ignored(
+            "native::systemd::directory_consumers::tests::many_threads_keep_the_inventory_descriptor_budget_child",
+        );
+    }
+
+    #[test]
+    #[ignore = "executed by its isolated parent"]
+    fn many_threads_keep_the_inventory_descriptor_budget_child() {
+        const THREADS: usize = 600;
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tree");
+        fs::create_dir(&tree).unwrap();
+        let payload = tree.join("payload");
+        fs::write(&payload, b"retained").unwrap();
+        // Keep the controller's own handle outside the inventoried tree, so
+        // only the thread-private descriptor can attribute it.
+        let source = Source {
+            directory: directory(root.path()).unwrap(),
+            ..Source::open_tree(&tree, false).unwrap()
+        };
+
+        let started = Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let release = Arc::new(std::sync::Barrier::new(THREADS + 1));
+        let threads = (0..THREADS)
+            .map(|_| {
+                let started = started.clone();
+                let release = release.clone();
+                std::thread::Builder::new()
+                    .stack_size(64 * 1024)
+                    .spawn(move || {
+                        started.wait();
+                        release.wait();
+                    })
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        started.wait();
+        let (ready, observed) = std::sync::mpsc::channel();
+        let (finish, finished) = std::sync::mpsc::channel();
+        let private = std::thread::spawn(move || {
+            assert_eq!(unsafe { libc::unshare(libc::CLONE_FILES) }, 0);
+            let _file = File::open(payload).unwrap();
+            ready.send(()).unwrap();
+            finished.recv().unwrap();
+        });
+        observed.recv().unwrap();
+
+        // Every task lists these shared duplicates of one namespace.
+        let namespace = File::open("/proc/self/ns/mnt").unwrap().metadata().unwrap();
+        let duplicates = (0..64)
+            .map(|_| File::open("/proc/self/ns/mnt").unwrap())
+            .collect::<Vec<_>>();
+        // directory() refuses the /proc/self symlink, like a real /proc scan.
+        let process = directory(&PathBuf::from(format!("/proc/{}", std::process::id()))).unwrap();
+        let process = descriptor(&process);
+        let scan = |known: &BTreeMap<NamespaceKey, File>| {
+            let mut inventory = Inventory::new(&source, &process, false, known)?;
+            inventory.tasks(&process)?;
+            Ok::<_, io::Error>((inventory.held, inventory.files))
+        };
+
+        // Pinning two descriptors per task before inspecting any of them
+        // cannot fit under this budget.
+        let highest = fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u64>().ok())
+            .max()
+            .unwrap();
+        let budget = highest + 32;
+        assert!(budget < THREADS as u64);
+        let mut original = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, original.as_mut_ptr()) },
+            0
+        );
+        let original = unsafe { original.assume_init() };
+        let limited = libc::rlimit {
+            rlim_cur: budget,
+            rlim_max: original.rlim_max,
+        };
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limited) }, 0);
+        let scanned = scan(&BTreeMap::new());
+        let rescanned = scanned
+            .as_ref()
+            .ok()
+            .map(|(held, _)| scan(held).map(|(held, _)| held));
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &original) },
+            0
+        );
+
+        finish.send(()).unwrap();
+        private.join().unwrap();
+        let (_, without_private) = scan(&BTreeMap::new()).unwrap();
+        release.wait();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        drop(duplicates);
+
+        let (held, files) = scanned.expect("inventory exceeded the descriptor budget");
+        assert!(files, "thread-only descriptor was omitted");
+        assert!(!without_private, "fixture attributed another handle");
+        assert_eq!(
+            held.keys().copied().collect::<Vec<_>>(),
+            [(namespace.dev(), namespace.ino())],
+            "shared namespace was lost or duplicated"
+        );
+        assert!(
+            rescanned.unwrap().unwrap().is_empty(),
+            "known namespace was retained again"
+        );
+    }
+
+    #[test]
+    fn distinct_namespaces_are_retained_once_without_known_or_duplicate_handles() {
+        let open = |kind: &str| File::open(format!("/proc/self/ns/{kind}")).unwrap();
+        let key = |kind: &str| {
+            let metadata = open(kind).metadata().unwrap();
+            (metadata.dev(), metadata.ino())
+        };
+        let known = BTreeMap::from([(key("uts"), open("uts"))]);
+        let mut held = BTreeMap::new();
+        for kind in ["mnt", "net", "uts", "mnt", "net", "uts", "mnt"] {
+            retain_namespace(open(kind), &known, &mut held).unwrap();
+        }
+        let mut expected = vec![key("mnt"), key("net")];
+        expected.sort();
+        assert_eq!(held.keys().copied().collect::<Vec<_>>(), expected);
     }
 
     #[test]
