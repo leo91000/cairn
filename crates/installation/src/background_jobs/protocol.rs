@@ -174,6 +174,11 @@ pub enum Event {
     Accepted {
         request_id: String,
     },
+    // Emitted by the native controller only after durably refusing this request.
+    ResumeQuotaPending {
+        request_id: String,
+        retry_before_boot_ms: u64,
+    },
     TurnRefused {
         request_id: String,
         turn_id: String,

@@ -533,7 +533,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 None
             };
             let control = controller.environments.lock().await.get(*id).cloned();
-            // Existing managers do not recognize a pre-dispatch refusal.
+            // Storage-gated continuations carry the node clock and exact wire identity.
             let resume = match &operation {
                 Operation::ResumeTurn {
                     request_id,
@@ -546,10 +546,11 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                         .ok_or_else(|| Error::bad("Missing native continuation deadline."))?,
                     plan["nativeResumeQuotaRequired"] == true,
                     turn_id.clone(),
+                    request_id.clone(),
                 )),
                 _ => None,
             };
-            let _turn_dispatch = if let Some((boot, deadline, _, turn)) = &resume {
+            let _turn_dispatch = if let Some((boot, deadline, _, turn, _)) = &resume {
                 uuid(id)?;
                 uuid(turn)?;
                 let gate = controller.starting.lock(&format!("{id}/{turn}")).await;
@@ -633,7 +634,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     })
                     .into_response()),
                     Operation::ResumeTurn { .. } => {
-                        if let Some((_, _, _, turn)) = &resume {
+                        if let Some((_, _, _, turn, _)) = &resume {
                             controller.record_native_no_start(id, turn).await?;
                         }
                         Err(resume_paused_by_storage())
@@ -645,38 +646,48 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     )),
                 };
             }
-            let mut response = if let Some((boot, resume_before, quota_required, turn)) = resume {
-                let reply = control
-                    .resume_with_storage_gate(
-                        operation,
-                        &storage_paused,
-                        controller.verify_resume_quota(
-                            id,
-                            &boot,
-                            resume_before,
-                            quota_required,
-                            storage_paused,
-                        ),
-                    )
-                    .await;
-                if reply.as_ref().is_err_and(|error| {
-                    matches!(
-                        error.code.as_deref(),
-                        Some(
-                            RESUME_PAUSED_BY_STORAGE
-                                | RESUME_WAITING_FOR_QUOTA
-                                | RESUME_DEADLINE_ELAPSED
+            let mut response =
+                if let Some((boot, resume_before, quota_required, turn, request_id)) = resume {
+                    let mut quota_cutoff = None;
+                    let reply = control
+                        .resume_with_storage_gate(
+                            operation,
+                            &storage_paused,
+                            controller.verify_resume_quota(
+                                id,
+                                &boot,
+                                resume_before,
+                                quota_required,
+                                storage_paused,
+                                &mut quota_cutoff,
+                            ),
                         )
-                    )
-                }) {
-                    controller.record_native_no_start(id, &turn).await?;
-                }
-                controller
-                    .retain_native_resume_refusal(id, &turn, reply?)
-                    .await?
-            } else {
-                control.request(operation).await?
-            };
+                        .await;
+                    if reply.as_ref().is_err_and(|error| {
+                        matches!(
+                            error.code.as_deref(),
+                            Some(
+                                RESUME_PAUSED_BY_STORAGE
+                                    | RESUME_WAITING_FOR_QUOTA
+                                    | RESUME_DEADLINE_ELAPSED
+                            )
+                        )
+                    }) {
+                        controller.record_native_no_start(id, &turn).await?;
+                        if let Some(retry_before_boot_ms) = quota_cutoff {
+                            return Ok(Json(Event::ResumeQuotaPending {
+                                request_id,
+                                retry_before_boot_ms,
+                            })
+                            .into_response());
+                        }
+                    }
+                    controller
+                        .retain_native_resume_refusal(id, &turn, reply?)
+                        .await?
+                } else {
+                    control.request(operation).await?
+                };
             if let Event::JobStatus {
                 request_id,
                 job_id,

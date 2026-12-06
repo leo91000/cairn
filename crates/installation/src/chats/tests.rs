@@ -221,7 +221,7 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
         assert!(turn_end(db, &stopping)? < arrived);
         saved.retired_environment_deadline = None;
         saved.store_in(db, "run")?;
-        assert!(claim_steering(db, "chat", false, &next)?.is_empty());
+        assert!(steering_candidates(db, "chat", false, &next)?.is_empty());
         assert!(!continuation::has_unhandled_input(db, &conversation(db, "chat")?, &next)?);
         let mut chosen = db.conversation_message("chat", text(&selected, "id"))?.unwrap();
         assert_eq!(chosen.status, MessageStatus::Queued);
@@ -1114,6 +1114,109 @@ async fn steering_waits_for_the_recovered_native_turn_to_acknowledge_input() {
                 MessageStatus::Queued
             );
             assert!(db.kv(&returned_key("fresh"))?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stopped_native_wake_keeps_the_steering_omitted_from_its_inbox() {
+    use crate::conversation_writers::{EntryWriter, record_message};
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    let run = store
+        .transaction(|db| {
+            let run = db.add_run_fixture(
+                &json!({
+                    "id": "run", "taskId": "chat", "status": "running", "trigger": "chat",
+                    "sessionId": "saved-session", "startedAt": 1,
+                    "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
+                    "snapshot": {"agent": {"provider": "claude"}},
+                }),
+                None,
+            )?;
+            db.save_conversation_boundary(&json!({"id": "chat", "runId": "run"}))?;
+            for (id, created) in [("included", 2), ("omitted", 3)] {
+                db.put_message(&json!({
+                    "id": id, "chatId": "chat", "text": "Steer", "status": "queued",
+                    "mode": "steer", "createdAt": created,
+                }))?;
+                record_message(db, "chat", id, &EntryWriter::Person("alice".into()))?;
+            }
+            RunCheckpoint::from_value(json!({
+                "runnerId": "replacement", "launched": true, "launchedTurn": "wake",
+                "prepared": {"backend": "native", "isolated": true},
+                "nativeRecoveryTurn": "provider-turn", "nativeSteeringReady": true,
+                "nativeResumeQuotaRequired": true,
+                "nativeResume": {"state": "dispatched", "deadline": now() + 60_000},
+            }))?
+            .store_in(db, "run")?;
+            Ok(run)
+        })
+        .await
+        .unwrap();
+    let claim_run = run.clone();
+    let candidates = store
+        .read(move |db| steering_candidates(db, "chat", false, &claim_run))
+        .await
+        .unwrap();
+    assert_eq!(candidates.len(), 2);
+    let directory = root.path().join("inbox");
+    tokio::fs::create_dir_all(directory.join("messages.json"))
+        .await
+        .unwrap();
+    let publish = || {
+        super::side_questions::publish_inbox(
+            &store,
+            "run",
+            "",
+            &directory,
+            candidates[..1].to_vec(),
+            Some(super::side_questions::SteeringClaim {
+                run: run.clone(),
+                chat_id: "chat".into(),
+                candidates: candidates[..1].to_vec(),
+            }),
+        )
+    };
+    assert!(
+        publish().await.is_err(),
+        "rename over a directory must fail"
+    );
+    let status = store
+        .read(|db| Ok(find_message(db, "chat", "included")?.unwrap().status))
+        .await
+        .unwrap();
+    assert_eq!(status, MessageStatus::Queued);
+    tokio::fs::remove_dir(directory.join("messages.json"))
+        .await
+        .unwrap();
+    publish().await.unwrap();
+    store
+        .transaction(|db| {
+            assert_eq!(
+                find_message(db, "chat", "included")?.unwrap().status,
+                MessageStatus::Sending
+            );
+            assert_eq!(
+                find_message(db, "chat", "omitted")?.unwrap().status,
+                MessageStatus::Queued
+            );
+            db.change_run(
+                "run",
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Cancelled),
+                    finished_at: Some(Some(25)),
+                    ..Default::default()
+                },
+            )?;
+            settle_turn(db, "chat", &db.run("run")?.unwrap())?;
+            assert_eq!(
+                find_message(db, "chat", "omitted")?.unwrap().status,
+                MessageStatus::Queued
+            );
+            assert!(db.kv(&returned_key("omitted"))?.is_none());
             Ok(())
         })
         .await

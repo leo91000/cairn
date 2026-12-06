@@ -29,8 +29,8 @@ impl Execution<'_> {
         use tokio::time::Instant;
 
         use crate::background_jobs::protocol::{
-            DISK_RECOVERY_WINDOW_MS, Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE,
-            RESUME_WAITING_FOR_QUOTA, RESUME_WITH_STORAGE_GATE, Request,
+            Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE,
+            Request,
         };
         let antigravity = self.provider == Provider::Antigravity;
         if antigravity && self.cancel.is_cancelled() {
@@ -119,18 +119,29 @@ impl Execution<'_> {
                 None
             };
             let mut quota_deadline = None;
+            let mut quota_cutoff = None;
+            let mut generic_pauses = 0u32;
             loop {
-                let budget = remaining(quota_deadline);
-                let wait_before = Instant::now() + budget;
-                let wait_until = now().saturating_add(budget.as_millis() as i64);
+                let at = Instant::now();
+                let observe_before = at + remaining(None);
+                let wait_before =
+                    quota_deadline.map_or(observe_before, |quota| observe_before.min(quota));
+                let wait_until = now().saturating_add(
+                    wait_before
+                        .saturating_duration_since(Instant::now())
+                        .as_millis() as i64,
+                );
                 let mut continuation = plan.clone();
                 continuation["turnId"] = wire_turn.clone().into();
                 if let Some((sample, received_at)) = &clock {
                     let elapsed_budget = wait_before
                         .saturating_duration_since(*received_at)
                         .as_millis() as u64;
-                    continuation["resumeBeforeBootMs"] =
-                        sample.boot_ms.saturating_add(elapsed_budget).into();
+                    continuation["resumeBeforeBootMs"] = sample
+                        .boot_ms
+                        .saturating_add(elapsed_budget)
+                        .min(quota_cutoff.unwrap_or(u64::MAX))
+                        .into();
                     continuation["resumeBootId"] = sample.boot_id.clone().into();
                 }
                 let request = Request::ResumeTurn {
@@ -179,7 +190,9 @@ impl Execution<'_> {
                     },
                 );
                 let response = if native {
-                    match tokio::time::timeout_at(wait_before, attempt).await {
+                    // A request sent within the startup window may be
+                    // acknowledged later. Only admission uses the short cutoff.
+                    match tokio::time::timeout_at(observe_before, attempt).await {
                         Ok(response) => response,
                         Err(_) => Err(Error::conflict("The native continuation deadline elapsed.")),
                     }
@@ -197,22 +210,35 @@ impl Execution<'_> {
                         "The native continuation deadline or lease expired before dispatch.",
                     ));
                 }
-                if !native
-                    || !matches!(
-                        code,
-                        Some(RESUME_PAUSED_BY_STORAGE | RESUME_WAITING_FOR_QUOTA)
-                    )
-                {
-                    return response;
-                }
+                let observed_cutoff = match &response {
+                    Ok(Event::ResumeQuotaPending {
+                        retry_before_boot_ms,
+                        ..
+                    }) if native => Some(*retry_before_boot_ms),
+                    _ if native && code == Some(RESUME_PAUSED_BY_STORAGE) => None,
+                    _ => return response,
+                };
                 // The controller refused before forwarding this request. A
                 // timeout or ambiguous reply never authorizes another dispatch.
                 *attempted = false;
-                if code == Some(RESUME_WAITING_FOR_QUOTA) && quota_deadline.is_none() {
-                    quota_deadline = Some(
-                        Instant::now() + Duration::from_millis(DISK_RECOVERY_WINDOW_MS as u64),
-                    );
-                    tracing::info!(run = %self.id, attempt = %held.attempt, "Waiting for native quota before continuing");
+                if let Some(observed) = observed_cutoff
+                    && let Some((sample, received_at)) = &clock
+                {
+                    if quota_cutoff.is_none() {
+                        tracing::info!(run = %self.id, attempt = %held.attempt, "Waiting for native quota before continuing");
+                    }
+                    let cutoff =
+                        quota_cutoff.map_or(observed, |previous: u64| previous.min(observed));
+                    quota_cutoff = Some(cutoff);
+                    // The next node request uses its exact original monotonic
+                    // cutoff regardless of response latency or clock skew.
+                    let deadline = *received_at
+                        + Duration::from_millis(
+                            cutoff
+                                .saturating_sub(sample.boot_ms)
+                                .min(crate::microvm::plan::MAX_ENVIRONMENT_MS as u64),
+                        );
+                    quota_deadline = Some(deadline);
                 }
                 let budget = remaining(quota_deadline);
                 *pending_wait = Some(NativeResume::WaitingForStorage {
@@ -222,11 +248,24 @@ impl Execution<'_> {
                 // A refusal is valid for one dispatch, even if a later
                 // request for this same input reaches a provider.
                 *wire_turn = crate::config::id();
+                let poll = if quota_deadline.is_some() {
+                    Duration::from_millis(250)
+                } else {
+                    generic_pauses += 1;
+                    // Extended generic pauses keep the original hold. Pace their
+                    // durable proofs after the initial burst to avoid exhausting
+                    // the ledger while a paused environment is still valid.
+                    if generic_pauses <= 40 {
+                        Duration::from_millis(250)
+                    } else {
+                        Duration::from_secs(15)
+                    }
+                };
                 if !budget.is_zero() && !self.stopping() {
                     tokio::select! {
                         () = self.cancel.cancelled() => {},
                         () = self.s.shutdown.cancelled() => {},
-                        () = tokio::time::sleep(budget.min(Duration::from_millis(250))) => {}
+                        () = tokio::time::sleep(budget.min(poll)) => {}
                     }
                 }
                 if self.stopping() || remaining(quota_deadline).is_zero() {

@@ -167,6 +167,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         StopDuringNativeAntigravityRequest,
         ResumeAfterThaw,
         ResumeAfterQuotaGrowth,
+        TimelyStartWithLateAcknowledgement,
         AcknowledgementLostAfterQuotaGrowth,
         FirstAcknowledgementLost,
         ShutdownDuringQuotaWait,
@@ -182,6 +183,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         Scenario::StopDuringNativeAntigravityRequest,
         Scenario::ResumeAfterThaw,
         Scenario::ResumeAfterQuotaGrowth,
+        Scenario::TimelyStartWithLateAcknowledgement,
         Scenario::AcknowledgementLostAfterQuotaGrowth,
         Scenario::FirstAcknowledgementLost,
         Scenario::ShutdownDuringQuotaWait,
@@ -201,6 +203,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 | Scenario::StopDuringNativeAntigravityRequest
                 | Scenario::ResumeAfterThaw
                 | Scenario::ResumeAfterQuotaGrowth
+                | Scenario::TimelyStartWithLateAcknowledgement
                 | Scenario::AcknowledgementLostAfterQuotaGrowth
                 | Scenario::FirstAcknowledgementLost
                 | Scenario::ShutdownDuringQuotaWait
@@ -219,17 +222,14 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let quota_shutdown = matches!(scenario, Scenario::ShutdownDuringQuotaWait);
         let shutdown_while_waiting =
             quota_shutdown || matches!(scenario, Scenario::ShutdownDuringFreeze);
-        let refusal_code = if matches!(
+        let late_ack = matches!(scenario, Scenario::TimelyStartWithLateAcknowledgement);
+        let quota_refusal = matches!(
             scenario,
             Scenario::ResumeAfterQuotaGrowth | Scenario::AcknowledgementLostAfterQuotaGrowth
         ) || quota_shutdown
             || authority_unavailable
             || hold_replaced
-        {
-            "environment_resume_waiting_for_quota"
-        } else {
-            RESUME_PAUSED_BY_STORAGE
-        };
+            || late_ack;
         let root = tempfile::tempdir().unwrap();
         let (original, mut run) = preparation_fixture(root.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -239,6 +239,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let requests = Arc::new(AtomicUsize::new(0));
         // The controller can be on a machine whose boot clock differs from this one.
         let node_boot_ms = 25_000u64;
+        let quota_cutoff = node_boot_ms + if late_ack { 2_500 } else { 25_000 };
         let node_boot_id = "8dd78a26-714b-4249-a29a-ce8a88995b93";
         let app = Router::new()
             .route(
@@ -299,16 +300,33 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                                     revoke_after_refusal || authority_unavailable,
                                     Ordering::SeqCst,
                                 );
-                                return (
-                                    StatusCode::BAD_GATEWAY,
-                                    Json(json!({ "code": refusal_code })),
-                                )
-                                    .into_response();
+                                return if quota_refusal {
+                                    Json(Event::ResumeQuotaPending {
+                                        request_id,
+                                        retry_before_boot_ms: quota_cutoff,
+                                    })
+                                    .into_response()
+                                } else {
+                                    (
+                                        StatusCode::BAD_GATEWAY,
+                                        Json(json!({ "code": RESUME_PAUSED_BY_STORAGE })),
+                                    )
+                                        .into_response()
+                                };
                             }
                             assert!(
                                 !revoked.load(Ordering::SeqCst),
                                 "Must recheck before redispatch"
                             );
+                            if quota_refusal {
+                                assert!(
+                                    plan["resumeBeforeBootMs"].as_u64().unwrap()
+                                        <= node_boot_ms + 25_000
+                                );
+                            }
+                            if late_ack {
+                                tokio::time::sleep(std::time::Duration::from_millis(2_550)).await;
+                            }
                             if ack_lost {
                                 return StatusCode::BAD_GATEWAY.into_response();
                             }
@@ -358,6 +376,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let runner = crate::config::id();
         let turn = crate::config::id();
         let mut saved = RunCheckpoint::fresh(None);
+        saved.native_resume_quota_required = quota_refusal.then_some(true);
         if ack_lost || shutdown_while_waiting || authority_unavailable {
             saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
             // Control transport is unknown and supplies no completion evidence.

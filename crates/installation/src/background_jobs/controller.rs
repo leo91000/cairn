@@ -664,10 +664,7 @@ impl Control {
             if state.stopping {
                 return Err(Error::conflict("The execution environment is stopping."));
             }
-            let quota_refused = storage.as_ref().is_err_and(|error| {
-                error.code.as_deref() == Some(super::protocol::RESUME_WAITING_FOR_QUOTA)
-            });
-            if (storage.is_ok() || quota_refused) && storage_paused.is_some_and(|paused| paused()) {
+            if storage.is_ok() && storage_paused.is_some_and(|paused| paused()) {
                 state.preparing_turn = None;
                 return Err(super::protocol::resume_paused_by_storage());
             }
@@ -1088,7 +1085,7 @@ mod tests {
                             turn_id: "next-turn".into(),
                             plan,
                         },
-                        &|| !quota && pressure.load(Ordering::Acquire),
+                        &|| pressure.load(Ordering::Acquire),
                         async {
                             if quota && pressure.load(Ordering::Acquire) {
                                 return Err(super::super::protocol::resume_waiting_for_quota());

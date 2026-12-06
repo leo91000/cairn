@@ -54,10 +54,10 @@ pub(super) fn prepare_startup_pool_view(path: &Path) -> Result<()> {
 
 /// A project-inheriting directory reports its quota-limited capacity on ext4
 /// and XFS. The forked provider child can recheck it without allocating.
-pub(crate) fn project_has_starting_headroom(fd: RawFd) -> bool {
+pub(crate) fn starting_headroom(fd: RawFd) -> Option<bool> {
     let mut status = std::mem::MaybeUninit::<libc::statfs>::uninit();
     if unsafe { libc::fstatfs(fd, status.as_mut_ptr()) } != 0 {
-        return false;
+        return None;
     }
     let status = unsafe { status.assume_init() };
     let unit = if status.f_frsize > 0 {
@@ -65,11 +65,13 @@ pub(crate) fn project_has_starting_headroom(fd: RawFd) -> bool {
     } else {
         status.f_bsize
     };
-    status
-        .f_bavail
-        .saturating_mul(u64::try_from(unit).unwrap_or(0))
-        >= RESUME_HEADROOM_BYTES
-        && status.f_ffree >= RESUME_HEADROOM_INODES
+    Some(
+        status
+            .f_bavail
+            .saturating_mul(u64::try_from(unit).unwrap_or(0))
+            >= RESUME_HEADROOM_BYTES
+            && status.f_ffree >= RESUME_HEADROOM_INODES,
+    )
 }
 
 #[repr(C)]
@@ -1547,11 +1549,12 @@ mod tests {
             let pool_view = pool.join(".cairn-provider-capacity");
             prepare_startup_pool_view(&pool_view).unwrap();
             let unrestricted = open(&pool_view).unwrap();
-            assert!(project_has_starting_headroom(unrestricted.as_raw_fd()));
+            assert_eq!(starting_headroom(unrestricted.as_raw_fd()), Some(true));
             let project_directory = open(&workload).unwrap();
-            assert!(!project_has_starting_headroom(
-                project_directory.as_raw_fd()
-            ));
+            assert_eq!(
+                starting_headroom(project_directory.as_raw_fd()),
+                Some(false)
+            );
             assert!(matches!(
                 (full.pressure, full.quota_bytes),
                 (
@@ -1624,7 +1627,7 @@ mod tests {
             ));
             prepare(&state, &workload, 8 * 1024 * 1024).await.unwrap();
             let grown = observe();
-            assert!(project_has_starting_headroom(project_directory.as_raw_fd()));
+            assert_eq!(starting_headroom(project_directory.as_raw_fd()), Some(true));
             assert!(matches!(
                 (grown.pressure, grown.quota_bytes),
                 (

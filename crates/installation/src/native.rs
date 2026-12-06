@@ -20,7 +20,7 @@ pub mod policy;
 mod protection;
 mod quota;
 
-pub(crate) use quota::project_has_starting_headroom;
+pub(crate) use quota::starting_headroom;
 
 pub mod releases;
 mod service;

@@ -267,7 +267,8 @@ fn read_request(control: &mut UnixStream) -> io::Result<Request> {
 fn require_start_before_exec(
     command: &mut Command,
     deadline_boot_ms: Arc<AtomicU64>,
-    capacity: Vec<fs::File>,
+    project: Option<fs::File>,
+    pool: Option<fs::File>,
     startup: Option<fs::File>,
     control: Option<RawFd>,
 ) {
@@ -282,14 +283,22 @@ fn require_start_before_exec(
             if boot_ms()? >= deadline_boot_ms.load(Ordering::Acquire) {
                 return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
             }
-            if capacity
-                .iter()
-                .any(|dir| !crate::native::project_has_starting_headroom(dir.as_raw_fd()))
-            {
-                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            let pool_ready = || {
+                pool.as_ref().is_none_or(|directory| {
+                    crate::native::starting_headroom(directory.as_raw_fd()) == Some(true)
+                })
+            };
+            if !pool_ready() {
+                return Err(io::Error::from_raw_os_error(libc::EAGAIN));
             }
-            if boot_ms()? >= deadline_boot_ms.load(Ordering::Acquire) {
-                return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+            if let Some(directory) = &project {
+                match crate::native::starting_headroom(directory.as_raw_fd()) {
+                    Some(true) => {}
+                    Some(false) if pool_ready() => {
+                        return Err(io::Error::from_raw_os_error(libc::EDQUOT));
+                    }
+                    _ => return Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+                }
             }
             if let Some(fd) = control {
                 let mut byte = 0u8;
@@ -307,6 +316,9 @@ fn require_start_before_exec(
                 libc::faccessat(directory.as_raw_fd(), c"startup".as_ptr(), libc::F_OK, 0) != 0
             }) {
                 return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+            }
+            if boot_ms()? >= deadline_boot_ms.load(Ordering::Acquire) {
+                return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
             }
             Ok(())
         });
@@ -375,40 +387,48 @@ fn supervise(
         };
         let pool = (request.native_startup_guard && request.startup_project.is_some())
             .then(|| std::path::Path::new("/run/cairn-pool-capacity"));
-        let capacity = request
+        let project = request
             .startup_project
             .as_deref()
-            .into_iter()
-            .chain(pool)
             .map(directory)
-            .collect::<io::Result<Vec<_>>>();
+            .transpose();
+        let pool = pool.map(directory).transpose();
         let startup = request
             .native_startup_guard
             .then(|| directory(std::path::Path::new("/run/cairn-environment")))
             .transpose();
-        let (Ok(capacity), Ok(startup)) = (capacity, startup) else {
+        let (Ok(project), Ok(pool), Ok(startup)) = (project, pool, startup) else {
             return Ok(stopped_startup(false));
         };
         require_start_before_exec(
             &mut command,
             Arc::clone(&launch_cutoff),
-            capacity,
+            project,
+            pool,
             startup,
             Some(control.as_raw_fd()),
         );
     }
     let mut child = loop {
+        let checked_at = boot_ms()?;
         match command.spawn() {
             Err(error)
                 if request.startup_project.is_some()
-                    && error.raw_os_error() == Some(libc::ENOSPC) =>
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(libc::EDQUOT | libc::ENOSPC | libc::EAGAIN)
+                    ) =>
             {
-                // A failed exec never started the provider. Keep the existing
-                // cutoff and only wait on this local check for up to 30 seconds.
-                let at = boot_ms()?;
-                let until = at.saturating_add(super::protocol::DISK_RECOVERY_WINDOW_MS as u64);
-                let previous = launch_cutoff.fetch_min(until, Ordering::AcqRel);
-                let remaining = previous.min(until).saturating_sub(at);
+                // A failed exec cannot have started the provider. Only positive
+                // project pressure shortens its admission window.
+                if error.raw_os_error() == Some(libc::EDQUOT) {
+                    let until =
+                        checked_at.saturating_add(super::protocol::DISK_RECOVERY_WINDOW_MS as u64);
+                    launch_cutoff.fetch_min(until, Ordering::AcqRel);
+                }
+                let remaining = launch_cutoff
+                    .load(Ordering::Acquire)
+                    .saturating_sub(boot_ms()?);
                 if remaining == 0 || cancelled(control)? {
                     return Ok(stopped_startup(remaining == 0));
                 }
@@ -421,7 +441,7 @@ fn supervise(
                 if request.start_before_boot_ms.is_some()
                     && matches!(
                         error.raw_os_error(),
-                        Some(libc::ETIMEDOUT | libc::ENOSPC | libc::ECANCELED)
+                        Some(libc::ETIMEDOUT | libc::ECANCELED)
                     ) =>
             {
                 return Ok(stopped_startup(
@@ -832,7 +852,8 @@ mod tests {
         require_start_before_exec(
             &mut command,
             Arc::new(AtomicU64::new(boot_ms().unwrap())),
-            Vec::new(),
+            None,
+            None,
             None,
             None,
         );
@@ -851,7 +872,8 @@ mod tests {
         require_start_before_exec(
             &mut command,
             Arc::new(AtomicU64::new(boot_ms().unwrap() + 10_000)),
-            Vec::new(),
+            None,
+            None,
             Some(fs::File::open(control.path()).unwrap()),
             None,
         );

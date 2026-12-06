@@ -102,6 +102,21 @@ fn observation_reply_matches(
                 ..
             },
         ) => request_id == returned && job_id == observed,
+        (
+            Request::ResumeTurn {
+                request_id, plan, ..
+            },
+            Event::ResumeQuotaPending {
+                request_id: returned,
+                ..
+            },
+        ) => {
+            request_id == returned
+                && request_id
+                    .starts_with(crate::background_jobs::protocol::RESUME_WITH_STORAGE_GATE)
+                && plan["nativeResumeQuotaRequired"] == true
+        }
+        (_, Event::ResumeQuotaPending { .. }) => false,
         (Request::LookupJob { .. } | Request::JobStatus { .. } | Request::Activity { .. }, _) => {
             false
         }
@@ -1256,18 +1271,15 @@ async fn environment_response(
         if status == reqwest::StatusCode::BAD_GATEWAY {
             use crate::background_jobs::protocol::{
                 CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME, RESUME_DEADLINE_ELAPSED,
-                RESUME_PAUSED_BY_STORAGE, RESUME_WAITING_FOR_QUOTA, RESUME_WITH_STORAGE_GATE,
+                RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE,
             };
 
             let body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
             let message = "Execution controller failed to complete the control request.";
             if matches!(request, Request::ResumeTurn { request_id, .. }
                     if request_id.starts_with(RESUME_WITH_STORAGE_GATE))
-                && let Some(
-                    code @ (RESUME_PAUSED_BY_STORAGE
-                    | RESUME_WAITING_FOR_QUOTA
-                    | RESUME_DEADLINE_ELAPSED),
-                ) = body["code"].as_str()
+                && let Some(code @ (RESUME_PAUSED_BY_STORAGE | RESUME_DEADLINE_ELAPSED)) =
+                    body["code"].as_str()
             {
                 return Err(Error::coded(502, code, message));
             }
@@ -1572,6 +1584,29 @@ mod tests {
         let gateway_timeout =
             environment_request_rejected(reqwest::StatusCode::GATEWAY_TIMEOUT, false);
         assert!(observation_transport_failed(&gateway_timeout));
+    }
+
+    #[test]
+    fn a_native_quota_refusal_requires_the_exact_gated_request() {
+        use crate::background_jobs::protocol::{Event, RESUME_WITH_STORAGE_GATE, Request};
+        let id = format!("{RESUME_WITH_STORAGE_GATE}turn");
+        let request = Request::ResumeTurn {
+            request_id: id.clone(),
+            turn_id: "turn".into(),
+            plan: serde_json::json!({"nativeResumeQuotaRequired": true}),
+        };
+        let reply = |request_id| Event::ResumeQuotaPending {
+            request_id,
+            retry_before_boot_ms: 17,
+        };
+        assert!(observation_reply_matches(&request, &reply(id.clone())));
+        assert!(!observation_reply_matches(&request, &reply("other".into())));
+        assert!(!observation_reply_matches(
+            &Request::Activity {
+                request_id: id.clone()
+            },
+            &reply(id)
+        ));
     }
 
     #[test]

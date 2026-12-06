@@ -43,10 +43,13 @@ impl Controller {
         cutoff: u64,
         quota_required: bool,
         storage_paused: impl Fn() -> bool,
+        quota_cutoff: &mut Option<u64>,
     ) -> Result<Option<u64>> {
         use crate::background_jobs::protocol::{
-            resume_deadline_elapsed, resume_paused_by_storage, resume_waiting_for_quota,
+            DISK_RECOVERY_WINDOW_MS, resume_deadline_elapsed, resume_paused_by_storage,
+            resume_waiting_for_quota,
         };
+        let sampled = crate::nodes::boot_ms();
         let sample = if quota_required {
             self.resume_quota_sample(id).await
         } else {
@@ -59,21 +62,34 @@ impl Controller {
         if self.native_stop_pending(id) {
             return Err(Error::conflict("The execution environment is stopping."));
         }
-        if storage_paused() {
+        if let Some(sample) = sample
+            && matches!(
+                sample.pressure,
+                Pressure::Available {
+                    quota_reached: true
+                }
+            )
+        {
+            // Anchor the window to the node's observation. Receipt write or
+            // transport delay must not grant an extra startup interval.
+            *quota_cutoff =
+                Some(deadline.min(sampled.saturating_add(DISK_RECOVERY_WINDOW_MS as u64)));
+            return Err(resume_waiting_for_quota());
+        }
+        if storage_paused()
+            || (quota_required
+                && sample.is_none_or(|sample| {
+                    !matches!(
+                        sample.pressure,
+                        Pressure::Available {
+                            quota_reached: false
+                        }
+                    )
+                }))
+        {
             return Err(resume_paused_by_storage());
         }
-        if !quota_required {
-            return Ok(Some(deadline));
-        }
-        match sample.map(|sample| sample.pressure) {
-            Some(Pressure::Available {
-                quota_reached: false,
-            }) => Ok(Some(deadline)),
-            Some(Pressure::Available {
-                quota_reached: true,
-            }) => Err(resume_waiting_for_quota()),
-            _ => Err(resume_paused_by_storage()),
-        }
+        Ok(Some(deadline))
     }
 
     pub(super) async fn wait_for_recovered_quota(
@@ -85,26 +101,39 @@ impl Controller {
         storage_paused: impl Fn() -> bool,
     ) -> Result<Option<u64>> {
         use crate::background_jobs::protocol::{
-            DISK_RECOVERY_WINDOW_MS, NATIVE_RECOVERY_ADMISSION_REFUSED, RESUME_WAITING_FOR_QUOTA,
+            NATIVE_RECOVERY_ADMISSION_REFUSED, RESUME_PAUSED_BY_STORAGE,
         };
+        let mut waiting = false;
         loop {
+            let mut observed_cutoff = None;
             let error = match self
-                .verify_resume_quota(id, boot, cutoff, quota_required, &storage_paused)
+                .verify_resume_quota(
+                    id,
+                    boot,
+                    cutoff,
+                    quota_required,
+                    &storage_paused,
+                    &mut observed_cutoff,
+                )
                 .await
             {
                 Ok(deadline) => return Ok(deadline),
                 Err(error) => error,
             };
-            if error.code.as_deref() != Some(RESUME_WAITING_FOR_QUOTA) {
+            if let Some(observed) = observed_cutoff {
+                cutoff = cutoff.min(observed);
+                waiting = true;
+            } else if !waiting || error.code.as_deref() != Some(RESUME_PAUSED_BY_STORAGE) {
                 return Err(Error::coded(
                     409,
                     NATIVE_RECOVERY_ADMISSION_REFUSED,
                     error.message,
                 ));
             }
-            let at = crate::nodes::boot_ms();
-            cutoff = cutoff.min(at.saturating_add(DISK_RECOVERY_WINDOW_MS as u64));
-            tokio::time::sleep(Duration::from_millis(cutoff.saturating_sub(at).min(250))).await;
+            tokio::time::sleep(Duration::from_millis(
+                cutoff.saturating_sub(crate::nodes::boot_ms()).min(250),
+            ))
+            .await;
         }
     }
 

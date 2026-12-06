@@ -65,9 +65,9 @@ pub(super) fn steering_run(db: &Db<'_>, expected: &Value) -> Result<Option<Value
     Ok(current)
 }
 
-/// Marks compatible steering messages as sending. A message keeps its own turn
-/// when a later launch cannot honor its explicit agent settings or plan mode.
-pub(super) fn claim_steering(
+/// Selects compatible messages without claiming input that may be omitted from
+/// the inbox. A later turn can still honor its own agent settings or plan mode.
+pub(super) fn steering_candidates(
     db: &Db<'_>,
     chat_id: &str,
     paused: bool,
@@ -91,7 +91,6 @@ pub(super) fn claim_steering(
             && steering_fits_turn(db, &message, run)?
         {
             message.status = MessageStatus::Sending;
-            db.save_message(&message)?;
             // Common questionnaire replies are delivered as structured text;
             // the persisted answer map is not needed by any native adapter.
             message.answers = None;
@@ -99,6 +98,33 @@ pub(super) fn claim_steering(
         }
     }
     Ok(steering)
+}
+
+/// Mark only the inbox prefix that is about to be written. The caller has
+/// already prepared it and confirmed that the same execution can receive it.
+pub(super) fn claim_steering(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+    selected: &[Value],
+) -> Result<Option<Vec<String>>> {
+    let chat = conversation(db, chat_id)?;
+    let current = steering_candidates(db, chat_id, chat.paused, run)?;
+    if !current.starts_with(selected) {
+        return Ok(None);
+    }
+    let mut newly_claimed = Vec::new();
+    for message in selected {
+        let id = text(message, "id");
+        let mut pending = find_message(db, chat_id, id)?
+            .ok_or_else(|| Error::conflict("A selected steering message disappeared."))?;
+        if pending.status == MessageStatus::Queued {
+            pending.status = MessageStatus::Sending;
+            db.save_message(&pending)?;
+            newly_claimed.push(id.to_owned());
+        }
+    }
+    Ok(Some(newly_claimed))
 }
 
 /// Requeues messages left sending by an interrupted turn and returns the next one.
@@ -228,10 +254,11 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let native_uncertain = checkpoint
         .as_ref()
         .is_some_and(RunCheckpoint::native_replay_refused);
-    let native_awaiting_input = checkpoint.as_ref().is_some_and(|saved| {
-        saved.native_steering_ready != Some(true)
-            && (saved.native_resume_quota_required == Some(true)
-                || (native_uncertain && saved.native_recovery_turn.is_some()))
+    let preserve_queued = checkpoint.as_ref().is_some_and(|saved| {
+        saved.native_resume_quota_required == Some(true)
+            || (saved.native_steering_ready != Some(true)
+                && native_uncertain
+                && saved.native_recovery_turn.is_some())
     });
     let mut received = None;
     for message in db.conversation_messages(chat_id)? {
@@ -252,7 +279,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
             }
             continue;
         }
-        if native_awaiting_input && !own && message.status == MessageStatus::Queued {
+        if preserve_queued && !own && message.status == MessageStatus::Queued {
             unsent.held.push(message);
             continue;
         }

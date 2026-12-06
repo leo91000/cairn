@@ -738,14 +738,21 @@ async fn retire_announcement(
     forget_deliveries(run_directory).await
 }
 
+pub(super) struct SteeringClaim {
+    pub run: Value,
+    pub chat_id: String,
+    pub candidates: Vec<Value>,
+}
+
 /// Writes the run's inbox, with side questions only while its announcement stands and it
 /// still runs `side_turn`, the turn they were chosen for.
-pub(crate) async fn publish_inbox(
+pub(super) async fn publish_inbox(
     store: &crate::store::Store,
     run_id: &str,
     side_turn: &str,
     directory: &std::path::Path,
     mut entries: Vec<Value>,
+    claim: Option<SteeringClaim>,
 ) -> Result<()> {
     // Without side questions, nothing can be restored: no lock or run read.
     let _inbox = if entries.iter().any(is_side) {
@@ -774,11 +781,55 @@ pub(crate) async fn publish_inbox(
         None
     };
     crate::skills::private_dir(directory).await?;
-    crate::skills::atomic_write(
-        &directory.join("messages.json"),
-        &serde_json::to_vec(&entries)?,
-    )
+    let target = directory.join("messages.json");
+    let bytes = serde_json::to_vec(&entries)?;
+    let Some(claim) = claim else {
+        return crate::skills::atomic_write(&target, &bytes).await;
+    };
+    let directory = directory.to_owned();
+    let staged = tokio::task::spawn_blocking(move || -> Result<_> {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        Ok(file)
+    })
     .await
+    .map_err(Error::internal)??;
+
+    // The writer serializes the durable claim, rename and any compensation with
+    // Stop settlement. A failed rename means these newly claimed messages could
+    // not have reached the inbox. Previously claimed messages remain uncertain.
+    store
+        .write(move |db| {
+            let tx = db.0.unchecked_transaction()?;
+            let data = Db(&tx);
+            let Some(current) = super::steering_run(&data, &claim.run)? else {
+                return Ok(());
+            };
+            let Some(claimed) =
+                super::claim_steering(&data, &claim.chat_id, &current, &claim.candidates)?
+            else {
+                return Ok(());
+            };
+            tx.commit()?;
+            if let Err(error) = staged.persist(&target) {
+                let tx = db.0.unchecked_transaction()?;
+                let data = Db(&tx);
+                for id in claimed {
+                    let mut message =
+                        super::find_message(&data, &claim.chat_id, &id)?.ok_or_else(|| {
+                            Error::conflict("A claimed steering message disappeared.")
+                        })?;
+                    message.status = cairn_contracts::MessageStatus::Queued;
+                    data.save_message(&message)?;
+                }
+                tx.commit()?;
+                return Err(error.error.into());
+            }
+            Ok(())
+        })
+        .await
 }
 
 impl Service {
@@ -1292,6 +1343,7 @@ mod tests {
             "same-turn",
             &inbox,
             vec![old_delivery, json!({ "id": "steer", "text": "continue" })],
+            None,
         )
         .await
         .unwrap();
