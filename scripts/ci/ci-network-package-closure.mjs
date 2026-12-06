@@ -15,6 +15,7 @@ import { pathToFileURL } from 'node:url'
 export const networkPackageManifest = JSON.parse(readFileSync(new URL('./ci-network-packages.json', import.meta.url), 'utf8'))
 const probeOptions = { encoding: 'utf8', maxBuffer: 16384, timeout: 10000 }
 const packageFetchTimeoutMs = 30000
+const archiveFetchTimeoutMs = 15000
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
 const manifestBytes = manifest => `${JSON.stringify(manifest)}\n`
 
@@ -99,23 +100,26 @@ export async function acquireNetworkPackages(directory, {
   if (readdirSync(directory).length)
     fail('DESTINATION_NOT_EMPTY')
   for (const entry of manifest.packages) {
-    const signal = createTimeoutSignal(packageFetchTimeoutMs)
+    const packageSignal = createTimeoutSignal(packageFetchTimeoutMs)
     const sources = packageSources(entry)
     let acquired = false
 
     for (let index = 0; index < sources.length; index += 1) {
       const source = sources[index]
       const hasFallback = index < sources.length - 1
-      if (signal.aborted)
+      if (packageSignal.aborted)
         fail('DOWNLOAD_FAILED')
 
+      const signal = hasFallback
+        ? AbortSignal.any([packageSignal, createTimeoutSignal(archiveFetchTimeoutMs)])
+        : packageSignal
       let response
       try {
         response = await fetchPackage(source.url, { redirect: 'manual', signal })
       }
       catch {
-        reportSource(report, 'source-unavailable', entry, source, null, 'transport')
-        if (!hasFallback || signal.aborted)
+        reportSource(report, 'source-unavailable', entry, source, null, signal.aborted ? 'timeout' : 'transport')
+        if (!hasFallback || packageSignal.aborted)
           fail('DOWNLOAD_FAILED')
         continue
       }
@@ -137,14 +141,14 @@ export async function acquireNetworkPackages(directory, {
           'http',
         )
         discardResponseBody(response)
-        if (!availabilityFailure || !hasFallback || signal.aborted)
+        if (!availabilityFailure || !hasFallback || packageSignal.aborted)
           fail('DOWNLOAD_FAILED')
         continue
       }
 
       if (!response.body) {
         reportSource(report, 'source-unavailable', entry, source, response.status, 'missing-body')
-        if (!hasFallback || signal.aborted)
+        if (!hasFallback || packageSignal.aborted)
           fail('DOWNLOAD_FAILED')
         continue
       }
@@ -165,26 +169,28 @@ export async function acquireNetworkPackages(directory, {
       catch (error) {
         if (error instanceof Error && /^CI_NETWORK_PACKAGES_[A-Z_]+$/.test(error.message))
           throw error
-        reportSource(report, 'source-unavailable', entry, source, response.status, 'transport')
-        if (!hasFallback || signal.aborted)
+        reportSource(report, 'source-unavailable', entry, source, response.status, signal.aborted ? 'timeout' : 'transport')
+        if (!hasFallback || packageSignal.aborted)
           fail('DOWNLOAD_FAILED')
         continue
       }
 
-      if (signal.aborted) {
-        reportSource(report, 'source-unavailable', entry, source, response.status, 'timeout')
-        fail('DOWNLOAD_FAILED')
-      }
-
-      const contents = Buffer.concat(chunks)
       if (bytes !== entry.bytes) {
         reportSource(report, 'source-integrity-failed', entry, source, response.status, 'size')
         fail('INTEGRITY_FAILED')
       }
 
+      const contents = Buffer.concat(chunks)
       if (digest(contents) !== entry.sha256) {
         reportSource(report, 'source-integrity-failed', entry, source, response.status, 'sha256')
         fail('INTEGRITY_FAILED')
+      }
+
+      if (signal.aborted) {
+        reportSource(report, 'source-unavailable', entry, source, response.status, 'timeout')
+        if (!hasFallback || packageSignal.aborted)
+          fail('DOWNLOAD_FAILED')
+        continue
       }
 
       writeFileSync(path.join(directory, entry.filename), contents, { flag: 'wx', mode: 0o644 })

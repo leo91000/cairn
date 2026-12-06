@@ -119,7 +119,7 @@ describe('pinned network package closure', () => {
         },
       })
       expect(requests).toEqual(value.manifest.packages.map(entry => archiveUrl(entry.url)))
-      expect(timeoutBudgets).toEqual([30000, 30000, 30000, 30000])
+      expect(timeoutBudgets).toEqual([30000, 15000, 30000, 15000, 30000, 15000, 30000, 15000])
       expect(new Set(signals).size).toBe(4)
       expect(value.diagnostics.map(diagnostic => [diagnostic.package, diagnostic.source, diagnostic.status])).toEqual(
         value.manifest.packages.map(entry => [entry.name, 'archive', 200]),
@@ -155,12 +155,16 @@ describe('pinned network package closure', () => {
       const firstEntry = value.manifest.packages[0]
       const firstArchive = archiveUrl(firstEntry.url)
       const requests = []
+      const packageSignals = []
       const timeoutBudgets = []
       const result = await acquireNetworkPackages(value.directory, {
         ...value,
         createTimeoutSignal: (timeoutMs) => {
           timeoutBudgets.push(timeoutMs)
-          return AbortSignal.timeout(timeoutMs)
+          const signal = AbortSignal.timeout(timeoutMs)
+          if (timeoutMs === 30000)
+            packageSignals.push(signal)
+          return signal
         },
         fetchPackage: async (url, init) => {
           requests.push({ url, signal: init.signal })
@@ -176,8 +180,9 @@ describe('pinned network package closure', () => {
         firstEntry.url,
         ...value.manifest.packages.slice(1).map(entry => archiveUrl(entry.url)),
       ])
-      expect(requests[0].signal).toBe(requests[1].signal)
-      expect(timeoutBudgets).toEqual([30000, 30000, 30000, 30000])
+      expect(requests[0].signal).not.toBe(packageSignals[0])
+      expect(requests[1].signal).toBe(packageSignals[0])
+      expect(timeoutBudgets).toEqual([30000, 15000, 30000, 15000, 30000, 15000, 30000, 15000])
       expect(value.diagnostics[0]).toMatchObject({
         event: 'source-unavailable',
         package: firstEntry.name,
@@ -221,7 +226,70 @@ describe('pinned network package closure', () => {
     }
   })
 
-  it('does not start the snapshot request after the shared package deadline expires', async () => {
+  it.each(['headers', 'body'])('falls back to the pinned snapshot after an archive %s timeout', async (phase) => {
+    const value = fixture()
+    try {
+      const entry = value.manifest.packages[0]
+      value.manifest.packages = [entry]
+      const packageDeadline = new AbortController()
+      const attemptDeadline = new AbortController()
+      const requests = []
+      const result = await acquireNetworkPackages(value.directory, {
+        ...value,
+        createTimeoutSignal: timeoutMs => (timeoutMs === 15000 ? attemptDeadline : packageDeadline).signal,
+        fetchPackage: async (url, init) => {
+          requests.push(url)
+          if (url === entry.url) {
+            expect(init.signal).toBe(packageDeadline.signal)
+            expect(init.signal.aborted).toBe(false)
+            return value.fetchPackage(url, init)
+          }
+
+          // On the base implementation the archive request uses the package deadline.
+          const deadline = init.signal === packageDeadline.signal ? packageDeadline : attemptDeadline
+          const expire = () => deadline.abort(new DOMException('private timeout detail', 'TimeoutError'))
+          if (phase === 'headers') {
+            return new Promise((_, reject) => {
+              init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true })
+              expire()
+            })
+          }
+
+          return new Response(new ReadableStream({
+            start(controller) {
+              controller.enqueue(value.contents.get(url).subarray(0, 1))
+              init.signal.addEventListener('abort', () => controller.error(init.signal.reason), { once: true })
+            },
+            pull: expire,
+          }))
+        },
+      })
+
+      expect(result).toEqual({ packages: 1, bytes: entry.bytes })
+      expect(requests).toEqual([archiveUrl(entry.url), entry.url])
+      expect(value.diagnostics).toEqual([
+        {
+          event: 'source-unavailable',
+          package: entry.name,
+          source: 'archive',
+          status: phase === 'headers' ? null : 200,
+          reason: 'timeout',
+        },
+        {
+          event: 'source-selected',
+          package: entry.name,
+          source: 'snapshot',
+          status: 200,
+        },
+      ])
+      expect(readFileSync(path.join(value.directory, entry.filename))).toEqual(value.contents.get(entry.url))
+    }
+    finally {
+      value.close()
+    }
+  })
+
+  it.each(['http', 'timeout'])('does not start the snapshot request after the shared package deadline expires (%s)', async (reason) => {
     const value = fixture()
     try {
       const controller = new AbortController()
@@ -232,17 +300,57 @@ describe('pinned network package closure', () => {
         ...value,
         createTimeoutSignal: (timeoutMs) => {
           timeoutBudgets.push(timeoutMs)
-          return controller.signal
+          return timeoutMs === 30000 ? controller.signal : new AbortController().signal
         },
-        fetchPackage: async (url) => {
+        fetchPackage: async (url, { signal }) => {
           requests.push(url)
           controller.abort()
+          expect(signal.aborted).toBe(true)
+          if (reason === 'timeout')
+            signal.throwIfAborted()
           return new Response('unavailable', { status: 503 })
         },
       })).rejects.toThrow('CI_NETWORK_PACKAGES_DOWNLOAD_FAILED')
 
-      expect(timeoutBudgets).toEqual([30000])
+      expect(timeoutBudgets).toEqual([30000, 15000])
       expect(requests).toEqual([firstArchive])
+      expect(value.diagnostics).toEqual([{
+        event: 'source-unavailable',
+        package: value.manifest.packages[0].name,
+        source: 'archive',
+        status: reason === 'http' ? 503 : null,
+        reason,
+      }])
+    }
+    finally {
+      value.close()
+    }
+  })
+
+  it('rejects corrupt completed bytes when the archive attempt deadline expires', async () => {
+    const value = fixture()
+    try {
+      const deadline = new AbortController()
+      const firstEntry = value.manifest.packages[0]
+      const requests = []
+      await expect(acquireNetworkPackages(value.directory, {
+        ...value,
+        createTimeoutSignal: timeoutMs => timeoutMs === 15000 ? deadline.signal : AbortSignal.timeout(timeoutMs),
+        fetchPackage: async (url) => {
+          requests.push(url)
+          deadline.abort()
+          return new Response(Buffer.alloc(firstEntry.bytes, 'x'))
+        },
+      })).rejects.toThrow('CI_NETWORK_PACKAGES_INTEGRITY_FAILED')
+
+      expect(requests).toEqual([archiveUrl(firstEntry.url)])
+      expect(value.diagnostics).toEqual([{
+        event: 'source-integrity-failed',
+        package: firstEntry.name,
+        source: 'archive',
+        status: 200,
+        reason: 'sha256',
+      }])
     }
     finally {
       value.close()
