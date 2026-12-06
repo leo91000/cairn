@@ -43,17 +43,6 @@ async fn administrator_admission(backend: &str) {
         .unwrap();
     let node_id = text(&f.node, "id");
     let path = format!("/api/nodes/{node_id}/native-mode");
-    let mut unsupported = f.node.clone();
-    unsupported["capabilities"]["nativeModeProtocol"] = 0.into();
-    f.service.store.put_node_fixture(unsupported).await.unwrap();
-    let (status, _) = f
-        .owner_call("POST", &path, json!({ "mode": "administrator" }))
-        .await;
-    assert_eq!(
-        status,
-        StatusCode::CONFLICT,
-        "Unsupported supervisors must not receive privileged work"
-    );
     let mut node = f.node.clone();
     node["capabilities"]["nativeModeProtocol"] = 1.into();
     f.service

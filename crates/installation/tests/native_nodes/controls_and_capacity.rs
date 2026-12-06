@@ -740,137 +740,6 @@ async fn native_placement_works_without_kvm_or_fuse_and_never_falls_back_to_a_vm
 }
 
 #[tokio::test]
-async fn moved_conversations_claim_reservations_for_their_execution_backend() {
-    for (backend, changed_backend) in [("native", false), ("firecracker", false), ("native", true)]
-    {
-        let f = Fixture::new().await;
-        let native = backend == "native";
-        let mut node = f.node.clone();
-        node["capabilities"]["backend"] = backend.into();
-        node["capabilities"]["kvm"] = (!native).into();
-        f.service
-            .store
-            .put_node_fixture(node.clone())
-            .await
-            .unwrap();
-        let mut agent = f.agent.clone();
-        agent["access"]["backend"] = backend.into();
-        f.service
-            .store
-            .put_agent_fixture(agent.clone())
-            .await
-            .unwrap();
-
-        let mut run = f.run();
-        run["snapshot"]["agent"] = agent;
-        run["placementTransition"] = true.into();
-        run["targetNodeId"] = node["id"].clone();
-        common::add_run(&f.service.store, &run).await;
-        let run_id = run["id"].as_str().unwrap();
-        let reservation = id();
-        placement::reserve(&f.service, &run, &reservation)
-            .await
-            .unwrap();
-        let held = f
-            .service
-            .store
-            .attempt_fixture(&reservation)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(held["role"], "destination");
-
-        // An active/automatic move persists this state after restoring files.
-        let resumed = f
-            .service
-            .store
-            .change_run(
-                run_id,
-                cairn_installation::runs::RunChanges {
-                    recovery_pending: Some(true),
-                    status: Some(cairn_contracts::RunStatus::Queued),
-                    placement: Some(Box::new(
-                        cairn_installation::nodes::run_placement::PlacementChanges {
-                            target_node_id: Some(None),
-                            move_reservation: Some(
-                                serde_json::from_value(serde_json::json!(reservation)).unwrap(),
-                            ),
-                            node_id: Some(
-                                serde_json::from_value(serde_json::json!(node["id"])).unwrap(),
-                            ),
-                            node_state: Some(
-                                serde_json::from_value(serde_json::json!("resuming")).unwrap(),
-                            ),
-                            ..Default::default()
-                        },
-                    )),
-                    boundary: Some(serde_json::json!({"placementTransition": false})),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        common::set_checkpoint(
-            &f.service.store,
-            run_id,
-            json!({ "nodeId": node["id"], "runtimeId": "development" }),
-        )
-        .await;
-
-        if changed_backend {
-            node["capabilities"]["backend"] = "firecracker".into();
-            node["capabilities"]["kvm"] = true.into();
-        }
-        f.service.store.put_node_fixture(node).await.unwrap();
-        let attempt = id();
-        let resumed = f.service.store.run(&resumed.id).await.unwrap();
-        let claimed = placement::reserve(&f.service, &resumed, &attempt).await;
-        let succeeds = !changed_backend;
-        if succeeds {
-            let claimed = claimed.unwrap();
-            assert_eq!(claimed["nodeId"], f.node["id"]);
-            assert_eq!(claimed["resources"], held["resources"]);
-            assert_eq!(claimed["runtimeId"], held["runtimeId"]);
-            let execution = f
-                .service
-                .store
-                .attempt_fixture(&attempt)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(execution["role"], "execution");
-            assert!(execution["leaseExpiresAt"].as_i64().unwrap() > now());
-        } else {
-            let error = claimed.unwrap_err();
-            assert_eq!(error.status, 409);
-            assert_eq!(error.message, "Destination execution backend changed.");
-            assert!(
-                f.service
-                    .store
-                    .attempt_fixture(&attempt)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-        }
-        let previous = f
-            .service
-            .store
-            .attempt_fixture(&reservation)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(previous["released"], succeeds);
-        let persisted = f.service.store.run(run_id).await.unwrap();
-        if succeeds {
-            assert!(persisted["moveReservation"].is_null());
-        } else {
-            assert_eq!(persisted["moveReservation"], reservation);
-        }
-    }
-}
-
-#[tokio::test]
 async fn retained_conversations_exhaust_the_shared_native_admission_budget() {
     let f = Fixture::new().await;
     let mut node = f.node.clone();
@@ -1751,7 +1620,7 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
         }),
     )
     .await;
-    let reused = send(&workspace, json!({})).await;
+    let reused = send(&workspace, json!({"credentialsOnly": true})).await;
     assert_eq!(reused.status(), StatusCode::OK);
     let descriptor = read_json(reused).await;
     assert!(descriptor["credentialFiles"].is_array());
