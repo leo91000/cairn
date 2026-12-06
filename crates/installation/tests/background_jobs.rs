@@ -25,7 +25,7 @@ async fn finished(jobs: &Registry, id: &str) -> cairn_installation::background_j
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         match jobs.status(id).unwrap() {
-            Outcome::Finished { receipt } => return receipt,
+            Outcome::Finished { receipt, .. } => return receipt,
             Outcome::Unknown { message } => panic!("{message}"),
             Outcome::Running => assert!(Instant::now() < deadline, "job failed to settle"),
         }
@@ -291,7 +291,7 @@ async fn a_job_survives_two_provider_turns_in_the_same_environment() {
             .unwrap();
         if let Event::JobChanged {
             job_id: observed,
-            outcome: Outcome::Finished { receipt },
+            outcome: Outcome::Finished { receipt, .. },
         } = event
         {
             assert_eq!(observed, job_id);

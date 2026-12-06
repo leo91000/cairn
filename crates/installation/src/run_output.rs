@@ -1,6 +1,10 @@
 use crate::{service::policy, validation::text};
 use serde_json::{Value, json};
-use std::{path::Path, sync::LazyLock};
+use std::{
+    path::Path,
+    sync::LazyLock,
+    time::{Duration, Instant},
+};
 
 pub const ACTIVITY_DETAIL_LIMIT: usize = 16 * 1024;
 const NOTICE: &str = "Details shortened: arguments and output were omitted.";
@@ -15,6 +19,124 @@ pub fn conversation_item(event: &Value) -> bool {
     )
 }
 
+pub const NATIVE_DISK_FAILURE_HINT: &[u8] = b"{\"type\":\"runtime.disk_failure_hint\"}\n";
+
+pub fn native_disk_failure_hint(event: &Value) -> bool {
+    crate::native::disk_recovery::reported_failure(event)
+}
+
+pub const NATIVE_ATTEMPT_ENV: &str = "CAIRN_NATIVE_ATTEMPT_ID";
+pub(crate) const NATIVE_DISK_FAILURE_CODE: &str = "native_disk_failure";
+
+pub(crate) fn reports_disk_error(output: &str, start: bool, end: bool) -> bool {
+    let tokens = ["ENOSPC", "EDQUOT"];
+    let word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    [
+        "No space left on device",
+        "Disk quota exceeded",
+        "[Errno 28]",
+        "[Errno 122]",
+    ]
+    .iter()
+    .any(|phrase| {
+        let head = phrase.as_bytes()[0];
+        output
+            .match_indices([
+                head.to_ascii_lowercase() as char,
+                head.to_ascii_uppercase() as char,
+            ])
+            .any(|(offset, _)| {
+                output
+                    .as_bytes()
+                    .get(offset..offset + phrase.len())
+                    .is_some_and(|bytes| bytes.eq_ignore_ascii_case(phrase.as_bytes()))
+            })
+    }) || tokens.iter().any(|token| {
+        output.match_indices(token).any(|(offset, matched)| {
+            let bytes = output.as_bytes();
+            let left = if offset == 0 {
+                start
+            } else {
+                !word(&bytes[offset - 1])
+            };
+            let right = bytes
+                .get(offset + matched.len())
+                .map_or(end, |byte| !word(byte));
+            left && right
+        })
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct DiskErrorScan {
+    // Keep at most one read and the longest possible overlap between reads.
+    sample: Vec<u8>,
+    clipped: bool,
+    reported: bool,
+}
+
+impl DiskErrorScan {
+    pub(crate) fn push(&mut self, data: &[u8]) {
+        if self.reported {
+            return;
+        }
+        self.sample.extend_from_slice(data);
+        self.reported = crate::run_output::reports_disk_error(
+            &String::from_utf8_lossy(&self.sample),
+            !self.clipped,
+            false,
+        );
+        if self.sample.len() > 32 {
+            self.sample.drain(..self.sample.len() - 32);
+            self.clipped = true;
+        }
+    }
+
+    pub(crate) fn reported(&self) -> bool {
+        self.reported
+            || crate::run_output::reports_disk_error(
+                &String::from_utf8_lossy(&self.sample),
+                !self.clipped,
+                true,
+            )
+    }
+}
+
+/// Keep the latest complete stderr symptom for correlation with a process failure.
+#[derive(Default)]
+pub(crate) struct DiskErrorObservation {
+    scan: DiskErrorScan,
+    latest: Option<Instant>,
+}
+
+impl DiskErrorObservation {
+    pub(crate) fn push(&mut self, data: &[u8]) -> Option<Instant> {
+        self.scan.push(data);
+        if self.scan.reported {
+            let at = Instant::now();
+            self.latest = Some(at);
+            self.scan = DiskErrorScan::default();
+            return Some(at);
+        }
+        None
+    }
+
+    pub(crate) fn latest(&self) -> Option<Instant> {
+        self.latest
+    }
+
+    pub(crate) fn finish(&mut self) -> Option<Instant> {
+        if self.scan.reported() {
+            self.latest = Some(Instant::now());
+        }
+        self.latest
+    }
+}
+
+pub(crate) fn disk_error_window(at: Instant) -> Instant {
+    at.checked_sub(Duration::from_secs(1)).unwrap_or(at)
+}
+
 /// Serialize UI activity before it crosses the guest transport. The native
 /// session retains full tool results; the manager already stores these previews.
 pub fn event_line(event: &Value) -> Vec<u8> {
@@ -22,10 +144,30 @@ pub fn event_line(event: &Value) -> Vec<u8> {
     let activity = text(event, "type").starts_with("item.")
         && event["item"].is_object()
         && !conversation_item(event);
-    if activity && bytes.len() > ACTIVITY_DETAIL_LIMIT {
-        bytes = compact_activity_preview(event, None)
+    if bytes.len() > ACTIVITY_DETAIL_LIMIT {
+        if event["type"] == "turn.failed" && event["runtimeDiskFailure"] == true {
+            // Preserve the typed failure independently of arbitrary provider error details.
+            let message = text(&event["error"], "message");
+            let message = if !message.is_empty() && message.len() <= 2_000 {
+                message
+            } else {
+                "The execution process failed with a disk-space or disk-quota error."
+            };
+            bytes = json!({
+                "type": "turn.failed",
+                "runtimeDiskFailure": true,
+                "error": {
+                    "message": message,
+                    "requiresFreshInput": event["error"]["requiresFreshInput"] == true,
+                },
+            })
             .to_string()
             .into_bytes();
+        } else if activity {
+            bytes = compact_activity_preview(event, None)
+                .to_string()
+                .into_bytes();
+        }
     }
     bytes.push(b'\n');
     bytes

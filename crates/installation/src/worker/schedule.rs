@@ -1487,7 +1487,10 @@ fn finish_recovery_in(
             db.change_run(id, patch)?;
             return Ok(false);
         }
-        if matches!(checkpoint.remaining_ms, Some(Some(i64::MIN..=0))) {
+        let disk_failure_before_expiry = checkpoint.confirmed_disk_failure_before_expiry();
+        if matches!(checkpoint.remaining_ms, Some(Some(i64::MIN..=0)))
+            && !disk_failure_before_expiry
+        {
             let settled = Settled::failure(RunStatus::Failed, "Run exceeded its time limit.");
             db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
@@ -1500,7 +1503,10 @@ fn finish_recovery_in(
             db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
         }
-        if checkpoint.provider_failed() && super::retry::expire_in(db, id)? {
+        if checkpoint.provider_failed()
+            && !disk_failure_before_expiry
+            && super::retry::expire_in(db, id)?
+        {
             return Ok(false);
         }
         let provider_paid = provider_retry_paid(checkpoint, current)

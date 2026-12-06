@@ -1,7 +1,7 @@
 //! Whole manager/runner-client journey; only the execution controller and provider are fixtures.
 use super::*;
 use cairn_installation::background_jobs::{
-    Outcome, Registry,
+    DiskRecovery, Outcome, Registry,
     controller::TurnReceipt,
     protocol::{Event, Request as JobRequest},
 };
@@ -28,6 +28,7 @@ struct JobsController {
     activity: tokio::sync::Notify,
     observation_interruption: tokio::sync::Mutex<Option<ObservationInterruption>>,
     observation_interrupted: tokio::sync::Notify,
+    disk_recovery_observed: tokio::sync::Notify,
     disconnect_activity: Option<tokio_util::sync::CancellationToken>,
     close_started: tokio::sync::Notify,
     hold_close: Option<tokio_util::sync::CancellationToken>,
@@ -155,7 +156,28 @@ async fn serve_jobs_controller(
                     state.observation_interrupted.notify_one();
                     return StatusCode::GATEWAY_TIMEOUT.into_response();
                 }
-                let outcome = state.jobs.lock().await.status(&job_id).unwrap();
+                let mut outcome = state.jobs.lock().await.status(&job_id).unwrap();
+                if let Outcome::Finished {
+                    receipt,
+                    disk_recovery,
+                    ..
+                } = &mut outcome
+                    && receipt
+                        .log_tail
+                        .contains("measurement-complete: No space left on device")
+                {
+                    *disk_recovery = Some(if state.root.join("pool-full").exists() {
+                        DiskRecovery::PoolFull
+                    } else if state.root.join("quota-applied").exists() {
+                        DiskRecovery::QuotaApplied {
+                            quota_bytes: 80 << 30,
+                        }
+                    } else {
+                        std::fs::write(state.root.join("readback-pending"), "").unwrap();
+                        state.disk_recovery_observed.notify_one();
+                        DiskRecovery::Pending
+                    });
+                }
                 Event::JobStatus {
                     request_id,
                     job_id,
@@ -163,6 +185,14 @@ async fn serve_jobs_controller(
                 }
             }
             JobRequest::Activity { request_id } => {
+                if state.root.join("readback-pending").exists()
+                    && !state.root.join("quota-applied").exists()
+                    && !state.root.join("pool-full").exists()
+                {
+                    // The native host has the reaped receipt but a frozen guest
+                    // cannot report cgroup activity while the pool is protected.
+                    return std::future::pending().await;
+                }
                 if *state.observation_interruption.lock().await
                     == Some(ObservationInterruption::Activity)
                 {
@@ -203,6 +233,7 @@ async fn serve_jobs_controller(
                     request_id,
                     jobs,
                     containers: false,
+                    disk: None,
                 }
             }
             JobRequest::ResumeTurn {
@@ -234,6 +265,7 @@ async fn serve_jobs_controller(
                         request_id,
                         jobs: false,
                         containers: false,
+                        disk: None,
                     })
                     .into_response();
                 }
@@ -511,6 +543,7 @@ async fn jobs_fixture(
         activity: tokio::sync::Notify::new(),
         observation_interruption: tokio::sync::Mutex::new(None),
         observation_interrupted: tokio::sync::Notify::new(),
+        disk_recovery_observed: tokio::sync::Notify::new(),
         disconnect_activity: matches!(
             deadline,
             Some(
@@ -949,20 +982,28 @@ async fn verify_codex_close_failure(
 
 #[tokio::test]
 async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
-    verify_managed_job_wait(None).await;
+    verify_managed_job_wait(None, false).await;
 }
 
 #[tokio::test]
 async fn managed_job_wait_survives_a_temporary_gateway_timeout() {
-    verify_managed_job_wait(Some(ObservationInterruption::JobStatus)).await;
+    verify_managed_job_wait(Some(ObservationInterruption::JobStatus), false).await;
 }
 
 #[tokio::test]
 async fn managed_job_wait_survives_an_activity_request_timing_out_before_headers() {
-    verify_managed_job_wait(Some(ObservationInterruption::Activity)).await;
+    verify_managed_job_wait(Some(ObservationInterruption::Activity), false).await;
 }
 
-async fn verify_managed_job_wait(interruption: Option<ObservationInterruption>) {
+#[tokio::test]
+async fn a_finished_disk_job_delivers_the_shared_reserve_diagnosis_to_its_continuation() {
+    verify_managed_job_wait(None, true).await;
+}
+
+async fn verify_managed_job_wait(
+    interruption: Option<ObservationInterruption>,
+    shared_reserve_low: bool,
+) {
     let (mut fixture, state, server) = jobs_fixture(None).await;
     let service = fixture.service.clone();
     let chat = fixture
@@ -975,7 +1016,7 @@ async fn verify_managed_job_wait(interruption: Option<ObservationInterruption>) 
         .await;
     let plan = state.turns.lock().await[0].0.clone();
     assert_eq!(plan["environmentProtocol"], 1);
-    let command = "echo $$ > job.pid; while [ ! -e finish-job ]; do sleep 0.05; done; printf measurement-complete; exit 7";
+    let command = "echo $$ > job.pid; while [ ! -e finish-job ]; do sleep 0.05; done; printf 'measurement-complete: No space left on device'; exit 7";
     let job = workspace_call(
         &plan,
         "start_job",
@@ -1065,6 +1106,24 @@ async fn verify_managed_job_wait(interruption: Option<ObservationInterruption>) 
     tokio::fs::write(state.root.join("finish-job"), "")
         .await
         .unwrap();
+    for _ in 0..2 {
+        tokio::time::timeout(
+            WORKER_FIXTURE_TIMEOUT,
+            state.disk_recovery_observed.notified(),
+        )
+        .await
+        .expect("the manager must keep polling while quota recovery is pending");
+    }
+    assert_eq!(state.turns.lock().await.len(), 1);
+    if shared_reserve_low {
+        tokio::fs::write(state.root.join("pool-full"), "")
+            .await
+            .unwrap();
+    } else {
+        tokio::fs::write(state.root.join("quota-applied"), "")
+            .await
+            .unwrap();
+    }
     let completed = fixture
         .until(&run, |run| {
             run["status"] == "succeeded" && run["summary"] == "Background completion observed"
@@ -1080,6 +1139,20 @@ async fn verify_managed_job_wait(interruption: Option<ObservationInterruption>) 
             .contains("measurement-complete")
     );
     assert!(turns[1].0["chat"].to_string().contains("exitCode"));
+    let resumed_input = turns[1].0["chat"].to_string();
+    if shared_reserve_low {
+        assert!(
+            resumed_input.contains("shared work volume"),
+            "{resumed_input}"
+        );
+        assert!(resumed_input.contains("pool_full"), "{resumed_input}");
+    } else {
+        assert!(
+            resumed_input.contains("workspace quota has increased to 80.00 GiB"),
+            "{resumed_input}"
+        );
+        assert!(resumed_input.contains("quota_applied"), "{resumed_input}");
+    }
     drop(turns);
     assert!(!Path::new(&format!("/proc/{}", pid.trim())).exists());
     eventually(

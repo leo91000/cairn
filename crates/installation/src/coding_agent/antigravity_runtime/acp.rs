@@ -159,6 +159,7 @@ pub(super) struct Session {
     pending: Option<Prompt>,
     next_step: i64,
     stderr: Arc<WorkerStderr>,
+    native_disk_diagnostics: bool,
 }
 
 /// The subprocess stderr pipe corroborates native warnings rendered into ACP
@@ -274,7 +275,7 @@ impl Prompt {
                     return None;
                 }
                 tool.fields["status"] = "cancelled".into();
-                Some(tool_step(tool.index, &tool.fields))
+                Some(tool_step(tool.index, &tool.fields, false))
             })
             .collect()
     }
@@ -363,7 +364,13 @@ impl Session {
                     json!({ "sessionId": id, "modelId": model }),
                 )
                 .await
-                .map_err(|_| model_unavailable())?;
+                .map_err(|error| {
+                    if error.code.as_deref() == Some(crate::run_output::NATIVE_DISK_FAILURE_CODE) {
+                        error
+                    } else {
+                        model_unavailable()
+                    }
+                })?;
         }
         let mode = if mode == Mode::Plan {
             "plan"
@@ -384,6 +391,7 @@ impl Session {
             pending: None,
             next_step: 0,
             stderr,
+            native_disk_diagnostics: plan["backend"] == "native",
         })
     }
 
@@ -694,7 +702,7 @@ impl Session {
                             }
                         }
 
-                        let step = tool_step(tool.index, call);
+                        let step = tool_step(tool.index, call, self.native_disk_diagnostics);
                         let changes = if !was_terminal || update["content"].is_array() {
                             file_changes(tool.index, call, &mut tool.file_changes)
                         } else {
@@ -737,6 +745,9 @@ impl Session {
                     ));
                 }
                 if let Err(error) = &result {
+                    if crate::coding_agent::acp::native_disk_failure(error) {
+                        return Err(turn::antigravity_disk_error());
+                    }
                     match error.code {
                         -32002
                             if error
@@ -1079,7 +1090,7 @@ fn same_native_path(left: &str, right: &str) -> bool {
             .filter(|component| *component != Component::CurDir))
 }
 
-fn tool_step(index: i64, call: &Value) -> Value {
+fn tool_step(index: i64, call: &Value, native: bool) -> Value {
     let input = &call["rawInput"];
     let name = match text(call, "name") {
         "" if !text(input, "ServerName").is_empty() => "call_mcp_tool",
@@ -1153,6 +1164,11 @@ fn tool_step(index: i64, call: &Value) -> Value {
         let guidance = call["rawOutput"].as_str().unwrap_or_default();
         let guidance = if guidance.len() <= 2048 {
             guidance
+        } else if native
+            && matches!(name, "write_file" | "replace_file_content")
+            && crate::run_output::reports_disk_error(guidance, true, true)
+        {
+            turn::DISK_ERROR_MESSAGE
         } else {
             "Antigravity reported a file tool error."
         };

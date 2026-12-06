@@ -1,3 +1,4 @@
+use axum::{extract::Request, middleware::Next, response::IntoResponse};
 use cairn_installation::{
     config::Config,
     error::{Error, Result},
@@ -5,7 +6,9 @@ use cairn_installation::{
     validation::text,
 };
 use serde_json::{Value, json};
-use std::{io::IsTerminal, path::Path, process::ExitCode, sync::Arc, time::Duration};
+use std::{
+    future::IntoFuture, io::IsTerminal, path::Path, process::ExitCode, sync::Arc, time::Duration,
+};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
@@ -456,12 +459,21 @@ async fn provider_launch(
     let binary = binary
         .to_str()
         .ok_or_else(|| Error::bad("Invalid executable path."))?;
+    let mut prompt = plan["chat"].clone();
+    env.remove(cairn_installation::run_output::NATIVE_ATTEMPT_ENV);
+    if plan["backend"] == "native" {
+        prompt["backend"] = "native".into();
+        env.insert(
+            cairn_installation::run_output::NATIVE_ATTEMPT_ENV.into(),
+            text(plan, "id").into(),
+        );
+    }
     Ok(cairn_installation::background_jobs::environment::Launch {
         program: binary.into(),
         args,
         cwd: cwd.to_owned(),
         environment: env,
-        prompt: plan["chat"].to_string(),
+        prompt: prompt.to_string(),
     })
 }
 
@@ -489,6 +501,11 @@ fn spawn_periodic(
     })
 }
 
+fn restart_receipt_transport(path: &str) -> bool {
+    matches!(path, "/internal/nodes/poll" | "/internal/nodes/reply")
+        || (path.starts_with("/internal/execution/") && path.ends_with("/disk-receipts"))
+}
+
 async fn serve<F, Fut>(stop: CancellationToken, make_router: F) -> Result<()>
 where
     F: FnOnce(Arc<Service>) -> Fut,
@@ -507,7 +524,22 @@ where
     };
     let listener =
         tokio::net::TcpListener::bind((service.config.host.as_str(), service.config.port)).await?;
-    let router = make_router(service.clone()).await?;
+    let ready = CancellationToken::new();
+    let router_ready = ready.clone();
+    let router = make_router(service.clone())
+        .await?
+        .layer(axum::middleware::from_fn(
+            move |request: Request, next: Next| {
+                let ready = router_ready.clone();
+                async move {
+                    if ready.is_cancelled() || restart_receipt_transport(request.uri().path()) {
+                        next.run(request).await
+                    } else {
+                        Error::unavailable("Cairn is restoring pending work.").into_response()
+                    }
+                }
+            },
+        ));
     let mut background = Vec::new();
     let relay_directory = service.config.data_dir.join("installation-relay");
     let identity_exists = tokio::fs::try_exists(relay_directory.join("identity.json")).await?;
@@ -549,32 +581,47 @@ where
         }));
     }
 
-    if service.config.worker_enabled {
-        // Resumed runs mask plugin token formats from their first line of output.
-        cairn_installation::plugins::runtime::load_secret_patterns(&service).await;
-        service.worker.start(service.clone()).await?;
-        background.push(tokio::spawn(service.plugins.clone().start(service.clone())));
-        background.push(tokio::spawn(cairn_installation::rules::engine::start(
-            service.clone(),
-        )));
-        background.push(spawn_periodic(
-            &service,
-            "accounts",
-            Duration::from_secs(15),
-        ));
-    }
-    println!("Listening on http://{}", listener.local_addr()?);
+    let address = listener.local_addr()?;
     let s = service.clone();
     let closing = async move {
         stop.cancelled().await;
         s.shutdown.cancel();
     };
-    axum::serve(
+    let serving = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(closing)
-    .await?;
+    .into_future();
+    tokio::pin!(serving);
+    let initialization = async {
+        if service.config.worker_enabled {
+            // Resumed runs mask plugin token formats from their first line of output.
+            cairn_installation::plugins::runtime::load_secret_patterns(&service).await;
+            service.worker.start(service.clone()).await?;
+            background.push(tokio::spawn(service.plugins.clone().start(service.clone())));
+            background.push(tokio::spawn(cairn_installation::rules::engine::start(
+                service.clone(),
+            )));
+            background.push(spawn_periodic(
+                &service,
+                "accounts",
+                Duration::from_secs(15),
+            ));
+        }
+        ready.cancel();
+        println!("Listening on http://{address}");
+        Ok::<(), Error>(())
+    };
+    // Enrolled controllers use this server's authenticated relay to supply
+    // cached job receipts before worker restart invalidates old holds.
+    let stopped_during_startup = tokio::select! {
+        result = initialization => { result?; false }
+        result = &mut serving => { result?; true }
+    };
+    if !stopped_during_startup {
+        serving.await?;
+    }
     service.shutdown.cancel();
     service.avatars.close().await;
     service.worker.close().await;
@@ -589,6 +636,7 @@ where
 }
 
 async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i32> {
+    let native = plan["backend"] == "native";
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Value>(32);
     let run_id = cairn_installation::performance::identity(text(&plan, "runId"));
     let attempt_id = cairn_installation::performance::identity(text(&plan, "attemptId"));
@@ -604,8 +652,9 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
             // A turn fails once. A later failure of the same turn, such as the
             // adapter's own error after the provider reported why, repeats it.
             let mut failed = false;
+            let mut reported_disk_failures = std::collections::HashSet::new();
             loop {
-                let value = tokio::select! {
+                let mut value = tokio::select! {
                     value = rx.recv() => match value {
                         Some(value) => value,
                         None => break,
@@ -615,9 +664,25 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
                         continue;
                     }
                 };
+                let terminal = value["type"] == "turn.failed";
+                let new_disk_failure = native
+                    && cairn_installation::run_output::native_disk_failure_hint(&value)
+                    && reported_disk_failures
+                        .insert((terminal, text(&value["item"], "id").to_owned()));
+                if new_disk_failure {
+                    stdout
+                        .write_all(cairn_installation::run_output::NATIVE_DISK_FAILURE_HINT)
+                        .await?;
+                    if terminal {
+                        value["runtimeDiskFailure"] = true.into();
+                    }
+                }
                 match value["type"].as_str() {
-                    Some("turn.started") => failed = false,
-                    Some("turn.failed") if failed => continue,
+                    Some("turn.started") => {
+                        failed = false;
+                        reported_disk_failures.clear();
+                    }
+                    Some("turn.failed") if failed && !new_disk_failure => continue,
                     Some("turn.failed") => failed = true,
                     _ => {}
                 }
@@ -720,6 +785,7 @@ mod tests {
         let launch = provider_launch(
             &json!({
                 "cwd": "/workspace",
+                "backend": "native",
                 "chat": { "provider": "antigravity" },
             }),
             false,
@@ -732,5 +798,6 @@ mod tests {
         assert_eq!(launch.args, ["chat"]);
         let plan: Value = serde_json::from_str(&launch.prompt).unwrap();
         assert_eq!(plan["provider"], "antigravity");
+        assert_eq!(plan["backend"], "native");
     }
 }

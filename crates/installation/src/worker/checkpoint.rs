@@ -142,6 +142,9 @@ pub struct RunCheckpoint {
     /// The adapter confirmed failure, independently of controller transport/exit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_failed: Option<bool>,
+    /// Whether the reported terminal disk failure was observed before expiry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) terminal_disk_failure_in_budget: Option<bool>,
     /// The adapter stopped in Antigravity's CLI probe, before sending input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub antigravity_probe_failed: Option<bool>,
@@ -578,6 +581,7 @@ impl RunCheckpoint {
     }
 
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
+        self.terminal_disk_failure_in_budget = None;
         self.antigravity_probe_failed = None;
         let probe_retry = self
             .antigravity_probe_retry
@@ -612,6 +616,10 @@ impl RunCheckpoint {
 
     pub fn provider_failed(&self) -> bool {
         self.provider_failed == Some(true)
+    }
+
+    pub(super) fn confirmed_disk_failure_before_expiry(&self) -> bool {
+        self.provider_failed() && self.terminal_disk_failure_in_budget == Some(true)
     }
 
     pub(crate) fn antigravity_replay_refused(&self, turn: Option<&str>) -> bool {
@@ -1141,6 +1149,15 @@ impl RunCheckpoint {
         self.prepared.as_ref()?.as_ref().filter(|p| p.is_object())
     }
 
+    pub(crate) fn native_execution(&self, run: &Value) -> bool {
+        self.prepared()
+            .and_then(|plan| plan["backend"].as_str())
+            .map_or_else(
+                || crate::native::policy::native(&run["snapshot"]["agent"]),
+                |backend| backend == "native",
+            )
+    }
+
     pub(crate) fn prepared_before_placement(&self) -> bool {
         self.prepared()
             .is_some_and(|plan| plan[PREPARED_BEFORE_PLACEMENT] == true)
@@ -1530,8 +1547,11 @@ impl Checkpoint {
         changes: EventChanges,
     ) -> Result<()> {
         let mut state = self.state.lock().await;
+        let terminal_disk_failure = payload["runtimeDiskFailure"] == true;
+        let disk_failure_in_budget = terminal_disk_failure.then(|| !self.expired());
         let failure = changes.failure.filter(|(_, _, provider)| {
-            state.last_error().is_empty() || (*provider && !state.provider_failed())
+            state.last_error().is_empty()
+                || (*provider && (!state.provider_failed() || terminal_disk_failure))
         });
         let refusal_id = payload["error"]["refusalId"]
             .as_str()
@@ -1583,7 +1603,12 @@ impl Checkpoint {
                 if antigravity_quota_refusal {
                     saved.antigravity_account_refusal = refusal_id;
                 }
-                if provider_failure && cause.is_some() {
+                if terminal_disk_failure {
+                    if saved.terminal_disk_failure_in_budget != Some(true) {
+                        saved.terminal_disk_failure_in_budget = disk_failure_in_budget;
+                    }
+                    saved.provider_failure_attempt = None;
+                } else if provider_failure && cause.is_some() {
                     saved.provider_failure_attempt = saved.runner_id().map(str::to_owned);
                 }
                 saved.last_error = Some(Some(message));

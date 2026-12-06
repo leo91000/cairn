@@ -161,6 +161,19 @@ async function main() {
             writeFileSync('acp-terminal-reply-sent', '')
           }
         }
+        else if (text.includes('fixture:acp-long-disk-error')) {
+          update({
+            sessionUpdate: 'tool_call',
+            toolCallId: 'disk-error',
+            kind: 'edit',
+            name: 'write_file',
+            status: 'failed',
+            rawInput: { Path: 'target.txt' },
+            rawOutput: `${'x'.repeat(2200)} PRIVATE FILE DIAGNOSTIC EDQUOT`,
+          })
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Handled the failed write.' } })
+          respond({ stopReason: 'end_turn' })
+        }
         else if (text.includes('fixture:acp-file-projection')) {
           const read = { Path: 'read.txt' }
           const write = { Path: 'write.txt', Content: 'synthetic-write-body', Overwrite: true }
@@ -548,6 +561,12 @@ async function main() {
           const diagnostic = text.includes('fixture:empty-acp-diagnostic') ? {} : { error_code: '429', status: [] }
           process.stderr.write(`AGY_ERROR: ${JSON.stringify(diagnostic)}\n`)
           send({ id: request.id, error: { code: -32603, message: warning } })
+        }
+        else if (text.includes('fixture:verified-acp-disk-warning')) {
+          const disk = 'Could not save PRIVATE ACP WORKSPACE: EDQUOT'
+          process.stderr.write(`E1201 12:00:00.000001   321 errorreport.go:42] agent executor error: ${disk}\n`)
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `\n⚠ agent executor error: ${disk}\n` } })
+          respond({ stopReason: 'end_turn' })
         }
         else if (text.includes('fixture:embedded-acp-diagnostic')) {
           const validDelay = ['valid', 'trailing', 'overflow'].some(caseName => text.includes(`fixture:embedded-acp-diagnostic-${caseName}`))

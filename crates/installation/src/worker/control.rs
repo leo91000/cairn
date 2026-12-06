@@ -709,9 +709,11 @@ pub(crate) fn requeue(
     }
     if let Some(mut checkpoint) = checkpoint {
         // Manual Resume relinquishes reuse of the retained environment.
-        // Keep its runner identity so recovery still fences it before launch.
+        // Recovery uses the previous runner identity to fence before launch
+        // and preserve any terminal native job receipts in its controller cache.
         if let Some(held) = checkpoint.held_environment.take()
             && checkpoint.runner_id() == Some(held.attempt.as_str())
+            && !checkpoint.native_execution(&run)
         {
             super::jobs::unknown(
                 db,

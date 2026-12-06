@@ -603,7 +603,7 @@ async fn record_failure_for_revision(
                 "Run stopped. Send a new message to continue."
             } else if cancelled {
                 "Run stopped. You can resume this conversation."
-            } else if expired {
+            } else if expired && !saved.confirmed_disk_failure_before_expiry() {
                 "Run exceeded its time limit."
             } else {
                 &summary

@@ -249,6 +249,8 @@ pub(crate) struct Observation {
     pub independent_storage_generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowance_release_ack: Option<AllowanceReleaseAck>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    pub reactive_growth_attempts: HashSet<String>,
     pub requests: Vec<GrowthRequest>,
 }
 
@@ -275,6 +277,7 @@ const NATIVE_REPORT_FIELDS: &[&str] = &[
     "otherPreparationBytes",
     "preparedWorkAttempts",
     "staging",
+    "reactiveGrowthAttempts",
 ];
 
 pub(crate) fn split_report(report: Observation) -> Result<(Value, Value)> {
@@ -1846,6 +1849,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             .copied()
             .fold(0, u64::saturating_add)
             > (1 << 60)
+        || sample.reactive_growth_attempts.len() > 4096
         || sample.requests.len() > 4096
         || sample.used_bytes > (1 << 60)
         || sample.free_bytes > (1 << 60)
@@ -1861,6 +1865,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         return Ok(Value::Null);
     }
     let requests = std::mem::take(&mut sample.requests);
+    let reactive = std::mem::take(&mut sample.reactive_growth_attempts);
     let measurement = measurement_key(text(node, "id"));
     if sample.stamp.is_none()
         || !(sample.measuring_reclaimable
@@ -1900,18 +1905,37 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         let agent = db
             .agent_snapshot(super::run_agent(&run))?
             .unwrap_or_default();
+        let reactive_recovery = reactive.contains(&attempt.id);
         if attempt.node_id != node["id"]
             || !super::is_active_attempt(attempt)
             || attempt.lease_expires_at.is_none_or(|until| until <= now())
             || checkpoint["runnerId"] != attempt.id
             || checkpoint["nodeId"] != node["id"]
             || node["executionReady"] != true
-            || run["status"] != "running"
             || !run["cancelRequestedAt"].is_null()
             || !super::agent_allows(&agent, text(node, "id"))
             || !crate::native::policy::allows(db, &run, node)?
+            || (run["status"] != "running"
+                && !(reactive_recovery
+                    && crate::worker::held::owns_held_work_for_growth(
+                        db,
+                        &run,
+                        &attempt.id,
+                        now(),
+                    )?))
         {
             continue;
+        }
+        if reactive_recovery {
+            if !crate::service::covers(&agent, &run["snapshot"]["agent"]) {
+                continue;
+            }
+            if let Err(error) = crate::delegation::authorize_run(db, &run) {
+                if matches!(error.status, 403 | 404) {
+                    continue;
+                }
+                return Err(error);
+            }
         }
         let current = attempt.resources.disk_mi_b;
         let next = (current < task_limit_mib)
@@ -2734,6 +2758,7 @@ mod tests {
             stamp: Some(stamp.clone()),
             reflink_pool: true,
             reflink_pool_verified: true,
+            reactive_growth_attempts: HashSet::from(["attempt".into()]),
             ..Default::default()
         };
         let (growth, details) = split_report(report).unwrap();
@@ -2756,6 +2781,7 @@ mod tests {
                 "usedBytes"
             ]
         );
+        assert_eq!(details["reactiveGrowthAttempts"], json!(["attempt"]));
         let epoch = crate::config::id();
         let ack = AllowanceReleaseAck {
             epoch: epoch.clone(),
@@ -2763,10 +2789,12 @@ mod tests {
         };
         let legacy = heartbeat_report(&json!({ "diskGrowth": growth, "allowanceReleaseAck": ack }));
         assert!(legacy.get("allowanceReleaseAck").is_none());
+        assert!(legacy.get("reactiveGrowthAttempts").is_none());
         assert!(legacy.get("reflinkPoolVerified").is_none());
         let merged = heartbeat_report(&json!({
             "diskGrowth": growth, "nativeDiskCapacity": details, "allowanceReleaseAck": ack,
         }));
+        assert_eq!(merged["reactiveGrowthAttempts"], json!(["attempt"]));
         let current: Observation = serde_json::from_value(merged).unwrap();
         assert_eq!(current.stamp, Some(stamp));
         assert_eq!(current.allowance_release_ack.unwrap().epoch, epoch);

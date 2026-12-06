@@ -2,10 +2,41 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::Outcome;
+use super::{DiskRecovery, Outcome};
 
 pub(crate) const CONTROL_INTERRUPTED: &str = "environment_control_interrupted";
 pub(crate) const INVALID_CONTROL_FRAME: &str = "environment_invalid_control_frame";
+pub(crate) const RESUME_PAUSED_BY_STORAGE: &str = "environment_resume_paused_by_storage";
+pub(crate) const RESUME_WITH_STORAGE_GATE: &str = "turn-storage-gate:";
+// The request ID already travels end to end on control protocol 1. Its
+// purpose prefix lets a new reader opt into settled receipts without changing
+// the strict JSON schema accepted by existing nodes and guests.
+pub(crate) const JOB_STATUS_WITH_RECOVERY: &str = "job-status-with-recovery:";
+pub(crate) const ACTIVITY_WITH_DISK_RECOVERY: &str = "activity-with-disk-recovery:";
+pub(crate) const NATIVE_DISK_RECEIPTS_PATH: &str = "disk-receipts";
+pub(crate) const DISK_RECOVERY_WINDOW_MS: i64 = 30_000;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiskActivity {
+    pub pending: bool,
+    pub results: Vec<DiskActivityResult>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DiskActivityResult {
+    pub id: String,
+    pub recovery: DiskRecovery,
+}
+
+pub(crate) fn resume_paused_by_storage() -> crate::error::Error {
+    crate::error::Error::coded(
+        502,
+        RESUME_PAUSED_BY_STORAGE,
+        "Native storage protection has paused this workspace.",
+    )
+}
 
 pub(crate) fn invalid_control_frame() -> crate::error::Error {
     crate::error::Error::coded(
@@ -100,6 +131,8 @@ pub enum Event {
         request_id: String,
         jobs: bool,
         containers: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        disk: Option<DiskActivity>,
     },
     JobChanged {
         job_id: String,

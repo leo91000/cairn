@@ -11,7 +11,7 @@ pub mod protocol;
 mod registry;
 
 pub use process::{Receipt, Request, helper};
-pub use registry::{Outcome, Registry};
+pub use registry::{DiskRecovery, Outcome, Registry};
 
 /// Monotonic deadline clock shared with the environment entrypoint.
 pub fn boot_ms() -> std::io::Result<u64> {

@@ -864,7 +864,7 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
             json!({ "slots": 1, "limits": { "cpu": 1, "memoryMiB": 1024, "diskMiB": 1024 } }),
         )),
         changed: Arc::default(),
-        log_lock: Arc::new(Mutex::new(uuid::Uuid::new_v4())),
+        log_lock: Arc::default(),
         telemetry: health::Telemetry::default(),
         stop: CancellationToken::new(),
         cleanup: crate::native::cleanup::Registry::default(),
@@ -876,6 +876,253 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
         }),
     };
     (root, controller)
+}
+
+#[tokio::test]
+async fn reaped_disk_failure_remains_available_when_the_guest_does_not_answer() {
+    use crate::background_jobs::{
+        DiskRecovery, Outcome,
+        controller::Control,
+        protocol::{
+            Event, JOB_STATUS_WITH_RECOVERY, NATIVE_DISK_RECEIPTS_PATH, Request as Operation,
+        },
+    };
+
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let run = crate::config::id();
+    let job = crate::config::id();
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), Control::for_plan(json!({})));
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&attempt, &run, 32 << 30);
+    let receipt = super::super::disk_recovery::failed_receipt();
+    controller
+        .observe_disk_failure(&attempt, Some((&job, &receipt)))
+        .await;
+
+    let status = async |path: &str, prefix: &str| {
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            handler(
+                State(controller.clone()),
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/runs/{attempt}/{path}"))
+                    .header("authorization", "Bearer synthetic-private-controller-token")
+                    .body(Body::from(
+                        serde_json::to_vec(&Operation::JobStatus {
+                            request_id: format!("{prefix}status"),
+                            job_id: job.clone(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("a cached completion must not need the frozen guest")
+        .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 32_768)
+            .await
+            .unwrap();
+        serde_json::from_slice::<Event>(&bytes).unwrap()
+    };
+
+    assert!(matches!(
+        status("environment", JOB_STATUS_WITH_RECOVERY).await,
+        Event::JobStatus {
+            outcome: Outcome::Finished {
+                disk_recovery: Some(DiskRecovery::Pending),
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(matches!(status("environment", "").await,
+        Event::JobStatus { outcome: Outcome::Finished { disk_recovery: None, receipt: exit, .. }, .. }
+            if exit.exit_code == receipt.exit_code));
+    controller.environments.lock().await.remove(&attempt);
+
+    {
+        use super::super::disk_recovery::{Observation, Pressure};
+        controller.capacity.lock().await.observe_disk_recovery(
+            &attempt,
+            Observation {
+                pressure: Pressure::PoolFull,
+                quota_bytes: None,
+                sampled_at: std::time::Instant::now(),
+            },
+        );
+    }
+    controller.capacity.lock().await.retire_attempt(&attempt);
+    assert!(matches!(
+        status(NATIVE_DISK_RECEIPTS_PATH, "").await,
+        Event::JobStatus {
+            outcome: Outcome::Finished {
+                disk_recovery: Some(DiskRecovery::PoolFull),
+                ..
+            },
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn foreground_recovery_activity_survives_the_provider_and_reports_the_result() {
+    use super::super::disk_recovery::{Observation, Pressure};
+    use crate::background_jobs::{
+        DiskRecovery,
+        protocol::{ACTIVITY_WITH_DISK_RECOVERY, Event, Request as Operation},
+    };
+
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&attempt, &crate::config::id(), 32 << 30);
+    controller.observe_disk_failure(&attempt, None).await;
+
+    let activity = async |prefix: &str| {
+        let response = handler(
+            State(controller.clone()),
+            Request::builder()
+                .method("POST")
+                .uri(format!("/runs/{attempt}/environment"))
+                .header("authorization", "Bearer synthetic-private-controller-token")
+                .body(Body::from(
+                    serde_json::to_vec(&Operation::Activity {
+                        request_id: format!("{prefix}activity"),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await?;
+        let bytes = axum::body::to_bytes(response.into_body(), 32_768)
+            .await
+            .unwrap();
+        Ok::<_, Error>(serde_json::from_slice::<Event>(&bytes).unwrap())
+    };
+
+    assert!(
+        activity("").await.is_err(),
+        "legacy activity still requires the live guest"
+    );
+    assert!(matches!(
+        activity(ACTIVITY_WITH_DISK_RECOVERY).await.unwrap(),
+        Event::Activity { disk: Some(disk), .. } if disk.pending
+    ));
+    controller.capacity.lock().await.observe_disk_recovery(
+        &attempt,
+        Observation {
+            pressure: Pressure::PoolFull,
+            quota_bytes: None,
+            sampled_at: std::time::Instant::now(),
+        },
+    );
+    controller.capacity.lock().await.retire_attempt(&attempt);
+    assert!(matches!(
+        activity(ACTIVITY_WITH_DISK_RECOVERY).await.unwrap(),
+        Event::Activity { disk: Some(disk), .. }
+            if !disk.pending && disk.results[0].recovery == DiskRecovery::PoolFull
+    ));
+}
+
+#[tokio::test]
+async fn process_only_native_output_defers_disk_diagnosis_until_exit() {
+    let (_root, controller) = fixture().await;
+    let id = crate::config::id();
+    let run = crate::config::id();
+    let plan = json!({ "runId": run });
+    atomic_write(&controller.file(&id, "log"), b"")
+        .await
+        .unwrap();
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&id, &run, 32 << 30);
+    controller
+        .output(&id, false, crate::run_output::NATIVE_DISK_FAILURE_HINT)
+        .await
+        .unwrap();
+    assert!(controller.capacity.lock().await.disk_recovery_pending(&id));
+    controller.monitor_capacity(&id, &plan, 0, 0).await.unwrap();
+    assert!(controller.capacity.lock().await.disk_recovery_pending(&id));
+
+    controller.capacity.lock().await.finish_process(&id);
+    controller.diagnose_disk_after_exit(&id, &run).await;
+    let activity = controller.capacity.lock().await.disk_activity(&id).unwrap();
+    assert!(!activity.pending);
+    assert_eq!(activity.results.len(), 1);
+}
+
+#[tokio::test]
+async fn capacity_advice_stays_out_of_partial_lines_and_sealed_turns() {
+    use crate::background_jobs::{channel::Channel, controller::Control};
+
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let turn = crate::config::id();
+    let log_file = controller.file(&attempt, "log");
+    atomic_write(&log_file, b"").await.unwrap();
+    let (host, _guest) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(host);
+    let control = Control::for_plan(json!({}));
+    control.attach(channel, "generation".into()).await.unwrap();
+    control.begin(&turn, 0).await.unwrap();
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control.clone());
+    let advice = LogPurpose::CapacityNotice {
+        needs_open_turn: true,
+    };
+    let notice = b"{\"type\":\"runtime.disk_notice\"}\n";
+
+    controller
+        .append(&attempt, false, b"{\"type\"", LogPurpose::Execution)
+        .await
+        .unwrap();
+    let partial = tokio::fs::metadata(&log_file).await.unwrap().len();
+    controller
+        .append(&attempt, false, notice, advice)
+        .await
+        .unwrap();
+    assert_eq!(tokio::fs::metadata(&log_file).await.unwrap().len(), partial);
+
+    controller
+        .append(
+            &attempt,
+            false,
+            b":\"item.completed\"}\n",
+            LogPurpose::Execution,
+        )
+        .await
+        .unwrap();
+    let before = tokio::fs::metadata(&log_file).await.unwrap().len();
+    controller
+        .append(&attempt, false, notice, advice)
+        .await
+        .unwrap();
+    let end = tokio::fs::metadata(&log_file).await.unwrap().len();
+    assert!(end > before);
+    control.finished(&attempt, &turn, 0, end).await.unwrap();
+    controller
+        .append(&attempt, false, notice, advice)
+        .await
+        .unwrap();
+    assert_eq!(tokio::fs::metadata(&log_file).await.unwrap().len(), end);
 }
 
 #[tokio::test]

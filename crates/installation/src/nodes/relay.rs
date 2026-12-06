@@ -230,7 +230,12 @@ fn route(method: &str, path: &str) -> Result<()> {
                     (method, *operation),
                     ("GET", "logs" | "administrative-pause" | "cleanup-status")
                         | ("POST", "wait")
-                        | ("POST", "artifact" | "environment")
+                        | (
+                            "POST",
+                            "artifact"
+                                | "environment"
+                                | crate::background_jobs::protocol::NATIVE_DISK_RECEIPTS_PATH
+                        )
                 )
         }
         ["runs", id, "turn", turn] | ["runs", id, "turn", turn, "start"] => {
@@ -564,8 +569,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_exclusive_and_pause_inspection_reach_the_authenticated_controller() {
-        use axum::{Router, http::StatusCode, routing::get};
+    async fn remote_inspections_and_disk_receipts_reach_the_authenticated_controller() {
+        use crate::background_jobs::protocol::NATIVE_DISK_RECEIPTS_PATH;
+        use axum::{
+            Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
         async fn inspect(
             headers: axum::http::HeaderMap,
             uri: axum::http::Uri,
@@ -582,6 +592,8 @@ mod tests {
             }
             let value = if uri.path().ends_with("/administrative-pause") {
                 json!({ "administrativePausedMs": 1234 })
+            } else if uri.path().ends_with(NATIVE_DISK_RECEIPTS_PATH) {
+                json!({"event": "activity", "requestId": "fixture", "jobs": false, "containers": false})
             } else {
                 json!({ "highestEpoch": 0, "reservation": null })
             };
@@ -589,7 +601,11 @@ mod tests {
         }
         let controller = Router::new()
             .route("/exclusive", get(inspect))
-            .route("/runs/{id}/administrative-pause", get(inspect));
+            .route("/runs/{id}/administrative-pause", get(inspect))
+            .route(
+                &format!("/runs/{{id}}/{NATIVE_DISK_RECEIPTS_PATH}"),
+                post(inspect),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
         let stop = tokio_util::sync::CancellationToken::new();
@@ -609,14 +625,25 @@ mod tests {
         };
         let executor = Executor::default();
         let pause = format!("/runs/{}/administrative-pause", crate::config::id());
-        for (path, expected) in [
+        let receipts = format!("/runs/{}/{NATIVE_DISK_RECEIPTS_PATH}", crate::config::id());
+        for (method, path, expected) in [
             (
+                "GET",
                 "/exclusive",
                 json!({ "highestEpoch": 0, "reservation": null }),
             ),
-            (pause.as_str(), json!({ "administrativePausedMs": 1234 })),
+            (
+                "GET",
+                pause.as_str(),
+                json!({ "administrativePausedMs": 1234 }),
+            ),
+            (
+                "POST",
+                receipts.as_str(),
+                json!({"event": "activity", "requestId": "fixture", "jobs": false, "containers": false}),
+            ),
         ] {
-            let command = json!({ "method": "GET", "path": path, "body": "" });
+            let command = json!({ "method": method, "path": path, "body": "" });
             let response = call_controller(&master, &url, "test-controller", &command, &executor)
                 .await
                 .unwrap();
@@ -628,6 +655,7 @@ mod tests {
             assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         }
         assert!(route("POST", &pause).is_err());
+        assert!(route("GET", &receipts).is_err());
         assert!(route("GET", "/runs/invalid/administrative-pause").is_err());
         assert!(route("GET", &format!("{pause}/extra")).is_err());
         stop.cancel();

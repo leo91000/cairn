@@ -17,7 +17,11 @@ use crate::{
 use cairn_contracts::{EventKind, PluginContributionKind as Kind};
 use futures_util::{StreamExt, stream};
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 /// How often a waiting condition is observed, unless its package asks for later.
 const POLL_MS: i64 = 30_000;
@@ -668,6 +672,23 @@ pub async fn poll_once(s: &Service) -> Result<()> {
                 Some(first.clone()),
             )
             .await;
+            // A grouped plugin result and its winning snapshot are one write.
+            // Coalesced observations may cover multiple runs, so acquire their
+            // receipt locks in the same order across concurrent observers.
+            let receipt_owners = group
+                .iter()
+                .filter(|(owner, _, _)| {
+                    owner
+                        .wakeup
+                        .as_ref()
+                        .is_some_and(crate::waits::waits_for_job)
+                })
+                .map(|(owner, _, _)| owner.run_id())
+                .collect::<BTreeSet<_>>();
+            let mut receipt_guards = Vec::with_capacity(receipt_owners.len());
+            for run in receipt_owners {
+                receipt_guards.push(s.worker.lock_job_receipts(run).await.0);
+            }
             s.store
                 .transaction(move |db| record_authorized(db, group, observed, &observer))
                 .await

@@ -259,7 +259,7 @@ pub async fn serve(
                         Ok(Request::Activity { request_id }) => {
                             let active = jobs.lock().await.active();
                             match crate::native::docker::lifecycle::active_current(initial["backend"] == "firecracker").await {
-                                Ok(containers) => Event::Activity { request_id, jobs: active, containers },
+                                Ok(containers) => Event::Activity { request_id, jobs: active, containers, disk: None },
                                 Err(error) => Event::Refused { request_id, message: error.message },
                             }
                         }

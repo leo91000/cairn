@@ -1603,6 +1603,7 @@ async fn run_session(
     if let Some(auth) = &mut auth
         && let Err(error) = auth.login(session).await
     {
+        let error = session.classify_native_disk_failure(error, &cancel).await;
         if let Some(failure) = crate::run_retry::startup_failure(&error) {
             let _ = events.send(failure).await;
         }
@@ -1645,14 +1646,20 @@ async fn run_session(
     {
         result = Err(error);
     }
-    if let Err(error) = &result
-        && !chat.turn_submitted
-        && let Some(failure) = crate::run_retry::startup_failure(error)
-    {
-        chat.emit(failure).await?;
+    if let Err(error) = result {
+        let error = chat
+            .session
+            .classify_native_disk_failure(error, &chat.cancel)
+            .await;
+        if !chat.turn_submitted
+            && let Some(failure) = crate::run_retry::startup_failure(&error)
+        {
+            chat.emit(failure).await?;
+        }
+        return Err(error);
     }
-    if result.is_ok() && reusable {
-        result = chat.release().await;
+    if reusable {
+        chat.release().await?;
     }
-    result
+    Ok(())
 }

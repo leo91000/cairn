@@ -1768,6 +1768,27 @@ async fn acp_side_question_rejects_a_partial_answer_with_stderr_failure() {
 }
 
 #[tokio::test]
+async fn native_acp_keeps_disk_evidence_from_a_long_local_write_failure() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(&root, "gemini-4-neon-high", "fixture:acp-long-disk-error");
+    input["backend"] = json!("native");
+
+    let (result, events) = run(&s, input).await;
+    result.unwrap();
+    let failed = events
+        .iter()
+        .find(|event| event["type"] == "item.completed" && event["item"]["tool"] == "write_file")
+        .unwrap();
+    assert!(cairn_installation::run_output::native_disk_failure_hint(
+        failed
+    ));
+    assert!(!failed.to_string().contains("PRIVATE FILE DIAGNOSTIC"));
+    assert!(failed["item"]["result"].is_null());
+}
+
+#[tokio::test]
 async fn acp_projects_native_file_paths_without_recording_the_bodies() {
     let root = TempDir::new().unwrap();
     let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
@@ -3629,6 +3650,45 @@ async fn expired_google_tokens_are_renewed_by_the_manager_and_the_turn_relaunche
             .unwrap()
             .contains("Earlier steps in this conversation: 1.")
     );
+}
+
+#[tokio::test]
+async fn native_headless_disk_result_preserves_the_acknowledged_input() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:agy-disk-result Apply the edit",
+    );
+    input["backend"] = json!("native");
+
+    let (result, events) = run(&s, input).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("native_disk_failure"));
+    assert!(!error.message.contains("PRIVATE WORKSPACE"));
+    assert!(delivered(&events, "initial"));
+    assert_eq!(records(&native_home(&s), "launch").len(), 1);
+}
+
+#[tokio::test]
+async fn native_acp_corroborated_disk_warning_remains_a_disk_failure() {
+    let root = TempDir::new().unwrap();
+    let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(
+        &root,
+        "gemini-4-neon-high",
+        "fixture:verified-acp-disk-warning Apply the edit",
+    );
+    input["backend"] = json!("native");
+
+    let (result, events) = run(&s, input).await;
+    let error = result.unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("native_disk_failure"));
+    assert!(!error.message.contains("PRIVATE ACP WORKSPACE"));
+    assert!(delivered(&events, "initial"));
 }
 
 #[tokio::test]

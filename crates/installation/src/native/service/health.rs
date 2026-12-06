@@ -149,12 +149,17 @@ fn can_forward_focused_report(previous: &Value, current: &Value) -> bool {
                 "measuringReclaimable",
                 "canMeasureReclaimable",
                 "preparedWorkAttempts",
+                "reactiveGrowthAttempts",
                 "exclusivePoolUsage",
             ],
         )
         && equal_attempt_membership(
             &previous["preparedWorkAttempts"],
             &current["preparedWorkAttempts"],
+        )
+        && equal_attempt_membership(
+            &previous["reactiveGrowthAttempts"],
+            &current["reactiveGrowthAttempts"],
         )
         && equal_exclusive_pool_usage(
             &previous["exclusivePoolUsage"],
@@ -187,7 +192,7 @@ impl Controller {
         // Include this controller's log epoch alongside cross-process writers.
         let log = self.log_lock.try_lock().ok()?;
         let disk = disk::independent_storage_generation(&self.state)?;
-        Some(format!("{disk}/{log}"))
+        Some(format!("{disk}/{}", log.epoch))
     }
 
     pub(super) async fn health(&self) -> Value {
@@ -217,6 +222,12 @@ impl Controller {
             Some((sampled, value)) => (value, Some(sampled.elapsed())),
             None => (json!({}), None),
         };
+        // Health remains available if an in-flight allocation owns capacity.
+        // Reactive requests require a fresh ownership check in that case too.
+        super::super::capacity::Capacity::filter_cached_reactive_requests(
+            &mut value,
+            self.capacity.try_lock().ok().as_deref(),
+        );
         let fresh = age.is_some_and(|age| age <= MAX_SAMPLE_AGE);
         value["status"] = if fresh { "ok" } else { "degraded" }.into();
         value["backend"] = "native".into();

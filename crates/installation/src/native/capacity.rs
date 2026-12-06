@@ -1,5 +1,7 @@
 //! Native observations and manager-issued allowances; workloads cannot grant space.
+use super::disk_recovery::{self, Recovery};
 use crate::{
+    background_jobs::{Outcome, Receipt},
     error::{Error, Result},
     nodes::disk_capacity::{
         GrowthRequest, MIB, Observation, RECLAIMABLE_FRESH_MS, ReclaimableFootprint, RetainedQuota,
@@ -25,12 +27,29 @@ pub(super) struct Allowance {
     notice: Option<(u64, u8, String)>,
     last_notice_at: i64,
     workspace_bytes: u64,
+    recovery: Recovery,
+    recovery_requested: bool,
+    process_exited: bool,
+    recovery_notice: Option<Arc<Value>>,
+    recovery_notice_published: bool,
+    publishing_recovery_notice: bool,
+}
+
+impl Allowance {
+    fn requests_reactive_growth(&self) -> bool {
+        !self.process_exited && self.recovery_requested && self.recovery.may_request()
+    }
+
+    fn requests_ordinary_growth(&self) -> bool {
+        self.requested || self.deferred_grant
+    }
 }
 
 #[derive(Clone)]
 pub(super) struct Capacity {
     pub negotiated: bool,
     pub attempts: HashMap<String, Allowance>,
+    retired_recovery: HashMap<String, (Instant, Recovery)>,
     max_task_bytes: u64,
     measure_reclaimable: bool,
     reclamation_runs: Arc<[String]>,
@@ -43,6 +62,7 @@ impl Default for Capacity {
         Self {
             negotiated: false,
             attempts: HashMap::new(),
+            retired_recovery: HashMap::new(),
             reclamation: Arc::default(),
             reclamation_stop: CancellationToken::new(),
             max_task_bytes: u64::from(cairn_contracts::DEFAULT_TASK_DISK_GIB) * 1024 * MIB,
@@ -372,6 +392,12 @@ impl Capacity {
                 notice: None,
                 last_notice_at: 0,
                 workspace_bytes: 0,
+                recovery: Recovery::default(),
+                recovery_requested: false,
+                process_exited: false,
+                recovery_notice: None,
+                recovery_notice_published: false,
+                publishing_recovery_notice: false,
             },
         );
     }
@@ -427,6 +453,9 @@ impl Capacity {
             if bytes > attempt.bytes && !allow_increases {
                 attempt.deferred_grant = true;
                 continue;
+            }
+            if bytes > attempt.bytes {
+                attempt.recovery_requested = false;
             }
             attempt.deferred_grant = false;
             attempt.requested = false;
@@ -521,6 +550,157 @@ impl Capacity {
         Some((attempt.bytes, notice))
     }
 
+    pub fn disk_failure_job(&mut self, id: &str, job: &str) -> Option<Outcome> {
+        if let Some(attempt) = self.attempts.get_mut(id) {
+            return attempt.recovery.job_outcome(job);
+        }
+        self.prune_retired_recovery();
+        self.retired_recovery.get_mut(id)?.1.job_outcome(job)
+    }
+
+    pub fn disk_activity(
+        &mut self,
+        id: &str,
+    ) -> Option<crate::background_jobs::protocol::DiskActivity> {
+        if let Some(attempt) = self.attempts.get(id) {
+            return attempt.recovery.disk_activity();
+        }
+        self.prune_retired_recovery();
+        self.retired_recovery.get(id)?.1.disk_activity()
+    }
+
+    fn prune_retired_recovery(&mut self) {
+        self.retired_recovery
+            .retain(|_, (retired, _)| retired.elapsed() < Duration::from_secs(30));
+    }
+
+    pub fn retire_attempt(&mut self, id: &str) {
+        self.prune_retired_recovery();
+        if let Some(mut attempt) = self.attempts.remove(id)
+            && attempt.recovery.retire()
+        {
+            self.retired_recovery
+                .insert(id.to_owned(), (Instant::now(), attempt.recovery));
+        }
+    }
+
+    pub fn finish_process(&mut self, id: &str) {
+        if let Some(attempt) = self.attempts.get_mut(id) {
+            attempt.process_exited = true;
+            attempt.recovery_requested = false;
+        }
+    }
+
+    pub fn filter_cached_reactive_requests(report: &mut Value, live: Option<&Self>) {
+        let Some(reactive) = report["nativeDiskCapacity"]["reactiveGrowthAttempts"].as_array()
+        else {
+            return;
+        };
+        let mut obsolete = HashSet::new();
+        let still_reactive: Vec<_> = reactive
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| {
+                let attempt = live.and_then(|capacity| capacity.attempts.get(*id));
+                if attempt.is_some_and(Allowance::requests_reactive_growth) {
+                    return true;
+                }
+                if !attempt.is_some_and(Allowance::requests_ordinary_growth) {
+                    obsolete.insert((*id).to_owned());
+                }
+                false
+            })
+            .map(str::to_owned)
+            .collect();
+        report["nativeDiskCapacity"]["reactiveGrowthAttempts"] = json!(still_reactive);
+        if let Some(requests) = report["diskGrowth"]["requests"].as_array_mut() {
+            requests.retain(|request| {
+                !request["attemptId"]
+                    .as_str()
+                    .is_some_and(|id| obsolete.contains(id))
+            });
+        }
+    }
+
+    pub fn record_disk_failure(&mut self, id: &str, job: Option<(&str, &Receipt)>) {
+        if let Some(attempt) = self.attempts.get_mut(id) {
+            if !attempt.recovery.may_request() {
+                attempt.recovery_requested = false;
+            }
+            attempt.recovery.record(job);
+        }
+    }
+
+    pub fn disk_recovery_pending(&self, id: &str) -> bool {
+        self.attempts
+            .get(id)
+            .is_some_and(|attempt| attempt.recovery.pending())
+    }
+
+    pub fn observe_disk_recovery(
+        &mut self,
+        id: &str,
+        observed: disk_recovery::Observation,
+    ) -> Option<String> {
+        let attempt = self.attempts.get_mut(id)?;
+        let allowance = disk_recovery::Allowance {
+            bytes: attempt.bytes,
+            max: self.max_task_bytes,
+            negotiated: self.negotiated,
+            deferred_grant: attempt.deferred_grant,
+            ordinary_request: attempt.requested,
+            process_exited: attempt.process_exited,
+        };
+        let (request, notice) = attempt.recovery.observe(observed, allowance);
+        attempt.recovery_requested = request
+            || (attempt.deferred_grant
+                && matches!(
+                    observed.pressure,
+                    disk_recovery::Pressure::Available {
+                        quota_reached: true
+                    }
+                )
+                && attempt.requests_reactive_growth());
+        if let Some(message) = &notice {
+            let mut notices = attempt
+                .recovery_notice
+                .as_deref()
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            notices.push(json!({
+                "id": crate::config::id(), "operationalNotice": true, "text": message,
+            }));
+            // Providers can reach their next inbox boundary several turns
+            // later. Keep a short history on disk across atomic publications.
+            if notices.len() > 4 {
+                notices.remove(0);
+            }
+            attempt.recovery_notice = Some(Arc::new(Value::Array(notices)));
+            attempt.recovery_notice_published = false;
+        }
+        notice
+    }
+
+    pub fn claim_recovery_notice(&mut self, id: &str) -> Option<Arc<Value>> {
+        let attempt = self.attempts.get_mut(id)?;
+        if attempt.publishing_recovery_notice || attempt.recovery_notice_published {
+            return None;
+        }
+        let notice = attempt.recovery_notice.clone()?;
+        attempt.publishing_recovery_notice = true;
+        Some(notice)
+    }
+
+    pub fn finish_recovery_notice(&mut self, id: &str, notice: &Value, published: bool) {
+        if let Some(attempt) = self.attempts.get_mut(id) {
+            attempt.publishing_recovery_notice = false;
+            if published && attempt.recovery_notice.as_deref() == Some(notice) {
+                attempt.recovery_notice_published = true;
+            }
+        }
+    }
+
     pub async fn report(
         &self,
         state: &Path,
@@ -567,9 +747,14 @@ impl Capacity {
             };
             let mut owned_bytes = HashMap::new();
             let mut requests = Vec::new();
+            let mut reactive_growth_attempts = HashSet::new();
             for (id, attempt) in &attempts {
                 owned_bytes.insert(id.clone(), owned_backing(&state, attempt, active_only)?);
-                if attempt.requested || attempt.deferred_grant {
+                let reactive = attempt.requests_reactive_growth();
+                if reactive {
+                    reactive_growth_attempts.insert(id.clone());
+                }
+                if reactive || attempt.requests_ordinary_growth() {
                     requests.push(GrowthRequest {
                         attempt_id: id.clone(),
                         current_mi_b: attempt.bytes / MIB,
@@ -674,6 +859,7 @@ impl Capacity {
                 stamp: None,
                 independent_storage_generation: None,
                 allowance_release_ack: None,
+                reactive_growth_attempts,
                 requests,
             })
         })
@@ -888,6 +1074,102 @@ fn retained_credits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exited_process_diagnoses_late_output_and_strips_cached_reactive_growth() {
+        let bytes = 32 << 30;
+        let mut capacity = Capacity {
+            negotiated: true,
+            max_task_bytes: 64 << 30,
+            ..Capacity::default()
+        };
+        capacity.register("attempt", "run", bytes);
+        capacity.register("late", "late-run", bytes);
+        capacity.record_disk_failure("attempt", None);
+        let sample = || disk_recovery::Observation {
+            pressure: disk_recovery::Pressure::Available {
+                quota_reached: true,
+            },
+            quota_bytes: Some(bytes),
+            sampled_at: Instant::now(),
+        };
+        assert!(
+            capacity
+                .observe_disk_recovery("attempt", sample())
+                .is_none()
+        );
+        assert!(capacity.attempts["attempt"].requests_reactive_growth());
+        capacity.finish_process("attempt");
+        capacity.finish_process("late");
+        capacity.record_disk_failure("late", None);
+        let mut report = json!({
+            "diskGrowth": {"requests": [
+                {"attemptId": "attempt", "currentMiB": bytes / MIB},
+                {"attemptId": "other", "currentMiB": bytes / MIB}
+            ]},
+            "nativeDiskCapacity": {"reactiveGrowthAttempts": ["attempt"]}
+        });
+        Capacity::filter_cached_reactive_requests(&mut report, Some(&capacity));
+        assert!(
+            report["nativeDiskCapacity"]["reactiveGrowthAttempts"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            report["diskGrowth"]["requests"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(report["diskGrowth"]["requests"][0]["attemptId"], "other");
+        for attempt in ["attempt", "late"] {
+            capacity.observe_disk_recovery(attempt, sample()).unwrap();
+            assert!(!capacity.attempts[attempt].requests_reactive_growth());
+            let activity = capacity.disk_activity(attempt).unwrap();
+            assert!(!activity.pending);
+            assert_eq!(
+                activity.results[0].recovery,
+                crate::background_jobs::DiskRecovery::ExecutionEnded
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_notice_publish_leaves_the_result_queued_for_retry() {
+        let mut capacity = Capacity::default();
+        capacity.register("attempt", "run", 32 << 30);
+        capacity.record_disk_failure("attempt", None);
+        capacity.observe_disk_recovery(
+            "attempt",
+            disk_recovery::Observation {
+                pressure: disk_recovery::Pressure::PoolFull,
+                quota_bytes: None,
+                sampled_at: Instant::now(),
+            },
+        );
+        let notice = capacity.claim_recovery_notice("attempt").unwrap();
+        assert!(capacity.claim_recovery_notice("attempt").is_none());
+        capacity.finish_recovery_notice("attempt", &notice, false);
+        assert_eq!(
+            capacity.claim_recovery_notice("attempt"),
+            Some(notice.clone())
+        );
+        capacity.finish_recovery_notice("attempt", &notice, true);
+        assert!(capacity.claim_recovery_notice("attempt").is_none());
+        capacity.record_disk_failure("attempt", None);
+        capacity.observe_disk_recovery(
+            "attempt",
+            disk_recovery::Observation {
+                pressure: disk_recovery::Pressure::Available {
+                    quota_reached: false,
+                },
+                quota_bytes: Some(32 << 30),
+                sampled_at: Instant::now(),
+            },
+        );
+        let updated = capacity.claim_recovery_notice("attempt").unwrap();
+        assert_eq!(updated.as_array().unwrap().len(), 2);
+        assert_eq!(updated[0], notice[0]);
+    }
 
     #[test]
     fn queued_reclamation_measures_the_requested_prefix_before_unrelated_workspaces() {

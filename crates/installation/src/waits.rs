@@ -660,6 +660,19 @@ fn is_native(condition: &WaitCondition) -> bool {
     )
 }
 
+fn condition_includes_job(condition: &WaitCondition) -> bool {
+    sources(condition)
+        .into_iter()
+        .any(|member| matches!(member, WaitCondition::JobFinished { .. }))
+}
+
+pub(crate) fn waits_for_job(wakeup: &ChatWakeup) -> bool {
+    wakeup
+        .condition
+        .as_ref()
+        .is_some_and(condition_includes_job)
+}
+
 fn native_result(
     db: &Db<'_>,
     run: &Value,
@@ -667,7 +680,9 @@ fn native_result(
     created_at: i64,
 ) -> Result<Option<WaitObservation>> {
     match condition {
-        WaitCondition::JobFinished { job_id } => crate::worker::jobs::result(db, run, job_id),
+        WaitCondition::JobFinished { job_id } => {
+            crate::worker::jobs::result(db, run, job_id, false)
+        }
         WaitCondition::Delay { seconds } => {
             let deadline = created_at.saturating_add(seconds.saturating_mul(1000));
             Ok((now() >= deadline).then(|| time_result(deadline)))
@@ -732,6 +747,9 @@ fn persisted_native_result(
             ..Default::default()
         }));
     }
+    if let WaitCondition::JobFinished { job_id } = condition {
+        return crate::worker::jobs::result_before(db, run, job_id, false, Some(wakeup.wake_at));
+    }
     native_result(db, run, condition, wakeup.created_at)
 }
 
@@ -794,6 +812,15 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         checked[index] = Some(value);
     }
     let token = bearer.to_owned();
+    let _receipt = if request
+        .condition
+        .as_ref()
+        .is_some_and(condition_includes_job)
+    {
+        Some(s.worker.lock_job_receipts(text(&run, "id")).await.0)
+    } else {
+        None
+    };
     let result = s.store.transaction(move |db| {
         let (run, mut owner) = registering(db, &token, &request)?;
         let current_revision = input_revision(db, &run, &owner.conversation)?;
@@ -832,7 +859,10 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         let observed = if matches!(request.time, Some(TimeCondition::At { .. })) && deadline <= created {
             Some(time_result(deadline))
         } else if let Some(condition) = request.condition.as_ref().filter(|_| grouped) {
-            settled(condition, &results).then(|| group_result("completed", condition, &results))
+            settled(condition, &results).then(|| {
+                include_recovering_jobs(db, &run, condition, created, &mut results);
+                group_result("completed", condition, &results)
+            })
         } else {
             results.pop().flatten()
         };
@@ -967,6 +997,25 @@ fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObse
         .collect()
 }
 
+fn include_recovering_jobs(
+    db: &Db<'_>,
+    run: &Value,
+    condition: &WaitCondition,
+    deadline: i64,
+    results: &mut [Option<WaitObservation>],
+) {
+    // Include reaped receipts at this decision boundary. A result recorded
+    // after the group settles must not change its frozen observation.
+    for (result, member) in results.iter_mut().zip(sources(condition)) {
+        if result.is_none()
+            && let WaitCondition::JobFinished { job_id } = member
+        {
+            *result = crate::worker::jobs::result_before(db, run, job_id, true, Some(deadline))
+                .unwrap_or_else(|error| Some(unavailable(error)));
+        }
+    }
+}
+
 pub(crate) fn record_members(db: &Db<'_>, owner: &mut Owner, run: &Value) -> Result<bool> {
     let Some(wakeup) = &owner.wakeup else {
         return Ok(false);
@@ -981,7 +1030,7 @@ pub(crate) fn record_members(db: &Db<'_>, owner: &mut Owner, run: &Value) -> Res
     if wakeup.progress.observation.is_some() {
         return Ok(false);
     }
-    let results = results(db, run, wakeup);
+    let mut results = results(db, run, wakeup);
     let condition = condition.clone();
     let wakeup = owner.wakeup.as_mut().unwrap();
     let mut changed = false;
@@ -993,6 +1042,7 @@ pub(crate) fn record_members(db: &Db<'_>, owner: &mut Owner, run: &Value) -> Res
         }
     }
     if settled(&condition, &results) {
+        include_recovering_jobs(db, run, &condition, wakeup.wake_at, &mut results);
         let observed = group_result("completed", &condition, &results);
         wakeup.progress.observation = Some(observed.clone());
         db.event(
@@ -1016,20 +1066,35 @@ fn current_observation(
         return Ok((wakeup.wake_at <= time).then(|| time_result(wakeup.wake_at)));
     };
     if matches!(condition, WaitCondition::Group { .. }) {
-        let results = results(db, run, wakeup);
+        let mut results = results(db, run, wakeup);
         if let Some(observed) = &wakeup.progress.observation {
             return Ok(Some(group_result(&observed.state, condition, &results)));
         }
-        if settled(condition, &results) {
-            return Ok(Some(group_result("completed", condition, &results)));
+        if !settled(condition, &results) && wakeup.wake_at > time {
+            return Ok(None);
         }
-        return Ok((wakeup.wake_at <= time).then(|| group_result("timed_out", condition, &results)));
+        // A time member or overall deadline may wake the agent while quota
+        // verification is underway. Preserve the job's already settled exit.
+        include_recovering_jobs(db, run, condition, wakeup.wake_at, &mut results);
+        let state = if settled(condition, &results) {
+            "completed"
+        } else {
+            "timed_out"
+        };
+        return Ok(Some(group_result(state, condition, &results)));
     }
     if let Err(error) = access_typed(db, run, condition) {
         return Ok(Some(unavailable(error)));
     }
     if is_native(condition) {
-        match persisted_native_result(db, run, wakeup, condition) {
+        let result = if wakeup.wake_at <= time
+            && let WaitCondition::JobFinished { job_id } = condition
+        {
+            crate::worker::jobs::result_before(db, run, job_id, true, Some(wakeup.wake_at))
+        } else {
+            persisted_native_result(db, run, wakeup, condition)
+        };
+        match result {
             Ok(Some(value)) => return Ok(Some(value)),
             Err(error) => return Ok(Some(unavailable(error))),
             _ => {}
@@ -1114,35 +1179,41 @@ impl Owner {
 }
 
 pub async fn tick_groups(s: &Service, active: &HashSet<String>) -> Result<()> {
+    let active = active.clone();
     let candidates = s
         .store
-        .read(|db| {
-            let mut owners = Vec::new();
-            for record in db.conversations()? {
-                owners.push(Owner::conversation(record));
-            }
+        .read(move |db| {
             let mut changed = Vec::new();
-            for owner in owners {
-                if crate::environment_expiration::pending(db, owner.run_id())? {
-                    continue;
-                }
-                let Some(w) = owner.wakeup.as_ref().filter(|w| {
-                    matches!(w.condition, Some(WaitCondition::Group { .. }))
-                        && w.progress.observation.is_none()
-                }) else {
+            for record in db.conversations()? {
+                let owner = Owner::conversation(record);
+                let Some(w) = owner
+                    .wakeup
+                    .as_ref()
+                    .filter(|w| w.progress.observation.is_none())
+                else {
                     continue;
                 };
+                if active.contains(owner.run_id())
+                    || crate::environment_expiration::pending(db, owner.run_id())?
+                {
+                    continue;
+                }
                 let Some(run) = db.run(owner.run_id())? else {
                     continue;
                 };
                 if !owner.resumable(&run) {
                     continue;
                 }
-                if results(db, &run, w)
-                    .iter()
-                    .zip(w.members.as_ref().unwrap())
-                    .any(|(r, p)| r.is_some() && p.observation.is_none())
-                {
+                let group_results = matches!(w.condition, Some(WaitCondition::Group { .. }))
+                    .then(|| results(db, &run, w));
+                if group_results.is_some_and(|values| {
+                    values
+                        .iter()
+                        .zip(w.members.as_ref().unwrap())
+                        .any(|(result, progress)| {
+                            result.is_some() && progress.observation.is_none()
+                        })
+                }) {
                     changed.push(owner);
                 }
             }
@@ -1150,9 +1221,11 @@ pub async fn tick_groups(s: &Service, active: &HashSet<String>) -> Result<()> {
         })
         .await?;
     for expected in candidates {
-        if active.contains(expected.run_id()) {
-            continue;
-        }
+        let _receipt = if expected.wakeup.as_ref().is_some_and(waits_for_job) {
+            Some(s.worker.lock_job_receipts(expected.run_id()).await.0)
+        } else {
+            None
+        };
         s.store
             .transaction(move |db| {
                 let Some(mut owner) = expected.reload(db)? else {
@@ -1212,6 +1285,62 @@ mod tests {
 #[cfg(test)]
 mod background_wait_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn job_recovery_retains_the_exit_when_the_wait_deadline_arrives() {
+        use crate::common::run_fixture::DbRunFixture;
+
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        service.store.transaction(|db| {
+            let id = id();
+            let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
+            let run = db.add_run_fixture(&json!({
+                "id": id, "taskId": id, "status": "succeeded", "snapshot": {"agent": agent},
+            }), None)?;
+            let job = crate::config::id();
+            let outcome = json!({
+                "state": "finished", "diskRecovery": {"state": "pending"},
+                "receipt": {"exitCode": 101, "elapsedMs": 1, "stopped": false, "timedOut": false,
+                    "logTail": "no space left on device", "logTruncated": false},
+            });
+            db.0.execute("INSERT INTO background_jobs VALUES('request',?,'attempt',?,'hash',?)",
+                rusqlite::params![id, job, outcome.to_string()])?;
+            let mut wakeup: ChatWakeup = serde_json::from_value(json!({
+                "id":"wait","messageId":null,"reason":"Build","seconds":1,"createdAt":0,"wakeAt":1000,
+                "condition":{"type":"job_finished","jobId":job},
+            }))?;
+            assert!(current_observation(db, &run, &wakeup, 999)?.is_none());
+            let result = current_observation(db, &run, &wakeup, 1000)?.unwrap();
+            assert_eq!(result.state, "completed");
+            assert!(result.display.unwrap().detail.contains("Exit 101"));
+            wakeup.condition = Some(WaitCondition::Group {
+                mode: "all".into(),
+                conditions: vec![WaitCondition::JobFinished { job_id: job.to_owned() },
+                    WaitCondition::Delay { seconds: 100 }],
+            });
+            let result = current_observation(db, &run, &wakeup, 1000)?.unwrap();
+            assert_eq!(result.state, "completed");
+            let members = result.members.unwrap();
+            assert!(members[0].result.as_ref().unwrap().message.as_ref().unwrap().contains("checking the workspace quota"));
+
+            let condition = WaitCondition::Group {
+                mode: "any".into(),
+                conditions: vec![WaitCondition::JobFinished { job_id: job.to_owned() },
+                    WaitCondition::Delay { seconds: 1 }],
+            };
+            // The job was still running when the delay won this wait. A
+            // later completion must not change the durable group snapshot.
+            wakeup.progress.observation = Some(group_result("completed", &condition, &[None, Some(time_result(1000))]));
+            wakeup.condition = Some(condition);
+            db.0.execute("UPDATE background_jobs SET outcome=json_remove(outcome,'$.diskRecovery') WHERE job_id=?", [&job])?;
+            let result = current_observation(db, &run, &wakeup, 1001)?.unwrap();
+            assert!(result.members.unwrap()[0].result.is_none());
+            Ok(())
+        }).await.unwrap();
+    }
 
     #[test]
     fn tool_accepts_job_or_delay_and_rejects_grouped_time_all() {

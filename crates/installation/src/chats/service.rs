@@ -390,6 +390,17 @@ impl Service {
             require_plan_turns(provider)?;
         }
         let chat_id = chat.id.clone();
+        let _receipt = if message["wakeup"].is_object()
+            && let Some(run) = &run
+            && chat
+                .wakeup
+                .as_ref()
+                .is_some_and(crate::waits::waits_for_job)
+        {
+            Some(self.worker.lock_job_receipts(text(run, "id")).await.0)
+        } else {
+            None
+        };
         self.store
             .transaction(move |db| launch_turn(db, &chat_id, run, message, snapshot))
             .await

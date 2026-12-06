@@ -2008,26 +2008,34 @@ async fn expired_recovery_deadline_never_observes_controller() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (_root, service, _chat, run, _workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
-    let mut saved = RunCheckpoint::from_value(json!({
-        "prepared": { "backend": "native", "isolated": true }, "runnerId": "old-attempt",
-        "completed": false, "remainingMs": 200,
-    }))
-    .unwrap();
-    saved.recovery_deadline_ms = Some(now() - 1);
-    saved.store(&service.store, &run).await.unwrap();
-    assert!(
-        !recover(&service, &service.store.run(&run).await.unwrap())
-            .await
-            .unwrap()
-    );
-    assert!(pause_reads.load(Ordering::SeqCst) > 0);
-    assert_eq!(reads.load(Ordering::SeqCst), 0);
-    let state = service.store.run_state(&run).await.unwrap();
-    assert_eq!(state.status, RunStatus::Failed);
-    assert_eq!(state.error.as_deref(), Some("Run exceeded its time limit."));
-    service.shutdown.cancel();
+    for (in_budget, expected) in [(false, "Run exceeded its time limit."), (true, "ENOSPC")] {
+        let (_root, service, _chat, run, _workspace) =
+            fixture_with_runner(format!("http://{address}")).await;
+        let mut checkpoint_value = json!({
+            "prepared": { "backend": "native", "isolated": true }, "runnerId": "old-attempt",
+            "completed": false, "remainingMs": 200,
+        });
+        if in_budget {
+            checkpoint_value["terminalDiskFailureInBudget"] = json!(true);
+            checkpoint_value["providerFailed"] = json!(true);
+            checkpoint_value["lastError"] = json!("ENOSPC");
+        }
+        let mut saved = RunCheckpoint::from_value(checkpoint_value).unwrap();
+        saved.recovery_deadline_ms = Some(now() - 1);
+        saved.store(&service.store, &run).await.unwrap();
+        assert!(
+            !recover(&service, &service.store.run(&run).await.unwrap())
+                .await
+                .unwrap()
+        );
+        assert!(pause_reads.load(Ordering::SeqCst) > 0);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        let state = service.store.run_state(&run).await.unwrap();
+        assert_eq!(state.status, RunStatus::Failed);
+        assert_eq!(state.error.as_deref(), Some(expected));
+        assert!(state.retry.is_none());
+        service.shutdown.cancel();
+    }
     server.abort();
 }
 

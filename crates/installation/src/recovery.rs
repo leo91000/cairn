@@ -344,6 +344,7 @@ async fn fence_attempt_authorized(
     let isolated =
         run["isolated"] == true || checkpoint.as_ref().is_some_and(RunCheckpoint::isolated);
     let mut confirmed_native_flush = false;
+    let _job_receipts;
     if isolated {
         let attempt = expected
             .and_then(RunCheckpoint::runner_id)
@@ -401,6 +402,21 @@ async fn fence_attempt_authorized(
                 )
                 .await?
             }
+        };
+        _job_receipts = if let Some(saved) = checkpoint
+            .as_ref()
+            .filter(|saved| saved.runner_id() == Some(attempt) && saved.native_execution(run))
+        {
+            // The owned controller briefly retains completed observations after the fence.
+            tokio::join!(
+                crate::worker::jobs::harvest_retiring_native_jobs(s, run, attempt),
+                crate::worker::held::harvest_fenced_native_disk_activity(s, run, attempt, saved),
+            );
+            // Commit receipts that already matched this attempt before replacing
+            // remaining provisional results with the retirement outcome.
+            Some(s.worker.lock_job_receipts(run_id).await.0)
+        } else {
+            None
         };
         confirmed_native_flush = may_defer && matches!(cleanup, FencedCleanup::FlushedNative);
         if !matches!(cleanup, FencedCleanup::Clear | FencedCleanup::FlushedNative) {

@@ -9,6 +9,7 @@ mod capacity;
 mod cleanup;
 mod directory;
 pub(crate) mod disk;
+pub(crate) mod disk_recovery;
 pub mod docker;
 pub(crate) mod home;
 mod identity;

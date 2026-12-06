@@ -43,6 +43,21 @@ struct Quota {
     id: u32,
 }
 
+impl Quota {
+    fn exhausted(&self, allocation_unit: u64, now: u64) -> bool {
+        let blocks_reached = |limit: u64| {
+            let remaining = limit.saturating_mul(1024).saturating_sub(self.space);
+            limit > 0 && (remaining == 0 || remaining < allocation_unit)
+        };
+        let inodes_reached = |limit: u64| limit > 0 && self.inodes >= limit;
+        let expired = |deadline| deadline > 0 && deadline <= now;
+        blocks_reached(self.block_hard)
+            || inodes_reached(self.inode_hard)
+            || (expired(self.block_time) && blocks_reached(self.block_soft))
+            || (expired(self.inode_time) && inodes_reached(self.inode_soft))
+    }
+}
+
 #[repr(C)]
 #[derive(Default)]
 struct Information {
@@ -708,6 +723,43 @@ pub(super) fn usage_with_inodes(root_path: &Path) -> Result<(u64, u64)> {
     Ok((usage.space, usage.inodes))
 }
 
+pub(super) fn recovery_pressure(
+    state: &Path,
+    run: &str,
+) -> Result<(super::disk_recovery::Pressure, Option<u64>)> {
+    use super::disk_recovery::Pressure;
+
+    // Stat the pool root, outside the project's quota-restricted view.
+    let pool = super::workspace::filesystem(&super::workspace::data_root(state))?;
+    if pool.f_bavail == 0 || (pool.f_files > 0 && pool.f_favail == 0) {
+        return Ok((Pressure::PoolFull, None));
+    }
+
+    let path = super::workspace::workload(state, run)?;
+    let root = open(&path)?;
+    let project = owned_project(&path, &root)?;
+    if project == 0 {
+        return Ok((Pressure::Unconfirmed, None));
+    }
+    let quota = current(&root, project)?;
+    let limit = quota.block_hard.saturating_mul(1024);
+    // Use the mounted filesystem's geometry without allocating a probe in the
+    // possibly full workspace. An ext4 cluster can exceed the statfs fragment.
+    let allocation_unit = root
+        .metadata()
+        .ok()
+        .zip(pool_identity(&root).ok())
+        .and_then(|(metadata, identity)| read_allocation_unit(&root, metadata.dev(), &identity))
+        .unwrap_or(pool.f_frsize);
+    Ok((
+        Pressure::Available {
+            quota_reached: quota
+                .exhausted(allocation_unit, crate::config::now().max(0) as u64 / 1000),
+        },
+        (limit > 0).then_some(limit),
+    ))
+}
+
 pub(super) fn retained_usage(
     root_path: &Path,
 ) -> Result<(
@@ -1062,6 +1114,31 @@ pub(super) async fn retire(control_root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_soft_grace_can_exhaust_a_migrated_project_below_the_hard_limit() {
+        let mut quota = Quota {
+            block_hard: 4096,
+            block_soft: 2048,
+            space: 2048 * 1024,
+            block_time: 10,
+            inode_hard: 500,
+            inode_soft: 100,
+            ..Default::default()
+        };
+        assert!(!quota.exhausted(4096, 9));
+        assert!(quota.exhausted(4096, 10));
+        quota.space -= 32 << 10;
+        assert!(!quota.exhausted(4096, 10));
+        assert!(!quota.exhausted(32 << 10, 10));
+        assert!(quota.exhausted(64 << 10, 10));
+        quota.space = 1 << 20;
+        quota.inodes = 100;
+        assert!(!quota.exhausted(4096, 10));
+        quota.inode_time = 9;
+        assert!(quota.exhausted(4096, 10));
+    }
+
     use std::{fs::OpenOptions, io::Write};
     use tokio::io::{AsyncBufReadExt, BufReader};
 
@@ -1239,6 +1316,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the dedicated disposable ext4 quota fixture; scripts/ci/qualify-native-quota.mjs"]
     async fn kernel_quota_lifecycle_qualification() {
+        use super::super::disk_recovery::{
+            Allowance, JobStatus, Observation, Pressure, Recovery, failed_receipt,
+        };
+        use crate::background_jobs::DiskRecovery;
+        use std::time::Instant;
+
         assert_eq!(
             std::env::var("CAIRN_NATIVE_DISPOSABLE_HOST").as_deref(),
             Ok("1")
@@ -1350,8 +1433,28 @@ mod tests {
             let project = attributes(&open(&workload).unwrap()).unwrap().project;
             assert!(projects.last().is_none_or(|old| project > *old));
             projects.push(project);
+            let run = root.file_name().unwrap().to_str().unwrap();
+            if cycle == 0 {
+                let preallocation = workload.join("preallocate");
+                let file = std::fs::File::create(&preallocation).unwrap();
+                let result = unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, 8 * 1024 * 1024) };
+                assert_eq!(
+                    result, -1,
+                    "an allocation larger than the project quota must fail"
+                );
+                assert!(matches!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EDQUOT | libc::ENOSPC)
+                ));
+                // Some filesystems commit partial extents even on failure.
+                // Start the sequential-write case with its own empty file.
+                drop(file);
+                std::fs::remove_file(preallocation).unwrap();
+            }
             let mut file = std::fs::File::create(workload.join("build-output")).unwrap();
-            let buffer = [42; 65536];
+            let pool = super::super::workspace::data_root(&state);
+            let fragment = super::super::workspace::filesystem(&pool).unwrap().f_frsize;
+            let buffer = vec![42; usize::try_from(fragment).unwrap()];
             let failure = loop {
                 match file.write_all(&buffer) {
                     Ok(()) => {}
@@ -1363,12 +1466,74 @@ mod tests {
                 matches!(failure.raw_os_error(), Some(libc::EDQUOT | libc::ENOSPC)),
                 "{failure}"
             );
+            let observe = || {
+                let (pressure, quota_bytes) = recovery_pressure(&state, run).unwrap();
+                Observation {
+                    pressure,
+                    quota_bytes,
+                    sampled_at: Instant::now(),
+                }
+            };
+            let full = observe();
+            assert!(matches!(
+                (full.pressure, full.quota_bytes),
+                (
+                    Pressure::Available {
+                        quota_reached: true
+                    },
+                    Some(4_194_304)
+                )
+            ));
+            let mut denied = Recovery::default();
+            denied.record(Some(("denied", &failed_receipt())));
+            let at_limit = Allowance {
+                bytes: 4_194_304,
+                max: 4_194_304,
+                negotiated: true,
+                deferred_grant: false,
+                ordinary_request: false,
+                process_exited: false,
+            };
+            assert!(!denied.observe(observe(), at_limit).0);
+            assert!(matches!(
+                denied.job_status("denied"),
+                Some(JobStatus::Finished(DiskRecovery::TaskLimit))
+            ));
             // Controller metadata remains writable at byte/inode exhaustion.
             super::super::atomic_write(&root.join("attempt"), cycle.to_string().as_bytes())
                 .await
                 .unwrap();
             drop(file);
+            let mut recovery = Recovery::default();
+            recovery.record(Some(("build", &failed_receipt())));
+            let granted = Allowance {
+                bytes: 8_388_608,
+                max: 8_388_608,
+                ..at_limit
+            };
+            assert!(!recovery.observe(observe(), granted).0);
+            assert!(matches!(
+                recovery.job_status("build"),
+                Some(JobStatus::Pending(_))
+            ));
             prepare(&state, &workload, 8 * 1024 * 1024).await.unwrap();
+            let grown = observe();
+            assert!(matches!(
+                (grown.pressure, grown.quota_bytes),
+                (
+                    Pressure::Available {
+                        quota_reached: false
+                    },
+                    Some(8_388_608)
+                )
+            ));
+            assert!(!recovery.observe(grown, granted).0);
+            assert!(matches!(
+                recovery.job_status("build"),
+                Some(JobStatus::Finished(DiskRecovery::QuotaApplied {
+                    quota_bytes: 8_388_608
+                }))
+            ));
             let mut file = std::fs::OpenOptions::new()
                 .append(true)
                 .open(workload.join("build-output"))
