@@ -1005,7 +1005,7 @@ deduplicationKey = { type = "template", text = "{{steps.reread.headSha}}:{{steps
 
 [ruleTemplates.rules.steps.then.then.then.action.prompt]
 type = "template"
-text = "Resolve the merge conflict of {{steps.reread.url}} ({{steps.reread.head}} into {{steps.reread.base}}): update the branch so that it merges cleanly, then push. Head {{steps.reread.headSha}}, base {{steps.reread.baseSha}}."
+text = "Resolve the merge conflict of {{steps.reread.url}} ({{steps.reread.head}} into {{steps.reread.base}}): update the branch so that it merges cleanly, then push. Seen at head {{steps.reread.headSha}}, base {{steps.reread.baseSha}}: check the current state first, as a later message may already supersede these commits."
 
 [[ruleTemplates.rules.steps.then.otherwise]]
 type = "if"
@@ -1041,7 +1041,7 @@ deduplicationKey = { type = "template", text = "{{steps.read.headSha}}:{{steps.r
 
 [ruleTemplates.rules.steps.then.otherwise.then.action.prompt]
 type = "template"
-text = "Resolve the merge conflict of {{steps.read.url}} ({{steps.read.head}} into {{steps.read.base}}): update the branch so that it merges cleanly, then push. Head {{steps.read.headSha}}, base {{steps.read.baseSha}}."
+text = "Resolve the merge conflict of {{steps.read.url}} ({{steps.read.head}} into {{steps.read.base}}): update the branch so that it merges cleanly, then push. Seen at head {{steps.read.headSha}}, base {{steps.read.baseSha}}: check the current state first, as a later message may already supersede these commits."
 
 [[ruleTemplates.rules]]
 name = "Pull request conflicts: reopened"
@@ -1135,7 +1135,7 @@ deduplicationKey = { type = "template", text = "{{steps.reread.headSha}}:{{steps
 
 [ruleTemplates.rules.steps.then.then.then.action.prompt]
 type = "template"
-text = "Resolve the merge conflict of {{steps.reread.url}} ({{steps.reread.head}} into {{steps.reread.base}}): update the branch so that it merges cleanly, then push. Head {{steps.reread.headSha}}, base {{steps.reread.baseSha}}."
+text = "Resolve the merge conflict of {{steps.reread.url}} ({{steps.reread.head}} into {{steps.reread.base}}): update the branch so that it merges cleanly, then push. Seen at head {{steps.reread.headSha}}, base {{steps.reread.baseSha}}: check the current state first, as a later message may already supersede these commits."
 
 [[ruleTemplates.rules.steps.then.otherwise]]
 type = "if"
@@ -1171,7 +1171,7 @@ deduplicationKey = { type = "template", text = "{{steps.read.headSha}}:{{steps.r
 
 [ruleTemplates.rules.steps.then.otherwise.then.action.prompt]
 type = "template"
-text = "Resolve the merge conflict of {{steps.read.url}} ({{steps.read.head}} into {{steps.read.base}}): update the branch so that it merges cleanly, then push. Head {{steps.read.headSha}}, base {{steps.read.baseSha}}."
+text = "Resolve the merge conflict of {{steps.read.url}} ({{steps.read.head}} into {{steps.read.base}}): update the branch so that it merges cleanly, then push. Seen at head {{steps.read.headSha}}, base {{steps.read.baseSha}}: check the current state first, as a later message may already supersede these commits."
 
 [[ruleTemplates.rules]]
 name = "Pull request conflicts: branch updated"
@@ -1265,7 +1265,7 @@ deduplicationKey = { type = "template", text = "{{steps.reread.headSha}}:{{steps
 
 [ruleTemplates.rules.steps.then.then.then.action.prompt]
 type = "template"
-text = "Resolve the merge conflict of {{steps.reread.url}} ({{steps.reread.head}} into {{steps.reread.base}}): update the branch so that it merges cleanly, then push. Head {{steps.reread.headSha}}, base {{steps.reread.baseSha}}."
+text = "Resolve the merge conflict of {{steps.reread.url}} ({{steps.reread.head}} into {{steps.reread.base}}): update the branch so that it merges cleanly, then push. Seen at head {{steps.reread.headSha}}, base {{steps.reread.baseSha}}: check the current state first, as a later message may already supersede these commits."
 
 [[ruleTemplates.rules.steps.then.otherwise]]
 type = "if"
@@ -1301,7 +1301,7 @@ deduplicationKey = { type = "template", text = "{{steps.read.headSha}}:{{steps.r
 
 [ruleTemplates.rules.steps.then.otherwise.then.action.prompt]
 type = "template"
-text = "Resolve the merge conflict of {{steps.read.url}} ({{steps.read.head}} into {{steps.read.base}}): update the branch so that it merges cleanly, then push. Head {{steps.read.headSha}}, base {{steps.read.baseSha}}."
+text = "Resolve the merge conflict of {{steps.read.url}} ({{steps.read.head}} into {{steps.read.base}}): update the branch so that it merges cleanly, then push. Seen at head {{steps.read.headSha}}, base {{steps.read.baseSha}}: check the current state first, as a later message may already supersede these commits."
 
 [[ruleTemplates.rules]]
 name = "Pull request conflicts: retargeted"
@@ -1395,7 +1395,7 @@ deduplicationKey = { type = "template", text = "{{steps.reread.headSha}}:{{steps
 
 [ruleTemplates.rules.steps.then.then.then.action.prompt]
 type = "template"
-text = "Resolve the merge conflict of {{steps.reread.url}} ({{steps.reread.head}} into {{steps.reread.base}}): update the branch so that it merges cleanly, then push. Head {{steps.reread.headSha}}, base {{steps.reread.baseSha}}."
+text = "Resolve the merge conflict of {{steps.reread.url}} ({{steps.reread.head}} into {{steps.reread.base}}): update the branch so that it merges cleanly, then push. Seen at head {{steps.reread.headSha}}, base {{steps.reread.baseSha}}: check the current state first, as a later message may already supersede these commits."
 
 [[ruleTemplates.rules.steps.then.otherwise]]
 type = "if"
@@ -1431,7 +1431,7 @@ deduplicationKey = { type = "template", text = "{{steps.read.headSha}}:{{steps.r
 
 [ruleTemplates.rules.steps.then.otherwise.then.action.prompt]
 type = "template"
-text = "Resolve the merge conflict of {{steps.read.url}} ({{steps.read.head}} into {{steps.read.base}}): update the branch so that it merges cleanly, then push. Head {{steps.read.headSha}}, base {{steps.read.baseSha}}."
+text = "Resolve the merge conflict of {{steps.read.url}} ({{steps.read.head}} into {{steps.read.base}}): update the branch so that it merges cleanly, then push. Seen at head {{steps.read.headSha}}, base {{steps.read.baseSha}}: check the current state first, as a later message may already supersede these commits."
 
 [[ruleTemplates.rules]]
 name = "Pull request conflicts: target branch pushed"
@@ -1524,7 +1524,7 @@ deduplicationKey = { type = "template", text = "{{pr.headSha}}:{{pr.baseSha}}" }
 
 [ruleTemplates.rules.steps.then.then.body.then.action.prompt]
 type = "template"
-text = "Resolve the merge conflict of {{pr.url}} ({{pr.head}} into {{pr.base}}): update the branch so that it merges cleanly, then push. Head {{pr.headSha}}, base {{pr.baseSha}}."
+text = "Resolve the merge conflict of {{pr.url}} ({{pr.head}} into {{pr.base}}): update the branch so that it merges cleanly, then push. Seen at head {{pr.headSha}}, base {{pr.baseSha}}: check the current state first, as a later message may already supersede these commits."
 
 [[ruleTemplates.rules.steps.then.otherwise]]
 type = "forEach"
@@ -1566,4 +1566,4 @@ deduplicationKey = { type = "template", text = "{{pr.headSha}}:{{pr.baseSha}}" }
 
 [ruleTemplates.rules.steps.then.otherwise.body.then.action.prompt]
 type = "template"
-text = "Resolve the merge conflict of {{pr.url}} ({{pr.head}} into {{pr.base}}): update the branch so that it merges cleanly, then push. Head {{pr.headSha}}, base {{pr.baseSha}}."
+text = "Resolve the merge conflict of {{pr.url}} ({{pr.head}} into {{pr.base}}): update the branch so that it merges cleanly, then push. Seen at head {{pr.headSha}}, base {{pr.baseSha}}: check the current state first, as a later message may already supersede these commits."

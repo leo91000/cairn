@@ -304,10 +304,35 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
                 .cloned()
         };
         // A listed node spelled "unreadable" answers null with a node error, as GitHub
-        // does for a pull request this account may not read.
+        // does for a pull request this account may not read. A pull request naming a
+        // field in "$withheld" answers that field null with an error at its path.
         let mut errors = Vec::new();
+        let mut withhold = |mut pull: Value, path: Vec<Value>| {
+            if pull == "unreadable" {
+                errors.push(json!({
+                    "type": "FORBIDDEN", "path": path,
+                    "message": "Resource protected by organization SAML enforcement.",
+                }));
+                return Value::Null;
+            }
+            if let Some(field) = pull
+                .as_object_mut()
+                .and_then(|fields| fields.remove("$withheld"))
+            {
+                let field = field.as_str().unwrap().to_owned();
+                pull[&field] = Value::Null;
+                let mut path = path;
+                path.push(field.into());
+                errors.push(json!({
+                    "type": "FORBIDDEN", "path": path,
+                    "message": "Resource protected by organization SAML enforcement.",
+                }));
+            }
+            pull
+        };
         let data = if let Some(number) = variables["number"].as_u64() {
             answer(&state["pulls"][format!("{repository}#{number}")]).map(|pull| {
+                let pull = withhold(pull, vec![json!("repository"), json!("pullRequest")]);
                 json!({ "repository": { "nameWithOwner": repository, "pullRequest": pull } })
             })
         } else {
@@ -323,15 +348,13 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
                     .iter()
                     .enumerate()
                     .map(|(index, node)| {
-                        if node != "unreadable" {
-                            return node.clone();
-                        }
-                        errors.push(json!({
-                            "type": "FORBIDDEN",
-                            "path": ["repository", "pullRequests", "nodes", index],
-                            "message": "Resource protected by organization SAML enforcement.",
-                        }));
-                        Value::Null
+                        let path = vec![
+                            json!("repository"),
+                            json!("pullRequests"),
+                            json!("nodes"),
+                            json!(index),
+                        ];
+                        withhold(node.clone(), path)
                     })
                     .collect();
                 json!({ "repository": { "nameWithOwner": repository, "pullRequests": {

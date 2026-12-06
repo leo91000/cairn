@@ -97,10 +97,12 @@ local function limited(response: any): number?
     return nil
 end
 
--- One GraphQL read: its data, or a reply asking Cairn to read again later. With `nodes`,
--- errors about single pull requests of a listing (an inaccessible fork, a SAML-protected
--- head) leave them out and are counted, instead of failing every other one.
-local function read(query: string, variables: any, instance: string?, nodes: boolean?): (any, any, number)
+-- One GraphQL read: its data, or a reply asking Cairn to read again later. GitHub
+-- withholds what this account may not see (an inaccessible fork, a SAML-protected
+-- organization) as null with an error at its path. A withheld field of a pull request
+-- reads as absent; a pull request of a listing withheld whole is left out and counted,
+-- instead of failing every other one.
+local function read(query: string, variables: any, instance: string?): (any, any, number)
     local response, code = github.request("POST", "/graphql", { query = query, variables = variables }, instance)
     if not response then
         -- Only a busy or unreachable host is worth reading again; a refusal is final.
@@ -125,14 +127,18 @@ local function read(query: string, variables: any, instance: string?, nodes: boo
         cairn.fail(failure)
     end
     local errors = response.json.errors
-    local skipped = 0
+    local withheld = {}
     for _, problem in if type(errors) == "table" then errors else {} do
         problem = if type(problem) == "table" then problem else {}
         local path = if type(problem.path) == "table" then problem.path else {}
+        local inPull = path[1] == "repository" and path[2] == "pullRequest" and #path >= 3
+        local inNode = path[1] == "repository" and path[2] == "pullRequests" and path[3] == "nodes" and #path >= 4
         if problem.type == "RATE_LIMITED" then
             return nil, { retryAfter = 60, error = "GitHub's rate limit for this account is reached." }, 0
-        elseif nodes and path[1] == "repository" and path[2] == "pullRequests" and path[3] == "nodes" and #path >= 4 then
-            skipped += 1
+        elseif inNode and #path == 4 then
+            withheld[path[4]] = true
+        elseif inPull or inNode then
+            -- A field of a pull request that came back: shape() reads it as absent.
         elseif problem.type == "NOT_FOUND" then
             cairn.fail("GitHub could not find this repository or pull request, or this account can't read it.")
         else
@@ -142,6 +148,10 @@ local function read(query: string, variables: any, instance: string?, nodes: boo
     local repository = type(response.json.data) == "table" and response.json.data.repository
     if type(repository) ~= "table" then
         cairn.fail("GitHub could not find this repository, or this account can't read it.")
+    end
+    local skipped = 0
+    for _ in withheld do
+        skipped += 1
     end
     return repository, nil, skipped
 end
@@ -175,7 +185,7 @@ local function open(input: any, instance: string?): any
         local found, retry, skipped = read(OPEN, {
             owner = owner, name = name, base = input.base, head = input.head,
             first = math.min(PAGE, limit - #list), after = after,
-        }, instance, true)
+        }, instance)
         if retry then
             return retry
         end

@@ -352,6 +352,12 @@ fn pull(number: u64, author: &str, head: &str, base: &str, mergeable: &str) -> V
     })
 }
 
+/// The pull request with `field` withheld by GitHub, as for a SAML-protected fork.
+fn withheld(mut pull: Value, field: &str) -> Value {
+    pull["$withheld"] = field.into();
+    pull
+}
+
 fn formula(expression: &str) -> Value {
     json!({ "type": "formula", "expression": expression })
 }
@@ -423,7 +429,8 @@ async fn native_deliveries_start_one_conversation_per_conflicting_pull_request_a
     // conflicts, but its author is not followed.
     f.github.state(&json!({
         "pulls": {
-            "octo/app#12": [pull(12, "ada", H1, B1, "UNKNOWN"), pull(12, "ada", H1, B1, "CONFLICTING")],
+            // Its fork's organization withholds the head repository: the rest still reads.
+            "octo/app#12": [pull(12, "ada", H1, B1, "UNKNOWN"), withheld(pull(12, "ada", H1, B1, "CONFLICTING"), "headRepository")],
             "octo/app#14": [pull(14, "mallory", H4, B1, "CONFLICTING")],
         },
     }));
@@ -446,7 +453,7 @@ async fn native_deliveries_start_one_conversation_per_conflicting_pull_request_a
     assert_eq!(
         f.messages(&chat).await,
         [format!(
-            "Resolve the merge conflict of https://github.com/octo/app/pull/12 (feature/rules into main): update the branch so that it merges cleanly, then push. Head {H1}, base {B1}."
+            "Resolve the merge conflict of https://github.com/octo/app/pull/12 (feature/rules into main): update the branch so that it merges cleanly, then push. Seen at head {H1}, base {B1}: check the current state first, as a later message may already supersede these commits."
         )]
     );
     // The author is checked on the event first: #14 is never read.
@@ -483,7 +490,7 @@ async fn native_deliveries_start_one_conversation_per_conflicting_pull_request_a
     let messages = f.messages(&chat).await;
     assert_eq!(messages.len(), 2, "{messages:?}");
     assert!(
-        messages[1].contains(&format!("Head {H2}, base {B2}")),
+        messages[1].contains(&format!("head {H2}, base {B2}")),
         "{messages:?}"
     );
     let mut actions = completed_actions(&f.triggerings(&push).await);
@@ -595,7 +602,7 @@ async fn reads_outside_the_grant_or_unconfirmed_stop_before_any_agent() {
             merged,
             json!("unreadable"),
             pull(14, "mallory", H4, B1, "CONFLICTING"),
-            pull(15, "ada", H1, B1, "MERGEABLE"),
+            withheld(pull(15, "ada", H1, B1, "MERGEABLE"), "headRepository"),
             pull(16, "ada", H1, B1, "CONFLICTING"),
         ]] },
     }));
@@ -632,5 +639,9 @@ async fn reads_outside_the_grant_or_unconfirmed_stop_before_any_agent() {
     );
     assert_eq!(first["baseSha"], B1);
     assert_eq!(result["pullRequests"][2]["mergeable"], "mergeable");
+    assert!(
+        result["pullRequests"][2]["headRepository"].is_null(),
+        "{result}"
+    );
     assert!(f.conversations().await.is_empty());
 }

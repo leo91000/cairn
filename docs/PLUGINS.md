@@ -1084,7 +1084,7 @@ the repositories concerned. Those repositories are watched, and their webhooks s
 {
   "type": "startAgent",
   "agentId": "<agent>",
-  "prompt": { "type": "template", "text": "Resolve the merge conflict of {{pr.url}} ({{pr.head}} into {{pr.base}}): update the branch so that it merges cleanly, then push. Head {{pr.headSha}}, base {{pr.baseSha}}." },
+  "prompt": { "type": "template", "text": "Resolve the merge conflict of {{pr.url}} ({{pr.head}} into {{pr.base}}): update the branch so that it merges cleanly, then push. Seen at head {{pr.headSha}}, base {{pr.baseSha}}: check the current state first, as a later message may already supersede these commits." },
   "key": { "type": "template", "text": "github:{{pr.repository}}#{{pr.number}}" },
   "author": { "type": "formula", "expression": "pr.authorLogin" },
   "ifBound": "steer",
@@ -1107,7 +1107,11 @@ triggering counts against the 20 a rule keeps waiting: when more than 20 pull
 requests are updated within one wait, the next ones fail and are checked again on
 their next event or push to their target branch. Conversation keys belong to the
 person who installs the template, as for every rule: two people who install it each
-have their own conversation per pull request. Cairn adds no
+have their own conversation per pull request. A pull request from a fork the agent
+cannot push to reaches it like any other: add a condition on `headRepository` to
+keep only those of the repository itself. Overlapping triggerings deliver each pair
+once but not necessarily in commit order, so the prompt asks the agent to check the
+current state first. Cairn adds no
 periodic scan. Clock rules cannot bind keys, and no other entry point runs a plugin
 rule on demand: pull requests already in conflict are found by the next push to their
 target branch or event of their own.
