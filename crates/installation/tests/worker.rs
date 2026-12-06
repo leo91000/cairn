@@ -636,6 +636,7 @@ async fn serve_controller(State(state): State<Arc<Controller>>, request: Request
                 request_id,
                 jobs: false,
                 containers: false,
+                disk: None,
             },
             Operation::Close { request_id } => Event::Accepted { request_id },
             _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),

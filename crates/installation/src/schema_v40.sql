@@ -16,6 +16,11 @@ WHERE key GLOB 'migration:mission-rule:*'
 ALTER TABLE coding_agent_configurations DROP COLUMN legacy_baseline;
 ALTER TABLE hook_rule_schedules DROP COLUMN legacy_chain_depth;
 ALTER TABLE conversation_entry_writers DROP COLUMN written_at;
+ALTER TABLE nodes DROP COLUMN ublk;
+ALTER TABLE nodes DROP COLUMN storage_cache_mi_b;
+ALTER TABLE nodes DROP COLUMN storage_backup_seconds;
+ALTER TABLE nodes DROP COLUMN storage_max_dirty_seconds;
+ALTER TABLE nodes DROP COLUMN vm_disks;
 
 -- Retain the delivery, including its original privacy classification. The
 -- old answer lists cannot distinguish option identities from free text.

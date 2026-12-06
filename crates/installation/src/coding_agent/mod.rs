@@ -99,9 +99,6 @@ pub trait ExecutionAdapter: Send + Sync {
 
     fn mcp_configuration(&self, configuration: &mcp::Configuration) -> Result<Value>;
 
-    /// Whether access-only credential files need reimporting on a retained disk.
-    fn refresh_state_on_resume(&self) -> bool;
-
     async fn prepare_isolated_home(
         &self,
         config: &Config,

@@ -589,8 +589,7 @@ impl Capacity {
     }
 
     pub fn filter_cached_reactive_requests(report: &mut Value, live: Option<&Self>) {
-        let Some(reactive) = report["diskGrowth"]["reactiveGrowthAttempts"].as_array()
-        else {
+        let Some(reactive) = report["diskGrowth"]["reactiveGrowthAttempts"].as_array() else {
             return;
         };
         let mut obsolete = HashSet::new();

@@ -58,10 +58,6 @@ impl ExecutionAdapter for Claude {
         crate::claude::validate_agent(agent)
     }
 
-    fn refresh_state_on_resume(&self) -> bool {
-        true
-    }
-
     async fn prepare_isolated_home(
         &self,
         _config: &Config,
