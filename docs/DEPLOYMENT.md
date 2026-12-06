@@ -458,6 +458,6 @@ wait and already admitted work continues. Removed members' tasks and admitted
 runs remain available; re-invitation does not resume old schedules. Public links
 remain owner-managed until explicitly revoked.
 
-VM runners use ublk and a single flat ext4 conversation disk. No block-transport,
+VM runners give Firecracker each conversation's flat ext4 image file directly. No block-transport,
 disk-layout or RAM-snapshot selector is required. The ready VM pool remains
 configurable with `CAIRN_READY_VM_POOL` and `CAIRN_READY_VM_POOL_SIZE` on the runner.

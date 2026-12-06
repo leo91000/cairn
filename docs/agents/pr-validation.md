@@ -321,7 +321,7 @@ The eight native memory/garbage preparation tests run after the candidate
 qualifier has been produced and verified. Their explicit
 `CAIRN_TEST_NATIVE_QUALIFIER` points to that candidate's existing binary; the
 diagnostic route reuses the pinned pair build, and the normal route reuses its
-downloaded candidate. Host/venv/ublk preparation and Rust/libclang setup still
+downloaded candidate. Host/venv preparation and Rust/libclang setup still
 precede compilation. Diagnostic preparation tests share the job's existing
 clock and evidence reserve.
 

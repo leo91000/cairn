@@ -1354,7 +1354,7 @@ or space reclaimable by evicting an inactive environment. The node and run
 responses used by public MCP and `cairn_installation` expose the same local
 accounting (`unconsolidatedBytes`) and omit the obsolete backup view. Android
 uses native French labels; web uses its execution panel and node capacity details.
-Both apps describe the native filesystem prerequisite and omit the ublk capability and diagnostic. Public MCP and `cairn_installation` expose the same node capability payload.
+Both apps describe the native filesystem prerequisite. Public MCP and `cairn_installation` expose the same node capability payload.
 
 ## Expiring conversation links
 

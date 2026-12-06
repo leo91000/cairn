@@ -96,4 +96,4 @@ budget and native mode scenarios. Cursor tests cover reconnect boundaries,
 partial records and explicit completion. Worker tests cover durable observations,
 confirmed completion, cancellation, deadlines and replay ceilings. These synthetic
 checks do not establish production recovery; native runtime qualification requires
-disposable KVM/ublk infrastructure.
+a disposable systemd host with a project-quota filesystem.

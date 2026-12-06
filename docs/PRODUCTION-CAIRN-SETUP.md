@@ -45,8 +45,7 @@ concurrency. Monitor disk space and memory under real work. Rerunning the
 installer regenerates its Compose defaults; reapply reviewed budgets afterwards.
 
 The installation host needs Linux x86-64, systemd, Docker Engine/Compose,
-Python 3, curl, working `/dev/kvm`, `/dev/net/tun`, `ublk_drv` with
-`/dev/ublk-control` and io_uring enabled, and at least
+Python 3, curl, working `/dev/kvm`, `/dev/net/tun`, io_uring enabled, and at least
 16 GiB free **in addition to** Postgres and conversation disks. See
 [installation prerequisites](INSTALLATION.md). KVM is for the installation,
 not the beacon process. Do not give the beacon container privileged mode,
@@ -358,8 +357,7 @@ complete one-command installer on this same host within ten minutes. It creates
 `cairn-installation-update.timer`. No installation service publishes a host port;
 the manager and runner communicate over their private Compose network.
 Conversation working disks remain local to their execution node. See
-[local conversation disks](INSTALLATION.md#local-conversation-disks) before
-upgrading an older installation that used S3.
+[local conversation disks](INSTALLATION.md#local-conversation-disks).
 
 The host **and its containers** must resolve and reach `https://cairn.build:443`
 via the server's public address and TLS proxy, even though beacon is on the

@@ -622,11 +622,6 @@ jobs:
           sudo modprobe iptable_nat
           sudo modprobe ip6_tables
           sudo modprobe ip6table_nat
-          if ! sudo modprobe ublk_drv; then
-            sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
-            sudo modprobe ublk_drv
-          fi
-          test -c /dev/ublk-control
       - run: rustup toolchain install 1.97.1 --profile minimal
       - name: Identify the exact reference build
         id: native-reference-key
@@ -635,8 +630,8 @@ jobs:
         run: |
           native_reference_sha="$(python3 scripts/ci/native_reference.py)"
           echo "sha=$native_reference_sha" >> "$GITHUB_OUTPUT"
-          echo "key=native-reference-v2-$native_reference_sha-$ImageOS-$ImageVersion-rust1.97.1-dev0-default" >> "$GITHUB_OUTPUT"
-          echo "artifact=native-reference-v2-$native_reference_sha-$ImageOS-$ImageVersion-rust1.97.1-dev0-default" >> "$GITHUB_OUTPUT"
+          echo "key=native-reference-v3-$native_reference_sha-$ImageOS-$ImageVersion-rust1.97.1-dev0-default" >> "$GITHUB_OUTPUT"
+          echo "artifact=native-reference-v3-$native_reference_sha-$ImageOS-$ImageVersion-rust1.97.1-dev0-default" >> "$GITHUB_OUTPUT"
       - name: Find the exact reference from an earlier attempt of this run
         id: native-reference-artifact
         if: inputs.ci-diagnostic != 'native'
@@ -689,7 +684,7 @@ jobs:
           metadata = json.loads(Path('reference-native/revision.json').read_text())
           assert metadata['headSha'] == os.environ['REFERENCE_SHA']
           assert metadata['image'] == os.environ['ImageVersion']
-          assert metadata['rust'] == '1.97.1' and metadata['features'] == 'default (ublk required)'
+          assert metadata['rust'] == '1.97.1' and metadata['features'] == 'default'
           assert metadata['profile'] == 'development, debug=0, incremental=0'
           assert set(metadata['sha256']) == {'cairn', 'examples/native_storage_qualifier'}
           for name, checksum in metadata['sha256'].items():

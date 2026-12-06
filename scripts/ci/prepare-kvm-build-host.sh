@@ -2,12 +2,6 @@
 set -euo pipefail
 
 test -e /dev/kvm
-if ! sudo modprobe ublk_drv; then
-  sudo apt-get update -qq
-  sudo apt-get install -y "linux-modules-extra-$(uname -r)"
-  sudo modprobe ublk_drv
-fi
-test -c /dev/ublk-control
 test "$(cat /proc/sys/kernel/io_uring_disabled)" = 0
 
 # A working L0 device alone does not guarantee nested KVM for our guest.

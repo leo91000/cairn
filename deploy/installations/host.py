@@ -125,27 +125,16 @@ def node_supervisor():
     return supervisor
 
 
-def configure_ublk(runner):
-    # Detect and validate the running host before stopping any workload. Reuse
-    # the standalone node's exact kernel/device checks and capability contract.
-    arguments = node_supervisor().block_device_arguments(ROOT / 'runner-state')
-    rules = [value.split('=', 1)[1] for value in arguments if value.startswith('--device-cgroup-rule=')]
+def configure_runner(runner):
+    # Validate the running host before stopping any workload, using the
+    # standalone node's check and capability contract.
+    node_supervisor().require_vm_io()
     capabilities = runner.setdefault('cap_add', [])
-    devices = runner.setdefault('devices', [])
-    environment = runner.setdefault('environment', {})
-    if not isinstance(capabilities, list) or not isinstance(devices, list) or not isinstance(environment, dict):
-        raise ValueError('Runner capabilities/devices must be lists and environment a mapping')
-    for capability in ('SYS_PTRACE', 'SYS_NICE', 'SYS_RESOURCE'):
+    if not isinstance(capabilities, list):
+        raise ValueError('Runner capabilities must be a list')
+    for capability in ('SYS_PTRACE', 'SYS_NICE'):
         if capability not in capabilities:
             capabilities.append(capability)
-    control = '/dev/ublk-control:/dev/ublk-control'
-    if arguments and control not in devices:
-        devices.append(control)
-    if not arguments and control in devices:
-        devices.remove(control)
-    if not arguments and 'SYS_RESOURCE' in capabilities:
-        capabilities.remove('SYS_RESOURCE')
-    runner['device_cgroup_rules'] = rules
 
 
 def compose(image, origin):
@@ -195,7 +184,7 @@ def compose(image, origin):
         },
     }
 
-    configure_ublk(deployment['services']['runner'])
+    configure_runner(deployment['services']['runner'])
     return deployment
 
 
@@ -421,10 +410,10 @@ fetch('http://127.0.0.1:{port}/health', {{ signal: AbortSignal.timeout(5000) }})
         deployment['services']['manager']['environment']['CAIRN_NODE_IMAGE'] = image
         deployment['services']['runner']['image'] = image
         update_phase('configure_runner')
-        configure_ublk(deployment['services']['runner'])
+        configure_runner(deployment['services']['runner'])
 
         # The manager saves checkpoints before the runner is stopped. Persistent
-        # volumes and Garage are never recreated or removed by this supervisor.
+        # volumes are never recreated or removed by this supervisor.
         update_phase('stop_manager')
         run(docker + ['stop', '--timeout', '300', 'manager'], timeout=310)
         update_phase('stop_runner')

@@ -16,16 +16,14 @@ never saved opens on an outline until the stream's first snapshot.
   store revision: a read at a revision sees at least that commit). Deleted conversations are
   skipped before their view is built. The 15-second idle recovery check invalidates the
   account's list cache so external maintenance writes that bypass the store still appear.
-- Streams accept `compact=1`, which both apps send. A compact stream sends the list whole
-  in its connection's first page only. Afterwards `chatChanges` carries the conversations
-  whose summary changed (`upserts`), those that left the list (`removed`) and, when the
-  order changed beyond removals, every listed id (`order`); a batch's `state` omits the
-  unchanged list. The conversation's `chat` omits `run`, which is the state's own `run`.
-  Without `compact=1` streams keep their previous payloads.
-- Trashing a conversation changes `cacheRevision`, which older clients follow by dropping
-  every saved conversation. Compact streams also carry `historyRevision`, which trashing
-  leaves unchanged; their clients follow only that field, adopt a first-seen value without
-  clearing, and drop the saved copy of each conversation that leaves the server's list.
+- A stream sends the list whole in its connection's first page only. Afterwards
+  `chatChanges` carries the conversations whose summary changed (`upserts`), those that
+  left the list (`removed`) and, when the order changed beyond removals, every listed id
+  (`order`); a batch's `state` omits the unchanged list. The conversation's `chat` omits
+  `run`, which is the state's own `run`.
+- Streams carry `historyRevision`, which trashing a conversation leaves unchanged. Clients
+  adopt a first-seen value without clearing, drop every saved conversation when it changes,
+  and drop the saved copy of each conversation that leaves the server's list.
 - The opening page is sent without the 25 ms coalescing delay meant for live updates.
 - A resume past more than one page of events first reads the newest window. When it
   reaches back to the saved cursor, which a backlog of replaced text snapshots usually does,
@@ -104,13 +102,10 @@ See [web parity](../apps/android/docs/WEB-PARITY.md).
 
 ## Current client contract
 
-Streams accept `list=1` to include the conversation list and `compact=1` for list
+Streams accept `list=1` to include the conversation list; they always send list
 changes and a chat without its duplicated run. The web and Android apps
-use the current stream protocol and installation API; old bundle polling and finite
-relay reads are no longer supported. The browser stores saved conversations in
-`cairn-history-v3`, with no migration of earlier cache databases; a tab of an older bundle
-keeps `cairn-history-v2`, so neither evicts nor clears the other's copies, and signing out
-deletes `cairn-history-v2`. Images
+use the current stream protocol and installation API. The browser stores saved
+conversations in `cairn-history-v3`. Images
 may carry dimensions; an image without dimensions sizes itself when loaded.
 
 ## History cache
@@ -129,9 +124,8 @@ apart (at most every 2 seconds and when the page is hidden), and shows it until 
 stream delivers the server's list; Android's list stream keeps its own saved copy. The history suffix has a 3 MiB budget including state
 and headroom; web accounts conservatively in UTF-16 bytes, Android in UTF-8 bytes.
 An evicted prefix remains available from server pagination. Evicting a prefix also
-invalidates its reading position. Logout, and for new clients a changed history revision
-(`historyRevision`; older clients follow `cacheRevision`), still invalidate every saved
-conversation. A conversation that leaves the server's list (deleted, or no
+invalidates its reading position. Logout and a changed history revision
+(`historyRevision`) still invalidate every saved conversation. A conversation that leaves the server's list (deleted, or no
 longer shared) loses its own saved copy on web and Android, is not saved again while the page
 or app is open, and the session's saved run logs go with it, since a run does not name its
 conversation. Server lists only move forward, so a conversation missing from a

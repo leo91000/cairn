@@ -12,7 +12,7 @@ import {
 const now = 4_000_000
 const old = now - 2_000_000
 
-function fixture({ legacy = false } = {}) {
+function fixture() {
   const db = new DatabaseSync(':memory:')
   // Extract the actual writer schemas, rather than approximating their constraints.
   const runs = readFileSync(new URL('../../crates/installation/src/runs/mod.rs', import.meta.url), 'utf8')
@@ -21,10 +21,8 @@ function fixture({ legacy = false } = {}) {
   db.exec(attempts.match(/SCHEMA: &str = "([\s\S]*?)";/)[1])
   const store = readFileSync(new URL('../../crates/installation/src/store.rs', import.meta.url), 'utf8')
   db.exec(store.match(/CREATE TABLE run_checkpoints\([^;]+;/)[0])
-  if (!legacy) {
-    const source = readFileSync(new URL('../../crates/installation/src/worker/progress.rs', import.meta.url), 'utf8')
-    db.exec(source.match(/SCHEMA: &str = "([^"]+)"/)[1])
-  }
+  const source = readFileSync(new URL('../../crates/installation/src/worker/progress.rs', import.meta.url), 'utf8')
+  db.exec(source.match(/SCHEMA: &str = "([^"]+)"/)[1])
 
   db.prepare(`INSERT INTO runs(id,task_id,status,created_at,started_at,recovery_pending,resume_available,resume_count,boundary)
     VALUES('run','task','running',?, ?,0,1,0,?)`).run(old, old, JSON.stringify({ chatExecution: { messageId: 'turn' } }))
@@ -46,8 +44,7 @@ function fixture({ legacy = false } = {}) {
     checkpoint = { ...checkpoint, ...c }
     progress = { ...progress, ...p }
     db.prepare('INSERT OR REPLACE INTO run_checkpoints VALUES(?,?)').run('run', JSON.stringify(checkpoint))
-    if (!legacy)
-      db.prepare('INSERT OR REPLACE INTO run_progress VALUES(?,?)').run('run', JSON.stringify(progress))
+    db.prepare('INSERT OR REPLACE INTO run_progress VALUES(?,?)').run('run', JSON.stringify(progress))
   }
 
   write()
@@ -67,10 +64,7 @@ describe('writer progress → safe SQLite projection → policy', () => {
     db.close()
   })
 
-  it('keeps legacy, mismatched attempts, missing turns and pending resume unknown', () => {
-    const legacy = fixture({ legacy: true })
-    expect(observeRunProgress(legacy.read(), now).status).toBe('unknown')
-    legacy.db.close()
+  it('keeps mismatched attempts, missing turns and pending resume unknown', () => {
     const { db, read, write } = fixture()
     for (const [checkpoint, progress] of [[{ runnerId: 'new' }, {}], [{ runnerId: 'attempt', turnPending: true }, {}], [{ turnPending: false }, { turnId: 'previous' }], [{}, { turnId: null }], [{}, { version: 2 }]]) {
       write(checkpoint, progress)
@@ -116,10 +110,9 @@ describe('writer progress → safe SQLite projection → policy', () => {
     db.close()
   })
 
-  it('separates mission turns and full local process instances', () => {
+  it('separates full local process instances', () => {
     const { db, read, write } = fixture()
-    db.prepare('UPDATE runs SET boundary=?').run(JSON.stringify({ missionTurnId: 'mission' }))
-    write({ runnerId: null }, { runnerId: null, turnId: 'mission', advancedAt: now })
+    write({ runnerId: null }, { runnerId: null, advancedAt: now })
     expect(observeRunProgress(read(), now).status).toBe('good')
     const episode = progressOccurrence(read())
     write({ process: { pid: 7, start: 'other', boot: 'boot' } })
@@ -171,10 +164,10 @@ it('accepts only future canonical waits for the current resumable owner and turn
   db.close()
 })
 
-it('keeps a settled mission wait advisory while overdue wakeups retain their own signal', () => {
+it('keeps a settled wait advisory while overdue wakeups retain their own signal', () => {
   const { db, read, write } = fixture()
-  db.prepare('UPDATE runs SET status=\'waiting\',boundary=?').run(JSON.stringify({ missionTurnId: 'mission' }))
-  write({ process: null, terminalCode: 0 }, { turnId: 'mission', phase: 'finalizing', finalizedAt: now })
+  db.exec('UPDATE runs SET status=\'waiting\'')
+  write({ process: null, terminalCode: 0 }, { phase: 'finalizing', finalizedAt: now })
   expect(observeRunProgress({ ...read(), validFutureWait: 1 }, now)).toMatchObject({ status: 'expected', phase: 'waiting' })
   expect(observeRunProgress({ ...read(), validFutureWait: 0 }, now)).toMatchObject({ status: 'unknown', phase: 'waiting' })
   db.close()
@@ -213,9 +206,9 @@ it('keeps new-manager/old-node terminal settlement and queued admission unknown'
   db.close()
 })
 
-it('preserves authoritative legacy flush failures independently of absent progress coverage', () => {
-  const { db, read, write } = fixture({ legacy: true })
-  write({ finalizationFailureAttempt: 'attempt', terminalCode: 70 })
+it('preserves authoritative flush failures independently of absent progress coverage', () => {
+  const { db, read, write } = fixture()
+  write({ finalizationFailureAttempt: 'attempt', terminalCode: 70 }, { turnId: 'previous' })
   for (const status of ['running', 'waiting', 'failed']) {
     db.prepare('UPDATE runs SET status=?').run(status)
     expect(observeRunProgress(read(), now)).toMatchObject({ status: 'bad', phase: 'failed_flush' })

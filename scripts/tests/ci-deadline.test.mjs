@@ -346,7 +346,7 @@ it('executes the actual reference verification after the pair builder created it
     headSha: '06829d1b5f3d7accb9791c09d49522e7e2d2ab25',
     image: 'fixture-image',
     rust: '1.97.1',
-    features: 'default (ublk required)',
+    features: 'default',
     profile: 'development, debug=0, incremental=0',
     sha256: checksums,
   }
@@ -410,7 +410,7 @@ it('verifies the pinned candidate qualifier before local preparation tests', (t)
       headSha: revisions[role],
       image: 'fixture-image',
       rust: '1.97.1',
-      features: 'default (ublk required)',
+      features: 'default',
       profile: 'development, debug=0, incremental=0',
       sha256: checksums,
     }))
