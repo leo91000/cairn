@@ -99,7 +99,7 @@ const relevant = computed(() => (!!props.run.nodeId && props.run.nodeId !== LOCA
   || nodes.value.some(candidate => !candidate.local)
   || !!error.value
   || (props.run.status === 'running' && !!props.run.suspendedByExclusive)
-  || !!(props.run.nodeState || props.run.movementError || props.run.restoredAt || props.run.capacityWaitUntil))
+  || !!(props.run.nodeState || props.run.restoredAt || props.run.capacityWaitUntil))
 watch(relevant, value => emit('relevance', value), { immediate: true })
 const destinations = computed(() => nodes.value.filter(candidate => candidate.id !== props.run.nodeId))
 const destinationOptions = computed(() => destinations.value.map(node => ({ value: node.id, label: `${node.name} · ${node.capabilities.backend === 'native' ? 'Native' : 'Firecracker VM'}` })))
@@ -110,8 +110,6 @@ const localBytes = computed(() => props.run.storage?.localBytes)
 const status = computed((): { tone: 'bad' | 'warn' | 'busy' | 'ok' | 'idle', label: string } => {
   const run = props.run
   const waiting = run.storage?.waitingFor
-  if (run.movementError)
-    return { tone: 'bad', label: 'Move failed' }
   if (waiting)
     return { tone: waiting === 'integrity' ? 'bad' : 'warn', label: storageShort[waiting] || waiting }
   // The attention chip names the node's own cause: the header already names a suspension.
@@ -123,11 +121,11 @@ const status = computed((): { tone: 'bad' | 'warn' | 'busy' | 'ok' | 'idle', lab
     return { tone: 'warn', label: 'Waiting for capacity' }
   return { tone: 'idle', label: 'Local disk' }
 })
-// Failures, waits and moves interrupt the work; local disk usage is routine.
+// Failures, waits and node changes interrupt the work; local disk usage is routine.
 // An exclusive suspension is the conversation's own status, which the header already names.
 const attention = computed(() => {
   const run = props.run
-  return relevant.value && !!(run.movementError || run.storage?.waitingFor || run.capacityWaitUntil || run.nodeState)
+  return relevant.value && !!(run.storage?.waitingFor || run.capacityWaitUntil || run.nodeState)
 })
 // A chip whose panel is open stays until it closes, so focus can return to it.
 // The first placement answered, or failed: either way the node's state is known for now.
@@ -452,9 +450,6 @@ onUnmounted(() => {
           </p>
           <p v-if="run.restoredAt" class="m-0! mt-1.5!">
             Resumed from a recovery point of {{ new Date(run.restoredAt).toLocaleString() }}. More recent messages remain visible; restored files can be older.
-          </p>
-          <p v-if="run.movementError" class="m-0! mt-2! flex items-start gap-2 rounded-lg bg-coral-soft px-2.5 py-2 text-coral">
-            <Icon :name="TriangleAlert" :size="13" class="mt-0.5 shrink-0" /><span>{{ run.movementError }}</span>
           </p>
         </section>
 

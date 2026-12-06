@@ -1104,77 +1104,74 @@ pub(super) fn save_observation(
     db: &Db<'_>,
     node: &mut Value,
     sample: &mut Observation,
+    stamp: &PoolStamp,
 ) -> Result<()> {
     let node_id = text(node, "id");
     let id = format!("{PRESSURE_SAMPLES}:{node_id}");
-    if let Some(stamp) = sample.stamp.take() {
-        let previous = db.get(PRESSURE_SAMPLES, &id)?.unwrap_or_default();
-        // Old measurements can scope the next scan but cannot justify expiry.
-        // Keep only estimates absent from the current set of fresh proofs.
-        let mut measurement_estimates = previous["measurementEstimates"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        if let Some(previous_proofs) = previous["reclaimable"].as_object() {
-            measurement_estimates.extend(previous_proofs.clone());
-        }
-        if !sample.retained_inventory_busy {
-            measurement_estimates.retain(|run, _| {
-                sample.retained_bytes.contains_key(run) && !sample.reclaimable.contains_key(run)
-            });
-        }
-        let observed_allowance_release = sample
-            .allowance_release_ack
-            .take()
-            .and_then(|ack| (stamp.after(&ack.seen_at) == Some(true)).then_some(ack.epoch));
-        let current_allowance_release = allowance_release_epoch(db, node_id)?;
-        let staging_policy_is_current = sample
-            .staging
-            .map_or(Ok(true), |staging| staging.uses_current_policy(db, node_id))?;
-        if staging_policy_is_current
-            && sample.independent_storage_generation.is_some()
-            && observed_allowance_release == current_allowance_release
-        {
-            crate::environment_expiration::observe_pressure_release(
-                db,
-                node_id,
-                Some(&stamp),
-                sample.captured_at,
-            )?;
-        }
-        let retained_busy_since = sample
-            .retained_inventory_busy
-            .then(|| previous["retainedBusySince"].as_i64().unwrap_or_else(now));
-        db.put(
-            PRESSURE_SAMPLES,
-            &json!({
-                "id": id,
-                "capturedAt": sample.captured_at,
-                "stamp": stamp,
-                "independentStorageGeneration": sample.independent_storage_generation.take(),
-                "observedFreeBytes": sample.observed_free_bytes.take(),
-                "retainedQuota": std::mem::take(&mut sample.retained_quota),
-                "reclaimable": std::mem::take(&mut sample.reclaimable),
-                "measurementEstimates": measurement_estimates,
-                "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
-                "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
-                "reflinkPool": std::mem::take(&mut sample.reflink_pool),
-                "reflinkPoolVerified": std::mem::take(&mut sample.reflink_pool_verified),
-                "exclusivePoolUsage": sample.exclusive_pool_usage.take(),
-                "retainedBusySince": retained_busy_since,
-                "observedAllowanceRelease": observed_allowance_release,
-                "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
-                "stagingAttempts": std::mem::take(&mut sample.staging_attempts),
-                "controlStagingAttempts": std::mem::take(&mut sample.control_staging_attempts),
-                "poolStagingBytes": std::mem::take(&mut sample.pool_staging_bytes),
-                "otherPreparationBytes": std::mem::take(&mut sample.other_preparation_bytes),
-                "preparedWorkAttempts": std::mem::take(&mut sample.prepared_work_attempts),
-                "staging": sample.staging.take(),
-            }),
-        )?;
-    } else {
-        db.remove(PRESSURE_SAMPLES, &id)?;
+    let previous = db.get(PRESSURE_SAMPLES, &id)?.unwrap_or_default();
+    // Old measurements can scope the next scan but cannot justify expiry.
+    // Keep only estimates absent from the current set of fresh proofs.
+    let mut measurement_estimates = previous["measurementEstimates"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(previous_proofs) = previous["reclaimable"].as_object() {
+        measurement_estimates.extend(previous_proofs.clone());
     }
+    if !sample.retained_inventory_busy {
+        measurement_estimates.retain(|run, _| {
+            sample.retained_bytes.contains_key(run) && !sample.reclaimable.contains_key(run)
+        });
+    }
+    let observed_allowance_release = sample
+        .allowance_release_ack
+        .take()
+        .and_then(|ack| (stamp.after(&ack.seen_at) == Some(true)).then_some(ack.epoch));
+    let current_allowance_release = allowance_release_epoch(db, node_id)?;
+    let staging_policy_is_current = sample
+        .staging
+        .map_or(Ok(true), |staging| staging.uses_current_policy(db, node_id))?;
+    if staging_policy_is_current
+        && sample.independent_storage_generation.is_some()
+        && observed_allowance_release == current_allowance_release
+    {
+        crate::environment_expiration::observe_pressure_release(
+            db,
+            node_id,
+            Some(stamp),
+            sample.captured_at,
+        )?;
+    }
+    let retained_busy_since = sample
+        .retained_inventory_busy
+        .then(|| previous["retainedBusySince"].as_i64().unwrap_or_else(now));
+    db.put(
+        PRESSURE_SAMPLES,
+        &json!({
+            "id": id,
+            "capturedAt": sample.captured_at,
+            "stamp": stamp,
+            "independentStorageGeneration": sample.independent_storage_generation.take(),
+            "observedFreeBytes": sample.observed_free_bytes.take(),
+            "retainedQuota": std::mem::take(&mut sample.retained_quota),
+            "reclaimable": std::mem::take(&mut sample.reclaimable),
+            "measurementEstimates": measurement_estimates,
+            "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
+            "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
+            "reflinkPool": std::mem::take(&mut sample.reflink_pool),
+            "reflinkPoolVerified": std::mem::take(&mut sample.reflink_pool_verified),
+            "exclusivePoolUsage": sample.exclusive_pool_usage.take(),
+            "retainedBusySince": retained_busy_since,
+            "observedAllowanceRelease": observed_allowance_release,
+            "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
+            "stagingAttempts": std::mem::take(&mut sample.staging_attempts),
+            "controlStagingAttempts": std::mem::take(&mut sample.control_staging_attempts),
+            "poolStagingBytes": std::mem::take(&mut sample.pool_staging_bytes),
+            "otherPreparationBytes": std::mem::take(&mut sample.other_preparation_bytes),
+            "preparedWorkAttempts": std::mem::take(&mut sample.prepared_work_attempts),
+            "staging": sample.staging.take(),
+        }),
+    )?;
     sample.reclaimable.clear();
     sample.observed_free_bytes = None;
     sample.retained_quota.clear();
@@ -1423,9 +1420,7 @@ pub(super) fn accounting(
         "capturedAt": sample.captured_at,
         "localBytes": sample.used_bytes,
         "unusedGrantedBytes": unused(attempts, node, &sample).0,
-        "hostFreeBytes": sample.free_bytes.saturating_sub(model.preparations().pool.saturating_add(model.preparations().pending_pool)),
-        "hostReserveBytes": 0,
-        "poolReserveBytes": 0
+        "hostFreeBytes": sample.free_bytes.saturating_sub(model.preparations().pool.saturating_add(model.preparations().pending_pool))
     }))
 }
 
@@ -1599,10 +1594,10 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         node["diskCapacity"] = Value::Null;
         return growth_reply_without_grants(db, text(node, "id"));
     };
-    if sample.stamp.is_none() {
+    let Some(stamp) = sample.stamp.take() else {
         node["diskCapacity"] = Value::Null;
         return growth_reply_without_grants(db, text(node, "id"));
-    }
+    };
     let age = now().saturating_sub(sample.captured_at);
     let staging = sample.staging_attempts.values().fold(
         StagingCommitment::default(),
@@ -1684,7 +1679,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
     }
     let mut attempts = db.attempts()?;
     let task_limit_mib = crate::task_storage::limit_mib(db)?;
-    save_observation(db, node, &mut sample)?;
+    save_observation(db, node, &mut sample, &stamp)?;
     let admission = if requests.is_empty() {
         None
     } else {

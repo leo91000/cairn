@@ -430,18 +430,6 @@ const reserve = computed(() => {
               <dd class="text-right tabular-nums">
                 {{ formatBytes(node.diskAccounting.hostFreeBytes) }}
               </dd>
-              <dt class="text-muted">
-                Kept free for the host
-              </dt>
-              <dd class="text-right tabular-nums">
-                {{ formatBytes(node.diskAccounting.hostReserveBytes) }}
-              </dd>
-              <dt class="text-muted">
-                Pool reserve
-              </dt>
-              <dd class="text-right tabular-nums">
-                {{ formatBytes(node.diskAccounting.poolReserveBytes) }}
-              </dd>
             </dl>
             <p class="mt-3 text-xs text-muted">
               These figures overlap. Disks remain on this node. Environment expiration and deletion release space; waiting conversations take priority over further growth.

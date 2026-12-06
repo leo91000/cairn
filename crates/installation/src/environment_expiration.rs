@@ -1185,20 +1185,6 @@ fn detach_environment_in(
     let retirement_id = retirement.id.clone();
     db.put(RETIREMENTS, &serde_json::to_value(retirement)?)?;
 
-    // Unclaimed destinations of an interrupted earlier move are not part of any environment.
-    for reservation in [
-        placement
-            .move_request
-            .as_ref()
-            .map(|movement| movement.reservation.clone()),
-        placement.move_reservation.clone(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        crate::nodes::placement::release_in(db, &reservation)?;
-    }
-
     let chat = db.conversation_for_run(run_id)?;
     let interrupted = RunStatus::of(&run).is_some_and(RunStatus::is_active);
     let waiting = chat.as_ref().is_some_and(|chat| chat.wakeup.is_some());
@@ -1247,9 +1233,6 @@ fn detach_environment_in(
             preferred_node_id: (!keep_pins && !stopped_live_worker).then_some(None),
             pinned_node_id: (!keep_pins && !stopped_live_worker).then_some(None),
             node_state: Some(None),
-            movement_error: Some(None),
-            move_request: Some(None),
-            move_reservation: Some(None),
             ..Default::default()
         })),
         ..Default::default()

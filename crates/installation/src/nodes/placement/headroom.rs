@@ -401,7 +401,9 @@ mod tests {
                 if wire["reclaimable"][&victim]["bytes"].is_null() {
                     wire["reclaimable"].as_object_mut().unwrap().remove(&victim);
                 }
-                disk_capacity::save_observation(db, node, &mut serde_json::from_value(wire)?)
+                let mut sample: disk_capacity::Observation = serde_json::from_value(wire)?;
+                let stamp = sample.stamp.take().expect("fixture samples are stamped");
+                disk_capacity::save_observation(db, node, &mut sample, &stamp)
             };
             let attempts = db.attempts()?;
             let excluded = HashSet::new();

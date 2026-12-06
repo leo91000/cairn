@@ -20,34 +20,7 @@ pub struct RunPlacement {
     pub native_mode: Option<NativeModeRequest>,
     pub native_mode_interruption: Option<String>,
     pub execution_backend: Option<String>,
-    pub move_request: Option<MoveRequest>,
-    pub move_reservation: Option<String>,
-    pub movement_error: Option<String>,
     pub suspended_by_exclusive: Option<ExclusiveReservation>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MoveRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_read_ready: Option<bool>,
-    pub reservation: String,
-    pub node_id: String,
-    pub resources: NodeResources,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requested_at: Option<i64>,
-    #[serde(default)]
-    pub automatic: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub idle: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub idle_status: Option<cairn_contracts::RunStatus>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub required_tags: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backup_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -62,9 +35,6 @@ pub struct PlacementChanges {
     pub native_mode: Option<Option<NativeModeRequest>>,
     pub native_mode_interruption: Option<Option<String>>,
     pub execution_backend: Option<Option<String>>,
-    pub move_request: Option<Option<MoveRequest>>,
-    pub move_reservation: Option<Option<String>>,
-    pub movement_error: Option<Option<String>>,
     pub suspended_by_exclusive: Option<Option<ExclusiveReservation>>,
 }
 
@@ -81,9 +51,6 @@ impl RunPlacement {
             native_mode: Some(self.native_mode),
             native_mode_interruption: Some(self.native_mode_interruption),
             execution_backend: Some(self.execution_backend),
-            move_request: Some(self.move_request),
-            move_reservation: Some(self.move_reservation),
-            movement_error: Some(self.movement_error),
             suspended_by_exclusive: Some(self.suspended_by_exclusive),
         }
     }
@@ -121,15 +88,6 @@ impl PlacementChanges {
         if let Some(next) = self.execution_backend {
             value.execution_backend = next;
         }
-        if let Some(next) = self.move_request {
-            value.move_request = next;
-        }
-        if let Some(next) = self.move_reservation {
-            value.move_reservation = next;
-        }
-        if let Some(next) = self.movement_error {
-            value.movement_error = next;
-        }
         if let Some(next) = self.suspended_by_exclusive {
             value.suspended_by_exclusive = next;
         }
@@ -147,13 +105,10 @@ pub const FIELDS: &[&str] = &[
     "nativeMode",
     "nativeModeInterruption",
     "executionBackend",
-    "moveRequest",
-    "moveReservation",
-    "movementError",
     "suspendedByExclusive",
 ];
 
-pub(crate) const COLUMNS: &str = "placement_node_id,placement_node_state,placement_pinned_node_id,placement_preferred_node_id,placement_target_node_id,placement_required_tags,placement_resources,placement_native_mode,placement_native_mode_interruption,placement_execution_backend,placement_move_request,placement_move_reservation,placement_movement_error,placement_suspended_by_exclusive";
+pub(crate) const COLUMNS: &str = "placement_node_id,placement_node_state,placement_pinned_node_id,placement_preferred_node_id,placement_target_node_id,placement_required_tags,placement_resources,placement_native_mode,placement_native_mode_interruption,placement_execution_backend,placement_suspended_by_exclusive";
 
 fn json<T: serde::de::DeserializeOwned>(
     row: &rusqlite::Row<'_>,
@@ -185,10 +140,7 @@ pub(crate) fn row(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<Run
         native_mode: json(row, start + 7)?,
         native_mode_interruption: row.get(start + 8)?,
         execution_backend: row.get(start + 9)?,
-        move_request: json(row, start + 10)?,
-        move_reservation: row.get(start + 11)?,
-        movement_error: row.get(start + 12)?,
-        suspended_by_exclusive: json(row, start + 13)?,
+        suspended_by_exclusive: json(row, start + 10)?,
     })
 }
 
@@ -232,7 +184,7 @@ impl Db<'_> {
         if let Some(resources) = &value.resources {
             resources.validate_allocation().map_err(Error::bad)?;
         }
-        self.0.prepare_cached("UPDATE runs SET placement_node_id=?,placement_node_state=?,placement_pinned_node_id=?,placement_preferred_node_id=?,placement_target_node_id=?,placement_required_tags=?,placement_resources=?,placement_native_mode=?,placement_native_mode_interruption=?,placement_execution_backend=?,placement_move_request=?,placement_move_reservation=?,placement_movement_error=?,placement_suspended_by_exclusive=? WHERE id=?")?.execute(params![value.node_id,value.node_state,value.pinned_node_id,value.preferred_node_id,value.target_node_id,value.required_tags.as_ref().map(serde_json::to_string).transpose()?,value.resources.as_ref().map(serde_json::to_string).transpose()?,value.native_mode.as_ref().map(serde_json::to_string).transpose()?,value.native_mode_interruption,value.execution_backend,value.move_request.as_ref().map(serde_json::to_string).transpose()?,value.move_reservation,value.movement_error,value.suspended_by_exclusive.as_ref().map(serde_json::to_string).transpose()?,id])?;
+        self.0.prepare_cached("UPDATE runs SET placement_node_id=?,placement_node_state=?,placement_pinned_node_id=?,placement_preferred_node_id=?,placement_target_node_id=?,placement_required_tags=?,placement_resources=?,placement_native_mode=?,placement_native_mode_interruption=?,placement_execution_backend=?,placement_suspended_by_exclusive=? WHERE id=?")?.execute(params![value.node_id,value.node_state,value.pinned_node_id,value.preferred_node_id,value.target_node_id,value.required_tags.as_ref().map(serde_json::to_string).transpose()?,value.resources.as_ref().map(serde_json::to_string).transpose()?,value.native_mode.as_ref().map(serde_json::to_string).transpose()?,value.native_mode_interruption,value.execution_backend,value.suspended_by_exclusive.as_ref().map(serde_json::to_string).transpose()?,id])?;
         Ok(())
     }
 }

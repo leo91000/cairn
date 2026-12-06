@@ -1890,13 +1890,6 @@
       "default": false,
       "type": "boolean"
     },
-    "movementError": {
-      "default": null,
-      "type": [
-        "string",
-        "null"
-      ]
-    },
     "nativeCleanupPending": {
       "description": "A completed chat can still be stopped while its native attempt closes.",
       "type": [
@@ -2191,8 +2184,7 @@
     "nodeState",
     "pinnedNodeId",
     "preferredNodeId",
-    "restoredAt",
-    "movementError"
+    "restoredAt"
   ],
   "title": "Run",
   "type": "object"

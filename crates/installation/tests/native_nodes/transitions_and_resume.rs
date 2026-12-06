@@ -141,7 +141,6 @@ async fn native_mode_transition_and_unavailability_keep_the_environment_on_its_s
             .await
             .unwrap();
         assert!(!moves::node_ready(&f.service, &run).await.unwrap());
-        assert!(f.service.store.run(&run_id).await.unwrap()["moveRequest"].is_null());
         assert!(f.service.store.attempts_fixture().await.unwrap().is_empty());
         assert_eq!(
             f.service
@@ -168,7 +167,6 @@ async fn native_mode_transition_and_unavailability_keep_the_environment_on_its_s
     f.service.store.put_node_fixture(node).await.unwrap();
     assert!(!moves::node_ready(&f.service, &run).await.unwrap());
     let waiting = f.service.store.run(&run_id).await.unwrap();
-    assert!(waiting["moveRequest"].is_null());
     assert_eq!(waiting["nodeState"], "waiting-for-node");
     assert!(f.service.store.attempts_fixture().await.unwrap().is_empty());
     assert_eq!(
@@ -671,7 +669,6 @@ async fn installation_can_direct_its_own_native_run_without_widening_authority_o
         cairn_contracts::NodeMoveOperationState::Failed
     );
     assert_eq!(denied.error_status, Some(403), "{denied:?}");
-    assert!(f.service.store.run(text(&run, "id")).await.unwrap()["moveRequest"].is_null());
     let moved = delegated_call(
         &f,
         &configuration,
@@ -698,7 +695,6 @@ async fn installation_can_direct_its_own_native_run_without_widening_authority_o
     let current = f.service.store.run(text(&run, "id")).await.unwrap();
     assert!(current["nativeParentRunId"].is_null());
     assert_eq!(current["nativeAuthorityNodes"], json!([f.node["id"]]));
-    assert!(current["moveRequest"].is_null());
     assert_eq!(current["targetNodeId"], f.node["id"]);
     assert_eq!(current["status"], "queued");
     let node = f.node.clone();

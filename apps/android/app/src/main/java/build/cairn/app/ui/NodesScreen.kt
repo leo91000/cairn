@@ -239,9 +239,7 @@ fun NodesScreen(
                                 Text(
                                     "${formatBytes(disk.localBytes)} stockés localement · ${formatBytes(disk.unusedGrantedBytes)} accordés mais inutilisés"
                                 )
-                                Text(
-                                    "${formatBytes(disk.hostFreeBytes)} libres sur l’hôte · ${formatBytes(disk.hostReserveBytes)} réservés à l’hôte · ${formatBytes(disk.poolReserveBytes)} de réserve du pool"
-                                )
+                                Text("${formatBytes(disk.hostFreeBytes)} libres sur l’hôte")
                                 Text(
                                     "Ces mesures se recoupent. Les disques restent sur cette node ; expiration et suppression libèrent de l’espace. Les conversations en attente passent avant un nouvel agrandissement.",
                                     style = MaterialTheme.typography.bodySmall,

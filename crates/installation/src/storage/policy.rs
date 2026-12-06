@@ -150,18 +150,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_disks_pause_only_when_the_free_space_reserve_is_exhausted() {
+    fn the_free_space_reserve_scales_with_the_disk() {
         let policy = Policy::default();
         let total = 1024_u64.pow(4);
         assert_eq!(policy.reserve(total), total / 100 * 5);
-        assert_eq!(policy.pause_reason(total, total, None, i64::MAX), None);
-        assert_eq!(policy.pause_reason(total, total, Some(1000), 300999), None);
-        assert_eq!(policy.pause_reason(total, total, Some(1000), 301000), None);
         assert_eq!(
-            policy.pause_reason(total, 0, Some(1000), 301000),
-            Some("disk-space")
+            policy.reserve(1024_u64.pow(3)),
+            policy.reserve_mi_b * 1024 * 1024
         );
-        assert_eq!(policy.pause_reason(total, total, None, 301000), None);
     }
 }
 

@@ -5,6 +5,4 @@ export interface NodeDiskAccounting {
   localBytes: number
   unusedGrantedBytes: number
   hostFreeBytes: number
-  hostReserveBytes: number
-  poolReserveBytes: number
 }

@@ -3612,6 +3612,5 @@ async fn private_move_inherits_tags_for_omitted_or_null_and_clears_for_an_empty_
         let changed = owner.run(&run_id).await;
         assert_eq!(changed["requiredTags"], expected);
         assert_eq!(changed["environmentExpirationCause"], "node-change");
-        assert!(changed["moveRequest"].is_null());
     }
 }

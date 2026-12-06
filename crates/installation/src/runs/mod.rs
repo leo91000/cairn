@@ -55,9 +55,6 @@ macro_rules! wire_fields {
   '$.nativeMode',json(placement_native_mode),
   '$.nativeModeInterruption',placement_native_mode_interruption,
   '$.executionBackend',placement_execution_backend,
-  '$.moveRequest',json(placement_move_request),
-  '$.moveReservation',placement_move_reservation,
-  '$.movementError',placement_movement_error,
   '$.suspendedByExclusive',json(placement_suspended_by_exclusive),
   '$.id',id,
   '$.taskId',task_id,
@@ -157,16 +154,12 @@ pub(crate) const SCHEMA: &str = concat!(
   placement_native_mode TEXT CHECK(placement_native_mode IS NULL OR json_valid(placement_native_mode)),
   placement_native_mode_interruption TEXT,
   placement_execution_backend TEXT CHECK(placement_execution_backend IN ('native','firecracker')),
-  placement_move_request TEXT CHECK(placement_move_request IS NULL OR json_valid(placement_move_request)),
-  placement_move_reservation TEXT REFERENCES attempts(id) DEFERRABLE INITIALLY DEFERRED,
-  placement_movement_error TEXT,
   placement_suspended_by_exclusive TEXT CHECK(placement_suspended_by_exclusive IS NULL OR json_valid(placement_suspended_by_exclusive)),
   dedupe TEXT UNIQUE,
   CHECK((retry_attempt IS NULL AND retry_limit IS NULL AND retry_cause IS NULL AND retry_next_at IS NULL AND retry_started_at IS NULL AND retry_deadline_at IS NULL) OR (retry_attempt IS NOT NULL AND retry_limit IS NOT NULL AND retry_cause IS NOT NULL)),
   CHECK(retry_deadline_at IS NULL OR retry_started_at IS NULL OR retry_deadline_at>=retry_started_at)
 );
 CREATE INDEX runs_placement_node ON runs(placement_node_id);
-CREATE INDEX runs_placement_move_reservation ON runs(placement_move_reservation) WHERE placement_move_reservation IS NOT NULL;
 CREATE INDEX runs_status ON runs(status,created_at);
 CREATE INDEX runs_agent ON runs(json_extract(snapshot,'$.agent.id'));
 CREATE INDEX runs_task ON runs(task_id,created_at DESC);

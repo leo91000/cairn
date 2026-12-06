@@ -16,7 +16,6 @@ interface Migration {
   pending: boolean
   environmentExpired?: boolean
   reason?: string | null
-  error?: string | null
 }
 
 const props = defineProps<{ runId: string }>()
@@ -142,8 +141,8 @@ async function migrate() {
         Authorize a destination node on the agent's page before migrating.
       </p>
     </template>
-    <p v-if="error || state?.error" role="alert" class="text-coral">
-      {{ error || state?.error }}
+    <p v-if="error" role="alert" class="text-coral">
+      {{ error }}
     </p>
     <Modal v-if="confirm" title="Migrate this conversation?" @close="confirm = false">
       <div class="p-6 grid gap-4">

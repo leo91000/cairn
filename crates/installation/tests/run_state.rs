@@ -69,7 +69,7 @@ async fn unchanged_boundary_patches_preserve_null_presence_without_notifications
             db.admit_run(
                 &state("run", "mission"),
                 None,
-                &json!({ "storage": { "mode": "on-demand", "dirtyBytes": 0 } }),
+                &json!({ "storage": { "mode": "on-demand", "localBytes": 0 } }),
                 None,
             )?;
             Ok(())
@@ -80,10 +80,10 @@ async fn unchanged_boundary_patches_preserve_null_presence_without_notifications
     let revision = store.revision();
     for patch in [
         json!({}),
-        json!({ "storage": { "mode": "on-demand", "dirtyBytes": 0 } }),
+        json!({ "storage": { "mode": "on-demand", "localBytes": 0 } }),
     ] {
         let result = store.update_run_boundary("run", patch).await.unwrap();
-        assert_eq!(result["storage"]["dirtyBytes"], 0);
+        assert_eq!(result["storage"]["localBytes"], 0);
         assert_eq!(store.revision(), revision);
         assert!(!changes.has_changed().unwrap());
     }
@@ -106,11 +106,11 @@ async fn unchanged_boundary_patches_preserve_null_presence_without_notifications
 
     // Boundary patches replace whole root fields, including nested objects.
     let replaced = store
-        .update_run_boundary("run", json!({ "storage": { "dirtyBytes": 0 } }))
+        .update_run_boundary("run", json!({ "storage": { "localBytes": 0 } }))
         .await
         .unwrap();
     assert!(replaced["storage"].get("mode").is_none());
-    assert_eq!(replaced["storage"]["dirtyBytes"], 0);
+    assert_eq!(replaced["storage"]["localBytes"], 0);
     assert!(changes.has_changed().unwrap());
 }
 
@@ -130,14 +130,14 @@ async fn domain_changes_still_commit_when_lifecycle_fields_are_unchanged() {
         .change_run(
             "run",
             RunChanges {
-                boundary: Some(json!({ "storage": { "mode": "on-demand", "dirtyBytes": 0 } })),
+                boundary: Some(json!({ "storage": { "mode": "on-demand", "localBytes": 0 } })),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
     assert_eq!(lifecycle, state("run", "mission"));
-    assert_eq!(store.run("run").await.unwrap()["storage"]["dirtyBytes"], 0);
+    assert_eq!(store.run("run").await.unwrap()["storage"]["localBytes"], 0);
     assert!(changes.has_changed().unwrap());
 
     changes.borrow_and_update();

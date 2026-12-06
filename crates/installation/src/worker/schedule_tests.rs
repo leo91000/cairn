@@ -2267,7 +2267,7 @@ async fn capacity_wait_before_reservation_does_not_recover_a_local_runner() {
 }
 
 #[tokio::test]
-async fn recovery_fences_completed_failed_turn_before_pending_move() {
+async fn recovery_fences_completed_failed_turn() {
     use axum::{Router, routing::any};
     let app = Router::new().fallback(any(|| async { axum::http::StatusCode::NO_CONTENT }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2275,13 +2275,7 @@ async fn recovery_fences_completed_failed_turn_before_pending_move() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let (_root, service, _chat, run, _workspace) =
         fixture_with_runner(format!("http://{address}")).await;
-    for (terminal_code, idle, cancelled) in [
-        (70, false, false),
-        (70, true, false),
-        (0, false, false),
-        (70, true, true),
-        (0, true, true),
-    ] {
+    for (terminal_code, cancelled) in [(70, false), (0, false), (70, true), (0, true)] {
         let saved = RunCheckpoint::from_value(json!({
             "prepared": { "backend": "native", "isolated": true },
             "runnerId": "old-attempt", "completed": true, "terminalCode": terminal_code,
@@ -2296,17 +2290,6 @@ async fn recovery_fences_completed_failed_turn_before_pending_move() {
                 crate::runs::RunChanges {
                     status: Some(RunStatus::Queued),
                     cancel_requested_at: Some(cancelled.then(now)),
-                    placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
-                        move_request: Some(Some(
-                            serde_json::from_value(json!({
-                                "nodeId": "destination", "reservation": "pending-destination",
-                                "idle": idle, "automatic": false,
-                                "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
-                            }))
-                            .unwrap(),
-                        )),
-                        ..Default::default()
-                    })),
                     ..Default::default()
                 },
             )
@@ -2681,7 +2664,6 @@ async fn provider_retry_authorization_is_bound_to_attempt_and_confirmed_cause() 
                         cancel_requested_at: Some(cancelled.then(now)),
                         placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
                             native_mode_interruption: Some(None),
-                            move_request: Some(None),
                             ..Default::default()
                         })),
                         ..Default::default()
@@ -2728,57 +2710,6 @@ async fn provider_retry_authorization_is_bound_to_attempt_and_confirmed_cause() 
 }
 
 #[tokio::test]
-async fn legacy_move_metadata_cannot_bypass_the_controller_recovery_ceiling() {
-    let (_root, service, _chat, run, _workspace) = fixture().await;
-    for (movement, same_attempt) in [(true, true), (false, true), (true, false)] {
-        let id = run.clone();
-        service
-            .store
-            .transaction(move |db| {
-                db.change_run(
-                    &id,
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Queued),
-                        cancel_requested_at: Some(None),
-                        placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
-                            move_request: Some(movement.then(|| {
-                                serde_json::from_value(json!({
-                                    "nodeId": "destination",
-                                    "reservation": "pending-destination",
-                                    "resources": {
-                                        "cpu": 1,
-                                        "memoryMiB": 128,
-                                        "diskMiB": 128
-                                    },
-                                }))
-                                .unwrap()
-                            })),
-                            ..Default::default()
-                        })),
-                        ..Default::default()
-                    },
-                )?;
-                let saved = RunCheckpoint::from_value(json!({
-                    "prepared": { "backend": "firecracker", "isolated": true },
-                    "runnerId": if same_attempt { "attempt" } else { "replacement" },
-                    "completed": false, "terminalCode": 75, "remainingMs": null,
-                    "controllerRecoveries": 4, "controllerRecoveryReservation": "attempt",
-                }))?;
-                saved.store_in(db, &id)?;
-                // Node changes expire their environment. A legacy move flag
-                // cannot fund another retry of an exhausted old controller.
-                assert!(!finish_recovery(db, &id, Some(&saved))?);
-                let durable = RunCheckpoint::load_in(db, &id)?.unwrap();
-                assert_eq!(durable.controller_recoveries(), 4);
-                Ok(())
-            })
-            .await
-            .unwrap();
-    }
-    service.shutdown.cancel();
-}
-
-#[tokio::test]
 async fn transferred_move_authorization_is_attempt_scoped_and_consumed() {
     let (_root, service, _chat, run, _workspace) = fixture().await;
     for (replace, consume, cancelled, expired) in [
@@ -2797,10 +2728,6 @@ async fn transferred_move_authorization_is_attempt_scoped_and_consumed() {
                     crate::runs::RunChanges {
                         status: Some(RunStatus::Queued),
                         cancel_requested_at: Some(cancelled.then(now)),
-                        placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
-                            move_request: Some(None),
-                            ..Default::default()
-                        })),
                         ..Default::default()
                     },
                 )?;

@@ -11,17 +11,7 @@
       "minimum": 0,
       "type": "integer"
     },
-    "hostReserveBytes": {
-      "format": "uint64",
-      "minimum": 0,
-      "type": "integer"
-    },
     "localBytes": {
-      "format": "uint64",
-      "minimum": 0,
-      "type": "integer"
-    },
-    "poolReserveBytes": {
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
@@ -36,9 +26,7 @@
     "capturedAt",
     "localBytes",
     "unusedGrantedBytes",
-    "hostFreeBytes",
-    "hostReserveBytes",
-    "poolReserveBytes"
+    "hostFreeBytes"
   ],
   "title": "NodeDiskAccounting",
   "type": "object"

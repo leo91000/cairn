@@ -25,7 +25,6 @@ private data class BackendMigrationState(
     val pending: Boolean = false,
     val environmentExpired: Boolean = false,
     val reason: String? = null,
-    val error: String? = null,
 )
 
 @Composable
@@ -117,7 +116,7 @@ fun BackendMigration(vm: CairnViewModel, runId: String, onCompleted: () -> Unit 
             OutlinedButton(onClick = { completed = false }) {
                 Text("Changer encore l’environnement")
             }
-        (error ?: value.error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
     }
     if (confirm)
         Confirm(

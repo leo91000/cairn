@@ -1167,8 +1167,6 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Suspendue (exclusivité)").assertExists()
-            compose.runOnIdle { run.value = run.value.copy(movementError = "Transfert impossible") }
-            compose.onNodeWithText("Déplacement en échec").assertExists()
             compose.onNodeWithText("Node : Runner du master").performClick()
             compose.onNodeWithText("Compilation Android").assertExists()
             compose.onNodeWithText("Réservation jusqu’au", substring = true).assertExists()
@@ -1177,7 +1175,6 @@ abstract class NodePlacementCases {
                     "La reprise est automatique après la libération, dès que la node est disponible."
                 )
                 .assertExists()
-            compose.onNodeWithText("Transfert impossible").assertExists()
             capture("exclusive-suspended-run")
             compose.onNodeWithContentDescription("Fermer Node d’exécution").performClick()
             compose.runOnIdle { run.value = run.value.copy(status = "failed") }

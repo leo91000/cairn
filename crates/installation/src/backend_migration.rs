@@ -367,7 +367,6 @@ pub(crate) async fn preview_live(
                 "nodes": nodes,
                 "reason": reason,
                 "pending": crate::environment_expiration::pending(db, text(&run, "id"))?,
-                "error": run["movementError"],
             }))
         })
         .await

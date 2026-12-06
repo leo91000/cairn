@@ -261,9 +261,6 @@ pub struct Run {
     #[ts(type = "number | null")]
     #[ts(optional = nullable)]
     pub restored_at: Option<i64>,
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub movement_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

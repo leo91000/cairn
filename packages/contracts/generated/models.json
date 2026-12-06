@@ -8646,17 +8646,7 @@
           "minimum": 0,
           "type": "integer"
         },
-        "hostReserveBytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
         "localBytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "poolReserveBytes": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -8671,9 +8661,7 @@
         "capturedAt",
         "localBytes",
         "unusedGrantedBytes",
-        "hostFreeBytes",
-        "hostReserveBytes",
-        "poolReserveBytes"
+        "hostFreeBytes"
       ],
       "type": "object"
     },
@@ -13925,13 +13913,6 @@
         "isolated": {
           "default": false,
           "type": "boolean"
-        },
-        "movementError": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
         },
         "nativeCleanupPending": {
           "description": "A completed chat can still be stopped while its native attempt closes.",

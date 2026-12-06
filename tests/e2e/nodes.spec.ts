@@ -110,8 +110,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     localBytes: 80 * 1024 ** 3,
     unusedGrantedBytes: 12 * 1024 ** 3,
     hostFreeBytes: 90 * 1024 ** 3,
-    hostReserveBytes: 20 * 1024 ** 3,
-    poolReserveBytes: 5 * 1024 ** 3,
   }
   node.exclusiveReservation = {
     id: 'reservation',

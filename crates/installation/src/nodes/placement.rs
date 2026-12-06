@@ -3017,7 +3017,8 @@ mod tests {
                                sample: &mut super::super::disk_capacity::Observation| {
                     sample.observed_free_bytes.get_or_insert(sample.free_bytes);
                     sample.independent_storage_generation.get_or_insert_with(String::new);
-                    super::super::disk_capacity::save_observation(db, node, sample)
+                    let stamp = sample.stamp.take().expect("fixture samples are stamped");
+                    super::super::disk_capacity::save_observation(db, node, sample, &stamp)
                 };
                 let stamp = now();
                 let node = |id: &str, free: u64, retained: Value| {
@@ -3310,7 +3311,8 @@ mod tests {
                 let mut coherent = split_sample.clone();
                 // An independent writer overlapped the observation. Its writes
                 // are missing from the reported headroom on the separate staging volume.
-                super::super::disk_capacity::save_observation(db, &mut reporting, &mut split_sample)?;
+                let split_stamp = split_sample.stamp.take().unwrap();
+                super::super::disk_capacity::save_observation(db, &mut reporting, &mut split_sample, &split_stamp)?;
                 assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
                 assert!(snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?.is_none());
                 assert!(snapshot.pressure(db, &measured_request, true, None, &HashSet::new())?.is_none());
@@ -4336,15 +4338,6 @@ mod tests {
                 publish(&mut staging_copy, &mut sample)?;
                 snapshot.nodes[0] = staging_copy;
                 assert_eq!(snapshot.select(db, &small, true)?.node["id"], fallback);
-                // An unstamped report during controller renegotiation still
-                // cannot admit work that depends on the unacknowledged deletion.
-                let mut unstamped = snapshot.nodes[0].clone();
-                let mut sample = super::super::disk_capacity::observation(&unstamped).unwrap();
-                sample.free_bytes = 40 * 1024 * MIB;
-                sample.used_bytes = 60 * 1024 * MIB;
-                publish(&mut unstamped, &mut sample)?;
-                snapshot.nodes[0] = unstamped;
-                assert_eq!(snapshot.select(db, &request, true)?.node["id"], fallback);
 
                 // Permanently revoking the node abandons its claim without
                 // acknowledging erasure or blocking another node's reclamation.

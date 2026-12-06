@@ -234,4 +234,88 @@ CREATE INDEX conversations_live_agent ON conversations(live_agent_id) WHERE live
 CREATE INDEX conversations_live_project ON conversations(live_project_id) WHERE live_project_id IS NOT NULL;
 CREATE INDEX conversations_updated ON conversations(persisted_at DESC,id);
 
+-- Node changes expire the environment instead of moving it; drop the old
+-- move bookkeeping. The run projection reads these columns, so rebuild it.
+DROP VIEW run_views;
+DROP INDEX runs_placement_move_reservation;
+ALTER TABLE runs DROP COLUMN placement_move_request;
+ALTER TABLE runs DROP COLUMN placement_move_reservation;
+ALTER TABLE runs DROP COLUMN placement_movement_error;
+CREATE VIEW run_views AS SELECT runs.*,
+  json_set(boundary,'$.snapshot',json(snapshot),'$.summary',summary,
+
+  '$.nodeId',placement_node_id,
+  '$.nodeState',placement_node_state,
+  '$.pinnedNodeId',placement_pinned_node_id,
+  '$.preferredNodeId',placement_preferred_node_id,
+  '$.targetNodeId',placement_target_node_id,
+  '$.requiredTags',json(placement_required_tags),
+  '$.resources',json(placement_resources),
+  '$.nativeMode',json(placement_native_mode),
+  '$.nativeModeInterruption',placement_native_mode_interruption,
+  '$.executionBackend',placement_execution_backend,
+  '$.suspendedByExclusive',json(placement_suspended_by_exclusive),
+  '$.id',id,
+  '$.taskId',task_id,
+  '$.projectId',project_id,
+  '$.status',status,
+  '$.trigger',trigger,
+  '$.createdAt',created_at,
+  '$.startedAt',started_at,
+  '$.finishedAt',finished_at,
+  '$.error',error,
+  '$.sessionId',session_id,
+  '$.workspace',workspace,
+  '$.workspaceCleanedAt',workspace_cleaned_at,
+  '$.recoveryPending',json(CASE WHEN recovery_pending THEN 'true' ELSE 'false' END),
+  '$.resumeAvailable',json(CASE WHEN resume_available THEN 'true' ELSE 'false' END),
+  '$.resumeCount',resume_count,
+  '$.cancelRequestedAt',cancel_requested_at,
+  '$.accountId',account_id,
+  '$.accountName',account_name,
+  '$.accountWaitReason',account_wait_reason,
+  '$.accountRequired',account_required,
+  '$.capacityWaitUntil',capacity_wait_until,
+  '$.requestedBy',json(requested_by),
+  '$.retry',json(CASE WHEN retry_attempt IS NULL THEN NULL ELSE json_object('attempt',retry_attempt,'limit',retry_limit,'nextAttemptAt',retry_next_at,'startedAt',retry_started_at,'deadlineAt',retry_deadline_at,'cause',json(retry_cause)) END)
+) AS data,
+  json_set(boundary,
+
+  '$.nodeId',placement_node_id,
+  '$.nodeState',placement_node_state,
+  '$.pinnedNodeId',placement_pinned_node_id,
+  '$.preferredNodeId',placement_preferred_node_id,
+  '$.targetNodeId',placement_target_node_id,
+  '$.requiredTags',json(placement_required_tags),
+  '$.resources',json(placement_resources),
+  '$.nativeMode',json(placement_native_mode),
+  '$.nativeModeInterruption',placement_native_mode_interruption,
+  '$.executionBackend',placement_execution_backend,
+  '$.suspendedByExclusive',json(placement_suspended_by_exclusive),
+  '$.id',id,
+  '$.taskId',task_id,
+  '$.projectId',project_id,
+  '$.status',status,
+  '$.trigger',trigger,
+  '$.createdAt',created_at,
+  '$.startedAt',started_at,
+  '$.finishedAt',finished_at,
+  '$.error',error,
+  '$.sessionId',session_id,
+  '$.workspace',workspace,
+  '$.workspaceCleanedAt',workspace_cleaned_at,
+  '$.recoveryPending',json(CASE WHEN recovery_pending THEN 'true' ELSE 'false' END),
+  '$.resumeAvailable',json(CASE WHEN resume_available THEN 'true' ELSE 'false' END),
+  '$.resumeCount',resume_count,
+  '$.cancelRequestedAt',cancel_requested_at,
+  '$.accountId',account_id,
+  '$.accountName',account_name,
+  '$.accountWaitReason',account_wait_reason,
+  '$.accountRequired',account_required,
+  '$.capacityWaitUntil',capacity_wait_until,
+  '$.requestedBy',json(requested_by),
+  '$.retry',json(CASE WHEN retry_attempt IS NULL THEN NULL ELSE json_object('attempt',retry_attempt,'limit',retry_limit,'nextAttemptAt',retry_next_at,'startedAt',retry_started_at,'deadlineAt',retry_deadline_at,'cause',json(retry_cause)) END)
+,'$.taskName',task_name,'$.agentName',agent_name,'$.provider',provider) AS summary_data
+FROM runs;
+
 PRAGMA user_version=40;

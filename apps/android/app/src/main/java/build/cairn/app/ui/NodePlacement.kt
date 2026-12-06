@@ -83,7 +83,6 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
         (run.nodeId != null && run.nodeId != LOCAL_NODE_ID) ||
             placement.nodes.any { !it.local } ||
             run.nodeState != null ||
-            run.movementError != null ||
             run.restoredAt != null ||
             run.capacityWaitUntil != null ||
             run.storage?.mode == "on-demand" ||
@@ -109,11 +108,10 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
             }
         }
     }
-    val failed = run.movementError != null || run.storage?.waitingFor == "integrity"
+    val failed = run.storage?.waitingFor == "integrity"
     val pending = run.storage?.waitingFor != null
     val sync =
         when {
-            run.movementError != null -> "Déplacement en échec"
             run.storage?.waitingFor != null -> storageState(run.storage.waitingFor)
             exclusive != null -> "Suspendue pour une réservation exclusive"
             run.nodeState != null -> nodeStates[run.nodeState] ?: run.nodeState
@@ -201,7 +199,6 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                run.movementError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 run.restoredAt?.let {
                     Text(
                         "Reprise depuis un point du ${date(it)} ; le chat plus récent reste visible."

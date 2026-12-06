@@ -427,7 +427,6 @@ impl Execution<'_> {
             node_id: Some(serde_json::from_value(placement["nodeId"].clone())?),
             resources: Some(serde_json::from_value(placement["resources"].clone())?),
             node_state: Some(None),
-            movement_error: Some(None),
             ..Default::default()
         };
         s.store

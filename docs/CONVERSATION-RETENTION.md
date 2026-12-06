@@ -146,8 +146,8 @@ with revocable installation grants rechecked at the database boundary.
 
 Working disks have no remote copy. Expiration and conversation deletion remove no
 S3 object, including objects whose deletion was queued before the local-disk
-upgrade. Only local consolidation, environment expiration and explicit deletion
-release environment backing. See [local disk operations](CONVERSATION-STORAGE-OPERATIONS.md).
+upgrade. Only environment expiration and explicit deletion release environment
+backing. See [local disk operations](CONVERSATION-STORAGE-OPERATIONS.md).
 
 Expiration metadata uses the existing `records` store: `environment-expirations`
 holds the detached environment while its interrupted worker finishes stopping;

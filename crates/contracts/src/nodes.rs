@@ -173,19 +173,6 @@ impl NodeStoragePolicy {
     pub fn reserve(&self, total: u64) -> u64 {
         (self.reserve_mi_b * 1024 * 1024).max(total / 100 * self.reserve_percent)
     }
-
-    pub fn pause_reason(
-        &self,
-        total: u64,
-        free: u64,
-        _dirty_since: Option<i64>,
-        _now: i64,
-    ) -> Option<&'static str> {
-        if free <= self.reserve(total) {
-            return Some("disk-space");
-        }
-        None
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
@@ -421,10 +408,6 @@ pub struct NodeDiskAccounting {
     pub unused_granted_bytes: u64,
     #[ts(type = "number")]
     pub host_free_bytes: u64,
-    #[ts(type = "number")]
-    pub host_reserve_bytes: u64,
-    #[ts(type = "number")]
-    pub pool_reserve_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
