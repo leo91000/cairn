@@ -1022,10 +1022,11 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                 let error = "The rule reached its hourly limit of triggerings.";
                 return Ok((refuse(db, &triggering, error)?, None));
             }
-            // A start its conversation already received sends nothing, so it does not
-            // use the conversation cap.
+            // A start its conversation already received, or one holding a conversation
+            // that waits for a person, sends nothing: it does not use the conversation cap.
             let duplicate = conversations::duplicate(db, &row, &effect, &input)?;
-            let meters = meters && duplicate.is_none();
+            let meters =
+                meters && duplicate.is_none() && !conversations::holds(db, &row, &effect, &input)?;
             if meters && !conversations::count_conversation(db, &row, &version)? {
                 let error = "The rule reached its hourly limit of conversations.";
                 return Ok((refuse(db, &triggering, error)?, None));
@@ -1046,8 +1047,7 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
             match outcome {
                 Ok(result) => {
                     db.0.execute_batch("RELEASE rule_action")?;
-                    // A held conversation received nothing either.
-                    if meters && result["held"] != true {
+                    if meters {
                         conversations::record_conversation(db, &acting, position)?;
                     }
                     let completed = StepRecord {

@@ -829,6 +829,33 @@ fn record_delivery(db: &Db<'_>, chat: &str, deduplication: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a start that steers would hold its bound conversation, which waits for a
+/// person: nothing is sent, so the conversation cap is not used. Without access to that
+/// conversation's agent, the action proceeds and fails as usual.
+pub(super) fn holds(db: &Db<'_>, row: &RuleRow, action: &RuleAction, input: &Json) -> Result<bool> {
+    let RuleAction::StartAgent { .. } = action else {
+        return Ok(false);
+    };
+    let Some(key) = input["key"]
+        .as_str()
+        .filter(|_| input["ifBound"] == "steer")
+    else {
+        return Ok(false);
+    };
+    let Some(bound) = bound(db, &row.creator_account_id, key)? else {
+        return Ok(false);
+    };
+    let creator = Creator {
+        account: row.creator_account_id.clone(),
+        owner: row.creator_owner,
+    };
+    if !creator.uses_agent(db, &bound.agent)? {
+        return Ok(false);
+    }
+    let chat = crate::chats::conversation(db, &bound.chat)?;
+    Ok(waiting_for_person(db, &chat)?.is_some())
+}
+
 /// The result of a start whose deduplication key the conversation of its key already
 /// received: nothing is sent and the conversation cap is not used. Without access to
 /// that conversation's agent, the action proceeds and fails as usual.

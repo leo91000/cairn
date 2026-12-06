@@ -1097,7 +1097,12 @@ goes on, and the same pair reaches it with a later event once a person resumes i
 Each new pair of a conflicting pull request counts against the hourly conversation
 cap (30 in the template, at most 100): raise it for repositories where more pull
 requests stay in conflict across pushes. GitHub may keep comparing longer than the
-wait; the pull request is then left alone until its next event. Cairn adds no
+wait; the pull request is then left alone until its next event. Each waiting
+triggering counts against the 20 a rule keeps waiting: when more than 20 pull
+requests are updated within one wait, the next ones fail and are checked again on
+their next event or push to their target branch. Conversation keys belong to the
+person who installs the template, as for every rule: two people who install it each
+have their own conversation per pull request. Cairn adds no
 periodic scan. Clock rules cannot bind keys, and no other entry point runs a plugin
 rule on demand: pull requests already in conflict are found by the next push to their
 target branch or event of their own.

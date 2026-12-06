@@ -3723,3 +3723,35 @@ async fn starting_or_steering_holds_a_conversation_waiting_for_a_person() {
     assert_eq!(result(steps, "start")["reason"], "lastTurnFailed");
     assert!(!texts(&f, &chat).await.contains(&"pair three".to_owned()));
 }
+
+#[tokio::test]
+async fn a_held_conversation_uses_no_conversation_slot() {
+    let f = granted().await;
+    let rule = rule_on(
+        &f,
+        OWNER,
+        plugin(&f),
+        start_or_steer_once(),
+        json!({ "triggeringsPerHour": 60, "conversationsPerHour": 1 }),
+    )
+    .await;
+    emit(&f, "first", message("alice", "pair one")).await;
+    engine::tick(&f.s).await.unwrap();
+    let chat = bound(&f, OWNER, "chat:alice").await.unwrap();
+    f.s.chat_pause(&chat, true).await.unwrap();
+
+    // The hourly slot is used, yet holding sends nothing and keeps the rule running.
+    emit(&f, "paused", message("alice", "pair two")).await;
+    engine::tick(&f.s).await.unwrap();
+    let held = &triggerings(&f, &rule).await[0];
+    assert_eq!(held["status"], "completed", "{held}");
+    let (_, current) = call(
+        &f,
+        OWNER,
+        "GET",
+        &format!("/api/hook-rules/{rule}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(current["blocks"], json!([]), "{current}");
+}

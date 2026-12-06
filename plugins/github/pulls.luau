@@ -101,10 +101,15 @@ end
 local function read(query: string, variables: any, instance: string?): (any, any)
     local response, code = github.request("POST", "/graphql", { query = query, variables = variables }, instance)
     if not response then
-        if code and string.find(code, "invalid", 1, true) then
-            cairn.fail("GitHub returned more than Cairn reads at once.")
+        -- Only a busy or unreachable host is worth reading again; a refusal is final.
+        local reason = code or ""
+        if string.find(reason, "rate_limited", 1, true) or string.find(reason, "unavailable", 1, true) then
+            return nil, { retryAfter = UNAVAILABLE_RETRY, error = "GitHub is unavailable." }
         end
-        return nil, { retryAfter = UNAVAILABLE_RETRY, error = "GitHub is unavailable." }
+        if string.find(reason, "forbidden", 1, true) then
+            cairn.fail("Cairn refused this read: the agent no longer holds this GitHub account or repository.")
+        end
+        cairn.fail(github.problem(nil, code) or "GitHub is unavailable.")
     end
     local wait = limited(response)
     if wait then
