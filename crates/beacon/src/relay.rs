@@ -73,6 +73,7 @@ struct Tunnel {
     signaling: mpsc::Sender<Frame>,
     access: Mutex<Access>,
     access_changed: Notify,
+    webhook_ready: Arc<Notify>,
     signing: ring::signature::Ed25519KeyPair,
     signaling_window: Mutex<SignalBudget>,
     signal_replies: Mutex<HashMap<String, oneshot::Sender<bool>>>,
@@ -115,6 +116,7 @@ pub struct Relay {
     #[cfg(test)]
     identity_monitor: Arc<Mutex<session_stream_tests::IdentityMonitor>>,
     stun_url: Arc<Mutex<Option<String>>>,
+    pub(super) webhook_ingress: super::provider_webhooks::Ingress,
     connections: Arc<Mutex<HashMap<String, Arc<Tunnel>>>>,
     closing: Arc<AtomicBool>,
     mcp_slots: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
@@ -137,6 +139,20 @@ struct StreamAccess {
 }
 
 impl Relay {
+    /// A deployment key kept outside Postgres. Without it, provider ingress is disabled.
+    pub fn with_webhook_key(mut self, key: [u8; 32]) -> Self {
+        self.webhook_ingress = super::provider_webhooks::Ingress::new(key);
+        self
+    }
+
+    pub(super) fn webhook_ready(&self, installation: &str) -> Option<Arc<Notify>> {
+        self.connections
+            .lock()
+            .unwrap()
+            .get(installation)
+            .map(|tunnel| tunnel.webhook_ready.clone())
+    }
+
     pub fn set_stun_url(&self, value: String) -> Result<(), &'static str> {
         if !value.starts_with("stun:") || value.len() > 256 {
             return Err("Invalid beacon STUN URL");
@@ -253,7 +269,7 @@ impl Relay {
     }
 }
 
-fn active_slots(
+pub(super) fn active_slots(
     registry: &Mutex<HashMap<String, Weak<Semaphore>>>,
     key: &str,
     maximum: usize,
@@ -384,6 +400,7 @@ async fn serve_socket(
         signaling,
         access: Mutex::new(Access::default()),
         access_changed: Notify::new(),
+        webhook_ready: Arc::default(),
         signing,
         signaling_window: Mutex::new(SignalBudget::default()),
         signal_replies: Mutex::new(HashMap::new()),
@@ -433,6 +450,14 @@ async fn serve_socket(
     ) {
         let _ = tunnel.stop.send(true);
     }
+
+    let webhook_worker = service.relay.webhook_ingress.key.as_ref().map(|_| {
+        tokio::spawn(drain_webhooks(
+            service.clone(),
+            installation.clone(),
+            tunnel.clone(),
+        ))
+    });
 
     // A database check must not block expiry or cancellation in the socket loop.
     let check_service = service.clone();
@@ -871,6 +896,9 @@ async fn serve_socket(
     }
     let _ = tunnel.stop.send(true);
     revocation.abort();
+    if let Some(worker) = webhook_worker {
+        worker.abort();
+    }
     // An old connection must never remove the replacement's registry entry.
     let mut connections = relay.connections.lock().unwrap();
     if connections
@@ -878,6 +906,54 @@ async fn serve_socket(
         .is_some_and(|current| Arc::ptr_eq(current, &tunnel))
     {
         connections.remove(&installation);
+    }
+}
+
+/// A tunnel drains its own queue. Ingress wakes it immediately, and an idle rescan
+/// recovers a delivery if the database committed without returning a receipt.
+async fn drain_webhooks(service: Service, installation: String, tunnel: Arc<Tunnel>) {
+    use super::provider_webhooks;
+    use cairn_protocol::provider_webhooks::DELIVERY_PATH;
+
+    loop {
+        if *tunnel.stop.borrow() {
+            return;
+        }
+        match provider_webhooks::next(&service, &installation).await {
+            Ok(provider_webhooks::NextDelivery::Empty) => {
+                tokio::select! {
+                    () = tunnel.webhook_ready.notified() => {},
+                    () = tokio::time::sleep(Duration::from_secs(30)) => {},
+                }
+            }
+            Ok(provider_webhooks::NextDelivery::RetryAfter(delay)) => {
+                tokio::select! {
+                    () = tunnel.webhook_ready.notified() => {},
+                    () = tokio::time::sleep(delay) => {},
+                }
+            }
+            Ok(provider_webhooks::NextDelivery::Due(pending)) => {
+                let request = provider_webhooks::relay_request(pending.body.clone());
+                let response = send(
+                    &service,
+                    Some(tunnel.clone()),
+                    0,
+                    String::new(),
+                    Capability::Maintenance,
+                    DELIVERY_PATH,
+                    request,
+                )
+                .await;
+                let accepted = matches!(response, Ok(response) if response.status().is_success());
+                if provider_webhooks::settle(&service, &installation, pending, accepted)
+                    .await
+                    .is_err()
+                {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+        }
     }
 }
 

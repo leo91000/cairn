@@ -72,6 +72,7 @@ variables through the operator's secret management:
 | `CAIRN_BEACON_ORIGIN` | Required browser origin, HTTPS except localhost/loopback development; no path, query, or fragment |
 | `CAIRN_BEACON_INSTALLATION_SUBDOMAINS` | Optional boolean, default `false`; serve registered installation slugs on child hostnames after wildcard DNS/TLS is ready |
 | `CAIRN_BEACON_LISTEN` | Bind address, default `127.0.0.1:4311` |
+| `CAIRN_BEACON_WEBHOOK_KEY` | Stable, randomly generated 32-byte key encoded as 64 hex characters. Enables webhook ingress and encrypts source configurations and pending deliveries in Postgres. Store it separately from the database. |
 | `CAIRN_BEACON_TRUSTED_PROXIES` | Comma-separated proxy IPs/CIDRs; empty by default |
 | `CAIRN_BEACON_WEB_DIR` | Frontend output directory, default `dist` |
 | `CAIRN_INSTALLATION_IMAGE` | Tested immutable `ghcr.io/leo91000/cairn@sha256:<64 lowercase hex>` approved for new and automatic installation updates; unset returns 503 from `/install/release` |
@@ -822,3 +823,24 @@ For local testing, use the bundled Beacon web build, set the origin to
 addresses cannot share a browser cookie across installation subdomains. The
 HTTP exception is restricted to `.localhost`; other enabled origins require HTTPS.
 The proxy must preserve the request Host, including any configured port.
+
+## Provider webhooks
+
+Set `CAIRN_BEACON_WEBHOOK_KEY` on the Beacon deployment before enabling Gmail or
+GitHub rule sources. Keep the key stable across restarts. Configure the provider
+using the connection dashboard in Cairn. GitHub signs each repository's delivery
+with that repository's secret. Pub/Sub uses a Google-signed token scoped to the
+configured service account and endpoint audience.
+
+Beacon keeps the permitted event data encrypted until the installation accepts
+it over the existing tunnel. Each source can queue up to 64 rule events and 16
+CI hints, within limits of 512 rule events and 128 hints per installation. A full
+queue returns a retryable HTTP failure. Pending deliveries and delivery IDs expire 24 hours
+after receipt. Beacon reclaims expired rows on its next maintenance pass with a
+working database connection. The installation uses its
+own receipts to deduplicate successful deliveries. Use the
+provider's delivery history to replay a missed GitHub delivery. For Gmail, the
+installation reconciles the mailbox history after reconnecting and when renewing
+its watch. Installation detachment deletes the registered sources and their queue.
+After another owner claims the installation, they must generate new GitHub signing
+secrets, save the Gmail webhook settings and configure Pub/Sub with the new URL.

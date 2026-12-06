@@ -158,14 +158,27 @@ fn key(args: &Value) -> Result<String> {
     Ok(key.to_owned())
 }
 
+fn gmail_watch_worker(context: &Context) -> bool {
+    context.connection.plugin_id == "gmail"
+        && matches!(
+            context.event["name"].as_str(),
+            Some("start" | "timer" | "provider-ready" | "provider-webhook")
+        )
+}
+
 /// Small connection-scoped values. Removed with the connection.
 async fn storage(s: &Service, context: &Context, method: &str, args: &Value) -> Result<Value> {
     let connection = context.connection.id.clone();
     let management = context.management.clone();
+    let gmail_worker = gmail_watch_worker(context).then(|| context.connection.clone());
     let method = method.to_owned();
     let args = args.clone();
     s.store
         .transaction(move |db| {
+            // Fence stale Gmail state writes against an owner resetting the watch.
+            if let Some(expected) = &gmail_worker {
+                authorize(db, expected)?;
+            }
             if let Some(authority) = management {
                 authority.authorize(db)?;
             }
@@ -558,10 +571,14 @@ async fn http(s: &Service, context: &Context, args: &Value) -> Result<Value> {
 async fn timers(s: &Service, context: &Context, method: &str, args: &Value) -> Result<Value> {
     let connection = context.connection.clone();
     let management = context.management.clone();
+    let fence = gmail_watch_worker(context);
     let method = method.to_owned();
     let args = args.clone();
     s.store
         .transaction(move |db| {
+            if fence {
+                super::connections::check_revision(db, &connection)?;
+            }
             if let Some(authority) = management {
                 authority.authorize(db)?;
             }

@@ -75,7 +75,7 @@ title = "Repositories rules watch"
 type = "multiselect"
 dynamic = true
 maxLength = 100
-description = "Pushes, pull requests, issues, reviews, releases and finished workflow runs of these repositories reach rules within a minute or two. Polling uses conditional requests, so a quiet repository costs no rate limit. The first 40 are polled."
+description = "Pushes, pull requests, issues, reviews, releases and finished workflows arrive via signed webhooks. A repository admin sets up a webhook for each of the first 40 selected repositories."
 
 [[settings]]
 key = "watchNotifications"
@@ -187,7 +187,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 ref = { type = "string", description = "The full ref, such as refs/heads/main." }
 branch = { type = "string", description = "The branch, for a branch push." }
 tag = { type = "string", description = "The tag, for a tag push." }
@@ -225,7 +225,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 name = { type = "string", description = "The branch's name." }
 url = { type = "string", description = "A link to the repository." }
 
@@ -249,7 +249,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 name = { type = "string", description = "The tag's name." }
 url = { type = "string", description = "A link to the repository." }
 
@@ -273,7 +273,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 name = { type = "string", description = "The branch's name." }
 url = { type = "string", description = "A link to the repository." }
 
@@ -297,7 +297,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 name = { type = "string", description = "The tag's name." }
 url = { type = "string", description = "A link to the repository." }
 
@@ -322,7 +322,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 number = { type = "integer", description = "The pull request's number." }
 title = { type = "string", description = "Its title, when GitHub includes it." }
 url = { type = "string", description = "A link to it." }
@@ -353,7 +353,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 number = { type = "integer", description = "The pull request's number." }
 title = { type = "string", description = "Its title, when GitHub includes it." }
 url = { type = "string", description = "A link to it." }
@@ -385,7 +385,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 number = { type = "integer", description = "The pull request's number." }
 title = { type = "string", description = "Its title, when GitHub includes it." }
 url = { type = "string", description = "A link to it." }
@@ -416,7 +416,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 number = { type = "integer", description = "The pull request's number." }
 title = { type = "string", description = "Its title, when GitHub includes it." }
 state = { type = "string", description = "approved, changes_requested or commented." }
@@ -444,7 +444,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 number = { type = "integer", description = "The pull request's number." }
 path = { type = "string", description = "The file commented on." }
 line = { type = "integer", description = "The line, when there is one." }
@@ -472,7 +472,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 number = { type = "integer", description = "The issue's number." }
 title = { type = "string", description = "Its title." }
 url = { type = "string", description = "A link to it." }
@@ -501,7 +501,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 number = { type = "integer", description = "The issue's number." }
 title = { type = "string", description = "Its title." }
 url = { type = "string", description = "A link to it." }
@@ -531,7 +531,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 number = { type = "integer", description = "The issue's number." }
 title = { type = "string", description = "Its title." }
 url = { type = "string", description = "A link to it." }
@@ -561,7 +561,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 number = { type = "integer", description = "The issue's number." }
 title = { type = "string", description = "Its title." }
 url = { type = "string", description = "A link to it." }
@@ -592,7 +592,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 number = { type = "integer", description = "The issue or pull request's number." }
 title = { type = "string", description = "Its title." }
 isPullRequest = { type = "boolean", description = "Whether it is a pull request." }
@@ -620,7 +620,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 sha = { type = "string", description = "The commit." }
 path = { type = "string", description = "The file commented on, if any." }
 body = { type = "string", description = "The comment, at most 4000 bytes." }
@@ -646,7 +646,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 tag = { type = "string", description = "Its tag." }
 name = { type = "string", description = "Its title." }
 prerelease = { type = "boolean", description = "Whether it is a pre-release." }
@@ -672,7 +672,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 
 [[hooks]]
 name = "forked"
@@ -694,7 +694,7 @@ required = [
 [hooks.payloadSchema.properties]
 repository = { type = "string", description = "owner/name." }
 actorLogin = { type = "string", description = "Who did it." }
-createdAt = { type = "string", description = "When GitHub recorded it (ISO 8601)." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
 fork = { type = "string", description = "The new fork, as owner/name." }
 url = { type = "string", description = "A link to the fork." }
 

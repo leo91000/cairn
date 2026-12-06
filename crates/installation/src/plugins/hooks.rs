@@ -107,6 +107,36 @@ impl Db<'_> {
         Ok(())
     }
 
+    pub(super) fn retain_provider_hooks(
+        &self,
+        instance: &str,
+        plugin: &str,
+        from: &str,
+        to: &str,
+        repositories: &[String],
+    ) -> Result<()> {
+        let repositories = serde_json::to_string(repositories)?;
+        self.0.execute(
+            "UPDATE plugin_hook_events SET revision=?4 WHERE instance_id=?1 AND revision=?3 AND
+             (?2='gmail' OR (
+                (external_id LIKE 'github:%' OR (name='workflow-run-completed' AND external_id LIKE 'run:%')) AND
+                lower(json_extract(payload,'$.repository')) IN (SELECT value FROM json_each(?5))
+             ))",
+            params![instance, plugin, from, to, repositories],
+        )?;
+        self.0.execute(
+            "UPDATE hook_rule_admissions SET event=json_set(event,'$.revision',?4)
+             WHERE instance_id=?1 AND json_extract(event,'$.revision')=?3 AND
+             (?2='gmail' OR (
+                (json_extract(event,'$.externalId') LIKE 'github:%' OR
+                    (json_extract(event,'$.name')='workflow-run-completed' AND json_extract(event,'$.externalId') LIKE 'run:%')) AND
+                lower(json_extract(event,'$.payload.repository')) IN (SELECT value FROM json_each(?5))
+             ))",
+            params![instance, plugin, from, to, repositories],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn prune_plugin_hooks(&self, at: i64) -> Result<()> {
         self.0.execute(
             "DELETE FROM plugin_hook_receipts WHERE expires_at<=?1",
@@ -134,6 +164,15 @@ impl Db<'_> {
             params![instance, name],
             |row| row.get(0),
         )?)
+    }
+
+    pub(super) fn listened_hook_names(&self, instance: &str) -> Result<Vec<String>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT DISTINCT u.name FROM hook_rule_uses u JOIN hook_rules r ON r.id=u.rule_id
+             WHERE u.kind='hook' AND u.instance_id=?1 AND r.disabled_at IS NULL",
+        )?;
+        let rows = statement.query_map([instance], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn enqueue_hook(
@@ -213,12 +252,12 @@ impl Db<'_> {
 }
 
 pub(crate) async fn emit(s: &Service, context: &Context, args: &Value) -> Result<Value> {
-    // Only the transport and timer handlers produce hooks; a tool or resource
-    // lookup cannot indirectly manufacture a rule trigger.
-    if context.link.is_none() && context.event["name"] != "timer" {
-        return Err(Error::forbidden(
-            "Emit hooks from the transport worker or a timer handler.",
-        ));
+    // A transport, timer or bundled provider delivery can emit hooks. Tools and
+    // resource lookups cannot manufacture rule triggers.
+    let provider =
+        context.connection.plugin_id == "github" && context.event["name"] == "provider-webhook";
+    if context.link.is_none() && context.event["name"] != "timer" && !provider {
+        return Err(Error::forbidden("This handler cannot emit hooks."));
     }
     let name = args["name"].as_str().unwrap_or_default();
     let external = args["id"].as_str().unwrap_or_default();

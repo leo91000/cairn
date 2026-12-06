@@ -297,7 +297,14 @@ async fn run() -> Result<(), String> {
         } else {
             None
         };
-    let relay = Relay::default();
+    let mut relay = Relay::default();
+    if let Ok(value) = env::var("CAIRN_BEACON_WEBHOOK_KEY")
+        && !value.is_empty()
+    {
+        let mut key = [0; 32];
+        hex::decode_to_slice(value, &mut key).map_err(|_| "Invalid CAIRN_BEACON_WEBHOOK_KEY")?;
+        relay = relay.with_webhook_key(key);
+    }
     relay.set_stun_url(
         env::var("CAIRN_BEACON_STUN_URL").unwrap_or(cairn_beacon::stun::url(&origin)?.to_owned()),
     )?;
@@ -428,6 +435,21 @@ async fn run() -> Result<(), String> {
         }
     });
 
+    let webhook_pool = pool.clone();
+    let webhook_maintenance = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            if cairn_beacon::cleanup_provider_webhooks(&webhook_pool)
+                .await
+                .is_err()
+            {
+                tracing::warn!("Beacon webhook expiration cleanup failed");
+            }
+        }
+    });
+
     let maintenance = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -458,6 +480,7 @@ async fn run() -> Result<(), String> {
     .map_err(|_| "Beacon HTTP server stopped unexpectedly".to_owned());
     readiness_probe.abort();
     maintenance.abort();
+    webhook_maintenance.abort();
     stun.abort();
     result
 }

@@ -22,6 +22,8 @@ pub const RESERVED: &[&str] = &[
     "start",
     "socket",
     "timer",
+    "provider-ready",
+    "provider-webhook",
     "reply",
     "progress",
     "question",

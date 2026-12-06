@@ -601,6 +601,28 @@ pub async fn save(
     .await
 }
 
+/// Provider hook authority survives connection presentation changes and GitHub
+/// watch-list edits for repositories that remain selected.
+fn same_provider_hook_authority(previous: &Connection, next: &Connection) -> bool {
+    if !matches!(next.plugin_id.as_str(), "github" | "gmail") || !next.enabled {
+        return false;
+    }
+    let mut previous = previous.clone();
+    let mut next = next.clone();
+    previous.name.clone_from(&next.name);
+    previous.revision.clone_from(&next.revision);
+    previous.updated_at = next.updated_at;
+    if next.plugin_id == "github" {
+        for settings in [&mut previous.settings, &mut next.settings] {
+            if let Some(fields) = settings.as_object_mut() {
+                fields.remove("watchNotifications");
+                fields.remove("watchRepositories");
+            }
+        }
+    }
+    previous == next
+}
+
 /// An `ownerOnly` switch widens what granted agents may do, like a grant. `previous`
 /// is set only when an installation agent saves: it may turn the switch off, never on,
 /// and may not move an enabled switch to another credential.
@@ -906,6 +928,17 @@ where
         &settings,
         credential_changed,
     )?;
+    if plugin_id == "gmail"
+        && settings["watchMail"] == true
+        && let Some(previous) = &previous_settings
+        && ["pushTopic", "pushSubscription", "pushServiceAccount"]
+            .into_iter()
+            .any(|key| settings[key] != previous[key])
+    {
+        return Err(Error::forbidden(
+            "Only the owner can change the active Gmail Pub/Sub configuration.",
+        ));
+    }
     if let Some(flow) = flow {
         super::oauth::flow_credential(s, plugin_id, flow, existing, &settings, false).await?;
     }
@@ -967,7 +1000,8 @@ where
             for expected in &prepared {
                 check_revision(db, expected)?;
             }
-            if let Some(current) = db.plugin_instance(&connection.id)? {
+            let previous = db.plugin_instance(&connection.id)?;
+            if let Some(current) = &previous {
                 if expected_revision
                     .as_ref()
                     .is_some_and(|revision| current.revision != *revision)
@@ -978,6 +1012,18 @@ where
                 }
                 if current.plugin_id != connection.plugin_id {
                     return Err(Error::not_found("Plugin connection not found."));
+                }
+                if current.plugin_id == "gmail" && current.settings["watchMail"] == true {
+                    if previous_settings.is_some() {
+                        connection
+                            .owner_access_id
+                            .clone_from(&current.owner_access_id);
+                    }
+                    if connection.settings["watchMail"] != true
+                        || current.owner_access_id != connection.owner_access_id
+                    {
+                        super::provider_webhooks::reset_gmail_watch(db, &connection.id)?;
+                    }
                 }
             } else if updating {
                 return Err(Error::not_found("Plugin connection not found."));
@@ -1034,6 +1080,27 @@ where
                 )?;
             } else if let Some(current) = db.plugin_instance(&connection.id)? {
                 connection.agent_ids = current.agent_ids;
+            }
+            if !credential_changed
+                && let Some(previous) = &previous
+                && same_provider_hook_authority(previous, &connection)
+            {
+                let retained_repositories = if connection.plugin_id == "github" {
+                    let watched = super::provider_webhooks::repositories(&connection);
+                    super::provider_webhooks::repositories(previous)
+                        .into_iter()
+                        .filter(|repo| watched.binary_search(repo).is_ok())
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                db.retain_provider_hooks(
+                    &connection.id,
+                    &connection.plugin_id,
+                    &previous.revision,
+                    &connection.revision,
+                    &retained_repositories,
+                )?;
             }
             crate::conversation_writers::record_plugin_instruction_changes(
                 db,
@@ -1265,6 +1332,7 @@ where
             )?;
             db.delete(&format!("mcp-secret:{}", credential_key(&connection_id)))?;
             db.delete(&format!("mcp-secret:{}", secrets_key(&connection_id)))?;
+            super::provider_webhooks::remove(db, &connection_id)?;
             db.audit("plugin.connection.deleted", &json!({ "id": connection_id }))
         })
         .await?;
