@@ -21,6 +21,37 @@ pub(super) mod migration;
 pub(super) const RESUME_HEADROOM_BYTES: u64 = super::disk::MIB;
 pub(super) const RESUME_HEADROOM_INODES: u64 = 4;
 
+/// A read-only bind of an empty directory lets the workload see unrestricted
+/// filesystem capacity without gaining access to any other workspace.
+pub(super) fn prepare_startup_pool_view(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let directory = open(path)?;
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.dev()
+            != path
+                .parent()
+                .ok_or_else(|| Error::bad("Missing pool directory."))?
+                .metadata()?
+                .dev()
+        || project_io(&directory)? != 0
+        || std::fs::read_dir(path)?.next().is_some()
+    {
+        return Err(Error::unavailable(
+            "Native capacity view is not an empty unrestricted pool directory.",
+        ));
+    }
+    directory.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
 /// A project-inheriting directory reports its quota-limited capacity on ext4
 /// and XFS. The forked provider child can recheck it without allocating.
 pub(crate) fn project_has_starting_headroom(fd: RawFd) -> bool {
@@ -1513,6 +1544,10 @@ mod tests {
                 }
             };
             let full = observe();
+            let pool_view = pool.join(".cairn-provider-capacity");
+            prepare_startup_pool_view(&pool_view).unwrap();
+            let unrestricted = open(&pool_view).unwrap();
+            assert!(project_has_starting_headroom(unrestricted.as_raw_fd()));
             let project_directory = open(&workload).unwrap();
             assert!(!project_has_starting_headroom(
                 project_directory.as_raw_fd()

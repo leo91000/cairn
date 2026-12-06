@@ -320,7 +320,7 @@ pub(crate) enum NativeResume {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RetiredNativeWake {
     pub(crate) id: String,
-    pub(crate) deadline: i64,
+    pub(crate) deadline: Option<i64>,
 }
 
 impl NativeResume {
@@ -394,7 +394,7 @@ impl RunCheckpoint {
         attempt: &str,
         deadline: i64,
     ) -> Result<()> {
-        if self.runner_id() != Some(attempt) || now() >= deadline {
+        if self.runner_id() != Some(attempt) {
             return Ok(());
         }
         let Some(run) = db.run(run_id)? else {
@@ -410,15 +410,20 @@ impl RunCheckpoint {
         if let Some(chat) = db.conversation_for_run(run_id)?
             && chat.lifecycle == cairn_contracts::ConversationLifecycle::Active
             && !chat.session_restart_requested
-            && !chat.paused
             && let Some(wake) = chat.wakeup
             && wake.message_id.as_deref() == run["chatExecution"]["messageId"].as_str()
         {
-            let deadline = self
+            let within_hold = wake.wake_at <= deadline
+                || crate::waits::observation(db, &chat.id, &run, now().min(deadline))?.is_some();
+            let previous = self
                 .retired_native_wake
                 .as_ref()
                 .filter(|saved| saved.id == wake.id)
-                .map_or(deadline, |saved| deadline.min(saved.deadline));
+                .and_then(|saved| saved.deadline);
+            let deadline = previous
+                .into_iter()
+                .chain(within_hold.then_some(deadline))
+                .min();
             self.retired_native_wake = Some(RetiredNativeWake {
                 id: wake.id,
                 deadline,
@@ -979,7 +984,8 @@ impl RunCheckpoint {
             // Exit 1 from a managed helper can denote a cleanup error.
             receipt_confirmed && self.terminal_code() == Some(0)
         } else {
-            self.terminal_code() == Some(1) || receipt_confirmed
+            let native_startup = self.native_startup_receipt_turn().is_some();
+            receipt_confirmed || (!native_startup && self.terminal_code() == Some(1))
         };
         let managed_failure = self.managed()
             && self.runner_id().is_some()
@@ -1001,15 +1007,29 @@ impl RunCheckpoint {
             })
     }
 
+    fn native_startup_receipt_turn(&self) -> Option<&str> {
+        self.native_recovery_turn.as_deref().filter(|_| {
+            self.native_steering_ready != Some(true)
+                && self
+                    .retry_cause
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|cause| cause.startup)
+        })
+    }
+
     fn retry_receipt_turn(&self) -> Option<&str> {
         if !self.provider_failed() || self.output_interrupted == Some(true) {
             return None;
         }
-        self.controller_turn_id.as_deref().or_else(|| {
-            self.antigravity_controller_turn
-                .as_deref()
-                .filter(|_| self.matches_antigravity_retry_execution())
-        })
+        self.controller_turn_id
+            .as_deref()
+            .or_else(|| self.native_startup_receipt_turn())
+            .or_else(|| {
+                self.antigravity_controller_turn
+                    .as_deref()
+                    .filter(|_| self.matches_antigravity_retry_execution())
+            })
     }
 
     pub(super) fn provider_receipt_to_observe(&self) -> Option<&str> {

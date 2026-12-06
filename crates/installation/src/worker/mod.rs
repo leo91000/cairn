@@ -620,7 +620,12 @@ mod tests {
     async fn retirement_and_restart_keep_the_parked_native_wakeup_cutoff() {
         use crate::run_fixture::DbRunFixture;
 
-        for restarting in [false, true] {
+        for (restarting, paused, deferred) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (false, true, true),
+        ] {
             let root = tempfile::tempdir().unwrap();
             let store = Store::open(root.path()).unwrap();
             store
@@ -635,10 +640,10 @@ mod tests {
                     None,
                 )?;
                 db.save_conversation_boundary(&json!({
-                    "id": "chat", "runId": "run",
+                    "id": "chat", "runId": "run", "paused": paused,
                     "wakeup": {
                         "id": "wake", "messageId": "previous-turn", "reason": "Wait for the build",
-                        "createdAt": now(), "wakeAt": now() + 100, "seconds": 1,
+                        "createdAt": now(), "wakeAt": if deferred { deadline + 60_000 } else { now() + 100 }, "seconds": 1,
                     },
                 }))?;
                 db.save_checkpoint_boundary("run", &json!({
@@ -659,7 +664,7 @@ mod tests {
                 assert!(saved.held_environment.is_none());
                 assert_eq!(
                     saved.retired_native_wake,
-                    Some(checkpoint::RetiredNativeWake { id: "wake".into(), deadline }),
+                    Some(checkpoint::RetiredNativeWake { id: "wake".into(), deadline: (!deferred).then_some(deadline) }),
                 );
                 assert!(db.conversation("chat")?.unwrap().wakeup.is_some());
                 Ok(())

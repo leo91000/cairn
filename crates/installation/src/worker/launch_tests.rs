@@ -617,7 +617,15 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 assert_eq!(requests.load(Ordering::SeqCst), 2);
             }
             assert_eq!(launch.args, ["runner-client", runner.as_str()]);
-            assert_eq!(workspace.env.get("CAIRN_PROVIDER_TURN"), Some(&turn));
+            assert_eq!(
+                workspace.env.get("CAIRN_PROVIDER_TURN"),
+                Some(&execution.turn)
+            );
+            if native {
+                assert_ne!(execution.turn, turn);
+            } else {
+                assert_eq!(execution.turn, turn);
+            }
             assert_eq!(saved.launched_turn.as_deref(), Some("message"));
             assert_eq!(
                 saved.launched_turn_before.as_deref(),

@@ -76,6 +76,38 @@ impl Controller {
         }
     }
 
+    pub(super) async fn wait_for_recovered_quota(
+        &self,
+        id: &str,
+        boot: &str,
+        mut cutoff: u64,
+        quota_required: bool,
+        storage_paused: impl Fn() -> bool,
+    ) -> Result<Option<u64>> {
+        use crate::background_jobs::protocol::{
+            DISK_RECOVERY_WINDOW_MS, NATIVE_RECOVERY_ADMISSION_REFUSED, RESUME_WAITING_FOR_QUOTA,
+        };
+        loop {
+            let error = match self
+                .verify_resume_quota(id, boot, cutoff, quota_required, &storage_paused)
+                .await
+            {
+                Ok(deadline) => return Ok(deadline),
+                Err(error) => error,
+            };
+            if error.code.as_deref() != Some(RESUME_WAITING_FOR_QUOTA) {
+                return Err(Error::coded(
+                    409,
+                    NATIVE_RECOVERY_ADMISSION_REFUSED,
+                    error.message,
+                ));
+            }
+            let at = crate::nodes::boot_ms();
+            cutoff = cutoff.min(at.saturating_add(DISK_RECOVERY_WINDOW_MS as u64));
+            tokio::time::sleep(Duration::from_millis(cutoff.saturating_sub(at).min(250))).await;
+        }
+    }
+
     pub(super) async fn resume_quota_sample(&self, id: &str) -> Option<Observation> {
         let run = self.capacity.lock().await.attempts.get(id)?.run.clone();
         self.disk_recovery_sample(&run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
@@ -964,6 +996,13 @@ impl Controller {
         };
 
         uuid(id)?;
+        // A request already in the control channel can still be waiting for
+        // exec, including in a frozen cgroup. Revoke its startup permission first.
+        if self.revoke_native_startup(id).await.is_err()
+            && let Some(attempt) = self.active.lock().await.get(id)
+        {
+            attempt.stop.cancel();
+        }
         let control = self.environments.lock().await.get(id).cloned();
         let mut sealed_unstarted = if let Some(control) = &control {
             // A retained request can still be refreshing files or proving quota.
@@ -986,6 +1025,12 @@ impl Controller {
             return Err(Error::unavailable(
                 "Could not persist the native stop marker.",
             ));
+        }
+        // Cover publication while the environment directory was still registering.
+        if self.revoke_native_startup(id).await.is_err()
+            && let Some(attempt) = self.active.lock().await.get(id)
+        {
+            attempt.stop.cancel();
         }
         // A dropped request may interrupt the drain, but must still stop the
         // owned unit through its existing attempt cancellation token.
@@ -1020,7 +1065,7 @@ impl Controller {
                 None
             };
             if sealed_unstarted || (start.is_some() && self.was_never_registered(id)) {
-                self.record_native_no_start(id, turn).await;
+                let _ = self.record_native_no_start(id, turn).await;
             }
         }
         if !self.stop.is_cancelled() {

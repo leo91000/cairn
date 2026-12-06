@@ -427,7 +427,6 @@ impl Controller {
             plan: plan.clone(),
         };
         let initial = if let Some(until) = plan["nativeRecoveryBeforeBootMs"].as_u64() {
-            use super::disk_recovery::Pressure;
             use crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED;
 
             let storage = self.attempt_storage(id).await;
@@ -438,39 +437,13 @@ impl Controller {
                         .as_ref()
                         .is_some_and(|storage| storage.blocks_control())
             };
-            let check = async {
-                let refused =
-                    |message| Error::coded(409, NATIVE_RECOVERY_ADMISSION_REFUSED, message);
-                let quota_required = plan["nativeResumeQuotaRequired"] == true;
-                let quota = if quota_required {
-                    self.resume_quota_sample(id).await
-                } else {
-                    None
-                };
-                let deadline = self.continuation_deadline(id, text(plan, "nativeRecoveryBootId"), until)
-                    .await.ok_or_else(|| refused("The original native continuation deadline elapsed or its node rebooted."))?;
-                if stop.is_cancelled() || self.native_stop_pending(id) {
-                    return Err(refused(
-                        "Execution stopped before the native continuation started.",
-                    ));
-                }
-                if !quota_required {
-                    return Ok(Some(deadline));
-                }
-                match quota.map(|sample| sample.pressure) {
-                    Some(Pressure::Available {
-                        quota_reached: false,
-                    }) => Ok(Some(deadline)),
-                    Some(Pressure::Available {
-                        quota_reached: true,
-                    }) => Err(refused(
-                        "The retained native workspace still has insufficient project quota.",
-                    )),
-                    _ => Err(refused(
-                        "Usable quota could not be verified on the recovered native workspace.",
-                    )),
-                }
-            };
+            let check = self.wait_for_recovered_quota(
+                id,
+                text(plan, "nativeRecoveryBootId"),
+                until,
+                plan["nativeResumeQuotaRequired"] == true,
+                paused,
+            );
             // Storage pause still fails closed, including a pause that races the quota sample.
             match control
                 .resume_with_storage_gate(start, &paused, check)
@@ -529,7 +502,7 @@ impl Controller {
                     provider_never_started,
                 }) => {
                     if provider_never_started {
-                        self.record_native_no_start(id, &turn_id).await;
+                        self.record_native_no_start(id, &turn_id).await?;
                     }
                     let mut log = self.log_lock.lock().await;
                     let length = tokio::fs::metadata(self.file(id, "log")).await?.len();
@@ -654,6 +627,19 @@ impl Controller {
             .await
             .map(|lease| lease.min(cutoff))
             .filter(|until| *until > crate::nodes::boot_ms())
+    }
+
+    async fn revoke_native_startup(&self, id: &str) -> Result<()> {
+        let path = self
+            .state
+            .join("roots")
+            .join(id)
+            .with_extension("e")
+            .join("startup");
+        match tokio::fs::remove_file(path).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => Ok(result?),
+        }
     }
 
     fn native_stop_pending(&self, id: &str) -> bool {
@@ -823,9 +809,6 @@ impl Controller {
     }
 
     async fn record_recovered_capacity_refusal(&self, id: &str, error: &Error) {
-        use crate::background_jobs::controller::{
-            NATIVE_RECOVERY_REFUSAL_FILE, record_native_recovery_refusal,
-        };
         let canonical = crate::nodes::disk_capacity::native_preparation_refused(
             error.status,
             Some(&error.message),
@@ -856,32 +839,56 @@ impl Controller {
         ) {
             return;
         }
-        record_native_recovery_refusal(
-            &self.file(id, NATIVE_RECOVERY_REFUSAL_FILE),
-            id,
-            turn,
-            &error.message,
-            true,
-        )
-        .await;
+        if let Err(failure) = self
+            .record_native_refusal(id, turn, &error.message, true)
+            .await
+        {
+            tracing::warn!(attempt = id, turn, error = %failure.message, "Could not persist native capacity refusal");
+        }
     }
 
-    async fn record_native_no_start(&self, id: &str, turn: &str) {
+    async fn record_native_refusal(
+        &self,
+        id: &str,
+        turn: &str,
+        message: &str,
+        capacity: bool,
+    ) -> Result<()> {
         use crate::background_jobs::controller::{
-            NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal, record_native_recovery_refusal,
+            NATIVE_RECOVERY_REFUSAL_FILE, record_native_recovery_refusal,
         };
+        let starting = self.starting.clone();
         let path = self.file(id, NATIVE_RECOVERY_REFUSAL_FILE);
-        if native_recovery_refusal(&path, id, turn).await.is_some() {
-            return;
+        let (attempt, turn, message) = (id.to_owned(), turn.to_owned(), message.to_owned());
+        let writing = tokio::spawn(async move {
+            let _ledger = starting.lock(&format!("native-refusals/{attempt}")).await;
+            record_native_recovery_refusal(&path, &attempt, &turn, &message, capacity)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(attempt, turn, error = %error.message, "Could not persist native refusal");
+                })
+        });
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(1), writing).await,
+            Ok(Ok(Ok(())))
+        ) {
+            return Ok(());
         }
-        record_native_recovery_refusal(
-            &path,
+        // A dropped request leaves the writer holding the lock until its atomic
+        // update settles, so a delayed rename cannot erase a later receipt.
+        Err(Error::unavailable(
+            "Could not confirm the native continuation was declined.",
+        ))
+    }
+
+    async fn record_native_no_start(&self, id: &str, turn: &str) -> Result<()> {
+        self.record_native_refusal(
             id,
             turn,
             "The native continuation stopped before sending input to the agent.",
             false,
         )
-        .await;
+        .await
     }
 
     async fn retain_native_resume_refusal(
@@ -901,7 +908,7 @@ impl Controller {
         if turn_id != expected_turn {
             return Err(crate::background_jobs::protocol::invalid_control_frame());
         }
-        self.record_native_no_start(id, expected_turn).await;
+        self.record_native_no_start(id, expected_turn).await?;
         Ok(EnvironmentEvent::Refused {
             request_id,
             message,
@@ -2046,6 +2053,14 @@ impl Controller {
         } else {
             auth
         };
+        let startup_pool = if plan["environmentProtocol"] == 1 {
+            let path = workspace::data_root(&self.state).join(".cairn-provider-capacity");
+            super::quota::prepare_startup_pool_view(&path)?;
+            plan["nativeStartupGuard"] = true.into();
+            Some(path)
+        } else {
+            None
+        };
         let plan_file = container.with_extension("plan.json");
         let encoded_plan = serde_json::to_vec(&plan)?;
         trace.phase(Phase::PoolAccounting);
@@ -2097,6 +2112,7 @@ impl Controller {
             docker_runtime: Some(runtime.as_path()),
             temporary: &temporary,
             auth: auth.as_deref(),
+            startup_pool: startup_pool.as_deref(),
         };
         let environment = if plan["environmentProtocol"] == 1 {
             if stop.is_cancelled() {
@@ -2107,6 +2123,16 @@ impl Controller {
             // Keep the directory controller-owned: another same-UID run must
             // not be able to replace the listener. Only the admitted UID may connect.
             tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o711)).await?;
+            // Stop revokes this entry inside the already-mounted read-only directory.
+            // Priming it before the durable Stop check also covers registration races.
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(directory.join("startup"))
+                .await?;
+            if self.native_stop_pending(id) {
+                return Err(Error::conflict("Environment stopped before admission."));
+            }
             let socket = directory.join("control.sock");
             let listener = tokio::net::UnixListener::bind(&socket)?;
             let uid = if administrator {
@@ -2176,17 +2202,14 @@ impl Controller {
                         == Some(crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED)
                         && let Some(turn) = plan["turnId"].as_str()
                     {
-                        use crate::background_jobs::controller::{
-                            NATIVE_RECOVERY_REFUSAL_FILE, record_native_recovery_refusal,
-                        };
-                        record_native_recovery_refusal(
-                            &controller.file(&id, NATIVE_RECOVERY_REFUSAL_FILE),
-                            &id,
-                            turn,
-                            &error.message,
-                            false,
-                        )
-                        .await;
+                        let error = controller
+                            .record_native_refusal(&id, turn, &error.message, false)
+                            .await
+                            .err()
+                            .unwrap_or(error);
+                        control.fail_with(error).await;
+                        stop.cancel();
+                        return;
                     }
                     control.fail_with(error).await;
                     stop.cancel();

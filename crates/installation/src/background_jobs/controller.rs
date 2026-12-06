@@ -82,32 +82,89 @@ async fn read_stop_record(path: &Path, limit: usize) -> Option<Vec<u8>> {
     crate::process::read_bounded(file, limit).await.ok()
 }
 
+const MAX_NATIVE_REFUSALS: usize = 4096;
+const MAX_NATIVE_REFUSAL_BYTES: usize = 4 * 1024 * 1024;
+
+type NativeRefusals = HashMap<String, super::protocol::NativeRecoveryRefusal>;
+
+async fn read_native_refusals(path: &Path) -> Result<NativeRefusals> {
+    let file = match tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .await
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata().await?.is_file() {
+        return Err(Error::unavailable(
+            "Native refusal ledger is not a regular file.",
+        ));
+    }
+    let bytes = crate::process::read_bounded(file, MAX_NATIVE_REFUSAL_BYTES).await?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+// The caller holds the per-attempt refusal ledger lock. A retry proof stays
+// sealed after subsequent polls choose other turn IDs.
 pub(crate) async fn record_native_recovery_refusal(
     path: &Path,
     attempt: &str,
     turn: &str,
     message: &str,
     capacity: bool,
-) {
-    let refusal = super::protocol::NativeRecoveryRefusal {
-        attempt_id: attempt.into(),
-        turn_id: turn.into(),
-        message: message.into(),
-        capacity,
-    };
-    if let Ok(bytes) = serde_json::to_vec(&refusal) {
-        write_stop_record(path, &bytes).await;
+) -> Result<()> {
+    let mut refusals = read_native_refusals(path).await?;
+    if let Some(recorded) = refusals.get(turn) {
+        if recorded.attempt_id != attempt || recorded.turn_id != turn {
+            return Err(Error::unavailable(
+                "Native refusal ledger contains a mismatched turn.",
+            ));
+        }
+        if recorded.capacity || !capacity {
+            return Ok(());
+        }
+    } else if refusals.len() >= MAX_NATIVE_REFUSALS {
+        return Err(Error::unavailable(
+            "Native refusal ledger reached its limit.",
+        ));
     }
+    refusals.insert(
+        turn.into(),
+        super::protocol::NativeRecoveryRefusal {
+            attempt_id: attempt.into(),
+            turn_id: turn.into(),
+            message: message.into(),
+            capacity,
+        },
+    );
+    let bytes = serde_json::to_vec(&refusals)?;
+    if bytes.len() > MAX_NATIVE_REFUSAL_BYTES {
+        return Err(Error::unavailable(
+            "Native refusal ledger exceeded its size limit.",
+        ));
+    }
+    crate::native::atomic_write(path, &bytes).await
 }
 
 pub(crate) async fn native_recovery_refusal(
     path: &Path,
     attempt: &str,
     turn: &str,
-) -> Option<super::protocol::NativeRecoveryRefusal> {
-    let bytes = read_stop_record(path, 4096).await?;
-    let refusal: super::protocol::NativeRecoveryRefusal = serde_json::from_slice(&bytes).ok()?;
-    (refusal.attempt_id == attempt && refusal.turn_id == turn).then_some(refusal)
+) -> Result<Option<super::protocol::NativeRecoveryRefusal>> {
+    let mut refusals = read_native_refusals(path).await?;
+    let refusal = refusals.remove(turn);
+    if refusal
+        .as_ref()
+        .is_some_and(|entry| entry.attempt_id != attempt || entry.turn_id != turn)
+    {
+        return Err(Error::unavailable(
+            "Native refusal ledger contains a mismatched turn.",
+        ));
+    }
+    Ok(refusal)
 }
 
 pub(crate) async fn stopped_turn_receipt(
@@ -301,6 +358,11 @@ impl Control {
         })
     }
 
+    pub(crate) async fn native_turn_was_forwarded(&self, turn: &str) -> bool {
+        let state = self.state.lock().await;
+        state.requested_turn.as_deref() == Some(turn) || state.starts.contains_key(turn)
+    }
+
     pub(crate) async fn drain_antigravity_stop_to(
         &self,
         unstarted: &Path,
@@ -473,6 +535,7 @@ impl Control {
                     updated["chat"] = chat;
                     updated["mcpEnv"] = plan["mcpEnv"].clone();
                     if storage_paused.is_some() {
+                        updated["turnId"] = turn_id.clone().into();
                         updated["resumeBeforeBootMs"] = plan["resumeBeforeBootMs"].clone();
                         updated["nativeResumeQuotaRequired"] =
                             plan["nativeResumeQuotaRequired"].clone();

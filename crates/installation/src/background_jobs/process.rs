@@ -7,6 +7,10 @@ use std::{
     os::unix::{fs::OpenOptionsExt, net::UnixStream},
     path::PathBuf,
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -33,6 +37,9 @@ pub struct Request {
     /// Project-inheriting directory whose quota is rechecked in the provider child.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub startup_project: Option<PathBuf>,
+    /// Use the controller-owned startup flag and unrestricted capacity mount.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_startup_guard: bool,
     /// Absolute CLOCK_BOOTTIME deadline shared by this environment and helper.
     pub deadline_boot_ms: u64,
 }
@@ -244,6 +251,8 @@ fn read_request(control: &mut UnixStream) -> io::Result<Request> {
     let request: Request = serde_json::from_slice(&bytes)?;
     if (request.command.is_empty() && request.program.as_ref().is_none_or(Vec::is_empty))
         || request.deadline_boot_ms > boot_ms()?.saturating_add(86_400_000)
+        || (request.native_startup_guard
+            && (request.start_before_boot_ms.is_none() || request.program.is_none()))
         || request.startup_project.as_ref().is_some_and(|path| {
             !path.is_absolute()
                 || request.start_before_boot_ms.is_none()
@@ -257,25 +266,47 @@ fn read_request(control: &mut UnixStream) -> io::Result<Request> {
 
 fn require_start_before_exec(
     command: &mut Command,
-    deadline_boot_ms: u64,
-    project: Option<fs::File>,
+    deadline_boot_ms: Arc<AtomicU64>,
+    capacity: Vec<fs::File>,
+    startup: Option<fs::File>,
+    control: Option<RawFd>,
 ) {
     use std::os::unix::process::CommandExt;
 
     // Check in the forked child so a freeze while building the command or
     // scheduling the fork cannot permit startup after the retained cutoff.
-    // The pinned directory also lets a child that thawed after admission
-    // observe the current project capacity. Neither syscall allocates here.
+    // Pinned directories let a child thawed after admission verify current
+    // project and shared capacity, plus the controller's revocable Stop gate.
     unsafe {
         command.pre_exec(move || {
-            if project
-                .as_ref()
-                .is_some_and(|dir| !crate::native::project_has_starting_headroom(dir.as_raw_fd()))
+            if boot_ms()? >= deadline_boot_ms.load(Ordering::Acquire) {
+                return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+            }
+            if capacity
+                .iter()
+                .any(|dir| !crate::native::project_has_starting_headroom(dir.as_raw_fd()))
             {
                 return Err(io::Error::from_raw_os_error(libc::ENOSPC));
             }
-            if boot_ms()? >= deadline_boot_ms {
+            if boot_ms()? >= deadline_boot_ms.load(Ordering::Acquire) {
                 return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+            }
+            if let Some(fd) = control {
+                let mut byte = 0u8;
+                let pending = libc::recv(
+                    fd,
+                    (&raw mut byte).cast(),
+                    1,
+                    libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                );
+                if pending >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock {
+                    return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+                }
+            }
+            if startup.as_ref().is_some_and(|directory| {
+                libc::faccessat(directory.as_raw_fd(), c"startup".as_ptr(), libc::F_OK, 0) != 0
+            }) {
+                return Err(io::Error::from_raw_os_error(libc::ECANCELED));
             }
             Ok(())
         });
@@ -334,32 +365,71 @@ fn supervise(
             .iter()
             .filter(|(key, _)| !crate::process::storage_key(key)),
     );
+    let launch_cutoff = Arc::new(AtomicU64::new(startup_deadline));
     if request.start_before_boot_ms.is_some() {
-        let project = match &request.startup_project {
-            Some(path) => {
-                let opened = fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                    .open(path);
-                let Ok(directory) = opened else {
-                    return Ok(stopped_startup(false));
-                };
-                Some(directory)
-            }
-            None => None,
+        let directory = |path: &std::path::Path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)
         };
-        require_start_before_exec(&mut command, startup_deadline, project);
+        let pool = (request.native_startup_guard && request.startup_project.is_some())
+            .then(|| std::path::Path::new("/run/cairn-pool-capacity"));
+        let capacity = request
+            .startup_project
+            .as_deref()
+            .into_iter()
+            .chain(pool)
+            .map(directory)
+            .collect::<io::Result<Vec<_>>>();
+        let startup = request
+            .native_startup_guard
+            .then(|| directory(std::path::Path::new("/run/cairn-environment")))
+            .transpose();
+        let (Ok(capacity), Ok(startup)) = (capacity, startup) else {
+            return Ok(stopped_startup(false));
+        };
+        require_start_before_exec(
+            &mut command,
+            Arc::clone(&launch_cutoff),
+            capacity,
+            startup,
+            Some(control.as_raw_fd()),
+        );
     }
-    let mut child = match command.spawn() {
-        Err(error)
-            if request.start_before_boot_ms.is_some()
-                && matches!(error.raw_os_error(), Some(libc::ETIMEDOUT | libc::ENOSPC)) =>
-        {
-            return Ok(stopped_startup(
-                error.raw_os_error() == Some(libc::ETIMEDOUT),
-            ));
+    let mut child = loop {
+        match command.spawn() {
+            Err(error)
+                if request.startup_project.is_some()
+                    && error.raw_os_error() == Some(libc::ENOSPC) =>
+            {
+                // A failed exec never started the provider. Keep the existing
+                // cutoff and only wait on this local check for up to 30 seconds.
+                let at = boot_ms()?;
+                let until = at.saturating_add(super::protocol::DISK_RECOVERY_WINDOW_MS as u64);
+                let previous = launch_cutoff.fetch_min(until, Ordering::AcqRel);
+                let remaining = previous.min(until).saturating_sub(at);
+                if remaining == 0 || cancelled(control)? {
+                    return Ok(stopped_startup(remaining == 0));
+                }
+                std::thread::sleep(Duration::from_millis(remaining.min(250)));
+                if cancelled(control)? {
+                    return Ok(stopped_startup(false));
+                }
+            }
+            Err(error)
+                if request.start_before_boot_ms.is_some()
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(libc::ETIMEDOUT | libc::ENOSPC | libc::ECANCELED)
+                    ) =>
+            {
+                return Ok(stopped_startup(
+                    error.raw_os_error() == Some(libc::ETIMEDOUT),
+                ));
+            }
+            result => break result?,
         }
-        result => result?,
     };
     let root = child.id();
     let mut output = Vec::new();
@@ -690,6 +760,7 @@ mod tests {
                 environment,
                 start_before_boot_ms: None,
                 startup_project: None,
+                native_startup_guard: false,
                 deadline_boot_ms: boot_ms().unwrap() + remaining_ms,
             },
         )
@@ -747,6 +818,7 @@ mod tests {
             environment: crate::process::Environment::new(),
             start_before_boot_ms: Some(now),
             startup_project: None,
+            native_startup_guard: false,
             deadline_boot_ms: now + 60_000,
         };
         let result = supervise(&mut control, &request, |_, _| unreachable!()).unwrap();
@@ -757,10 +829,37 @@ mod tests {
     #[test]
     fn retained_provider_deadline_is_enforced_at_exec() {
         let mut command = Command::new("/bin/true");
-        require_start_before_exec(&mut command, boot_ms().unwrap(), None);
+        require_start_before_exec(
+            &mut command,
+            Arc::new(AtomicU64::new(boot_ms().unwrap())),
+            Vec::new(),
+            None,
+            None,
+        );
         assert_eq!(
             command.spawn().unwrap_err().raw_os_error(),
             Some(libc::ETIMEDOUT)
+        );
+    }
+
+    #[test]
+    fn retained_provider_observes_stop_published_after_the_command_was_prepared() {
+        let control = tempfile::tempdir().unwrap();
+        let startup = control.path().join("startup");
+        fs::write(&startup, []).unwrap();
+        let mut command = Command::new("/bin/true");
+        require_start_before_exec(
+            &mut command,
+            Arc::new(AtomicU64::new(boot_ms().unwrap() + 10_000)),
+            Vec::new(),
+            Some(fs::File::open(control.path()).unwrap()),
+            None,
+        );
+        assert!(command.status().unwrap().success());
+        fs::remove_file(startup).unwrap();
+        assert_eq!(
+            command.spawn().unwrap_err().raw_os_error(),
+            Some(libc::ECANCELED)
         );
     }
 

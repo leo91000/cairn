@@ -76,7 +76,6 @@ impl Execution<'_> {
         if paid_retry {
             self.mark_paid_retry_started().await?;
         }
-        let request_id = format!("{RESUME_WITH_STORAGE_GATE}{}", self.turn);
         let owner = super::super::held::Observation::for_held(self.run, &held);
         let authorization = &workspace.authorization;
         let deadline = || {
@@ -101,7 +100,9 @@ impl Execution<'_> {
                 })
                 .await
         };
-        let dispatch = async |attempted: &mut bool, pending_wait: &mut Option<NativeResume>| {
+        let dispatch = async |attempted: &mut bool,
+                              pending_wait: &mut Option<NativeResume>,
+                              wire_turn: &mut String| {
             let clock = if native {
                 let sample = tokio::time::timeout(
                     remaining(None),
@@ -123,6 +124,7 @@ impl Execution<'_> {
                 let wait_before = Instant::now() + budget;
                 let wait_until = now().saturating_add(budget.as_millis() as i64);
                 let mut continuation = plan.clone();
+                continuation["turnId"] = wire_turn.clone().into();
                 if let Some((sample, received_at)) = &clock {
                     let elapsed_budget = wait_before
                         .saturating_duration_since(*received_at)
@@ -132,8 +134,8 @@ impl Execution<'_> {
                     continuation["resumeBootId"] = sample.boot_id.clone().into();
                 }
                 let request = Request::ResumeTurn {
-                    request_id: request_id.clone(),
-                    turn_id: self.turn.clone(),
+                    request_id: format!("{RESUME_WITH_STORAGE_GATE}{wire_turn}"),
+                    turn_id: wire_turn.clone(),
                     plan: continuation,
                 };
                 let attempt = super::super::held::request_tracking_dispatch(
@@ -152,7 +154,7 @@ impl Execution<'_> {
                         let revision = self.admission_revision.clone();
                         let authorization = authorization.clone();
                         let turn = turn.clone();
-                        let controller_turn = self.turn.clone();
+                        let controller_turn = wire_turn.clone();
                         self.checkpoint
                             .decide(move |c, db| {
                                 owner.authorize_current(db, Some(&revision))?;
@@ -217,6 +219,9 @@ impl Execution<'_> {
                     deadline: now().saturating_add(budget.as_millis() as i64),
                 });
                 record_refusal(*pending_wait).await?;
+                // A refusal is valid for one dispatch, even if a later
+                // request for this same input reaches a provider.
+                *wire_turn = crate::config::id();
                 if !budget.is_zero() && !self.stopping() {
                     tokio::select! {
                         () = self.cancel.cancelled() => {},
@@ -237,6 +242,7 @@ impl Execution<'_> {
             }
         };
         let mut attempted = false;
+        let mut wire_turn = self.turn.clone();
         let mut pending_wait = saved
             .native_resume
             .filter(|resume| !matches!(resume, NativeResume::Dispatched { .. }));
@@ -244,10 +250,12 @@ impl Execution<'_> {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => Ok(None),
-                result = dispatch(&mut attempted, &mut pending_wait) => result.map(Some),
+                result = dispatch(&mut attempted, &mut pending_wait, &mut wire_turn) => result.map(Some),
             }
         } else {
-            dispatch(&mut attempted, &mut pending_wait).await.map(Some)
+            dispatch(&mut attempted, &mut pending_wait, &mut wire_turn)
+                .await
+                .map(Some)
         };
         let refusal = match response {
             Err(error) if native && !attempted => Some(error),
@@ -304,6 +312,7 @@ impl Execution<'_> {
             "RUNNER_TOKEN".into(),
             execution::secret(&self.s.config.data_dir, "runner-secret").await?,
         );
+        self.turn = wire_turn;
         workspace
             .env
             .insert("CAIRN_PROVIDER_TURN".into(), self.turn.clone());

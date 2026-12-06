@@ -1076,7 +1076,7 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
     let boot = crate::nodes::disk_capacity::PoolStamp::capture()
         .unwrap()
         .boot_id;
-    let request = |sampled_boot: &str, quota_required| {
+    let request = |sampled_boot: &str, turn: &str, quota_required| {
         Request::builder()
             .method("POST")
             .uri(format!("/runs/{attempt}/environment"))
@@ -1084,7 +1084,7 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
             .body(Body::from(
                 serde_json::to_vec(&Operation::ResumeTurn {
                     request_id: format!("{RESUME_WITH_STORAGE_GATE}{turn}"),
-                    turn_id: turn.clone(),
+                    turn_id: turn.to_owned(),
                     plan: json!({
                         "id": attempt, "runId": run, "resumeBootId": sampled_boot,
                         "resumeBeforeBootMs": crate::nodes::boot_ms() + 10_000,
@@ -1095,18 +1095,45 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
             ))
             .unwrap()
     };
+    let mut refused = Vec::new();
     for (sampled_boot, expected) in [
         (boot.clone(), RESUME_PAUSED_BY_STORAGE),
         (crate::config::id(), RESUME_DEADLINE_ELAPSED),
     ] {
+        let refused_turn = crate::config::id();
         let error = tokio::time::timeout(
             Duration::from_secs(2),
-            route(controller.clone(), request(&sampled_boot, true)),
+            route(
+                controller.clone(),
+                request(&sampled_boot, &refused_turn, true),
+            ),
         )
         .await
         .expect("pre-dispatch refusal must not wait for the guest")
         .unwrap_err();
         assert_eq!(error.code.as_deref(), Some(expected));
+        assert!(
+            crate::background_jobs::controller::native_recovery_refusal(
+                &controller.file(
+                    &attempt,
+                    crate::background_jobs::controller::NATIVE_RECOVERY_REFUSAL_FILE
+                ),
+                &attempt,
+                &refused_turn,
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        refused.push(refused_turn);
+    }
+    // A later poll must leave the old wire ID sealed even if its payload
+    // would now pass quota checks.
+    for refused_turn in refused {
+        let error = route(controller.clone(), request(&boot, &refused_turn, false))
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, "This native dispatch was already decided.");
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(100), guest.read_u8())
@@ -1114,21 +1141,24 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
             .is_err()
     );
     let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::join!(route(controller.clone(), request(&boot, false)), async {
-            let mut peer = tokio::io::BufReader::new(guest);
-            let frame = wire::read(&mut peer).await.unwrap().unwrap();
-            assert_eq!(frame["plan"]["nativeResumeQuotaRequired"], false);
-            wire::write(
-                &mut peer,
-                &Event::TurnRefused {
-                    request_id: format!("{RESUME_WITH_STORAGE_GATE}{turn}"),
-                    turn_id: turn.clone(),
-                    message: "The cutoff elapsed inside the environment.".into(),
-                },
-            )
-            .await
-            .unwrap();
-        })
+        tokio::join!(
+            route(controller.clone(), request(&boot, &turn, false)),
+            async {
+                let mut peer = tokio::io::BufReader::new(guest);
+                let frame = wire::read(&mut peer).await.unwrap().unwrap();
+                assert_eq!(frame["plan"]["nativeResumeQuotaRequired"], false);
+                wire::write(
+                    &mut peer,
+                    &Event::TurnRefused {
+                        request_id: format!("{RESUME_WITH_STORAGE_GATE}{turn}"),
+                        turn_id: turn.clone(),
+                        message: "The cutoff elapsed inside the environment.".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        )
     })
     .await
     .unwrap();
@@ -1151,6 +1181,7 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
             &turn,
         )
         .await
+        .unwrap()
         .is_some()
     );
 }
@@ -1176,7 +1207,8 @@ async fn recovered_admission_refusal_survives_removal_of_the_live_controller() {
         message,
         false,
     )
-    .await;
+    .await
+    .unwrap();
     let request = |turn: &str, operation: &str| {
         Request::builder()
             .method("GET")
@@ -1702,6 +1734,16 @@ async fn stop_seals_a_control_registered_while_its_marker_is_written() {
         crate::config::id(),
         crate::config::id(),
     );
+    let guard = controller
+        .state
+        .join("roots")
+        .join(&attempt)
+        .with_extension("e")
+        .join("startup");
+    tokio::fs::create_dir_all(guard.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&guard, []).await.unwrap();
     let admission = controller.admission.lock().await;
     let mut active = controller.active.lock().await;
     let stopping = tokio::spawn({
@@ -1716,6 +1758,10 @@ async fn stop_seals_a_control_registered_while_its_marker_is_written() {
     })
     .await
     .unwrap();
+    assert!(
+        !guard.exists(),
+        "Stop must revoke startup before waiting on admission"
+    );
     controller
         .environments
         .lock()
@@ -1740,7 +1786,10 @@ async fn stop_seals_a_control_registered_while_its_marker_is_written() {
     let path = controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE);
     let proof = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            if let Some(proof) = native_recovery_refusal(&path, &attempt, &turn).await {
+            if let Some(proof) = native_recovery_refusal(&path, &attempt, &turn)
+                .await
+                .unwrap()
+            {
                 break proof;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -4156,7 +4205,10 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
         .await
         .unwrap();
     controller.plan(&attempt).await.unwrap();
-    controller.record_native_no_start(&attempt, &turn).await;
+    controller
+        .record_native_no_start(&attempt, &turn)
+        .await
+        .unwrap();
     controller
         .leases
         .lock()
@@ -4173,9 +4225,13 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
         &turn,
     )
     .await
+    .unwrap()
     .unwrap();
     assert!(receipt.capacity);
-    controller.record_native_no_start(&attempt, &turn).await;
+    controller
+        .record_native_no_start(&attempt, &turn)
+        .await
+        .unwrap();
     assert!(
         native_recovery_refusal(
             &controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE),
@@ -4183,6 +4239,7 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
             &turn,
         )
         .await
+        .unwrap()
         .unwrap()
         .capacity
     );
@@ -4215,6 +4272,7 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
             &turn,
         )
         .await
+        .unwrap()
         .is_none()
     );
 }

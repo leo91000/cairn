@@ -228,10 +228,11 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let native_uncertain = checkpoint
         .as_ref()
         .is_some_and(RunCheckpoint::native_replay_refused);
-    let native_awaiting_input = native_uncertain
-        && checkpoint.as_ref().is_some_and(|saved| {
-            saved.native_recovery_turn.is_some() && saved.native_steering_ready != Some(true)
-        });
+    let native_awaiting_input = checkpoint.as_ref().is_some_and(|saved| {
+        saved.native_steering_ready != Some(true)
+            && (saved.native_resume_quota_required == Some(true)
+                || (native_uncertain && saved.native_recovery_turn.is_some()))
+    });
     let mut received = None;
     for message in db.conversation_messages(chat_id)? {
         let pending = matches!(
@@ -568,11 +569,19 @@ pub(super) fn continue_run(
     checkpoint.provider_failed = None;
     // Queue the cutoff with the input, before the held worker can lose its
     // environment to shutdown and leave a replacement to finish the turn.
-    let retired_wake = checkpoint.retired_native_wake.take();
+    let retired_wake = checkpoint
+        .retired_native_wake
+        .take()
+        .filter(|wake| Some(wake.id.as_str()) == wakeup_id);
     let native_continuation = keeps_session
         && run["status"] == RunStatus::Succeeded
         && run["sessionId"].is_string()
         && checkpoint.native_execution(run);
+    let fresh_wake_budget = native_continuation
+        && checkpoint.held_environment.is_none()
+        && retired_wake
+            .as_ref()
+            .is_some_and(|wake| wake.deadline.is_none());
     let native_deadline = if native_continuation {
         checkpoint
             .held_environment
@@ -585,9 +594,16 @@ pub(super) fn continue_run(
             })
             .map(|held| held.expires_at)
             .or_else(|| {
-                retired_wake
-                    .filter(|wake| Some(wake.id.as_str()) == wakeup_id)
-                    .map(|wake| wake.deadline)
+                retired_wake.map(|wake| {
+                    wake.deadline.unwrap_or_else(|| {
+                        let maximum = crate::microvm::plan::MAX_ENVIRONMENT_MS;
+                        now().saturating_add(
+                            crate::run_limits::budget_ms(agent)
+                                .unwrap_or(maximum)
+                                .min(maximum),
+                        )
+                    })
+                })
             })
     } else {
         None
@@ -630,7 +646,7 @@ pub(super) fn continue_run(
         && (wakeup_id == migrated_wakeup_id.as_deref()
             || db.unsettled_migrated_occurrence(&chat.id, run_id)?);
     if checkpoint.held_environment.is_none()
-        && checkpoint.native_resume.is_none()
+        && (checkpoint.native_resume.is_none() || fresh_wake_budget)
         && !resumes_migrated_wait
     {
         checkpoint.remaining_ms = Some(crate::run_limits::budget_ms(agent));

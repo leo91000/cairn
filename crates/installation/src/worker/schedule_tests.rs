@@ -3913,12 +3913,24 @@ async fn confirmed_native_startup_retry_keeps_quota_gate_and_cutoff() {
             "prepared": { "backend": "native", "isolated": true },
             "runnerId": "attempt", "launched": true, "launchedTurn": "current",
             "launchedTurnBefore": "previous", "completed": false, "providerFailed": true,
-            "providerFailureAttempt": "attempt", "terminalCode": 1,
+            "providerFailureAttempt": "attempt",
             "nativeResume": { "state": "dispatched", "deadline": deadline },
             "nativeResumeQuotaRequired": true,
             "nativeRecoveryTurn": "controller-turn",
             "retryCause": { "kind": "connection", "message": "Startup disconnected.", "startup": true },
         }))?;
+        assert!(saved.confirmed_provider_failure().is_none());
+        let mut receipt = crate::background_jobs::controller::TurnReceipt {
+            attempt_id: "attempt".into(),
+            generation: "generation".into(),
+            turn_id: "other-turn".into(),
+            code: 1,
+            log_start: 0,
+            log_end: 0,
+        };
+        assert!(!saved.record_provider_retry_receipt(&receipt));
+        receipt.turn_id = "controller-turn".into();
+        assert!(saved.record_provider_retry_receipt(&receipt));
         let cause = saved.confirmed_provider_failure().unwrap().clone();
         assert!(super::super::retry::schedule_in(db, "run", &mut saved, &state, cause)?);
         assert_eq!(saved.native_resume, Some(NativeResume::Preparing { deadline }));

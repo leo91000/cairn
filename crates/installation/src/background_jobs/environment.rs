@@ -323,7 +323,8 @@ pub async fn serve(
                                         let startup_project = (start_before_boot_ms.is_some()
                                             && plan["nativeResumeQuotaRequired"] == true)
                                             .then(|| PathBuf::from(text(&plan, "projectRoot")));
-                                        let helper = spawn_turn((command, credentials), &executable, (deadline, start_before_boot_ms, startup_project), turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
+                                        let startup_guard = start_before_boot_ms.is_some() && initial["nativeStartupGuard"] == true;
+                                        let helper = spawn_turn((command, credentials), &executable, (deadline, start_before_boot_ms, startup_project, startup_guard), turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
                                         turn = Some((turn_id.clone(), helper));
                                         job_admission = plan["chat"]["planning"] != true && plan["chat"]["sandbox"] != "read-only";
                                         turns.insert(turn_id, plan);
@@ -401,14 +402,14 @@ fn native_resume_cutoff(plan: &Value) -> Option<u64> {
 fn spawn_turn(
     prepared: (Launch, TurnCredentials),
     executable: &std::path::Path,
-    admission: (u64, Option<u64>, Option<PathBuf>),
+    admission: (u64, Option<u64>, Option<PathBuf>, bool),
     turn_id: String,
     events: mpsc::Sender<Event>,
     stop: TurnStop,
     poisoned: CancellationToken,
 ) -> Result<tokio::task::JoinHandle<Result<()>>> {
     let (launch, credentials) = prepared;
-    let (deadline_boot_ms, start_before_boot_ms, startup_project) = admission;
+    let (deadline_boot_ms, start_before_boot_ms, startup_project, native_startup_guard) = admission;
     let args = [vec![launch.program], launch.args].concat();
     let (parent, child_control) = std::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;
@@ -435,6 +436,7 @@ fn spawn_turn(
         program: Some(args),
         start_before_boot_ms,
         startup_project,
+        native_startup_guard,
         deadline_boot_ms,
     };
     helper
@@ -667,7 +669,12 @@ mod credential_tests {
         let turn = spawn_turn(
             (launch, TurnCredentials(None)),
             &std::env::current_exe().unwrap(),
-            (super::super::process::boot_ms().unwrap() + 5000, None, None),
+            (
+                super::super::process::boot_ms().unwrap() + 5000,
+                None,
+                None,
+                false,
+            ),
             "provider-turn".into(),
             events,
             stop,

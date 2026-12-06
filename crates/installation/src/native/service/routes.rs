@@ -501,8 +501,10 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             use super::super::disk_recovery::failed_job;
             use crate::background_jobs::{
                 DiskRecovery, Outcome,
+                controller::{NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal},
                 protocol::{
-                    ACTIVITY_WITH_DISK_RECOVERY, Event, RESUME_WITH_STORAGE_GATE,
+                    ACTIVITY_WITH_DISK_RECOVERY, Event, RESUME_DEADLINE_ELAPSED,
+                    RESUME_PAUSED_BY_STORAGE, RESUME_WAITING_FOR_QUOTA, RESUME_WITH_STORAGE_GATE,
                     Request as Operation, resume_deadline_elapsed, resume_paused_by_storage,
                 },
             };
@@ -547,14 +549,36 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 )),
                 _ => None,
             };
-            if let Some((boot, deadline, _, _)) = &resume
-                && controller
+            let _turn_dispatch = if let Some((boot, deadline, _, turn)) = &resume {
+                uuid(id)?;
+                uuid(turn)?;
+                let gate = controller.starting.lock(&format!("{id}/{turn}")).await;
+                let control = control
+                    .as_ref()
+                    .ok_or_else(|| Error::unavailable("Execution environment is not active."))?;
+                if control.native_turn_was_forwarded(turn).await
+                    || native_recovery_refusal(
+                        &controller.file(id, NATIVE_RECOVERY_REFUSAL_FILE),
+                        id,
+                        turn,
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Err(Error::conflict("This native dispatch was already decided."));
+                }
+                if controller
                     .continuation_deadline(id, boot, *deadline)
                     .await
                     .is_none()
-            {
-                return Err(resume_deadline_elapsed());
-            }
+                {
+                    controller.record_native_no_start(id, turn).await?;
+                    return Err(resume_deadline_elapsed());
+                }
+                Some(gate)
+            } else {
+                None
+            };
             let gated_resume = resume.is_some();
             let storage = if gated_resume
                 || matches!(
@@ -608,7 +632,12 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                         job_id: None,
                     })
                     .into_response()),
-                    Operation::ResumeTurn { .. } => Err(resume_paused_by_storage()),
+                    Operation::ResumeTurn { .. } => {
+                        if let Some((_, _, _, turn)) = &resume {
+                            controller.record_native_no_start(id, turn).await?;
+                        }
+                        Err(resume_paused_by_storage())
+                    }
                     _ => Err(Error::coded(
                         504,
                         "environment_observation_delayed",
@@ -629,9 +658,21 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                             storage_paused,
                         ),
                     )
-                    .await?;
+                    .await;
+                if reply.as_ref().is_err_and(|error| {
+                    matches!(
+                        error.code.as_deref(),
+                        Some(
+                            RESUME_PAUSED_BY_STORAGE
+                                | RESUME_WAITING_FOR_QUOTA
+                                | RESUME_DEADLINE_ELAPSED
+                        )
+                    )
+                }) {
+                    controller.record_native_no_start(id, &turn).await?;
+                }
                 controller
-                    .retain_native_resume_refusal(id, &turn, reply)
+                    .retain_native_resume_refusal(id, &turn, reply?)
                     .await?
             } else {
                 control.request(operation).await?
@@ -701,7 +742,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 id,
                 turn,
             )
-            .await
+            .await?
             .ok_or_else(|| Error::not_found("No native recovery refusal for this turn."))?;
             serde_json::to_value(refusal)?
         }
@@ -722,7 +763,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                         id,
                         turn,
                     )
-                    .await
+                    .await?
                     {
                         return Err(Error::coded(
                             409,

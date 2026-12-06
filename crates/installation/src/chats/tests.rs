@@ -1089,6 +1089,25 @@ async fn steering_waits_for_the_recovered_native_turn_to_acknowledge_input() {
                     ..Default::default()
                 },
             )?;
+            let failed = db.run("run")?.unwrap();
+            for state in [
+                NativeResume::Preparing { deadline },
+                NativeResume::WaitingForStorage { deadline },
+            ] {
+                let mut unsent = saved.clone();
+                unsent.native_recovery_turn = None;
+                unsent.native_resume_quota_required = Some(true);
+                unsent.native_resume = Some(state);
+                unsent.store_in(db, "run")?;
+                assert_eq!(
+                    super::turns::unsent(db, "chat", &failed)?
+                        .held
+                        .first()
+                        .map(|msg| msg.id.as_str()),
+                    Some("fresh")
+                );
+            }
+            saved.store_in(db, "run")?;
             settle_turn(db, "chat", &db.run("run")?.unwrap())?;
             assert_eq!(
                 find_message(db, "chat", "fresh")?.unwrap().status,
@@ -1109,12 +1128,13 @@ async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adop
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            for (handoff, wakeup, retired) in [
-                (false, None, false),
-                (false, Some("wakeup"), false),
-                (true, Some("wakeup"), false),
-                (false, Some("wakeup"), true),
-                (false, Some("other-wakeup"), true),
+            for (handoff, wakeup, retired, fresh_budget) in [
+                (false, None, false, false),
+                (false, Some("wakeup"), false, false),
+                (true, Some("wakeup"), false, false),
+                (false, Some("wakeup"), true, false),
+                (false, Some("wakeup"), true, true),
+                (false, Some("other-wakeup"), true, false),
             ] {
                 let id = crate::config::id();
                 let run = db.add_run_fixture(
@@ -1134,7 +1154,7 @@ async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adop
                 if retired {
                     saved.retired_native_wake = Some(RetiredNativeWake {
                         id: "wakeup".into(),
-                        deadline,
+                        deadline: (!fresh_budget).then_some(deadline),
                     });
                 } else {
                     saved.held_environment = Some(HeldEnvironment {
@@ -1161,10 +1181,11 @@ async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adop
                     saved.native_resume_quota_required,
                     (guarded && wakeup.is_some()).then_some(true)
                 );
-                assert_eq!(
-                    saved.native_resume,
-                    guarded.then_some(NativeResume::Preparing { deadline })
-                );
+                if fresh_budget {
+                    assert!(matches!(saved.native_resume, Some(NativeResume::Preparing { deadline: fresh }) if fresh > deadline));
+                } else {
+                    assert_eq!(saved.native_resume, guarded.then_some(NativeResume::Preparing { deadline }));
+                }
             }
             Ok(())
         })
