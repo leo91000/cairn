@@ -981,12 +981,12 @@ async function runInstallationSubdomainJourney(
       await page.getByRole('button', { name: /^(Send|Queue)$/, exact: true }).click()
       await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
 
+      await page.goto(`${hostedOrigin}/settings`)
+      await expect(page.getByRole('button', { name: 'Add passkey', exact: true })).toHaveCount(0)
+      await expect(page.getByRole('button', { name: 'Send confirmation code', exact: true })).toHaveCount(0)
+      await page.getByRole('button', { name: 'Open account settings', exact: true }).click()
+      await expect(page).toHaveURL(new RegExp(`^${origin}/installations/${installation.slug}/settings/account\\?return_to=`))
       if (browserName !== 'webkit') {
-        await page.goto(`${hostedOrigin}/settings`)
-        await expect(page.getByRole('button', { name: 'Add passkey', exact: true })).toHaveCount(0)
-        await expect(page.getByRole('button', { name: 'Send confirmation code', exact: true })).toHaveCount(0)
-        await page.getByRole('button', { name: 'Open account settings', exact: true }).click()
-        await expect(page).toHaveURL(new RegExp(`^${origin}/installations/${installation.slug}/settings/account\\?return_to=`))
         const cdp = await page.context().newCDPSession(page)
         await cdp.send('WebAuthn.enable')
         await cdp.send('WebAuthn.addVirtualAuthenticator', {
@@ -1003,11 +1003,12 @@ async function runInstallationSubdomainJourney(
         await expect(page.getByText('My passkey', { exact: true })).toBeVisible()
         await page.getByRole('button', { name: 'Add Google', exact: true }).click()
         await expect(page.getByRole('button', { name: 'Remove Google subdomain-owner@example.test', exact: true })).toBeVisible()
-        await page.getByRole('button', { name: 'Back to installation', exact: true }).click()
-        await expect(page).toHaveURL(conversationReturnUrl)
-        await page.goto(`${hostedOrigin}/chats/${chat.slug}`)
-        await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
       }
+
+      await page.getByRole('button', { name: 'Back to installation', exact: true }).click()
+      await expect(page).toHaveURL(conversationReturnUrl)
+      await page.goto(`${hostedOrigin}/chats/${chat.slug}`)
+      await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
 
       // Opening Settings then Account from a conversation preserves the conversation as Back to Cairn across origins.
       await page.getByRole('link', { name: 'Settings', exact: true }).click()
