@@ -178,32 +178,24 @@ async fn same_engine_merge_keeps_the_conversation_model_on_implicit_follow_up() 
     )
     .await
     .unwrap();
-    let chat = s
-        .chat_create(json!({ "agentId": source["id"] }))
+    let (chat, run) = s
+        .chat_run_fixture(source["id"].as_str().unwrap(), None, "Inspect")
         .await
         .unwrap();
-    let task = json!({
-        "id": chat["id"],
-        "name": "Existing task",
-        "prompt": "Inspect",
-        "agentId": source["id"],
-    });
-    let mut run = s.snapshot(task, "chat").await.unwrap();
-    run["taskId"] = chat["id"].clone();
-    run["snapshot"]["task"]["id"] = chat["id"].clone();
-    run["status"] = "succeeded".into();
+    let run_id = run["id"].as_str().unwrap();
+    s.chat_acknowledge(run_id, run["chatExecution"]["messageId"].as_str().unwrap())
+        .await
+        .unwrap();
+    common::set_checkpoint(&s.store, run_id, json!({ "completed": true })).await;
     s.store
-        .transaction({
-            let mut chat = chat.clone();
-            let run = run.clone();
-            move |db| {
-                db.add_run_fixture(&run, None)?;
-                db.save_checkpoint_boundary(run["id"].as_str().unwrap(), &json!({}))?;
-                chat["runId"] = run["id"].clone();
-                db.save_conversation_boundary(&chat)?;
-                Ok(())
-            }
-        })
+        .change_run(
+            run_id,
+            cairn_installation::runs::RunChanges {
+                status: Some(RunStatus::Succeeded),
+                finished_at: Some(Some(cairn_installation::config::now())),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     s.chat_send(

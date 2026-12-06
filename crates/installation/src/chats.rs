@@ -531,11 +531,14 @@ pub(crate) fn detail(db: &Db<'_>, id: &str) -> Result<Value> {
 fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
     let chat = conversation(db, id)?;
     let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
-    let next_selection = if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active {
-        crate::coding_agent_configuration::next_selection(db, &chat.agent_id, run.as_ref())?
-    } else {
-        None
-    };
+    // A run can have history without an execution assignment.
+    let can_select = run.as_ref().is_none_or(|run| run["snapshot"].is_object());
+    let next_selection =
+        if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active && can_select {
+            crate::coding_agent_configuration::next_selection(db, &chat.agent_id, run.as_ref())?
+        } else {
+            None
+        };
     let mut result = serde_json::to_value(conversation_view_with_run(db, chat, run.as_ref())?)?;
     if let Some(selection) = next_selection {
         result["nextSelection"] = serde_json::to_value(selection)?;

@@ -1,6 +1,4 @@
-//! Integration tests for ADR-0094: Clock ("Horloge") hook rules, overlap guard
-//! (`RuleConversationWorking`), manual `run_now` & `preview_schedule`, outcome
-//! simplification (`completed` / `blocked`), and SQLite v38 -> v39 migration.
+//! Clock rule scheduling, overlap, manual triggering and outcome reporting.
 mod common;
 
 use axum::{Router, body::Body, http::StatusCode};

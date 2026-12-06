@@ -10,6 +10,8 @@ VALUES ('00000000-0000-4000-8000-000000000001','scheduled','Scheduled','agent','
         'revision',0,0,'cleaning',130,100);
 INSERT INTO chat_messages(id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at)
 VALUES ('answer','00000000-0000-4000-8000-000000000001','revision','','','','','','queue','delivered',100);
+INSERT INTO chat_questions(id,chat_id,run_id,blocking,source,status)
+VALUES ('retired-question','00000000-0000-4000-8000-000000000001','run',1,'codex','pending');
 INSERT INTO question_answers VALUES ('answer','retired','legacy',NULL),('answer','current','current','A comment');
 INSERT INTO question_legacy_answer_items VALUES ('answer','retired',0,'Ambiguous input');
 INSERT INTO question_answer_choices VALUES ('answer','current',0,'selected');

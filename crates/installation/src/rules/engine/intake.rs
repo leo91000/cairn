@@ -324,9 +324,8 @@ pub(super) async fn sweep(s: &Service) -> Result<()> {
                 "DELETE FROM hook_rule_conversation_counts WHERE counted_at<=?",
                 [now() - 3_600_000],
             )?;
-            // Delivery receipts outlive quiet triggerings while another listener is
-            // deferred. A pending Clock slot can already have a receipt after a v38
-            // upgrade. Counted receipts meter the hour independently of history.
+            // A receipt prevents duplicate delivery while a listener or Clock slot
+            // is pending. Counted receipts meter the hour independently of history.
             db.0.execute(
                 "DELETE FROM hook_rule_receipts WHERE (counted_at IS NULL OR counted_at<=?1) \
                  AND NOT EXISTS(SELECT 1 FROM plugin_hook_events e WHERE e.id=hook_rule_receipts.event_id) \

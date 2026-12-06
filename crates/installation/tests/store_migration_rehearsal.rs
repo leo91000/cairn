@@ -66,6 +66,10 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     for (sql, expected) in [
         ("SELECT data FROM kv", "true"),
         ("SELECT data FROM records WHERE kind='node-volumes'", "{}"),
+        (
+            "SELECT status FROM chat_questions WHERE blocking=0",
+            "cancelled",
+        ),
         ("SELECT comment FROM question_answers", "A comment"),
         ("SELECT option_id FROM question_answer_choices", "selected"),
         (
