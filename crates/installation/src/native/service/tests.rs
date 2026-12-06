@@ -1063,7 +1063,10 @@ async fn recovered_wake_can_wait_through_a_generic_storage_pause() {
         tokio::time::sleep(Duration::from_millis(20)).await;
         paused.store(false, Ordering::Release);
     });
-    assert_eq!(result.unwrap(), Some(clock.boot_ms + 5_000));
+    assert_eq!(
+        result.unwrap().map(|gate| gate.deadline),
+        Some(clock.boot_ms + 5_000)
+    );
 }
 
 #[tokio::test]

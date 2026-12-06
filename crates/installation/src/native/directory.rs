@@ -1360,12 +1360,17 @@ pub(super) fn require_retained_tree(workload: &Path) -> Result<()> {
 }
 
 pub(super) fn work_pool_protected(state: &Path) -> Result<bool> {
+    let (free, reserve) = work_pool_headroom(state)?;
+    Ok(free <= reserve)
+}
+
+pub(super) fn work_pool_headroom(state: &Path) -> Result<(u64, u64)> {
     // Project statfs can report a virtual quota. Observe the whole
     // pool here; the independent capacity monitor handles task limits.
     let pool = workspace::data_root(state);
     if super::disk::active_allowances_only(state) {
         let (_, free) = storage::policy::physical_space(&pool)?;
-        return Ok(free <= super::disk::METADATA_RESERVE);
+        return Ok((free, super::disk::METADATA_RESERVE));
     }
     let (total, free) = storage::policy::space(&pool)?;
     let policy = match std::fs::read(state.join("storage-policy.json")) {
@@ -1376,7 +1381,7 @@ pub(super) fn work_pool_protected(state: &Path) -> Result<bool> {
         Err(error) => return Err(error.into()),
     };
     let reserve = super::disk::physical_reserve(state, &pool, &policy, total);
-    Ok(free <= reserve.max(super::disk::MIB))
+    Ok((free, reserve.max(super::disk::MIB)))
 }
 
 fn observe(volume: std::sync::Weak<Volume>) {

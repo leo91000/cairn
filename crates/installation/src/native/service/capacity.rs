@@ -2,7 +2,7 @@ use super::super::capacity::Capacity;
 use super::super::disk_recovery::{Observation, Pressure};
 use super::super::quota::{RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES};
 use super::*;
-use crate::background_jobs::{Outcome, Receipt};
+use crate::background_jobs::{Outcome, Receipt, controller::NativeResumeAdmission};
 use std::os::unix::fs::MetadataExt;
 
 static QUOTA_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -44,7 +44,7 @@ impl Controller {
         quota_required: bool,
         storage_paused: impl Fn() -> bool,
         quota_cutoff: &mut Option<u64>,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<NativeResumeAdmission>> {
         use crate::background_jobs::protocol::{
             DISK_RECOVERY_WINDOW_MS, resume_deadline_elapsed, resume_paused_by_storage,
             resume_waiting_for_quota,
@@ -62,7 +62,7 @@ impl Controller {
         if self.native_stop_pending(id) {
             return Err(Error::conflict("The execution environment is stopping."));
         }
-        if let Some(sample) = sample
+        if let Some((sample, _)) = sample
             && matches!(
                 sample.pressure,
                 Pressure::Available {
@@ -78,7 +78,7 @@ impl Controller {
         }
         if storage_paused()
             || (quota_required
-                && sample.is_none_or(|sample| {
+                && sample.is_none_or(|(sample, _)| {
                     !matches!(
                         sample.pressure,
                         Pressure::Available {
@@ -89,7 +89,10 @@ impl Controller {
         {
             return Err(resume_paused_by_storage());
         }
-        Ok(Some(deadline))
+        Ok(Some(NativeResumeAdmission {
+            deadline,
+            pool_reserve: sample.map_or(0, |(_, reserve)| reserve),
+        }))
     }
 
     pub(super) async fn wait_for_recovered_quota(
@@ -100,7 +103,7 @@ impl Controller {
         quota_required: bool,
         storage_paused: impl Fn() -> bool,
         stop: &CancellationToken,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<NativeResumeAdmission>> {
         use crate::background_jobs::protocol::{
             NATIVE_RECOVERY_ADMISSION_REFUSED, RESUME_PAUSED_BY_STORAGE,
         };
@@ -141,11 +144,11 @@ impl Controller {
         }
     }
 
-    pub(super) async fn resume_quota_sample(&self, id: &str) -> Option<Observation> {
+    pub(super) async fn resume_quota_sample(&self, id: &str) -> Option<(Observation, u64)> {
         let run = self.capacity.lock().await.attempts.get(id)?.run.clone();
         self.disk_recovery_sample(&run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
             .await
-            .filter(|sample| sample.quota_bytes.is_some())
+            .filter(|(sample, _)| sample.quota_bytes.is_some())
     }
 
     async fn disk_recovery_sample(
@@ -153,7 +156,7 @@ impl Controller {
         run: &str,
         minimum_free_bytes: u64,
         minimum_free_inodes: u64,
-    ) -> Option<Observation> {
+    ) -> Option<(Observation, u64)> {
         let permit = QUOTA_PROBES.try_acquire().ok()?;
         let (state, run) = (self.state.clone(), run.to_owned());
         let sampled_at = std::time::Instant::now();
@@ -161,31 +164,36 @@ impl Controller {
             // Hold the permit in the blocking task. A stuck kernel read must
             // not enqueue another read each time supervision gets a tick.
             let _permit = permit;
-            if super::super::directory::work_pool_protected(&state)? {
-                return Ok((Pressure::PoolFull, None));
+            let (free, reserve) = super::super::directory::work_pool_headroom(&state)?;
+            if free <= reserve {
+                return Ok((Pressure::PoolFull, None, reserve));
             }
-            super::super::quota::recovery_pressure(
+            let (pressure, quota) = super::super::quota::recovery_pressure(
                 &state,
                 &run,
                 minimum_free_bytes,
                 minimum_free_inodes,
-            )
+            )?;
+            Ok::<_, Error>((pressure, quota, reserve))
         });
         let sample = tokio::time::timeout(Duration::from_millis(500), sample)
             .await
             .ok()?
             .ok()?;
-        let (pressure, quota_bytes) = sample.unwrap_or((Pressure::Unconfirmed, None));
-        Some(Observation {
-            pressure,
-            quota_bytes,
-            sampled_at,
-        })
+        let (pressure, quota_bytes, reserve) = sample.unwrap_or((Pressure::Unconfirmed, None, 0));
+        Some((
+            Observation {
+                pressure,
+                quota_bytes,
+                sampled_at,
+            },
+            reserve,
+        ))
     }
 
     pub(super) async fn diagnose_disk_after_exit(&self, id: &str, run: &str) {
         if self.capacity.lock().await.disk_recovery_pending(id)
-            && let Some(sample) = self.disk_recovery_sample(run, 0, 1).await
+            && let Some((sample, _)) = self.disk_recovery_sample(run, 0, 1).await
         {
             let diagnosis = self.capacity.lock().await.observe_disk_recovery(id, sample);
             if let Some(message) = diagnosis {
@@ -211,15 +219,14 @@ impl Controller {
         let pending = plan["environmentProtocol"] == 1
             && self.capacity.lock().await.disk_recovery_pending(id);
         let pressure = if pending {
-            Some(
-                self.disk_recovery_sample(run, 0, 1)
-                    .await
-                    .unwrap_or_else(|| Observation {
-                        pressure: Pressure::ProbeUnavailable,
-                        quota_bytes: None,
-                        sampled_at: std::time::Instant::now(),
-                    }),
-            )
+            Some(self.disk_recovery_sample(run, 0, 1).await.map_or_else(
+                || Observation {
+                    pressure: Pressure::ProbeUnavailable,
+                    quota_bytes: None,
+                    sampled_at: std::time::Instant::now(),
+                },
+                |(sample, _)| sample,
+            ))
         } else {
             None
         };

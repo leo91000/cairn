@@ -1862,7 +1862,7 @@ impl Controller {
         } else {
             identity.clone()
         };
-        let bindings = self
+        let bindings = match self
             .prepare_files(
                 plan.clone(),
                 identity.clone(),
@@ -1875,7 +1875,26 @@ impl Controller {
                 preparation,
                 ready_usage,
             )
-            .await?;
+            .await
+        {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                if let Some(turn) = plan["turnId"].as_str()
+                    && plan["nativeRecoveryBeforeBootMs"].is_u64()
+                    && crate::nodes::disk_capacity::native_preparation_refused(
+                        error.status,
+                        Some(&error.message),
+                        error.code.as_deref(),
+                    )
+                {
+                    // This attempt is registered, but no unit or control connection
+                    // was submitted. The registration prevents a second start.
+                    self.record_native_refusal(id, turn, &error.message, true)
+                        .await?;
+                }
+                return Err(error);
+            }
+        };
         let stage = self.data.join("runs").join(text(plan, "runId"));
         let temporary = block::temporary(&self.state, text(plan, "runId")).await?;
         let docker_data = if administrator {

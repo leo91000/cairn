@@ -8,6 +8,12 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Notify};
 
+#[derive(Clone, Copy)]
+pub(crate) struct NativeResumeAdmission {
+    pub deadline: u64,
+    pub pool_reserve: u64,
+}
+
 pub(crate) const TURN_RECEIPT_TERMINAL: &str = "environment_turn_receipt_terminal";
 pub(crate) const ANTIGRAVITY_TURN_NOT_ADMITTED: &str = "antigravity_turn_not_admitted";
 pub(crate) const UNSTARTED_TURN_FILE: &str = "unstarted-turn";
@@ -481,7 +487,7 @@ impl Control {
         &self,
         request: Request,
         storage_paused: StoragePaused<'_>,
-        verify_storage: impl Future<Output = Result<Option<u64>>> + Send,
+        verify_storage: impl Future<Output = Result<Option<NativeResumeAdmission>>> + Send,
     ) -> Result<Event> {
         self.request_with_storage_gate(request, Some(storage_paused), verify_storage)
             .await
@@ -491,7 +497,7 @@ impl Control {
         &self,
         mut request: Request,
         storage_paused: Option<StoragePaused<'_>>,
-        verify_storage: impl Future<Output = Result<Option<u64>>> + Send,
+        verify_storage: impl Future<Output = Result<Option<NativeResumeAdmission>>> + Send,
     ) -> Result<Event> {
         let _transition = if matches!(request, Request::ResumeTurn { .. } | Request::Close { .. }) {
             Some(self.transition.lock().await)
@@ -582,12 +588,12 @@ impl Control {
                 }
             }
             let storage = verify_storage.await;
-            let lease_deadline = storage.as_ref().ok().copied().flatten();
+            let admission = storage.as_ref().ok().copied().flatten();
             self.mark_dispatch(&request, storage_paused, storage.map(|_| ()))
                 .await?;
-            if let (Some(until), Request::ResumeTurn { plan, .. }) = (lease_deadline, &mut request)
-            {
-                plan["resumeBeforeBootMs"] = until.into();
+            if let (Some(verified), Request::ResumeTurn { plan, .. }) = (admission, &mut request) {
+                plan["resumeBeforeBootMs"] = verified.deadline.into();
+                plan["nativeStartupPoolReserve"] = verified.pool_reserve.into();
             }
             if let Some(storage_paused) = storage_paused {
                 return channel

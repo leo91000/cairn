@@ -248,18 +248,17 @@ impl Execution<'_> {
                 // A refusal is valid for one dispatch, even if a later
                 // request for this same input reaches a provider.
                 *wire_turn = crate::config::id();
-                let poll = if quota_deadline.is_some() {
+                generic_pauses += 1;
+                // Pace long generic waits between two fast polling windows.
+                // Recheck promptly at the end so a last-minute thaw can start.
+                let fast_before_cutoff = Duration::from_secs(30);
+                let poll = if quota_deadline.is_some()
+                    || generic_pauses <= 40
+                    || budget <= fast_before_cutoff
+                {
                     Duration::from_millis(250)
                 } else {
-                    generic_pauses += 1;
-                    // Extended generic pauses keep the original hold. Pace their
-                    // durable proofs after the initial burst to avoid exhausting
-                    // the ledger while a paused environment is still valid.
-                    if generic_pauses <= 40 {
-                        Duration::from_millis(250)
-                    } else {
-                        Duration::from_secs(15)
-                    }
+                    Duration::from_secs(15).min(budget - fast_before_cutoff)
                 };
                 if !budget.is_zero() && !self.stopping() {
                     tokio::select! {
