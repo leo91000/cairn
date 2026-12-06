@@ -930,6 +930,242 @@ async fn gateway_catalog_reuses_validated_tools_without_waiting_for_upstream_or_
     upstream.wait().await.unwrap();
 }
 
+/// A legacy-only server that, like Slack's, rejects a request whose `_meta`
+/// announces a protocol version other than the one its session negotiated.
+const LEGACY_SESSION_SERVER: &str = r#"
+const { createServer } = require('node:http');
+const VERSION = '2025-11-25';
+const server = createServer(async (incoming, response) => {
+    let body = '';
+    for await (const chunk of incoming) body += chunk;
+    if (incoming.method !== 'POST') {
+        response.writeHead(incoming.method === 'DELETE' ? 200 : 405).end();
+        return;
+    }
+    const request = JSON.parse(body);
+    const announced = request.params?._meta?.['io.modelcontextprotocol/protocolVersion'];
+    if (request.method === 'server/discover' || (announced !== undefined && announced !== VERSION)) {
+        response.writeHead(400).end();
+        return;
+    }
+    if (request.id === undefined) {
+        response.writeHead(202).end();
+        return;
+    }
+    let result;
+    if (request.method === 'initialize') {
+        result = {
+            protocolVersion: VERSION,
+            capabilities: { tools: {}, resources: {} },
+            serverInfo: { name: 'legacy-session-fixture', version: '1' },
+        };
+    } else if (request.method === 'tools/list') {
+        result = { tools: [{ name: 'legacy_fixture', inputSchema: { type: 'object' } }] };
+    } else if (request.method === 'resources/list') {
+        result = { resources: [] };
+    } else if (request.method === 'tools/call' && request.params.arguments.mode === 'unauthorized') {
+        response.writeHead(401).end();
+        return;
+    } else if (request.method === 'tools/call' && request.params.arguments.mode === 'forbidden') {
+        response.writeHead(403).end();
+        return;
+    } else if (request.method === 'tools/call' && request.params.arguments.mode === 'rpc_error') {
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32602, message: 'Invalid arguments' } }));
+        return;
+    } else if (request.method === 'tools/call') {
+        const forwarded = Object.keys(request.params._meta ?? {}).join(',');
+        result = { content: [{ type: 'text', text: forwarded }] };
+    } else {
+        result = {};
+    }
+    response.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': 'legacy-session' });
+    response.end(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }));
+});
+server.listen(0, '127.0.0.1', () => console.log(`http://127.0.0.1:${server.address().port}/mcp`));
+"#;
+
+#[tokio::test]
+async fn gateway_translates_modern_agent_requests_for_legacy_servers_and_keeps_the_connection_state()
+ {
+    let root = TempDir::new().unwrap();
+    std::fs::create_dir(root.path().join("home")).unwrap();
+    let mut upstream = tokio::process::Command::new("node")
+        .args(["-e", LEGACY_SESSION_SERVER])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let upstream_url = BufReader::new(upstream.stdout.take().unwrap())
+        .lines()
+        .next_line()
+        .await
+        .unwrap()
+        .unwrap();
+    let (s, origin, server) = served(&root).await;
+    let connection = s
+        .mcp_fixture(
+            json!({
+                "name": "Legacy session fixture",
+                "url": upstream_url,
+                "allowPrivateNetwork": true,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let connection_id = connection["id"].as_str().unwrap();
+    let state = || async {
+        let server = s.mcps.server(&s, connection_id).await.unwrap();
+        let server = serde_json::to_value(server).unwrap();
+        (server["state"].clone(), server["error"].clone())
+    };
+    s.mcps.test(&s, connection_id).await.unwrap();
+    assert_eq!(state().await, (json!("connected"), json!("")));
+
+    let run = manual_run(&s, "Legacy gateway", "Fixture only").await;
+    s.store
+        .change_run(
+            run["id"].as_str().unwrap(),
+            cairn_installation::runs::RunChanges {
+                status: Some(RunStatus::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let config = s.mcps.run_configuration(&s, &run).await.unwrap();
+    let token = config["env"]["CAIRN_MCP_RUN_TOKEN"].as_str().unwrap();
+
+    // Requests shaped like Claude Code's: the modern version in headers and `_meta`.
+    let http = reqwest::Client::new();
+    let endpoint = format!("{origin}/mcp-gateway/{connection_id}");
+    let modern = |method: &str, mut params: Value| {
+        params["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2026-07-28".into();
+        params["_meta"]["io.modelcontextprotocol/clientInfo"] = json!({
+            "name": "claude-code",
+            "version": "1",
+        });
+        params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({});
+        http.post(&endpoint)
+            .bearer_auth(token)
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", method)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params,
+            }))
+    };
+
+    let listed: Value = modern("resources/list", json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["result"]["resources"], json!([]), "{listed}");
+
+    let called: Value = modern(
+        "tools/call",
+        json!({
+            "name": "legacy_fixture",
+            "arguments": {},
+            "_meta": { "progressToken": "fixture-progress" },
+        }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        called["result"]["content"][0]["text"], "progressToken",
+        "{called}"
+    );
+    assert_eq!(state().await, (json!("connected"), json!("")));
+
+    // A request the upstream answered with an error is that request's outcome.
+    let refused: Value = modern(
+        "tools/call",
+        json!({ "name": "legacy_fixture", "arguments": { "mode": "rpc_error" } }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert_eq!(
+        refused["error"]["message"],
+        "MCP server could not complete the request."
+    );
+    let unknown: Value = modern("logging/setLevel", json!({ "level": "info" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unknown["error"]["message"], "Method not found");
+    assert_eq!(state().await, (json!("connected"), json!("")));
+
+    // Withdrawn access after connecting still belongs to the connection.
+    let forbidden: Value = modern(
+        "tools/call",
+        json!({ "name": "legacy_fixture", "arguments": { "mode": "forbidden" } }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(forbidden.get("result").is_none(), "{forbidden}");
+    assert_eq!(
+        state().await,
+        (json!("error"), json!("The MCP server refused access."))
+    );
+
+    s.mcps.test(&s, connection_id).await.unwrap();
+    assert_eq!(state().await, (json!("connected"), json!("")));
+    let unauthorized: Value = modern(
+        "tools/call",
+        json!({ "name": "legacy_fixture", "arguments": { "mode": "unauthorized" } }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    assert!(unauthorized.get("result").is_none(), "{unauthorized}");
+    assert_eq!(state().await.0, json!("needs-auth"));
+
+    s.mcps.test(&s, connection_id).await.unwrap();
+    assert_eq!(state().await, (json!("connected"), json!("")));
+
+    // Losing the upstream is still a connection failure.
+    upstream.kill().await.unwrap();
+    upstream.wait().await.unwrap();
+    let unreachable: Value = modern("resources/list", json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(unreachable.get("result").is_none(), "{unreachable}");
+    assert_eq!(state().await.0, json!("error"));
+
+    server.abort();
+}
+
 #[tokio::test]
 async fn gateway_bounds_completed_results_without_changing_schemas_grants_or_effect_count() {
     let root = TempDir::new().unwrap();
