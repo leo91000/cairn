@@ -113,19 +113,20 @@ impl Store {
         enable_wal(&writer, Duration::from_secs(5))?;
         // Allow durable writes on a slow disk to finish under contention.
         writer.busy_timeout(Duration::from_secs(30))?;
-        // Rebuilding tables requires foreign keys to be off on this connection.
-        // Check the resulting database before committing the upgrade.
-        writer.pragma_update(None, "foreign_keys", false)?;
-        let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        let empty = fresh
-            && version == 0
-            && !tx
-                .prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")?
-                .exists([])?;
-        if empty {
-            tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind NOT IN ('node-attempts','node-exclusive-requests','agentAccounts','chats','nodes','projects','agents','tasks','mcps','plugin-connections','plugin-packages','plugin-requests','plugin-activity','plugin-timers','plugin-events','plugin-deliveries','plugin-storage','plugin-http-receipts')),data TEXT NOT NULL,updated_at INTEGER NOT NULL);
+        if version != DATABASE_VERSION {
+            // Rebuilding tables requires foreign keys to be off on this connection.
+            // Check the resulting database before committing the upgrade.
+            writer.pragma_update(None, "foreign_keys", version != 39)?;
+            let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let empty = fresh
+                && version == 0
+                && !tx
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")?
+                    .exists([])?;
+            if empty {
+                tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind NOT IN ('node-attempts','node-exclusive-requests','agentAccounts','chats','nodes','projects','agents','tasks','mcps','plugin-connections','plugin-packages','plugin-requests','plugin-activity','plugin-timers','plugin-events','plugin-deliveries','plugin-storage','plugin-http-receipts')),data TEXT NOT NULL,updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS records_kind ON records(kind,updated_at DESC);
 CREATE INDEX IF NOT EXISTS records_node_backups_run ON records(json_extract(data,'$.runId')) WHERE kind='node-backups';
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),type TEXT NOT NULL CHECK(length(type)>0),text TEXT NOT NULL,payload TEXT CHECK(payload IS NULL OR json_valid(payload)));
@@ -133,57 +134,58 @@ CREATE TABLE run_checkpoints(run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id
 CREATE INDEX IF NOT EXISTS events_run ON events(run_id,id);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY CHECK(key NOT LIKE 'run-checkpoint:%' AND key NOT LIKE 'chat-coding-agent:%' AND key NOT LIKE 'chat-coding-agent-request:%' AND key NOT LIKE 'chat-question:%' AND key NOT LIKE 'chat-attachment:%' AND key!='conversation-expiration' AND key NOT LIKE 'read-since:%' AND key NOT LIKE 'read:%' AND key NOT LIKE 'dismissed:%' AND key NOT GLOB 'artifact:*' AND key NOT GLOB 'artifact-share:*' AND key NOT GLOB 'skill-source:*'),data TEXT NOT NULL,expires INTEGER);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at INTEGER NOT NULL,action TEXT NOT NULL,detail TEXT NOT NULL);",
-        )?;
-            tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
-            // Backwards history excludes superseded text snapshots. These small keys
-            // bound both the next-turn lookup and the same-message revision lookup.
-            tx.execute_batch("CREATE INDEX IF NOT EXISTS events_turns ON events(run_id,id) WHERE type='turn.started';
+            )?;
+                tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
+                // Backwards history excludes superseded text snapshots. These small keys
+                // bound both the next-turn lookup and the same-message revision lookup.
+                tx.execute_batch("CREATE INDEX IF NOT EXISTS events_turns ON events(run_id,id) WHERE type='turn.started';
 CREATE INDEX IF NOT EXISTS events_turn_boundaries ON events(run_id,id) WHERE (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true'));
 CREATE INDEX IF NOT EXISTS events_user_input ON events(run_id,id) WHERE type='chat.user';
 CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload,'$.item.id'),id) WHERE json_extract(payload,'$.item.type')='agent_message';")?;
-            tx.execute_batch(crate::runs::SCHEMA)?;
-            tx.execute_batch(crate::worker::progress::SCHEMA)?;
-            tx.execute_batch(crate::accounts::sql::SCHEMA)?;
-            tx.execute_batch(crate::projects::SCHEMA)?;
-            tx.execute_batch(crate::nodes::inventory::SCHEMA)?;
-            tx.execute_batch(crate::nodes::attempts::SCHEMA)?;
-            tx.execute_batch(crate::nodes::exclusive_state::SCHEMA)?;
-            tx.execute_batch(crate::agents::SCHEMA)?;
-            tx.execute_batch(crate::agent_access::SCHEMA)?;
-            tx.execute_batch(crate::coding_agent_configuration::SCHEMA)?;
-            tx.execute_batch(crate::mcps::sql::SCHEMA)?;
-            tx.execute_batch(crate::plugins::instances::SCHEMA)?;
-            tx.execute_batch(crate::plugins::state::SCHEMA)?;
-            tx.execute_batch(crate::plugins::queues::SCHEMA)?;
-            tx.execute_batch(crate::plugins::hooks::SCHEMA)?;
-            crate::plugins::registry::initialize(&Db(&tx))?;
-            tx.execute_batch(crate::agent_grants::SCHEMA)?;
-            tx.execute_batch(crate::plugins::grants::SCHEMA)?;
-            tx.execute_batch(crate::rules::SCHEMA)?;
-            tx.execute_batch(crate::rules::engine::SCHEMA)?;
-            tx.execute_batch(crate::conversation_writers::SCHEMA)?;
-            tx.execute_batch(crate::chats::storage::SCHEMA)?;
-            tx.execute_batch(crate::chats::question_storage::SCHEMA)?;
-            tx.execute_batch(crate::rules::engine::conversations::SCHEMA)?;
-            tx.execute_batch(crate::attachments::sql::SCHEMA)?;
-            tx.execute_batch(crate::reads::sql::SCHEMA)?;
-            tx.execute_batch(crate::artifacts::sql::SCHEMA)?;
-            tx.execute_batch(crate::skills::sql::SCHEMA)?;
-            tx.execute_batch(crate::waits::sql::SCHEMA)?;
-            tx.execute_batch(crate::worker::jobs::SCHEMA)?;
-            tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
-            tx.execute_batch(crate::timeline::SCHEMA)?;
-        } else if version == 39 {
-            tx.execute_batch(include_str!("schema_v40.sql"))?;
-            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
-                return Err(Error::bad(
-                    "Installation database upgrade failed its foreign key check.",
-                ));
+                tx.execute_batch(crate::runs::SCHEMA)?;
+                tx.execute_batch(crate::worker::progress::SCHEMA)?;
+                tx.execute_batch(crate::accounts::sql::SCHEMA)?;
+                tx.execute_batch(crate::projects::SCHEMA)?;
+                tx.execute_batch(crate::nodes::inventory::SCHEMA)?;
+                tx.execute_batch(crate::nodes::attempts::SCHEMA)?;
+                tx.execute_batch(crate::nodes::exclusive_state::SCHEMA)?;
+                tx.execute_batch(crate::agents::SCHEMA)?;
+                tx.execute_batch(crate::agent_access::SCHEMA)?;
+                tx.execute_batch(crate::coding_agent_configuration::SCHEMA)?;
+                tx.execute_batch(crate::mcps::sql::SCHEMA)?;
+                tx.execute_batch(crate::plugins::instances::SCHEMA)?;
+                tx.execute_batch(crate::plugins::state::SCHEMA)?;
+                tx.execute_batch(crate::plugins::queues::SCHEMA)?;
+                tx.execute_batch(crate::plugins::hooks::SCHEMA)?;
+                crate::plugins::registry::initialize(&Db(&tx))?;
+                tx.execute_batch(crate::agent_grants::SCHEMA)?;
+                tx.execute_batch(crate::plugins::grants::SCHEMA)?;
+                tx.execute_batch(crate::rules::SCHEMA)?;
+                tx.execute_batch(crate::rules::engine::SCHEMA)?;
+                tx.execute_batch(crate::conversation_writers::SCHEMA)?;
+                tx.execute_batch(crate::chats::storage::SCHEMA)?;
+                tx.execute_batch(crate::chats::question_storage::SCHEMA)?;
+                tx.execute_batch(crate::rules::engine::conversations::SCHEMA)?;
+                tx.execute_batch(crate::attachments::sql::SCHEMA)?;
+                tx.execute_batch(crate::reads::sql::SCHEMA)?;
+                tx.execute_batch(crate::artifacts::sql::SCHEMA)?;
+                tx.execute_batch(crate::skills::sql::SCHEMA)?;
+                tx.execute_batch(crate::waits::sql::SCHEMA)?;
+                tx.execute_batch(crate::worker::jobs::SCHEMA)?;
+                tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
+                tx.execute_batch(crate::timeline::SCHEMA)?;
+            } else if version == 39 {
+                tx.execute_batch(include_str!("schema_v40.sql"))?;
+                if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                    return Err(Error::bad(
+                        "Installation database upgrade failed its foreign key check.",
+                    ));
+                }
+            } else if version != DATABASE_VERSION {
+                return Err(Error::bad("Unsupported installation database version."));
             }
-        } else if version != DATABASE_VERSION {
-            return Err(Error::bad("Unsupported installation database version."));
+            tx.commit()?;
         }
-        tx.commit()?;
         writer.pragma_update(None, "foreign_keys", true)?;
 
         // total_changes also counts rows undone by a transition savepoint. Keep
