@@ -149,12 +149,13 @@ fn explicit_session_restart_and_provider_switch_require_environment_fencing() {
 
 #[tokio::test]
 async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_storage_refusal() {
+    use super::super::checkpoint::NativeResume;
     use crate::background_jobs::protocol::{Event, RESUME_PAUSED_BY_STORAGE, Request};
     use axum::{
         Json, Router,
         http::StatusCode,
         response::{IntoResponse, Response},
-        routing::post,
+        routing::{get, post},
     };
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -162,21 +163,73 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
     enum Scenario {
         StopBeforeDispatch,
         StopAfterDispatch,
+        StopDuringNativeRequest,
+        StopDuringNativeAntigravityRequest,
         ResumeAfterThaw,
+        ResumeAfterQuotaGrowth,
+        TimelyStartWithLateAcknowledgement,
+        AcknowledgementLostAfterQuotaGrowth,
+        FirstAcknowledgementLost,
+        ShutdownDuringQuotaWait,
+        ShutdownDuringFreeze,
         RevokeDuringPause,
+        AuthorityUnavailableDuringQuotaWait,
+        HoldReplacedDuringQuotaWait,
     }
     for scenario in [
         Scenario::StopBeforeDispatch,
         Scenario::StopAfterDispatch,
+        Scenario::StopDuringNativeRequest,
+        Scenario::StopDuringNativeAntigravityRequest,
         Scenario::ResumeAfterThaw,
+        Scenario::ResumeAfterQuotaGrowth,
+        Scenario::TimelyStartWithLateAcknowledgement,
+        Scenario::AcknowledgementLostAfterQuotaGrowth,
+        Scenario::FirstAcknowledgementLost,
+        Scenario::ShutdownDuringQuotaWait,
+        Scenario::ShutdownDuringFreeze,
         Scenario::RevokeDuringPause,
+        Scenario::AuthorityUnavailableDuringQuotaWait,
+        Scenario::HoldReplacedDuringQuotaWait,
     ] {
         let hold_preparation = matches!(scenario, Scenario::StopBeforeDispatch);
+        let stop_during_native_antigravity =
+            matches!(scenario, Scenario::StopDuringNativeAntigravityRequest);
+        let stop_during_native =
+            matches!(scenario, Scenario::StopDuringNativeRequest) || stop_during_native_antigravity;
         let native = matches!(
             scenario,
-            Scenario::ResumeAfterThaw | Scenario::RevokeDuringPause
+            Scenario::StopDuringNativeRequest
+                | Scenario::StopDuringNativeAntigravityRequest
+                | Scenario::ResumeAfterThaw
+                | Scenario::ResumeAfterQuotaGrowth
+                | Scenario::TimelyStartWithLateAcknowledgement
+                | Scenario::AcknowledgementLostAfterQuotaGrowth
+                | Scenario::FirstAcknowledgementLost
+                | Scenario::ShutdownDuringQuotaWait
+                | Scenario::ShutdownDuringFreeze
+                | Scenario::RevokeDuringPause
+                | Scenario::AuthorityUnavailableDuringQuotaWait
+                | Scenario::HoldReplacedDuringQuotaWait
         );
         let revoke_after_refusal = matches!(scenario, Scenario::RevokeDuringPause);
+        let authority_unavailable =
+            matches!(scenario, Scenario::AuthorityUnavailableDuringQuotaWait);
+        let hold_replaced = matches!(scenario, Scenario::HoldReplacedDuringQuotaWait);
+        let first_ack_lost = matches!(scenario, Scenario::FirstAcknowledgementLost);
+        let ack_lost =
+            first_ack_lost || matches!(scenario, Scenario::AcknowledgementLostAfterQuotaGrowth);
+        let quota_shutdown = matches!(scenario, Scenario::ShutdownDuringQuotaWait);
+        let shutdown_while_waiting =
+            quota_shutdown || matches!(scenario, Scenario::ShutdownDuringFreeze);
+        let late_ack = matches!(scenario, Scenario::TimelyStartWithLateAcknowledgement);
+        let quota_refusal = matches!(
+            scenario,
+            Scenario::ResumeAfterQuotaGrowth | Scenario::AcknowledgementLostAfterQuotaGrowth
+        ) || quota_shutdown
+            || authority_unavailable
+            || hold_replaced
+            || late_ack;
         let root = tempfile::tempdir().unwrap();
         let (original, mut run) = preparation_fixture(root.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -184,40 +237,115 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let requested = CancellationToken::new();
         let revoked = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(AtomicUsize::new(0));
-        let app = Router::new().route(
-            "/runs/{attempt}/environment",
-            post({
-                let requested = requested.clone();
-                let revoked = revoked.clone();
-                let requests = requests.clone();
-                move |Json(request): Json<Request>| async move {
-                    if native {
-                        let Request::ResumeTurn {
-                            request_id, plan, ..
-                        } = request
-                        else {
-                            panic!("expected a retained turn");
-                        };
-                        assert_eq!(plan["backend"], "native");
-                        if requests.fetch_add(1, Ordering::SeqCst) == 0 {
-                            revoked.store(revoke_after_refusal, Ordering::SeqCst);
-                            return (
-                                StatusCode::BAD_GATEWAY,
-                                Json(json!({ "code": RESUME_PAUSED_BY_STORAGE })),
-                            )
-                                .into_response();
+        // The controller can be on a machine whose boot clock differs from this one.
+        let node_boot_ms = 25_000u64;
+        let quota_cutoff = node_boot_ms + if late_ack { 2_500 } else { 25_000 };
+        let node_boot_id = "8dd78a26-714b-4249-a29a-ce8a88995b93";
+        let app = Router::new()
+            .route(
+                "/runs/{attempt}/resume-clock",
+                get(move || async move {
+                    Json(json!({ "bootMs": node_boot_ms, "bootId": node_boot_id }))
+                }),
+            )
+            .route(
+                "/runs/{attempt}/resume-readiness",
+                post(|Json(request): Json<Request>| async move {
+                    let Request::ResumeTurn { request_id, .. } = request else {
+                        panic!("expected a continuation readiness query");
+                    };
+                    Json(Event::Accepted { request_id })
+                }),
+            )
+            .route(
+                "/runs/{attempt}/environment",
+                post({
+                    let requested = requested.clone();
+                    let revoked = revoked.clone();
+                    let requests = requests.clone();
+                    let store = original.store.clone();
+                    let run_id = text(&run, "id").to_owned();
+                    move |Json(request): Json<Request>| async move {
+                        if native {
+                            let Request::ResumeTurn {
+                                request_id, plan, ..
+                            } = request
+                            else {
+                                panic!("expected a retained turn");
+                            };
+                            assert_eq!(plan["backend"], "native");
+                            assert_eq!(plan["resumeBootId"], node_boot_id);
+                            assert!(
+                                plan["resumeBeforeBootMs"]
+                                    .as_u64()
+                                    .is_some_and(|until| until > node_boot_ms
+                                        && until < node_boot_ms + 65_000)
+                            );
+                            assert_eq!(
+                                request_id,
+                                format!("turn-storage-gate:{}", plan["turnId"].as_str().unwrap())
+                            );
+                            if stop_during_native {
+                                requested.cancel();
+                                return std::future::pending::<Response>().await;
+                            }
+                            if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                                if first_ack_lost {
+                                    return StatusCode::BAD_GATEWAY.into_response();
+                                }
+                                if hold_replaced {
+                                    store
+                                        .transaction(move |db| {
+                                            let mut saved =
+                                                RunCheckpoint::load_in(db, &run_id)?.unwrap();
+                                            saved.held_environment.as_mut().unwrap().generation =
+                                                "replacement".into();
+                                            saved.store_in(db, &run_id)
+                                        })
+                                        .await
+                                        .unwrap();
+                                }
+                                revoked.store(
+                                    revoke_after_refusal || authority_unavailable,
+                                    Ordering::SeqCst,
+                                );
+                                return if quota_refusal {
+                                    Json(Event::ResumeQuotaPending {
+                                        request_id,
+                                        retry_before_boot_ms: quota_cutoff,
+                                    })
+                                    .into_response()
+                                } else {
+                                    (
+                                        StatusCode::BAD_GATEWAY,
+                                        Json(json!({ "code": RESUME_PAUSED_BY_STORAGE })),
+                                    )
+                                        .into_response()
+                                };
+                            }
+                            assert!(
+                                !revoked.load(Ordering::SeqCst),
+                                "Must recheck before redispatch"
+                            );
+                            if quota_refusal {
+                                assert!(
+                                    plan["resumeBeforeBootMs"].as_u64().unwrap()
+                                        <= node_boot_ms + 25_000
+                                );
+                            }
+                            if late_ack {
+                                tokio::time::sleep(std::time::Duration::from_millis(2_550)).await;
+                            }
+                            if ack_lost {
+                                return StatusCode::BAD_GATEWAY.into_response();
+                            }
+                            return Json(Event::Accepted { request_id }).into_response();
                         }
-                        assert!(
-                            !revoked.load(Ordering::SeqCst),
-                            "Must recheck before redispatch"
-                        );
-                        return Json(Event::Accepted { request_id }).into_response();
+                        requested.cancel();
+                        std::future::pending::<Response>().await
                     }
-                    requested.cancel();
-                    std::future::pending::<Response>().await
-                }
-            }),
-        );
+                }),
+            );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut service = (*original).clone();
         service.config.runner_url = format!("http://{address}");
@@ -239,9 +367,30 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 .await
                 .unwrap();
         }
+        if ack_lost || shutdown_while_waiting || authority_unavailable {
+            service
+                .store
+                .change_run(
+                    &id,
+                    crate::runs::RunChanges {
+                        session_id: Some(Some("saved-provider-session".into())),
+                        resume_available: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            run = service.store.run(&id).await.unwrap();
+        }
         let runner = crate::config::id();
         let turn = crate::config::id();
         let mut saved = RunCheckpoint::fresh(None);
+        saved.native_resume_quota_required = quota_refusal.then_some(true);
+        if ack_lost || shutdown_while_waiting || authority_unavailable {
+            saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+            // Control transport is unknown and supplies no completion evidence.
+            saved.terminal_code = Some(None);
+        }
         saved.runner_id = Some(Some(runner.clone()));
         saved.record_launch(Some("previous-message".into()));
         saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
@@ -273,7 +422,11 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             checkpoint: &checkpoint,
             sensitive: &sensitive,
             observation: None,
-            provider: Provider::Antigravity,
+            provider: if stop_during_native && !stop_during_native_antigravity {
+                Provider::Claude
+            } else {
+                Provider::Antigravity
+            },
             directory: root.path().into(),
             attempt_id: crate::config::id(),
             reservation: None,
@@ -292,6 +445,11 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                     let revoked = revoked.clone();
                     move |_| {
                         if revoked.load(Ordering::SeqCst) {
+                            if authority_unavailable {
+                                return Err(Error::unavailable(
+                                    "Authority is temporarily unavailable.",
+                                ));
+                            }
                             return Err(Error::forbidden("Credential supplier was revoked."));
                         }
                         Ok(())
@@ -306,7 +464,20 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             prompt: String::new(),
         };
         let stop = async {
-            if native {
+            if shutdown_while_waiting {
+                loop {
+                    if matches!(
+                        checkpoint.snapshot().await.native_resume,
+                        Some(NativeResume::WaitingForStorage { .. })
+                    ) {
+                        service.shutdown.cancel();
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                return None;
+            }
+            if native && !stop_during_native {
                 return None;
             }
             let writer = if hold_preparation {
@@ -345,7 +516,112 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
 
         drop(writer);
         let saved = checkpoint.snapshot().await;
-        if revoke_after_refusal {
+        if stop_during_native_antigravity {
+            result.unwrap();
+            assert_eq!(launch.args, ["runner-client", runner.as_str()]);
+            assert!(saved.native_resume_uncertain());
+        } else if stop_during_native {
+            assert_eq!(
+                result.unwrap_err().message,
+                "Execution stopped during native continuation."
+            );
+            assert!(launch.args.is_empty());
+            assert!(saved.native_resume_uncertain());
+        } else if ack_lost || shutdown_while_waiting {
+            let error = result.unwrap_err();
+            assert!(launch.args.is_empty());
+            if shutdown_while_waiting {
+                assert!(
+                    matches!(saved.native_resume, Some(NativeResume::WaitingForStorage { deadline }) if deadline > now())
+                );
+                assert_eq!(requests.load(Ordering::SeqCst), 1);
+                assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
+            } else {
+                assert!(super::super::held::observation_transport_failed(&error));
+                assert_eq!(
+                    requests.load(Ordering::SeqCst),
+                    if first_ack_lost { 1 } else { 2 }
+                );
+                assert!(matches!(
+                    saved.native_resume,
+                    Some(NativeResume::Dispatched { .. })
+                ));
+                super::super::execution::record_failure_fixture(
+                    &service,
+                    &checkpoint,
+                    &cancel,
+                    &error,
+                    &[],
+                )
+                .await
+                .unwrap();
+                let settled = checkpoint.snapshot().await;
+                assert_eq!(settled.controller_recoveries(), 0);
+                assert_eq!(settled.settled().unwrap().status, RunStatus::Failed);
+            }
+
+            let id = checkpoint.id.clone();
+            service
+                .store
+                .transaction(move |db| {
+                    // A restart has the recorded quota wait or dispatch marker.
+                    // Neither state authorizes a launch in a replacement environment.
+                    saved.store_in(db, &id)?;
+                    assert!(!super::super::schedule::finish_recovery(
+                        db,
+                        &id,
+                        Some(&saved)
+                    )?);
+                    assert_eq!(db.run_state(&id)?.unwrap().status, RunStatus::Failed);
+                    let resumed =
+                        super::super::control::requeue(db, &id, Some("message"), None, None, None);
+                    if shutdown_while_waiting {
+                        assert_eq!(resumed?["status"], "queued");
+                        assert!(
+                            RunCheckpoint::load_in(db, &id)?
+                                .unwrap()
+                                .native_resume
+                                .is_none()
+                        );
+                    } else {
+                        assert!(resumed.unwrap_err().message.contains("send a new message"));
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        } else if hold_replaced {
+            assert_eq!(
+                result.unwrap_err().message,
+                "The observed environment ended or changed."
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            let durable = RunCheckpoint::load(&service.store, &checkpoint.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(durable.held_environment.unwrap().generation, "replacement");
+        } else if authority_unavailable {
+            let error = result.unwrap_err();
+            assert_eq!(error.status, 503);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert!(matches!(
+                saved.native_resume,
+                Some(NativeResume::WaitingForStorage { .. })
+            ));
+            super::super::execution::record_failure_fixture(
+                &service,
+                &checkpoint,
+                &cancel,
+                &error,
+                &[],
+            )
+            .await
+            .unwrap();
+            let settled = checkpoint.snapshot().await;
+            assert_eq!(settled.controller_recoveries(), 0);
+            assert_eq!(settled.settled().unwrap().status, RunStatus::Failed);
+        } else if revoke_after_refusal {
             let error = result.unwrap_err();
             assert_eq!(error.status, 403);
             assert_eq!(error.message, "Credential supplier was revoked.");
@@ -369,7 +645,15 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 assert_eq!(requests.load(Ordering::SeqCst), 2);
             }
             assert_eq!(launch.args, ["runner-client", runner.as_str()]);
-            assert_eq!(workspace.env.get("CAIRN_PROVIDER_TURN"), Some(&turn));
+            assert_eq!(
+                workspace.env.get("CAIRN_PROVIDER_TURN"),
+                Some(&execution.turn)
+            );
+            if native {
+                assert_ne!(execution.turn, turn);
+            } else {
+                assert_eq!(execution.turn, turn);
+            }
             assert_eq!(saved.launched_turn.as_deref(), Some("message"));
             assert_eq!(
                 saved.launched_turn_before.as_deref(),
@@ -1729,6 +2013,85 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
     assert!(!saved.launched());
     server.abort();
     service.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn remote_native_replacement_staging_stops_on_cancel_or_original_deadline() {
+    use axum::{Router, routing::post};
+    use tokio::sync::Notify;
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, mut run) = preparation_fixture(root.path()).await;
+    let authority = Authority::for_run(&service, &run).await.unwrap();
+    let authorization = crate::plugins::run_credentials::Authorization::new(
+        &service,
+        authority,
+        &RunCredentials::default(),
+    );
+    let stage_started = Arc::new(Notify::new());
+    let stage = stage_started.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/prepare/attempt",
+        post(move || async move {
+            stage.notify_one();
+            std::future::pending::<axum::Json<Value>>().await
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for stop in [true, false] {
+        let id = text(&run, "id").to_owned();
+        let mut saved = RunCheckpoint::fresh(Some(60_000));
+        saved.native_resume = Some(NativeResume::Preparing {
+            deadline: now() + if stop { 60_000 } else { 2_000 },
+        });
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+        let cancel = CancellationToken::new();
+        let mut account = None;
+        let sensitive = History::default();
+        let execution = Execution {
+            s: &service,
+            id,
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run: &mut run,
+            account: &mut account,
+            preparation: None,
+            cancel: &cancel,
+            checkpoint: &checkpoint,
+            sensitive: &sensitive,
+            observation: None,
+            provider: Provider::Codex,
+            directory: root.path().into(),
+            attempt_id: String::new(),
+            reservation: None,
+            retained: false,
+            turn: String::new(),
+            output_probe: None,
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                execution.prepare_remote(&url, "attempt", "remote", &authorization),
+                async {
+                    stage_started.notified().await;
+                    if stop {
+                        cancel.cancel();
+                    }
+                },
+            )
+        })
+        .await
+        .expect("staging must reach the node and return promptly");
+        let expected = if stop {
+            "Execution stopped before launch."
+        } else {
+            NativeResume::PREPARATION_EXPIRED
+        };
+        assert_eq!(result.unwrap_err().message, expected);
+    }
+
+    server.abort();
 }
 
 #[tokio::test]

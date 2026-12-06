@@ -131,6 +131,7 @@ impl Channel {
                     | Event::JobLookup { request_id, .. }
                     | Event::Activity { request_id, .. }
                     | Event::Accepted { request_id }
+                    | Event::TurnRefused { request_id, .. }
                     | Event::Refused { request_id, .. } => Some(request_id),
                     _ => None,
                 };

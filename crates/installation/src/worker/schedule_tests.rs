@@ -3867,6 +3867,195 @@ async fn managed_completed_recovery_requires_healthy_finalization_and_cancellati
     service.shutdown.cancel();
 }
 
+#[test]
+fn native_dispatch_disallows_replay_after_failure_or_completion() {
+    let attempted = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "runnerId": "attempt", "completed": false, "providerFailed": true,
+        "providerFailureAttempt": "attempt", "terminalCode": 1,
+        "nativeResume": { "state": "dispatched", "deadline": now() + 10_000 },
+        "retryCause": { "kind": "connection", "message": "The response stream disconnected.", "startup": false },
+    })).unwrap();
+    assert!(attempted.confirmed_provider_failure().is_some());
+    assert!(attempted.native_replay_refused());
+    let mut completed = attempted.clone();
+    completed.completed = Some(true);
+    assert!(!completed.native_resume_uncertain());
+    assert!(completed.native_replay_refused());
+    let mut unsent = attempted;
+    unsent
+        .retry_cause
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .startup = true;
+    assert!(!unsent.native_replay_refused());
+}
+
+#[tokio::test]
+async fn confirmed_native_startup_retry_keeps_quota_gate_and_cutoff() {
+    use crate::{run_fixture::DbRunFixture, worker::checkpoint::NativeResume};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store.transaction(|db| {
+        let run = db.add_run_fixture(
+            &json!({
+                "id": "run", "taskId": "chat", "status": "running", "trigger": "chat",
+                "sessionId": "saved-session",
+            }),
+            None,
+        )?;
+        let state = db.run_state(text(&run, "id"))?.unwrap();
+        let deadline = now() + 120_000;
+        let mut saved = RunCheckpoint::from_value(json!({
+            "prepared": { "backend": "native", "isolated": true },
+            "runnerId": "attempt", "launched": true, "launchedTurn": "current",
+            "launchedTurnBefore": "previous", "completed": false, "providerFailed": true,
+            "providerFailureAttempt": "attempt",
+            "nativeResume": { "state": "dispatched", "deadline": deadline },
+            "nativeResumeQuotaRequired": true,
+            "nativeRecoveryTurn": "controller-turn",
+            "retryCause": { "kind": "connection", "message": "Startup disconnected.", "startup": true },
+        }))?;
+        assert!(saved.confirmed_provider_failure().is_none());
+        let mut receipt = crate::background_jobs::controller::TurnReceipt {
+            attempt_id: "attempt".into(),
+            generation: "generation".into(),
+            turn_id: "other-turn".into(),
+            code: 1,
+            log_start: 0,
+            log_end: 0,
+        };
+        assert!(!saved.record_provider_retry_receipt(&receipt));
+        receipt.turn_id = "controller-turn".into();
+        assert!(saved.record_provider_retry_receipt(&receipt));
+        let cause = saved.confirmed_provider_failure().unwrap().clone();
+        assert!(super::super::retry::schedule_in(db, "run", &mut saved, &state, cause)?);
+        assert_eq!(saved.native_resume, Some(NativeResume::Preparing { deadline }));
+        assert_eq!(saved.native_resume_quota_required, Some(true));
+        assert!(saved.native_recovery_turn.is_none());
+        assert_eq!(saved.launched_turn.as_deref(), Some("previous"));
+        assert_eq!(db.run_state("run")?.unwrap().status, RunStatus::Queued);
+        Ok(())
+    }).await.unwrap();
+}
+
+#[test]
+fn authenticated_capacity_refusal_restores_original_native_preparation() {
+    use crate::{
+        background_jobs::protocol::NativeRecoveryRefusal, worker::checkpoint::NativeResume,
+    };
+    let deadline = now() + 15_000;
+    let mut dispatched = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "runnerId": "attempt", "completed": false,
+        "launched": true, "launchedTurn": "current-input", "launchedTurnBefore": "previous-input",
+        "nativeResume": { "state": "dispatched", "deadline": deadline },
+        "nativeRecoveryTurn": "controller-turn",
+    }))
+    .unwrap();
+    let mut receipt = NativeRecoveryRefusal {
+        attempt_id: "wrong-attempt".into(),
+        turn_id: "controller-turn".into(),
+        message: crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED.into(),
+        capacity: true,
+    };
+    assert!(!dispatched.record_native_recovery_refusal(&receipt));
+    receipt.attempt_id = "attempt".into();
+    assert!(dispatched.record_native_recovery_refusal(&receipt));
+    assert_eq!(
+        dispatched.native_resume,
+        Some(NativeResume::Preparing { deadline })
+    );
+    assert_eq!(dispatched.launched_turn.as_deref(), Some("previous-input"));
+    assert!(dispatched.settled().is_none());
+    assert!(dispatched.start_rejected == Some(true));
+}
+
+#[tokio::test]
+async fn restarted_replacement_settles_a_quota_refusal_published_during_fencing() {
+    use axum::{Router, extract::Request, response::IntoResponse, routing::any};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fenced = Arc::new(AtomicBool::new(false));
+    let message = "The retained native workspace still has insufficient project quota.";
+    let app = Router::new().fallback(any({
+        let fenced = fenced.clone();
+        move |request: Request| {
+            let fenced = fenced.clone();
+            async move {
+                match (request.method().as_str(), request.uri().path()) {
+                    ("DELETE", "/runs/old-attempt") => {
+                        fenced.store(true, Ordering::SeqCst);
+                        axum::http::StatusCode::NO_CONTENT.into_response()
+                    }
+                    ("GET", "/runs/old-attempt/turn/controller-turn/native-recovery-refusal")
+                        if fenced.load(Ordering::SeqCst) =>
+                    {
+                        axum::Json(json!({
+                            "attemptId": "old-attempt", "turnId": "controller-turn", "message": message,
+                        })).into_response()
+                    }
+                    _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_root, service, _chat, run, _workspace) =
+        fixture_with_runner(format!("http://{address}")).await;
+    service
+        .store
+        .change_run(
+            &run,
+            crate::runs::RunChanges {
+                session_id: Some(Some("saved-session".into())),
+                resume_available: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let saved = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "runnerId": "old-attempt", "completed": false, "terminalCode": 1,
+        "launched": true, "launchedTurn": "current-input", "launchedTurnBefore": "previous-input",
+        "nativeResume": { "state": "dispatched", "deadline": now() + 10_000 },
+        "nativeRecoveryTurn": "controller-turn",
+    }))
+    .unwrap();
+    saved.store(&service.store, &run).await.unwrap();
+
+    let current = service.store.run(&run).await.unwrap();
+    assert!(!recover(&service, &current).await.unwrap());
+    assert!(fenced.load(Ordering::SeqCst));
+    let saved = RunCheckpoint::load(&service.store, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!saved.native_resume_uncertain());
+    assert_eq!(saved.launched_turn.as_deref(), Some("previous-input"));
+    service
+        .store
+        .read(move |db| {
+            let current = db.run(&run)?.unwrap();
+            assert_eq!(current["error"], message);
+            assert!(super::super::control::has_saved_work_resume(
+                db,
+                &current,
+                &db.run_state(&run)?.unwrap(),
+            )?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.shutdown.cancel();
+    server.abort();
+}
+
 #[tokio::test]
 async fn fencing_rejects_replacement_before_and_during_delete() {
     use axum::{Router, extract::Request, response::IntoResponse, routing::any};

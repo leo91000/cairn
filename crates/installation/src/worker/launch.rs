@@ -1,7 +1,7 @@
 use super::{
     Admission,
     checkpoint::{
-        Checkpoint, PREPARED_BEFORE_PLACEMENT, RetainedCompletion, RunCheckpoint,
+        Checkpoint, NativeResume, PREPARED_BEFORE_PLACEMENT, RetainedCompletion, RunCheckpoint,
         antigravity_execution_id,
     },
     held::{
@@ -286,6 +286,12 @@ struct RunnerPlan<'a> {
     environment_protocol: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     turn_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_recovery_before_boot_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_recovery_boot_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_resume_quota_required: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1227,6 +1233,9 @@ impl Execution<'_> {
                 .await?;
             return Ok(Attempt::Finished);
         }
+        if stopped_by_controller && saved.native_recovery_capacity_refused() {
+            return Err(Error::unavailable(saved.last_error().to_owned()));
+        }
         let interrupted = exit.code == Some(crate::runner::CONTROLLER_INTERRUPTED);
         if managed && stopped_by_controller && interrupted && !saved.provider_failed() {
             if saved.start_rejected == Some(true) {
@@ -1436,6 +1445,19 @@ impl Execution<'_> {
                         // owner stops its old environment and background work.
                         return Ok(HeldTurn::Close);
                     }
+                    if workspace.prepared["backend"] == "native" {
+                        let owner = owner.clone();
+                        let revision = admission_revision.clone();
+                        let deadline = expires_at();
+                        self.checkpoint.decide(move |saved, db| {
+                            owner.authorize_current(db, Some(&revision))?;
+                            let deadline = saved.native_resume
+                                .and_then(NativeResume::preparing_until)
+                                .map_or(deadline, |queued| queued.min(deadline));
+                            saved.native_resume = Some(NativeResume::Preparing { deadline });
+                            Ok(())
+                        }).await?;
+                    }
                     match self.wait_for_account(&model).await {
                         Err(error) if error.code.as_deref() == Some(HELD_DEADLINE_CODE) => {
                             return Ok(HeldTurn::Expired);
@@ -1534,11 +1556,17 @@ impl Execution<'_> {
         } else {
             let attempt = held.attempt.clone();
             let generation = held.generation.clone();
+            let shutdown = s.shutdown.is_cancelled();
+            let until = expires_at();
+            let id = self.id.clone();
             self.checkpoint
-                .decide(move |state, _db| {
+                .decide(move |state, db| {
                     if state.held_environment.as_ref().is_some_and(|current| {
                         current.attempt == attempt && current.generation == generation
                     }) {
+                        if shutdown && native {
+                            state.remember_native_wake(db, &id, &attempt, until)?;
+                        }
                         state.closing_held_generation = Some(generation);
                     }
                     Ok(())
