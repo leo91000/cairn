@@ -160,7 +160,6 @@
   },
   "properties": {
     "checkedAt": {
-      "default": null,
       "format": "int64",
       "type": [
         "integer",
@@ -168,11 +167,8 @@
       ]
     },
     "connected": {
-      "description": "Whether runs of the coding agent can start without connecting or resuming an account.\nAbsent from installations that predate it, where clients assume it can.",
-      "type": [
-        "boolean",
-        "null"
-      ]
+      "description": "Whether runs of the coding agent can start without connecting or resuming an account.",
+      "type": "boolean"
     },
     "error": {
       "default": "",
@@ -200,6 +196,9 @@
       "type": "boolean"
     }
   },
+  "required": [
+    "connected"
+  ],
   "title": "ModelCatalog",
   "type": "object"
 }

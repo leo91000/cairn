@@ -275,6 +275,7 @@ abstract class ChatJourneyCases {
                                 "/api/installations/fixture/api/codex/models" ->
                                     wireJson.encodeToString(
                                         ModelCatalog(
+                                            connected = true,
                                             models =
                                                 listOf(
                                                     CodingAgentModel(
@@ -294,7 +295,7 @@ abstract class ChatJourneyCases {
                                                                 ),
                                                             ),
                                                     )
-                                                )
+                                                ),
                                         )
                                     )
                                 "/api/installations/fixture/api/chats/stream" ->

@@ -117,7 +117,7 @@ class AttachmentViewsTest {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> """{"models":[]}"""
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -327,7 +327,8 @@ class AttachmentViewsTest {
                                             beaconAccountFixture("fixture")
                                         path == "/api/installations" -> beaconInstallationsFixture()
                                         path.endsWith("/overview") -> installationOverviewFixture()
-                                        path.endsWith("/models") -> """{"models":[]}"""
+                                        path.endsWith("/models") ->
+                                            """{"connected":true,"models":[]}"""
                                         else ->
                                             if (
                                                 request.requestUrl

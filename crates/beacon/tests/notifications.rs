@@ -1075,108 +1075,85 @@ async fn a_question_waiting_on_the_sharing_lock_cannot_inherit_a_replacement_mem
 }
 
 #[tokio::test]
-async fn missing_recipient_evidence_is_owner_only_and_transient_lookups_retry() {
-    for status in [
-        axum::http::StatusCode::NOT_FOUND,
-        axum::http::StatusCode::SERVICE_UNAVAILABLE,
-    ] {
-        let mail = std::sync::Arc::new(PushMailbox::default());
-        let mut relay = common::RelayedInstallation::with_push(mail.clone()).await;
-        let (cookie, session) = invite(&relay, "member@example.test").await;
-        allow_main(&relay, &session).await;
-        register(
-            &relay.app,
-            &relay.cookie,
-            &relay.session,
-            "https://fcm.googleapis.com/owner",
-        )
-        .await;
-        register(
-            &relay.app,
-            &cookie,
-            &session,
-            "https://fcm.googleapis.com/member",
-        )
-        .await;
-        let (_, run) = chat_run(&relay).await;
-        pause(&mut relay).await;
-        question(&relay, &run, &"4".repeat(64)).await;
-        let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let observed = lookups.clone();
-        let router = cairn_installation::http::router(relay.installation.clone())
+async fn unavailable_recipient_lookups_retry_without_duplicate_owner_pushes() {
+    let mail = std::sync::Arc::new(PushMailbox::default());
+    let mut relay = common::RelayedInstallation::with_push(mail.clone()).await;
+    let (cookie, session) = invite(&relay, "member@example.test").await;
+    allow_main(&relay, &session).await;
+    register(
+        &relay.app,
+        &relay.cookie,
+        &relay.session,
+        "https://fcm.googleapis.com/owner",
+    )
+    .await;
+    register(
+        &relay.app,
+        &cookie,
+        &session,
+        "https://fcm.googleapis.com/member",
+    )
+    .await;
+    let (_, run) = chat_run(&relay).await;
+    pause(&mut relay).await;
+    question(&relay, &run, &"4".repeat(64)).await;
+    let lookups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = lookups.clone();
+    let router = cairn_installation::http::router(relay.installation.clone())
+        .await
+        .unwrap()
+        .layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let observed = observed.clone();
+                async move {
+                    use axum::response::IntoResponse;
+                    if request
+                        .uri()
+                        .path()
+                        .starts_with("/api/notification-recipients/")
+                    {
+                        observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    next.run(request).await
+                }
+            },
+        ));
+    resume(&mut relay, router);
+    wait_pushes(&mail, 1).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while lookups.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        relay
+            .installation
+            .store
+            .keys("push-outbox:")
             .await
             .unwrap()
-            .layer(axum::middleware::from_fn(
-                move |request: axum::extract::Request, next: axum::middleware::Next| {
-                    let observed = observed.clone();
-                    async move {
-                        use axum::response::IntoResponse;
-                        if request
-                            .uri()
-                            .path()
-                            .starts_with("/api/notification-recipients/")
-                        {
-                            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            return status.into_response();
-                        }
-                        next.run(request).await
-                    }
-                },
-            ));
-        resume(&mut relay, router);
-        wait_pushes(&mail, 1).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while lookups.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-        })
+            .len(),
+        1
+    );
+    pause(&mut relay).await;
+    let router = cairn_installation::http::router(relay.installation.clone())
         .await
         .unwrap();
-        if status == axum::http::StatusCode::NOT_FOUND {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !relay
-                    .installation
-                    .store
-                    .keys("push-outbox:")
-                    .await
-                    .unwrap()
-                    .is_empty()
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-            assert_eq!(mail.messages.lock().unwrap().len(), 1);
-        } else {
-            assert_eq!(
-                relay
-                    .installation
-                    .store
-                    .keys("push-outbox:")
-                    .await
-                    .unwrap()
-                    .len(),
-                1
-            );
-            pause(&mut relay).await;
-            let router = cairn_installation::http::router(relay.installation.clone())
-                .await
-                .unwrap();
-            resume(&mut relay, router);
-            wait_pushes(&mail, 2).await;
-            assert_eq!(
-                mail.messages
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(endpoint, _)| endpoint.ends_with("/owner"))
-                    .count(),
-                1
-            );
-        }
-        relay.close().await;
-    }
+    resume(&mut relay, router);
+    wait_pushes(&mail, 2).await;
+    assert_eq!(
+        mail.messages
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(endpoint, _)| endpoint.ends_with("/owner"))
+            .count(),
+        1
+    );
+    relay.close().await;
 }
 
 #[tokio::test]
@@ -2200,9 +2177,9 @@ async fn one_android_device_receives_both_installations_without_installation_sub
             chat_id: uuid::Uuid::new_v4().to_string(),
             kind: NotificationKind::Question {
                 question_id: "e".repeat(64),
+                question_recipients: Vec::new(),
             },
             members: None,
-            question_recipients: None,
         });
         socket
             .send(Message::Text(serde_json::to_string(&event).unwrap().into()))

@@ -319,13 +319,6 @@ fun nodeHealth(
             "À vérifier",
             "Le changement de privilèges a échoué",
         )
-    // Supervisors without the privilege protocol never confirm a mode: the status stays pending.
-    if (native && node.capabilities.nativeModeProtocol != 1L)
-        return NodeHealth(
-            NodeHealthState.ATTENTION,
-            "À vérifier",
-            "Mettez à jour le superviseur pour confirmer les privilèges",
-        )
     if (native && node.nativeModeStatus == "pending")
         return NodeHealth(
             NodeHealthState.UPDATING,
@@ -479,10 +472,7 @@ private fun privilegeReason(node: ExecutionNode): String? {
     return when (node.nativeModeStatus) {
         "failed" ->
             "Le changement de privilèges a échoué : réessayez-le ou revenez en Natif protégé."
-        "pending" ->
-            if (node.capabilities.nativeModeProtocol == 1L)
-                "Un changement de privilèges attend la confirmation du superviseur."
-            else "Mettez à jour le superviseur pour confirmer les privilèges."
+        "pending" -> "Un changement de privilèges attend la confirmation du superviseur."
         else -> null
     }
 }

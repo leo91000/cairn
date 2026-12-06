@@ -95,7 +95,8 @@ data class Workspace(
     val transportRoute: String = "relay",
     val protocolError: String? = null,
 ) {
-    fun modelCatalog(provider: String): ModelCatalog = modelCatalogs[provider] ?: ModelCatalog()
+    fun modelCatalog(provider: String): ModelCatalog =
+        modelCatalogs[provider] ?: ModelCatalog(connected = true)
 
     val isOwner: Boolean
         get() = installation?.role == InstallationRole.Owner
@@ -126,10 +127,7 @@ internal constructor(
     val ruleDrafts by lazy { RuleDraftStore.encrypted(application) }
     private val retentionPreferences = application.getSharedPreferences("conversation-cache", 0)
 
-    /**
-     * Compact streams carry the history revision, kept under its own key: the trash revision that
-     * earlier versions stored never clears this cache after an update, as on the web.
-     */
+    /** Clears saved history when the server invalidates it. */
     suspend fun acceptCacheRevision(revision: String?) {
         if (revision == null) return
         val key = "history:${api.cacheScope}"
@@ -971,17 +969,9 @@ internal constructor(
         val mcps = async {
             if (owner) target.listMcps(ListMcpsInput()).mcps else emptyList()
         }
-        // An older installation without the route offers every agent: the server decides.
-        // Any other failure fails the refresh like the other lists, offering nothing more.
         val usable = async {
             if (owner) null
-            else
-                try {
-                    target.listUsableAgents(build.cairn.contracts.ListAgentsInput()).agentIds
-                } catch (e: ApiException) {
-                    if (e.status != 404) throw e
-                    null
-                }
+            else target.listUsableAgents(build.cairn.contracts.ListAgentsInput()).agentIds
         }
         val catalogs = codingAgents.associate { agent ->
             agent.provider to
@@ -1093,10 +1083,7 @@ internal constructor(
                 report(e)
                 return null
             }
-            if (availabilityOnly)
-                return if (e is ApiException && e.status == 404 && e.message == "Not found")
-                    ModelCatalog()
-                else null
+            if (availabilityOnly) return null
             mutable.update {
                 val cached = it.modelCatalog(provider)
                 val unavailable =

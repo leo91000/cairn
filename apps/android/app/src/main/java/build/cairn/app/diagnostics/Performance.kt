@@ -28,7 +28,6 @@ enum class PerfScreen {
                 "fil" -> FIL
                 "chat/{id}",
                 "new-chat?agent={agent}&project={project}" -> CHAT
-                "missions",
                 "runs" -> MISSIONS
                 "run/{id}",
                 "fil/run/{id}" -> RUN

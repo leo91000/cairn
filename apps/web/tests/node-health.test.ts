@@ -102,7 +102,6 @@ describe('node health', () => {
       nativeEnabled: true,
       nativeAccounts: ['person'],
     })
-    expect(nodeHealth({ ...native, capabilities: { ...native.capabilities, nativeModeProtocol: 0 }, nativeModeStatus: 'pending' })).toMatchObject({ state: 'attention', detail: 'Update the supervisor to confirm privileges' })
     expect(nodeHealth({ ...native, nativeModeProposal: { mode: 'administrator' } as ExecutionNode['nativeModeProposal'] })).toMatchObject({ state: 'attention', detail: 'An agent requested Native administrator' })
     expect(nodeHealth({ ...native, nativeModeStatus: 'pending', executionReady: false })).toMatchObject({ state: 'updating', detail: 'Privilege change in progress' })
     expect(nodeHealth({ ...native, nativeModeStatus: 'failed', executionReady: false })).toMatchObject({ state: 'attention', detail: 'The privilege change failed' })

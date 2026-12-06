@@ -1,4 +1,3 @@
-import { Buffer } from 'node:buffer'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import {
@@ -10,10 +9,6 @@ import {
 } from 'vitest'
 import { parse, stringify } from 'yaml'
 import { deploy } from '../release/deploy-coolify.mjs'
-import { firecrackerRunnerCompose, nativeRunnerCompose, persistentRunnerCompose } from '../release/runner-compose.mjs'
-
-// eslint-disable-next-line no-template-curly-in-string -- Compose resolves this expression at deployment time.
-const nodeImage = '${CAIRN_IMAGE:-}'
 
 describe('coolify deployment over HTTP', () => {
   let server
@@ -22,8 +17,6 @@ describe('coolify deployment over HTTP', () => {
   let patchStatus
   let healthResponses
   let compose
-  let persistCompose
-  let normalizeCompose
   let releaseImage
   let environment
   let bulkFailures
@@ -32,12 +25,7 @@ describe('coolify deployment over HTTP', () => {
   beforeEach(async () => {
     requests = []
     patchStatus = 201
-    compose = readFileSync(new URL('../../compose.yaml', import.meta.url), 'utf8')
-    const fixture = parse(compose)
-    fixture.services.runner.device_cgroup_rules = ['c 238:* rwm', 'b 259:* rwm']
-    compose = stringify(fixture)
-    persistCompose = true
-    normalizeCompose = false
+    compose = readFileSync(new URL('../../deploy/beacon/compose.production.yaml', import.meta.url), 'utf8')
     releaseImage = undefined
     bulkFailures = []
     environmentResponse = undefined
@@ -58,13 +46,6 @@ describe('coolify deployment over HTTP', () => {
       })
       response.setHeader('content-type', 'application/json')
       if (request.url === '/api/v1/services/cairn-service') {
-        if (request.method === 'PATCH' && patchStatus < 300 && persistCompose) {
-          compose = Buffer.from(JSON.parse(body).docker_compose_raw, 'base64').toString()
-          if (normalizeCompose)
-            compose = compose.replace('entrypoint: [/usr/local/bin/cairn, runner-broker]', 'entrypoint:\n      - /usr/local/bin/cairn\n      - runner-broker')
-        }
-
-        response.statusCode = request.method === 'PATCH' ? patchStatus : 200
         response.end(JSON.stringify({ docker_compose_raw: compose }))
         return
       }
@@ -104,11 +85,6 @@ describe('coolify deployment over HTTP', () => {
         return
       }
 
-      if (request.url === '/internal/nodes/release') {
-        response.end(JSON.stringify({ protocol: 2, commit: config.commit, image: releaseImage ?? config.image }))
-        return
-      }
-
       response.statusCode = request.method === 'PATCH' ? patchStatus : 200
       response.end('{}')
     })
@@ -120,6 +96,7 @@ describe('coolify deployment over HTTP', () => {
       serviceUuid: 'cairn-service',
       token: 'test-token',
       image: `ghcr.io/owner/cairn@sha256:${'a'.repeat(64)}`,
+      installationImage: `ghcr.io/leo91000/cairn@sha256:${'b'.repeat(64)}`,
       commit: 'new-commit',
     }
   })
@@ -130,9 +107,7 @@ describe('coolify deployment over HTTP', () => {
   })
 
   it('deploys the beacon image and approves the paired installation without touching a runner', async () => {
-    compose = readFileSync(new URL('../../deploy/beacon/compose.production.yaml', import.meta.url), 'utf8')
-    config.installationImage = `ghcr.io/leo91000/cairn@sha256:${'b'.repeat(64)}`
-    healthResponses = [{ status: 'ok', commit: 'old-commit' }, { status: 'ok', commit: config.commit }]
+    healthResponses = [{ status: 'ok', commit: 'old-commit' }, null, { status: 'ok', commit: config.commit }]
     await deploy(config, { intervalMs: 0, timeoutMs: 1000 })
     expect(requests.filter(request => request.method !== 'GET').map(request => [request.method, request.path, request.body])).toEqual([
       ['PATCH', '/api/v1/services/cairn-service/envs/bulk', {
@@ -144,13 +119,13 @@ describe('coolify deployment over HTTP', () => {
       ['POST', '/api/v1/services/cairn-service/restart', undefined],
     ])
     expect(environment.map(env => env.value)).toEqual([config.image, config.installationImage])
-    expect(requests.some(request => request.path === '/internal/nodes/release')).toBe(false)
     expect(requests.some(request => request.path === '/install/release')).toBe(true)
+    const healthRequests = requests.filter(request => request.path === '/health')
+    expect(healthRequests).toHaveLength(3)
+    expect(healthRequests.every(request => !request.authorization)).toBe(true)
   })
 
   it('repairs a half-applied bulk update before restarting', async () => {
-    compose = readFileSync(new URL('../../deploy/beacon/compose.production.yaml', import.meta.url), 'utf8')
-    config.installationImage = `ghcr.io/leo91000/cairn@sha256:${'b'.repeat(64)}`
     bulkFailures = ['partial']
     await deploy(config, { intervalMs: 0, timeoutMs: 1000 })
     expect(environment.map(env => env.value)).toEqual([config.image, config.installationImage])
@@ -163,16 +138,12 @@ describe('coolify deployment over HTTP', () => {
   })
 
   it('refuses masked previous values before any mutation', async () => {
-    compose = readFileSync(new URL('../../deploy/beacon/compose.production.yaml', import.meta.url), 'utf8')
-    config.installationImage = `ghcr.io/leo91000/cairn@sha256:${'b'.repeat(64)}`
     environment[0].value = '********'
     await expect(deploy(config)).rejects.toThrow('read:sensitive')
     expect(requests.every(request => request.method === 'GET')).toBe(true)
   })
 
   it('restores the previous pair if a half-applied update cannot be repaired', async () => {
-    compose = readFileSync(new URL('../../deploy/beacon/compose.production.yaml', import.meta.url), 'utf8')
-    config.installationImage = `ghcr.io/leo91000/cairn@sha256:${'b'.repeat(64)}`
     const previous = structuredClone(environment)
     bulkFailures = ['partial', 'reject']
     await expect(deploy(config)).rejects.toThrow('Previous image pair restored')
@@ -181,16 +152,12 @@ describe('coolify deployment over HTTP', () => {
   })
 
   it('reports that restarts must stay frozen when repair and restoration both fail', async () => {
-    compose = readFileSync(new URL('../../deploy/beacon/compose.production.yaml', import.meta.url), 'utf8')
-    config.installationImage = `ghcr.io/leo91000/cairn@sha256:${'b'.repeat(64)}`
     bulkFailures = ['partial', 'reject', 'reject']
     await expect(deploy(config)).rejects.toThrow('freeze restarts and repair both values manually')
     expect(requests.some(request => request.path.endsWith('/restart'))).toBe(false)
   })
 
   it('never includes a malformed environment response in an error', async () => {
-    compose = readFileSync(new URL('../../deploy/beacon/compose.production.yaml', import.meta.url), 'utf8')
-    config.installationImage = `ghcr.io/leo91000/cairn@sha256:${'b'.repeat(64)}`
     environmentResponse = 'fixture-sensitive-env'
     await expect(deploy(config)).rejects.toMatchObject({ message: 'Coolify GET /api/v1/services/cairn-service/envs returned invalid JSON' })
     expect(requests.every(request => request.method === 'GET')).toBe(true)
@@ -198,240 +165,31 @@ describe('coolify deployment over HTTP', () => {
 
   it('never includes malformed Compose contents in an error', async () => {
     compose = 'services: [fixture-sensitive-compose'
-    config.installationImage = `ghcr.io/leo91000/cairn@sha256:${'b'.repeat(64)}`
     await expect(deploy(config)).rejects.toMatchObject({ message: 'Coolify returned invalid beacon production Compose' })
     expect(requests.every(request => request.method === 'GET')).toBe(true)
   })
 
-  it.each(['old-manager', 'two-replicas', 'start-first'])('refuses unsafe beacon target %s before any mutation', async (target) => {
-    config.installationImage = `ghcr.io/leo91000/cairn@sha256:${'b'.repeat(64)}`
-    if (target !== 'old-manager') {
-      const document = parse(readFileSync(new URL('../../deploy/beacon/compose.production.yaml', import.meta.url), 'utf8'))
-      if (target === 'two-replicas')
-        document.services.beacon.deploy.replicas = 2
-      else
-        document.services.beacon.deploy.update_config.order = 'start-first'
-      compose = stringify(document)
-    }
+  it.each(['two-replicas', 'start-first'])('refuses unsafe beacon target %s before any mutation', async (target) => {
+    const document = parse(readFileSync(new URL('../../deploy/beacon/compose.production.yaml', import.meta.url), 'utf8'))
+    if (target === 'two-replicas')
+      document.services.beacon.deploy.replicas = 2
+    else
+      document.services.beacon.deploy.update_config.order = 'start-first'
+    compose = stringify(document)
 
-    await expect(deploy(config, { intervalMs: 0, timeoutMs: 1000 })).rejects.toThrow('single-process beacon')
+    await expect(deploy(config, { intervalMs: 0, timeoutMs: 1000 })).rejects.toThrow('single-process Beacon')
     expect(requests.every(request => request.method === 'GET')).toBe(true)
   })
 
   it('fails when beacon health is current but installation approval is stale', async () => {
-    compose = readFileSync(new URL('../../deploy/beacon/compose.production.yaml', import.meta.url), 'utf8')
-    config.installationImage = `ghcr.io/leo91000/cairn@sha256:${'b'.repeat(64)}`
     releaseImage = `ghcr.io/leo91000/cairn@sha256:${'c'.repeat(64)}`
     await expect(deploy(config, { intervalMs: 0, timeoutMs: 25 })).rejects.toThrow('installation image')
   })
 
-  it('fails on an beacon environment update without restarting or leaking API bodies', async () => {
-    compose = readFileSync(new URL('../../deploy/beacon/compose.production.yaml', import.meta.url), 'utf8')
-    config.installationImage = `ghcr.io/leo91000/cairn@sha256:${'b'.repeat(64)}`
+  it('fails on a Beacon environment update without restarting or leaking API bodies', async () => {
     patchStatus = 401
     await expect(deploy(config)).rejects.toThrow('HTTP 401')
     expect(requests.some(request => request.method === 'POST')).toBe(false)
-  })
-
-  it('pins the image, restarts and waits through stale health and proxy errors', async () => {
-    healthResponses = [{ status: 'ok', commit: 'old-commit' }, null, { status: 'ok', commit: config.commit }]
-    await deploy(config, { intervalMs: 0, timeoutMs: 1000 })
-    expect(requests.filter(request => request.method !== 'GET')).toEqual([
-      {
-        method: 'PATCH',
-        path: '/api/v1/services/cairn-service/envs',
-        authorization: 'Bearer test-token',
-        body: { key: 'CAIRN_IMAGE', value: config.image, is_literal: true },
-      },
-      {
-        method: 'POST',
-        path: '/api/v1/services/cairn-service/restart',
-        authorization: 'Bearer test-token',
-        body: undefined,
-      },
-    ])
-    const healthRequests = requests.filter(request => request.path === '/health')
-    expect(healthRequests).toHaveLength(3)
-    expect(healthRequests.every(request => !request.authorization)).toBe(true)
-  })
-
-  it('does not restart when the image update fails', async () => {
-    patchStatus = 401
-    await expect(deploy(config)).rejects.toThrow('HTTP 401')
-    expect(requests).toHaveLength(2)
-    expect(requests.some(request => request.method === 'POST')).toBe(false)
-  })
-
-  it('preserves configured VM capacity and resource budgets when releasing', async () => {
-    const document = parse(compose)
-    document.services.manager.environment.CONCURRENCY = 8
-    Object.assign(document.services.runner, { mem_limit: '36g', cpus: 6, pids_limit: 512 })
-    document.services.runner.environment.CONCURRENCY = 8
-    compose = stringify(document)
-    const original = compose
-    await deploy(config, { intervalMs: 0, timeoutMs: 1000 })
-    expect(compose).toBe(original)
-    expect(requests.some(request => request.path.endsWith('/restart'))).toBe(true)
-  })
-
-  it.each(['mapping', 'list'])('preserves the operator pool setting across deployment (%s)', async (shape) => {
-    const document = parse(compose)
-    const environment = { ...document.services.runner.environment, CAIRN_READY_VM_POOL: 'false', CAIRN_READY_VM_POOL_SIZE: '4' }
-    document.services.runner.environment = shape === 'list'
-      ? Object.entries(environment).map(([key, value]) => `${key}=${value}`)
-      : environment
-    compose = stringify(document)
-    await deploy(config, { intervalMs: 0, timeoutMs: 1000 })
-    expect(parse(compose).services.runner.environment).toEqual(shape === 'list' ? Object.entries(environment).map(([key, value]) => `${key}=${value}`) : environment)
-    expect(firecrackerRunnerCompose(compose)).toBe(compose)
-  })
-
-  it.each(['mapping', 'list'])('preserves explicitly configured ublk device classes (%s)', async (shape) => {
-    const document = parse(compose)
-    const runner = document.services.runner
-    const environment = { ...runner.environment }
-    runner.environment = shape === 'list'
-      ? Object.entries(environment).map(([key, value]) => `${key}=${value}`)
-      : environment
-    runner.devices.push('/dev/ublk-control:/dev/ublk-control')
-    runner.device_cgroup_rules = ['c 238:* rwm', 'b 259:* rwm']
-    compose = stringify(document)
-    await deploy(config, { intervalMs: 0, timeoutMs: 1000 })
-    const result = parse(compose).services.runner
-    expect(result.devices).toContain('/dev/ublk-control:/dev/ublk-control')
-    expect(result.device_cgroup_rules).toEqual(runner.device_cgroup_rules)
-    expect(result.cap_add).toContain('SYS_RESOURCE')
-    expect(result.privileged).toBeUndefined()
-    expect(firecrackerRunnerCompose(compose)).toBe(compose)
-  })
-
-  it('adds live paging capabilities while preserving VM sizing and pool options', async () => {
-    const document = parse(compose)
-    const runner = document.services.runner
-    runner.cap_add = runner.cap_add.filter(value => !['SYS_PTRACE', 'SYS_NICE'].includes(value))
-    runner.mem_limit = '18g'
-    runner.cpus = 6
-    runner.environment.CAIRN_READY_VM_POOL = 'false'
-    compose = stringify(document)
-    await deploy(config, { intervalMs: 0, timeoutMs: 1000 })
-    const result = parse(compose).services.runner
-    expect(result.cap_add).toContain('SYS_PTRACE')
-    expect(result.cap_add).toContain('SYS_NICE')
-    expect(result.cap_drop).toEqual(['ALL'])
-    expect(result.privileged).toBeUndefined()
-    expect(result.mem_limit).toBe('18g')
-    expect(result.cpus).toBe(6)
-    expect(result.environment.CAIRN_READY_VM_POOL).toBe('false')
-    expect(firecrackerRunnerCompose(compose)).toBe(compose)
-  })
-
-  it('rejects incomplete ublk permissions before changing or restarting the service', async () => {
-    const document = parse(compose)
-    delete document.services.runner.device_cgroup_rules
-    compose = stringify(document)
-    await expect(deploy(config, { intervalMs: 0, timeoutMs: 1000 })).rejects.toThrow('ublk')
-    expect(requests.some(request => request.method === 'PATCH' || request.method === 'POST')).toBe(false)
-  })
-
-  it.each(['mapping', 'list'])('enables remote node updates in a legacy %s manager environment', async (shape) => {
-    const document = parse(compose)
-    delete document.services.manager.environment.CAIRN_NODE_IMAGE
-    if (shape === 'list')
-      document.services.manager.environment = Object.entries(document.services.manager.environment).map(([key, value]) => `${key}=${value}`)
-    compose = stringify(document)
-    await deploy(config, { intervalMs: 0, timeoutMs: 1000 })
-    const environment = parse(compose).services.manager.environment
-    expect(shape === 'list' ? environment : [`CAIRN_NODE_IMAGE=${environment.CAIRN_NODE_IMAGE}`]).toContain(`CAIRN_NODE_IMAGE=${nodeImage}`)
-  })
-
-  it('fails if a healthy service keeps serving the previous commit', async () => {
-    healthResponses = [{ status: 'ok', commit: 'old-commit' }]
-    await expect(deploy(config, { intervalMs: 0, timeoutMs: 25 })).rejects.toThrow('did not serve commit')
-    expect(requests.some(request => request.path === '/health')).toBe(true)
-  })
-
-  it('does not report success while nodes would receive an old image', async () => {
-    releaseImage = `ghcr.io/owner/cairn@sha256:${'b'.repeat(64)}`
-    await expect(deploy(config, { intervalMs: 0, timeoutMs: 25 })).rejects.toThrow('node image')
-    expect(requests.some(request => request.path === '/internal/nodes/release')).toBe(true)
-  })
-
-  it('adds persistent runner storage and verifies it before updating the image', async () => {
-    compose = compose.replace('      - runner-state:/runner-state\n', '').replace('  runner-state:\n', '')
-    const original = compose
-    await deploy(config, { intervalMs: 0, timeoutMs: 1000 })
-    const migration = requests.find(request => request.method === 'PATCH' && request.path === '/api/v1/services/cairn-service')
-    expect(Buffer.from(migration.body.docker_compose_raw, 'base64').toString()).toBe(firecrackerRunnerCompose(original))
-    expect(compose).toContain('data:/data')
-    expect(compose).toContain('      - runner-state:/runner-state')
-    expect(compose).toContain('\nvolumes:\n  runner-state:')
-    expect(requests.slice(0, 4).map(request => [request.method, request.path])).toEqual([
-      ['GET', '/api/v1/services/cairn-service'],
-      ['PATCH', '/api/v1/services/cairn-service'],
-      ['GET', '/api/v1/services/cairn-service'],
-      ['PATCH', '/api/v1/services/cairn-service/envs'],
-    ])
-  })
-
-  it('accepts Coolify reformatting the migrated entrypoint before deploying', async () => {
-    compose = compose.replace('entrypoint: [/usr/local/bin/cairn, runner-broker]', 'entrypoint: [node, --import, tsx, /app/server/runner-broker.ts]')
-    normalizeCompose = true
-    await deploy(config, { intervalMs: 0, timeoutMs: 1000 })
-    expect(firecrackerRunnerCompose(compose)).toBe(compose)
-    expect(requests.some(request => request.path.endsWith('/restart'))).toBe(true)
-    expect(nativeRunnerCompose(compose)).toBe(compose)
-  })
-
-  it.each([{ CONCURRENCY: '12' }, ['CONCURRENCY=12']])('preserves each component’s configured concurrency (%j)', (environment) => {
-    const document = parse(compose)
-    document.services.manager.environment = environment
-    const migrated = firecrackerRunnerCompose(stringify(document))
-    const result = parse(migrated)
-    expect(result.services.manager.environment).toEqual(Array.isArray(environment)
-      ? [...environment, `CAIRN_NODE_IMAGE=${nodeImage}`]
-      : { ...environment, CAIRN_NODE_IMAGE: nodeImage })
-    expect(result.services.runner.environment.CONCURRENCY).toBe(parse(compose).services.runner.environment.CONCURRENCY)
-    expect(firecrackerRunnerCompose(migrated)).toBe(migrated)
-  })
-
-  it('does not deploy when the mount migration was not persisted', async () => {
-    compose = compose.replace('      - runner-state:/runner-state\n', '').replace('  runner-state:\n', '')
-    persistCompose = false
-    await expect(deploy(config)).rejects.toThrow('did not persist')
-    expect(requests.some(request => request.path.endsWith('/envs') || request.path.endsWith('/restart'))).toBe(false)
-  })
-
-  it('preserves quoted mount sources, variables and unrelated read-only mounts', () => {
-    // eslint-disable-next-line no-template-curly-in-string -- Literal Compose interpolation must survive the migration.
-    const input = 'services:\n  manager:\n    volumes:\n      - data:/runner-state:ro\n  runner:\n    environment:\n      - SETTING=example:/runner-state:ro\n    volumes:\n      - "${DATA_VOLUME}:/runner-state:ro" # persistent\n      - other:/other:ro\n'
-    // eslint-disable-next-line no-template-curly-in-string -- These are literal Compose expressions.
-    expect(persistentRunnerCompose(input)).toBe(input.replace('"${DATA_VOLUME}:/runner-state:ro"', '"${DATA_VOLUME}:/runner-state:rw"'))
-  })
-
-  it.each([
-    '    entrypoint: [node, --import, tsx, /app/server/runner-broker.ts]',
-    '    entrypoint:\n      - node\n      - --import\n      - tsx\n      - /app/server/runner-broker.ts',
-  ])('migrates the stored runner entrypoint and preserves the manager configuration', (entrypoint) => {
-    const input = `services:\n  manager:\n    command: keep-this\n  runner:\n${entrypoint}\n    environment:\n      RUNNER_MANAGER_CONTAINER: unchanged\n    volumes:\n      - state:/runner-state\n`
-    const migrated = nativeRunnerCompose(input)
-    expect(migrated).toContain('    entrypoint: [/usr/local/bin/cairn, runner-broker]')
-    expect(migrated).toContain('command: keep-this')
-    expect(migrated).toContain('RUNNER_MANAGER_CONTAINER: unchanged')
-    expect(migrated).not.toContain('tsx')
-    expect(nativeRunnerCompose(migrated)).toBe(migrated)
-  })
-
-  it.each([
-    '    entrypoint: ["/usr/local/bin/cairn", "runner-broker"]',
-    '    entrypoint:\n      - \'/usr/local/bin/cairn\'\n      - \'runner-broker\'',
-    '    entrypoint: \'/usr/local/bin/cairn runner-broker\'',
-  ])('preserves equivalent native entrypoints', (entrypoint) => {
-    const compose = `services:\n  runner:\n${entrypoint}\n    volumes:\n      - state:/runner-state\n`
-    expect(nativeRunnerCompose(compose)).toBe(compose)
-  })
-
-  it.each([undefined, 'services: {}', 'services:\n  runner:\n    environment:\n      - SETTING=example:/runner-state:ro\n', 'services:\n  runner:\n    volumes:\n      - type: volume\n        target: /runner-state\n'])('rejects unverified custom Compose layouts', (input) => {
-    expect(() => persistentRunnerCompose(input)).toThrow('Cannot verify runner storage')
   })
 })
 

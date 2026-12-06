@@ -352,15 +352,6 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         ("DELETE", ["hook-rules", id]) => ("delete_hook_rule", json!({ "ruleId": id })),
         _ => return Ok(None),
     };
-    // Preserve the existing filter normalization for older rule routes.
-    // The Clock endpoints pass the supplied body through the same decoder as MCP.
-    let body = match body {
-        Value::Object(mut fields) if !matches!(name, "preview_schedule" | "run_hook_rule") => {
-            fields.retain(|_, value| !value.is_null());
-            Value::Object(fields)
-        }
-        body => body,
-    };
     let identity = input
         .identity
         .as_ref()

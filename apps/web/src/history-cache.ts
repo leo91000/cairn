@@ -321,14 +321,6 @@ export function removeRunLogs(scope: string) {
   }))
 }
 
-/** On sign-out, the saved conversations of earlier bundles go too: their tabs are signed out. */
-export function clearEarlierHistory() {
-  try {
-    indexedDB.deleteDatabase('cairn-history-v2')
-  }
-  catch { /* Storage may be unavailable; nothing was saved then. */ }
-}
-
 export function recentHistory(value: CachedHistory): CachedHistory {
   let size = JSON.stringify(value.state).length * 2 + 4096
   const activeWaits = new Set(value.entries.filter(card => card.content.kind === 'notice'

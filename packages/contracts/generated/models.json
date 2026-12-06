@@ -1692,12 +1692,16 @@
           ]
         },
         "sideQuestionUnavailable": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SideQuestionUnavailable"
+            },
+            {
+              "type": "null"
+            }
+          ],
           "default": null,
-          "description": "The case `side_question_reason` explains, for clients that word it themselves.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "description": "The case `side_question_reason` explains, for clients that word it themselves."
         },
         "sideQuestions": {
           "default": [],
@@ -6251,11 +6255,15 @@
           ]
         },
         "sideQuestionUnavailable": {
-          "description": "The case `side_question_reason` explains.",
-          "type": [
-            "string",
-            "null"
-          ]
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SideQuestionUnavailable"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The case `side_question_reason` explains."
         },
         "sideQuestions": {
           "items": {
@@ -7897,11 +7905,8 @@
           "type": "string"
         },
         "signedIn": {
-          "description": "Whether OAuth tokens are stored. Older installations omit this field.",
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "description": "Whether OAuth tokens are stored.",
+          "type": "boolean"
         },
         "state": {
           "default": "untested",
@@ -7947,6 +7952,7 @@
         "error",
         "hasToken",
         "hasClientSecret",
+        "signedIn",
         "envKeys",
         "callbackUrl"
       ],
@@ -8003,7 +8009,6 @@
     "ModelCatalog": {
       "properties": {
         "checkedAt": {
-          "default": null,
           "format": "int64",
           "type": [
             "integer",
@@ -8011,11 +8016,8 @@
           ]
         },
         "connected": {
-          "description": "Whether runs of the coding agent can start without connecting or resuming an account.\nAbsent from installations that predate it, where clients assume it can.",
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "description": "Whether runs of the coding agent can start without connecting or resuming an account.",
+          "type": "boolean"
         },
         "error": {
           "default": "",
@@ -8043,6 +8045,9 @@
           "type": "boolean"
         }
       },
+      "required": [
+        "connected"
+      ],
       "type": "object"
     },
     "ModelRoute": {
@@ -15377,6 +15382,21 @@
         "replyEventId"
       ],
       "type": "object"
+    },
+    "SideQuestionUnavailable": {
+      "description": "Why the conversation's reply cannot take a side question now, for clients that word\nit themselves.",
+      "enum": [
+        "between-replies",
+        "opencode",
+        "unknown-agent",
+        "stopping",
+        "compacting",
+        "claude-release",
+        "codex-release",
+        "not-offered"
+      ],
+      "type": "string",
+      "x-kotlin-type": "SideQuestionUnavailable"
     },
     "Skill": {
       "additionalProperties": false,

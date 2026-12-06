@@ -344,9 +344,10 @@ class ArtifactSwipeTest {
                                             )
                                         )
                                     )
-                                "/api/installations/fixture/api/overview",
+                                "/api/installations/fixture/api/overview" -> "{}"
                                 "/api/installations/fixture/api/codex/models",
-                                "/api/installations/fixture/api/claude/models" -> "{}"
+                                "/api/installations/fixture/api/claude/models" ->
+                                    """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl

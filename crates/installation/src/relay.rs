@@ -111,7 +111,7 @@ pub(crate) async fn synchronize_provider_webhooks(
         .send()
         .await
         .map_err(|_| Error::unavailable("Beacon webhook configuration unavailable."))?;
-    if sources.is_empty() && matches!(response.status().as_u16(), 404 | 503) {
+    if sources.is_empty() && matches!(response.status().as_u16(), 503) {
         return Ok(None);
     }
     response

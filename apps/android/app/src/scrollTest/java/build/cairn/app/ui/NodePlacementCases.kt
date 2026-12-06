@@ -774,7 +774,7 @@ abstract class NodePlacementCases {
                                         )
                                     )
                                 path == "/api/installations/fixture/api/overview" -> "{}"
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 path.endsWith("/agents") ->
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(emptyList())
@@ -916,7 +916,7 @@ abstract class NodePlacementCases {
                                             )
                                         )
                                     )
-                                path.endsWith("/models") -> """{"models":[]}"""
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl

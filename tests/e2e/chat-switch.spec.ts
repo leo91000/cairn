@@ -365,7 +365,7 @@ test('an outdated saved conversation shows at once and says it is updating', asy
     await expect(page.locator('.activity-message').getByText('A later question', { exact: true })).toHaveCount(0)
     await expect.poll(() => streams.length).toBeGreaterThan(0)
     expect(Number(new URL(streams[0]!).searchParams.get('after'))).toBeGreaterThan(0)
-    expect(new URL(streams[0]!).searchParams.get('compact')).toBe('1')
+    expect(new URL(streams[0]!).searchParams.has('compact')).toBe(false)
     release()
     await expect(page.locator('.activity-message').getByText('A later question', { exact: true }).first()).toBeVisible()
     await expect(updating).toHaveCount(0)

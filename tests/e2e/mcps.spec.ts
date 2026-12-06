@@ -134,7 +134,7 @@ test('compact MCP health, last-checked labels and tool identifiers meet AA contr
       token: 'fixture-access-token',
       allowPrivateNetwork: true,
     })
-    expect(await workspace.api(`/api/mcps/${connection.id}/test`, 'POST', {})).toMatchObject({
+    expect(await workspace.api(`/api/mcps/${connection.id}/test-at-revision`, 'POST', { id: connection.id, revision: connection.revision })).toMatchObject({
       state: 'connected',
       checkedAt: expect.any(Number),
     })
@@ -1815,103 +1815,20 @@ test('an unsent import entry added elsewhere is excluded from the retry', async 
   expect(attemptedNames).toEqual(['First', 'First'])
 })
 
-test('an older installation accepts a corrected create without running an unguarded test', async ({ page }) => {
+test('an unexplained create 400 keeps recovery', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  const requests: { name: string, creationId?: string }[] = []
-  await page.route(/\/mcps$/, (route) => {
-    const request = route.request()
-    if (request.method() === 'POST') {
-      const input = request.postDataJSON()
-      requests.push(input)
-      if (input.creationId)
-        return route.fulfill({ status: 400, json: { error: 'unknown field `creationId`, expected `name`' } })
-    }
-
-    return route.continue()
-  })
-  const tests: string[] = []
-  await page.route(/\/mcps\/[^/]+\/test(?:-at-revision)?$/, (route) => {
-    tests.push(route.request().url())
-    return route.fulfill({ json: { state: 'connected', tools: [] } })
-  })
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
-  const paste = dialog.getByLabel('Server URL, command or JSON config')
-  await paste.fill('PATH=fixture printf legacy-fixture')
-  await dialog.getByLabel('Name', { exact: true }).fill('Older installation')
-  const add = dialog.getByRole('button', { name: 'Add and test', exact: true })
-  await add.click()
-  await expect(dialog.getByText('Environment variables cannot override the agent runtime or home.')).toBeVisible()
-  await paste.fill('printf legacy-fixture')
-  await add.click()
-  await expect(page.getByRole('heading', { name: 'Older installation', level: 1 })).toBeVisible()
-  expect(requests).toHaveLength(4)
-  expect(requests[0].creationId).toEqual(expect.any(String))
-  expect(requests.map(request => request.creationId)).toEqual([requests[0].creationId, undefined, requests[0].creationId, undefined])
-  expect(tests).toEqual([])
-})
-
-for (const legacy of [false, true]) {
-  test(`an unexplained create 400 keeps recovery on a ${legacy ? 'legacy' : 'current'} manager`, async ({ page, workspace }) => {
-    await useRelayForHttpMocks(page)
-    const writes: unknown[] = []
-    await page.route(/\/api\/mcps$/, async (route) => {
-      const request = route.request()
-      if (request.method() !== 'POST')
-        return route.continue()
-      const input = request.postDataJSON()
-      if (legacy && input.creationId)
-        return route.fulfill({ status: 400, json: { error: 'unknown field `creationId`, expected `name`' } })
-      writes.push(input)
-      if (writes.length !== 1)
-        return route.continue()
-      const response = await route.fetch()
-      expect(response.ok()).toBe(true)
-      return route.fulfill({ status: 400, json: {} })
-    })
-
-    await page.goto(workspacePath('/mcps'))
-    await authenticateWorkspace(page)
-    const open = page.getByRole('button', { name: 'Add MCP', exact: true })
-    const dialog = page.getByRole('dialog')
-    await open.click()
-    await dialog.getByLabel('Server URL, command or JSON config').fill('printf generic-400')
-    await dialog.getByLabel('Name', { exact: true }).fill('Generic 400 fixture')
-    await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
-    await expect(dialog.getByText('Request failed. Please try again.')).toBeVisible()
-    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
-    await open.click()
-    if (legacy) {
-      await expect(dialog.getByText('The MCP list already has a connection at this endpoint.')).toBeVisible()
-      await expect(dialog.getByRole('button', { name: 'Retry after checking the list' })).toHaveCount(0)
-      expect(writes).toHaveLength(1)
-    }
-    else {
-      await dialog.getByRole('button', { name: 'Retry previous request', exact: true }).click()
-      await expect(dialog).toBeHidden()
-      expect(writes).toHaveLength(2)
-      expect(writes[1]).toEqual(writes[0])
-    }
-
-    const connections = await workspace.api('/api/mcps') as { name: string }[]
-    expect(connections.filter(item => item.name === 'Generic 400 fixture')).toHaveLength(1)
-  })
-}
-
-test('a legacy creation can be retried explicitly after checking the list', async ({ page, workspace }) => {
-  await useRelayForHttpMocks(page)
-  let attempts = 0
-  await page.route(/\/api\/mcps$/, (route) => {
+  const writes: unknown[] = []
+  await page.route(/\/api\/mcps$/, async (route) => {
     const request = route.request()
     if (request.method() !== 'POST')
       return route.continue()
-    if (request.postDataJSON().creationId)
-      return route.fulfill({ status: 400, json: { error: 'unknown field `creationId`, expected `name`' } })
-    if (++attempts === 1)
-      return route.fulfill({ status: 502, json: { error: 'Creation response unavailable' } })
-    return route.continue()
+    const input = request.postDataJSON()
+    writes.push(input)
+    if (writes.length !== 1)
+      return route.continue()
+    const response = await route.fetch()
+    expect(response.ok()).toBe(true)
+    return route.fulfill({ status: 400, json: {} })
   })
 
   await page.goto(workspacePath('/mcps'))
@@ -1919,17 +1836,19 @@ test('a legacy creation can be retried explicitly after checking the list', asyn
   const open = page.getByRole('button', { name: 'Add MCP', exact: true })
   const dialog = page.getByRole('dialog')
   await open.click()
-  await dialog.getByLabel('Server URL, command or JSON config').fill('printf legacy-recovery')
-  await dialog.getByLabel('Name', { exact: true }).fill('Legacy recovery')
+  await dialog.getByLabel('Server URL, command or JSON config').fill('printf generic-400')
+  await dialog.getByLabel('Name', { exact: true }).fill('Generic 400 fixture')
   await dialog.getByRole('button', { name: 'Add and test', exact: true }).click()
-  await expect(dialog.getByText('Creation response unavailable')).toBeVisible()
+  await expect(dialog.getByText('Request failed. Please try again.')).toBeVisible()
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click()
   await open.click()
-  await dialog.getByRole('button', { name: 'Retry after checking the list', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Legacy recovery', exact: true, level: 1 })).toBeVisible()
-  expect(attempts).toBe(2)
-  const saved = await workspace.api('/api/mcps') as { name: string }[]
-  expect(saved.filter(item => item.name === 'Legacy recovery')).toHaveLength(1)
+  await dialog.getByRole('button', { name: 'Retry previous request', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  expect(writes).toHaveLength(2)
+  expect(writes[1]).toEqual(writes[0])
+
+  const connections = await workspace.api('/api/mcps') as { name: string }[]
+  expect(connections.filter(item => item.name === 'Generic 400 fixture')).toHaveLength(1)
 })
 
 test('the OAuth client-metadata refusal leads to the registered client settings', async ({ page, workspace }) => {
@@ -1998,58 +1917,6 @@ for (const setup of [
     await expect(page.getByLabel('Scopes', { exact: true })).toBeVisible()
   })
 }
-
-test('an upgrade does not replay a legacy creation with a lost response', async ({ page, workspace }) => {
-  await useRelayForHttpMocks(page)
-  let oldManager = true
-  let posts = 0
-  await page.route(/\/api\/mcps$/, async (route) => {
-    if (route.request().method() !== 'POST')
-      return route.continue()
-    posts++
-    if (!oldManager)
-      return route.continue()
-    if (route.request().postDataJSON().creationId)
-      return route.fulfill({ status: 400, json: { error: 'unknown field `creationId`, expected `name`' } })
-
-    const response = await route.fetch()
-    expect(response.ok()).toBe(true)
-    return route.fulfill({ status: 502, json: { error: 'Creation response unavailable' } })
-  })
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Server URL, command or JSON config').fill('printf legacy-upgrade-fixture')
-  await dialog.getByLabel('Name', { exact: true }).fill('Connection across upgrade')
-  const add = dialog.getByRole('button', { name: 'Add and test', exact: true })
-  await add.click()
-  await expect(dialog.getByText('Creation response unavailable')).toBeVisible()
-  oldManager = false
-  await add.click()
-  await expect(dialog.getByText(/Check the MCP list before adding it again/)).toBeVisible()
-  expect(posts).toBe(2)
-  expect((await workspace.api('/api/mcps') as { name: string }[]).filter(item => item.name === 'Connection across upgrade')).toHaveLength(1)
-})
-
-test('an import with no guarded test route offers a manual test', async ({ page }) => {
-  await useRelayForHttpMocks(page)
-  let unguarded = 0
-  await page.route(/\/mcps\/[^/]+\/test$/, (route) => {
-    unguarded++
-    return route.fulfill({ json: { state: 'connected', tools: [] } })
-  })
-  await page.route('**/test-at-revision', route => route.fulfill({ status: 404, json: { error: 'Not found' } }))
-  await page.goto(workspacePath('/mcps'))
-  await authenticateWorkspace(page)
-  await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  const dialog = page.getByRole('dialog')
-  await dialog.getByLabel('Server URL, command or JSON config').fill('{"mcpServers":{"manual":{"command":"printf","args":["manual-fixture"]}}}')
-  await dialog.getByRole('button', { name: 'Add MCP', exact: true }).click()
-  await expect(dialog).toBeHidden()
-  await expect(page.getByText('1 MCP added. Select Test to check them on this installation.')).toBeVisible()
-  expect(unguarded).toBe(0)
-})
 
 test('probe errors keep verified sign-in distinct from an undetected one', async ({ page }) => {
   await useRelayForHttpMocks(page)
@@ -2656,7 +2523,7 @@ test('a late test result cannot restore a deleted connection when refreshing fai
   await page.route(/\/api\/mcps$/, route => listUnavailable && route.request().method() === 'GET'
     ? route.fulfill({ status: 503, json: { error: 'List unavailable' } })
     : route.continue())
-  await page.route(new RegExp(`/mcps/${created.id}/test(?:-at-revision)?$`), async (route) => {
+  await page.route(new RegExp(`/mcps/${created.id}/test-at-revision$`), async (route) => {
     received.resolve()
     await release.promise
     await route.fulfill({ json: { ...created, state: 'connected', checkedAt: Date.now() } })

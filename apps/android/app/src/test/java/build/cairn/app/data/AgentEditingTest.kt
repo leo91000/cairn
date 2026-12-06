@@ -476,15 +476,6 @@ class AgentEditingTest {
             ),
             agentReviewAudience("owner@example.com", rows).accounts,
         )
-        assertEquals(
-            listOf("owner@example.com", "member@example.com", "private@example.com"),
-            agentReviewAudience(
-                    "owner@example.com",
-                    rows.filter { it.known },
-                    everyMemberHasAccess = true,
-                )
-                .accounts,
-        )
     }
 
     @Test
@@ -1393,6 +1384,7 @@ class AgentEditingTest {
         val mcps =
             listOf(
                 Mcp(
+                    signedIn = false,
                     id = "on",
                     name = "Linear",
                     checkedAt = null,
@@ -1400,6 +1392,7 @@ class AgentEditingTest {
                     enabled = true,
                 ),
                 Mcp(
+                    signedIn = false,
                     id = "off",
                     name = "Sentry",
                     checkedAt = null,

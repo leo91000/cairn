@@ -35,7 +35,7 @@ pub(crate) async fn read_model_catalog(
     if availability_only {
         s.accounts.initialize(s).await?;
         return Ok(serde_json::to_value(cairn_contracts::ModelCatalog {
-            connected: Some(connection_available(s, provider).await?),
+            connected: connection_available(s, provider).await?,
             ..cairn_contracts::ModelCatalog::default()
         })?);
     }

@@ -313,7 +313,6 @@ it('adopts a first history revision without clearing, and clears on a later chan
       run: null,
       chat: null,
       artifacts: [],
-      cacheRevision: 'trash revision',
       historyRevision,
     },
   }) as never

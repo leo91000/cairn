@@ -127,8 +127,9 @@ class ArtifactLinksTest {
                                             )
                                         )
                                     )
-                                "/api/installations/fixture/api/overview",
-                                "/api/installations/fixture/api/codex/models" -> "{}"
+                                "/api/installations/fixture/api/overview" -> "{}"
+                                "/api/installations/fixture/api/codex/models" ->
+                                    """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl

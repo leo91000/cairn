@@ -48,7 +48,7 @@ abstract class ModelCatalogCases {
                                     val names =
                                         listOf(original) +
                                             if (upgraded.get()) additions else emptyList()
-                                    """{"models":[${names.joinToString(",") { """{"model":"$it","displayName":"$it","defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}""" }}],"checkedAt":1}"""
+                                    """{"connected":true,"models":[${names.joinToString(",") { """{"model":"$it","displayName":"$it","defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}""" }}],"checkedAt":1}"""
                                 }
                                 "/api/installations/fixture/api/codex/models",
                                 "/api/installations/fixture/api/claude/models" -> {

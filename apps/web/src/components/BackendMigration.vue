@@ -52,7 +52,7 @@ async function load() {
     error.value = ''
   }
   catch (e) {
-    // Older installations and non-owner views do not expose migration controls.
+    // Non-owner views do not expose migration controls.
     if (state.value)
       error.value = e instanceof Error ? e.message : 'Unable to read migration progress'
   }

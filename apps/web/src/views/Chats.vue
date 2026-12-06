@@ -752,7 +752,7 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
     if (conversationText !== undefined || (saved.text === null && incomingText))
-      persistDraft(draftKey, draft.value, saved.plan)
+      persistDraft(draftKey, draft.value, String(planning.value))
   }
   finally {
     draftEdited = false

@@ -1549,6 +1549,7 @@ abstract class BackgroundWaitCases {
                                 "/api/installations/fixture/api/codex/models" ->
                                     wireJson.encodeToString(
                                         ModelCatalog(
+                                            connected = true,
                                             models =
                                                 listOf(
                                                     CodingAgentModel(
@@ -1603,6 +1604,7 @@ abstract class BackgroundWaitCases {
                                 "/api/installations/fixture/api/opencode/models" ->
                                     wireJson.encodeToString(
                                         ModelCatalog(
+                                            connected = true,
                                             models =
                                                 listOf(
                                                     CodingAgentModel(

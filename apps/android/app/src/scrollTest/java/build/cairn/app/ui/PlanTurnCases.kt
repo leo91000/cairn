@@ -863,7 +863,7 @@ abstract class PlanTurnCases {
                                 if (
                                     path.endsWith("/models") || path.endsWith("/model-availability")
                                 )
-                                    """{"models":[]}"""
+                                    """{"connected":true,"models":[]}"""
                                 else "[]"
                         }
                     return MockResponse()

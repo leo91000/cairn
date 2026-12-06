@@ -634,7 +634,7 @@ class LiveTest {
                         }
                     }
                 assertEquals(
-                    "/api/chats/a/stream?after=0&window=1&compact=1",
+                    "/api/chats/a/stream?after=0&window=1",
                     server.takeRequest().path,
                 )
                 assertEquals("Later", last.state?.chats?.first()?.title)
@@ -728,11 +728,11 @@ class LiveTest {
                             .toList()
                     }
                 assertEquals(
-                    "/api/chats/chat/stream?after=0&window=1&compact=1",
+                    "/api/chats/chat/stream?after=0&window=1",
                     server.takeRequest().path,
                 )
                 assertEquals(
-                    "/api/chats/chat/stream?after=1&window=1&recent=1&compact=1",
+                    "/api/chats/chat/stream?after=1&window=1&recent=1",
                     server.takeRequest().path,
                 )
                 assertEquals("r2", snapshots.last().state?.run?.id)
@@ -788,19 +788,19 @@ class LiveTest {
                     assertEquals("Nouvelle session", fresh.replyText())
                 }
                 assertEquals(
-                    "/api/chats/one/stream?after=0&window=1&compact=1",
+                    "/api/chats/one/stream?after=0&window=1",
                     server.takeRequest().path,
                 )
                 assertEquals(
-                    "/api/chats/one/stream?after=1&window=1&recent=1&compact=1",
+                    "/api/chats/one/stream?after=1&window=1&recent=1",
                     server.takeRequest().path,
                 )
                 assertEquals(
-                    "/api/chats/two/stream?after=0&window=1&compact=1",
+                    "/api/chats/two/stream?after=0&window=1",
                     server.takeRequest().path,
                 )
                 assertEquals(
-                    "/api/chats/two/stream?after=0&window=1&compact=1",
+                    "/api/chats/two/stream?after=0&window=1",
                     server.takeRequest().path,
                 )
             }

@@ -27,7 +27,7 @@ import {
   documentSignal,
   resumeDocument,
 } from './document-lifetime'
-import { clearEarlierHistory, clearHistoryCache } from './history-cache'
+import { clearHistoryCache } from './history-cache'
 import { InstallationTransport } from './installation-transport'
 import { forgetLegacyAccountDrafts } from './legacy-draft-location'
 import { observeTransport } from './transport-observation'
@@ -70,7 +70,6 @@ watch(() => state.signingOut || (state.ready && !state.authenticated), (clear) =
   if (!clear)
     return
   void clearHistoryCache()
-  clearEarlierHistory()
 }, { flush: 'sync' })
 export const installationTransport = new InstallationTransport(state, authenticationFailed)
 watch(() => [state.ready, state.authenticated, state.installationId, state.signingOut, state.redirecting, state.installationOnline, documentLifetime.value.signal.aborted], () => {
@@ -625,15 +624,7 @@ export async function refresh() {
       listProjects(api, {}).then(output => output.projects),
       listSkills(api, {}),
       refreshMcps(),
-      // An older installation without the route offers every agent: the server decides.
-      // Any other failure fails the refresh like the other lists, offering nothing more.
-      owner
-        ? Promise.resolve(null)
-        : listUsableAgents(api, {}).then(output => output.agentIds, (error) => {
-            if (error instanceof ApiError && error.status === 404)
-              return null
-            throw error
-          }),
+      owner ? Promise.resolve(null) : listUsableAgents(api, {}).then(output => output.agentIds),
     ])
   }
   catch (error) {

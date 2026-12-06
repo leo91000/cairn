@@ -207,16 +207,7 @@ class NodesTest {
             )
         assertEquals(NodeHealthState.SETUP, nodeHealth(native).state)
         val enabled = native.copy(nativeEnabled = true, nativeAccounts = listOf("person"))
-        assertEquals(
-            "Mettez à jour le superviseur pour confirmer les privilèges",
-            nodeHealth(
-                    enabled.copy(
-                        capabilities = enabled.capabilities.copy(nativeModeProtocol = 0),
-                        nativeModeStatus = "pending",
-                    )
-                )
-                .detail,
-        )
+
         assertEquals(
             "Un agent demande Natif administrateur",
             nodeHealth(

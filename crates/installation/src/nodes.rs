@@ -917,12 +917,14 @@ struct Grants {
     confirm_native_administration: bool,
     /// Only grants the listed agents and never revokes, for example after adding a
     /// machine while an agent page grants it at the same time.
-    #[serde(default)]
     add: bool,
 }
 
 async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
     let request: Grants = decode(body)?;
+    if !request.add {
+        return Err(Error::bad("Node agent grants must use add: true."));
+    }
     for agent in &request.agent_ids {
         crate::validation::uuid(agent)?;
     }
@@ -938,23 +940,21 @@ async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
             }
             for profile in db.agents()? {
                 let agent = serde_json::to_value(&profile)?;
-                let granted = request
+                if !request
                     .agent_ids
                     .iter()
-                    .any(|id| *id == profile.id.to_string());
-                if request.add && !granted {
+                    .any(|id| *id == profile.id.to_string())
+                {
                     continue;
                 }
-                if granted
-                    && !crate::native::policy::supports(
-                        &agent,
-                        if record.capabilities.backend == NodeBackend::Native {
-                            "native"
-                        } else {
-                            "firecracker"
-                        },
-                    )
-                {
+                if !crate::native::policy::supports(
+                    &agent,
+                    if record.capabilities.backend == NodeBackend::Native {
+                        "native"
+                    } else {
+                        "firecracker"
+                    },
+                ) {
                     return Err(Error::bad(
                         "Choose agents configured for this node's execution backend.",
                     ));
@@ -965,9 +965,7 @@ async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
                     .is_some_and(|r| r.mode == cairn_contracts::NativeMode::Administrator)
                 {
                     let mut reviewed = record.native_reviewed_agents.clone();
-                    if !granted {
-                        reviewed.retain(|id| id != text(&agent, "id"));
-                    } else if owner_review
+                    if owner_review
                         && request.confirm_native_administration
                         && !reviewed.iter().any(|id| id == text(&agent, "id"))
                     {
@@ -983,10 +981,8 @@ async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
                     }
                     record.native_reviewed_agents = reviewed;
                 }
-                set_node_grant(db, profile, &node, granted)?;
+                set_node_grant(db, profile, &node, true)?;
             }
-            // Revoking placement can also release exclusive reservations on
-            // this record. Persist only our admission field onto that new copy.
             let mut current = db.node(&node)?.unwrap();
             if current.native_reviewed_agents != record.native_reviewed_agents {
                 current.native_reviewed_agents = record.native_reviewed_agents;

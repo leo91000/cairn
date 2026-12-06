@@ -80,9 +80,8 @@ abstract class ChatProviderCases {
                         val path = request.path!!.substringBefore('?')
                         if (path.endsWith("/model-availability"))
                             return MockResponse()
-                                .setResponseCode(404)
                                 .setHeader("Content-Type", "application/json")
-                                .setBody("""{"error":"Not found"}""")
+                                .setBody("""{"connected":true}""")
                         if (
                             path ==
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream"
@@ -107,7 +106,7 @@ abstract class ChatProviderCases {
                                         build.cairn.contracts.ListAgentsOutput(listOf(agent))
                                     )
                                 "/api/installations/fixture/api/claude/models" ->
-                                    """{"models":[]}"""
+                                    """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
                                 else ->
@@ -235,9 +234,8 @@ abstract class ChatProviderCases {
                         val path = request.path!!.substringBefore('?')
                         if (path.endsWith("/model-availability"))
                             return MockResponse()
-                                .setResponseCode(404)
                                 .setHeader("Content-Type", "application/json")
-                                .setBody("""{"error":"Not found"}""")
+                                .setBody("""{"connected":true}""")
                         if (
                             path ==
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream"
@@ -273,9 +271,9 @@ abstract class ChatProviderCases {
                                     )
                                 }
                                 "/api/installations/fixture/api/codex/models" ->
-                                    """{"models":[{"model":"fixture-deep","displayName":"Deep thinker","supportedReasoningEfforts":[{"reasoningEffort":"ultra"}]}]}"""
+                                    """{"connected":true,"models":[{"model":"fixture-deep","displayName":"Deep thinker","supportedReasoningEfforts":[{"reasoningEffort":"ultra"}]}]}"""
                                 "/api/installations/fixture/api/claude/models" ->
-                                    """{"models":[{"model":"opus[1m]","displayName":"Opus 1M","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}"""
+                                    """{"connected":true,"models":[{"model":"opus[1m]","displayName":"Opus 1M","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
                                 else ->
@@ -550,9 +548,8 @@ abstract class ChatProviderCases {
                         val path = request.path!!.substringBefore('?')
                         if (path.endsWith("/model-availability"))
                             return MockResponse()
-                                .setResponseCode(404)
                                 .setHeader("Content-Type", "application/json")
-                                .setBody("""{"error":"Not found"}""")
+                                .setBody("""{"connected":true}""")
                         if (
                             path ==
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream"
@@ -577,7 +574,7 @@ abstract class ChatProviderCases {
                                         build.cairn.contracts.ListAgentsOutput(listOf(agent))
                                     )
                                 "/api/installations/fixture/api/opencode/models" ->
-                                    """{"models":[{"model":"auto/gpt-5-6-luna","displayName":"GPT 5.6 Luna","isDefault":true},{"model":"auto/deepseek-v4-1-flash","displayName":"DeepSeek","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}"""
+                                    """{"connected":true,"models":[{"model":"auto/gpt-5-6-luna","displayName":"GPT 5.6 Luna","isDefault":true},{"model":"auto/deepseek-v4-1-flash","displayName":"DeepSeek","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}"""
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/messages" -> {
                                     sent +=
                                         wireJson

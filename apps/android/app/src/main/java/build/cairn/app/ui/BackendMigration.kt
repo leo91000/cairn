@@ -56,7 +56,7 @@ fun BackendMigration(vm: CairnViewModel, runId: String, onCompleted: () -> Unit 
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Old installations and non-owner views do not expose these controls.
+            // Non-owner views do not expose these controls.
             if (state != null) error = e.message
         }
     }

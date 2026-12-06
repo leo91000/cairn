@@ -77,9 +77,12 @@ class AccountsJourneyTest {
                                         """{"accounts":[${server.accounts.joinToString(",")}],"signIn":${server.signIn}}"""
                                     "/api/installations/fixture/api/runs" ->
                                         """[{"id":"run","status":"running","taskName":"Revue des dépendances","taskId":"fixture-task"}]"""
-                                    "/api/installations/fixture/api/overview",
+                                    "/api/installations/fixture/api/overview" -> "{}"
+                                    "/api/installations/fixture/api/antigravity/models",
+                                    "/api/installations/fixture/api/opencode/models",
                                     "/api/installations/fixture/api/codex/models",
-                                    "/api/installations/fixture/api/claude/models" -> "{}"
+                                    "/api/installations/fixture/api/claude/models" ->
+                                        """{"connected":true,"models":[]}"""
                                     else ->
                                         if (
                                             request.requestUrl

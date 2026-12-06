@@ -15,22 +15,21 @@ pub enum SideQuestionStatus {
 /// it themselves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "kebab-case")]
+#[schemars(extend("x-kotlin-type" = "SideQuestionUnavailable"))]
 pub enum SideQuestionUnavailable {
-    /// No reply is running.
+    // No reply is running.
     BetweenReplies,
-    /// Reported by earlier servers for every Codex reply.
-    Codex,
     Opencode,
-    /// The reply's coding agent could not be read.
+    // The reply's coding agent could not be read.
     UnknownAgent,
-    /// The reply is stopping or switching coding agent.
+    // The reply is stopping or switching coding agent.
     Stopping,
     Compacting,
-    /// The Claude Code release is older than the first one qualified for side questions.
+    // The Claude Code release is older than the first one qualified for side questions.
     ClaudeRelease,
-    /// The Codex release is older than the first one qualified for side questions.
+    // The Codex release is older than the first one qualified for side questions.
     CodexRelease,
-    /// The reply has not offered side questions yet: starting, or a runtime not updated.
+    // The reply has not offered side questions yet: starting, or a runtime not updated.
     NotOffered,
 }
 
@@ -152,8 +151,6 @@ pub struct ListChatSideQuestionsOutput {
     /// Why a side question cannot be asked now, when it cannot.
     pub side_question_reason: Option<String>,
     /// The case `side_question_reason` explains.
-    // An open string, so older clients keep decoding when a code is added.
-    #[schemars(with = "Option<String>")]
     pub side_question_unavailable: Option<SideQuestionUnavailable>,
 }
 

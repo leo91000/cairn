@@ -495,9 +495,7 @@ impl Mcps {
         McpView {
             server: public,
             has_token: !secrets.token().is_empty(),
-            signed_in: Some(
-                !secrets.access_token().is_empty() || !secrets.refresh_token().is_empty(),
-            ),
+            signed_in: !secrets.access_token().is_empty() || !secrets.refresh_token().is_empty(),
             has_client_secret: !secrets.client_secret().is_empty(),
             env_keys: secrets.env_keys(),
             callback_url: callback_url(s).await.unwrap_or_default(),

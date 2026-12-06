@@ -117,9 +117,7 @@ fun rememberLive(
                             }
                             .collect {
                                 // The saved copy shows until the stream's own state replaces it.
-                                // Only a snapshot the stream delivered carries the server's
-                                // revision: a saved copy, or a reconnect that kept its state, may
-                                // carry the trash revision an earlier version followed.
+                                // Observe revisions only from the live stream.
                                 if (it !== replay && it.status == LIVE_STATUS)
                                     vm.acceptCacheRevision(it.state?.historyRevision)
                                 cacheGeneration = vm.historyCache.generation

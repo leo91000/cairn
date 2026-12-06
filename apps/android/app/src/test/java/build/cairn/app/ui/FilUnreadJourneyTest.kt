@@ -302,7 +302,7 @@ class FilUnreadJourneyTest {
                                     "{\"read\":1,\"readAt\":1}"
                                 }
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -435,7 +435,7 @@ class FilUnreadJourneyTest {
                                     "{\"read\":1,\"readAt\":1}"
                                 }
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
