@@ -1205,7 +1205,6 @@ async fn transferred_conversations_keep_their_selection_until_target_preferences
         freeze_message(db, &mut next, Some(&previous), &json!({}))?;
         assert_eq!(next["snapshot"]["agent"]["model"], "updated-target-model");
         assert_eq!(next["snapshot"]["agent"]["reasoning"], "low");
-        assert!(next_selection(db, &destination.to_string(), Some(&json!({ "snapshot": null })))?.is_none());
         Ok(())
     }).await.unwrap();
 }

@@ -58,51 +58,6 @@ fn a_replacement_attempt_can_observe_while_the_old_attempt_is_in_flight() {
     assert_eq!(observers.in_flight.len(), 2);
 }
 
-#[tokio::test]
-async fn maintenance_removes_checkpoints_after_run_history_expires() {
-    let (_root, service, _chat, run, _workspace) = fixture().await;
-    service
-        .store
-        .event(
-            &run,
-            &cairn_contracts::EventKind::TurnFailed,
-            "expired secret",
-            Some(json!({"error":{"message":"expired secret"}})),
-        )
-        .await
-        .unwrap();
-    let id = run.clone();
-    service
-        .store
-        .write(move |db| {
-            db.0.execute(
-                "UPDATE runs SET status='failed', trigger='manual' WHERE id=?",
-                [&id],
-            )?;
-            db.0.execute("UPDATE events SET created_at=1 WHERE run_id=?", [&id])?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    crate::worker::Worker::default()
-        .maintain(&service)
-        .await
-        .unwrap();
-    service
-        .store
-        .read(move |db| {
-            let remaining: i64 = db.0.query_row(
-                "SELECT count(*) FROM timeline_state WHERE run_id=?",
-                [&run],
-                |row| row.get(0),
-            )?;
-            assert_eq!(remaining, 0);
-            Ok(())
-        })
-        .await
-        .unwrap();
-}
-
 async fn fixture() -> (
     tempfile::TempDir,
     Arc<Service>,

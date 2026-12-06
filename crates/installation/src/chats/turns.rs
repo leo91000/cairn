@@ -417,7 +417,7 @@ pub(crate) fn select_agent(
     Ok(())
 }
 
-/// Snapshots without a speed, including every earlier one, run at Standard.
+/// Snapshots without a speed run at Standard.
 pub(super) fn set_speed(agent: &mut Value, speed: &str) {
     if !speed.is_empty() {
         agent["speed"] = speed.into();

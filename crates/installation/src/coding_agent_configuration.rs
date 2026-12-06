@@ -390,11 +390,6 @@ pub(crate) fn next_selection(
     agent_id: &str,
     run: Option<&Value>,
 ) -> Result<Option<CodingAgentPreferences>> {
-    // Restored historical runs may have no recoverable execution assignment.
-    // Display preferences must not prevent reading their history or recovery controls.
-    if run.is_some_and(|run| Provider::of_run(run).is_err()) {
-        return Ok(None);
-    }
     let Some(agent) = db.agent_snapshot(agent_id)? else {
         return Ok(None);
     };
