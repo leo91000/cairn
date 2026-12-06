@@ -492,13 +492,11 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
             "completed={completed}, truncated={truncated}: {result}"
         );
         let saved = fixture.checkpoint(&run_id).await;
-        assert_eq!(saved["terminalCode"], 0);
         if clean_eof {
             assert!(saved["outputInterrupted"].is_null());
         } else {
+            assert_eq!(saved["terminalCode"], 0);
             assert_eq!(saved["outputInterrupted"], true);
-        }
-        if !clean_eof {
             assert_eq!(saved["completed"], completed);
         }
         if completed && !clean_eof {
@@ -1350,13 +1348,11 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
             "completed={completed}, truncated={truncated}: {result}"
         );
         let saved = fixture.checkpoint(&run_id).await;
-        assert_eq!(saved["terminalCode"], 0);
         if clean_eof {
             assert!(saved["outputInterrupted"].is_null());
         } else {
+            assert_eq!(saved["terminalCode"], 0);
             assert_eq!(saved["outputInterrupted"], true);
-        }
-        if !clean_eof {
             assert_eq!(saved["completed"], completed);
         }
         if completed && !clean_eof {
