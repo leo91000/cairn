@@ -87,11 +87,13 @@ pub(crate) async fn record_native_recovery_refusal(
     attempt: &str,
     turn: &str,
     message: &str,
+    capacity: bool,
 ) {
     let refusal = super::protocol::NativeRecoveryRefusal {
         attempt_id: attempt.into(),
         turn_id: turn.into(),
         message: message.into(),
+        capacity,
     };
     if let Ok(bytes) = serde_json::to_vec(&refusal) {
         write_stop_record(path, &bytes).await;
@@ -593,13 +595,13 @@ impl Control {
             if state.stopping {
                 return Err(Error::conflict("The execution environment is stopping."));
             }
-            if storage_paused.is_some_and(|paused| paused()) {
-                state.preparing_turn = None;
-                return Err(super::protocol::resume_paused_by_storage());
-            }
             if storage.is_err() {
                 state.preparing_turn = None;
                 return storage;
+            }
+            if storage_paused.is_some_and(|paused| paused()) {
+                state.preparing_turn = None;
+                return Err(super::protocol::resume_paused_by_storage());
             }
             // Both native and VM refreshes have finished. From here on a
             // lost acknowledgement leaves dispatch uncertain.

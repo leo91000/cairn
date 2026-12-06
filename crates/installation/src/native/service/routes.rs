@@ -502,8 +502,8 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             use crate::background_jobs::{
                 DiskRecovery, Outcome,
                 protocol::{
-                    ACTIVITY_WITH_DISK_RECOVERY, Event, RESUME_DEADLINE_ELAPSED,
-                    RESUME_WITH_STORAGE_GATE, Request as Operation, resume_paused_by_storage,
+                    ACTIVITY_WITH_DISK_RECOVERY, Event, RESUME_WITH_STORAGE_GATE,
+                    Request as Operation, resume_deadline_elapsed, resume_paused_by_storage,
                 },
             };
 
@@ -535,13 +535,22 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             let resume = match &operation {
                 Operation::ResumeTurn {
                     request_id, plan, ..
-                } if request_id.starts_with(RESUME_WITH_STORAGE_GATE) => Some(
+                } if request_id.starts_with(RESUME_WITH_STORAGE_GATE) => Some((
+                    text(plan, "resumeBootId").to_owned(),
                     plan["resumeBeforeBootMs"]
                         .as_u64()
                         .ok_or_else(|| Error::bad("Missing native continuation deadline."))?,
-                ),
+                )),
                 _ => None,
             };
+            if let Some((boot, deadline)) = &resume
+                && controller
+                    .continuation_deadline(id, boot, *deadline)
+                    .await
+                    .is_none()
+            {
+                return Err(resume_deadline_elapsed());
+            }
             let gated_resume = resume.is_some();
             let storage = if gated_resume
                 || matches!(
@@ -603,22 +612,16 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     )),
                 };
             }
-            let mut response = if let Some(resume_before) = resume {
+            let mut response = if let Some((boot, resume_before)) = resume {
                 control
                     .resume_with_storage_gate(operation, &storage_paused, async {
                         let quota = controller.verify_resume_quota(id, resume_before).await;
-                        let deadline = controller.active_lease_deadline(id).await
-                            .map(|lease| lease.min(resume_before))
-                            .filter(|until| *until > crate::nodes::boot_ms());
-                        if deadline.is_none() {
-                            return Err(Error::coded(
-                                502,
-                                RESUME_DEADLINE_ELAPSED,
-                                "The native continuation deadline or lease expired before dispatch.",
-                            ));
-                        }
+                        let deadline = controller
+                            .continuation_deadline(id, &boot, resume_before)
+                            .await
+                            .ok_or_else(resume_deadline_elapsed)?;
                         quota?;
-                        Ok(deadline)
+                        Ok(Some(deadline))
                     })
                     .await?
             } else {
@@ -665,11 +668,9 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             ],
         ) => {
             uuid(id)?;
-            let boot_ms = crate::nodes::boot_ms();
-            if boot_ms == u64::MAX {
-                return Err(Error::unavailable("Native monotonic clock is unavailable."));
-            }
-            json!({ "bootMs": boot_ms })
+            let sample = crate::nodes::disk_capacity::PoolStamp::capture()
+                .ok_or_else(|| Error::unavailable("Native monotonic clock is unavailable."))?;
+            serde_json::to_value(sample)?
         }
         (
             "GET",

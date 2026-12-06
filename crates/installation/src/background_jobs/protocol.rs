@@ -27,6 +27,8 @@ pub(crate) struct NativeRecoveryRefusal {
     pub attempt_id: String,
     pub turn_id: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capacity: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -41,6 +43,14 @@ pub struct DiskActivity {
 pub struct DiskActivityResult {
     pub id: String,
     pub recovery: DiskRecovery,
+}
+
+pub(crate) fn resume_deadline_elapsed() -> crate::error::Error {
+    crate::error::Error::coded(
+        502,
+        RESUME_DEADLINE_ELAPSED,
+        "The native continuation deadline, boot, or lease expired before dispatch.",
+    )
 }
 
 pub(crate) fn resume_paused_by_storage() -> crate::error::Error {

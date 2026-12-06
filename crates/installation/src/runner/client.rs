@@ -58,17 +58,7 @@ fn native_preparation_refused(
     reason: Option<&str>,
     code: Option<&str>,
 ) -> bool {
-    (status == StatusCode::SERVICE_UNAVAILABLE
-        && (reason == Some(crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED)
-            || code == Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING)))
-        || status == StatusCode::INSUFFICIENT_STORAGE
-            && matches!(
-                reason,
-                Some(
-                    crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM
-                        | crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET
-                )
-            )
+    crate::nodes::disk_capacity::native_preparation_refused(status.as_u16(), reason, code)
 }
 
 /// Normalize explicit controller capacity refusals into the manager's wait contract.

@@ -1042,7 +1042,10 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
     use crate::background_jobs::{
         channel::Channel,
         controller::Control,
-        protocol::{RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE, Request as Operation},
+        protocol::{
+            RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE,
+            Request as Operation,
+        },
     };
     use tokio::io::AsyncReadExt;
 
@@ -1069,24 +1072,30 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
         .lock()
         .await
         .insert(attempt.clone(), crate::nodes::boot_ms() + 10_000);
-    let request = Request::builder()
-        .method("POST")
-        .uri(format!("/runs/{attempt}/environment"))
-        .header("authorization", "Bearer synthetic-private-controller-token")
-        .body(Body::from(
-            serde_json::to_vec(&Operation::ResumeTurn {
+    let boot = crate::nodes::disk_capacity::PoolStamp::capture()
+        .unwrap()
+        .boot_id;
+    for (sampled_boot, expected) in [
+        (boot, RESUME_PAUSED_BY_STORAGE),
+        (crate::config::id(), RESUME_DEADLINE_ELAPSED),
+    ] {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/runs/{attempt}/environment"))
+            .header("authorization", "Bearer synthetic-private-controller-token")
+            .body(Body::from(serde_json::to_vec(&Operation::ResumeTurn {
                 request_id: format!("{RESUME_WITH_STORAGE_GATE}{turn}"),
-                turn_id: turn,
-                    plan: json!({ "id": attempt, "runId": run, "resumeBeforeBootMs": crate::nodes::boot_ms() + 10_000 }),
-            })
-            .unwrap(),
-        ))
-        .unwrap();
-    let error = tokio::time::timeout(Duration::from_secs(2), route(controller.clone(), request))
-        .await
-        .expect("quota readback refusal must not wait for the guest")
-        .unwrap_err();
-    assert_eq!(error.code.as_deref(), Some(RESUME_PAUSED_BY_STORAGE));
+                turn_id: turn.clone(),
+                plan: json!({ "id": attempt, "runId": run, "resumeBootId": sampled_boot, "resumeBeforeBootMs": crate::nodes::boot_ms() + 10_000 }),
+            }).unwrap()))
+            .unwrap();
+        let error =
+            tokio::time::timeout(Duration::from_secs(2), route(controller.clone(), request))
+                .await
+                .expect("pre-dispatch refusal must not wait for the guest")
+                .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some(expected));
+    }
     assert!(
         tokio::time::timeout(Duration::from_millis(100), guest.read_u8())
             .await
@@ -1113,6 +1122,7 @@ async fn recovered_admission_refusal_survives_removal_of_the_live_controller() {
         &attempt,
         &turn,
         message,
+        false,
     )
     .await;
     let request = |turn: &str, operation: &str| {
@@ -3983,6 +3993,74 @@ async fn native_budget_supports_six_slots_and_rejects_invalid_capacities() {
         );
     }
     assert_eq!(controller.budget.lock().await["slots"], 6);
+}
+
+#[tokio::test]
+async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
+    use crate::background_jobs::controller::{
+        NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal,
+    };
+
+    let (_root, controller) = fixture().await;
+    controller.budget.lock().await["slots"] = 0.into();
+    let (run, attempt, turn) = (
+        crate::config::id(),
+        crate::config::id(),
+        crate::config::id(),
+    );
+    let stage = controller.data.join("runs").join(&run);
+    for directory in [
+        stage.join("workspace"),
+        stage.join("home"),
+        controller.data.join("runner-plans"),
+    ] {
+        private_dir(&directory).await.unwrap();
+    }
+    let clock = crate::nodes::disk_capacity::PoolStamp::capture().unwrap();
+    let plan = json!({
+        "id": attempt, "runId": run, "backend": "native", "nodeLeaseRequired": true,
+        "cwd": stage.join("workspace"), "projectRoot": stage.join("workspace"),
+        "sandbox": "workspace-write", "args": [], "prompt": "fixture",
+        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
+        "imports": [
+            { "source": stage.join("workspace"), "target": stage.join("workspace") },
+            { "source": stage.join("home"), "target": "/home/node" }
+        ],
+        "environmentProtocol": 1, "turnId": turn,
+        "nativeRecoveryBeforeBootMs": clock.boot_ms + 30_000,
+        "nativeRecoveryBootId": clock.boot_id,
+    });
+    let path = controller
+        .data
+        .join("runner-plans")
+        .join(format!("{attempt}.json"));
+    atomic_write(&path, plan.to_string().as_bytes())
+        .await
+        .unwrap();
+    controller.plan(&attempt).await.unwrap();
+    controller
+        .leases
+        .lock()
+        .await
+        .insert(attempt.clone(), clock.boot_ms + 30_000);
+
+    assert_eq!(
+        controller.start(&attempt).await.unwrap_err().message,
+        crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED
+    );
+    let receipt = native_recovery_refusal(
+        &controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE),
+        &attempt,
+        &turn,
+    )
+    .await
+    .unwrap();
+    assert!(receipt.capacity);
+    controller.budget.lock().await["slots"] = 1.into();
+    assert_eq!(
+        controller.start(&attempt).await.unwrap_err().message,
+        "Attempt has already stopped."
+    );
 }
 
 #[tokio::test]

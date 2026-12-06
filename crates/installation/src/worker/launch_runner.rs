@@ -121,12 +121,13 @@ impl Execution<'_> {
                 let wait_before = Instant::now() + budget;
                 let wait_until = now().saturating_add(budget.as_millis() as i64);
                 let mut continuation = plan.clone();
-                if let Some((node_boot_ms, received_at)) = clock {
+                if let Some((sample, received_at)) = &clock {
                     let elapsed_budget = wait_before
-                        .saturating_duration_since(received_at)
+                        .saturating_duration_since(*received_at)
                         .as_millis() as u64;
                     continuation["resumeBeforeBootMs"] =
-                        node_boot_ms.saturating_add(elapsed_budget).into();
+                        sample.boot_ms.saturating_add(elapsed_budget).into();
+                    continuation["resumeBootId"] = sample.boot_id.clone().into();
                 }
                 let request = Request::ResumeTurn {
                     request_id: request_id.clone(),
@@ -648,6 +649,7 @@ impl Execution<'_> {
         // The original hold has been retired. A replacement gets a single
         // read-only quota gate under the old preparation deadline.
         let mut native_recovery_before_boot_ms = None;
+        let mut native_recovery_boot_id = None;
         if prepared["backend"] == "native"
             && let Some(until) = self
                 .checkpoint
@@ -665,7 +667,7 @@ impl Execution<'_> {
                 .map_or(until, |deadline| deadline.min(until));
             let budget = Duration::from_millis(until.saturating_sub(now()).max(0) as u64);
             let local_deadline = tokio::time::Instant::now() + budget;
-            let (node_boot_ms, received_at) = tokio::time::timeout_at(
+            let (sample, received_at) = tokio::time::timeout_at(
                 local_deadline,
                 super::super::held::resume_clock(s, self.run, runner),
             )
@@ -674,7 +676,8 @@ impl Execution<'_> {
             let boot_budget = local_deadline
                 .saturating_duration_since(received_at)
                 .as_millis() as u64;
-            native_recovery_before_boot_ms = Some(node_boot_ms.saturating_add(boot_budget));
+            native_recovery_before_boot_ms = Some(sample.boot_ms.saturating_add(boot_budget));
+            native_recovery_boot_id = Some(sample.boot_id);
         }
         let plan = RunnerPlan {
             id: runner,
@@ -710,6 +713,7 @@ impl Execution<'_> {
             environment_protocol: supports_environment.then_some(1),
             turn_id: supports_environment.then_some(self.turn.as_str()),
             native_recovery_before_boot_ms,
+            native_recovery_boot_id,
         };
         workspace.authorization.recheck().await?;
         atomic_write(

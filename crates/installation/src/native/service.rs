@@ -442,11 +442,8 @@ impl Controller {
                 let refused =
                     |message| Error::coded(409, NATIVE_RECOVERY_ADMISSION_REFUSED, message);
                 let quota = self.resume_quota_sample(id).await;
-                let lease = self.active_lease_deadline(id).await;
-                let deadline = lease
-                    .map(|lease| lease.min(until))
-                    .filter(|until| *until > crate::nodes::boot_ms())
-                    .ok_or_else(|| refused("The original native continuation deadline elapsed."))?;
+                let deadline = self.continuation_deadline(id, text(plan, "nativeRecoveryBootId"), until)
+                    .await.ok_or_else(|| refused("The original native continuation deadline elapsed or its node rebooted."))?;
                 if stop.is_cancelled() {
                     return Err(refused(
                         "Execution stopped before the native continuation started.",
@@ -597,7 +594,8 @@ impl Controller {
         if plan.as_value()["backend"] != "native"
             || !plan.node_lease_required()
             || (!plan.as_value()["nativeRecoveryBeforeBootMs"].is_null()
-                && plan.as_value()["environmentProtocol"] != 1)
+                && (plan.as_value()["environmentProtocol"] != 1
+                    || uuid(text(plan.as_value(), "nativeRecoveryBootId")).is_err()))
             || plan.as_value().get("command").is_some()
         {
             return Err(Error::bad(
@@ -627,6 +625,17 @@ impl Controller {
             .await
             .get(id)
             .copied()
+            .filter(|until| *until > crate::nodes::boot_ms())
+    }
+
+    async fn continuation_deadline(&self, id: &str, boot_id: &str, cutoff: u64) -> Option<u64> {
+        let sample = crate::nodes::disk_capacity::PoolStamp::capture()?;
+        if sample.boot_id != boot_id {
+            return None;
+        }
+        self.active_lease_deadline(id)
+            .await
+            .map(|lease| lease.min(cutoff))
             .filter(|until| *until > crate::nodes::boot_ms())
     }
 
@@ -772,19 +781,64 @@ impl Controller {
         let mut observation = self.bootstrap.begin(id);
         let active = self.active.lock().await.contains_key(id);
         let mut retirements = self.disk_retirements.subscribe();
-        let _admission = tokio::select! {
+        let admission = tokio::select! {
             biased;
-            () = wait_for_disk_retirement(&mut retirements), if !active => {
-                observation.rejected();
-                return Err(disk_retirement_busy());
-            }
-            admission = self.admission.lock() => admission,
+            () = wait_for_disk_retirement(&mut retirements), if !active => None,
+            admission = self.admission.lock() => Some(admission),
         };
-        let result = self.start_observed(id, &mut observation).await;
-        if result.is_err() {
+        let result = if let Some(_admission) = admission {
+            self.start_observed(id, &mut observation).await
+        } else {
+            Err(disk_retirement_busy())
+        };
+        if let Err(error) = &result {
             observation.rejected();
+            self.record_recovered_capacity_refusal(id, error).await;
         }
         result
+    }
+
+    async fn record_recovered_capacity_refusal(&self, id: &str, error: &Error) {
+        use crate::background_jobs::controller::{
+            NATIVE_RECOVERY_REFUSAL_FILE, record_native_recovery_refusal,
+        };
+        let canonical = crate::nodes::disk_capacity::native_preparation_refused(
+            error.status,
+            Some(&error.message),
+            error.code.as_deref(),
+        );
+        if !canonical || self.active.lock().await.contains_key(id) {
+            return;
+        }
+        let Ok(plan) = self.plan(id).await else {
+            return;
+        };
+        let Some(turn) = plan["turnId"]
+            .as_str()
+            .filter(|_| plan["nativeRecoveryBeforeBootMs"].is_u64())
+        else {
+            return;
+        };
+        // The per-attempt start lock is still held. Seal this attempt before
+        // making the no-start receipt readable, even if a POST is duplicated.
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                atomic_write(&self.file(id, "stopped"), b"1")
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+        record_native_recovery_refusal(
+            &self.file(id, NATIVE_RECOVERY_REFUSAL_FILE),
+            id,
+            turn,
+            &error.message,
+            true,
+        )
+        .await;
     }
 
     async fn start_observed(&self, id: &str, observation: &mut bootstrap::Scope) -> Result<()> {
@@ -2049,6 +2103,7 @@ impl Controller {
                             &id,
                             turn,
                             &error.message,
+                            false,
                         )
                         .await;
                     }

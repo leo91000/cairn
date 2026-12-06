@@ -288,6 +288,8 @@ struct RunnerPlan<'a> {
     turn_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_recovery_before_boot_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_recovery_boot_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1228,6 +1230,12 @@ impl Execution<'_> {
             self.finish(workspace, &exit, &saved, session.is_some())
                 .await?;
             return Ok(Attempt::Finished);
+        }
+        if stopped_by_controller
+            && saved.native_preparation_refused_at.is_some()
+            && matches!(saved.native_resume, Some(NativeResume::Preparing { .. }))
+        {
+            return Err(Error::unavailable(saved.last_error().to_owned()));
         }
         let interrupted = exit.code == Some(crate::runner::CONTROLLER_INTERRUPTED);
         if managed && stopped_by_controller && interrupted && !saved.provider_failed() {

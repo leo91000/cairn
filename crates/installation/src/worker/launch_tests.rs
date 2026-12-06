@@ -239,10 +239,13 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let requests = Arc::new(AtomicUsize::new(0));
         // The controller can be on a machine whose boot clock differs from this one.
         let node_boot_ms = 25_000u64;
+        let node_boot_id = "8dd78a26-714b-4249-a29a-ce8a88995b93";
         let app = Router::new()
             .route(
                 "/runs/{attempt}/resume-clock",
-                get(move || async move { Json(json!({ "bootMs": node_boot_ms })) }),
+                get(move || async move {
+                    Json(json!({ "bootMs": node_boot_ms, "bootId": node_boot_id }))
+                }),
             )
             .route(
                 "/runs/{attempt}/environment",
@@ -261,6 +264,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                                 panic!("expected a retained turn");
                             };
                             assert_eq!(plan["backend"], "native");
+                            assert_eq!(plan["resumeBootId"], node_boot_id);
                             assert!(
                                 plan["resumeBeforeBootMs"]
                                     .as_u64()

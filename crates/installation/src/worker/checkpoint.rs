@@ -670,16 +670,34 @@ impl RunCheckpoint {
         &mut self,
         refusal: &crate::background_jobs::protocol::NativeRecoveryRefusal,
     ) -> bool {
+        let Some(NativeResume::Dispatched { deadline }) = self.native_resume else {
+            return false;
+        };
         if self.runner_id() != Some(refusal.attempt_id.as_str())
             || self.native_recovery_turn.as_deref() != Some(refusal.turn_id.as_str())
             || !self.native_resume_uncertain()
         {
             return false;
         }
-        self.native_resume_refused(None);
+        self.native_resume_refused(
+            refusal
+                .capacity
+                .then_some(NativeResume::Preparing { deadline }),
+        );
         self.start_rejected = Some(true);
-        self.last_error = Some(Some(refusal.message.clone()));
-        self.settled = Some(Some(Settled::failure(RunStatus::Failed, &refusal.message)));
+        if refusal.capacity {
+            self.native_preparation_refused_at = Some(now());
+            let message = format!(
+                "{} can accept this execution right now. {}",
+                crate::nodes::placement::NO_CAPACITY,
+                refusal.message,
+            );
+            self.last_error = Some(Some(message));
+            self.settled = Some(None);
+        } else {
+            self.last_error = Some(Some(refusal.message.clone()));
+            self.settled = Some(Some(Settled::failure(RunStatus::Failed, &refusal.message)));
+        }
         true
     }
 

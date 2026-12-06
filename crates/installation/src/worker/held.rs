@@ -1048,8 +1048,9 @@ pub(super) async fn resume_clock(
     s: &Service,
     run: &Value,
     attempt: &str,
-) -> Result<(u64, Instant)> {
+) -> Result<(crate::nodes::disk_capacity::PoolStamp, Instant)> {
     use crate::background_jobs::protocol::NATIVE_RESUME_CLOCK_PATH;
+    use crate::nodes::disk_capacity::PoolStamp;
 
     let saved = RunCheckpoint::load(&s.store, text(run, "id"))
         .await?
@@ -1074,11 +1075,10 @@ pub(super) async fn resume_clock(
     )
     .await?;
     let received_at = Instant::now();
-    let value: Value = serde_json::from_slice(&body)?;
-    let sampled = value["bootMs"]
-        .as_u64()
-        .filter(|boot_ms| *boot_ms < u64::MAX)
-        .ok_or_else(|| Error::bad_gateway("Invalid native continuation clock."))?;
+    let sampled: PoolStamp = serde_json::from_slice(&body)?;
+    if sampled.boot_ms == u64::MAX || crate::validation::uuid(&sampled.boot_id).is_err() {
+        return Err(Error::bad_gateway("Invalid native continuation clock."));
+    }
     Ok((sampled, received_at))
 }
 

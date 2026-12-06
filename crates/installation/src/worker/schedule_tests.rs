@@ -3893,6 +3893,38 @@ fn native_dispatch_disallows_replay_after_failure_or_completion() {
     assert!(!unsent.native_replay_refused());
 }
 
+#[test]
+fn authenticated_capacity_refusal_restores_original_native_preparation() {
+    use crate::{
+        background_jobs::protocol::NativeRecoveryRefusal, worker::checkpoint::NativeResume,
+    };
+    let deadline = now() + 15_000;
+    let mut dispatched = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "runnerId": "attempt", "completed": false,
+        "launched": true, "launchedTurn": "current-input", "launchedTurnBefore": "previous-input",
+        "nativeResume": { "state": "dispatched", "deadline": deadline },
+        "nativeRecoveryTurn": "controller-turn",
+    }))
+    .unwrap();
+    let mut receipt = NativeRecoveryRefusal {
+        attempt_id: "wrong-attempt".into(),
+        turn_id: "controller-turn".into(),
+        message: crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED.into(),
+        capacity: true,
+    };
+    assert!(!dispatched.record_native_recovery_refusal(&receipt));
+    receipt.attempt_id = "attempt".into();
+    assert!(dispatched.record_native_recovery_refusal(&receipt));
+    assert_eq!(
+        dispatched.native_resume,
+        Some(NativeResume::Preparing { deadline })
+    );
+    assert_eq!(dispatched.launched_turn.as_deref(), Some("previous-input"));
+    assert!(dispatched.settled().is_none());
+    assert!(dispatched.start_rejected == Some(true));
+}
+
 #[tokio::test]
 async fn restarted_replacement_settles_a_quota_refusal_published_during_fencing() {
     use axum::{Router, extract::Request, response::IntoResponse, routing::any};

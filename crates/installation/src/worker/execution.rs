@@ -98,6 +98,10 @@ pub(super) async fn execute(
         }
     }
     let fenced = fence(s, &checkpoint).await?;
+    if fenced {
+        let saved = checkpoint.snapshot().await;
+        settle_native_recovery_refusal(s, &checkpoint, &saved).await?;
+    }
     stop_heartbeat.cancel();
     let _ = heartbeat.await;
     #[cfg(feature = "worker-fixture-hooks")]
@@ -186,6 +190,19 @@ async fn heartbeat(s: Arc<Service>, checkpoint: Arc<Checkpoint>, stop: Cancellat
     let _ = renewal.await;
 }
 
+async fn settle_native_recovery_refusal(
+    s: &Service,
+    checkpoint: &Checkpoint,
+    saved: &RunCheckpoint,
+) -> Result<bool> {
+    let Some(refusal) = super::held::read_native_recovery_refusal(s, saved).await else {
+        return Ok(false);
+    };
+    checkpoint
+        .decide(move |current, _| Ok(current.record_native_recovery_refusal(&refusal)))
+        .await
+}
+
 /// Last read of the same attempt before spending a replay or settling a failure.
 /// The active heartbeat retains existing leases; cancellation and time limits
 /// interrupt this read without opening or transferring disk ownership.
@@ -195,11 +212,7 @@ pub(super) async fn reconcile(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let saved = checkpoint.snapshot().await;
-    if let Some(refusal) = super::held::read_native_recovery_refusal(s, &saved).await
-        && checkpoint
-            .decide(move |current, _| Ok(current.record_native_recovery_refusal(&refusal)))
-            .await?
-    {
+    if settle_native_recovery_refusal(s, checkpoint, &saved).await? {
         return Ok(());
     }
     if !saved.managed()
