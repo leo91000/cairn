@@ -241,6 +241,7 @@ fn route(method: &str, path: &str) -> Result<()> {
                             "POST",
                             "artifact"
                                 | "environment"
+                                | crate::background_jobs::protocol::NATIVE_RESUME_READINESS_PATH
                                 | crate::background_jobs::protocol::NATIVE_DISK_RECEIPTS_PATH
                         )
                 )

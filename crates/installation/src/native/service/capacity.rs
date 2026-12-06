@@ -2,7 +2,9 @@ use super::super::capacity::Capacity;
 use super::super::disk_recovery::{Observation, Pressure};
 use super::super::quota::{RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES};
 use super::*;
-use crate::background_jobs::{Outcome, Receipt, controller::NativeResumeAdmission};
+use crate::background_jobs::{
+    Outcome, Receipt, controller::NativeResumeAdmission, protocol::NativeStartupSpace,
+};
 use std::os::unix::fs::MetadataExt;
 
 static QUOTA_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
@@ -10,7 +12,7 @@ static RECOVERY_NOTICES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_
 
 struct DiskRecoverySample {
     observation: Observation,
-    pool_reserve: u64,
+    startup_space: NativeStartupSpace,
     observed_boot_ms: u64,
 }
 
@@ -101,7 +103,8 @@ impl Controller {
         }
         Ok(Some(NativeResumeAdmission {
             deadline,
-            pool_reserve: sample.map_or(0, |sample| sample.pool_reserve),
+            startup_space: sample
+                .map_or_else(NativeStartupSpace::default, |sample| sample.startup_space),
         }))
     }
 
@@ -192,15 +195,20 @@ impl Controller {
             .await
             .ok()?
             .ok()?;
-        let (pressure, quota_bytes, pool_reserve, observed_boot_ms) =
+        let (pressure, quota, pool_reserve, observed_boot_ms) =
             sample.unwrap_or((Pressure::Unconfirmed, None, 0, 0));
         Some(DiskRecoverySample {
             observation: Observation {
                 pressure,
-                quota_bytes,
+                quota_bytes: quota.as_ref().map(|quota| quota.limit_bytes),
                 sampled_at,
             },
-            pool_reserve,
+            startup_space: NativeStartupSpace {
+                pool_reserve,
+                minimum_bytes: quota.as_ref().map_or(0, |quota| quota.minimum_bytes),
+                soft_quota_may_mask_headroom: quota
+                    .is_some_and(|quota| quota.soft_quota_may_mask_headroom),
+            },
             observed_boot_ms,
         })
     }

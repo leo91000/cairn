@@ -11,6 +11,7 @@ pub(crate) const RESUME_WAITING_FOR_QUOTA: &str = "environment_resume_waiting_fo
 pub(crate) const RESUME_DEADLINE_ELAPSED: &str = "environment_resume_deadline_elapsed";
 pub(crate) const NATIVE_RECOVERY_ADMISSION_REFUSED: &str = "native_recovery_admission_refused";
 pub(crate) const NATIVE_RECOVERY_REFUSAL_PATH: &str = "native-recovery-refusal";
+pub(crate) const NATIVE_RESUME_READINESS_PATH: &str = "resume-readiness";
 pub(crate) const NATIVE_RESUME_CLOCK_PATH: &str = "resume-clock";
 pub(crate) const RESUME_WITH_STORAGE_GATE: &str = "turn-storage-gate:";
 // The request ID already travels end to end on control protocol 1. Its
@@ -20,6 +21,14 @@ pub(crate) const JOB_STATUS_WITH_RECOVERY: &str = "job-status-with-recovery:";
 pub(crate) const ACTIVITY_WITH_DISK_RECOVERY: &str = "activity-with-disk-recovery:";
 pub(crate) const NATIVE_DISK_RECEIPTS_PATH: &str = "disk-receipts";
 pub(crate) const DISK_RECOVERY_WINDOW_MS: i64 = 30_000;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeStartupSpace {
+    pub pool_reserve: u64,
+    pub minimum_bytes: u64,
+    pub soft_quota_may_mask_headroom: bool,
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

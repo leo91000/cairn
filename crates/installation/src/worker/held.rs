@@ -116,6 +116,12 @@ fn observation_reply_matches(
                     .starts_with(crate::background_jobs::protocol::RESUME_WITH_STORAGE_GATE)
                 && plan["nativeResumeQuotaRequired"] == true
         }
+        (
+            Request::ResumeTurn { request_id, .. },
+            Event::Accepted {
+                request_id: returned,
+            },
+        ) => request_id == returned,
         (_, Event::ResumeQuotaPending { .. }) => false,
         (Request::LookupJob { .. } | Request::JobStatus { .. } | Request::Activity { .. }, _) => {
             false
@@ -1157,6 +1163,45 @@ pub(super) async fn read_native_recovery_refusal(
     .await
     .ok()
     .flatten()
+}
+
+pub(super) async fn resume_readiness(
+    s: &Service,
+    run: &Value,
+    attempt: &str,
+    request: &crate::background_jobs::protocol::Request,
+    cancel: &CancellationToken,
+) -> Result<crate::background_jobs::protocol::Event> {
+    use crate::background_jobs::protocol::{NATIVE_RESUME_READINESS_PATH, Request};
+    let Request::ResumeTurn {
+        request_id,
+        turn_id,
+        plan,
+    } = request
+    else {
+        return Err(Error::bad(
+            "Expected a native continuation readiness query.",
+        ));
+    };
+    let request = Request::ResumeTurn {
+        request_id: request_id.clone(),
+        turn_id: turn_id.clone(),
+        plan: serde_json::json!({
+            "nativeResumeQuotaRequired": plan["nativeResumeQuotaRequired"],
+            "resumeBootId": plan["resumeBootId"],
+            "resumeBeforeBootMs": plan["resumeBeforeBootMs"],
+        }),
+    };
+    request_after_preparation(
+        s,
+        run,
+        Some(attempt),
+        NATIVE_RESUME_READINESS_PATH,
+        &request,
+        Some(cancel),
+        async || Ok(()),
+    )
+    .await
 }
 
 pub(super) async fn request_tracking_dispatch(

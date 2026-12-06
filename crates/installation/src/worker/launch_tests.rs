@@ -249,6 +249,15 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 }),
             )
             .route(
+                "/runs/{attempt}/resume-readiness",
+                post(|Json(request): Json<Request>| async move {
+                    let Request::ResumeTurn { request_id, .. } = request else {
+                        panic!("expected a continuation readiness query");
+                    };
+                    Json(Event::Accepted { request_id })
+                }),
+            )
+            .route(
                 "/runs/{attempt}/environment",
                 post({
                     let requested = requested.clone();

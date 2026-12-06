@@ -497,6 +497,66 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             };
             return Ok(Json(response).into_response());
         }
+        (
+            "POST",
+            [
+                "runs",
+                id,
+                crate::background_jobs::protocol::NATIVE_RESUME_READINESS_PATH,
+            ],
+        ) => {
+            use crate::background_jobs::protocol::{
+                Event, RESUME_WAITING_FOR_QUOTA, RESUME_WITH_STORAGE_GATE, Request,
+            };
+            uuid(id)?;
+            let Request::ResumeTurn {
+                request_id,
+                turn_id,
+                plan,
+            } = serde_json::from_value(input(request, 4096).await?)?
+            else {
+                return Err(Error::bad(
+                    "Expected a native continuation readiness query.",
+                ));
+            };
+            uuid(&turn_id)?;
+            if request_id != format!("{RESUME_WITH_STORAGE_GATE}{turn_id}") {
+                return Err(Error::bad("Invalid native continuation request identity."));
+            }
+            let cutoff = plan["resumeBeforeBootMs"]
+                .as_u64()
+                .ok_or_else(|| Error::bad("Missing native continuation deadline."))?;
+            let storage = controller.attempt_storage(id).await;
+            let mut observed = None;
+            let result = controller
+                .verify_resume_quota(
+                    id,
+                    text(&plan, "resumeBootId"),
+                    cutoff,
+                    plan["nativeResumeQuotaRequired"] == true,
+                    || {
+                        storage
+                            .as_ref()
+                            .is_some_and(|storage| storage.blocks_control())
+                    },
+                    &mut observed,
+                )
+                .await;
+            // A readiness query cannot reach the workload and creates no
+            // dispatch identity or durable refusal.
+            let reply = match result {
+                Ok(_) => Event::Accepted { request_id },
+                Err(error) if error.code.as_deref() == Some(RESUME_WAITING_FOR_QUOTA) => {
+                    let retry_before_boot_ms = observed.ok_or(error)?;
+                    Event::ResumeQuotaPending {
+                        request_id,
+                        retry_before_boot_ms,
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            serde_json::to_value(reply)?
+        }
         ("POST", ["runs", id, "environment"]) => {
             use super::super::disk_recovery::failed_job;
             use crate::background_jobs::{

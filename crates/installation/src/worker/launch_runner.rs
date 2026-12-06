@@ -120,7 +120,7 @@ impl Execution<'_> {
             };
             let mut quota_deadline = None;
             let mut quota_cutoff = None;
-            let mut generic_pauses = 0u32;
+            let mut probe_first = false;
             loop {
                 let at = Instant::now();
                 let observe_before = at + remaining(None);
@@ -149,55 +149,90 @@ impl Execution<'_> {
                     turn_id: wire_turn.clone(),
                     plan: continuation,
                 };
-                let attempt = super::super::held::request_tracking_dispatch(
-                    self.s,
-                    self.run,
-                    &held.attempt,
-                    &request,
-                    attempted,
-                    native.then_some(self.cancel),
-                    async || {
-                        if !native {
-                            return Ok(());
-                        }
-                        authorization.recheck().await?;
-                        let owner = owner.clone();
-                        let revision = self.admission_revision.clone();
-                        let authorization = authorization.clone();
-                        let turn = turn.clone();
-                        let controller_turn = wire_turn.clone();
-                        self.checkpoint
-                            .decide(move |c, db| {
-                                owner.authorize_current(db, Some(&revision))?;
-                                authorization.authorize_in(db)?;
-                                c.record_launch(turn);
-                                c.native_resume = Some(NativeResume::Dispatched {
-                                    deadline: wait_until,
-                                });
-                                c.native_recovery_turn = Some(controller_turn);
-                                Ok(())
-                            })
-                            .await?;
-                        if self.stopping() {
-                            return Err(Error::conflict("Execution stopped before launch."));
-                        }
-                        if Instant::now() >= wait_before || now() >= deadline() {
-                            return Err(Error::conflict(
-                                "The native continuation deadline elapsed before dispatch.",
-                            ));
-                        }
-                        Ok(())
-                    },
-                );
-                let response = if native {
-                    // A request sent within the startup window may be
-                    // acknowledged later. Only admission uses the short cutoff.
-                    match tokio::time::timeout_at(observe_before, attempt).await {
-                        Ok(response) => response,
-                        Err(_) => Err(Error::conflict("The native continuation deadline elapsed.")),
-                    }
+                let readiness = if probe_first {
+                    Some(
+                        match tokio::time::timeout_at(
+                            wait_before,
+                            super::super::held::resume_readiness(
+                                self.s,
+                                self.run,
+                                &held.attempt,
+                                &request,
+                                self.cancel,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(response) => response,
+                            Err(_) => {
+                                Err(Error::conflict("The native continuation deadline elapsed."))
+                            }
+                        },
+                    )
                 } else {
-                    attempt.await
+                    None
+                };
+                let (response, attempted_submission) = match readiness {
+                    Some(response) if !matches!(response, Ok(Event::Accepted { .. })) => {
+                        (response, false)
+                    }
+                    _ => {
+                        let attempt = super::super::held::request_tracking_dispatch(
+                            self.s,
+                            self.run,
+                            &held.attempt,
+                            &request,
+                            attempted,
+                            native.then_some(self.cancel),
+                            async || {
+                                if !native {
+                                    return Ok(());
+                                }
+                                authorization.recheck().await?;
+                                let owner = owner.clone();
+                                let revision = self.admission_revision.clone();
+                                let authorization = authorization.clone();
+                                let turn = turn.clone();
+                                let controller_turn = wire_turn.clone();
+                                self.checkpoint
+                                    .decide(move |c, db| {
+                                        owner.authorize_current(db, Some(&revision))?;
+                                        authorization.authorize_in(db)?;
+                                        c.record_launch(turn);
+                                        c.native_resume = Some(NativeResume::Dispatched {
+                                            deadline: wait_until,
+                                        });
+                                        c.native_recovery_turn = Some(controller_turn);
+                                        Ok(())
+                                    })
+                                    .await?;
+                                if self.stopping() {
+                                    return Err(Error::conflict(
+                                        "Execution stopped before launch.",
+                                    ));
+                                }
+                                if Instant::now() >= wait_before || now() >= deadline() {
+                                    return Err(Error::conflict(
+                                        "The native continuation deadline elapsed before dispatch.",
+                                    ));
+                                }
+                                Ok(())
+                            },
+                        );
+                        let response = if native {
+                            // A request sent within the startup window may be
+                            // acknowledged later. Only admission uses the short cutoff.
+                            match tokio::time::timeout_at(observe_before, attempt).await {
+                                Ok(response) => response,
+                                Err(_) => Err(Error::conflict(
+                                    "The native continuation deadline elapsed.",
+                                )),
+                            }
+                        } else {
+                            attempt.await
+                        };
+                        (response, true)
+                    }
                 };
                 let code = response
                     .as_ref()
@@ -245,26 +280,18 @@ impl Execution<'_> {
                     deadline: now().saturating_add(budget.as_millis() as i64),
                 });
                 record_refusal(*pending_wait).await?;
-                // A refusal is valid for one dispatch, even if a later
-                // request for this same input reaches a provider.
-                *wire_turn = crate::config::id();
-                generic_pauses += 1;
-                // Pace long generic waits between two fast polling windows.
-                // Recheck promptly at the end so a last-minute thaw can start.
-                let fast_before_cutoff = Duration::from_secs(30);
-                let poll = if quota_deadline.is_some()
-                    || generic_pauses <= 40
-                    || budget <= fast_before_cutoff
-                {
-                    Duration::from_millis(250)
-                } else {
-                    Duration::from_secs(15).min(budget - fast_before_cutoff)
-                };
+                // Only an actual submission allocates a durable dispatch ID.
+                // Dry readiness checks preserve the same request without growing
+                // the refusal ledger while a workspace is paused.
+                probe_first = true;
+                if attempted_submission {
+                    *wire_turn = crate::config::id();
+                }
                 if !budget.is_zero() && !self.stopping() {
                     tokio::select! {
                         () = self.cancel.cancelled() => {},
                         () = self.s.shutdown.cancelled() => {},
-                        () = tokio::time::sleep(budget.min(poll)) => {}
+                        () = tokio::time::sleep(budget.min(Duration::from_millis(250))) => {}
                     }
                 }
                 if self.stopping() || remaining(quota_deadline).is_zero() {

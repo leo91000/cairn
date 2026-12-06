@@ -11,7 +11,7 @@ use tokio::sync::{Mutex, Notify};
 #[derive(Clone, Copy)]
 pub(crate) struct NativeResumeAdmission {
     pub deadline: u64,
-    pub pool_reserve: u64,
+    pub startup_space: super::protocol::NativeStartupSpace,
 }
 
 pub(crate) const TURN_RECEIPT_TERMINAL: &str = "environment_turn_receipt_terminal";
@@ -593,7 +593,7 @@ impl Control {
                 .await?;
             if let (Some(verified), Request::ResumeTurn { plan, .. }) = (admission, &mut request) {
                 plan["resumeBeforeBootMs"] = verified.deadline.into();
-                plan["nativeStartupPoolReserve"] = verified.pool_reserve.into();
+                plan["nativeStartupSpace"] = serde_json::to_value(verified.startup_space)?;
             }
             if let Some(storage_paused) = storage_paused {
                 return channel

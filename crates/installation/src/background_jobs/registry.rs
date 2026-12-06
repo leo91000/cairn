@@ -170,7 +170,7 @@ impl Registry {
             environment: self.environment.clone(),
             start_before_boot_ms: None,
             startup_project: None,
-            native_startup_pool_reserve: None,
+            native_startup_space: None,
             deadline_boot_ms: self.deadline_boot_ms.min(now.saturating_add(86_400_000)),
         })?;
         if request.len() > super::process::MAX_REQUEST {

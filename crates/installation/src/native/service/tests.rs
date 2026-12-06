@@ -1127,6 +1127,29 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
             ))
             .unwrap()
     };
+    let readiness_turn = crate::config::id();
+    let mut readiness = request(&boot, &readiness_turn, true);
+    *readiness.uri_mut() = format!(
+        "/runs/{attempt}/{}",
+        crate::background_jobs::protocol::NATIVE_RESUME_READINESS_PATH
+    )
+    .parse()
+    .unwrap();
+    let error = route(controller.clone(), readiness).await.unwrap_err();
+    assert_eq!(error.code.as_deref(), Some(RESUME_PAUSED_BY_STORAGE));
+    assert!(
+        crate::background_jobs::controller::native_recovery_refusal(
+            &controller.file(
+                &attempt,
+                crate::background_jobs::controller::NATIVE_RECOVERY_REFUSAL_FILE,
+            ),
+            &attempt,
+            &readiness_turn,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
     let mut refused = Vec::new();
     for (sampled_boot, expected) in [
         (boot.clone(), RESUME_PAUSED_BY_STORAGE),

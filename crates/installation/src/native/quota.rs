@@ -54,7 +54,7 @@ pub(super) fn prepare_startup_pool_view(path: &Path) -> Result<()> {
 
 /// A project-inheriting directory reports its quota-limited capacity on ext4
 /// and XFS. The forked provider child can recheck it without allocating.
-pub(crate) fn starting_headroom(fd: RawFd, reserve: u64) -> Option<bool> {
+pub(crate) fn starting_headroom(fd: RawFd, reserve: u64, minimum: u64) -> Option<bool> {
     let mut status = std::mem::MaybeUninit::<libc::statfs>::uninit();
     if unsafe { libc::fstatfs(fd, status.as_mut_ptr()) } != 0 {
         return None;
@@ -69,7 +69,7 @@ pub(crate) fn starting_headroom(fd: RawFd, reserve: u64) -> Option<bool> {
         .f_bavail
         .saturating_mul(u64::try_from(unit).unwrap_or(0));
     Some(
-        available >= RESUME_HEADROOM_BYTES
+        available >= RESUME_HEADROOM_BYTES.max(minimum)
             && available > reserve
             && status.f_ffree >= RESUME_HEADROOM_INODES,
     )
@@ -782,12 +782,18 @@ pub(super) fn usage_with_inodes(root_path: &Path) -> Result<(u64, u64)> {
     Ok((usage.space, usage.inodes))
 }
 
+pub(super) struct RecoveryQuota {
+    pub limit_bytes: u64,
+    pub minimum_bytes: u64,
+    pub soft_quota_may_mask_headroom: bool,
+}
+
 pub(super) fn recovery_pressure(
     state: &Path,
     run: &str,
     minimum_free_bytes: u64,
     minimum_free_inodes: u64,
-) -> Result<(super::disk_recovery::Pressure, Option<u64>)> {
+) -> Result<(super::disk_recovery::Pressure, Option<RecoveryQuota>)> {
     use super::disk_recovery::Pressure;
 
     // Stat the pool root, outside the project's quota-restricted view.
@@ -816,15 +822,28 @@ pub(super) fn recovery_pressure(
         .zip(pool_identity(&root).ok())
         .and_then(|(metadata, identity)| read_allocation_unit(&root, metadata.dev(), &identity))
         .unwrap_or(pool.f_frsize);
+    let minimum_bytes = allocation_unit.max(minimum_free_bytes);
+    let at = crate::config::now().max(0) as u64 / 1000;
+    let active_grace = |soft: u64, hard: u64, deadline: u64| {
+        soft > 0 && (hard == 0 || soft < hard) && (deadline == 0 || deadline > at)
+    };
     Ok((
         Pressure::Available {
-            quota_reached: quota.exhausted(
-                allocation_unit.max(minimum_free_bytes),
-                minimum_free_inodes,
-                crate::config::now().max(0) as u64 / 1000,
-            ),
+            quota_reached: quota.exhausted(minimum_bytes, minimum_free_inodes, at),
         },
-        (limit > 0).then_some(limit),
+        (limit > 0).then_some(RecoveryQuota {
+            limit_bytes: limit,
+            minimum_bytes,
+            soft_quota_may_mask_headroom: active_grace(
+                quota.block_soft,
+                quota.block_hard,
+                quota.block_time,
+            ) || active_grace(
+                quota.inode_soft,
+                quota.inode_hard,
+                quota.inode_time,
+            ),
+        }),
     ))
 }
 
@@ -1539,10 +1558,10 @@ mod tests {
                 "{failure}"
             );
             let observe = || {
-                let (pressure, quota_bytes) = recovery_pressure(&state, run, 0, 1).unwrap();
+                let (pressure, quota) = recovery_pressure(&state, run, 0, 1).unwrap();
                 Observation {
                     pressure,
-                    quota_bytes,
+                    quota_bytes: quota.map(|quota| quota.limit_bytes),
                     sampled_at: Instant::now(),
                 }
             };
@@ -1550,15 +1569,22 @@ mod tests {
             let pool_view = pool.join(".cairn-provider-capacity");
             prepare_startup_pool_view(&pool_view).unwrap();
             let unrestricted = open(&pool_view).unwrap();
-            assert_eq!(starting_headroom(unrestricted.as_raw_fd(), 0), Some(true));
+            assert_eq!(
+                starting_headroom(unrestricted.as_raw_fd(), 0, 0),
+                Some(true)
+            );
             let (free, _) = super::super::directory::work_pool_headroom(&state).unwrap();
             assert_eq!(
-                starting_headroom(unrestricted.as_raw_fd(), free),
+                starting_headroom(unrestricted.as_raw_fd(), free, 0),
                 Some(false)
             );
+            let (_, stock_limit) =
+                recovery_pressure(&state, run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
+                    .unwrap();
+            assert!(!stock_limit.unwrap().soft_quota_may_mask_headroom);
             let project_directory = open(&workload).unwrap();
             assert_eq!(
-                starting_headroom(project_directory.as_raw_fd(), 0),
+                starting_headroom(project_directory.as_raw_fd(), 0, 0),
                 Some(false)
             );
             assert!(matches!(
@@ -1634,7 +1660,7 @@ mod tests {
             prepare(&state, &workload, 8 * 1024 * 1024).await.unwrap();
             let grown = observe();
             assert_eq!(
-                starting_headroom(project_directory.as_raw_fd(), 0),
+                starting_headroom(project_directory.as_raw_fd(), 0, 0),
                 Some(true)
             );
             assert!(matches!(

@@ -42,7 +42,7 @@ pub struct Request {
     pub startup_project: Option<PathBuf>,
     /// Use the controller-owned startup flag and unrestricted capacity mount.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub native_startup_pool_reserve: Option<u64>,
+    pub native_startup_space: Option<super::protocol::NativeStartupSpace>,
     /// Absolute CLOCK_BOOTTIME deadline shared by this environment and helper.
     pub deadline_boot_ms: u64,
 }
@@ -254,7 +254,7 @@ fn read_request(control: &mut UnixStream) -> io::Result<Request> {
     let request: Request = serde_json::from_slice(&bytes)?;
     if (request.command.is_empty() && request.program.as_ref().is_none_or(Vec::is_empty))
         || request.deadline_boot_ms > boot_ms()?.saturating_add(86_400_000)
-        || (request.native_startup_pool_reserve.is_some()
+        || (request.native_startup_space.is_some()
             && (request.start_before_boot_ms.is_none() || request.program.is_none()))
         || request.startup_project.as_ref().is_some_and(|path| {
             !path.is_absolute()
@@ -271,7 +271,7 @@ fn require_start_before_exec(
     command: &mut Command,
     deadline_boot_ms: Arc<AtomicU64>,
     project: Option<fs::File>,
-    pool: Option<(fs::File, u64)>,
+    pool: Option<(fs::File, super::protocol::NativeStartupSpace)>,
     startup: Option<fs::File>,
     control: Option<RawFd>,
     quota_observed: Option<UnixDatagram>,
@@ -288,17 +288,26 @@ fn require_start_before_exec(
                 return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
             }
             let pool_ready = || {
-                pool.as_ref().is_none_or(|(directory, reserve)| {
-                    crate::native::starting_headroom(directory.as_raw_fd(), *reserve) == Some(true)
+                pool.as_ref().is_none_or(|(directory, space)| {
+                    crate::native::starting_headroom(
+                        directory.as_raw_fd(),
+                        space.pool_reserve,
+                        space.minimum_bytes,
+                    ) == Some(true)
                 })
             };
             if !pool_ready() {
                 return Err(io::Error::from_raw_os_error(libc::EAGAIN));
             }
             if let Some(directory) = &project {
-                match crate::native::starting_headroom(directory.as_raw_fd(), 0) {
+                let space = pool.as_ref().map(|(_, space)| *space).unwrap_or_default();
+                match crate::native::starting_headroom(
+                    directory.as_raw_fd(),
+                    0,
+                    space.minimum_bytes,
+                ) {
                     Some(true) => {}
-                    Some(false) if pool_ready() => {
+                    Some(false) if !space.soft_quota_may_mask_headroom && pool_ready() => {
                         let stamp = boot_ms()?.to_ne_bytes();
                         // The datagram completes before the spawn error reaches
                         // the parent, including if either process is frozen.
@@ -410,7 +419,7 @@ fn supervise(
                 .open(path)
         };
         let pool = request
-            .native_startup_pool_reserve
+            .native_startup_space
             .filter(|_| request.startup_project.is_some())
             .map(|reserve| {
                 directory(std::path::Path::new("/run/cairn-pool-capacity"))
@@ -423,7 +432,7 @@ fn supervise(
             .map(directory)
             .transpose();
         let startup = request
-            .native_startup_pool_reserve
+            .native_startup_space
             .is_some()
             .then(|| directory(std::path::Path::new("/run/cairn-environment")))
             .transpose();
@@ -818,7 +827,7 @@ mod tests {
                 environment,
                 start_before_boot_ms: None,
                 startup_project: None,
-                native_startup_pool_reserve: None,
+                native_startup_space: None,
                 deadline_boot_ms: boot_ms().unwrap() + remaining_ms,
             },
         )
@@ -876,7 +885,7 @@ mod tests {
             environment: crate::process::Environment::new(),
             start_before_boot_ms: Some(now),
             startup_project: None,
-            native_startup_pool_reserve: None,
+            native_startup_space: None,
             deadline_boot_ms: now + 60_000,
         };
         let result = supervise(&mut control, &request, |_, _| unreachable!()).unwrap();
