@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 const VIEW: u64 = 1 << 10;
 const SEND: u64 = 1 << 11;
 const HISTORY: u64 = 1 << 16;
+const REQUESTED_HEARTBEAT_INTERVAL_MS: u64 = 30_000;
 
 async fn service() -> (TempDir, Arc<Service>, Value) {
     let root = TempDir::new().unwrap();
@@ -212,9 +213,18 @@ async fn save(
     agent: &Value,
     settings: Value,
 ) -> cairn_installation::error::Result<Value> {
+    save_for_plugin(s, "discord", agent, settings).await
+}
+
+async fn save_for_plugin(
+    s: &Service,
+    plugin: &str,
+    agent: &Value,
+    settings: Value,
+) -> cairn_installation::error::Result<Value> {
     common::save_plugin(
         s,
-        "discord",
+        plugin,
         &json!({
             "name": "#support on Acme",
             "settings": settings,
@@ -500,6 +510,17 @@ async fn gateway_expectations_acknowledge_heartbeats_before_authentication() {
     .unwrap();
 }
 
+async fn gateway_with_requested_heartbeats(s: &Service) -> registry::Package {
+    let mut package = registry::active(s, "discord").await.unwrap();
+    // These fixtures request heartbeats after dispatches. Put the first periodic
+    // tick beyond their deadlines so it cannot race the mock's acknowledgement.
+    let gateway = package.source.modules.get_mut("gateway.luau").unwrap();
+    *gateway = format!(
+        "local math = table.clone(math)\nmath.random = function() return 0.95 end\n{gateway}"
+    );
+    package
+}
+
 fn mention(sequence: u64) -> Value {
     json!({
         "op": 0, "s": sequence, "t": "MESSAGE_CREATE",
@@ -528,7 +549,10 @@ async fn gateway_identifies_heartbeats_admits_mentions_and_resumes_in_luau() {
         let mut socket = accept_async(stream).await.unwrap();
         send(
             &mut socket,
-            json!({ "op": 10, "d": { "heartbeat_interval": 300 } }),
+            json!({
+                "op": 10,
+                "d": { "heartbeat_interval": REQUESTED_HEARTBEAT_INTERVAL_MS },
+            }),
         )
         .await;
         let identify = receive_op(&mut socket, 2).await;
@@ -549,15 +573,9 @@ async fn gateway_identifies_heartbeats_admits_mentions_and_resumes_in_luau() {
         // A replayed dispatch must not create a second inbox record.
         send(&mut socket, mention(2)).await;
         send(&mut socket, mention(3)).await;
-        // Heartbeats carry the last sequence once the dispatches are handled.
-        loop {
-            let heartbeat = receive(&mut socket).await;
-            assert_eq!(heartbeat["op"], 1);
-            send(&mut socket, json!({ "op": 11 })).await;
-            if heartbeat["d"] == 3 {
-                break;
-            }
-        }
+        // A server-requested heartbeat reports the sequence after replay.
+        send(&mut socket, json!({ "op": 1, "d": null })).await;
+        acknowledge_heartbeat(&mut socket, 3).await;
         send(&mut socket, json!({ "op": 7, "d": null })).await;
 
         // Reconnect requested: the script resumes the same session.
@@ -565,7 +583,10 @@ async fn gateway_identifies_heartbeats_admits_mentions_and_resumes_in_luau() {
         let mut socket = accept_async(stream).await.unwrap();
         send(
             &mut socket,
-            json!({ "op": 10, "d": { "heartbeat_interval": 300 } }),
+            json!({
+                "op": 10,
+                "d": { "heartbeat_interval": REQUESTED_HEARTBEAT_INTERVAL_MS },
+            }),
         )
         .await;
         let resume = receive_op(&mut socket, 6).await;
@@ -588,7 +609,7 @@ async fn gateway_identifies_heartbeats_admits_mentions_and_resumes_in_luau() {
             .await
             .unwrap();
     });
-    let package = registry::active(&s, "discord").await.unwrap();
+    let package = gateway_with_requested_heartbeats(&s).await;
     let stop = CancellationToken::new();
     let result = tokio::time::timeout(
         Duration::from_secs(15),
@@ -1066,7 +1087,10 @@ async fn oversized_gateway_payloads_keep_threads_without_blocking_on_rest() {
         phase.send_replace("sending_hello");
         send(
             &mut socket,
-            json!({ "op": 10, "d": { "heartbeat_interval": 30000 } }),
+            json!({
+                "op": 10,
+                "d": { "heartbeat_interval": REQUESTED_HEARTBEAT_INTERVAL_MS },
+            }),
         )
         .await;
         phase.send_replace("awaiting_identify");
@@ -1081,9 +1105,7 @@ async fn oversized_gateway_payloads_keep_threads_without_blocking_on_rest() {
             } }),
         )
         .await;
-        // Request an earlier heartbeat, as the random first heartbeat can do.
-        // ACK it before further dispatches: otherwise the first periodic tick
-        // can correctly detect a zombie while this mock is still sending.
+        // Exercise an earlier heartbeat and ACK it before the large dispatch.
         send(&mut socket, json!({ "op": 1 })).await;
         phase.send_replace("acknowledging_earlier_heartbeat");
         acknowledge_heartbeat(&mut socket, 1).await;
@@ -1123,15 +1145,7 @@ async fn oversized_gateway_payloads_keep_threads_without_blocking_on_rest() {
             .unwrap();
         phase.send_replace("closed");
     });
-    let mut package = registry::active(&s, "discord").await.unwrap();
-    // This scenario requests heartbeats at its dispatch barriers. Keep the first
-    // periodic tick beyond the outer deadline: it can otherwise correctly detect
-    // a missing ACK just before the mock's ACK or fatal close is read. Periodic
-    // heartbeats are exercised by the separate gateway lifecycle tests.
-    let gateway = package.source.modules.get_mut("gateway.luau").unwrap();
-    *gateway = format!(
-        "local math = table.clone(math)\nmath.random = function() return 0.95 end\n{gateway}"
-    );
+    let package = gateway_with_requested_heartbeats(&s).await;
     let stop = CancellationToken::new();
     let result = tokio::time::timeout(Duration::from_secs(20), async {
         let transport = socket::run(&s, &connection, &package, &stop);
@@ -1624,11 +1638,37 @@ fn dispatch(sequence: u64, name: &str, mut data: Value) -> Value {
     json!({ "op": 0, "s": sequence, "t": name, "d": data.take() })
 }
 
+async fn install_discord_hook_fixture(s: &Service) -> registry::Package {
+    let mut package = gateway_with_requested_heartbeats(s).await;
+    // Hook intake checks the running package against its approved digest. Install
+    // the fixture with its adjusted heartbeat timing as a separate plugin.
+    package.manifest.id = "discord-hooks-fixture".into();
+    let input = serde_json::from_value(json!({
+        "manifestFormat": "json",
+        "manifest": package.manifest,
+        "source": package.source.main,
+        "modules": package.source.modules,
+    }))
+    .unwrap();
+    let installed = registry::install(s, &input).await.unwrap();
+    registry::approve(
+        s,
+        &package.manifest.id,
+        &installed.version,
+        installed.digest.as_deref().unwrap(),
+    )
+    .await
+    .unwrap();
+    registry::active(s, &package.manifest.id).await.unwrap()
+}
+
 #[tokio::test]
 async fn server_activity_becomes_hooks_rules_listen_to() {
     let (_root, s, agent) = service().await;
-    let saved = save(
+    let package = install_discord_hook_fixture(&s).await;
+    let saved = save_for_plugin(
         &s,
+        &package.manifest.id,
         &agent,
         json!({ "guildId": "100", "channelId": "200", "memberEvents": true }),
     )
@@ -1655,7 +1695,10 @@ async fn server_activity_becomes_hooks_rules_listen_to() {
     // Resources name the server, its channels and threads, checked against Discord.
     let resolve = |resource_type: &str, id: &str| {
         let input = serde_json::from_value(json!({
-            "pluginId": "discord", "instanceId": connection.id, "resourceType": resource_type, "id": id,
+            "pluginId": connection.plugin_id,
+            "instanceId": connection.id,
+            "resourceType": resource_type,
+            "id": id,
         }))
         .unwrap();
         let s = s.clone();
@@ -1690,8 +1733,10 @@ async fn server_activity_becomes_hooks_rules_listen_to() {
         let mut socket = accept_async(stream).await.unwrap();
         send(
             &mut socket,
-            // A slow host must not turn a late acknowledgement into a reconnect mid-test.
-            json!({ "op": 10, "d": { "heartbeat_interval": 1000 } }),
+            json!({
+                "op": 10,
+                "d": { "heartbeat_interval": REQUESTED_HEARTBEAT_INTERVAL_MS },
+            }),
         )
         .await;
         let identify = receive_op(&mut socket, 2).await;
@@ -1883,6 +1928,8 @@ async fn server_activity_becomes_hooks_rules_listen_to() {
         for payload in dispatches {
             send(&mut socket, payload).await;
         }
+        // The heartbeat echoes sequence 22 once the dispatches are handled.
+        send(&mut socket, json!({ "op": 1, "d": null })).await;
         acknowledge_heartbeat(&mut socket, 22).await;
         socket
             .close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
@@ -1892,7 +1939,6 @@ async fn server_activity_becomes_hooks_rules_listen_to() {
             .await
             .unwrap();
     });
-    let package = registry::active(&s, "discord").await.unwrap();
     let stop = CancellationToken::new();
     let result = tokio::time::timeout(
         Duration::from_secs(15),
