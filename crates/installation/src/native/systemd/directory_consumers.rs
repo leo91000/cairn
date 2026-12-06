@@ -391,8 +391,10 @@ fn retain_namespace(
 /// whole process has been scanned, so a vanished process contributes none.
 struct Inventory<'a> {
     source: &'a Source,
+    process: &'a Path,
     controller: bool,
-    mounts: String,
+    // Read after the listing that produced a descriptor, so its mount exists.
+    mounts: Option<String>,
     known: &'a BTreeMap<NamespaceKey, File>,
     held: BTreeMap<NamespaceKey, File>,
     files: bool,
@@ -401,29 +403,25 @@ struct Inventory<'a> {
 impl<'a> Inventory<'a> {
     fn new(
         source: &'a Source,
-        process: &Path,
+        process: &'a Path,
         controller: bool,
         known: &'a BTreeMap<NamespaceKey, File>,
-    ) -> io::Result<Self> {
-        let mounts = if source.project.is_none() {
-            read(&process.join("mountinfo"))?
-        } else {
-            String::new()
-        };
-        Ok(Self {
+    ) -> Self {
+        Self {
             source,
+            process,
             controller,
-            mounts,
+            mounts: None,
             known,
             held: BTreeMap::new(),
             files: false,
-        })
+        }
     }
 
     // Inspect each task while only its own proc directory is pinned. Holding
     // every task until the end would scale open descriptors with its threads.
-    fn tasks(&mut self, process: &Path) -> io::Result<()> {
-        for task in fs::read_dir(process.join("task"))? {
+    fn tasks(&mut self) -> io::Result<()> {
+        for task in fs::read_dir(self.process.join("task"))? {
             let task = task?;
             let task = match directory(&task.path()) {
                 Ok(task) => task,
@@ -435,6 +433,7 @@ impl<'a> Inventory<'a> {
                 Err(error) if vanished(&error) => continue,
                 Err(error) => return Err(error),
             };
+            self.mounts = None;
             match File::open(descriptor(&task).join("ns/mnt")) {
                 Ok(namespace) => retain_namespace(namespace, self.known, &mut self.held)?,
                 Err(error) if vanished(&error) => {}
@@ -449,10 +448,11 @@ impl<'a> Inventory<'a> {
 
     // Include task-less namespaces pinned only by an FD, even those
     // held by the controller. Snapshot names before opening duplicates.
-    fn mappings(&mut self, process: &Path) -> io::Result<()> {
-        let mappings = fs::read_dir(process.join("map_files"))?
+    fn mappings(&mut self) -> io::Result<()> {
+        let mappings = fs::read_dir(self.process.join("map_files"))?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<io::Result<Vec<_>>>()?;
+        self.mounts = None;
         for path in mappings {
             self.consume(path, true)?;
         }
@@ -498,10 +498,13 @@ impl<'a> Inventory<'a> {
         };
         let owned = match source.project {
             Some(project) => crate::native::quota::project_io(&file)? == project,
-            None => source.owns_mount(
-                &source.device,
-                &origin(&target, &source.device, &self.mounts)?,
-            ),
+            None => {
+                if self.mounts.is_none() {
+                    self.mounts = Some(read(&self.process.join("mountinfo"))?);
+                }
+                let mounts = self.mounts.as_deref().unwrap_or_default();
+                source.owns_mount(&source.device, &origin(&target, &source.device, mounts)?)
+            }
         };
         self.files |= owned;
         Ok(())
@@ -529,9 +532,9 @@ fn remaining(source: &Source) -> io::Result<usize> {
             let process_file = directory(&process.path())?;
             let path = descriptor(&process_file);
             let mut inventory =
-                Inventory::new(source, &path, name == current.as_str(), &namespaces)?;
-            inventory.tasks(&path)?;
-            inventory.mappings(&path)?;
+                Inventory::new(source, &path, name == current.as_str(), &namespaces);
+            inventory.tasks()?;
+            inventory.mappings()?;
             Ok((inventory.held, inventory.files))
         };
         match inspect() {
@@ -818,8 +821,8 @@ mod tests {
         let process = directory(&PathBuf::from(format!("/proc/{}", std::process::id()))).unwrap();
         let process = descriptor(&process);
         let scan = |known: &BTreeMap<NamespaceKey, File>| {
-            let mut inventory = Inventory::new(&source, &process, false, known)?;
-            inventory.tasks(&process)?;
+            let mut inventory = Inventory::new(&source, &process, false, known);
+            inventory.tasks()?;
             Ok::<_, io::Error>((inventory.held, inventory.files))
         };
 
