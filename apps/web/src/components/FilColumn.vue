@@ -601,6 +601,7 @@ watch(sections, async () => {
   if (!list || !fil || !(active instanceof HTMLElement) || !fil.contains(active))
     return
 
+  const wasClipped = focusIsClipped(active)
   const row = active.closest<HTMLElement>('[data-fil-key]')
   const previousIndex = row ? [...list.querySelectorAll<HTMLElement>('[data-fil-key]')].indexOf(row) : -1
   const sectionEl = active.closest<HTMLElement>('[data-fil-section]')
@@ -613,7 +614,8 @@ watch(sections, async () => {
   await nextTick()
   const current = document.activeElement
   if (current === active) {
-    revealCurrentFilFocus()
+    if (!wasClipped && menuReturnTarget !== active)
+      revealCurrentFilFocus()
     return
   }
 
