@@ -30,6 +30,9 @@ const MAX_GITHUB_BODY: usize = 25 * 1024 * 1024;
 const MAX_GMAIL_BODY: usize = 16_384;
 const MAX_PENDING: i64 = 512;
 const MAX_PENDING_HINTS: i64 = 128;
+const MAX_PENDING_PER_SOURCE: i64 = 64;
+const MAX_HINTS_PER_SOURCE: i64 = 16;
+const MAX_RECEIPTS_PER_SOURCE: i64 = 25_000;
 const MEBIBYTE: usize = 1024 * 1024;
 const GITHUB_BODY_UNITS: usize = 64;
 const INSTALLATION_BODY_UNITS: usize = 32;
@@ -376,10 +379,27 @@ async fn accept(
         let exists: Option<(bool,)> = query_as("SELECT true FROM provider_webhook_deliveries WHERE installation_id = $1 AND source_id = $2 AND delivery_id = $3")
             .bind(installation).bind(connection).bind(&delivery.id).fetch_optional(&mut *transaction).await?;
         if exists.is_none() {
-            let (total, pending): (i64, i64) = query_as("SELECT count(*), count(payload) FROM provider_webhook_deliveries WHERE installation_id = $1 AND ci_hint = $2")
-                .bind(installation).bind(hint).fetch_one(&mut *transaction).await?;
-            let max_pending = if hint { MAX_PENDING_HINTS } else { MAX_PENDING };
-            if pending >= max_pending || total >= MAX_RECEIPTS {
+            let (total, pending, source_total, source_pending): (i64, i64, i64, i64) = query_as(
+                "SELECT count(*), count(payload),
+                        count(*) FILTER (WHERE source_id = $3),
+                        count(payload) FILTER (WHERE source_id = $3)
+                 FROM provider_webhook_deliveries WHERE installation_id = $1 AND ci_hint = $2",
+            )
+            .bind(installation)
+            .bind(hint)
+            .bind(connection)
+            .fetch_one(&mut *transaction)
+            .await?;
+            let (max_pending, max_source_pending) = if hint {
+                (MAX_PENDING_HINTS, MAX_HINTS_PER_SOURCE)
+            } else {
+                (MAX_PENDING, MAX_PENDING_PER_SOURCE)
+            };
+            if pending >= max_pending
+                || total >= MAX_RECEIPTS
+                || source_pending >= max_source_pending
+                || source_total >= MAX_RECEIPTS_PER_SOURCE
+            {
                 all_saved = false;
                 continue;
             }

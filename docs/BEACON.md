@@ -833,7 +833,9 @@ with that repository's secret. Pub/Sub uses a Google-signed token scoped to the
 configured service account and endpoint audience.
 
 Beacon keeps the permitted event data encrypted until the installation accepts
-it over the existing tunnel. Pending deliveries and delivery IDs expire 24 hours
+it over the existing tunnel. Each source can queue up to 64 rule events and 16
+CI hints, within limits of 512 rule events and 128 hints per installation. A full
+queue returns a retryable HTTP failure. Pending deliveries and delivery IDs expire 24 hours
 after receipt. Beacon reclaims expired rows on its next maintenance pass with a
 working database connection. The installation uses its
 own receipts to deduplicate successful deliveries. Use the

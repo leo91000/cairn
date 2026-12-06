@@ -126,16 +126,17 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
             body.as_bytes()
         ))
     );
-    let send = |signature: &str| {
+    let send_delivery = |delivery_id: &str, signature: &str| {
         relay
             .app
             .client
             .post(&url)
             .header("x-github-event", "push")
-            .header("x-github-delivery", &delivery_id)
+            .header("x-github-delivery", delivery_id)
             .header("x-hub-signature-256", signature)
             .body(body.clone())
     };
+    let send = |signature: &str| send_delivery(&delivery_id, signature);
 
     // The normal owner relay cannot submit a maintenance delivery.
     let injected = relay
@@ -217,6 +218,30 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     let encrypted = pending.1.unwrap();
     assert!(!String::from_utf8_lossy(&encrypted).contains("private commit message"));
 
+    sqlx_core::query::query(
+        "INSERT INTO provider_webhook_deliveries (installation_id, source_id, delivery_id, payload)
+         SELECT installation_id, source_id, 'fixture-full-' || n::text, payload
+         FROM provider_webhook_deliveries CROSS JOIN generate_series(1, 63) AS n
+         WHERE delivery_id = $1",
+    )
+    .bind(format!("github:{delivery_id}"))
+    .execute(&relay.app.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        send_delivery(&uuid::Uuid::new_v4().to_string(), &signature)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an offline repository cannot fill the whole installation's durable queue"
+    );
+    assert_eq!(
+        send(&signature).send().await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+
     let blocked_source = url.rsplit('/').nth(1).unwrap().to_owned();
     let first = connection.clone();
     relay
@@ -255,6 +280,12 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
             .status(),
         StatusCode::NO_CONTENT
     );
+    sqlx_core::query::query(
+        "DELETE FROM provider_webhook_deliveries WHERE delivery_id LIKE 'fixture-full-%'",
+    )
+    .execute(&relay.app.pool)
+    .await
+    .unwrap();
 
     let stop = tokio_util::sync::CancellationToken::new();
     let after_reconnect = tokio::spawn(cairn_installation::relay::connect_with_direct(
