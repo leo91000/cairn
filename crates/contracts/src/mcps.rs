@@ -146,18 +146,20 @@ impl McpToolAnnotations {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct McpView {
     #[serde(flatten)]
     #[ts(flatten)]
     pub server: McpServer,
+    #[serde(default)]
     pub has_token: bool,
+    #[serde(default)]
     pub has_client_secret: bool,
-    /// Whether OAuth tokens are stored. Older installations omit this field.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub signed_in: Option<bool>,
+    /// Whether OAuth tokens are stored.
+    pub signed_in: bool,
+    #[serde(default)]
     pub env_keys: Vec<String>,
+    #[serde(default)]
     pub callback_url: String,
     /// This create request returned a connection committed by an earlier attempt.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

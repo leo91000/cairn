@@ -1042,7 +1042,7 @@ pub(crate) fn parse_message(input: Value) -> Result<Value> {
 }
 
 /// Parses an edited message. A speed or plan request the editor did not send stays as
-/// stored: an editor predating them never turns a plan request into an ordinary turn.
+/// stored.
 pub(crate) fn parse_edit(input: Value) -> Result<Value> {
     let kept = ["speed", "plan"].map(|field| input.get(field).is_none());
     let mut values = parse_message(input)?;
@@ -1143,7 +1143,7 @@ pub(crate) fn edit_as(
         return Err(Error::conflict("A submitted answer cannot be edited."));
     }
     crate::attachments::message(db, chat_id, &mut values)?;
-    // An edit without a speed, from an editor predating speeds, keeps the stored one while the
+    // An edit without a speed keeps the stored one while the
     // message still goes to Codex.
     let kept_speed = values.get("speed").is_none();
     let kept_plan = values.get("plan").is_none();

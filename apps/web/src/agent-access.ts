@@ -107,7 +107,7 @@ export function newAgentDraft(): AgentDraft {
 
 /** The editable part of a saved agent. */
 export function draftOf(agent: Agent): AgentDraft {
-  const access = (agent.access ?? {}) as Partial<AgentAccess>
+  const { access } = agent
   return {
     name: agent.name,
     description: agent.description ?? '',
@@ -118,8 +118,8 @@ export function draftOf(agent: Agent): AgentDraft {
     speed: agent.speed,
     timeoutMinutes: agent.timeoutMinutes ?? 0,
     access: {
-      backend: access.backend ?? 'firecracker',
-      nodes: access.nodes === undefined ? [LOCAL_NODE_ID] : access.nodes === null ? null : [...access.nodes],
+      backend: access.backend,
+      nodes: access.nodes === null ? null : [...access.nodes],
       projects: access.projects ? [...access.projects] : null,
       skills: access.skills ? [...access.skills] : null,
       mcps: access.mcps ? [...access.mcps] : null,
@@ -273,9 +273,9 @@ export const backendOptions = [
 
 export const nativeHelp = 'Uses the host GPU and OS tools with weaker isolation. Each native node must enable execution and authorize the people directing this agent.'
 
-/** The agent's execution backend; records from before native execution run in Firecracker VMs. */
+/** The execution backend for the selected agent, or the default before selection. */
 export function backendOf(access: Pick<AgentAccess, 'backend'> | undefined): Backend {
-  return access?.backend ?? 'firecracker'
+  return access ? access.backend : 'firecracker'
 }
 
 export function nodeBackend(node: Pick<ExecutionNode, 'capabilities'>): Exclude<Backend, 'auto'> {
@@ -744,15 +744,14 @@ export function issues(draft: AgentDraft, context: Context, isMain: boolean, age
 
 /** "3 projects · 2 nodes · 1Password" for the agents list. */
 export function accessSummary(agent: Agent, context: Pick<Context, 'packages' | 'connections'> & { nodes?: ExecutionNode[] }) {
-  const access = agent.access ?? {} as AgentAccess
+  const { access } = agent
   const plugins = agent.plugins ?? []
   const count = (value: string[] | null | undefined, noun: string, all: string) => value === null || value === undefined
     ? all
     : `${value.length || 'No'} ${noun}${value.length === 1 ? '' : 's'}`
-  const nodes = access.nodes === undefined ? [LOCAL_NODE_ID] : access.nodes
   const parts = [
     agent.id === MAIN_AGENT_ID ? 'All projects' : count(access.projects, 'project', 'All projects'),
-    count(nodes, 'node', 'All nodes'),
+    count(access.nodes, 'node', 'All nodes'),
     ...(backendOf(access) === 'native' ? ['Native process'] : []),
   ]
   // Named by package when the catalogue says which; members, who do not see plugins, get a count.

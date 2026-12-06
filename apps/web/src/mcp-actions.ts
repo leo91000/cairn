@@ -2,7 +2,6 @@ import type { McpInput, McpView } from '../../../packages/contracts/mcp'
 import { onBeforeUnmount, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { beginMcpConnection } from '../../../packages/contracts/generated/beginMcpConnection'
-import { testMcp } from '../../../packages/contracts/generated/testMcp'
 import { testMcpAtRevision } from '../../../packages/contracts/generated/testMcpAtRevision'
 import {
   api,
@@ -19,7 +18,6 @@ import { beaconOrigin } from './beacon-location'
 export interface PendingMcpCreate {
   endpoint: string
   input: McpInput & { creationId: string }
-  legacy: boolean
   rejected?: boolean
 }
 
@@ -88,17 +86,6 @@ export function setMcpCreateNeedsCheck(key: string, value: boolean) {
   catch {}
 }
 
-export class MissingRevisionTest extends Error {
-  constructor() {
-    super('Connection saved. Select Test to check it on this installation.')
-  }
-}
-
-/** Previous managers omit signedIn and use the original direct action routes. */
-export function mcpActionRevision(connection: Pick<McpView, 'signedIn' | 'revision'>) {
-  return connection.signedIn == null ? undefined : connection.revision
-}
-
 /** Where providers send people back after OAuth: one URL per installation. */
 export function mcpCallbackUrl() {
   return state.mcps.find(item => item.callbackUrl)?.callbackUrl
@@ -108,17 +95,13 @@ export function mcpCallbackUrl() {
 }
 
 /** Tests a connection, refreshes the list and says what it found. */
-export async function testConnection(id: string, revision?: number): Promise<McpView> {
+export async function testConnection(id: string, revision: number): Promise<McpView> {
   const sameScope = captureMcpScope()
   let result: McpView
   try {
-    result = revision === undefined
-      ? await testMcp(api, { id })
-      : await testMcpAtRevision(api, { id, revision })
+    result = await testMcpAtRevision(api, { id, revision })
   }
   catch (error) {
-    if (revision !== undefined && error instanceof ApiError && error.status === 404 && error.message === 'Not found')
-      throw new MissingRevisionTest()
     if (sameScope() && error instanceof ApiError && error.status === 409)
       void refreshMcps().catch(() => {})
     throw error
@@ -135,7 +118,7 @@ export async function testConnection(id: string, revision?: number): Promise<Mcp
     await refreshMcps()
   }
   catch (error) {
-    if (revision === undefined || (error instanceof Error && error.name === 'AbortError'))
+    if (error instanceof Error && error.name === 'AbortError')
       throw error
   }
 
@@ -146,26 +129,23 @@ export async function testConnection(id: string, revision?: number): Promise<Mcp
 }
 
 /** Leaves for the provider's sign-in page; the callback returns to this connection. */
-export async function signIn(id: string, revision: number | undefined, stillOnPage: () => boolean) {
+export async function signIn(id: string, revision: number, stillOnPage: () => boolean) {
   const sameScope = captureMcpScope()
   const current = () => state.mcps.find(item => item.id === id)
   const original = current()
-  const expectedRevision = revision ?? original?.revision
   let observed = !!original
   let invalidated = false
   const stop = watch([current, () => current()?.revision], ([item]) => {
-    invalidated ||= item ? expectedRevision !== undefined && item.revision > expectedRevision : observed
+    invalidated ||= item ? item.revision > revision : observed
     observed ||= !!item
   }, { immediate: true, flush: 'sync' })
   let result
   try {
-    result = await beginMcpConnection(api, { id, native: false, ...(revision === undefined ? {} : { revision }) })
+    result = await beginMcpConnection(api, { id, native: false, revision })
   }
   catch (error) {
     if (sameScope())
       void refreshMcps().catch(() => {})
-    if (revision !== undefined && error instanceof ApiError && error.status === 400 && error.message.startsWith('unknown field `revision`'))
-      throw new Error('Connection saved. Select Sign in from the connection page.')
     throw error
   }
   finally {
@@ -180,7 +160,7 @@ export async function signIn(id: string, revision: number | undefined, stillOnPa
   }
 
   const item = current()
-  if (item && item === original && item.revision === expectedRevision) {
+  if (item && item === original && item.revision === revision) {
     fenceMcpRefresh()
     item.state = 'needs-auth'
   }

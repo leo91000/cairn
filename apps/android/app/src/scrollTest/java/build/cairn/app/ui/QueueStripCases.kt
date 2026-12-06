@@ -183,7 +183,8 @@ abstract class QueueStripCases {
                                         else wireJson.encodeToString(messages.first())
                                     } else if (path.endsWith("/pause"))
                                         wireJson.encodeToString(chat)
-                                    else if (path.endsWith("/models")) """{"models":[]}"""
+                                    else if (path.endsWith("/models"))
+                                        """{"connected":true,"models":[]}"""
                                     else if (request.method == "GET") "[]" else "{}"
                             }
                         return MockResponse()

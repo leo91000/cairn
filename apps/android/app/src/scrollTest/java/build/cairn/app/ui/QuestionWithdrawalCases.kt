@@ -68,7 +68,7 @@ abstract class QuestionWithdrawalCases {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -223,7 +223,7 @@ abstract class QuestionWithdrawalCases {
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/overview") -> installationOverviewFixture()
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 path.endsWith("/projects") -> """{"projects":[]}"""
                                 path.endsWith("/agents") -> """{"agents":[]}"""
                                 path.endsWith("/tasks") -> """{"tasks":[]}"""

@@ -10,16 +10,15 @@ export interface LiveState {
   runConversationPaused?: boolean
   /** The run's conversation has a pending question, queued input or coding agent change. */
   workspaceCleanupBlockedByInput?: boolean
-  /** The trash revision clients without `compact=1` follow. */
-  cacheRevision?: string
-  /** Compact streams only: the saved-history revision, which trashing leaves unchanged. */
+
+  /** The saved-history revision, which trashing leaves unchanged. */
   historyRevision?: string
   run: Run | null
   chat: ChatDetail | null
   chats?: ChatView[]
   artifacts: Deliverable[]
 }
-/** List changes on a compact stream (`compact=1`), applied to the list it sent first. */
+/** Changes applied to the conversation list sent when the stream opens. */
 export interface ChatChanges {
   /** New conversations and conversations whose summary changed, in full. */
   upserts: ChatView[]

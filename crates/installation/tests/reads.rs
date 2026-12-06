@@ -441,7 +441,9 @@ async fn the_live_conversation_list_follows_each_subscribers_reads() {
                     continue;
                 }
                 let batch: Value = serde_json::from_str(data).unwrap();
-                let chats = &batch["state"]["chats"];
+                let chats = batch["state"]
+                    .get("chats")
+                    .unwrap_or(&batch["chatChanges"]["upserts"]);
                 if chats.is_array() {
                     unread_states.push(find(chats, "id", &chat_id)["unread"].clone());
                 }

@@ -21,8 +21,7 @@ const error = ref('')
 const target = computed(() => props.node.nativeModeProposal?.mode ?? (['pending', 'failed'].includes(props.node.nativeModeStatus ?? '') ? props.node.nativeModeRequest?.mode ?? 'protected' : props.node.nativeModeRequest?.mode === 'administrator' ? 'protected' : 'administrator'))
 const confirmed = computed(() => {
   const transitioning = ['pending', 'failed'].includes(props.node.nativeModeStatus ?? '')
-  const legacyProtected = !props.node.nativeModeObserved && !props.node.nativeModeRequest
-  return !transitioning && (props.node.nativeModeObserved?.status === 'applied' || legacyProtected)
+  return !transitioning && props.node.nativeModeObserved?.status === 'applied'
 })
 const effective = computed(() => {
   if (props.node.nativeModeObserved) {
@@ -30,7 +29,7 @@ const effective = computed(() => {
     return confirmed.value ? label : `Last confirmed: ${label}`
   }
 
-  return props.node.nativeModeRequest ? 'Effective mode unconfirmed' : 'Native protected'
+  return 'Effective mode unconfirmed'
 })
 
 async function open(mode = target.value) {
@@ -86,10 +85,7 @@ async function confirm() {
     <p v-if="node.nativeModeProposal">
       An agent requested {{ nativeModeLabel(node.nativeModeProposal.mode) }}. Owner confirmation required.
     </p>
-    <p v-if="node.capabilities.nativeModeProtocol !== 1" class="text-muted">
-      Update the supervisor and install sudo with its standard sudoers.d policy to change privileges.
-    </p>
-    <UiButton v-else :disabled="busy || node.revoked || node.nativeModeStatus === 'pending'" @click="open()">
+    <UiButton :disabled="busy || node.revoked || node.nativeModeStatus === 'pending'" @click="open()">
       {{ node.nativeModeProposal ? 'Review requested mode' : `Switch to ${nativeModeLabel(target)}` }}
     </UiButton>
     <UiButton v-if="node.nativeModeStatus === 'failed' && node.nativeModeRequest?.mode === 'administrator'" :disabled="busy" @click="open('protected')">

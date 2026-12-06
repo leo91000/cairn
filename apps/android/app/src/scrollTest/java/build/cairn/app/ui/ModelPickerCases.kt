@@ -21,6 +21,7 @@ abstract class ModelPickerCases {
     @get:Rule val compose = createComposeRule()
     private val catalog =
         ModelCatalog(
+            connected = true,
             models =
                 listOf(
                     CodingAgentModel(
@@ -51,7 +52,7 @@ abstract class ModelPickerCases {
                 ) +
                     (1..5).map {
                         CodingAgentModel(model = "extra-$it", displayName = "Modèle annexe $it")
-                    }
+                    },
         )
 
     protected open fun captureReasoning() = Unit
@@ -143,6 +144,7 @@ abstract class ModelPickerCases {
     fun inheritedBlankModelStaysBlankWhileNonInheritingPickerSelectsCatalogDefault() {
         val openCodeCatalog =
             ModelCatalog(
+                connected = true,
                 models =
                     listOf(
                         CodingAgentModel(
@@ -165,7 +167,7 @@ abstract class ModelPickerCases {
                                     ),
                                 ),
                         )
-                    )
+                    ),
             )
         var inheritedModel by mutableStateOf("")
         var explicitModel by mutableStateOf("")
@@ -276,6 +278,7 @@ abstract class ModelPickerCases {
     fun claudeDefaultAliasIsMergedIntoTheDefaultRow() {
         val claude =
             ModelCatalog(
+                connected = true,
                 models =
                     listOf(
                         CodingAgentModel(
@@ -285,7 +288,7 @@ abstract class ModelPickerCases {
                             isDefault = true,
                         ),
                         CodingAgentModel(model = "sonnet", displayName = "Sonnet"),
-                    )
+                    ),
             )
         compose.setContent {
             CairnTheme("light") {
@@ -314,6 +317,7 @@ abstract class ModelPickerCases {
                 SurfaceForTest {
                     ModelPicker(
                         ModelCatalog(
+                            connected = true,
                             models =
                                 listOf(
                                     CodingAgentModel(
@@ -323,7 +327,7 @@ abstract class ModelPickerCases {
                                         isDefault = true,
                                     ),
                                     CodingAgentModel(model = "sonnet", displayName = "Sonnet"),
-                                )
+                                ),
                         ),
                         model,
                         reasoning,
@@ -423,6 +427,7 @@ abstract class ModelPickerCases {
         val shared = listOf("medium", "high").map { ReasoningOption(reasoningEffort = it) }
         val catalog =
             ModelCatalog(
+                connected = true,
                 models =
                     listOf(
                         CodingAgentModel(
@@ -448,7 +453,7 @@ abstract class ModelPickerCases {
                                     ),
                                 ),
                         )
-                    )
+                    ),
             )
         var chosen: Pair<String, String>? = null
         compose.setContent {
@@ -570,7 +575,7 @@ abstract class ModelPickerCases {
             CairnTheme {
                 SurfaceForTest {
                     ModelPicker(
-                        inventories[provider] ?: ModelCatalog(),
+                        inventories[provider] ?: ModelCatalog(connected = true),
                         "",
                         "",
                         provider = provider,
@@ -634,7 +639,7 @@ abstract class ModelPickerCases {
                 "claude" to catalog.copy(connected = true),
                 "opencode" to ModelCatalog(connected = false),
                 // An installation that predates the field still offers the agent.
-                "antigravity" to ModelCatalog(),
+                "antigravity" to ModelCatalog(connected = true),
             )
         var provider by mutableStateOf("codex")
         var saved by mutableStateOf("codex")

@@ -208,9 +208,6 @@ export function nodeHealth(node: ExecutionNode, now = Date.now(), clock: number 
   // a failure only for the current request; an older failed attempt is still pending.
   if (native && node.nativeModeStatus === 'failed')
     return { state: 'attention', label: 'Needs attention', detail: 'The privilege change failed' }
-  // Supervisors without the privilege protocol never confirm a mode: the status stays pending.
-  if (native && node.capabilities.nativeModeProtocol !== 1)
-    return { state: 'attention', label: 'Needs attention', detail: 'Update the supervisor to confirm privileges' }
   if (native && node.nativeModeStatus === 'pending')
     return { state: 'updating', label: 'Updating', detail: 'Privilege change in progress' }
   // Optional fields are tested for presence, as in the Kotlin contract.
@@ -290,7 +287,7 @@ function privilegeReason(node: ExecutionNode) {
   if (node.nativeModeStatus === 'failed')
     return 'The privilege change failed: retry it or return to Native protected in Access.'
   if (node.nativeModeStatus === 'pending')
-    return node.capabilities.nativeModeProtocol === 1 ? 'A privilege change waits for the supervisor to confirm it.' : 'Update the supervisor to confirm privileges.'
+    return 'A privilege change waits for the supervisor to confirm it.'
   return null
 }
 

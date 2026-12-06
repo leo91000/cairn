@@ -93,17 +93,6 @@ export function workspaceRouter(base = '/') {
           hash: to.hash,
         }),
       },
-      {
-        path: '/fil/runs/:id',
-        redirect: to => ({
-          name: 'run-detail',
-          params: to.params,
-          query: to.query,
-          hash: to.hash,
-        }),
-      },
-      // The Atelier became the Settings mode; keep saved links working.
-      { path: '/atelier', redirect: '/settings' },
       { path: '/chats/:id?', component: () => import('./views/Chats.vue') },
       { path: '/plugins', component: () => import('./views/Plugins.vue') },
       { path: '/plugins/oauth/callback', component: () => import('./views/PluginOAuthCallback.vue'), props: { embedded: true } },

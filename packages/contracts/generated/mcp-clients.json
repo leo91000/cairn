@@ -35,13 +35,6 @@
     "path": "/mcps/probe"
   },
   {
-    "input": "McpIdInput",
-    "method": "POST",
-    "name": "testMcp",
-    "output": "McpView",
-    "path": "/mcps/{id}/test"
-  },
-  {
     "input": "TestMcpAtRevisionInput",
     "method": "POST",
     "name": "testMcpAtRevision",

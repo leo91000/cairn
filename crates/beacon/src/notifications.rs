@@ -416,7 +416,7 @@ fn payload(installation: &str, event: &cairn_protocol::NotificationEvent) -> Opt
         return None;
     }
     let mut payload = match &event.kind {
-        NotificationKind::Question { question_id } => {
+        NotificationKind::Question { question_id, .. } => {
             if event.id != *question_id
                 || question_id.len() != 64
                 || !question_id
@@ -534,23 +534,22 @@ pub(super) async fn deliver(
         }
         if account != owner {
             match &event.kind {
-                cairn_protocol::NotificationKind::Question { question_id } => {
+                cairn_protocol::NotificationKind::Question {
+                    question_id,
+                    question_recipients,
+                } => {
                     // A job may have waited on another device or database lock since
                     // enqueue. Read current agent access at this provider admission.
-                    let recipients = match super::relay::notification_recipients(
+                    let Ok(recipients) = super::relay::notification_recipients(
                         service,
                         installation,
                         &event.chat_id,
                         question_id,
                     )
                     .await
-                    {
-                        Ok(Some(recipients)) => recipients,
-                        Ok(None) => continue,
-                        Err(_) => {
-                            complete = false;
-                            continue;
-                        }
+                    else {
+                        complete = false;
+                        continue;
                     };
                     let membership: Option<(String,)> = query_as(
                         "SELECT access_id FROM installation_members WHERE installation_id=$1 AND account_id=$2",
@@ -558,12 +557,9 @@ pub(super) async fn deliver(
                     let Some((access,)) = membership else {
                         continue;
                     };
-                    let allowed_at_enqueue =
-                        event.question_recipients.as_ref().is_some_and(|snapshot| {
-                            snapshot.iter().any(|member| {
-                                member.account_id == account && member.access_id == access
-                            })
-                        });
+                    let allowed_at_enqueue = question_recipients
+                        .iter()
+                        .any(|member| member.account_id == account && member.access_id == access);
                     let allowed_now = recipients
                         .members
                         .iter()
@@ -764,7 +760,6 @@ mod rule_alert_tests {
                 rule_id: Some(rule.clone()),
             },
             members: Some(vec![uuid::Uuid::new_v4().to_string()]),
-            question_recipients: None,
         };
         let installation = uuid::Uuid::new_v4().to_string();
         let value = payload(&installation, &event).unwrap();

@@ -191,8 +191,6 @@ describe('coolify deployment over HTTP', () => {
     await expect(deploy(config)).rejects.toThrow('HTTP 401')
     expect(requests.some(request => request.method === 'POST')).toBe(false)
   })
-
-
 })
 
 it('routes the optional wildcard overlay to Beacon with a DNS-01 certificate resolver', () => {

@@ -660,26 +660,6 @@ async fn losing_permission_to_run_on_a_node_removes_its_exclusive_reservation() 
         owner.stored("nodes", NODE).await["exclusiveAgents"],
         json!([])
     );
-
-    // From an older client editing the node's agents.
-    let mut again = narrowed.clone();
-    again["access"]["nodes"] = json!([LOCAL_NODE_ID, NODE]);
-    again["exclusiveNodes"] = json!([NODE]);
-    let (_, again) = owner.send("PUT", &path(&narrowed), again).await;
-    let (status, _) = owner
-        .send(
-            "PUT",
-            &format!("/api/nodes/{NODE}/agents"),
-            json!({ "agentIds": [] }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    let stored = owner.stored("agents", text(&again, "id")).await;
-    assert_eq!(stored["exclusiveNodes"], json!([]));
-    assert_eq!(
-        owner.stored("nodes", NODE).await["exclusiveAgents"],
-        json!([])
-    );
 }
 
 #[tokio::test]

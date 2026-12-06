@@ -3179,14 +3179,15 @@ async fn node_agent_grants_are_edited_from_the_node_without_narrowing_all_node_a
     assert_eq!(granted().await, vec![everywhere.clone()]);
     let path = format!("/api/nodes/{node}/agents");
     let (status, body) = owner
-        .send("PUT", &path, json!({ "agentIds": [explicit] }))
+        .send("PUT", &path, json!({ "agentIds": [explicit], "add": true }))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let mut expected = vec![explicit.clone(), everywhere.clone()];
     expected.sort();
     assert_eq!(granted().await, expected);
-    owner.send("PUT", &path, json!({ "agentIds": [] })).await;
-    assert_eq!(granted().await, vec![everywhere.clone()]);
+    let (status, _) = owner.send("PUT", &path, json!({ "agentIds": [] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(granted().await, expected);
     let agent = owner.stored("agents", &everywhere).await.unwrap();
     assert!(agent["access"]["nodes"].is_null());
 }

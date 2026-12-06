@@ -135,7 +135,8 @@ abstract class SkillMentionCases {
                                         )
                                     )
                                 }
-                                "/api/installations/fixture/api/codex/models" -> """{"models":[]}"""
+                                "/api/installations/fixture/api/codex/models" ->
+                                    """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
                                 else ->

@@ -485,7 +485,7 @@ private fun AgentPage(
                 if (lines.any { it.kind == ReviewKind.Power || it.kind == ReviewKind.Access }) {
                     if (!creating) {
                         people.load(vm, agentId)
-                        if (people.error != null || (!people.loaded && !people.outdated))
+                        if (people.error != null || !people.loaded)
                             error(
                                 people.error
                                     ?: "Impossible de charger les personnes ayant accès à cet agent."
@@ -495,7 +495,6 @@ private fun AgentPage(
                         agentReviewAudience(
                             state.session.account?.email.orEmpty(),
                             people.rows,
-                            everyMemberHasAccess = people.outdated,
                         )
                     // Plugin grant changes are access too, so the audience line follows them.
                     lines = lines + audienceReviewLine(audience)

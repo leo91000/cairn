@@ -63,7 +63,6 @@ function pageSetup() {
         count: vue.ref(0),
         loaded: vue.ref(true),
         error: vue.ref(''),
-        outdated: vue.ref(false),
         load: async () => {},
       }),
     },

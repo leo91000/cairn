@@ -167,9 +167,9 @@ abstract class CairnAccountCases {
                                     when (resource) {
                                         "/agents" ->
                                             """{"agents":[{"access":{"backend":"firecracker","delegation":false,"installation":false,"mcpTools":{},"mcps":null,"nodes":["00000000-0000-4000-8000-000000000002"],"projects":null,"sandbox":"yolo","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"30e39606-47c3-5441-b913-01ef3e934e2d","instructions":"","model":"","name":"Agent $installation","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0}]}"""
-                                        "/overview",
+                                        "/overview" -> "{}"
                                         "/codex/models",
-                                        "/claude/models" -> "{}"
+                                        "/claude/models" -> """{"connected":true,"models":[]}"""
                                         "/accounts" -> """{"accounts":[]}"""
                                         "/usable-agents" ->
                                             """{"agentIds":["30e39606-47c3-5441-b913-01ef3e934e2d"]}"""
@@ -442,9 +442,9 @@ abstract class CairnAccountCases {
                                         request.getHeader("Cookie"),
                                     )
                                     when (path.removePrefix("/api/installations/home/api")) {
-                                        "/overview",
+                                        "/overview" -> "{}"
                                         "/codex/models",
-                                        "/claude/models" -> "{}"
+                                        "/claude/models" -> """{"connected":true,"models":[]}"""
                                         "/accounts" -> """{"accounts":[]}"""
                                         "/usable-agents" ->
                                             """{"agentIds":["30e39606-47c3-5441-b913-01ef3e934e2d"]}"""

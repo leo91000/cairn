@@ -172,11 +172,8 @@
           "type": "string"
         },
         "signedIn": {
-          "description": "Whether OAuth tokens are stored. Older installations omit this field.",
-          "type": [
-            "boolean",
-            "null"
-          ]
+          "description": "Whether OAuth tokens are stored.",
+          "type": "boolean"
         },
         "state": {
           "default": "untested",
@@ -222,6 +219,7 @@
         "error",
         "hasToken",
         "hasClientSecret",
+        "signedIn",
         "envKeys",
         "callbackUrl"
       ],

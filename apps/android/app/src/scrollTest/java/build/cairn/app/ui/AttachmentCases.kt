@@ -234,7 +234,8 @@ abstract class AttachmentCases {
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(listOf(agent))
                                     )
-                                "/api/installations/fixture/api/codex/models" -> """{"models":[]}"""
+                                "/api/installations/fixture/api/codex/models" ->
+                                    """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
                                 else ->

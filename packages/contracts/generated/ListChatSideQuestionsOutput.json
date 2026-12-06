@@ -83,6 +83,21 @@
         "createdAt"
       ],
       "type": "object"
+    },
+    "SideQuestionUnavailable": {
+      "description": "Why the conversation's reply cannot take a side question now, for clients that word\nit themselves.",
+      "enum": [
+        "between-replies",
+        "opencode",
+        "unknown-agent",
+        "stopping",
+        "compacting",
+        "claude-release",
+        "codex-release",
+        "not-offered"
+      ],
+      "type": "string",
+      "x-kotlin-type": "SideQuestionUnavailable"
     }
   },
   "properties": {
@@ -109,11 +124,15 @@
       ]
     },
     "sideQuestionUnavailable": {
-      "description": "The case `side_question_reason` explains.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "anyOf": [
+        {
+          "$ref": "#/definitions/SideQuestionUnavailable"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The case `side_question_reason` explains."
     },
     "sideQuestions": {
       "items": {

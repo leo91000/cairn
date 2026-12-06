@@ -76,7 +76,7 @@ async fn conversation_updates_arrive_through_the_real_relay() {
     assert_eq!(response.status(), StatusCode::OK);
     let chat: Value = response.json().await.unwrap();
     assert_eq!(
-        stream.batch().await.1["state"]["chats"][0]["id"],
+        stream.batch().await.1["chatChanges"]["upserts"][0]["id"],
         chat["id"]
     );
     drop(stream);

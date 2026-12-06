@@ -44,8 +44,6 @@ internal class AgentPeople {
     var loading by mutableStateOf(false)
     var loaded by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
-    // An installation older than account access has no such list: every member uses every agent.
-    var outdated by mutableStateOf(false)
     var saving by mutableStateOf(emptySet<String>())
     var failure by mutableStateOf<Pair<String, String>?>(null)
 
@@ -58,25 +56,15 @@ internal class AgentPeople {
         try {
             coroutineScope {
                 val listed = async { vm.installationSharing() }
-                // Only the route itself missing: a deleted agent answers « Agent not found ».
-                val accounts = async {
-                    try {
-                        vm.api.listAgentAccounts(AgentInput(agentId))
-                    } catch (e: ApiException) {
-                        if (e.status == 404 && e.message == "Not found") null else throw e
-                    }
-                }
+                val accounts = async { vm.api.listAgentAccounts(AgentInput(agentId)) }
                 val sharing = listed.await()
                 members = sharing.members
                 invited = sharing.invitations
-                val listedAccounts = accounts.await()
-                outdated = listedAccounts == null
-                allowed = listedAccounts?.accounts.orEmpty()
+                allowed = accounts.await().accounts
             }
-            loaded = !outdated
+            loaded = true
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            outdated = false
             error = e.message ?: MEMBERS_NOT_LOADED
         } finally {
             loading = false
@@ -168,19 +156,6 @@ internal fun PeopleSection(
                 .clip(RoundedCornerShape(14.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant)
                 .padding(14.dp),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        return
-    }
-    if (people.outdated) {
-        Text(
-            "Tous les membres peuvent utiliser $name sur cette version de l’installation. Mettez l’installation à jour pour choisir qui peut l’utiliser.",
-            Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .padding(14.dp)
-                .testTag("agent-people-outdated"),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

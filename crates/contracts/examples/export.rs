@@ -731,13 +731,6 @@ fn main() {
             "path": "/mcps/probe"
         },
         {
-            "name": "testMcp",
-            "input": "McpIdInput",
-            "output": "McpView",
-            "method": "POST",
-            "path": "/mcps/{id}/test"
-        },
-        {
             "name": "testMcpAtRevision",
             "input": "TestMcpAtRevisionInput",
             "output": "McpView",
