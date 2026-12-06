@@ -413,8 +413,11 @@ impl RunCheckpoint {
             && let Some(wake) = chat.wakeup
             && wake.message_id.as_deref() == run["chatExecution"]["messageId"].as_str()
         {
+            let at = now();
+            // The current condition snapshot is evidence while the hold is
+            // live. After expiry, results may already belong to a later wake.
             let within_hold = wake.wake_at <= deadline
-                || crate::waits::observation(db, &chat.id, &run, now().min(deadline))?.is_some();
+                || (at < deadline && crate::waits::observation(db, &chat.id, &run, at)?.is_some());
             let previous = self
                 .retired_native_wake
                 .as_ref()

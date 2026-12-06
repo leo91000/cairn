@@ -632,22 +632,42 @@ mod tests {
             let store = Store::open(root.path()).unwrap();
             store
             .transaction(move |db| {
-                let deadline = now() + if expired { -1_000 } else { 60_000 };
-                db.add_run_fixture(
+                let at = now();
+                let deadline = at + if expired { -1_000 } else { 60_000 };
+                let agent = crate::agents::new_agent(serde_json::from_value(json!({
+                    "name": "Wait fixture",
+                    "access": cairn_contracts::AccessPolicy { installation: true, ..Default::default() },
+                    "exclusiveNodes": [], "plugins": [],
+                }))?, None);
+                db.save_agent(&agent)?;
+                let agent_snapshot = db.agent_snapshot(&agent.id.to_string())?.unwrap();
+                let run = db.add_run_fixture(
                     &json!({
                         "id": "run", "taskId": "chat", "status": "succeeded", "trigger": "chat",
-                        "sessionId": "saved-session",
+                        "sessionId": "saved-session", "snapshot": {"agent": agent_snapshot},
                         "chatExecution": {"messageId": "previous-turn", "text": "Wait", "attachments": []},
                     }),
                     None,
                 )?;
+                let mut wakeup = json!({
+                    "id": "wake", "messageId": "previous-turn", "reason": "Wait for the build",
+                    "createdAt": at, "wakeAt": if deferred { deadline + 60_000 } else { at + 100 }, "seconds": 1,
+                });
+                if expired {
+                    let target = crate::config::id();
+                    db.add_run_fixture(&json!({
+                        "id": target, "taskId": "target", "status": "succeeded", "finishedAt": at,
+                    }), None)?;
+                    wakeup["condition"] = json!({"type": "run_finished", "runId": target});
+                    wakeup["createdAt"] = (deadline - 100).into();
+                }
                 db.save_conversation_boundary(&json!({
-                    "id": "chat", "runId": "run", "paused": paused,
-                    "wakeup": {
-                        "id": "wake", "messageId": "previous-turn", "reason": "Wait for the build",
-                        "createdAt": now(), "wakeAt": if deferred { deadline + 60_000 } else { now() + 100 }, "seconds": 1,
-                    },
+                    "id": "chat", "runId": "run", "paused": paused, "wakeup": wakeup,
                 }))?;
+                if expired {
+                    let observed = crate::waits::observation(db, "chat", &run, at)?.unwrap();
+                    assert_eq!(observed["finishedAt"], at, "The target resolved after hold expiry");
+                }
                 db.save_checkpoint_boundary("run", &json!({
                     "prepared": { "backend": "native", "isolated": true },
                     "runnerId": "attempt", "completed": true,
