@@ -1,6 +1,44 @@
-import { expect, it, vi } from 'vitest'
+import {
+  afterEach,
+  expect,
+  it,
+  vi,
+} from 'vitest'
 import { effectScope } from 'vue'
-import { editorUpdateGuard, useDiscardNavigation } from '../src/discard-navigation'
+
+type Guard = (to: Record<string, unknown>, from: Record<string, unknown>) => unknown
+
+type AfterHook = (to: Record<string, unknown>, from: Record<string, unknown>, failure?: unknown) => void
+
+const routerMocks = {
+  router: undefined as {
+    afterEach: (hook: AfterHook) => () => void
+    go: ReturnType<typeof vi.fn>
+    push: ReturnType<typeof vi.fn>
+    resolve: (route: { fullPath: string }) => { href: string }
+  } | undefined,
+  leaveGuards: [] as Guard[],
+  updateGuards: [] as Guard[],
+}
+
+vi.mock('vue-router', () => ({
+  useRouter: () => routerMocks.router,
+  onBeforeRouteLeave: (guard: Guard) => {
+    routerMocks.leaveGuards.push(guard)
+  },
+  onBeforeRouteUpdate: (guard: Guard) => {
+    routerMocks.updateGuards.push(guard)
+  },
+}))
+
+const { editorUpdateGuard, guardEditorNavigation, useDiscardNavigation } = await import('../src/discard-navigation')
+
+afterEach(() => {
+  routerMocks.router = undefined
+  routerMocks.leaveGuards = []
+  routerMocks.updateGuards = []
+  vi.unstubAllGlobals()
+})
 
 it('guards an editor item change while allowing section changes on the same item', async () => {
   const confirm = vi.fn(async () => false)
@@ -40,4 +78,68 @@ it('aborts a superseded navigation and releases the pending navigation when the 
   await expect(first).resolves.toBe(false)
   await expect(latest).resolves.toBe(false)
   expect(pendingLeave.value).toBeNull()
+})
+
+it('invalidates a pending popstate confirmation when the editor moves to another history position', async () => {
+  const afterHooks = new Set<AfterHook>()
+  const state = { position: 3 }
+  const location = { pathname: '/agents/a', search: '?section=identity', hash: '' }
+  vi.stubGlobal('window', {
+    location,
+    history: {
+      get state() { return state },
+    },
+  })
+  const go = vi.fn()
+  const push = vi.fn(async () => {})
+  routerMocks.router = {
+    afterEach: (hook: AfterHook) => {
+      afterHooks.add(hook)
+      return () => afterHooks.delete(hook)
+    },
+    go,
+    push,
+    resolve: ({ fullPath }: { fullPath: string }) => ({ href: fullPath }),
+  }
+
+  let resolvePrompt: ((discard: boolean) => void) | undefined
+  const confirm = vi.fn(() => new Promise<boolean>((resolve) => {
+    resolvePrompt = resolve
+  }))
+  const scope = effectScope()
+  scope.run(() => guardEditorNavigation(confirm, 'id'))
+  try {
+    const leaveGuard = routerMocks.leaveGuards[0]!
+    const updateGuard = routerMocks.updateGuards[0]!
+
+    // Jump back two entries from Agent Identity (pos 3) to Agents list (pos 1): aborts synchronously.
+    state.position = 1
+    location.pathname = '/agents'
+    location.search = ''
+    expect(leaveGuard({ fullPath: '/agents', params: {} }, { fullPath: '/agents/a?section=identity', params: { id: 'a' } })).toBe(false)
+    expect(confirm).toHaveBeenCalledTimes(1)
+
+    // Vue Router restores pos 3, then the user navigates back 1 to Overview (pos 2) on the same agent.
+    state.position = 2
+    location.pathname = '/agents/a'
+    location.search = ''
+    expect(updateGuard({ fullPath: '/agents/a', params: { id: 'a' } }, { fullPath: '/agents/a?section=identity', params: { id: 'a' } })).toBe(true)
+    for (const hook of afterHooks)
+      hook({ fullPath: '/agents/a' }, { fullPath: '/agents/a?section=identity' })
+
+    // Resolving the stale prompt from pos 3 must not replay -2 from pos 2 or arm bypass.
+    resolvePrompt?.(true)
+    await Promise.resolve()
+    expect(go).not.toHaveBeenCalled()
+    expect(push).not.toHaveBeenCalled()
+
+    // A subsequent Back to /agents (pos 1) must still prompt instead of bypassing.
+    state.position = 1
+    location.pathname = '/agents'
+    expect(leaveGuard({ fullPath: '/agents', params: {} }, { fullPath: '/agents/a', params: { id: 'a' } })).toBe(false)
+    expect(confirm).toHaveBeenCalledTimes(2)
+  }
+  finally {
+    scope.stop()
+  }
 })

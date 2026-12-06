@@ -1070,6 +1070,96 @@ isolatedWorkspaceTest('a scrolled-away Fil row menu returns keyboard focus insid
   })).toBe(true)
 })
 
+isolatedWorkspaceTest('a later live update still reveals a settled scrolled-away Fil menu fallback', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 720, height: 320 })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await useRelayForHttpMocks(page)
+  const baseChat = await workspace.api('/api/chats', 'POST', {})
+  const now = Date.now()
+  const recentChats = Array.from({ length: 18 }, (_, index) => ({
+    ...baseChat,
+    id: index === 0 ? baseChat.id : randomUUID(),
+    title: `Settled conversation ${18 - index}`,
+    status: 'succeeded',
+    unread: false,
+    updatedAt: now - index * 1000,
+    finishedAt: now - index * 1000,
+  }))
+  const liveAttention = Array.from({ length: 6 }, (_, index) => ({
+    ...baseChat,
+    id: randomUUID(),
+    title: `Live attention ${index + 1}`,
+    status: 'failed',
+    unread: true,
+    runId: randomUUID(),
+    updatedAt: now + (index + 1) * 1000,
+    finishedAt: now + (index + 1) * 1000,
+  }))
+  const deliverUpdate = Promise.withResolvers<void>()
+  let initial = true
+  await page.route('**/api/chats/stream?**', async (route) => {
+    const first = initial
+    initial = false
+    if (!first)
+      await deliverUpdate.promise
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: `id: ${first ? 1 : 2}\nevent: batch\ndata: ${JSON.stringify({
+        events: [],
+        state: {
+          run: null,
+          chat: null,
+          chats: first ? recentChats : [...liveAttention, ...recentChats],
+          artifacts: [],
+        },
+        reset: true,
+        more: false,
+      })}\n\n`,
+    })
+  })
+
+  try {
+    await signIn(page)
+    const trigger = filList(page).getByRole('button', { name: /^More actions for/ }).first()
+    await trigger.scrollIntoViewIfNeeded()
+    await trigger.press('Enter')
+    const menu = page.getByRole('menu', { name: /^More actions for/ })
+    await expect(menu.getByRole('menuitem').first()).toBeFocused()
+
+    const scrollport = page.locator('[data-fil-scroller]')
+    const bounds = (await scrollport.boundingBox())!
+    await page.mouse.move(bounds.x + 14, bounds.y + bounds.height / 2)
+    await page.mouse.wheel(0, 500)
+    await expect(menu).toBeHidden()
+    await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+    await expect.poll(() => scrollport.evaluate((element) => {
+      const active = element.ownerDocument.activeElement
+      const viewport = element.getBoundingClientRect()
+      const focus = active?.getBoundingClientRect()
+      return !!focus && element.querySelector('[aria-label="Conversations"]')?.contains(active)
+        && focus.top >= viewport.top && focus.bottom <= viewport.bottom
+    })).toBe(true)
+
+    // Allow the post-scroll menu-return settlement timer to complete cleanly.
+    await page.waitForTimeout(350)
+    const settledLabel = await page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? '')
+    expect(settledLabel).toMatch(/^Open “Settled conversation/)
+
+    deliverUpdate.resolve()
+    await expect(filList(page).getByRole('region', { name: 'Needs you', exact: true }).locator('[data-fil-key]')).toHaveCount(6)
+    await expect(filList(page).getByRole('button', { name: settledLabel, exact: true })).toBeFocused()
+    await expect.poll(() => scrollport.evaluate((element) => {
+      const active = element.ownerDocument.activeElement
+      const viewport = element.getBoundingClientRect()
+      const focus = active?.getBoundingClientRect()
+      return !!focus && focus.top >= viewport.top && focus.bottom <= viewport.bottom
+    })).toBe(true)
+  }
+  finally {
+    deliverUpdate.resolve()
+  }
+})
+
 isolatedWorkspaceTest('a live Needs you update moves the open Unread actions menu with its trigger', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1100, height: 844 })
   await useRelayForHttpMocks(page)

@@ -1,5 +1,10 @@
 import type { RouteLocationNormalized, RouteParamsGeneric, Router } from 'vue-router'
-import { nextTick, onScopeDispose, shallowRef } from 'vue'
+import {
+  getCurrentInstance,
+  nextTick,
+  onScopeDispose,
+  shallowRef,
+} from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
 import { focusAndReveal, focusIsUnclaimed, focusPageHeading } from './navigation-focus'
 
@@ -33,17 +38,31 @@ function historyPosition() {
 export function guardEditorNavigation(confirm: () => true | Promise<boolean>, ...params: string[]) {
   const router = useRouter()
   const confirmUpdate = editorUpdateGuard(confirm, params)
-  let bypassTarget: string | undefined
+  let bypass: { fullPath: string, position?: number } | undefined
   let disposed = false
   let currentPosition = historyPosition()
+  let navigationGeneration = 0
   const stopTrackingPosition = router?.afterEach?.((_to, _from, failure) => {
-    if (!failure)
+    if (!failure) {
       currentPosition = historyPosition()
+      navigationGeneration += 1
+      bypass = undefined
+    }
   })
   onScopeDispose(() => {
     disposed = true
+    bypass = undefined
     stopTrackingPosition?.()
   })
+
+  function consumeBypass(to: RouteLocationNormalized) {
+    if (!bypass)
+      return false
+    const pending = bypass
+    bypass = undefined
+    return pending.fullPath === to.fullPath
+      && (pending.position === undefined || historyPosition() === pending.position)
+  }
 
   function interceptPopstate(decision: true | Promise<boolean>, to: RouteLocationNormalized, from: RouteLocationNormalized, focusOnArrival = false): true | false | Promise<boolean> {
     if (decision === true)
@@ -52,9 +71,11 @@ export function guardEditorNavigation(confirm: () => true | Promise<boolean>, ..
     // Browser Back/Forward (popstate) updates window.location before guards run.
     // Abort synchronously so the URL returns to the editor immediately while
     // the discard prompt is open, then continue the original history traversal on Discard.
+    const originPosition = currentPosition
+    const originGeneration = navigationGeneration
     const targetPosition = historyPosition()
-    const delta = currentPosition !== undefined && targetPosition !== undefined
-      ? targetPosition - currentPosition
+    const delta = originPosition !== undefined && targetPosition !== undefined
+      ? targetPosition - originPosition
       : undefined
     const currentUrl = typeof window !== 'undefined'
       ? `${window.location.pathname}${window.location.search}${window.location.hash}`
@@ -66,9 +87,13 @@ export function guardEditorNavigation(confirm: () => true | Promise<boolean>, ..
     if (isPopstate) {
       const target = to.fullPath
       void decision.then((discard) => {
-        if (!discard || disposed)
+        if (!discard || disposed || navigationGeneration !== originGeneration || currentPosition !== originPosition)
           return
-        bypassTarget = target
+        if (originPosition !== undefined && historyPosition() !== originPosition)
+          return
+
+        const nextBypass = { fullPath: target, position: targetPosition }
+        bypass = nextBypass
         if (focusOnArrival)
           scheduleEditorArrivalFocus(router, target)
         if (delta) {
@@ -76,8 +101,8 @@ export function guardEditorNavigation(confirm: () => true | Promise<boolean>, ..
         }
         else {
           void router.push(target).finally(() => {
-            if (bypassTarget === target)
-              bypassTarget = undefined
+            if (bypass === nextBypass)
+              bypass = undefined
           })
         }
       })
@@ -88,22 +113,14 @@ export function guardEditorNavigation(confirm: () => true | Promise<boolean>, ..
   }
 
   onBeforeRouteLeave((to, from) => {
-    if (bypassTarget !== undefined) {
-      const bypass = bypassTarget === to.fullPath
-      bypassTarget = undefined
-      if (bypass)
-        return true
-    }
+    if (consumeBypass(to))
+      return true
 
     return interceptPopstate(confirm(), to, from)
   })
   onBeforeRouteUpdate((to, from) => {
-    if (bypassTarget !== undefined) {
-      const bypass = bypassTarget === to.fullPath
-      bypassTarget = undefined
-      if (bypass)
-        return true
-    }
+    if (consumeBypass(to))
+      return true
 
     const decision = interceptPopstate(confirmUpdate(to.params, from.params), to, from, true)
     if (decision === true || decision === false)
@@ -122,6 +139,7 @@ export function guardEditorNavigation(confirm: () => true | Promise<boolean>, ..
 // Keep the original router navigation pending so its caller can finish the focus handoff.
 export function useDiscardNavigation() {
   const pendingLeave = shallowRef<((discard: boolean) => void) | null>(null)
+  const router = getCurrentInstance() ? useRouter() : undefined
 
   function resolveLeave(discard: boolean) {
     const resolve = pendingLeave.value
@@ -136,6 +154,13 @@ export function useDiscardNavigation() {
     })
   }
 
-  onScopeDispose(() => resolveLeave(false))
+  const stopInvalidating = router?.afterEach?.((_to, _from, failure) => {
+    if (!failure && pendingLeave.value)
+      resolveLeave(false)
+  })
+  onScopeDispose(() => {
+    stopInvalidating?.()
+    resolveLeave(false)
+  })
   return { pendingLeave, confirmLeave, resolveLeave }
 }

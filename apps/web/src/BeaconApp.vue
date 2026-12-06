@@ -630,11 +630,19 @@ async function oauth(provider: 'google' | 'github') {
   try {
     const wantsReturn = installationRoute || claimPage || authorizePage || pluginCallbackPage || (centralAccount && accountReturn)
     const returnId = wantsReturn ? crypto.randomUUID() : undefined
-    if (returnId && pluginCallbackPage) {
+    if (returnId) {
       // Plugin OAuth callbacks carry provider codes and state: keep them in
       // tab-scoped sessionStorage and never fall back to persistent localStorage.
-      if (!saveBeaconOAuthReturn(returnId, pluginCallbackLocation, { tabOnly: true })) {
-        error.value = 'Unable to preserve this sign-in return in browser session storage. Sign in with an email code or passkey on this page, or free session storage and try again.'
+      const destination = pluginCallbackPage
+        ? pluginCallbackLocation
+        : legacyDraftSignInReturnPath(new URL(
+            claimPage ? '/claim' : `${window.location.pathname}${window.location.search}${window.location.hash}`,
+            window.location.origin,
+          ))
+      if (!saveBeaconOAuthReturn(returnId, destination, { tabOnly: pluginCallbackPage })) {
+        error.value = pluginCallbackPage
+          ? 'Unable to preserve this sign-in return in browser session storage. Sign in with an email code or passkey on this page, or free session storage and try again.'
+          : 'Unable to preserve this sign-in return in browser storage. Sign in with an email code or passkey on this page, or free browser storage and try again.'
         busy.value = false
         return
       }
@@ -643,11 +651,6 @@ async function oauth(provider: 'google' | 'github') {
     }
 
     const start = await accountRequest(`oauth/${provider}/start`, { returnId })
-    if (returnId && !savedReturnId) {
-      const destination = claimPage ? '/claim' : `${window.location.pathname}${window.location.search}${window.location.hash}`
-      saveBeaconOAuthReturn(returnId, legacyDraftSignInReturnPath(new URL(destination, window.location.origin)))
-    }
-
     window.location.assign(start.url)
   }
   catch (cause) {

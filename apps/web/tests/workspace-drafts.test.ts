@@ -1018,3 +1018,52 @@ it('never persists plugin OAuth callback secrets to localStorage and clears OAut
   endUnauthenticatedBeaconSession()
   expect(local.getItem(`cairn-installation-return:${activeId}`)).toBeNull()
 })
+
+it('does not let a live original tab resurrect a quota-fallback draft retired by a duplicate tab’s send', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  const local = storage()
+  vi.stubGlobal('localStorage', local)
+
+  // Original live tab saves a draft under sessionStorage quota; it persists in localStorage working batch.
+  saveWorkspaceDraft(chat, 'Shared draft', 'false', { scope })
+  const originalWorkingId = activeWorkingDraftId()!
+  expect(originalWorkingId).toBeTruthy()
+  expect(readWorkspaceDraft(chat)).toEqual({ text: 'Shared draft', plan: 'false' })
+
+  // Duplicate tab (simulated via separate localStorage mutation matching prepareWorkspaceDraftSend's retirement)
+  // retires the exact revision from the shared working batch while the original tab stays live.
+  const batchKey = `cairn-working-drafts:account:member:-:installation:${originalWorkingId}`
+  expect(local.getItem(batchKey)).not.toBeNull()
+  local.removeItem(batchKey)
+
+  // The live original tab must not read or stash a stale in-memory copy into an Account snapshot.
+  expect(readWorkspaceDraft(chat)).toEqual({ text: null, plan: null })
+  expect(stashAccountDrafts(scope.accountId, scope.installationId, { linkToWorkspace: true })).toBeUndefined()
+})
+
+it('retires the first draft in a 65-draft quota-fallback batch after a duplicated tab edits and sends it', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  vi.stubGlobal('localStorage', storage())
+
+  const keys = Array.from({ length: 65 }, (_, index) => workspaceDraftKey(scope, `chat-${index + 1}`, '', ''))
+  for (const [index, key] of keys.entries())
+    saveWorkspaceDraft(key, `Draft ${index + 1}`, 'false', { scope })
+
+  const originalWorkingId = activeWorkingDraftId()!
+  expect(originalWorkingId).toBeTruthy()
+
+  // Duplicate tab attaches to all 65 drafts, edits and sends the first draft (forking the working batch).
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  saveWorkspaceDraft(keys[0]!, 'Draft 1 edited in duplicate', 'false', { scope })
+  expect(activeWorkingDraftId()).not.toBe(originalWorkingId)
+  const accept = prepareWorkspaceDraftSend(scope, keys[0]!, { text: 'Draft 1 edited in duplicate', plan: false })
+  accept()
+
+  // Reloading the original tab must not bring back draft 1, while drafts 2..65 survive.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  expect(readWorkspaceDraft(keys[0]!)).toEqual({ text: null, plan: null })
+  expect(readWorkspaceDraft(keys[1]!)).toEqual({ text: 'Draft 2', plan: 'false' })
+  expect(readWorkspaceDraft(keys[64]!)).toEqual({ text: 'Draft 65', plan: 'false' })
+})
