@@ -178,7 +178,8 @@ impl Controller {
             // not enqueue another read each time supervision gets a tick.
             let _permit = permit;
             let (free, reserve) = super::super::directory::work_pool_headroom(&state)?;
-            if free <= reserve {
+            let available = free.saturating_sub(reserve);
+            if available == 0 || available < minimum_free_bytes {
                 return Ok((Pressure::PoolFull, None, reserve, 0));
             }
             let (pressure, quota) = super::super::quota::recovery_pressure(
@@ -187,6 +188,13 @@ impl Controller {
                 minimum_free_bytes,
                 minimum_free_inodes,
             )?;
+            if minimum_free_bytes > 0
+                && quota
+                    .as_ref()
+                    .is_some_and(|quota| available < quota.minimum_bytes)
+            {
+                return Ok((Pressure::PoolFull, None, reserve, 0));
+            }
             // Stamp the result on the probing thread, before the async task
             // or HTTP relay has a chance to defer its observation.
             Ok::<_, Error>((pressure, quota, reserve, crate::nodes::boot_ms()))

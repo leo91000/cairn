@@ -23,6 +23,7 @@ pub(super) const MAX_REQUEST: usize = 256 * 1024;
 pub(super) const GRACEFUL_PROVIDER_STOP: &[u8] = b"g";
 const LOG_LIMIT: usize = 16 * 1024;
 const MAX_PROCESSES: usize = 4096;
+const INCONCLUSIVE_STARTUP_PRESSURE: u64 = u64::MAX;
 const TERMINATION_GRACE: Duration = Duration::from_secs(2);
 const PROVIDER_STOP_GRACE: Duration = Duration::from_millis(1300);
 
@@ -287,6 +288,22 @@ fn require_start_before_exec(
             if boot_ms()? >= deadline_boot_ms.load(Ordering::Acquire) {
                 return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
             }
+            let storage_refusal = |stamp: u64, errno| {
+                let stamp = stamp.to_ne_bytes();
+                // Only the child can report the result of its checks. An
+                // identical fork errno alone carries no storage evidence.
+                if !quota_observed.as_ref().is_some_and(|report| {
+                    libc::send(
+                        report.as_raw_fd(),
+                        stamp.as_ptr().cast(),
+                        stamp.len(),
+                        libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                    ) == stamp.len() as isize
+                }) {
+                    return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+                }
+                Err(io::Error::from_raw_os_error(errno))
+            };
             let pool_ready = || {
                 pool.as_ref().is_none_or(|(directory, space)| {
                     crate::native::starting_headroom(
@@ -297,7 +314,7 @@ fn require_start_before_exec(
                 })
             };
             if !pool_ready() {
-                return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+                return storage_refusal(INCONCLUSIVE_STARTUP_PRESSURE, libc::EAGAIN);
             }
             if let Some(directory) = &project {
                 let space = pool.as_ref().map(|(_, space)| *space).unwrap_or_default();
@@ -308,22 +325,9 @@ fn require_start_before_exec(
                 ) {
                     Some(true) => {}
                     Some(false) if !space.soft_quota_may_mask_headroom && pool_ready() => {
-                        let stamp = boot_ms()?.to_ne_bytes();
-                        // The datagram completes before the spawn error reaches
-                        // the parent, including if either process is frozen.
-                        if !quota_observed.as_ref().is_some_and(|report| {
-                            libc::send(
-                                report.as_raw_fd(),
-                                stamp.as_ptr().cast(),
-                                stamp.len(),
-                                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
-                            ) == stamp.len() as isize
-                        }) {
-                            return Err(io::Error::from_raw_os_error(libc::ECANCELED));
-                        }
-                        return Err(io::Error::from_raw_os_error(libc::EDQUOT));
+                        return storage_refusal(boot_ms()?, libc::EDQUOT);
                     }
-                    _ => return Err(io::Error::from_raw_os_error(libc::EAGAIN)),
+                    _ => return storage_refusal(INCONCLUSIVE_STARTUP_PRESSURE, libc::EAGAIN),
                 }
             }
             if let Some(fd) = control {
@@ -453,24 +457,26 @@ fn supervise(
         match command.spawn() {
             Err(error)
                 if request.startup_project.is_some()
-                    && matches!(
-                        error.raw_os_error(),
-                        Some(libc::EDQUOT | libc::ENOSPC | libc::EAGAIN)
-                    ) =>
+                    && matches!(error.raw_os_error(), Some(libc::EDQUOT | libc::EAGAIN)) =>
             {
                 // A failed exec cannot have started the provider. Only positive
                 // project pressure shortens its admission window.
-                if error.raw_os_error() == Some(libc::EDQUOT) {
-                    let mut stamp = [0; 8];
-                    if !quota_observation
-                        .as_ref()
-                        .is_some_and(|receipt| receipt.recv(&mut stamp).ok() == Some(stamp.len()))
-                    {
-                        return Ok(stopped_startup(false));
+                let mut stamp = [0; 8];
+                if !quota_observation
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.recv(&mut stamp).ok() == Some(stamp.len()))
+                {
+                    return Err(error);
+                }
+                let stamp = u64::from_ne_bytes(stamp);
+                match (error.raw_os_error(), stamp) {
+                    (Some(libc::EAGAIN), INCONCLUSIVE_STARTUP_PRESSURE) => {}
+                    (Some(libc::EDQUOT), stamp) if stamp != INCONCLUSIVE_STARTUP_PRESSURE => {
+                        let until =
+                            stamp.saturating_add(super::protocol::DISK_RECOVERY_WINDOW_MS as u64);
+                        launch_cutoff.fetch_min(until, Ordering::AcqRel);
                     }
-                    let until = u64::from_ne_bytes(stamp)
-                        .saturating_add(super::protocol::DISK_RECOVERY_WINDOW_MS as u64);
-                    launch_cutoff.fetch_min(until, Ordering::AcqRel);
+                    _ => return Err(error),
                 }
                 let remaining = launch_cutoff
                     .load(Ordering::Acquire)
@@ -932,6 +938,36 @@ mod tests {
             command.spawn().unwrap_err().raw_os_error(),
             Some(libc::ECANCELED)
         );
+    }
+
+    #[test]
+    fn pre_exec_reports_inconclusive_pool_pressure_separately_from_fork_errors() {
+        let pool = tempfile::tempdir().unwrap();
+        let (receipt, report) = UnixDatagram::pair().unwrap();
+        let mut command = Command::new("/bin/true");
+        require_start_before_exec(
+            &mut command,
+            Arc::new(AtomicU64::new(boot_ms().unwrap() + 10_000)),
+            None,
+            Some((
+                fs::File::open(pool.path()).unwrap(),
+                super::super::protocol::NativeStartupSpace {
+                    pool_reserve: u64::MAX,
+                    ..Default::default()
+                },
+            )),
+            None,
+            None,
+            Some(report),
+        );
+        assert_eq!(
+            command.spawn().unwrap_err().raw_os_error(),
+            Some(libc::EAGAIN)
+        );
+        let mut stamp = [0; 8];
+        receipt.set_nonblocking(true).unwrap();
+        assert_eq!(receipt.recv(&mut stamp).unwrap(), stamp.len());
+        assert_eq!(u64::from_ne_bytes(stamp), INCONCLUSIVE_STARTUP_PRESSURE);
     }
 
     #[test]

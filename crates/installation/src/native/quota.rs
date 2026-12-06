@@ -69,8 +69,7 @@ pub(crate) fn starting_headroom(fd: RawFd, reserve: u64, minimum: u64) -> Option
         .f_bavail
         .saturating_mul(u64::try_from(unit).unwrap_or(0));
     Some(
-        available >= RESUME_HEADROOM_BYTES.max(minimum)
-            && available > reserve
+        available.saturating_sub(reserve) >= RESUME_HEADROOM_BYTES.max(minimum)
             && status.f_ffree >= RESUME_HEADROOM_INODES,
     )
 }
@@ -1574,8 +1573,9 @@ mod tests {
                 Some(true)
             );
             let (free, _) = super::super::directory::work_pool_headroom(&state).unwrap();
+            let reserve = free.saturating_sub(RESUME_HEADROOM_BYTES / 2);
             assert_eq!(
-                starting_headroom(unrestricted.as_raw_fd(), free, 0),
+                starting_headroom(unrestricted.as_raw_fd(), reserve, 0),
                 Some(false)
             );
             let (_, stock_limit) =
