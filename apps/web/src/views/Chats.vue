@@ -277,22 +277,27 @@ const workingSideQuestionButton = ref<InstanceType<typeof SideQuestionButton>>()
 const fullscreenSideQuestionButton = ref<InstanceType<typeof SideQuestionButton>>()
 const sideQuestionIndicator = computed(() => sideQuestions.value?.indicator ?? null)
 
-function sideQuestionFocusTarget() {
+function sideQuestionFocusTarget(leaving?: HTMLButtonElement) {
   const workingButton = workingSideQuestionButton.value?.button
-  if (workingButton && activity.value?.canFocusWorkingAction(workingButton))
+  if (workingButton && workingButton !== leaving && activity.value?.canFocusWorkingAction(workingButton))
     return workingButton
 
-  if (activity.value?.fullscreen)
-    return fullscreenSideQuestionButton.value?.button ?? activity.value.fullscreenButton
+  const fullscreen = activity.value?.fullscreen
+  const toolbarButton = fullscreen ? fullscreenSideQuestionButton.value?.button : headerSideQuestionButton.value?.button
+  if (toolbarButton && toolbarButton !== leaving)
+    return toolbarButton
 
-  return headerSideQuestionButton.value?.button ?? visibleMenuTrigger()
+  return fullscreen ? activity.value?.fullscreenButton : visibleMenuTrigger()
 }
 
-async function moveSideQuestionFocus() {
+async function moveSideQuestionFocus(leaving: HTMLButtonElement) {
   const conversation = detail.value?.id
   await nextTick()
-  if (detail.value?.id === conversation && document.activeElement === document.body)
-    sideQuestionFocusTarget()?.focus({ preventScroll: true })
+
+  // The working row can keep the unmounted button in the DOM until its leave transition ends.
+  const focused = document.activeElement
+  if (detail.value?.id === conversation && (focused === document.body || focused === leaving))
+    sideQuestionFocusTarget(leaving)?.focus({ preventScroll: true })
 }
 
 // How many side questions each reply has, for its badge in the conversation.
