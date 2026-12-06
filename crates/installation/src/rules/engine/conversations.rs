@@ -731,13 +731,13 @@ fn start(
         && bound(db, &row.creator_account_id, key)?.is_some()
     {
         let prompt = text_input(input, "prompt", "prompt")?;
-        let reached = reach(db, row, version, key)?;
-        if let Some(reason) = waiting_for_person(db, &reached.chat)? {
+        if let Some((chat, reason)) = held(db, row, key)? {
             return Ok(json!({
-                "conversationId": reached.chat.id, "key": key, "started": false,
+                "conversationId": chat, "key": key, "started": false,
                 "held": true, "reason": reason,
             }));
         }
+        let reached = reach(db, row, version, key)?;
         let mut sent = deliver(db, acting, reached, &prompt)?;
         if let Some(deduplication) = deduplication {
             record_delivery(db, text(&sent, "conversationId"), deduplication)?;
@@ -842,18 +842,24 @@ pub(super) fn holds(db: &Db<'_>, row: &RuleRow, action: &RuleAction, input: &Jso
     else {
         return Ok(false);
     };
+    Ok(held(db, row, key)?.is_some())
+}
+
+/// The conversation bound to a key, and why, when it waits for a person and its
+/// creator may still use its agent. Holding it reaches nothing.
+fn held(db: &Db<'_>, row: &RuleRow, key: &str) -> Result<Option<(String, &'static str)>> {
     let Some(bound) = bound(db, &row.creator_account_id, key)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let creator = Creator {
         account: row.creator_account_id.clone(),
         owner: row.creator_owner,
     };
     if !creator.uses_agent(db, &bound.agent)? {
-        return Ok(false);
+        return Ok(None);
     }
     let chat = crate::chats::conversation(db, &bound.chat)?;
-    Ok(waiting_for_person(db, &chat)?.is_some())
+    Ok(waiting_for_person(db, &chat)?.map(|reason| (bound.chat, reason)))
 }
 
 /// The result of a start whose deduplication key the conversation of its key already

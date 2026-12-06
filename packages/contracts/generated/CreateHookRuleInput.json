@@ -207,7 +207,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Start a conversation with an agent the creator may use, optionally bound to a key.\nFails when the key is already bound.",
+          "description": "Start a conversation with an agent the creator may use, optionally bound to a key.\nFails when the key is already bound, unless `ifBound` is `steer`.",
           "properties": {
             "agentId": {
               "format": "uuid",

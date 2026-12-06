@@ -1102,7 +1102,10 @@ goes on, and the same pair reaches it with a later event once a person resumes i
 Each new pair of a conflicting pull request counts against the hourly conversation
 cap (30 in the template, at most 100): raise it for repositories where more pull
 requests stay in conflict across pushes. GitHub may keep comparing longer than the
-wait; the pull request is then left alone until its next event. Each waiting
+wait; the pull request is then left alone until its next event. The decision
+trusts the state GitHub reports when it is read: should GitHub still report the
+previous comparison just after a push to the target branch, a new conflict waits for
+the pull request's next event or the next push. Each waiting
 triggering counts against the 20 a rule keeps waiting: when more than 20 pull
 requests are updated within one wait, the next ones fail and are checked again on
 their next event or push to their target branch. Conversation keys belong to the

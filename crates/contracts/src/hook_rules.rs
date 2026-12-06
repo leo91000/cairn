@@ -296,7 +296,7 @@ pub enum RuleAction {
         input: BTreeMap<String, RuleValue>,
     },
     /// Start a conversation with an agent the creator may use, optionally bound to a key.
-    /// Fails when the key is already bound.
+    /// Fails when the key is already bound, unless `ifBound` is `steer`.
     StartAgent {
         agent_id: AgentId,
         prompt: RuleValue,
