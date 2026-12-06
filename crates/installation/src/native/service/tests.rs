@@ -4039,6 +4039,7 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
         .await
         .unwrap();
     controller.plan(&attempt).await.unwrap();
+    controller.record_native_no_start(&attempt, &turn).await;
     controller
         .leases
         .lock()
@@ -4057,6 +4058,17 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
     .await
     .unwrap();
     assert!(receipt.capacity);
+    controller.record_native_no_start(&attempt, &turn).await;
+    assert!(
+        native_recovery_refusal(
+            &controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE),
+            &attempt,
+            &turn,
+        )
+        .await
+        .unwrap()
+        .capacity
+    );
     controller.budget.lock().await["slots"] = 1.into();
     assert_eq!(
         controller.start(&attempt).await.unwrap_err().message,

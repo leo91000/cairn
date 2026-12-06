@@ -150,6 +150,7 @@ impl Execution<'_> {
                         let revision = self.admission_revision.clone();
                         let authorization = authorization.clone();
                         let turn = turn.clone();
+                        let controller_turn = self.turn.clone();
                         self.checkpoint
                             .decide(move |c, db| {
                                 owner.authorize_current(db, Some(&revision))?;
@@ -158,6 +159,7 @@ impl Execution<'_> {
                                 c.native_resume = Some(NativeResume::Dispatched {
                                     deadline: wait_until,
                                 });
+                                c.native_recovery_turn = Some(controller_turn);
                                 Ok(())
                             })
                             .await?;

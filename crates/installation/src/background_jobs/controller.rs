@@ -293,8 +293,12 @@ impl Control {
         self.state.lock().await.canonical_plan = Some(plan);
     }
 
-    pub(crate) async fn seal_native_admission(&self) {
-        self.state.lock().await.stopping = true;
+    pub(crate) async fn seal_native_admission(&self, expected: Option<&str>) -> bool {
+        let mut state = self.state.lock().await;
+        state.stopping = true;
+        expected.is_some_and(|turn| {
+            state.requested_turn.as_deref() != Some(turn) && !state.starts.contains_key(turn)
+        })
     }
 
     pub(crate) async fn drain_antigravity_stop_to(
@@ -1037,7 +1041,8 @@ mod tests {
             .await
             .unwrap();
             if stop {
-                control.seal_native_admission().await;
+                assert!(control.seal_native_admission(Some("next-turn")).await);
+                assert!(!control.seal_native_admission(Some("previous-turn")).await);
             } else {
                 paused.store(true, Ordering::Release);
             }

@@ -140,6 +140,8 @@ pub enum Event {
     TurnFinished {
         turn_id: String,
         code: i32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        provider_never_started: bool,
     },
     TurnFailed {
         turn_id: String,

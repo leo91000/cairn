@@ -48,22 +48,15 @@ impl Controller {
         };
         let sample = self.resume_quota_sample(id).await;
         let deadline = self.continuation_deadline(id, boot, cutoff).await;
-        let mut capacity = self.capacity.lock().await;
         let Some(deadline) = deadline.filter(|until| *until > crate::nodes::boot_ms()) else {
-            capacity.clear_resume_quota(id);
             return Err(resume_deadline_elapsed());
         };
         if self.stop.is_cancelled() || !matches!(self.file(id, "stopped").try_exists(), Ok(false)) {
-            capacity.clear_resume_quota(id);
             return Err(Error::conflict("The execution environment is stopping."));
         }
         if storage_paused() {
-            capacity.clear_resume_quota(id);
             return Err(resume_paused_by_storage());
         }
-        // The live supervisor already acts on high byte usage. Kernel quota
-        // pressure also covers workloads that have run out of project inodes.
-        capacity.record_resume_quota(id, sample, deadline);
         match sample.map(|sample| sample.pressure) {
             Some(Pressure::Available {
                 quota_reached: false,
@@ -964,12 +957,13 @@ impl Controller {
 
         uuid(id)?;
         let control = self.environments.lock().await.get(id).cloned();
-        if let Some(control) = &control {
+        let sealed_unstarted = if let Some(control) = &control {
             // A retained request can still be refreshing files or proving quota.
             // Close admission immediately, independently of storage writes.
-            control.seal_native_admission().await;
-        }
-        self.capacity.lock().await.clear_resume_quota(id);
+            control.seal_native_admission(turn).await
+        } else {
+            false
+        };
         // Publish cancellation before waiting for an admission that may itself
         // be waiting for storage. Its waiter observes this durable marker.
         let written = tokio::time::timeout(
@@ -995,6 +989,20 @@ impl Controller {
             let unregistered = stop.is_none() && self.was_never_registered(id);
             (stop, unregistered)
         };
+        if let Some(turn) = turn {
+            // A startup returning a canonical capacity refusal owns this
+            // lock until it has sealed and published the stronger evidence.
+            let start = if control.is_none() && unregistered {
+                tokio::time::timeout(Duration::from_secs(1), self.starting.lock(id))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if sealed_unstarted || (start.is_some() && self.was_never_registered(id)) {
+                self.record_native_no_start(id, turn).await;
+            }
+        }
         if !self.stop.is_cancelled() {
             let control = self.environments.lock().await.get(id).cloned();
             let path = self.file(id, UNSTARTED_TURN_FILE);

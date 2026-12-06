@@ -29,7 +29,6 @@ pub(super) struct Allowance {
     workspace_bytes: u64,
     recovery: Recovery,
     recovery_requested: bool,
-    resume_quota_until: Option<u64>,
     process_exited: bool,
     recovery_notice: Option<Arc<Value>>,
     recovery_notice_published: bool,
@@ -38,15 +37,7 @@ pub(super) struct Allowance {
 
 impl Allowance {
     fn requests_reactive_growth(&self) -> bool {
-        self.requests_reactive_growth_with(|| true)
-    }
-
-    fn requests_reactive_growth_with(&self, resume_allowed: impl FnOnce() -> bool) -> bool {
-        !self.process_exited
-            && ((self.recovery_requested && self.recovery.may_request())
-                || self
-                    .resume_quota_until
-                    .is_some_and(|until| crate::nodes::boot_ms() < until && resume_allowed()))
+        !self.process_exited && self.recovery_requested && self.recovery.may_request()
     }
 
     fn requests_ordinary_growth(&self) -> bool {
@@ -403,7 +394,6 @@ impl Capacity {
                 workspace_bytes: 0,
                 recovery: Recovery::default(),
                 recovery_requested: false,
-                resume_quota_until: None,
                 process_exited: false,
                 recovery_notice: None,
                 recovery_notice_published: false,
@@ -466,7 +456,6 @@ impl Capacity {
             }
             if bytes > attempt.bytes {
                 attempt.recovery_requested = false;
-                attempt.resume_quota_until = None;
             }
             attempt.deferred_grant = false;
             attempt.requested = false;
@@ -602,11 +591,7 @@ impl Capacity {
         }
     }
 
-    pub fn filter_cached_reactive_requests(
-        report: &mut Value,
-        live: Option<&Self>,
-        resume_allowed: impl Fn(&str, &Allowance) -> bool,
-    ) {
+    pub fn filter_cached_reactive_requests(report: &mut Value, live: Option<&Self>) {
         let Some(reactive) = report["nativeDiskCapacity"]["reactiveGrowthAttempts"].as_array()
         else {
             return;
@@ -617,9 +602,7 @@ impl Capacity {
             .filter_map(Value::as_str)
             .filter(|id| {
                 let attempt = live.and_then(|capacity| capacity.attempts.get(*id));
-                if attempt.is_some_and(|attempt| {
-                    attempt.requests_reactive_growth_with(|| resume_allowed(id, attempt))
-                }) {
+                if attempt.is_some_and(Allowance::requests_reactive_growth) {
                     return true;
                 }
                 if !attempt.is_some_and(Allowance::requests_ordinary_growth) {
@@ -636,40 +619,6 @@ impl Capacity {
                     .as_str()
                     .is_some_and(|id| obsolete.contains(id))
             });
-        }
-    }
-
-    pub fn record_resume_quota(
-        &mut self,
-        id: &str,
-        sample: Option<disk_recovery::Observation>,
-        deadline: u64,
-    ) {
-        let Some(attempt) = self.attempts.get_mut(id) else {
-            return;
-        };
-        // Ask through the existing capacity policy only while the current quota is
-        // confirmed exhausted. A committed grant whose kernel limit is still
-        // catching up must not be interpreted as pressure against the new allowance.
-        let needs_growth = self.negotiated
-            && attempt.bytes < self.max_task_bytes
-            && sample.is_some_and(|sample| {
-                matches!(
-                    sample.pressure,
-                    disk_recovery::Pressure::Available {
-                        quota_reached: true
-                    }
-                ) && sample.quota_bytes == Some(attempt.bytes)
-            });
-        // A Stop or lost manager must not leave a cached quota request alive.
-        let sample_window = NATIVE_CAPACITY_SAMPLE_PERIOD * 2;
-        let fresh_until = crate::nodes::boot_ms().saturating_add(sample_window.as_millis() as u64);
-        attempt.resume_quota_until = needs_growth.then(|| deadline.min(fresh_until));
-    }
-
-    pub fn clear_resume_quota(&mut self, id: &str) {
-        if let Some(attempt) = self.attempts.get_mut(id) {
-            attempt.resume_quota_until = None;
         }
     }
 
@@ -1127,73 +1076,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn waiting_continuation_can_request_growth_below_the_ordinary_byte_threshold() {
-        let bytes = 32 << 30;
-        let mut capacity = Capacity {
-            negotiated: true,
-            max_task_bytes: 64 << 30,
-            ..Capacity::default()
-        };
-        capacity.register("attempt", "run", bytes);
-        capacity.observe("attempt", 4096, 0, bytes);
-        let deadline = crate::nodes::boot_ms() + 10_000;
-        let exhausted = disk_recovery::Observation {
-            pressure: disk_recovery::Pressure::Available {
-                quota_reached: true,
-            },
-            quota_bytes: Some(bytes),
-            sampled_at: std::time::Instant::now(),
-        };
-        capacity.record_resume_quota("attempt", Some(exhausted), deadline);
-        let attempt = &capacity.attempts["attempt"];
-        assert!(!attempt.requests_ordinary_growth());
-        assert!(attempt.requests_reactive_growth());
-        let mut health = json!({
-            "diskGrowth": {"requests": [
-                {"attemptId": "attempt", "currentMiB": bytes / MIB},
-                {"attemptId": "independent", "currentMiB": bytes / MIB}
-            ]},
-            "nativeDiskCapacity": {"reactiveGrowthAttempts": ["attempt"]}
-        });
-        Capacity::filter_cached_reactive_requests(&mut health, Some(&capacity), |_, _| false);
-        assert_eq!(
-            health["nativeDiskCapacity"]["reactiveGrowthAttempts"],
-            json!([])
-        );
-        assert_eq!(
-            health["diskGrowth"]["requests"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(
-            health["diskGrowth"]["requests"][0]["attemptId"],
-            "independent"
-        );
-        capacity.clear_resume_quota("attempt");
-        assert!(!capacity.attempts["attempt"].requests_reactive_growth());
-        capacity.record_resume_quota("attempt", Some(exhausted), 0);
-        assert!(!capacity.attempts["attempt"].requests_reactive_growth());
-        capacity.record_resume_quota("attempt", Some(exhausted), deadline);
-        capacity.record_resume_quota(
-            "attempt",
-            Some(disk_recovery::Observation {
-                pressure: disk_recovery::Pressure::PoolFull,
-                ..exhausted
-            }),
-            deadline,
-        );
-        assert!(!capacity.attempts["attempt"].requests_reactive_growth());
-        capacity.apply(
-            &json!({
-                "protocol": 1,
-                "grants": [{ "attemptId": "attempt", "allowanceMiB": 40 * 1024 }]
-            }),
-            64 << 30,
-        );
-        capacity.record_resume_quota("attempt", Some(exhausted), deadline);
-        assert!(!capacity.attempts["attempt"].requests_reactive_growth());
-    }
-
-    #[test]
     fn exited_process_diagnoses_late_output_and_strips_cached_reactive_growth() {
         let bytes = 32 << 30;
         let mut capacity = Capacity {
@@ -1227,7 +1109,7 @@ mod tests {
             ]},
             "nativeDiskCapacity": {"reactiveGrowthAttempts": ["attempt"]}
         });
-        Capacity::filter_cached_reactive_requests(&mut report, Some(&capacity), |_, _| true);
+        Capacity::filter_cached_reactive_requests(&mut report, Some(&capacity));
         assert!(
             report["nativeDiskCapacity"]["reactiveGrowthAttempts"]
                 .as_array()

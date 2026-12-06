@@ -549,7 +549,6 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     .await
                     .is_none()
             {
-                controller.capacity.lock().await.clear_resume_quota(id);
                 return Err(resume_deadline_elapsed());
             }
             let gated_resume = resume.is_some();
@@ -605,10 +604,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                         job_id: None,
                     })
                     .into_response()),
-                    Operation::ResumeTurn { .. } => {
-                        controller.capacity.lock().await.clear_resume_quota(id);
-                        Err(resume_paused_by_storage())
-                    }
+                    Operation::ResumeTurn { .. } => Err(resume_paused_by_storage()),
                     _ => Err(Error::coded(
                         504,
                         "environment_observation_delayed",

@@ -300,7 +300,11 @@ pub async fn serve(
                                         // record the log cursor before any provider output arrives.
                                         wire::write(&mut write, &Event::TurnStarted { turn_id: turn_id.clone() }).await?;
                                         if expired() {
-                                            wire::write(&mut write, &Event::TurnFinished { turn_id, code: 124 }).await?;
+                                            wire::write(&mut write, &Event::TurnFinished {
+                                                turn_id,
+                                                code: 124,
+                                                provider_never_started: true,
+                                            }).await?;
                                             wire::write(&mut write, &deadline_refusal(request_id)).await?;
                                             continue;
                                         }
@@ -458,22 +462,29 @@ fn spawn_turn(
             other => other,
         };
         if delivered.is_none()
-            && let Some(data) = stop.unstarted_output.as_ref()
+            && (stop.unstarted_output.is_some() || start_before_boot_ms.is_some())
         {
             // The helper cannot launch without the terminating newline.
             let _ = control.shutdown().await;
             child.kill().await?;
             stdin.abort();
+            credentials.clear()?;
+            if let Some(data) = stop.unstarted_output.as_ref() {
+                events
+                    .send(Event::Output {
+                        turn_id: turn_id.clone(),
+                        stderr: false,
+                        data: data.clone(),
+                    })
+                    .await
+                    .map_err(Error::internal)?;
+            }
             events
-                .send(Event::Output {
-                    turn_id: turn_id.clone(),
-                    stderr: false,
-                    data: data.clone(),
+                .send(Event::TurnFinished {
+                    turn_id,
+                    code: 143,
+                    provider_never_started: start_before_boot_ms.is_some(),
                 })
-                .await
-                .map_err(Error::internal)?;
-            events
-                .send(Event::TurnFinished { turn_id, code: 143 })
                 .await
                 .map_err(Error::internal)?;
             return Ok(());
@@ -557,7 +568,11 @@ fn spawn_turn(
             None
         };
         let event = match closed {
-            true => Event::TurnFinished { turn_id, code },
+            true => Event::TurnFinished {
+                turn_id,
+                code,
+                provider_never_started: no_spawn && start_before_boot_ms.is_some(),
+            },
             _ => Event::TurnFailed {
                 turn_id,
                 message: if credential_error.is_some() {

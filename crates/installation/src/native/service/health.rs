@@ -227,15 +227,6 @@ impl Controller {
         super::super::capacity::Capacity::filter_cached_reactive_requests(
             &mut value,
             self.capacity.try_lock().ok().as_deref(),
-            |id, attempt| {
-                !self.stop.is_cancelled()
-                    && matches!(self.file(id, "stopped").try_exists(), Ok(false))
-                    && self.mounted.try_lock().is_ok_and(|mounted| {
-                        mounted
-                            .get(&attempt.run)
-                            .is_some_and(|handle| !handle.volume.blocks_control())
-                    })
-            },
         );
         let fresh = age.is_some_and(|age| age <= MAX_SAMPLE_AGE);
         value["status"] = if fresh { "ok" } else { "degraded" }.into();

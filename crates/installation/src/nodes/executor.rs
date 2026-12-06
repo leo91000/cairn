@@ -325,6 +325,7 @@ impl Executor {
         path: &str,
         body: &[u8],
     ) -> Result<Option<super::coordination::Operation>> {
+        let path = path.split_once('?').map_or(path, |(path, _)| path);
         let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
         if let ["runs", attempt, "projects", project] = parts.as_slice() {
             let value: Value = serde_json::from_slice(body)?;

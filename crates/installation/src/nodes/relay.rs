@@ -208,6 +208,8 @@ fn route(method: &str, path: &str) -> Result<()> {
             ("GET", ["runs", _, "logs"]) => {
                 crate::runner::logs::offset(Some(query))?;
             }
+            ("DELETE", ["runs", _])
+                if crate::background_jobs::controller::stop_turn_query(Some(query))?.is_some() => {}
             ("POST", ["runs", _, "wait"])
                 if matches!(
                     query,
@@ -934,6 +936,58 @@ mod tests {
             controller_timeout("POST", &format!("/disks/{run}/prune"), true),
             Duration::from_secs(25)
         );
+    }
+
+    #[test]
+    fn native_stop_accepts_only_an_exact_turn_query() {
+        let run = crate::config::id();
+        let turn = crate::config::id();
+        let path = format!("/runs/{run}?turn={turn}");
+        assert!(route("DELETE", &path).is_ok());
+        assert!(route("DELETE", &format!("{path}&other=1")).is_err());
+        assert!(route("DELETE", &format!("/runs/{run}?unrelated={turn}")).is_err());
+        assert!(route("POST", &path).is_err());
+        assert_eq!(
+            controller_timeout("DELETE", &path, true),
+            Duration::from_secs(300)
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_stages_the_correct_attempt_stop_and_forwards_its_turn() {
+        use axum::{Json, Router, http::Uri, routing::delete};
+
+        let app = Router::new().route(
+            "/runs/{attempt}",
+            delete(|uri: Uri| async move { Json(json!(uri.query())) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let master = Master {
+            client: &http,
+            controller: &http,
+            url: &url,
+            token: "fixture",
+        };
+        let root = tempfile::tempdir().unwrap();
+        let executor = Executor::for_project_import(root.path().to_owned());
+        let attempt = crate::config::id();
+        let query = format!("turn={}", crate::config::id());
+        let path = format!("/runs/{attempt}?{query}");
+        let gate = executor
+            .before(&http, &url, "fixture", "DELETE", &path, &[])
+            .await
+            .unwrap();
+        assert!(gate.is_some());
+        drop(gate);
+        let command = json!({"method": "DELETE", "path": path, "body": ""});
+        let response = call_controller(&master, &url, "fixture", &command, &executor)
+            .await
+            .unwrap();
+        assert_eq!(response.json::<String>().await.unwrap(), query);
+        server.abort();
     }
 
     #[test]

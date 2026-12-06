@@ -1039,6 +1039,69 @@ async fn a_new_message_supersedes_an_uncertain_native_wakeup() {
 }
 
 #[tokio::test]
+async fn steering_waits_for_the_recovered_native_turn_to_acknowledge_input() {
+    use crate::conversation_writers::{EntryWriter, record_message};
+    use crate::worker::checkpoint::NativeResume;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(
+                &json!({
+                    "id": "run", "taskId": "chat", "status": "running", "trigger": "chat",
+                    "sessionId": "saved-session", "startedAt": 1,
+                    "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
+                    "snapshot": {"agent": {"provider": "claude"}},
+                }),
+                None,
+            )?;
+            db.save_conversation_boundary(&json!({"id": "chat", "runId": "run"}))?;
+            db.put_message(&json!({
+                "id": "fresh", "chatId": "chat", "text": "New request", "status": "queued",
+                "mode": "steer", "createdAt": 20,
+            }))?;
+            record_message(db, "chat", "fresh", &EntryWriter::Person("alice".into()))?;
+
+            let deadline = now() + 60_000;
+            let mut saved = RunCheckpoint::from_value(json!({
+                "runnerId": "replacement", "launched": true, "launchedTurn": "wake",
+                "prepared": {"backend": "native", "isolated": true},
+            }))?;
+            saved.native_resume = Some(NativeResume::Preparing { deadline });
+            saved.store_in(db, "run")?;
+            assert!(steering_run(db, &run)?.is_none());
+            saved.native_resume = Some(NativeResume::Dispatched { deadline });
+            saved.native_recovery_turn = Some("controller-turn".into());
+            saved.store_in(db, "run")?;
+            assert!(steering_run(db, &run)?.is_none());
+
+            saved.native_steering_ready = Some(true);
+            saved.store_in(db, "run")?;
+            assert!(steering_run(db, &run)?.is_some());
+            saved.native_steering_ready = None;
+            saved.store_in(db, "run")?;
+            db.change_run(
+                "run",
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Failed),
+                    finished_at: Some(Some(25)),
+                    ..Default::default()
+                },
+            )?;
+            settle_turn(db, "chat", &db.run("run")?.unwrap())?;
+            assert_eq!(
+                find_message(db, "chat", "fresh")?.unwrap().status,
+                MessageStatus::Queued
+            );
+            assert!(db.kv(&returned_key("fresh"))?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adoption() {
     use crate::worker::checkpoint::{HeldEnvironment, NativeResume};
 

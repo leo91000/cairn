@@ -513,7 +513,14 @@ impl Controller {
                     self.workload_output(id, stderr, &bytes, &mut command_output)
                         .await?;
                 }
-                Some(EnvironmentEvent::TurnFinished { turn_id, code }) => {
+                Some(EnvironmentEvent::TurnFinished {
+                    turn_id,
+                    code,
+                    provider_never_started,
+                }) => {
+                    if provider_never_started {
+                        self.record_native_no_start(id, &turn_id).await;
+                    }
                     let mut log = self.log_lock.lock().await;
                     let length = tokio::fs::metadata(self.file(id, "log")).await?.len();
                     control.finished(id, &turn_id, code, length).await?;
@@ -810,9 +817,7 @@ impl Controller {
             Some(&error.message),
             error.code.as_deref(),
         );
-        if !canonical
-            || self.active.lock().await.contains_key(id)
-            || self.require_unstarted(id).is_err()
+        if !canonical || self.active.lock().await.contains_key(id) || !self.was_never_registered(id)
         {
             return;
         }
@@ -847,6 +852,24 @@ impl Controller {
         .await;
     }
 
+    async fn record_native_no_start(&self, id: &str, turn: &str) {
+        use crate::background_jobs::controller::{
+            NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal, record_native_recovery_refusal,
+        };
+        let path = self.file(id, NATIVE_RECOVERY_REFUSAL_FILE);
+        if native_recovery_refusal(&path, id, turn).await.is_some() {
+            return;
+        }
+        record_native_recovery_refusal(
+            &path,
+            id,
+            turn,
+            "The native continuation stopped before sending input to the agent.",
+            false,
+        )
+        .await;
+    }
+
     fn was_never_registered(&self, id: &str) -> bool {
         ["run", "active", "exit", "log"]
             .into_iter()
@@ -854,7 +877,10 @@ impl Controller {
     }
 
     fn require_unstarted(&self, id: &str) -> Result<()> {
-        if self.was_never_registered(id) && !self.file(id, "stopped").try_exists()? {
+        if ["run", "active", "exit", "stopped"]
+            .into_iter()
+            .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)))
+        {
             return Ok(());
         }
         Err(Error::conflict("Attempt has already stopped."))

@@ -224,7 +224,14 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let ended_at = turn_end(db, run)?;
     let mut unsent = Unsent::default();
     let replay_refused = RunCheckpoint::antigravity_replay_refused_in(db, run)?;
-    let native_uncertain = RunCheckpoint::native_replay_refused_in(db, text(run, "id"))?;
+    let checkpoint = RunCheckpoint::load_in(db, text(run, "id"))?;
+    let native_uncertain = checkpoint
+        .as_ref()
+        .is_some_and(RunCheckpoint::native_replay_refused);
+    let native_awaiting_input = native_uncertain
+        && checkpoint.as_ref().is_some_and(|saved| {
+            saved.native_recovery_turn.is_some() && saved.native_steering_ready != Some(true)
+        });
     let mut received = None;
     for message in db.conversation_messages(chat_id)? {
         let pending = matches!(
@@ -242,6 +249,10 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
             if crate::conversation_writers::person(db, chat_id, &message.id)?.is_none() {
                 unsent.held.push(message);
             }
+            continue;
+        }
+        if native_awaiting_input && !own && message.status == MessageStatus::Queued {
+            unsent.held.push(message);
             continue;
         }
         // The turn's own message, and steering being sent to it, reached the agent only if a
@@ -573,6 +584,7 @@ pub(super) fn continue_run(
             deadline: held.expires_at,
         });
     checkpoint.native_recovery_turn = None;
+    checkpoint.native_steering_ready = None;
     checkpoint.antigravity_probe_retry = None;
     checkpoint.turn_pending = Some(true);
     checkpoint.recovery_deadline_ms = None;

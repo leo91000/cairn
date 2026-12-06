@@ -150,6 +150,97 @@ async fn planning_environment_refuses_background_commands() {
 }
 
 #[tokio::test]
+async fn native_helper_reports_that_a_cutoff_prevented_provider_startup() {
+    use cairn_installation::background_jobs::{
+        channel::Channel,
+        environment,
+        protocol::{Event, Request},
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let helper = directory.path().join("delayed-helper");
+    let marker = directory.path().join("release-helper");
+    let binary = directory.path().join("cairn-helper");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_cairn"), binary).unwrap();
+    std::fs::write(
+        &helper,
+        "#!/bin/sh\nwhile [ ! -f release-helper ]; do sleep 0.02; done\nexec ./cairn-helper \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let plan = serde_json::json!({
+        "id": "attempt", "runId": "run", "backend": "native", "cwd": directory.path(),
+    });
+    let jobs = Registry::new(
+        &helper,
+        directory.path(),
+        Environment::new(),
+        deadline() + 10_000,
+    );
+    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
+    let initial = plan.clone();
+    let serving = tokio::spawn(async move {
+        environment::serve(
+            workload,
+            initial,
+            jobs,
+            tokio_util::sync::CancellationToken::new(),
+            |plan| {
+                let cwd = plan["cwd"].as_str().unwrap().into();
+                Box::pin(async move {
+                    Ok(environment::Launch {
+                        program: "/bin/touch".into(),
+                        args: vec!["provider-started".into()],
+                        cwd,
+                        environment: Environment::new(),
+                        prompt: String::new(),
+                    })
+                })
+            },
+        )
+        .await
+    });
+    let (channel, mut events) = Channel::attach(controller);
+    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+    let cutoff = deadline() - 3_000;
+    let mut resume = plan;
+    resume["resumeBeforeBootMs"] = cutoff.into();
+    let reply = channel
+        .request(Request::ResumeTurn {
+            request_id: "resume".into(),
+            turn_id: "turn".into(),
+            plan: resume,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(reply, Event::Accepted { .. }));
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TurnStarted { turn_id }) if turn_id == "turn"
+    ));
+    let remaining = cutoff.saturating_sub(deadline() - 5_000);
+    tokio::time::sleep(Duration::from_millis(remaining + 25)).await;
+    std::fs::write(&marker, b"").unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        event,
+        Some(Event::TurnFinished {turn_id, provider_never_started: true, ..}) if turn_id == "turn"
+    ));
+    assert!(!directory.path().join("provider-started").exists());
+    channel
+        .request(Request::Close {
+            request_id: "close".into(),
+        })
+        .await
+        .unwrap();
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_job_survives_two_provider_turns_in_the_same_environment() {
     use cairn_installation::background_jobs::{
         channel::Channel,
@@ -242,10 +333,15 @@ async fn a_job_survives_two_provider_turns_in_the_same_environment() {
                             .unwrap(),
                     );
                 }
-                Event::TurnFinished { turn_id, code } => {
+                Event::TurnFinished {
+                    turn_id,
+                    code,
+                    provider_never_started,
+                } => {
                     assert!(started);
                     assert_eq!(turn_id, turn);
                     assert_eq!(code, 0);
+                    assert!(!provider_never_started);
                     break;
                 }
                 _ => {}
@@ -436,9 +532,14 @@ async fn antigravity_turn_cancel_keeps_native_child_alive_for_the_provider_tail(
         loop {
             match events.recv().await.unwrap() {
                 Event::Output { data, .. } => tail.extend(STANDARD.decode(data).unwrap()),
-                Event::TurnFinished { turn_id, code } => {
+                Event::TurnFinished {
+                    turn_id,
+                    code,
+                    provider_never_started,
+                } => {
                     assert_eq!(turn_id, "turn");
                     assert_eq!(code, 143);
+                    assert!(!provider_never_started);
                     break;
                 }
                 _ => panic!("expected tail output or stopped turn receipt"),

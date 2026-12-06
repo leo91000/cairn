@@ -1268,11 +1268,18 @@ fn detach_environment_in(
         checkpoint.native_resume,
         Some(NativeResume::WaitingForStorage { .. })
     );
+    let leaving_native_continuation = expiration.cause == Cause::NodeChange
+        && placement.execution_backend.as_deref() == Some("firecracker")
+        && matches!(
+            checkpoint.native_resume,
+            Some(NativeResume::Preparing { .. })
+        );
     let resume = expiration.continue_turn
         && chat_ready
         && !replay_refused
         && !native_replay_refused
         && !native_storage_wait
+        && !leaving_native_continuation
         && run["chatExecution"].is_object();
     let legacy_environment = environment["trigger"]
         .as_str()
@@ -1381,14 +1388,19 @@ fn detach_environment_in(
         changes.status = Some(RunStatus::Cancelled);
         changes.finished_at = Some(Some(now()));
         changes.retry = Some(None);
-        changes.summary = Some(format!(
-            "Stopped: working environment removed {}.",
-            expiration.cause.reason()
-        ));
+        changes.summary = Some(if leaving_native_continuation {
+            "The pending native continuation stopped when this conversation moved to Firecracker."
+                .to_owned()
+        } else {
+            format!(
+                "Stopped: working environment removed {}.",
+                expiration.cause.reason()
+            )
+        });
     }
     changes.boundary = Some(boundary);
     let settled = db.change_run(run_id, changes)?;
-    if (native_replay_refused || native_storage_wait)
+    if (native_replay_refused || native_storage_wait || leaving_native_continuation)
         && !checkpoint.completed()
         && run["status"] != RunStatus::Succeeded
     {
@@ -2269,17 +2281,20 @@ mod tests {
         store
             .transaction(|db| {
                 let deadline = now() + 60_000;
-                for (native_state, status, expected) in [
+                for (native_state, backend, status, expected) in [
                     (
                         "preparing",
+                        "native",
                         "queued",
                         Some(NativeResume::Preparing { deadline }),
                     ),
-                    ("waiting_for_storage", "cancelled", None),
+                    ("preparing", "firecracker", "cancelled", None),
+                    ("waiting_for_storage", "native", "cancelled", None),
                 ] {
                     let (run, chat, turn) = (id(), id(), id());
                     db.add_run_fixture(&json!({
                     "id": run, "taskId": chat, "trigger": "chat", "status": "running",
+                    "executionBackend": backend,
                     "sessionId": "saved-session", "startedAt": 1,
                     "chatExecution": { "messageId": turn, "text": "Wake", "attachments": [] },
                 }), None)?;
