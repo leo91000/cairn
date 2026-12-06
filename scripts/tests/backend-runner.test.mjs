@@ -28,7 +28,7 @@ const fixtures = process.env.CAIRN_TEST_WORKER_FIXTURES && JSON.parse(process.en
 const codeWorkers = process.env.CAIRN_TEST_CODE_WORKERS && JSON.parse(process.env.CAIRN_TEST_CODE_WORKERS);
 const fixture = fixtures && fixtures[0].binary;
 if (args[0] !== 'build' && fixture) for (const source of JSON.parse(fs.readFileSync(process.env.CAIRN_FIXTURE_SOURCE_LIST))) fs.writeFileSync(source, 'ordinary');
-fs.appendFileSync(process.env.CAIRN_FIXTURE_CALLS, JSON.stringify({ args, worker: process.env.CAIRN_TEST_CODE_WORKER, codeWorkers: codeWorkers && codeWorkers.length > 1 ? codeWorkers : undefined, reused: process.env.CAIRN_TEST_REUSED_BUILD, auth: process.env.CAIRN_AUTH_SOCKET, threads: (args.includes('--doc') || process.env.CAIRN_FIXTURE_CAPTURE_THREADS) ? process.env.RUST_TEST_THREADS : undefined, fixture, fixtures, fixtureContents: fixture && fs.readFileSync(fixture, 'utf8'), allFixtureContents: fixtures && fixtures.map(item => fs.readFileSync(item.binary, 'utf8')) }) + '\\n');
+fs.appendFileSync(process.env.CAIRN_FIXTURE_CALLS, JSON.stringify({ args, worker: process.env.CAIRN_TEST_CODE_WORKER, codeWorkers: codeWorkers && codeWorkers.length > 1 ? codeWorkers : undefined, reused: process.env.CAIRN_TEST_REUSED_BUILD, auth: process.env.CAIRN_AUTH_SOCKET, attempt: process.env.CAIRN_NATIVE_ATTEMPT_ID, threads: (args.includes('--doc') || process.env.CAIRN_FIXTURE_CAPTURE_THREADS) ? process.env.RUST_TEST_THREADS : undefined, fixture, fixtures, fixtureContents: fixture && fs.readFileSync(fixture, 'utf8'), allFixtureContents: fixtures && fixtures.map(item => fs.readFileSync(item.binary, 'utf8')) }) + '\\n');
 if (args[0] === 'build' && args.includes('worker_fixture')) {
   if (Number(process.env.CAIRN_FIXTURE_BUILD_STATUS)) process.exit(Number(process.env.CAIRN_FIXTURE_BUILD_STATUS));
   const targets = args.flatMap((arg, index) => arg === '--target' ? [args[index + 1]] : arg.startsWith('--target=') ? [arg.slice(9)] : []);
@@ -60,6 +60,7 @@ else process.exit(Number(process.env.CAIRN_FIXTURE_STATUS));
         CAIRN_FIXTURE_BUILD_STATUS: `${buildStatus}`,
         CAIRN_FIXTURE_WRONG: wrongFixture ? '1' : '',
         CAIRN_AUTH_SOCKET: '/must-not-reach-tests',
+        CAIRN_NATIVE_ATTEMPT_ID: 'attempt-must-not-reach-tests',
         RUST_TEST_THREADS: threads,
         CAIRN_FIXTURE_CAPTURE_THREADS: threads ? '1' : '',
       },
@@ -87,12 +88,14 @@ describe('backend test launcher', () => {
     expect(calls[1]).toEqual({ args: ['test', '--locked', '--workspace', '--doc'], worker: '/fixture/cairn', threads: '4' })
   })
 
-  it('isolates credentials and builds the code worker with the nextest profile', () => {
+  it('isolates credentials and the native attempt identity and builds the code worker with the nextest profile', () => {
     const { calls, status } = invoke(['--nextest', '--test-threads', '4', '--no-fail-fast'])
     expect(status).toBe(0)
     expect(calls[0]).toEqual({ args: ['build', '--locked', '-p', 'cairn-installation', '--example', 'worker_fixture', '--features', 'worker-fixture-hooks', '--message-format=json'] })
     expect(calls[1]).toMatchObject({ args: ['build', '--locked', '-p', 'cairn-installation', '--bin', 'cairn', '--message-format=json'], fixtureContents: 'instrumented cairn-worker-fixture-hooks-v1' })
     expect(calls[2]).toMatchObject({ args: ['nextest', 'run', '--locked', '--workspace', '--test-threads', '4', '--no-fail-fast'], worker: '/fixture/cairn', fixtureContents: 'instrumented cairn-worker-fixture-hooks-v1' })
+
+    expect(calls.map(call => [call.auth, call.attempt])).toEqual(calls.map(() => [undefined, undefined]))
   })
 
   it('refuses a copied fixture that lacks the test hooks', () => {
