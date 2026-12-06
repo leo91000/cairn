@@ -1171,3 +1171,192 @@ it('retires the first ancestor across more than 16 successive quota-backed forks
   restoreAccountDrafts(undefined, firstWorkingId, scope)
   expect(readWorkspaceDraft(chat)).toEqual({ text: null, plan: null })
 })
+
+it('preserves a double-quota recovery snapshot when editing one recovered draft to a shorter value', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  const local = storage()
+  vi.stubGlobal('localStorage', local)
+
+  const draftA = workspaceDraftKey(scope, 'chat-a', '', '')
+  const draftB = workspaceDraftKey(scope, 'chat-b', '', '')
+  saveWorkspaceDraft(draftA, 'Long recovered draft A '.repeat(20), 'false', { scope })
+  saveWorkspaceDraft(draftB, 'Recovered draft B', 'true', { scope })
+  const snapshotId = stashAccountDrafts(scope.accountId, scope.installationId)!
+  const snapshotKey = backupKey(snapshotId)
+  const snapshotValue = local.getItem(snapshotKey)!
+  expect(snapshotValue).toBeTruthy()
+
+  // Simulate returning with sessionStorage full and localStorage sized to hold only the existing snapshot.
+  clearPendingWorkspaceDrafts()
+  const boundedEntries = new Map<string, string>([[snapshotKey, snapshotValue]])
+  const limit = snapshotValue.length + 32
+  const totalBytes = () => [...boundedEntries.values()].reduce((sum, value) => sum + value.length, 0)
+  vi.stubGlobal('localStorage', {
+    get length() { return boundedEntries.size },
+    getItem: (key: string) => boundedEntries.get(key) ?? null,
+    key: (index: number) => [...boundedEntries.keys()][index] ?? null,
+    removeItem: (key: string) => boundedEntries.delete(key),
+    setItem(key: string, value: string) {
+      const next = totalBytes() - (boundedEntries.get(key)?.length ?? 0) + value.length
+      if (next > limit)
+        throw new DOMException('Storage full', 'QuotaExceededError')
+      boundedEntries.set(key, value)
+    },
+  })
+
+  expect(restoreAccountDrafts(snapshotId, undefined, scope)).toBe(false)
+  expect(readWorkspaceDraft(draftA).text).toContain('Long recovered draft A')
+  expect(readWorkspaceDraft(draftB)).toEqual({ text: 'Recovered draft B', plan: 'true' })
+
+  // Editing A to a shorter value must not evict the recovery snapshot holding B.
+  saveWorkspaceDraft(draftA, 'Short A', 'false', { scope })
+  expect(boundedEntries.get(snapshotKey)).toBe(snapshotValue)
+
+  // Reloading still recovers B from the preserved Account snapshot.
+  clearPendingWorkspaceDrafts()
+  expect(restoreAccountDrafts(snapshotId, undefined, scope)).toBe(false)
+  expect(readWorkspaceDraft(draftB)).toEqual({ text: 'Recovered draft B', plan: 'true' })
+})
+
+it('retires matching sent revisions in a sibling tab’s existing Account snapshot while preserving independent edits', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  vi.stubGlobal('localStorage', storage())
+
+  const draftA = workspaceDraftKey(scope, 'chat-a', '', '')
+  const draftB = workspaceDraftKey(scope, 'chat-b', '', '')
+  saveWorkspaceDraft(draftA, 'Draft A', 'false', { scope })
+  saveWorkspaceDraft(draftB, 'Draft B', 'false', { scope })
+  const originalWorkingId = activeWorkingDraftId()!
+
+  // Duplicate tab edits only B and opens Account, stashing an Account snapshot containing unchanged A.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  saveWorkspaceDraft(draftB, 'Draft B edited in sibling', 'false', { scope })
+  const siblingWorkingId = activeWorkingDraftId()!
+  const siblingSnapshotId = stashAccountDrafts(scope.accountId, scope.installationId, { linkToWorkspace: true })!
+
+  // A third tab independently edits A and opens Account too.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  saveWorkspaceDraft(draftA, 'Independent edit of A', 'false', { scope })
+  const independentWorkingId = activeWorkingDraftId()!
+  const independentSnapshotId = stashAccountDrafts(scope.accountId, scope.installationId, { linkToWorkspace: true })!
+
+  // Original tab sends A.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  const accept = prepareWorkspaceDraftSend(scope, draftA, { text: 'Draft A', plan: false })
+  accept()
+
+  // Returning from Account in the sibling tab must not restore sent A, while keeping B.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(siblingSnapshotId, siblingWorkingId, scope)
+  expect(readWorkspaceDraft(draftA)).toEqual({ text: null, plan: null })
+  expect(readWorkspaceDraft(draftB)).toEqual({ text: 'Draft B edited in sibling', plan: 'false' })
+
+  // Returning from Account in the third tab still restores its independent edit of A.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(independentSnapshotId, independentWorkingId, scope)
+  expect(readWorkspaceDraft(draftA)).toEqual({ text: 'Independent edit of A', plan: 'false' })
+})
+
+it('keeps lineage for a revision still held by another sibling fork even after the original batch changes', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  const local = storage()
+  vi.stubGlobal('localStorage', local)
+
+  const draftA = workspaceDraftKey(scope, 'chat-a', '', '')
+  const draftB = workspaceDraftKey(scope, 'chat-b', '', '')
+  const draftC = workspaceDraftKey(scope, 'chat-c', '', '')
+  saveWorkspaceDraft(draftA, 'Original A', 'false', { scope })
+  saveWorkspaceDraft(draftB, 'Original B', 'false', { scope })
+  const originalWorkingId = activeWorkingDraftId()!
+
+  // Sibling 1 copies A unchanged by editing only B.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  saveWorkspaceDraft(draftB, 'Sibling 1 B', 'false', { scope })
+  const unchangedSiblingId = activeWorkingDraftId()!
+
+  // Sibling 2 edits A (inheriting original A's revision).
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  saveWorkspaceDraft(draftA, 'Sibling 2 edited A', 'false', { scope })
+  const editedSiblingId = activeWorkingDraftId()!
+
+  // Simulate the live original tab independently editing A in place inside its owned original batch.
+  const originalKey = `cairn-working-drafts:account:member:-:installation:${originalWorkingId}`
+  const originalBatch = JSON.parse(local.getItem(originalKey)!) as {
+    expiresAt: number
+    entries: [string, {
+      text: string
+      plan: string
+      updatedAt: number
+      rev: string
+    }][]
+  }
+  const originalA = originalBatch.entries.find(([key]) => key === draftA)![1]
+  originalA.text = 'Original tab independent A'
+  originalA.rev = crypto.randomUUID()
+  local.setItem(originalKey, JSON.stringify(originalBatch))
+
+  // Fork Sibling 2 and save another draft C; pruning must still keep original A's revision because Sibling 1 holds it.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, editedSiblingId, scope)
+  saveWorkspaceDraft(draftC, 'Draft C', 'false', { scope })
+
+  // Sending A from the newest fork retires Sibling 1's unchanged copy without touching Original tab's independent edit.
+  const accept = prepareWorkspaceDraftSend(scope, draftA, { text: 'Sibling 2 edited A', plan: false })
+  accept()
+
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, unchangedSiblingId, scope)
+  expect(readWorkspaceDraft(draftA)).toEqual({ text: null, plan: null })
+  expect(readWorkspaceDraft(draftB)).toEqual({ text: 'Sibling 1 B', plan: 'false' })
+
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  expect(readWorkspaceDraft(draftA)).toEqual({ text: 'Original tab independent A', plan: 'false' })
+})
+
+it('omits inherited lineage from a rewritten working batch once every ancestor link is dead', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  const local = storage()
+  vi.stubGlobal('localStorage', local)
+
+  const draftA = workspaceDraftKey(scope, 'chat-a', '', '')
+  const draftB = workspaceDraftKey(scope, 'chat-b', '', '')
+  saveWorkspaceDraft(draftA, 'Original A', 'false', { scope })
+  const originalWorkingId = activeWorkingDraftId()!
+
+  // Fork into a second tab and edit A so the fork records an inherited link to the original revision.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  saveWorkspaceDraft(draftA, 'Forked A', 'false', { scope })
+  const forkedWorkingId = activeWorkingDraftId()!
+  const forkedKey = `cairn-working-drafts:account:member:-:installation:${forkedWorkingId}`
+  expect(local.getItem(forkedKey)).toContain('"inherited"')
+
+  // Simulate the original tab replacing A in place so no batch holds the ancestor revision anymore.
+  const originalKey = `cairn-working-drafts:account:member:-:installation:${originalWorkingId}`
+  const originalBatch = JSON.parse(local.getItem(originalKey)!) as {
+    expiresAt: number
+    entries: [string, {
+      text: string
+      plan: string
+      updatedAt: number
+      rev: string
+    }][]
+  }
+  originalBatch.entries[0]![1].text = 'Replaced original A'
+  originalBatch.entries[0]![1].rev = crypto.randomUUID()
+  local.setItem(originalKey, JSON.stringify(originalBatch))
+
+  // Rewriting the owned forked batch in place by saving another draft must strip the now-empty inherited field completely.
+  saveWorkspaceDraft(draftB, 'Draft B', 'false', { scope })
+  expect(activeWorkingDraftId()).toBe(forkedWorkingId)
+  const rewritten = JSON.parse(local.getItem(forkedKey)!) as { entries: [string, { inherited?: unknown }][] }
+  const rewrittenA = rewritten.entries.find(([key]) => key === draftA)?.[1]
+  expect(rewrittenA).toBeDefined()
+  expect(rewrittenA).not.toHaveProperty('inherited')
+})

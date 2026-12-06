@@ -53,6 +53,7 @@ type DraftCleanup = { deleted: DeletedConversation } | { accountId: string }
 
 const cleanupListeners = new Set<(matches: (key: string) => boolean) => void>()
 const pendingDrafts = new Map<string, WorkspaceDraft>()
+const recoveryBackups = new Map<string, Set<string>>()
 const draftPrefix = 'cairn-chat-draft:'
 const metaPrefix = 'cairn-chat-draft-meta:'
 const snapshotPrefix = 'cairn-account-drafts:'
@@ -168,12 +169,14 @@ function readSessionDraft(key: string): WorkspaceDraft {
       ? JSON.parse(raw) as Partial<WorkspaceDraft>
       : { updatedAt: timestamp === undefined ? undefined : Number(timestamp), sent: status === 'sent' }
     const inherited = parseInheritedWorkingDrafts(parsed.inherited)
+    const rev = validAccountDraftReturn(parsed.rev) ? parsed.rev : undefined
     return {
       text: sessionStorage.getItem(key),
       plan: sessionStorage.getItem(`${key}:plan`),
       updatedAt: parsed.updatedAt,
       sent: parsed.sent,
       snapshots: parsed.snapshots,
+      ...(rev ? { rev } : {}),
       ...(inherited?.length ? { inherited } : {}),
     }
   }
@@ -194,13 +197,15 @@ function writeSessionDraft(key: string, {
   plan,
   updatedAt,
   sent,
+  rev,
   snapshots,
   inherited,
 }: WorkspaceDraft) {
-  const metadata = snapshots?.length || inherited?.length
+  const metadata = snapshots?.length || inherited?.length || rev
     ? JSON.stringify({
         updatedAt,
         sent,
+        ...(rev ? { rev } : {}),
         ...(snapshots?.length ? { snapshots } : {}),
         ...(inherited?.length ? { inherited } : {}),
       })
@@ -242,7 +247,18 @@ function writeSessionDraft(key: string, {
 
 function forgetSessionDraft(key: string) {
   pendingDrafts.delete(key)
+  recoveryBackups.delete(key)
   removeSessionDraftFields(key)
+}
+
+function activeRecoveryBackupKeys() {
+  const keys = new Set<string>()
+  for (const backups of recoveryBackups.values()) {
+    for (const key of backups)
+      keys.add(key)
+  }
+
+  return [...keys]
 }
 
 export function validAccountDraftReturn(value: unknown): value is string {
@@ -289,48 +305,79 @@ function mergeInheritedWorkingDrafts(...groups: (InheritedWorkingDraft[] | undef
   return entries.length ? entries : undefined
 }
 
+function collectLiveBatchRevisions(scope: DraftScope, excludeWorkingBatchId?: string) {
+  const live = new Map<string, string>()
+  const scopeWorkingPrefix = batchKey(workingPrefix, scope, '')
+  const scopeSnapshotPrefix = batchKey(snapshotPrefix, scope, '')
+  let keys: string[]
+  try {
+    keys = storageKeys(localStorage)
+  }
+  catch {
+    return null
+  }
+
+  for (const storageKey of keys) {
+    const isWorking = storageKey.startsWith(scopeWorkingPrefix)
+    const isSnapshot = !isWorking && storageKey.startsWith(scopeSnapshotPrefix)
+    if (!isWorking && !isSnapshot)
+      continue
+
+    const batchId = storageKey.slice((isWorking ? scopeWorkingPrefix : scopeSnapshotPrefix).length)
+    if (!validAccountDraftReturn(batchId))
+      continue
+    if (isWorking && batchId === excludeWorkingBatchId)
+      continue
+
+    let raw: string | null
+    try {
+      raw = localStorage.getItem(storageKey)
+    }
+    catch {
+      return null
+    }
+
+    if (raw === null)
+      continue
+    try {
+      const parsed = JSON.parse(raw)
+      if (typeof parsed?.expiresAt !== 'number' || parsed.expiresAt <= Date.now() || !Array.isArray(parsed.entries))
+        continue
+      for (const entry of parsed.entries) {
+        if (!Array.isArray(entry) || typeof entry[0] !== 'string' || !entry[1])
+          continue
+        const rev = (entry[1] as Partial<WorkspaceDraft>).rev
+        if (!validAccountDraftReturn(rev))
+          continue
+        const revisionKey = `${entry[0]}:${rev}`
+        if (isWorking || !live.has(revisionKey))
+          live.set(revisionKey, isWorking ? batchId : '')
+      }
+    }
+    catch {}
+  }
+
+  return live
+}
+
 function liveInheritedWorkingDrafts(
-  scope: DraftScope,
   inherited: InheritedWorkingDraft[] | undefined,
-  batchCache: Map<string, Map<string, WorkspaceDraft> | null>,
+  liveRevisions: Map<string, string> | null,
 ) {
   if (!inherited?.length)
     return undefined
+  if (liveRevisions === null)
+    return inherited
 
   const live: InheritedWorkingDraft[] = []
+  const seen = new Set<string>()
   for (const link of inherited) {
-    let entries = batchCache.get(link.batchId)
-    if (entries === undefined) {
-      let raw: string | null
-      try {
-        raw = localStorage.getItem(batchKey(workingPrefix, scope, link.batchId))
-      }
-      catch {
-        entries = null
-        raw = null
-      }
-
-      if (entries !== null) {
-        entries = new Map<string, WorkspaceDraft>()
-        if (raw !== null) {
-          try {
-            const parsed = JSON.parse(raw)
-            if (typeof parsed?.expiresAt === 'number' && parsed.expiresAt > Date.now() && Array.isArray(parsed.entries)) {
-              for (const entry of parsed.entries) {
-                if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[1])
-                  entries.set(entry[0], entry[1])
-              }
-            }
-          }
-          catch {}
-        }
-      }
-
-      batchCache.set(link.batchId, entries)
-    }
-
-    if (entries === null || entries.get(link.key)?.rev === link.rev)
-      live.push(link)
+    const revisionKey = `${link.key}:${link.rev}`
+    const holderBatchId = liveRevisions.get(revisionKey)
+    if (holderBatchId === undefined || seen.has(revisionKey))
+      continue
+    seen.add(revisionKey)
+    live.push(holderBatchId ? { ...link, batchId: holderBatchId } : link)
   }
 
   return live.length ? live : undefined
@@ -464,18 +511,18 @@ function writeWorkingDrafts(scope: DraftScope, entries: Map<string, WorkspaceDra
   // keeps each draft's exact inherited revisions so Send never erases an
   // independent edit made in the original tab after duplication.
   const normalized = new Map<string, WorkspaceDraft>()
-  const inheritedBatchCache = new Map<string, Map<string, WorkspaceDraft> | null>()
+  let liveRevisions: Map<string, string> | null | undefined
   for (const [entryKey, entry] of entries) {
-    const inherited = liveInheritedWorkingDrafts(
-      scope,
-      mergeInheritedWorkingDrafts(
-        entry.inherited,
-        !current?.owned ? current?.inherited?.get(entryKey) : undefined,
-      ),
-      inheritedBatchCache,
+    const candidateInherited = mergeInheritedWorkingDrafts(
+      entry.inherited,
+      !current?.owned ? current?.inherited?.get(entryKey) : undefined,
     )
+    if (candidateInherited?.length && liveRevisions === undefined)
+      liveRevisions = collectLiveBatchRevisions(scope, current?.owned ? current.id : undefined)
+    const inherited = liveInheritedWorkingDrafts(candidateInherited, liveRevisions ?? null)
+    const { inherited: _previousInherited, ...rest } = entry
     normalized.set(entryKey, {
-      ...entry,
+      ...rest,
       rev: entry.rev || crypto.randomUUID(),
       ...(inherited?.length ? { inherited } : {}),
     })
@@ -584,7 +631,7 @@ export function reconcileConversationDraft(slugKey: string, key: string, scope: 
 
   if (entries.delete(slugKey)) {
     try {
-      writeWorkingDrafts(scope, entries)
+      writeWorkingDrafts(scope, entries, activeRecoveryBackupKeys())
     }
     catch {}
   }
@@ -815,11 +862,15 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
 
     if (retiredRevisions.size) {
       try {
-        const scopeWorkingPrefix = batchKey(workingPrefix, scope, '')
+        const scopePrefixes = [
+          batchKey(workingPrefix, scope, ''),
+          batchKey(snapshotPrefix, scope, ''),
+        ]
         for (const storageKey of storageKeys(localStorage)) {
-          if (!storageKey.startsWith(scopeWorkingPrefix))
+          const matchingPrefix = scopePrefixes.find(prefix => storageKey.startsWith(prefix))
+          if (!matchingPrefix)
             continue
-          const batchId = storageKey.slice(scopeWorkingPrefix.length)
+          const batchId = storageKey.slice(matchingPrefix.length)
           if (!validAccountDraftReturn(batchId))
             continue
 
@@ -828,7 +879,8 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
               continue
             try {
               // Also retire exact-revision unchanged copies carried into sibling
-              // forks before or during Send, without touching independent edits.
+              // working batches or Account snapshots before or during Send,
+              // without touching independent edits.
               updateDraftBatch(storageKey, (candidate, entry) =>
                 candidate === key && !!entry?.rev && revs.has(entry.rev), keepPlan
                 ? entry => ({
@@ -872,6 +924,7 @@ function storeDraft(
   try {
     writeSessionDraft(key, nextDraft)
     pendingDrafts.delete(key)
+    recoveryBackups.delete(key)
     saved = true
   }
   catch (error) {
@@ -888,15 +941,34 @@ function storeDraft(
       entries.delete(previousKey)
 
     try {
-      writeWorkingDrafts(scope, entries)
+      writeWorkingDrafts(scope, entries, activeRecoveryBackupKeys())
       pendingDrafts.delete(key)
+      recoveryBackups.delete(key)
       saved = true
     }
     catch {}
   }
 
-  if (quotaExceeded && (saved || nextDraft.sent || !hasDraftContent(nextDraft)))
+  if (quotaExceeded && (saved || nextDraft.sent || !hasDraftContent(nextDraft))) {
     removeSessionDraftFields(key)
+    recoveryBackups.delete(key)
+  }
+
+  if (previousKey) {
+    if (saved || (quotaExceeded && (nextDraft.sent || !hasDraftContent(nextDraft)))) {
+      recoveryBackups.delete(previousKey)
+    }
+    else {
+      const movedBackups = recoveryBackups.get(previousKey)
+      if (movedBackups) {
+        const merged = recoveryBackups.get(key) ?? new Set<string>()
+        for (const backupKey of movedBackups)
+          merged.add(backupKey)
+        recoveryBackups.set(key, merged)
+        recoveryBackups.delete(previousKey)
+      }
+    }
+  }
 
   if (previousKey && saved)
     forgetSessionDraft(previousKey)
@@ -926,6 +998,7 @@ export function importWorkspaceDrafts(scope: DraftScope, drafts: Map<string, Wor
 
 export function clearPendingWorkspaceDrafts() {
   pendingDrafts.clear()
+  recoveryBackups.clear()
   working = undefined
 }
 
@@ -974,7 +1047,7 @@ export function stashAccountDrafts(accountId: string, installationId: string, { 
     if (entries.size) {
       pruneDraftBatches()
       const id = crypto.randomUUID()
-      writeBatch(batchKey(snapshotPrefix, scope, id), entries)
+      writeBatch(batchKey(snapshotPrefix, scope, id), entries, undefined, activeRecoveryBackupKeys())
       if (linkToWorkspace)
         restoreAccountDrafts(id, activeWorkingDraftId(), scope)
 
@@ -1047,10 +1120,13 @@ export function restoreAccountDrafts(id: string | undefined, workingId: string |
         if (saved.updatedAt === undefined || (sessionDraft.updatedAt ?? 0) > saved.updatedAt
           || (sessionDraft.updatedAt === saved.updatedAt
             && (sessionDraft.snapshots?.length !== saved.snapshots?.length
-              || sessionDraft.inherited?.length !== saved.inherited?.length))) {
+              || sessionDraft.inherited?.length !== saved.inherited?.length
+              || sessionDraft.rev !== saved.rev))) {
           writeSessionDraft(key, sessionDraft)
           pendingDrafts.delete(key)
         }
+
+        recoveryBackups.delete(key)
       }
       catch {
         remaining.set(key, draft)
@@ -1060,14 +1136,14 @@ export function restoreAccountDrafts(id: string | undefined, workingId: string |
 
     // Reloading a history entry with the same linked drafts must not fork a
     // second working batch that could outlive Send in another history entry.
+    const preserveKeys = [
+      ...(validAccountDraftReturn(id) ? [batchKey(snapshotPrefix, scope, id)] : []),
+      ...(!owned && validAccountDraftReturn(workingId) ? [batchKey(workingPrefix, scope, workingId)] : []),
+    ]
     let persisted = true
     if (remaining.size !== savedWorking.size || [...remaining].some(([key, draft]) => draft !== savedWorking.get(key))) {
-      const preserveKeys = [
-        ...(validAccountDraftReturn(id) ? [batchKey(snapshotPrefix, scope, id)] : []),
-        ...(!owned && validAccountDraftReturn(workingId) ? [batchKey(workingPrefix, scope, workingId)] : []),
-      ]
       try {
-        writeWorkingDrafts(scope, remaining, preserveKeys)
+        writeWorkingDrafts(scope, remaining, [...new Set([...preserveKeys, ...activeRecoveryBackupKeys()])])
       }
       catch {
         persisted = false
@@ -1077,7 +1153,16 @@ export function restoreAccountDrafts(id: string | undefined, workingId: string |
     if (persisted) {
       for (const key of remaining.keys()) {
         pendingDrafts.delete(key)
+        recoveryBackups.delete(key)
         removeSessionDraftFields(key)
+      }
+    }
+    else if (preserveKeys.length) {
+      for (const key of remaining.keys()) {
+        const backups = recoveryBackups.get(key) ?? new Set<string>()
+        for (const backupKey of preserveKeys)
+          backups.add(backupKey)
+        recoveryBackups.set(key, backups)
       }
     }
 
