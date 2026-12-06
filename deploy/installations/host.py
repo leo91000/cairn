@@ -216,17 +216,6 @@ def claimed_identity(origin):
     return True
 
 
-def repair_legacy_storage_owner():
-    storage = ROOT / 'data/storage-s3.json'
-    if os.getuid() != 0 or not (storage.exists() or storage.is_symlink()):
-        return
-    if not stat.S_ISREG(storage.lstat().st_mode):
-        raise RuntimeError('The retained legacy storage configuration must be a regular file. Restore it before rerunning the installer; it is retained.')
-    # An interrupted older installer may have written root:0600 before chown.
-    # Its retained manager image still needs this existing file; never rewrite it.
-    os.chown(storage, 1000, 1000, follow_symlinks=False)
-
-
 def install(origin, code):
     origin = beacon_origin(origin)
     if code and not re.fullmatch('[a-f0-9]{64}', code):
@@ -242,11 +231,6 @@ def install(origin, code):
     config = json.loads(config_file.read_text()) if saved_config else {}
     if not isinstance(config, dict):
         raise RuntimeError('The saved installation configuration is invalid; restore its backup before rerunning the installer. It is retained.')
-    legacy_paths = [ROOT / name for name in ('data/storage-s3.json', 'garage.env', 'garage.toml', 'garage')]
-    legacy_present = any(path.exists() or path.is_symlink() for path in legacy_paths)
-    unknown_layout = saved_config and config.get('layout') != 'local-disks-v1'
-    if not compose_file.exists() and (unknown_layout or legacy_present):
-        raise RuntimeError('The legacy installation has no saved Compose file. Restore the previous Compose configuration from backup, or recover it with the matching legacy installer, before rerunning; existing identity and storage are retained.')
     claimed = claimed_identity(origin)
     if saved_config:
         if config['origin'] != origin:
@@ -254,7 +238,7 @@ def install(origin, code):
         image = config['image']
     else:
         image = release(origin)
-        atomic(config_file, json.dumps({'image': image, 'origin': origin, 'layout': 'local-disks-v1'}))
+        atomic(config_file, json.dumps({'image': image, 'origin': origin}))
     if not IMAGE.fullmatch(image):
         raise RuntimeError('Invalid saved installation image.')
 
@@ -265,26 +249,6 @@ def install(origin, code):
             os.chown(directory, 1000, 1000)
 
     deployment = compose(image, origin)
-    if compose_file.exists():
-        try:
-            previous = json.loads(compose_file.read_text())['services']
-            if not isinstance(previous, dict):
-                raise ValueError('Invalid services')
-            # The saved image may predate local disks. Keep its storage service
-            # recoverable until the operator removes it after ruling out rollback.
-            if 'garage' in previous:
-                garage = previous['garage']
-                if not isinstance(garage, dict):
-                    raise ValueError('Invalid legacy service')
-                deployment['services']['garage'] = garage
-                dependencies = previous.get('manager', {}).get('depends_on', {})
-                if isinstance(dependencies, dict) and 'garage' in dependencies:
-                    deployment['services']['manager']['depends_on']['garage'] = dependencies['garage']
-                elif isinstance(dependencies, list) and 'garage' in dependencies:
-                    deployment['services']['manager']['depends_on']['garage'] = {'condition': 'service_started'}
-                repair_legacy_storage_owner()
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            raise RuntimeError('The existing Compose configuration cannot be read safely. Restore or repair it before rerunning the installer; it is retained.') from None
     atomic(compose_file, json.dumps(deployment, indent=2))
     claim_file = ROOT / 'claim.env'
     identity = ROOT / 'data/installation-relay/identity.json'
