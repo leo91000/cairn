@@ -519,13 +519,16 @@ async fn an_external_mcp_connection_returns_through_the_beacon_installation_and_
     );
 
     let id = saved["id"].as_str().unwrap();
-    let consent: Value = mutate(&format!("/mcps/{id}/connect"), json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let consent: Value = mutate(
+        &format!("/mcps/{id}/connect"),
+        json!({ "revision": saved["revision"] }),
+    )
+    .send()
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -556,10 +559,26 @@ async fn an_external_mcp_connection_returns_through_the_beacon_installation_and_
         .unwrap();
     assert_eq!(replay.status(), StatusCode::NOT_FOUND);
 
-    let tested = mutate(&format!("/mcps/{id}/test"), json!({}))
+    let connections: cairn_contracts::ListMcpsOutput = relay
+        .get("/mcps")
         .send()
         .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
+    let connection = connections
+        .mcps
+        .iter()
+        .find(|connection| connection.server.id == id)
+        .unwrap();
+    let tested = mutate(
+        &format!("/mcps/{id}/test-at-revision"),
+        json!({ "id": id, "revision": connection.server.revision }),
+    )
+    .send()
+    .await
+    .unwrap();
     assert_eq!(tested.status(), StatusCode::OK);
     assert_eq!(tested.json::<Value>().await.unwrap()["state"], "connected");
     provider.kill().await.unwrap();
