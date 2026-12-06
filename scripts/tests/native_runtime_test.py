@@ -39,8 +39,9 @@ def controller_result(value):
         code = value
         finalization_failed = False
     elif isinstance(value, dict):
-        code = value.get('StatusCode')
-        finalization_failed = value.get('FinalizationFailed') is True and code == 70
+        native_cleanup = value.get('NativeCleanup')
+        code = 70 if native_cleanup is not None else value.get('StatusCode')
+        finalization_failed = native_cleanup is not None or (value.get('FinalizationFailed') is True and code == 70)
     else:
         raise ValueError('Invalid controller result.')
     if type(code) is not int or not 0 <= code <= 255:
@@ -352,11 +353,8 @@ def main():
         raise RuntimeError('Requires root on an explicitly designated disposable host.')
     binary = Path(sys.argv[1]).resolve(strict=True)
     qualifier = Path(sys.argv[2]).resolve(strict=True)
-    legacy_binary = Path(sys.argv[3]).resolve(strict=True)
     xfs_smoke = os.environ.get('CAIRN_NATIVE_XFS_SMOKE') == '1'
     connector_reference = os.environ.get('CAIRN_NATIVE_CONNECTOR_REFERENCE') == '1'
-    active_binary = legacy_binary
-    legacy_phase = True
     identifier = str(uuid.uuid4())
     user = 'cairn-smoke-' + identifier[:8]
     supervisor = 'cairn-native-smoke-' + identifier + '.service'
@@ -572,13 +570,13 @@ def main():
                 environment['RUNNER_URL'] = 'http://localhost/'
             # Keep the immutable reference fixture unchanged. The candidate uses
             # the real installed entry point, including its pre-Tokio IO setup.
-            candidate = active_binary == binary
+            candidate = not connector_reference and os.environ.get("CAIRN_NATIVE_REFERENCE_FIXTURE") != "1"
             entrypoint = ['node-daemon', str(node_identity)] if candidate else ['native-controller']
             if candidate:
                 fixture_master.heartbeat_seen.clear()
             command('systemd-run', '--quiet', '--collect', '--service-type=exec', '--unit=' + supervisor,
                 '--property=LimitNOFILE=1024:524288',
-                *['--setenv=' + key + '=' + value for key, value in environment.items()], str(active_binary), *entrypoint)
+                *['--setenv=' + key + '=' + value for key, value in environment.items()], str(binary), *entrypoint)
             try:
                 health = ready_controller_health(api)
                 if candidate:
@@ -766,8 +764,9 @@ def main():
                     model='fixture', reasoning='low', sandbox=sandbox, writableRoots=[str(workspace)],
                     args=['--fixture-workload', workload]),
                 imports=[dict(source=str(workspace), target=str(workspace)), dict(source=str(data / 'runs' / run / 'home'), target='/home/node')])
+            plan.update(environmentProtocol=1, turnId=str(uuid.uuid4()))
             if environment:
-                plan.update(environmentProtocol=1, turnId=str(uuid.uuid4()), expires=int(time.time()*1000)+300000)
+                plan['expires'] = int(time.time()*1000)+300000
             if run in base_archives and connector_sample is None:
                 plan.update(nativeProjectArchives=base_archives[run], nativeProjectBase=base_keys[run])
                 os.link(state / 'native-bases' / base_keys[run] / 'pin', data / 'runs' / run / ('native-base-' + attempt + '.pin'))
@@ -810,6 +809,20 @@ def main():
                 prepared_at = time.perf_counter()
                 relay('/runs/' + attempt)
             progress('run-admission-returned')
+            if not long and not environment:
+                turn_path = '/runs/' + attempt + '/turn/' + plan['turnId']
+
+                def completed_turn():
+                    if (state / (attempt + '.exit')).exists():
+                        return {'terminated': True}
+                    receipt = api(turn_path, method='GET', timeout=25)
+                    return receipt if receipt.get('turnId') == plan['turnId'] else None
+
+                receipt = eventually(completed_turn, timeout=600 if docker_script else 60)
+                if 'terminated' not in receipt:
+                    assert receipt['code'] == 0, 'Synthetic provider turn failed.'
+                    api('/runs/' + attempt + '/environment', dict(operation='close', requestId='close'))
+
             def execution_ready():
                 if (state / (attempt + '.exit')).exists():
                     return True
@@ -858,8 +871,7 @@ def main():
                 loadAverage=os.getloadavg(), readinessIncludesDockerWorkload=bool(docker_script)))
             started_runs.add(run)
             if long:
-                if active_binary == binary:
-                    assert not list((state / 'ublk-devices').glob('*.json')), 'Fresh directories created a ublk device.'
+                if not connector_reference:
                     namespace = command('systemctl', 'show', 'cairn-native-' + attempt + '.service', '--property=ControlGroup', '--value').stdout.strip()
                     io = (Path('/sys/fs/cgroup') / namespace.lstrip('/') / 'io.max').read_text()
                     device = (state / 'native-data').stat().st_dev
@@ -879,8 +891,6 @@ def main():
             return attempt
 
         def qualify_environment(*, administrator=False):
-            if api('/health', method='GET').get('environmentProtocol') != 1:
-                return
             run = create()
             administrator_workload = """
 if test -e administrator-first-turn; then
@@ -1069,9 +1079,6 @@ fi
                 raise AssertionError('Native active marker survived wait: ' + exit_file.read_text())
             active = command('systemctl', 'show', 'cairn-native-' + attempt + '.service', '--property=ActiveState', '--value').stdout.strip()
             assert active not in ('active', 'activating'), 'Descendant escaped cgroup fencing.'
-            if legacy_phase:
-                assert not (state / 'native' / run / 'data/workspaces/seed').exists(), 'Legacy conversation is still mounted.'
-                return None
             assert (state / 'native-data' / run / 'data/workspaces').is_dir(), 'Run stop erased retained work.'
             if not expect_flush_failure:
                 assert not (state / 'native-data' / run / 'tmp').exists(), 'Run stop retained managed temporary files.'
@@ -1081,8 +1088,6 @@ fi
         try:
             run = create()
             if xfs_smoke or connector_reference:
-                active_binary = binary
-                legacy_phase = False
                 start_controller()
                 observed = api('/health', method='GET')
                 assert observed['backend'] == 'native'
@@ -1207,37 +1212,12 @@ fi
                 return
             other = create()
             start_controller()
-            progress('legacy-controller-ready')
-            legacy_attempt = start(run, long=False)
-            fenced(run, legacy_attempt)
-            legacy_path = state / 'disks' / run / 'lazy'
-            legacy_required = legacy_path.is_dir()
-            if not legacy_required:
-                assert api('/disks/' + run + '/storage-status')['storage'] == 'local-directory-v1', 'Unknown reference storage format.'
-            command('systemctl', 'stop', supervisor)
-            legacy_temporary = state / 'native' / run / 'tmp'
-            if legacy_required:
-                legacy_temporary.mkdir(parents=True, exist_ok=True)
-                (legacy_temporary / 'obsolete-before-upgrade').write_bytes(b'old managed temporary data')
-                legacy_path.rename(legacy_path.parent / 'resize-source')
-                (legacy_path.parent / 'bootstrap.pending').write_bytes(b'resizing')
-                (legacy_path.parent / 'data.ext4').write_bytes(b'partly resized temporary image')
-            active_binary = binary
-            legacy_phase = False
-            start_controller()
             progress('candidate-controller-ready')
             qualify_environment()
             first = start(run, lease=45000, measure='nativeRetained')
             fenced(run, first)
-            assert not legacy_path.exists(), 'Verified migration retained its old journal.'
-            assert not (legacy_path.parent / 'resize-source').exists(), 'Resize recovery retained its old source.'
-            assert not legacy_temporary.exists(), 'Migration retained obsolete managed temporary files.'
-            metrics['legacyMigration'] = dict(legacyConversionExercised=legacy_required, referenceBinarySha256=hashlib.sha256(legacy_binary.read_bytes()).hexdigest(),
-                candidateBinarySha256=hashlib.sha256(binary.read_bytes()).hexdigest(), retainedWorkspace=True,
-                retainedClaudeSession=True, legacyResourcesRemoved=True)
             # A terminal ext4 flush failure must retain a crash prefix and finish
-            # non-lazy unmount/device retirement after fencing, rather than loop
-            # forever before the unmount. Only this disposable filesystem changes.
+            # fencing and release attempt ownership. Only this disposable filesystem changes.
             readonly_run = create()
             readonly_attempt = start(readonly_run)
             readonly_mount = state / 'native-data'
@@ -1327,7 +1307,7 @@ fi
             workload_pid = command('systemctl', 'show', unit, '--property=MainPID', '--value').stdout.strip()
             allowance = state / 'disks' / run / 'directory-limit'
             before_capacity = int(allowance.read_text())
-            api('/disk-growth', dict(protocol=1, nativePoolActiveAllowancesOnly=True, grants=[]))
+            api('/disk-growth', dict(protocol=1, grants=[]))
             used = api('/disks/' + run + '/storage-status')['localBytes']
             pressure_file = state / 'native-data' / run / 'tmp/growth-pressure'
             with pressure_file.open('wb') as stream:
@@ -1471,7 +1451,6 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             fenced(other, later, timeout=15)
             metrics['concurrentCloseMs'] = (time.monotonic() - closing) * 1000
             api('/node-budget', dict(limits=dict(diskMiB=4096, cpu=2, memoryMiB=1024), slots=1))
-            assert not list((state / 'ublk-devices').glob('*.json')), 'Owned ublk registrations survived stopped workloads.'
             try:
                 api('/runs/' + final)
             except urllib.error.HTTPError as error:
@@ -1693,11 +1672,10 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 assert api('/native-mode', target)['status'] == 'applied'
                 current_mode.update(target)
                 fenced(docker_run, fresh)
-                if api('/health', method='GET').get('environmentProtocol') == 1:
-                    progress('administrator-docker-provider-turns')
-                    qualify_administrator_docker_turns()
-                    progress('administrator-docker-job-turns')
-                    qualify_environment(administrator=True)
+                progress('administrator-docker-provider-turns')
+                qualify_administrator_docker_turns()
+                progress('administrator-docker-job-turns')
+                qualify_environment(administrator=True)
                 administrator_workload = Path(__file__).with_name('native_administrator_docker_workload.py').read_text()
                 administrator_script = "/usr/bin/python3 - " + str(owner_a['subuid'] + 999) + ' ' + str(owner_a['subgid'] + 999) + " <<'ADMINISTRATOR_DOCKER'\n" + administrator_workload + '\nADMINISTRATOR_DOCKER\n'
                 administrator_docker = start(docker_run, lease=300000, docker_script=administrator_script)
@@ -1746,9 +1724,6 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 # Direct directory ownership is qualified above by the two
                 # environment-owned rootful scopes. An arbitrary external
                 # engine bind is deliberately not evidence to kill that engine.
-                # Legacy raw mappings are qualified by the journal-format
-                # prerequisite: direct directories expose no private device.
-                metrics['legacyRawMappingNotApplicable'] = 'Direct native directories have no private block device.'
                 assert not Path('/proc', str(managed_pid)).exists(), 'Administrator Docker survived suspension.'
                 # Retire the earlier disk while the later-started daemon stays
                 # alive. A recursively private clone would retain its mount.
@@ -1873,8 +1848,8 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             evidence = Path(os.environ.get('NATIVE_STORAGE_EVIDENCE_DIR', str(root / 'evidence')))
             evidence.mkdir(parents=True, exist_ok=True)
             (evidence / 'native-storage.json').write_text(json.dumps(metrics, indent=2) + '\n')
-            print('PASS: real directory/project-quota ext4, unprivileged runner-entry, read-only runtime secrets/skills, '
-                  'verified legacy conversion, environment eviction refusal, unrelated conversation retained, same-node resume without remote reads, '
+            print('PASS: real directory/project-quota ext4, unprivileged environment entry, read-only runtime secrets/skills, '
+                  'environment eviction refusal, unrelated conversation retained, same-node resume without remote reads, '
                   'lease/descendant/guardian/controller fencing, crash recovery, concurrent disk retirement, final checkpoint, retry tombstone.')
         finally:
             # An impossible test reserve must not keep kernel writeback blocked

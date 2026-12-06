@@ -1095,7 +1095,8 @@ async fn native_disk_growth_is_idempotent_and_competes_atomically_with_admission
         f.service.store.run(text(&runs[0], "id")).await.unwrap()["resources"]["diskMiB"],
         40960
     );
-    let incoming = f.run();
+    let mut incoming = f.run();
+    incoming["resources"] = json!({"cpu": 2, "memoryMiB": 4096, "diskMiB": 24576});
     common::add_run(&f.service.store, &incoming).await;
     assert!(
         placement::reserve(&f.service, &incoming, &id())
@@ -1575,7 +1576,8 @@ async fn native_nodes_admit_six_attempts_only_after_the_configured_budget_is_app
             .unwrap();
         attempts.push(attempt);
     }
-    let overflow = f.run();
+    let mut overflow = f.run();
+    overflow["resources"] = json!({"cpu": 1, "memoryMiB": 512, "diskMiB": 2048});
     common::add_run(&f.service.store, &overflow).await;
     assert!(
         placement::reserve(&f.service, &overflow, &id())

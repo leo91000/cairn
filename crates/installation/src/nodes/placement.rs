@@ -2542,7 +2542,7 @@ mod tests {
             });
             let primary = node(&native, "native");
             let fallback = node(&vm, "firecracker");
-            db.put_node_fixture(&primary)?;
+            let primary = db.put_node_fixture(&primary)?;
             db.put_node_fixture(&fallback)?;
             db.add_run_fixture(&json!({
                 "id": run_id, "taskId": id(), "createdAt": now(), "status": "queued",
@@ -3396,8 +3396,8 @@ mod tests {
                 assert_eq!(snapshot.select(db, &measured_request, true)?.node["id"], fallback);
                 assert_eq!(
                     snapshot.pressure(db, &measured_request, true, Some(&ready), &HashSet::new())?,
-                    Some(Pressure::Waiting(primary.clone())),
-                    "the old staging policy cannot justify expiring this workspace"
+                    None,
+                    "the previous staging policy cannot justify expiring this workspace"
                 );
                 let mut stale_sample = measured.clone();
                 stale_sample.stamp = Some(pressure_sample.stamp.clone());

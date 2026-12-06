@@ -87,6 +87,11 @@ async fn concurrent_copy_reservations_never_spend_the_same_pool_capacity() {
 #[tokio::test]
 async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     let (_root, controller) = fixture().await;
+    let policy = storage::policy::Policy {
+        reserve_mi_b: 64,
+        reserve_percent: 1,
+        ..storage::policy::Policy::default()
+    };
     let active = crate::config::id();
     let run = crate::config::id();
     let reply = json!({
@@ -118,12 +123,7 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
         "imports": [{ "source": project, "target": project }],
     });
     let (copy, bytes) = controller
-        .reserve_copy(
-            320 * disk::MIB,
-            &controller.state,
-            &storage::policy::Policy::default(),
-            None,
-        )
+        .reserve_copy(320 * disk::MIB, &controller.state, &policy, None)
         .await
         .unwrap();
     assert_eq!(bytes, 320 * disk::MIB);
@@ -151,12 +151,7 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
 
     // The same-sized work copy is charged to the already active allowance.
     let (owned, bytes) = controller
-        .reserve_copy(
-            320 * disk::MIB,
-            &controller.state,
-            &storage::policy::Policy::default(),
-            Some(&active),
-        )
+        .reserve_copy(320 * disk::MIB, &controller.state, &policy, Some(&active))
         .await
         .unwrap();
     assert_eq!(bytes, 320 * disk::MIB);

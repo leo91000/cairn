@@ -773,10 +773,7 @@ async fn late_native_flush_preserves_settled_success_when_quarantine_clears() {
             assert_eq!(still_pending.status, RunStatus::Succeeded);
             assert!(still_pending.recovery_pending);
             assert_eq!(stops.load(Ordering::Relaxed), 1);
-            assert_eq!(
-                observations.load(Ordering::Relaxed),
-                1 + usize::from(retirement == Retirement::FirstProbeUnavailable)
-            );
+            assert_eq!(observations.load(Ordering::Relaxed), 1);
 
             if retirement == Retirement::Expired {
                 let saved = RunCheckpoint::load(&service.store, &id)

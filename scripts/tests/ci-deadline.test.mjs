@@ -371,7 +371,7 @@ it('keeps actual archive argv at HEAD normally and uses the exact candidate only
   writeFileSync(path.join(bin, 'git'), '#!/usr/bin/env node\nrequire(\'node:fs\').writeFileSync(process.env.CI_TEST_GIT_ARGS,JSON.stringify(process.argv.slice(2)))\n', { mode: 0o755 })
   writeFileSync(path.join(bin, 'tar'), '#!/bin/sh\ncat >/dev/null\n', { mode: 0o755 })
   const workflow = parse(readFileSync(new URL('../../.github/workflows/ci.yaml', import.meta.url), 'utf8'))
-  const step = workflow.jobs['native-runtime'].steps.find(value => value.name === 'Qualify local disks, ublk, systemd ownership and crash recovery')
+  const step = workflow.jobs['native-runtime'].steps.find(value => value.name === 'Qualify local disks, systemd ownership and crash recovery')
   const code = step.run.split('\n').find(line => line.startsWith('git archive '))
   for (const selected of ['', '358461be03f947ff168950d0a85999e5ad5f9274']) {
     const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', code], {

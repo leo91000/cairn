@@ -20,22 +20,8 @@ if (built.status !== 0)
   process.exit(built.status ?? 1)
 const privileged = process.argv.includes('--sudo')
 const selectedTests = [
-  { target: 'cairn_block_storage', name: 'ublk::namespace::tests::isolated_namespace_qualification' },
-  { target: 'cairn_block_storage', name: 'ublk::namespace::tests::recovery_template_drops_only_attested_private_copies' },
-  { target: 'cairn_installation', name: 'native::block::holders::tests::retained_namespace_without_procfs_still_reports_the_device' },
-  { target: 'cairn_installation', name: 'native::block::holders::tests::private_mount_outside_a_chroot_is_not_lost' },
-  { target: 'cairn_installation', name: 'native::block::holders::tests::covered_namespace_root_requires_independent_superblock_inventory' },
-  { target: 'cairn_installation', name: 'native::block::holders::tests::covered_network_namespace_does_not_block_filesystem_inventory' },
   { target: 'cairn_installation', name: 'native::systemd::directory_consumers::tests::persistent_mount_namespace_keeps_directory_ownership_without_tasks' },
 ]
-// A user namespace cannot create a block node on the host-backed temp directory.
-if (privileged) {
-  selectedTests.push(
-    { target: 'cairn_installation', name: 'native::block::holders::tests::raw_block_device_descriptor_is_a_holder' },
-    { target: 'cairn_installation', name: 'native::block::holders::tests::mapped_raw_block_node_is_a_holder_after_its_descriptor_closes' },
-    { target: 'cairn_block_storage', name: 'ublk::observation::tests::encoded_absence_is_not_replaced_by_a_legacy_opcode_error' },
-  )
-}
 
 const binaries = {}
 for (const target of new Set(selectedTests.map(test => test.target))) {

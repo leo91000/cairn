@@ -8,7 +8,6 @@ const { values } = parseArgs({
   options: {
     'repo': { type: 'string', default: process.cwd() },
     'native-runtime': { type: 'string' },
-    'legacy-runtime': { type: 'string' },
     'qualifier': { type: 'string' },
     'reference': { type: 'boolean', default: false },
   },
@@ -26,6 +25,7 @@ for (const key of Object.keys(process.env)) {
 }
 
 if (values.reference) {
+  process.env.CAIRN_NATIVE_REFERENCE_FIXTURE = '1'
   // The previous local-disk fixture still requires these canaries at startup.
   // No server or bucket is created, and the workload requires zero remote reads.
   process.env.CAIRN_NODE_TEST_S3_ENDPOINT = 'http://127.0.0.1:1'
@@ -38,10 +38,10 @@ if (values.reference) {
   process.env.AWS_SHARED_CREDENTIALS_FILE = '/dev/null'
 }
 
-if (!values.reference && !values['legacy-runtime'])
-  throw new Error('Candidate qualification requires --legacy-runtime for a real retained-environment migration.')
 const args = [path.join(repo, 'scripts/tests/native_runtime_test.py'), binary, qualifier]
-args.push(values.reference ? binary : path.resolve(values['legacy-runtime']))
+// Immutable reference fixtures use their own lifecycle inputs.
+if (values.reference)
+  args.push(binary)
 const result = spawnSync('python3', args, {
   cwd: repo,
   stdio: 'inherit',

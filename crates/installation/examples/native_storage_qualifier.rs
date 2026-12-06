@@ -259,7 +259,6 @@ async fn main() -> Result<()> {
                 created_at: now(),
                 capabilities: NodeCapabilities {
                     backend: NodeBackend::Native,
-                    ublk: true,
                     native_mode_protocol: 1,
                     os: "linux".into(),
                     arch: "x86_64".into(),

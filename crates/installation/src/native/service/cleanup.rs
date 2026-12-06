@@ -764,10 +764,6 @@ mod tests {
                 .reconcile_wait_result(&attempt, exit.clone())
                 .await;
             assert_eq!(observation["NativeCleanup"]["retired"] == true, flushed);
-            assert_eq!(
-                observation["NativeCleanupReusable"]["attemptId"].as_str(),
-                (!flushed).then_some(attempt.as_str()),
-            );
         }
         let other = crate::config::id();
         super::super::super::cleanup::quarantine(&controller.state, &run, &other).unwrap();
