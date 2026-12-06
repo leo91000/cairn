@@ -49,6 +49,7 @@ pub struct Worker {
     tick_lock: Mutex<()>,
     preparation: Arc<Mutex<()>>,
     run_preparation_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    job_receipt_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     wake: Notify,
     conversation_cleanup: Notify,
     retirement: Notify,
@@ -84,6 +85,27 @@ impl Worker {
     /// Coordinates admission/recovery filesystem writes with permanent run cleanup.
     pub(crate) async fn run_preparation_lock(&self, run_id: &str) -> Arc<Mutex<()>> {
         let mut locks = self.run_preparation_locks.lock().await;
+        Self::lock_for_run(&mut locks, run_id)
+    }
+
+    /// Register the acceptance time and place in line before waiting for a previous receipt.
+    pub(crate) async fn lock_job_receipts(&self, run_id: &str) -> (OwnedMutexGuard<()>, i64) {
+        let mut locks = self.job_receipt_locks.lock().await;
+        let lock = Self::lock_for_run(&mut locks, run_id);
+        let accepted_at = now();
+        let mut acquiring = std::pin::pin!(lock.lock_owned());
+        // Both readers and writers enroll under the same short registry
+        // lock. A busy SQLite writer cannot move their observed timestamps.
+        let registered = futures_util::poll!(&mut acquiring);
+        drop(locks);
+        let guard = match registered {
+            std::task::Poll::Ready(guard) => guard,
+            std::task::Poll::Pending => acquiring.await,
+        };
+        (guard, accepted_at)
+    }
+
+    fn lock_for_run(locks: &mut HashMap<String, Weak<Mutex<()>>>, run_id: &str) -> Arc<Mutex<()>> {
         locks.retain(|_, lock| lock.strong_count() > 0);
         let lock = locks
             .get(run_id)
@@ -95,7 +117,10 @@ impl Worker {
 
     pub async fn initialize(&self, s: &Service) -> Result<()> {
         self.initialized
-            .get_or_try_init(|| s.store.transaction(restore_after_restart))
+            .get_or_try_init(|| async {
+                jobs::harvest_held_jobs_after_restart(s).await?;
+                s.store.transaction(restore_after_restart).await
+            })
             .await?;
         Ok(())
     }
@@ -209,8 +234,8 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
     crate::environment_expiration::finish_legacy_cleaning(db)?;
     crate::nodes::moves::abandon_legacy_moves(db)?;
     crate::backend_migration::abandon_legacy_conversions(db)?;
-    // A controller may still own jobs after manager loss. Invalidate their
-    // outcome explicitly and enqueue existing fencing, never replay commands.
+    // A controller may still own jobs after manager loss. Fence its existing
+    // environment before settling native receipts that did not arrive on startup.
     let held = db.0.prepare("SELECT run_id,state FROM run_checkpoints WHERE json_type(state,'$.heldEnvironment')='object'")?
         .query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -220,12 +245,16 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
             let closing =
                 saved.closing_held_generation.take().as_deref() == Some(held.generation.as_str());
             saved.retired_environment_deadline = Some(held.expires_at);
-            jobs::unknown(
-                db,
-                &id,
-                &held.attempt,
-                "The manager restarted while background work was active; completion is unknown.",
-            )?;
+            let can_harvest_at_fence = saved.runner_id() == Some(held.attempt.as_str())
+                && db.run(&id)?.is_some_and(|run| saved.native_execution(&run));
+            if !can_harvest_at_fence {
+                jobs::unknown(
+                    db,
+                    &id,
+                    &held.attempt,
+                    "The manager restarted while background work was active; completion is unknown.",
+                )?;
+            }
             let current = db
                 .run_state(&id)?
                 .ok_or_else(|| Error::not_found("Run not found"))?;

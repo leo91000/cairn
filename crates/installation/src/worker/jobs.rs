@@ -5,14 +5,16 @@ use super::{
     held::{self, ObservationRequest, ObservationRetry},
 };
 use crate::{
-    background_jobs::{Outcome, protocol::Event},
+    background_jobs::{DiskRecovery, Outcome, protocol::Event},
     error::{Error, Result},
     service::Service,
     store::Db,
     validation::text,
 };
 use futures_util::{StreamExt, stream};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
+use tokio::time::{Duration, Instant, timeout_at};
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE background_jobs(
  request_id TEXT PRIMARY KEY NOT NULL,
@@ -71,32 +73,99 @@ pub(crate) fn access(db: &Db<'_>, run: &Value, job: &str) -> Result<()> {
     Ok(())
 }
 
+const RECOVERING: &str = "json_extract(outcome,'$.diskRecovery.state')='pending'";
+
+const UNSETTLED: &str = "(outcome IS NULL OR json_extract(outcome,'$.state')='running'
+    OR json_extract(outcome,'$.diskRecovery.state')='pending')";
+
+const CACHED_RECEIPT_READ_BUDGET: Duration = Duration::from_secs(2);
+
+pub(super) fn has_pending_job(db: &Db<'_>, run: &str, attempt: Option<&str>) -> Result<bool> {
+    Ok(db.0.query_row(
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM background_jobs
+         WHERE run_id=?1 AND (?2 IS NULL OR (attempt_id=?2 AND job_id IS NOT NULL))
+         AND {UNSETTLED})"
+        ),
+        rusqlite::params![run, attempt],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn has_recovering_job(db: &Db<'_>, run: &str) -> Result<bool> {
+    Ok(db.0.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM background_jobs WHERE run_id=? AND {RECOVERING})"),
+        [run],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn result(
     db: &Db<'_>,
     run: &Value,
     job: &str,
+    include_recovering: bool,
 ) -> Result<Option<cairn_contracts::WaitObservation>> {
-    use rusqlite::OptionalExtension;
+    result_before(db, run, job, include_recovering, None)
+}
+
+pub(crate) fn result_before(
+    db: &Db<'_>,
+    run: &Value,
+    job: &str,
+    include_recovering: bool,
+    deadline: Option<i64>,
+) -> Result<Option<cairn_contracts::WaitObservation>> {
     access(db, run, job)?;
     let value: Option<String> =
         db.0.query_row(
-            "SELECT outcome FROM background_jobs WHERE run_id=? AND job_id=?",
-            rusqlite::params![text(run, "id"), job],
+            "SELECT outcome FROM background_jobs WHERE run_id=?1 AND job_id=?2
+             AND (?3 IS NULL OR coalesce(json_extract(outcome,'$.receiptObservedAt') <= ?3, 1))",
+            rusqlite::params![text(run, "id"), job, deadline],
             |row| row.get(0),
         )
         .optional()?
         .flatten();
     let Some(value) = value else { return Ok(None) };
     let outcome: Outcome = serde_json::from_str(&value)?;
-    let (state, message) = match outcome {
+    let (state, message, display) = match &outcome {
         Outcome::Running => return Ok(None),
-        Outcome::Finished { .. } => ("completed", None),
-        Outcome::Unknown { ref message } => ("unavailable", Some(message.clone())),
+        Outcome::Finished {
+            disk_recovery: Some(DiskRecovery::Pending),
+            ..
+        } if !include_recovering => return Ok(None),
+        Outcome::Finished {
+            receipt,
+            disk_recovery,
+            ..
+        } => {
+            let message = disk_recovery.map(DiskRecovery::message);
+            let display = message
+                .as_ref()
+                .map(|message| cairn_contracts::WaitResultDisplay {
+                    tone: "error".into(),
+                    title: "Background job stopped".into(),
+                    detail: format!(
+                        "{} · {:.1}s\n{}\n{}",
+                        match (receipt.exit_code, receipt.signal) {
+                            (Some(code), _) => format!("Exit {code}"),
+                            (_, Some(signal)) => format!("Signal {signal}"),
+                            _ => "Exit unknown".into(),
+                        },
+                        receipt.elapsed_ms as f64 / 1000.0,
+                        message,
+                        receipt.log_tail,
+                    ),
+                });
+            ("completed", message, display)
+        }
+        Outcome::Unknown { message } => ("unavailable", Some(message.clone()), None),
     };
     Ok(Some(cairn_contracts::WaitObservation {
         state: state.into(),
         kind: Some("job_finished".into()),
         message,
+        display,
         job_id: Some(job.into()),
         job_result: Some(cairn_contracts::PluginWaitData(serde_json::from_value(
             serde_json::to_value(outcome)?,
@@ -116,45 +185,13 @@ pub(super) async fn refresh_redacted(
     retry: Option<&ObservationRetry<'_>>,
 ) -> Result<()> {
     let id = text(run, "id").to_owned();
-    // Reconcile a lost start acknowledgement without launching a replacement.
-    // A negative lookup can race the original request, so leave its reservation
-    // pending until an authoritative acknowledgement or environment retirement.
-    let pending_id = id.clone();
-    let pending = s.store.read(move |db| {
-        Ok(db.0.prepare("SELECT request_id,attempt_id FROM background_jobs WHERE run_id=? AND job_id IS NULL AND outcome IS NULL")?
-            .query_map([pending_id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
-    }).await?;
-    for (call_id, attempt) in pending {
-        let current = RunCheckpoint::load(&s.store, text(run, "id")).await?;
-        if current.as_ref().and_then(RunCheckpoint::runner_id) != Some(attempt.as_str()) {
-            let id = text(run, "id").to_owned();
-            s.store
-                .write(move |db| unknown(db, &id, &attempt, "The job's environment was replaced."))
-                .await?;
-            continue;
-        }
-        if let Event::JobLookup {
-            job_id: Some(job), ..
-        } = held::observe(
-            s,
-            run,
-            &attempt,
-            ObservationRequest::LookupJob(&call_id),
-            retry,
-        )
-        .await?
-        {
-            track(s, run, &attempt, &call_id, &job).await?;
-        }
-    }
     let rows = s.store.read(move |db| {
-        Ok(db.0.prepare("SELECT job_id,attempt_id FROM background_jobs WHERE run_id=? AND job_id IS NOT NULL AND (outcome IS NULL OR json_extract(outcome,'$.state')='running')")?
+        Ok(db.0.prepare(&format!("SELECT job_id,attempt_id FROM background_jobs WHERE run_id=? AND job_id IS NOT NULL AND {UNSETTLED}"))?
             .query_map([id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }).await?;
     if rows.is_empty() {
-        return Ok(());
+        return reconcile_job_admissions(s, run, retry).await;
     }
     let current = RunCheckpoint::load(&s.store, text(run, "id")).await?;
     let mut secrets = history.to_vec();
@@ -193,14 +230,36 @@ pub(super) async fn refresh_redacted(
         secrets.extend(credentials.secrets);
     } else {
         // A restarted manager no longer has the full rotating credential
-        // history. It must not publish raw retained output as a safe summary.
+        // history. The native controller can still provide typed terminal
+        // evidence without publishing its retained output.
         let run_id = text(run, "id").to_owned();
         if let Some(attempt) = current
             .as_ref()
             .and_then(RunCheckpoint::runner_id)
             .map(str::to_owned)
         {
-            s.store.write(move |db| unknown(db,&run_id,&attempt,"Background supervision was interrupted; output cannot be safely reconstructed.")).await?;
+            if current
+                .as_ref()
+                .is_some_and(|saved| saved.native_execution(run))
+            {
+                // A failed observation can precede a successful retirement
+                // read. Only the owner fence settles a still-unknown native exit.
+                let jobs = rows
+                    .into_iter()
+                    .filter(|(_, owner)| *owner == attempt)
+                    .map(|(job, _)| job)
+                    .collect::<Vec<_>>();
+                harvest_cached_native_jobs(
+                    s,
+                    run,
+                    &attempt,
+                    Some(&jobs),
+                    Instant::now() + CACHED_RECEIPT_READ_BUDGET,
+                )
+                .await;
+            } else {
+                s.store.transaction(move |db| unknown(db,&run_id,&attempt,"Background supervision was interrupted; output cannot be safely reconstructed.")).await?;
+            }
         }
         return Ok(());
     }
@@ -221,15 +280,213 @@ pub(super) async fn refresh_redacted(
                     _ => return Err(Error::bad_gateway("Invalid job observation.")),
                 }
             };
+        let native_receipt = matches!(outcome, Outcome::Finished { .. })
+            && current
+                .as_ref()
+                .is_some_and(|saved| saved.native_execution(run));
+        let (_settlement, observed_at) = if native_receipt {
+            let (guard, observed_at) = s.worker.lock_job_receipts(text(run, "id")).await;
+            (Some(guard), Some(observed_at))
+        } else {
+            (None, None)
+        };
         let history = known
             .clone()
             .ok_or_else(|| Error::conflict("Job credential history was lost."))?;
         let secrets = secrets.clone();
-        s.store.write(move |db| {
-            let value = safe_outcome(outcome, &secrets, &history)?;
-            db.0.execute("UPDATE background_jobs SET outcome=? WHERE job_id=? AND attempt_id=? AND (outcome IS NULL OR json_extract(outcome,'$.state')='running')", rusqlite::params![value,job,attempt])?;
-            Ok(())
-        }).await?;
+        let run_id = text(run, "id").to_owned();
+        s.store
+            .transaction(move |db| {
+                let value = safe_outcome(outcome, &secrets, &history)?;
+                persist_observed_outcome(db, &run_id, &job, &attempt, &value, false, observed_at)
+            })
+            .await?;
+    }
+    reconcile_job_admissions(s, run, retry).await
+}
+
+fn persist_observed_outcome(
+    db: &Db<'_>,
+    run: &str,
+    job: &str,
+    attempt: &str,
+    value: &str,
+    keep_observed_receipt: bool,
+    observed_at: Option<i64>,
+) -> Result<()> {
+    let updated: Option<String> =
+        db.0.query_row(
+            &format!(
+                "UPDATE background_jobs SET outcome=CASE
+                    WHEN {RECOVERING} AND json_type(?1,'$.diskRecovery') IS NULL THEN outcome
+                    WHEN {RECOVERING} AND ?5
+                        THEN json_set(outcome,'$.diskRecovery',json_extract(?1,'$.diskRecovery'),
+                            '$.receiptObservedAt', coalesce(json_extract(outcome,'$.receiptObservedAt'), ?6))
+                    WHEN ?6 IS NOT NULL AND json_extract(?1,'$.state')='finished'
+                        THEN json_set(?1,'$.receiptObservedAt',
+                            coalesce(json_extract(outcome,'$.receiptObservedAt'), ?6))
+                    ELSE ?1 END
+                 WHERE job_id=?2 AND attempt_id=?3 AND run_id=?4 AND {UNSETTLED}
+                 RETURNING outcome"
+            ),
+            rusqlite::params![value, job, attempt, run, keep_observed_receipt, observed_at],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(value) = updated {
+        record_recovery_activity(db, run, job, &value)?;
+    }
+    Ok(())
+}
+
+pub(super) async fn harvest_held_jobs_after_restart(s: &Service) -> Result<()> {
+    let held = s.store.read(|db| {
+        Ok(db.0.prepare(&format!(
+            "SELECT DISTINCT background_jobs.run_id,attempt_id
+             FROM background_jobs JOIN run_checkpoints ON run_checkpoints.run_id=background_jobs.run_id
+             WHERE job_id IS NOT NULL AND {UNSETTLED}
+              AND json_extract(run_checkpoints.state,'$.heldEnvironment.attempt')=attempt_id"
+        ))?.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }).await?;
+    let deadline = Instant::now() + CACHED_RECEIPT_READ_BUDGET;
+    stream::iter(held)
+        .for_each_concurrent(8, |(run_id, attempt)| async move {
+            if let Ok(Ok(run)) = timeout_at(deadline, s.store.run(&run_id)).await {
+                harvest_cached_native_jobs(s, &run, &attempt, None, deadline).await;
+            }
+        })
+        .await;
+    Ok(())
+}
+
+pub(crate) async fn harvest_retiring_native_jobs(s: &Service, run: &Value, attempt: &str) {
+    harvest_cached_native_jobs(
+        s,
+        run,
+        attempt,
+        None,
+        Instant::now() + CACHED_RECEIPT_READ_BUDGET,
+    )
+    .await;
+}
+
+async fn harvest_cached_native_jobs(
+    s: &Service,
+    run: &Value,
+    attempt: &str,
+    waiting_jobs: Option<&[String]>,
+    deadline: Instant,
+) {
+    use crate::background_jobs::protocol::Request;
+
+    let id = text(run, "id");
+    let matching_jobs = async {
+        let saved = RunCheckpoint::load(&s.store, id).await?;
+        if !saved
+            .is_some_and(|saved| saved.runner_id() == Some(attempt) && saved.native_execution(run))
+        {
+            return Ok(Vec::new());
+        }
+        let run_id = id.to_owned();
+        let attempt_id = attempt.to_owned();
+        s.store
+            .read(move |db| {
+                Ok(db
+                    .0
+                    .prepare(&format!(
+                        "SELECT job_id FROM background_jobs
+                 WHERE run_id=? AND attempt_id=? AND job_id IS NOT NULL AND {UNSETTLED}"
+                    ))?
+                    .query_map(rusqlite::params![run_id, attempt_id], |row| {
+                        row.get::<_, String>(0)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+    };
+    let jobs = match timeout_at(deadline, matching_jobs).await {
+        Ok(Ok(jobs)) => jobs,
+        Ok(Err(error)) => {
+            tracing::debug!(run_id = id, %attempt, %error, "Cannot collect cached native jobs");
+            return;
+        }
+        Err(_) => return,
+    };
+    stream::iter(jobs.into_iter().filter(|job| waiting_jobs.is_none_or(|waiting| waiting.contains(job))))
+            .for_each_concurrent(8, |job| async move {
+                let request = Request::JobStatus {
+                    request_id: crate::config::id(),
+                    job_id: job.clone(),
+                };
+                let Ok(Ok(Event::JobStatus {
+                    outcome: Outcome::Finished { mut receipt, disk_recovery: Some(recovery), .. },
+                    ..
+                })) = timeout_at(deadline, held::request_disk_receipt(s, run, attempt, &request)).await
+                else {
+                    return;
+                };
+
+                // The read budget fences controller calls. Once its owner matches,
+                // keep the receipt through any wait for the local writer.
+                let (_settlement, observed_at) = s.worker.lock_job_receipts(id).await;
+                // This read does not acquire current credential history.
+                // Keep the receipt and classification without raw output.
+                receipt.log_tail.clear();
+                let run_id = id.to_owned();
+                let attempt_id = attempt.to_owned();
+                if let Err(error) = s.store.transaction(move |db| {
+                    let value = serde_json::to_string(&Outcome::Finished {
+                        receipt,
+                        disk_error: None,
+                        disk_recovery: Some(recovery),
+                    })?;
+                    persist_observed_outcome(db, &run_id, &job, &attempt_id, &value, true, Some(observed_at))
+                }).await {
+                    tracing::debug!(run_id = id, %attempt, %error, "Cannot preserve cached disk recovery result");
+                }
+            })
+            .await;
+}
+
+async fn reconcile_job_admissions(
+    s: &Service,
+    run: &Value,
+    retry: Option<&ObservationRetry<'_>>,
+) -> Result<()> {
+    // Reconcile a lost start acknowledgement without launching a replacement.
+    // A negative lookup can race the original request, so leave its reservation
+    // pending until an authoritative acknowledgement or environment retirement.
+    let pending_id = text(run, "id").to_owned();
+    let pending = s.store.read(move |db| {
+        Ok(db.0.prepare("SELECT request_id,attempt_id FROM background_jobs WHERE run_id=? AND job_id IS NULL AND outcome IS NULL")?
+            .query_map([pending_id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }).await?;
+    for (call_id, attempt) in pending {
+        let current = RunCheckpoint::load(&s.store, text(run, "id")).await?;
+        if current.as_ref().and_then(RunCheckpoint::runner_id) != Some(attempt.as_str()) {
+            let id = text(run, "id").to_owned();
+            s.store
+                .transaction(move |db| {
+                    unknown(db, &id, &attempt, "The job's environment was replaced.")
+                })
+                .await?;
+            continue;
+        }
+        if let Event::JobLookup {
+            job_id: Some(job), ..
+        } = held::observe(
+            s,
+            run,
+            &attempt,
+            ObservationRequest::LookupJob(&call_id),
+            retry,
+        )
+        .await?
+        {
+            track(s, run, &attempt, &call_id, &job).await?;
+        }
     }
     Ok(())
 }
@@ -239,31 +496,87 @@ fn safe_outcome(
     secrets: &[String],
     history: &crate::accounts::output_redactions::History,
 ) -> Result<String> {
-    if let Outcome::Finished { receipt } = &mut outcome
-        && receipt.log_truncated
-    {
-        // Cutting raw bytes can remove the beginning of a credential. No
-        // complete-string redactor can prove the retained fragment is safe.
-        receipt.log_tail = "Log exceeded its limit; truncated output was omitted.".into();
-    }
     let mut secrets = secrets.to_vec();
     secrets.extend(history.snapshot().iter().cloned());
-    let value = crate::run_output::payload(&serde_json::to_value(outcome)?, &secrets);
-    serde_json::to_string(&value).map_err(Error::from)
+    match &mut outcome {
+        Outcome::Finished {
+            receipt,
+            disk_error,
+            ..
+        } => {
+            *disk_error = None;
+            if receipt.log_truncated {
+                // Cutting raw bytes can remove the beginning of a credential. No
+                // complete-string redactor can prove the retained fragment is safe.
+                receipt.log_tail = "Log exceeded its limit; truncated output was omitted.".into();
+            } else {
+                receipt.log_tail = crate::run_output::redact(&receipt.log_tail, &secrets);
+            }
+        }
+        Outcome::Unknown { message } => *message = crate::run_output::redact(message, &secrets),
+        Outcome::Running => {}
+    }
+    // State names and disk-recovery metadata are trusted typed fields.
+    serde_json::to_string(&outcome).map_err(Error::from)
 }
 
+fn record_recovery_activity(db: &Db<'_>, run: &str, job: &str, value: &str) -> Result<()> {
+    // Keep final evidence visible when an earlier wakeup returned Pending
+    // or the provider cannot write to its home after a hard failure.
+    if let Outcome::Finished {
+        disk_recovery: Some(recovery),
+        ..
+    } = serde_json::from_str(value)?
+        && recovery != DiskRecovery::Pending
+    {
+        let message = recovery.message();
+        db.event(
+            run,
+            &cairn_contracts::EventKind::EngineNotice,
+            &message,
+            Some(&json!({
+                "level": "suggestion", "message": message, "jobId": job, "diskRecovery": recovery,
+            })),
+        )?;
+    }
+    Ok(())
+}
+
+/// Call inside the same transaction that retires the attempt.
 pub(crate) fn unknown(db: &Db<'_>, run: &str, attempt: &str, reason: &str) -> Result<()> {
     let outcome = serde_json::to_string(&json!({ "state": "unknown", "message": reason }))?;
-    db.0.execute("UPDATE background_jobs SET outcome=? WHERE run_id=? AND attempt_id=? AND (outcome IS NULL OR json_extract(outcome,'$.state')='running')", rusqlite::params![outcome,run,attempt])?;
+    let updated =
+        db.0.prepare(&format!(
+            "UPDATE background_jobs SET outcome=CASE
+            WHEN {RECOVERING} THEN json_set(outcome,'$.diskRecovery.state','observation_timed_out')
+            ELSE ? END WHERE run_id=? AND attempt_id=? AND {UNSETTLED} RETURNING job_id,outcome"
+        ))?
+        .query_map(rusqlite::params![outcome, run, attempt], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (job, value) in updated {
+        if let Some(job) = job {
+            record_recovery_activity(db, run, &job, &value)?;
+        }
+    }
     Ok(())
 }
 
 /// Observe outside a store transaction: slow controller I/O never holds SQLite.
 pub(crate) async fn refresh_all(s: &Service) -> Result<()> {
-    let runs = s.store.read(|db| {
-        Ok(db.0.prepare("SELECT DISTINCT run_id FROM background_jobs WHERE outcome IS NULL OR json_extract(outcome,'$.state')='running'")?
-            .query_map([], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)
-    }).await?;
+    let runs = s
+        .store
+        .read(|db| {
+            Ok(db
+                .0
+                .prepare(&format!(
+                    "SELECT DISTINCT run_id FROM background_jobs WHERE {UNSETTLED}"
+                ))?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await?;
     stream::iter(runs).for_each_concurrent(8, |id| async move {
         if let Ok(run) = s.store.run(&id).await
             && let Err(error) = refresh(s, &run).await {
@@ -350,6 +663,8 @@ mod tests {
         let secret = "synthetic-private-credential-34567890abcdef";
         history.extend([secret.into()]);
         let receipt = |text: &str, truncated| Outcome::Finished {
+            disk_error: None,
+            disk_recovery: None,
             receipt: crate::background_jobs::Receipt {
                 exit_code: Some(0),
                 signal: None,
@@ -367,6 +682,98 @@ mod tests {
             safe_outcome(receipt("34567890abcdef", true), &before_request, &history).unwrap();
         assert!(!value.contains("34567890abcdef"));
         assert!(value.contains("omitted"));
+
+        let mut outcome = receipt("pending private output", false);
+        if let Outcome::Finished { disk_recovery, .. } = &mut outcome {
+            *disk_recovery = Some(DiskRecovery::Pending);
+        }
+        let value =
+            safe_outcome(outcome, &["pending".into(), "finished".into()], &history).unwrap();
+        let parsed: Outcome = serde_json::from_str(&value).unwrap();
+        assert!(
+            matches!(parsed, Outcome::Finished { disk_recovery: Some(DiskRecovery::Pending), receipt, .. }
+            if receipt.log_tail == "[redacted] private output")
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_decision_observes_an_accepted_receipt_before_freezing_the_deadline() {
+        use crate::run_fixture::DbRunFixture;
+        use std::sync::Arc;
+        use tokio::sync::oneshot;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        let worker = Arc::new(super::super::Worker::default());
+        let job = "77d595dc-97b7-4c13-923d-e163baf49ea8";
+        store
+            .transaction(move |db| {
+                db.add_run_fixture(
+                    &json!({"id":"run","taskId":"task","status":"running"}),
+                    None,
+                )?;
+                db.0.execute(
+                    "INSERT INTO background_jobs VALUES('request','run','attempt',?,'hash',NULL)",
+                    [job],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let (accepted, _) = worker.lock_job_receipts("run").await;
+        let (deciding, requested) = oneshot::channel();
+        let decision_worker = worker.clone();
+        let decision_store = store.clone();
+        let decision = tokio::spawn(async move {
+            deciding.send(()).unwrap();
+            let (_receipt, _) = decision_worker.lock_job_receipts("run").await;
+            decision_store
+                .read(move |db| result_before(db, &json!({"id":"run"}), job, true, Some(100)))
+                .await
+                .unwrap()
+        });
+        requested.await.unwrap();
+        assert!(!decision.is_finished());
+        store
+            .transaction(move |db| {
+                let outcome = json!({
+                    "state": "finished",
+                    "diskRecovery": {"state":"pending"},
+                    "receipt": {
+                        "exitCode": 7, "elapsedMs": 1, "stopped": false, "timedOut": false,
+                        "logTail": "", "logTruncated": false,
+                    }
+                });
+                persist_observed_outcome(
+                    db,
+                    "run",
+                    job,
+                    "attempt",
+                    &outcome.to_string(),
+                    false,
+                    Some(99),
+                )
+            })
+            .await
+            .unwrap();
+        drop(accepted);
+        let observation = decision.await.unwrap().unwrap();
+        assert_eq!(observation.state, "completed");
+        assert!(observation.display.unwrap().detail.contains("Exit 7"));
+    }
+
+    #[tokio::test]
+    async fn receipt_timestamp_precedes_its_wait_for_an_earlier_database_write() {
+        let worker = super::super::Worker::default();
+        let (blocking_write, _) = worker.lock_job_receipts("run").await;
+        let mut queued = std::pin::pin!(worker.lock_job_receipts("run"));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        let cutoff = crate::config::now();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        drop(blocking_write);
+        let (_receipt, accepted_at) = queued.await;
+        assert!(accepted_at <= cutoff);
     }
 
     #[tokio::test]
@@ -376,13 +783,48 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(|db| {
             db.add_run_fixture(&json!({ "id":"run", "taskId":"task", "status":"running" }),None)?;
-            db.0.execute("INSERT INTO background_jobs VALUES('request','run','attempt','77d595dc-97b7-4c13-923d-e163baf49ea8','hash',?)",[serde_json::to_string(&Outcome::Finished { receipt: crate::background_jobs::Receipt { exit_code:Some(0),signal:None,elapsed_ms:1,stopped:false,timed_out:false,log_tail:"done".into(),log_truncated:false } })?])?;
+            db.0.execute("INSERT INTO background_jobs VALUES('request','run','attempt','77d595dc-97b7-4c13-923d-e163baf49ea8','hash',?)",[serde_json::to_string(&Outcome::Finished { disk_error: None, disk_recovery: None, receipt: crate::background_jobs::Receipt { exit_code:Some(0),signal:None,elapsed_ms:1,stopped:false,timed_out:false,log_tail:"done".into(),log_truncated:false } })?])?;
             let run = json!({"id":"run"});
             assert!(access(db,&json!({"id":"another"}),"77d595dc-97b7-4c13-923d-e163baf49ea8").is_err());
             unknown(db,"run","attempt","lost")?;
-            let observed = result(db,&run,"77d595dc-97b7-4c13-923d-e163baf49ea8")?.unwrap();
+            let observed = result(db, &run, "77d595dc-97b7-4c13-923d-e163baf49ea8", false)?.unwrap();
             assert_eq!(observed.state,"completed");
             assert_eq!(observed.kind.as_deref(),Some("job_finished"));
+
+            db.0.execute("UPDATE background_jobs SET outcome=json_set(outcome,'$.diskRecovery',json('{\"state\":\"pending\"}')) WHERE run_id='run'", [])?;
+            unknown(db, "run", "attempt", "The environment was retired during recovery.")?;
+            let observed = result(db, &run, "77d595dc-97b7-4c13-923d-e163baf49ea8", false)?.unwrap();
+            assert!(observed.display.unwrap().detail.contains("did not verify recovery in time"));
+            let (timeline, _) = crate::timeline::page(db, "run", i64::MAX, 10)?;
+            assert!(timeline.iter().any(|entry| matches!(&entry.content,
+                cairn_contracts::TimelineContent::Notice { notice }
+                    if notice.prominent && notice.detail.as_deref().is_some_and(|detail| detail.contains("did not verify recovery in time")))));
+            db.0.execute(
+                r#"UPDATE background_jobs SET outcome=json_set(outcome,'$.diskRecovery',json('{"state":"pending"}'),'$.receiptObservedAt',100) WHERE run_id='run'"#,
+                [],
+            )?;
+            let cached_result = Outcome::Finished {
+                receipt: crate::background_jobs::Receipt {
+                    exit_code: Some(0), signal: None, elapsed_ms: 1, stopped: false,
+                    timed_out: false, log_tail: String::new(), log_truncated: false,
+                },
+                disk_error: None,
+                disk_recovery: Some(DiskRecovery::QuotaApplied { quota_bytes: 40_u64 << 30 }),
+            };
+            let job = "77d595dc-97b7-4c13-923d-e163baf49ea8";
+            persist_observed_outcome(db, "run", job, "attempt", &serde_json::to_string(&cached_result)?, true, Some(200))?;
+            let observed = result(db, &run, job, false)?.unwrap();
+            let detail = observed.display.unwrap().detail;
+            assert!(detail.contains("40.00 GiB"));
+            assert!(detail.contains("done"));
+            assert!(result_before(db, &run, job, true, Some(99))?.is_none());
+            assert!(result_before(db, &run, job, true, Some(100))?.is_some());
+            db.0.execute("UPDATE background_jobs SET outcome=NULL WHERE run_id='run'", [])?;
+            let mut plain_receipt = serde_json::to_value(&cached_result)?;
+            plain_receipt.as_object_mut().unwrap().remove("diskRecovery");
+            persist_observed_outcome(db, "run", job, "attempt", &plain_receipt.to_string(), false, Some(150))?;
+            assert!(result_before(db, &run, job, false, Some(149))?.is_none());
+            assert!(result_before(db, &run, job, false, Some(150))?.is_some());
             Ok(())
         }).await.unwrap();
     }

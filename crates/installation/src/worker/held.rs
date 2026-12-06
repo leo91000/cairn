@@ -344,7 +344,7 @@ impl Observation {
         self.authorize_current(db, None)
     }
 
-    fn authorize_current(
+    pub(super) fn authorize_current(
         &self,
         db: &Db<'_>,
         admission_revision: Option<&serde_json::Value>,
@@ -448,12 +448,15 @@ impl ObservationRetry<'_> {
 pub(super) enum ObservationRequest<'a> {
     LookupJob(&'a str),
     JobStatus(&'a str),
+    LegacyJobStatus(&'a str),
     Activity,
 }
 
 impl ObservationRequest<'_> {
     fn request(&self) -> crate::background_jobs::protocol::Request {
-        use crate::background_jobs::protocol::Request;
+        use crate::background_jobs::protocol::{
+            ACTIVITY_WITH_DISK_RECOVERY, JOB_STATUS_WITH_RECOVERY, Request,
+        };
         let request_id = crate::config::id();
         match self {
             Self::LookupJob(call_id) => Request::LookupJob {
@@ -461,10 +464,16 @@ impl ObservationRequest<'_> {
                 call_id: (*call_id).into(),
             },
             Self::JobStatus(job_id) => Request::JobStatus {
+                request_id: format!("{JOB_STATUS_WITH_RECOVERY}{request_id}"),
+                job_id: (*job_id).into(),
+            },
+            Self::LegacyJobStatus(job_id) => Request::JobStatus {
                 request_id,
                 job_id: (*job_id).into(),
             },
-            Self::Activity => Request::Activity { request_id },
+            Self::Activity => Request::Activity {
+                request_id: format!("{ACTIVITY_WITH_DISK_RECOVERY}{request_id}"),
+            },
         }
     }
 }
@@ -476,7 +485,14 @@ pub(crate) async fn observe_job_status(
     attempt: &str,
     job: &str,
 ) -> Result<crate::background_jobs::protocol::Event> {
-    observe(s, run, attempt, ObservationRequest::JobStatus(job), None).await
+    observe(
+        s,
+        run,
+        attempt,
+        ObservationRequest::LegacyJobStatus(job),
+        None,
+    )
+    .await
 }
 
 pub(super) async fn observe(
@@ -495,7 +511,9 @@ pub(super) async fn observe(
     // while the manager was reading the response.
     if matches!(
         request,
-        ObservationRequest::LookupJob(_) | ObservationRequest::JobStatus(_)
+        ObservationRequest::LookupJob(_)
+            | ObservationRequest::JobStatus(_)
+            | ObservationRequest::LegacyJobStatus(_)
     ) {
         record_job_control_failure(s, text(run, "id"), attempt, &result).await;
     }
@@ -509,11 +527,15 @@ async fn observe_with_retry(
     request: &ObservationRequest<'_>,
     retry: &ObservationRetry<'_>,
 ) -> Result<crate::background_jobs::protocol::Event> {
-    let mut result =
-        request_after_preparation(s, run, Some(attempt), &request.request(), async || {
-            retry.check_running(s)
-        })
-        .await;
+    let mut result = request_after_preparation(
+        s,
+        run,
+        Some(attempt),
+        "environment",
+        &request.request(),
+        async || retry.check_running(s),
+    )
+    .await;
 
     // Each read owns its recovery window. A previous job's outage does not
     // constrain the remaining jobs after that particular read recovers.
@@ -528,8 +550,13 @@ async fn observe_with_retry(
             use crate::background_jobs::{Outcome, protocol::Event};
 
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let response =
-                request_after_preparation(s, run, Some(attempt), &request.request(), async || {
+            let response = request_after_preparation(
+                s,
+                run,
+                Some(attempt),
+                "environment",
+                &request.request(),
+                async || {
                     retry.authorize(s, run).await?;
                     if Instant::now() >= deadline {
                         return Err(observation_transport_interrupted(
@@ -537,8 +564,9 @@ async fn observe_with_retry(
                         ));
                     }
                     Ok(())
-                })
-                .await;
+                },
+            )
+            .await;
             // Grants can change while the read is on the wire. Controller
             // refusals and confirmed faults go straight to settlement.
             if matches!(
@@ -630,6 +658,255 @@ pub(crate) fn execution_lease(
     })
 }
 
+pub(crate) fn owns_held_work_for_growth(
+    db: &Db<'_>,
+    run: &serde_json::Value,
+    attempt: &str,
+    at: i64,
+) -> Result<bool> {
+    let id = text(run, "id");
+    let Some(saved) = RunCheckpoint::load_in(db, id)? else {
+        return Ok(false);
+    };
+    if !owned_hold(db, run, &saved, attempt).is_some_and(|held| {
+        held.expires_at > at
+            && saved.closing_held_generation.as_deref() != Some(held.generation.as_str())
+    }) || crate::environment_expiration::pending(db, id)?
+    {
+        return Ok(false);
+    }
+    if super::jobs::has_pending_job(db, id, Some(attempt))? {
+        return Ok(true);
+    }
+    has_foreground_disk_failure(db, id, attempt, at)
+}
+
+fn has_foreground_disk_failure(db: &Db<'_>, run_id: &str, attempt: &str, at: i64) -> Result<bool> {
+    use crate::background_jobs::protocol::DISK_RECOVERY_WINDOW_MS;
+
+    Ok(db.0.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND type='engine.notice'
+         AND created_at BETWEEN ?2 AND ?3 AND json_extract(payload,'$.diskFailureAttempt')=?4)",
+        rusqlite::params![run_id, at - DISK_RECOVERY_WINDOW_MS, at, attempt],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) async fn record_disk_activity(
+    s: &crate::service::Service,
+    run: &str,
+    attempt: &str,
+    seen: &mut Vec<String>,
+    disk: crate::background_jobs::protocol::DiskActivity,
+) -> Result<()> {
+    use crate::background_jobs::DiskRecovery;
+    use cairn_contracts::EventKind;
+
+    let results: Vec<_> = disk
+        .results
+        .into_iter()
+        .take(4)
+        .filter(|result| {
+            result.recovery != DiskRecovery::Pending && crate::validation::uuid(&result.id).is_ok()
+        })
+        .collect();
+    let writes: Vec<_> = results
+        .iter()
+        .filter(|result| !seen.contains(&result.id))
+        .cloned()
+        .collect();
+    if writes.is_empty() {
+        return Ok(());
+    }
+
+    let run = run.to_owned();
+    let attempt = attempt.to_owned();
+    s.store
+        .transaction(move |db| {
+            let checkpoint = RunCheckpoint::load_in(db, &run)?;
+            if let Some(checkpoint) = checkpoint.as_ref() {
+                require_attempt(checkpoint, Some(&attempt))?;
+            } else {
+                return Ok(());
+            }
+            for result in writes {
+                let published: bool = db.0.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND type='engine.notice'
+                 AND json_extract(payload,'$.diskRecoveryId')=?2)",
+                    rusqlite::params![run, result.id],
+                    |row| row.get(0),
+                )?;
+                if !published {
+                    let message = result.recovery.message();
+                    db.event(&run, &EventKind::EngineNotice, &message, Some(&serde_json::json!({
+                    "level": "suggestion", "message": message, "diskRecovery": result.recovery,
+                    "diskRecoveryId": result.id,
+                })))?;
+                }
+            }
+            Ok(())
+        })
+        .await?;
+    *seen = results.into_iter().map(|result| result.id).collect();
+    Ok(())
+}
+
+async fn read_native_disk_activity(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+) -> Result<Option<crate::background_jobs::protocol::DiskActivity>> {
+    use crate::background_jobs::protocol::{Event, Request};
+    let request = Request::Activity {
+        request_id: crate::config::id(),
+    };
+    let response = tokio::time::timeout(
+        Duration::from_millis(750),
+        request_disk_receipt(s, run, attempt, &request),
+    )
+    .await
+    .map_err(|_| observation_transport_interrupted("Native disk observation timed out."))?;
+    match response {
+        Ok(Event::Activity { disk, .. }) => Ok(disk),
+        Ok(_) => Err(crate::background_jobs::protocol::invalid_control_frame()),
+        Err(error) if error.is_not_found() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) async fn harvest_native_disk_activity(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+) {
+    use crate::background_jobs::{DiskRecovery, protocol::DiskActivityResult};
+
+    let collect = async {
+        let Some(mut disk) = read_native_disk_activity(s, run, attempt).await? else {
+            return Ok(());
+        };
+        if disk.pending {
+            disk.results.push(DiskActivityResult {
+                id: crate::config::id(),
+                recovery: DiskRecovery::ObservationTimedOut,
+            });
+            if disk.results.len() > 4 {
+                disk.results.remove(0);
+            }
+        }
+        record_disk_activity(s, text(run, "id"), attempt, &mut Vec::new(), disk).await
+    };
+    if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(1), collect).await {
+        tracing::debug!(run_id = text(run, "id"), %attempt, %error, "Cannot collect cached disk recovery activity");
+    }
+}
+
+pub(crate) async fn harvest_fenced_native_disk_activity(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+    saved: &RunCheckpoint,
+) {
+    if !saved.confirmed_disk_failure_before_expiry() {
+        return;
+    }
+    let at = now();
+    let deadline = saved
+        .recovery_deadline_at(at)
+        .into_iter()
+        .chain(saved.held_environment.as_ref().map(|held| held.expires_at))
+        .min();
+    let remaining = deadline.map_or(1_000, |deadline| deadline.saturating_sub(at).min(1_000));
+    if remaining > 0 {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(remaining as u64),
+            harvest_native_disk_activity(s, run, attempt),
+        )
+        .await;
+    }
+}
+
+pub(super) async fn settle_failed_native_turn_disk_activity(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    attempt: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+    deadline_ms: Option<i64>,
+) {
+    use crate::background_jobs::protocol::DISK_RECOVERY_WINDOW_MS;
+
+    // Reserve room for a final cache read within the caller's deadline.
+    let budget = deadline_ms.map_or(DISK_RECOVERY_WINDOW_MS + 1_000, |deadline| {
+        deadline
+            .saturating_sub(now())
+            .clamp(0, DISK_RECOVERY_WINDOW_MS + 1_000)
+    });
+    if budget == 0 {
+        return;
+    }
+    let collect = async {
+        let mut seen = Vec::new();
+        let run_id = text(run, "id").to_owned();
+        let owner = attempt.to_owned();
+        let mut pending = s
+            .store
+            .read(move |db| has_foreground_disk_failure(db, &run_id, &owner, now()))
+            .await?;
+        loop {
+            match read_native_disk_activity(s, run, attempt).await {
+                Ok(Some(disk)) => {
+                    pending = disk.pending;
+                    record_disk_activity(s, text(run, "id"), attempt, &mut seen, disk).await?;
+                    if !pending {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) if pending => {}
+                Err(error) => return Err(error),
+            }
+            // The provider already ended. Only the current controller's
+            // supervised quota check and existing lease can make progress.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok::<(), Error>(())
+    };
+    let observe = async {
+        let polling = Duration::from_millis(budget.saturating_sub(1_000).max(0) as u64);
+        match tokio::time::timeout(polling, collect).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::debug!(run_id = text(run, "id"), %attempt, %error, "Native disk recovery activity unavailable");
+            }
+            Err(_) => harvest_native_disk_activity(s, run, attempt).await,
+        }
+    };
+    tokio::select! {
+        () = cancel.cancelled() => {},
+        () = s.shutdown.cancelled() => {},
+        _ = tokio::time::timeout(Duration::from_millis(budget as u64), observe) => {},
+    }
+}
+
+pub(super) fn foreground_recovery_context(db: &Db<'_>, run_id: &str) -> Result<Vec<String>> {
+    use crate::background_jobs::DiskRecovery;
+    let reports =
+        db.0.prepare(
+            "SELECT json_extract(payload,'$.diskRecovery') FROM events
+         WHERE run_id=?1 AND type='engine.notice' AND json_type(payload,'$.diskRecoveryId')='text'
+         AND id>COALESCE((SELECT max(id) FROM events WHERE run_id=?1 AND type='turn.started'),0)
+         ORDER BY id DESC LIMIT 4",
+        )?
+        .query_map([run_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(reports
+        .into_iter()
+        .rev()
+        .filter_map(|value| serde_json::from_str::<DiskRecovery>(&value).ok())
+        .map(DiskRecovery::message)
+        .collect())
+}
+
 fn owned_hold<'a>(
     db: &Db<'_>,
     run: &serde_json::Value,
@@ -697,33 +974,61 @@ fn require_attempt(saved: &RunCheckpoint, expected: Option<&str>) -> crate::erro
 
 /// Calls only the already admitted controller. This path never prepares a disk
 /// or launches a replacement environment after an ambiguous response.
-pub(crate) async fn request(
-    s: &crate::service::Service,
-    run: &serde_json::Value,
-    request: &crate::background_jobs::protocol::Request,
-) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    request_bound(s, run, None, request).await
-}
-
 pub(crate) async fn request_bound(
     s: &crate::service::Service,
     run: &serde_json::Value,
     expected_attempt: Option<&str>,
     request: &crate::background_jobs::protocol::Request,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    request_after_preparation(s, run, expected_attempt, request, async || Ok(())).await
+    request_after_preparation(
+        s,
+        run,
+        expected_attempt,
+        "environment",
+        request,
+        async || Ok(()),
+    )
+    .await
+}
+
+pub(super) async fn request_disk_receipt(
+    s: &crate::service::Service,
+    run: &serde_json::Value,
+    expected_attempt: &str,
+    request: &crate::background_jobs::protocol::Request,
+) -> Result<crate::background_jobs::protocol::Event> {
+    use crate::background_jobs::protocol::NATIVE_DISK_RECEIPTS_PATH;
+    request_after_preparation(
+        s,
+        run,
+        Some(expected_attempt),
+        NATIVE_DISK_RECEIPTS_PATH,
+        request,
+        async || Ok(()),
+    )
+    .await
 }
 
 pub(super) async fn request_tracking_dispatch(
     s: &crate::service::Service,
     run: &serde_json::Value,
+    expected_attempt: &str,
     request: &crate::background_jobs::protocol::Request,
     attempted: &mut bool,
+    authorize: impl AsyncFnOnce() -> Result<()>,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    request_after_preparation(s, run, None, request, async || {
-        *attempted = true;
-        Ok(())
-    })
+    request_after_preparation(
+        s,
+        run,
+        Some(expected_attempt),
+        "environment",
+        request,
+        async || {
+            authorize().await?;
+            *attempted = true;
+            Ok(())
+        },
+    )
     .await
 }
 
@@ -731,10 +1036,11 @@ async fn request_after_preparation(
     s: &crate::service::Service,
     run: &serde_json::Value,
     expected_attempt: Option<&str>,
+    route: &str,
     request: &crate::background_jobs::protocol::Request,
     on_dispatch: impl AsyncFnOnce() -> Result<()>,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    use crate::background_jobs::protocol::Request;
+    use crate::background_jobs::protocol::{NATIVE_DISK_RECEIPTS_PATH, Request};
     use crate::error::Error;
     let id = text(run, "id");
     let saved = RunCheckpoint::load(&s.store, id)
@@ -750,7 +1056,7 @@ async fn request_after_preparation(
     );
     let dispatch = s
         .http
-        .post(format!("{url}/runs/{attempt}/environment"))
+        .post(format!("{url}/runs/{attempt}/{route}"))
         .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
         .json(request)
         .timeout(if matches!(request, Request::ResumeTurn { .. }) {
@@ -772,6 +1078,11 @@ async fn request_after_preparation(
         )
     })?;
     let status = response.status();
+    if route == NATIVE_DISK_RECEIPTS_PATH && status == reqwest::StatusCode::NOT_FOUND {
+        return Err(Error::not_found(
+            "Controller has no native disk receipt endpoint.",
+        ));
+    }
     if !status.is_success() && status != reqwest::StatusCode::BAD_GATEWAY {
         let transport_unavailable = response
             .headers()
@@ -793,10 +1104,19 @@ async fn request_after_preparation(
     })
     .and_then(|bytes| {
         if status == reqwest::StatusCode::BAD_GATEWAY {
-            use crate::background_jobs::protocol::{CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME};
+            use crate::background_jobs::protocol::{
+                CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME, RESUME_PAUSED_BY_STORAGE,
+                RESUME_WITH_STORAGE_GATE,
+            };
 
             let body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
             let message = "Execution controller failed to complete the control request.";
+            if body["code"] == RESUME_PAUSED_BY_STORAGE
+                && matches!(request, Request::ResumeTurn { request_id, .. }
+                    if request_id.starts_with(RESUME_WITH_STORAGE_GATE))
+            {
+                return Err(Error::coded(502, RESUME_PAUSED_BY_STORAGE, message));
+            }
             if let Some(code @ (CONTROL_INTERRUPTED | INVALID_CONTROL_FRAME)) =
                 body["code"].as_str()
             {
@@ -1137,7 +1457,8 @@ mod tests {
             &Event::Activity {
                 request_id: "other".into(),
                 jobs: false,
-                containers: false
+                containers: false,
+                disk: None,
             },
         ));
     }

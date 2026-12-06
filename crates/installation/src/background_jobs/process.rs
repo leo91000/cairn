@@ -1,3 +1,4 @@
+use crate::run_output::DiskErrorScan;
 use std::{
     collections::{HashMap, VecDeque},
     fs,
@@ -39,6 +40,31 @@ pub struct Receipt {
     pub timed_out: bool,
     pub log_tail: String,
     pub log_truncated: bool,
+}
+
+impl Receipt {
+    pub(crate) fn failed(&self) -> bool {
+        !self.stopped
+            && !self.timed_out
+            && (self.signal.is_some() || self.exit_code.is_some_and(|code| code != 0))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ProcessReceipt {
+    pub receipt: Receipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_error: Option<bool>,
+}
+
+impl From<Receipt> for ProcessReceipt {
+    fn from(receipt: Receipt) -> Self {
+        Self {
+            receipt,
+            disk_error: None,
+        }
+    }
 }
 
 struct Process {
@@ -132,7 +158,11 @@ fn run_helper(signal_child: impl FnMut(&Process, i32) -> io::Result<()>) -> io::
     let receipt = supervise(&mut control, &request, signal_child)?;
     control.set_nonblocking(false)?;
     control.set_write_timeout(Some(Duration::from_secs(2)))?;
-    serde_json::to_writer(&mut control, &receipt)?;
+    if request.program.is_some() {
+        serde_json::to_writer(&mut control, &receipt.receipt)?;
+    } else {
+        serde_json::to_writer(&mut control, &receipt)?;
+    }
     control.write_all(b"\n")
 }
 
@@ -160,7 +190,7 @@ fn cancelled(control: &mut UnixStream) -> io::Result<bool> {
 
 // Snapshot after ECHILD: consume every already queued byte without waiting for
 // EOF or following new writes from an externally passed descriptor.
-fn drain_final(fd: RawFd, tail: &mut Tail) -> io::Result<()> {
+fn drain_final(fd: RawFd, tail: &mut Tail, scan: &mut DiskErrorScan) -> io::Result<()> {
     let mut available: libc::c_int = 0;
     if unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut available) } < 0 {
         return Err(io::Error::last_os_error());
@@ -184,7 +214,9 @@ fn drain_final(fd: RawFd, tail: &mut Tail) -> io::Result<()> {
             return Err(error);
         }
         remaining -= count as usize;
-        tail.push(&buffer[..count as usize]);
+        let bytes = &buffer[..count as usize];
+        scan.push(bytes);
+        tail.push(bytes);
     }
     Ok(())
 }
@@ -215,7 +247,7 @@ fn supervise(
     control: &mut UnixStream,
     request: &Request,
     mut signal_child: impl FnMut(&Process, i32) -> io::Result<()>,
-) -> io::Result<Receipt> {
+) -> io::Result<ProcessReceipt> {
     let start = Instant::now();
     let initial_time = boot_ms()?;
     if initial_time >= request.deadline_boot_ms || cancelled(control)? {
@@ -227,7 +259,8 @@ fn supervise(
             timed_out: initial_time >= request.deadline_boot_ms,
             log_tail: String::new(),
             log_truncated: false,
-        });
+        }
+        .into());
     }
     let provider = request.program.is_some();
     let mut command = if let Some(program) = &request.program {
@@ -257,10 +290,16 @@ fn supervise(
     let root = child.id();
     let mut output = Vec::new();
     if !provider {
-        output.push(unsafe { OwnedFd::from_raw_fd(child.stdout.take().unwrap().into_raw_fd()) });
-        output.push(unsafe { OwnedFd::from_raw_fd(child.stderr.take().unwrap().into_raw_fd()) });
+        output.push((
+            OwnedFd::from(child.stdout.take().unwrap()),
+            DiskErrorScan::default(),
+        ));
+        output.push((
+            OwnedFd::from(child.stderr.take().unwrap()),
+            DiskErrorScan::default(),
+        ));
     }
-    for stream in &output {
+    for (stream, _) in &output {
         nonblocking(stream.as_raw_fd())?;
     }
     let mut known = HashMap::new();
@@ -272,8 +311,8 @@ fn supervise(
     let mut wrapper_signalled = false;
     let mut timed_out = false;
     loop {
-        for stream in &mut output {
-            drain(stream.as_raw_fd(), &mut tail)?;
+        for (stream, scan) in &mut output {
+            drain(stream.as_raw_fd(), &mut tail, scan)?;
         }
         let mut command = [0; 32];
         match control.read(&mut command) {
@@ -315,11 +354,11 @@ fn supervise(
         if !has_children {
             // No living descendant can inherit the pipes now. Drain once more;
             // never wait for EOF from a descriptor passed to a foreign process.
-            for stream in &mut output {
-                drain_final(stream.as_raw_fd(), &mut tail)?;
+            for (stream, scan) in &mut output {
+                drain_final(stream.as_raw_fd(), &mut tail, scan)?;
             }
             let status = root_status.ok_or_else(|| io::Error::other("Missing job exit status"))?;
-            return Ok(Receipt {
+            let receipt = Receipt {
                 exit_code: libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)),
                 signal: libc::WIFSIGNALED(status).then(|| libc::WTERMSIG(status)),
                 elapsed_ms: start.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -328,6 +367,11 @@ fn supervise(
                 log_tail: String::from_utf8_lossy(&tail.bytes.into_iter().collect::<Vec<_>>())
                     .into_owned(),
                 log_truncated: tail.truncated,
+            };
+            let disk_error = receipt.failed() && output.iter().any(|(_, scan)| scan.reported());
+            return Ok(ProcessReceipt {
+                receipt,
+                disk_error: Some(disk_error),
             });
         }
         if stopped || timed_out || root_status.is_some() {
@@ -384,8 +428,6 @@ fn supervise(
     }
 }
 
-use std::os::fd::IntoRawFd;
-
 fn nonblocking(fd: RawFd) -> io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
@@ -412,13 +454,15 @@ impl Tail {
     }
 }
 
-fn drain(fd: RawFd, tail: &mut Tail) -> io::Result<()> {
+fn drain(fd: RawFd, tail: &mut Tail, scan: &mut DiskErrorScan) -> io::Result<()> {
     let mut buffer = [0; 4096];
     // A continuous output producer cannot starve cancellation or deadline checks.
     for _ in 0..16 {
         let count = unsafe { libc::read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
         if count > 0 {
-            tail.push(&buffer[..count as usize]);
+            let bytes = &buffer[..count as usize];
+            scan.push(bytes);
+            tail.push(bytes);
             continue;
         }
         if count == 0 {
@@ -581,7 +625,7 @@ mod tests {
         (process, parent)
     }
 
-    fn receipt(child: std::process::Child, mut control: UnixStream) -> Receipt {
+    fn completion(child: std::process::Child, mut control: UnixStream) -> ProcessReceipt {
         let mut bytes = String::new();
         control.read_to_string(&mut bytes).unwrap();
         let output = child.wait_with_output().unwrap();
@@ -591,6 +635,10 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         serde_json::from_str(&bytes).unwrap()
+    }
+
+    fn receipt(child: std::process::Child, control: UnixStream) -> Receipt {
+        completion(child, control).receipt
     }
 
     #[test]
@@ -633,10 +681,46 @@ mod tests {
         sender.write_all(&bytes).unwrap();
         nonblocking(receiver.as_raw_fd()).unwrap();
         let mut tail = Tail::default();
-        drain_final(receiver.as_raw_fd(), &mut tail).unwrap();
+        drain_final(
+            receiver.as_raw_fd(),
+            &mut tail,
+            &mut DiskErrorScan::default(),
+        )
+        .unwrap();
         let output = tail.bytes.into_iter().collect::<Vec<_>>();
         assert!(output.ends_with(b"final-marker"));
         assert_eq!(output.len(), LOG_LIMIT);
+    }
+
+    #[test]
+    fn retains_a_disk_failure_hint_after_the_log_tail_moves_on() {
+        let (child, control) = launch(
+            "printf 'No space left on device\\n'; head -c 32768 /dev/zero | tr '\\000' x; exit 7",
+            5000,
+        );
+        let result = completion(child, control);
+        assert!(result.receipt.log_truncated);
+        assert!(!result.receipt.log_tail.contains("No space left on device"));
+        assert_eq!(result.disk_error, Some(true));
+
+        let mut scan = DiskErrorScan::default();
+        scan.push(b"prefix: ENO");
+        scan.push(b"SPC");
+        assert!(scan.reported());
+        scan.push(b"_PENDING");
+        assert!(!scan.reported());
+        scan.push(b"\nDisk quota");
+        scan.push(b" exceeded");
+        assert!(scan.reported());
+    }
+
+    #[test]
+    fn signaled_failure_retains_the_disk_error_hint() {
+        let (child, control) = launch("printf 'No space left on device\n'; kill -TERM $$", 5000);
+        let result = completion(child, control);
+        assert_eq!(result.receipt.signal, Some(libc::SIGTERM));
+        assert_eq!(result.receipt.exit_code, None);
+        assert_eq!(result.disk_error, Some(true));
     }
 
     #[test]

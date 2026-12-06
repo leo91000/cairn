@@ -11,6 +11,7 @@ use tokio::{
     io::BufReader,
     net::UnixStream,
     sync::{mpsc, oneshot},
+    time::{Duration, Instant},
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -20,6 +21,8 @@ use crate::{
     microvm::wire,
 };
 
+pub(super) type StoragePaused<'a> = &'a (dyn Fn() -> bool + Send + Sync);
+
 struct Pending {
     replies: Mutex<HashMap<String, Option<oneshot::Sender<Event>>>>,
     invalid_frame: AtomicBool,
@@ -28,15 +31,17 @@ struct Pending {
 struct RequestGuard {
     pending: Arc<Pending>,
     id: String,
-    stop: CancellationToken,
+    fence: Option<CancellationToken>,
     completed: bool,
 }
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         self.pending.replies.lock().unwrap().remove(&self.id);
-        if !self.completed {
-            self.stop.cancel();
+        if !self.completed
+            && let Some(stop) = &self.fence
+        {
+            stop.cancel();
         }
     }
 }
@@ -174,6 +179,28 @@ impl Channel {
     }
 
     pub async fn request(&self, request: Request) -> Result<Event> {
+        self.request_with_fence(request, true, None).await
+    }
+
+    pub(crate) async fn observe(&self, request: Request) -> Result<Event> {
+        self.request_with_fence(request, false, None).await
+    }
+
+    pub(super) async fn resume_with_storage_pause(
+        &self,
+        request: Request,
+        storage_paused: StoragePaused<'_>,
+    ) -> Result<Event> {
+        self.request_with_fence(request, true, Some(storage_paused))
+            .await
+    }
+
+    async fn request_with_fence(
+        &self,
+        request: Request,
+        fence_on_timeout: bool,
+        storage_paused: Option<StoragePaused<'_>>,
+    ) -> Result<Event> {
         let id = match &request {
             Request::StartJob { request_id, .. }
             | Request::JobStatus { request_id, .. }
@@ -204,20 +231,36 @@ impl Channel {
         let mut guard = RequestGuard {
             pending: self.pending.clone(),
             id: id.clone(),
-            stop: self.stop.clone(),
+            fence: fence_on_timeout.then(|| self.stop.clone()),
             completed: false,
         };
-        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let dispatch = async {
             self.output
                 .send(request)
                 .await
                 .map_err(|_| self.disconnect_error())?;
             receiver.await.map_err(|_| self.disconnect_error())
-        })
-        .await
-        .map_err(|_| Error::timeout("Execution environment request timed out."));
+        };
+        let observed = if let Some(storage_paused) = storage_paused {
+            observe_resume(dispatch, storage_paused).await
+        } else {
+            tokio::time::timeout(Duration::from_secs(10), dispatch)
+                .await
+                .ok()
+        };
+        let result = observed.ok_or_else(|| {
+            if fence_on_timeout {
+                Error::timeout("Execution environment request timed out.")
+            } else {
+                Error::coded(
+                    504,
+                    "environment_observation_delayed",
+                    "Execution environment observation timed out.",
+                )
+            }
+        });
         guard.completed = true;
-        if result.is_err() {
+        if fence_on_timeout && result.is_err() {
             // The response boundary is ambiguous. Do not reuse request IDs on
             // this stream: a delayed response could belong to the timed-out call.
             self.stop.cancel();
@@ -226,10 +269,124 @@ impl Channel {
     }
 }
 
+async fn observe_resume<T>(
+    dispatch: impl Future<Output = T>,
+    storage_paused: StoragePaused<'_>,
+) -> Option<T> {
+    // Stay inside the existing 60-second relay request. The controller's lease
+    // supervisor still stops the whole channel at the environment deadline.
+    let latest = Instant::now() + Duration::from_secs(50);
+    let response_window = Duration::from_secs(10);
+    let mut expires = Instant::now() + response_window;
+    let mut timer = tokio::time::interval(Duration::from_millis(250));
+    tokio::pin!(dispatch);
+    loop {
+        tokio::select! {
+            result = &mut dispatch => return Some(result),
+            _ = timer.tick() => {
+                let at = Instant::now();
+                if storage_paused() {
+                    expires = latest.min(at + response_window);
+                }
+                if at >= expires {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dispatched_resume_waits_for_thaw_without_resending() {
+        let (host, guest) = UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(host);
+        let mut guest = BufReader::new(guest);
+        let paused = AtomicBool::new(false);
+        let storage_paused = || paused.load(Ordering::Acquire);
+        let reply = async {
+            assert!(wire::read(&mut guest).await.unwrap().is_some());
+            paused.store(true, Ordering::Release);
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            paused.store(false, Ordering::Release);
+            wire::write(
+                guest.get_mut(),
+                &Event::Accepted {
+                    request_id: "resume".into(),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            channel.resume_with_storage_pause(
+                Request::ResumeTurn {
+                    request_id: "resume".into(),
+                    turn_id: "turn".into(),
+                    plan: serde_json::json!({}),
+                },
+                &storage_paused
+            ),
+            reply,
+        );
+        assert!(matches!(result.unwrap(), Event::Accepted { .. }));
+        assert!(!channel.stop.is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_read_does_not_fence_the_native_channel() {
+        let (host, guest) = UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(host);
+        let mut guest = BufReader::new(guest);
+        let answer_late = async {
+            assert!(wire::read(&mut guest).await.unwrap().is_some());
+            tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+            wire::write(
+                guest.get_mut(),
+                &Event::Activity {
+                    request_id: "frozen".into(),
+                    jobs: false,
+                    containers: false,
+                    disk: None,
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (timed_out, ()) = tokio::join!(
+            channel.observe(Request::Activity {
+                request_id: "frozen".into()
+            }),
+            answer_late,
+        );
+        assert_eq!(timed_out.unwrap_err().status, 504);
+
+        let answer = async {
+            assert!(wire::read(&mut guest).await.unwrap().is_some());
+            wire::write(
+                guest.get_mut(),
+                &Event::Activity {
+                    request_id: "thawed".into(),
+                    jobs: true,
+                    containers: false,
+                    disk: None,
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (reply, ()) = tokio::join!(
+            channel.observe(Request::Activity {
+                request_id: "thawed".into()
+            }),
+            answer,
+        );
+        assert!(matches!(reply.unwrap(), Event::Activity { jobs: true, .. }));
+    }
 
     #[tokio::test]
     async fn guest_drains_terminal_events_after_request_stream_disconnects() {
@@ -319,7 +476,7 @@ mod tests {
         let guard = RequestGuard {
             pending: pending.clone(),
             id: "call".into(),
-            stop: CancellationToken::new(),
+            fence: Some(CancellationToken::new()),
             completed: true,
         };
         let sender = pending

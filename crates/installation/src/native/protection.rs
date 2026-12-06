@@ -27,6 +27,7 @@ pub async fn monitor(
         if blocked != confirmed {
             // The backend/controller remain runnable while every process in the
             // workload cgroup freezes. Publication can free journal headroom.
+            volume.set_pause_pending(true);
             let transition = suspension.set_reason(&Reason::Storage, blocked).await;
             if stop.is_cancelled() {
                 return Ok(());
@@ -34,6 +35,7 @@ pub async fn monitor(
             transition?;
             confirmed = blocked;
             volume.set_paused(blocked);
+            volume.set_pause_pending(false);
             tracing::info!(
                 attempt,
                 paused = blocked,

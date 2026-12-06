@@ -550,10 +550,12 @@ pub(super) fn continue_run(
     checkpoint.pending_paid_admission = None;
     checkpoint.controller_observation = None;
     // A new turn after one that did not succeed gives up the environment that turn retained,
-    // as a manual resume does: recovery fences it before launch, with a full budget.
+    // as a manual resume does. Recovery fences it before launch and reads
+    // any terminal native job receipts still available on the old controller.
     if run["status"] != RunStatus::Succeeded
         && let Some(held) = checkpoint.held_environment.take()
         && checkpoint.runner_id() == Some(held.attempt.as_str())
+        && !checkpoint.native_execution(run)
     {
         crate::worker::jobs::unknown(
             db,

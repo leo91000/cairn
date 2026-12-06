@@ -29,7 +29,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
@@ -54,6 +54,21 @@ use routes::*;
 enum LogPurpose {
     Execution,
     Diagnostic,
+    CapacityNotice { needs_open_turn: bool },
+}
+
+struct LogState {
+    epoch: uuid::Uuid,
+    partial_stdout: HashSet<String>,
+}
+
+impl Default for LogState {
+    fn default() -> Self {
+        Self {
+            epoch: uuid::Uuid::new_v4(),
+            partial_stdout: HashSet::new(),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -334,7 +349,7 @@ struct Controller {
     storage_policy: crate::storage::policy::Control,
     mode: Arc<Mutex<Value>>,
     changed: Arc<Notify>,
-    log_lock: Arc<Mutex<uuid::Uuid>>,
+    log_lock: Arc<Mutex<LogState>>,
     telemetry: health::Telemetry,
     bootstrap: bootstrap::Registry,
     stop: CancellationToken,
@@ -418,11 +433,14 @@ impl Controller {
         if let EnvironmentEvent::Refused { message, .. } = initial {
             return Err(Error::unavailable(message));
         }
+        let mut command_output = super::disk_recovery::CommandOutput::default();
         loop {
             let event = tokio::select! { () = stop.cancelled() => return Ok(()), event = events.recv() => event };
             match event {
                 Some(EnvironmentEvent::TurnStarted { turn_id }) => {
-                    let _log = self.log_lock.lock().await;
+                    command_output = super::disk_recovery::CommandOutput::default();
+                    let mut log = self.log_lock.lock().await;
+                    log.partial_stdout.remove(id);
                     let length = match tokio::fs::metadata(self.file(id, "log")).await {
                         Ok(metadata) => metadata.len(),
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
@@ -432,13 +450,14 @@ impl Controller {
                 }
                 Some(EnvironmentEvent::Output { stderr, data, .. }) => {
                     let bytes = STANDARD.decode(data).map_err(Error::internal)?;
-                    self.append(id, stderr, &bytes, LogPurpose::Execution)
+                    self.workload_output(id, stderr, &bytes, &mut command_output)
                         .await?;
                 }
                 Some(EnvironmentEvent::TurnFinished { turn_id, code }) => {
-                    let _log = self.log_lock.lock().await;
+                    let mut log = self.log_lock.lock().await;
                     let length = tokio::fs::metadata(self.file(id, "log")).await?.len();
                     control.finished(id, &turn_id, code, length).await?;
+                    log.partial_stdout.remove(id);
                 }
                 Some(EnvironmentEvent::TurnFailed { message, .. }) => {
                     return Err(Error::coded(
@@ -456,6 +475,14 @@ impl Controller {
                         crate::background_jobs::protocol::CONTROL_INTERRUPTED,
                         message,
                     ));
+                }
+                Some(EnvironmentEvent::JobChanged { job_id, outcome }) => {
+                    if let Some(receipt) = super::disk_recovery::failed_job(&outcome) {
+                        tracing::info!(attempt = id, job_id, exit_code = ?receipt.exit_code,
+                            "Native managed job ended with a disk-space or disk-quota error");
+                        self.observe_disk_failure(id, Some((&job_id, receipt)))
+                            .await;
+                    }
                 }
                 Some(_) => {}
                 None => return Err(channel.disconnect_error()),
@@ -937,7 +964,7 @@ impl Controller {
                     let _ = tokio::fs::remove_file(controller.file(&id, "active")).await;
                 }
                 controller.active.lock().await.remove(&id);
-                controller.capacity.lock().await.attempts.remove(&id);
+                controller.capacity.lock().await.retire_attempt(&id);
                 controller.leases.lock().await.remove(&id);
                 controller.changed.notify_waiters();
                 return;
@@ -994,7 +1021,7 @@ impl Controller {
             }
             let _ = tokio::fs::remove_file(controller.file(&id, "active")).await;
             controller.active.lock().await.remove(&id);
-            controller.capacity.lock().await.attempts.remove(&id);
+            controller.capacity.lock().await.retire_attempt(&id);
             controller.leases.lock().await.remove(&id);
             controller.changed.notify_waiters();
         })?;
@@ -1085,6 +1112,22 @@ impl Controller {
         purpose: LogPurpose,
     ) -> Result<()> {
         let mut log = self.log_lock.clone().lock_owned().await;
+        if let LogPurpose::CapacityNotice { needs_open_turn } = purpose {
+            // These are independent controller events. Only splice one into
+            // provider stdout between complete lines, before the turn seals.
+            if log.partial_stdout.contains(id) {
+                return Ok(());
+            }
+            if needs_open_turn {
+                let control = self.environments.lock().await.get(id).cloned();
+                let Some(control) = control else {
+                    return Ok(());
+                };
+                if !control.has_open_turn().await {
+                    return Ok(());
+                }
+            }
+        }
         let mut file = tokio::fs::OpenOptions::new()
             .append(true)
             .open(self.file(id, "log"))
@@ -1094,7 +1137,7 @@ impl Controller {
             // A failed best-effort diagnostic cannot become the initiating cause.
             // One fixed metadata write at an execution guard, never per frame.
             if purpose == LogPurpose::Execution {
-                *log = uuid::Uuid::new_v4();
+                log.epoch = uuid::Uuid::new_v4();
                 let controller = self.clone();
                 let id = id.to_owned();
                 let saved = tokio::spawn(async move {
@@ -1120,12 +1163,24 @@ impl Controller {
             data: STANDARD.encode(bytes),
         };
         let changed = self.changed.clone();
-        *log = uuid::Uuid::new_v4();
+        log.epoch = uuid::Uuid::new_v4();
+        let stdout_boundary = if !stderr && purpose == LogPurpose::Execution {
+            bytes.last().map(|last| *last == b'\n')
+        } else {
+            None
+        };
+        let attempt = id.to_owned();
         // Once admitted, keep the observation fence until the buffered write
         // drains, including when a stop aborts the calling output reader.
         tokio::spawn(async move {
-            let _log = log;
             wire::write(&mut file, &event).await?;
+            if let Some(complete) = stdout_boundary {
+                if complete {
+                    log.partial_stdout.remove(&attempt);
+                } else {
+                    log.partial_stdout.insert(attempt);
+                }
+            }
             changed.notify_waiters();
             Ok(())
         })
@@ -1140,14 +1195,35 @@ impl Controller {
         mut reader: impl AsyncRead + Unpin,
     ) -> Result<()> {
         let mut buffer = vec![0u8; 16384];
+        let mut command_output = super::disk_recovery::CommandOutput::default();
         loop {
             let count = reader.read(&mut buffer).await?;
             if count == 0 {
+                if !stderr && let Ok(mut log) = self.log_lock.try_lock() {
+                    log.partial_stdout.remove(id);
+                }
                 return Ok(());
             }
-            self.append(id, stderr, &buffer[..count], LogPurpose::Execution)
+            self.workload_output(id, stderr, &buffer[..count], &mut command_output)
                 .await?;
         }
+    }
+
+    async fn workload_output(
+        &self,
+        id: &str,
+        stderr: bool,
+        bytes: &[u8],
+        command_output: &mut super::disk_recovery::CommandOutput,
+    ) -> Result<()> {
+        if !stderr && command_output.observe(bytes) {
+            tracing::info!(
+                attempt = id,
+                "Native execution reported a disk-space or disk-quota error"
+            );
+            self.observe_disk_failure(id, None).await;
+        }
+        self.append(id, stderr, bytes, LogPurpose::Execution).await
     }
 
     /// Busy journal/physical leases can outlive the previous systemd workload
@@ -2019,6 +2095,7 @@ impl Controller {
                 }
             }
         };
+        self.capacity.lock().await.finish_process(id);
         systemd::stop(id).await?;
         stop.cancel();
         if let Some(task) = environment_task {
@@ -2048,6 +2125,8 @@ impl Controller {
         } else {
             Ok(())
         };
+        self.diagnose_disk_after_exit(id, text(&plan, "runId"))
+            .await;
         consumer_result?;
         stdout_result?;
         stderr_result?;
@@ -2234,7 +2313,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         budget: Arc::new(Mutex::new(budget)),
         mode: Arc::new(Mutex::new(mode)),
         changed: Arc::default(),
-        log_lock: Arc::new(Mutex::new(uuid::Uuid::new_v4())),
+        log_lock: Arc::default(),
         telemetry: health::Telemetry::default(),
         stop: stop.clone(),
         identity,

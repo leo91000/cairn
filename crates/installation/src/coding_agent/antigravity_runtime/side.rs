@@ -234,6 +234,7 @@ impl Task {
                 stderr,
                 Some(worker_stderr.clone()),
                 error_tx,
+                None,
             ))
         } else {
             tokio::spawn(async move {

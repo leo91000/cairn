@@ -165,7 +165,7 @@ async fn parts(body: &str, attachments: &Value, inbox: &Path) -> Result<Vec<Valu
     Ok(parts)
 }
 
-pub fn chat_item(part: &Value) -> Option<Value> {
+fn chat_item(part: &Value, native: bool) -> Option<Value> {
     let id = text(part, "id");
     Some(match text(part, "type") {
         "text" => json!({
@@ -194,13 +194,24 @@ pub fn chat_item(part: &Value) -> Option<Value> {
                 plan["status"] = status.into();
                 plan
             } else if part["tool"] == "bash" {
-                json!({
+                let mut item = json!({
                     "id": id,
                     "type": "command_execution",
                     "command": state["input"]["command"],
                     "aggregated_output": state["output"],
                     "status": status,
-                })
+                });
+                let exit = state["metadata"]["exit"].as_i64();
+                if let Some(exit) = exit {
+                    item["exit_code"] = exit.into();
+                }
+                if native
+                    && (status == "failed" || exit.is_some_and(|exit| exit != 0))
+                    && crate::native::disk_recovery::reports_error(&state["error"])
+                {
+                    item["error"] = "OpenCode Bash reported a local disk-space or disk-quota error (ENOSPC or EDQUOT).".into();
+                }
+                item
             } else {
                 json!({
                     "id": id,
@@ -218,10 +229,18 @@ pub fn chat_item(part: &Value) -> Option<Value> {
     })
 }
 
-fn native_error(error: &Value) -> Error {
+fn native_error(error: &Value, native: bool) -> Error {
     let status = error["data"]["statusCode"]
         .as_u64()
         .or(error["statusCode"].as_u64());
+    if native
+        && status.is_none()
+        && error["data"]["message"]
+            .as_str()
+            .is_some_and(|message| crate::run_output::reports_disk_error(message, true, true))
+    {
+        return super::disk_error();
+    }
     let message = match status {
         Some(400)
             if error["data"]["message"].as_str().is_some_and(|message| {
@@ -358,7 +377,7 @@ impl Turn<'_> {
     }
 
     async fn publish_part(&mut self, part: &Value) -> Result<()> {
-        let Some(item) = chat_item(part) else {
+        let Some(item) = chat_item(part, self.plan["backend"] == "native") else {
             return Ok(());
         };
         let id = text(part, "id").to_owned();
@@ -422,7 +441,10 @@ impl Turn<'_> {
                         self.deliver(&id).await?;
                     }
                 } else if !info["error"].is_null() {
-                    return Err(native_error(&info["error"]));
+                    return Err(native_error(
+                        &info["error"],
+                        self.plan["backend"] == "native",
+                    ));
                 }
             }
             "message.part.updated"
@@ -461,7 +483,10 @@ impl Turn<'_> {
                 }
             }
             "session.error" if props["sessionID"] == self.session => {
-                return Err(native_error(&props["error"]));
+                return Err(native_error(
+                    &props["error"],
+                    self.plan["backend"] == "native",
+                ));
             }
             "question.asked" if self.sessions.contains(text(props, "sessionID")) => {
                 let id = text(props, "id");
@@ -592,7 +617,10 @@ impl Turn<'_> {
             if recovering || !current {
                 return Ok(false);
             }
-            return Err(native_error(&info["error"]));
+            return Err(native_error(
+                &info["error"],
+                self.plan["backend"] == "native",
+            ));
         }
         if info["time"]["completed"].is_null() {
             return Ok(false);
@@ -653,7 +681,7 @@ impl Turn<'_> {
             .into_iter()
             .flatten()
             .filter(|part| part["type"] == "text")
-            .filter_map(chat_item)
+            .filter_map(|part| chat_item(part, false))
             .collect();
         self.receipt.save(&self.receipt_path).await?;
         Ok(true)
@@ -733,7 +761,7 @@ async fn execute(
     let server = tokio::select! {
         result = crate::performance::wait(
             "opencode_startup",
-            Server::start(config, &home, Path::new(text(&plan, "cwd")), &native, Some(&credentials)),
+            Server::start(config, &home, Path::new(text(&plan, "cwd")), &native, Some(&credentials), plan["backend"] == "native"),
         ) => result?,
         () = cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
     };
@@ -832,7 +860,7 @@ async fn execute(
             }
             _ = timer.tick() => turn.poll_inbox().await?,
             event = stream.recv() => {
-                let event = event.ok_or_else(|| Error::bad_gateway("OpenCode event stream closed."))??;
+                let event = event.unwrap_or_else(|| Err(Error::bad_gateway("OpenCode event stream closed.")))?;
                 if turn.on_event(&event).await? {
                     turn.poll_inbox().await?;
                     if turn.pending.is_empty() { return turn.complete().await; }
@@ -845,6 +873,72 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_session_error_diagnoses_disk_pressure_without_forwarding_provider_data() {
+        let error =
+            json!({ "name": "UnknownError", "data": {"message": "PRIVATE OPEN CODE EDQUOT"} });
+        let reported = native_error(&error, true);
+        assert!(reported.message.contains("EDQUOT"));
+        assert!(!reported.message.contains("PRIVATE"));
+        assert!(!native_error(&error, false).message.contains("EDQUOT"));
+        for status in [401, 403, 429, 503] {
+            let provider =
+                json!({"data": {"statusCode": status, "message": "Provider reported EDQUOT"}});
+            let native = native_error(&provider, true);
+            assert_eq!(native.message, native_error(&provider, false).message);
+            assert!(!native.message.contains("EDQUOT"));
+        }
+    }
+
+    #[test]
+    fn a_failed_opencode_edit_reports_native_disk_pressure() {
+        let part = json!({
+            "id": "edit-1", "type": "tool", "tool": "edit",
+            "state": { "status": "error", "error": "ENOSPC: no space left on device" },
+        });
+        let item = chat_item(&part, true).unwrap();
+        assert!(crate::run_output::native_disk_failure_hint(
+            &json!({ "type": "item.completed", "item": item })
+        ));
+    }
+
+    #[test]
+    fn completed_bash_part_can_contain_a_failed_process() {
+        let part = json!({
+            "id": "prt_1",
+            "type": "tool",
+            "tool": "bash",
+            "state": {
+                "status": "completed",
+                "input": { "command": "cargo build" },
+                "output": "No space left on device",
+                "metadata": { "exit": 101 },
+            },
+        });
+        let item = chat_item(&part, true).unwrap();
+        assert_eq!(item["exit_code"], 101);
+        assert!(crate::run_output::native_disk_failure_hint(&json!({
+            "type": "item.completed",
+            "item": item,
+        })));
+    }
+
+    #[test]
+    fn bash_disk_diagnostics_are_bounded_and_native_only() {
+        let part = json!({
+            "id": "bash", "type": "tool", "tool": "bash",
+            "state": { "status": "error", "error": {
+                "message": format!("{} EDQUOT", "PRIVATE".repeat(30_000)),
+            }},
+        });
+        let native = chat_item(&part, true).unwrap();
+        assert!(crate::run_output::native_disk_failure_hint(&json!({
+            "type": "item.completed", "item": native,
+        })));
+        assert!(!native.to_string().contains("PRIVATE"));
+        assert!(chat_item(&part, false).unwrap().get("error").is_none());
+    }
 
     #[test]
     fn todowrite_shows_as_the_agent_plan_once_it_succeeds() {
@@ -876,9 +970,9 @@ mod tests {
         };
 
         // A call still running, or one that failed, did not change the plan.
-        assert!(chat_item(&part("running")).is_none());
-        assert!(chat_item(&part("error")).is_none());
-        let item = chat_item(&part("completed")).unwrap();
+        assert!(chat_item(&part("running"), false).is_none());
+        assert!(chat_item(&part("error"), false).is_none());
+        let item = chat_item(&part("completed"), false).unwrap();
 
         assert_eq!(item["type"], "todo_list");
         assert_eq!(item["status"], "completed");

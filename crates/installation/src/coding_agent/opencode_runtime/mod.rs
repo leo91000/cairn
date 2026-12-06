@@ -16,11 +16,14 @@ use crate::{
 use futures_util::StreamExt;
 use reqwest::{Method, Response, Url};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::Child,
-    sync::{Mutex, mpsc},
+    sync::{Mutex, mpsc, watch},
     task::JoinHandle,
 };
 
@@ -130,6 +133,7 @@ pub(super) struct Server {
     url: Url,
     password: String,
     directory: String,
+    disk_failure: Option<watch::Receiver<Option<Instant>>>,
 }
 
 impl Drop for Server {
@@ -152,6 +156,7 @@ impl Server {
         cwd: &Path,
         native: &Value,
         credentials: Option<&Value>,
+        native_disk_diagnostics: bool,
     ) -> Result<Self> {
         private_dir(home).await?;
         private_dir(&home.join("tmp")).await?;
@@ -209,6 +214,7 @@ impl Server {
             .connect_timeout(Duration::from_secs(3))
             .build()
             .map_err(Error::internal)?;
+        let launched_at = Instant::now();
         let mut child = cmd.spawn().map_err(|_| {
             Error::unavailable(format!(
                 "Unable to start OpenCode. Install OpenCode {MINIMUM} or newer on the server."
@@ -216,8 +222,22 @@ impl Server {
         })?;
         let stdout = child.stdout.take().unwrap();
         let mut stderr = child.stderr.take().unwrap();
+        let (reported_failure, disk_failure) = watch::channel(None);
         let drain = tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+            if !native_disk_diagnostics {
+                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+                return;
+            }
+            let mut scan = crate::run_output::DiskErrorObservation::default();
+            let mut buffer = [0; 8192];
+            while let Ok(count) = stderr.read(&mut buffer).await
+                && count > 0
+            {
+                if let Some(at) = scan.push(&buffer[..count]) {
+                    reported_failure.send_replace(Some(at));
+                }
+            }
+            reported_failure.send_replace(scan.finish());
         });
         let mut server = Self {
             child,
@@ -226,9 +246,20 @@ impl Server {
             url: Url::parse("http://127.0.0.1:1").unwrap(),
             password,
             directory: cwd.to_string_lossy().into_owned(),
+            disk_failure: native_disk_diagnostics.then_some(disk_failure),
         };
         let mut stdout = BufReader::new(stdout);
-        server.url = wait_for_server(&mut stdout).await?;
+        server.url = match wait_for_server(&mut stdout).await {
+            Ok(url) => url,
+            Err(error) => {
+                return Err(classify_transport_failure(
+                    server.disk_failure.clone(),
+                    launched_at,
+                    error,
+                )
+                .await);
+            }
+        };
         server.drains.push(tokio::spawn(async move {
             let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
         }));
@@ -256,26 +287,60 @@ impl Server {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let response = request
-            .timeout(Duration::from_secs(30))
-            .send()
-            .await
-            .map_err(|_| Error::bad_gateway("OpenCode could not complete a session request."))?;
-        if !response.status().is_success() {
-            return Err(Error::bad_gateway(format!(
+        let started_at = Instant::now();
+        let Ok(response) = request.timeout(Duration::from_secs(30)).send().await else {
+            let error = Error::bad_gateway("OpenCode could not complete a session request.");
+            return Err(
+                classify_transport_failure(self.disk_failure.clone(), started_at, error).await,
+            );
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let error = Error::bad_gateway(format!(
                 "OpenCode session request failed (HTTP {}).",
-                response.status().as_u16()
-            )));
+                status.as_u16()
+            ));
+            return Err(self.classify_response_failure(path, response, error).await);
         }
         Ok(response)
     }
 
+    async fn classify_response_failure(
+        &self,
+        path: &str,
+        response: Response,
+        error: Error,
+    ) -> Error {
+        // Health and event subscription fail locally. A model-facing response
+        // can quote an upstream disk error or report a separate rejection.
+        if self.disk_failure.is_some()
+            && matches!(path, "/global/health" | "/event")
+            && response.status().is_server_error()
+            && response_reports_disk_failure(response).await
+        {
+            disk_error()
+        } else {
+            error
+        }
+    }
+
     pub(super) async fn get(&self, path: &str) -> Result<Value> {
+        let started_at = Instant::now();
         let response = self.response(Method::GET, path, None).await?;
         let stream = response.bytes_stream().map(|chunk| {
             chunk.map_err(|_| std::io::Error::other("OpenCode response disconnected."))
         });
-        let bytes = read_bounded(tokio_util::io::StreamReader::new(stream), LIMIT).await?;
+        let bytes = match read_bounded(tokio_util::io::StreamReader::new(stream), LIMIT).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return Err(classify_transport_failure(
+                    self.disk_failure.clone(),
+                    started_at,
+                    error,
+                )
+                .await);
+            }
+        };
         serde_json::from_slice(&bytes)
             .map_err(|_| Error::bad_gateway("OpenCode returned an invalid session response."))
     }
@@ -286,13 +351,16 @@ impl Server {
     }
 
     pub(super) async fn create(&self) -> Result<Value> {
+        let started_at = Instant::now();
         let response = self
             .response(Method::POST, "/session", Some(&json!({})))
             .await?;
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| Error::bad_gateway("OpenCode session creation failed."))?;
+        let Ok(bytes) = response.bytes().await else {
+            let error = Error::bad_gateway("OpenCode session creation failed.");
+            return Err(
+                classify_transport_failure(self.disk_failure.clone(), started_at, error).await,
+            );
+        };
         if bytes.len() > 8192 {
             return Err(Error::bad_gateway(
                 "OpenCode returned an oversized session.",
@@ -303,15 +371,21 @@ impl Server {
     }
 
     pub(super) async fn subscribe(&mut self) -> Result<mpsc::Receiver<Result<Value>>> {
-        let response = self
-            .request(Method::GET, "/event")?
-            .send()
-            .await
-            .map_err(|_| Error::bad_gateway("OpenCode event stream is unavailable."))?;
+        let started_at = Instant::now();
+        let Ok(response) = self.request(Method::GET, "/event")?.send().await else {
+            let error = Error::bad_gateway("OpenCode event stream is unavailable.");
+            return Err(
+                classify_transport_failure(self.disk_failure.clone(), started_at, error).await,
+            );
+        };
         if !response.status().is_success() {
-            return Err(Error::bad_gateway("OpenCode event stream was rejected."));
+            let error = Error::bad_gateway("OpenCode event stream was rejected.");
+            return Err(self
+                .classify_response_failure("/event", response, error)
+                .await);
         }
         let (sender, receiver) = mpsc::channel(64);
+        let disk_failure = self.disk_failure.clone();
         self.drains.push(tokio::spawn(async move {
             let mut stream = response.bytes_stream();
             let mut buffer = Vec::new();
@@ -341,14 +415,50 @@ impl Server {
                     }
                 }
             }
-            let _ = sender
-                .send(Err(Error::bad_gateway(
-                    "OpenCode disconnected before completing its response.",
-                )))
-                .await;
+            let error = Error::bad_gateway("OpenCode disconnected before completing its response.");
+            let recent = crate::run_output::disk_error_window(Instant::now());
+            let error = classify_transport_failure(disk_failure, recent, error).await;
+            let _ = sender.send(Err(error)).await;
         }));
         Ok(receiver)
     }
+}
+
+async fn classify_transport_failure(
+    diagnostics: Option<watch::Receiver<Option<Instant>>>,
+    earliest: Instant,
+    error: Error,
+) -> Error {
+    let Some(mut diagnostics) = diagnostics else {
+        return error;
+    };
+    let relevant = |reported: &Option<Instant>| reported.is_some_and(|at| at >= earliest);
+    // The local HTTP connection can close before the stderr task drains.
+    let _ = tokio::time::timeout(Duration::from_millis(250), diagnostics.wait_for(relevant)).await;
+    if relevant(&diagnostics.borrow()) {
+        disk_error()
+    } else {
+        error
+    }
+}
+
+fn disk_error() -> Error {
+    Error::conflict("OpenCode reported a local disk error (ENOSPC or EDQUOT).")
+}
+
+async fn response_reports_disk_failure(response: Response) -> bool {
+    const DIAGNOSTIC_LIMIT: usize = 8192;
+    let stream = response
+        .bytes_stream()
+        .map(|chunk| chunk.map_err(std::io::Error::other));
+    let mut reader = tokio_util::io::StreamReader::new(stream).take(DIAGNOSTIC_LIMIT as u64);
+    let mut bytes = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(250), reader.read_to_end(&mut bytes)).await;
+    crate::run_output::reports_disk_error(
+        &String::from_utf8_lossy(&bytes),
+        true,
+        bytes.len() < DIAGNOSTIC_LIMIT,
+    )
 }
 
 async fn wait_for_server(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Result<Url> {
@@ -429,7 +539,7 @@ impl Catalog {
             "autoupdate": false,
             "plugin": [],
         });
-        let server = Server::start(&s.config, &home, &home, &native, None).await?;
+        let server = Server::start(&s.config, &home, &home, &native, None, false).await?;
         let value = server.get("/provider").await?;
         *cached = Some((now(), value.clone()));
         Ok(value)
@@ -514,6 +624,7 @@ impl Catalog {
             &home,
             &native,
             Some(&json!({ "auth": auth })),
+            false,
         )
         .await?;
         let raw = server.get("/provider").await?;
@@ -787,6 +898,83 @@ fn provider_name(provider: &Value) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_opencode_http_and_stream_errors_preserve_only_the_disk_diagnosis() {
+        use axum::{Router, http::StatusCode, routing::get};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route(
+                "/global/health",
+                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "PRIVATE OpenCode EDQUOT") }),
+            )
+            .route("/event", get(|| async { "" }))
+            .route(
+                "/unauthorized",
+                get(|| async { (StatusCode::UNAUTHORIZED, "Remote provider EDQUOT") }),
+            )
+            .route(
+                "/session/example",
+                get(|| async {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "Upstream processing failed: EDQUOT",
+                    )
+                }),
+            );
+        let service = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut child = tokio::process::Command::new("sleep");
+        child.arg("30").process_group(0).kill_on_drop(true);
+        let (reported_failure, disk_failure) = watch::channel(None);
+        let mut server = Server {
+            child: child.spawn().unwrap(),
+            drains: Vec::new(),
+            client: reqwest::Client::new(),
+            url: format!("http://{address}").parse().unwrap(),
+            password: "fixture".into(),
+            directory: "/fixture".into(),
+            disk_failure: Some(disk_failure),
+        };
+        let diagnosed = server.get("/global/health").await.unwrap_err();
+        assert!(diagnosed.message.contains("EDQUOT"));
+        assert!(!diagnosed.message.contains("PRIVATE"));
+        server.drains.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            reported_failure.send_replace(Some(Instant::now()));
+        }));
+        let mut events = server.subscribe().await.unwrap();
+        let disconnected = events.recv().await.unwrap().unwrap_err();
+        assert_eq!(disconnected.message, disk_error().message);
+        let unrelated = server.get("/unauthorized").await.unwrap_err();
+        assert!(unrelated.message.contains("HTTP 401"));
+        let upstream = server.get("/session/example").await.unwrap_err();
+        assert!(upstream.message.contains("HTTP 502"));
+        assert!(!upstream.message.contains("EDQUOT"));
+        let expired = classify_transport_failure(
+            server.disk_failure.clone(),
+            Instant::now() + Duration::from_secs(1),
+            Error::bad_gateway("Unrelated connection error"),
+        )
+        .await;
+        assert_eq!(expired.message, "Unrelated connection error");
+
+        server.disk_failure = None;
+        let ordinary = server.get("/global/health").await.unwrap_err();
+        assert!(ordinary.message.contains("HTTP 500"));
+        assert!(!ordinary.message.contains("EDQUOT"));
+        service.abort();
+        let _ = service.await;
+        let (reported_failure, disk_failure) = watch::channel(None);
+        server.disk_failure = Some(disk_failure);
+        server.drains.push(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            reported_failure.send_replace(Some(Instant::now()));
+        }));
+        let error = server.subscribe().await.unwrap_err();
+        assert_eq!(error.message, disk_error().message);
+    }
 
     #[test]
     fn only_stable_releases_from_the_minimum_are_supported() {

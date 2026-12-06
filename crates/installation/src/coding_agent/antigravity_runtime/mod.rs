@@ -225,13 +225,27 @@ pub const PREFLIGHT_FAILED_CODE: &str = "cairn_antigravity_preflight_failed";
 pub const SESSION_UNAVAILABLE_CODE: &str = "cairn_antigravity_session_unavailable";
 
 pub(crate) async fn check_version(config: &Config, env: &Environment) -> Result<[u64; 3]> {
+    let native = std::env::var_os(crate::run_output::NATIVE_ATTEMPT_ENV).is_some();
     let output = bounded_output(
         command(&config.antigravity_bin, &["--version".into()], env, None),
         Duration::from_secs(30),
         4096,
     )
     .await
-    .map_err(|_| Error::coded(503, CLI_UNAVAILABLE_CODE, CLI_UNAVAILABLE))?;
+    .map_err(|error| {
+        if native && crate::run_output::reports_disk_error(&error.message, true, true) {
+            turn::antigravity_disk_error()
+        } else {
+            Error::coded(503, CLI_UNAVAILABLE_CODE, CLI_UNAVAILABLE)
+        }
+    })?;
+    if native
+        && !output.success
+        && (crate::run_output::reports_disk_error(&output.stderr, true, true)
+            || crate::run_output::reports_disk_error(&output.stdout, true, true))
+    {
+        return Err(turn::antigravity_disk_error());
+    }
     let version =
         release(&output.stdout).filter(|_| output.success && supported_version(&output.stdout));
     let Some(version) = version else {

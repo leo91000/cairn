@@ -1,6 +1,6 @@
 //! Trusted per-attempt turn observations, separate from physical retirement.
 use super::{
-    channel::Channel,
+    channel::{Channel, StoragePaused},
     protocol::{Event, Request},
 };
 use crate::error::{Error, Result};
@@ -374,7 +374,24 @@ impl Control {
         .map(StoppedTurn::Finished)
     }
 
-    pub async fn request(&self, mut request: Request) -> Result<Event> {
+    pub async fn request(&self, request: Request) -> Result<Event> {
+        self.request_with_storage_gate(request, None).await
+    }
+
+    pub(crate) async fn resume_with_storage_gate(
+        &self,
+        request: Request,
+        storage_paused: StoragePaused<'_>,
+    ) -> Result<Event> {
+        self.request_with_storage_gate(request, Some(storage_paused))
+            .await
+    }
+
+    async fn request_with_storage_gate(
+        &self,
+        mut request: Request,
+        storage_paused: Option<StoragePaused<'_>>,
+    ) -> Result<Event> {
         let _transition = if matches!(request, Request::ResumeTurn { .. } | Request::Close { .. }) {
             Some(self.transition.lock().await)
         } else {
@@ -457,7 +474,20 @@ impl Control {
                     return Err(Error::unavailable("Native runtime file refresh failed."));
                 }
             }
-            self.mark_dispatch(&request).await?;
+            self.mark_dispatch(&request, storage_paused).await?;
+            if let Some(storage_paused) = storage_paused {
+                return channel
+                    .resume_with_storage_pause(request, storage_paused)
+                    .await;
+            }
+            // A native storage freeze can delay an observation. A late reply
+            // to a read can be discarded by its ID without fencing the guest.
+            if matches!(
+                request,
+                Request::JobStatus { .. } | Request::Activity { .. } | Request::LookupJob { .. }
+            ) {
+                return channel.observe(request).await;
+            }
             return channel.request(request).await;
         }
         if let Some(socket) = guest_socket {
@@ -479,7 +509,7 @@ impl Control {
                 // Host import paths and storage authority never cross into the guest.
                 *plan = crate::microvm::plan::Plan::new(plan.clone()).for_guest();
             }
-            self.mark_dispatch(&request).await?;
+            self.mark_dispatch(&request, None).await?;
             let reply = crate::microvm::host::guest_request(
                 &socket,
                 &crate::microvm::protocol::GuestRequest::Environment { request },
@@ -506,7 +536,11 @@ impl Control {
         Err(Error::unavailable("Execution environment is not ready."))
     }
 
-    async fn mark_dispatch(&self, request: &Request) -> Result<()> {
+    async fn mark_dispatch(
+        &self,
+        request: &Request,
+        storage_paused: Option<StoragePaused<'_>>,
+    ) -> Result<()> {
         if let Request::ResumeTurn { turn_id, .. } = request {
             let mut state = self.state.lock().await;
             if let Some(error) = &state.failure {
@@ -515,12 +549,21 @@ impl Control {
             if state.stopping {
                 return Err(Error::conflict("The execution environment is stopping."));
             }
+            if storage_paused.is_some_and(|paused| paused()) {
+                state.preparing_turn = None;
+                return Err(super::protocol::resume_paused_by_storage());
+            }
             // Both native and VM refreshes have finished. From here on a
             // lost acknowledgement leaves dispatch uncertain.
             state.requested_turn = Some(turn_id.clone());
             state.preparing_turn = None;
         }
         Ok(())
+    }
+
+    pub(crate) async fn has_open_turn(&self) -> bool {
+        let state = self.state.lock().await;
+        state.failure.is_none() && state.starts.keys().any(|id| !state.turns.contains_key(id))
     }
 
     pub async fn begin(&self, turn: &str, offset: u64) -> Result<()> {
@@ -893,6 +936,60 @@ mod tests {
         );
         let error = control.start_offset("next-turn").await.unwrap_err();
         assert_eq!(error.code.as_deref(), Some(ANTIGRAVITY_TURN_NOT_ADMITTED));
+    }
+
+    #[tokio::test]
+    async fn storage_freeze_during_file_refresh_refuses_before_dispatch() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::UnixStream;
+
+        let plan = serde_json::json!({"id":"attempt","runId":"run","turnId":"previous-turn"});
+        let control = Control::for_plan(plan.clone());
+        let (manager, _peer) = UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        control.begin("previous-turn", 0).await.unwrap();
+        control
+            .finished("attempt", "previous-turn", 0, 64)
+            .await
+            .unwrap();
+        let refresh = control.file_refresh.lock().await;
+        let paused = Arc::new(AtomicBool::new(false));
+        let launching = control.clone();
+        let pressure = paused.clone();
+        let admission = tokio::spawn(async move {
+            launching
+                .resume_with_storage_gate(
+                    Request::ResumeTurn {
+                        request_id: "resume".into(),
+                        turn_id: "next-turn".into(),
+                        plan,
+                    },
+                    &|| pressure.load(Ordering::Acquire),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while control.state.lock().await.preparing_turn.as_deref() != Some("next-turn") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        paused.store(true, Ordering::Release);
+        drop(refresh);
+        let error = tokio::time::timeout(Duration::from_secs(2), admission)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error.code.as_deref(),
+            Some(super::super::protocol::RESUME_PAUSED_BY_STORAGE)
+        );
+        let state = control.state.lock().await;
+        assert!(state.requested_turn.is_none());
+        assert!(state.preparing_turn.is_none());
     }
 
     #[tokio::test]

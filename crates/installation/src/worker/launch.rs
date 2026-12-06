@@ -1150,8 +1150,11 @@ impl Execution<'_> {
         }
         .await;
         self.close_account_output(auth_broker).await;
-        let exit = result?;
+        let mut exit = result?;
         let saved = self.checkpoint.snapshot().await;
+        if saved.terminal_disk_failure_in_budget.is_some() {
+            exit.exhausted = false;
+        }
         let retained_completion = self.retained_completion(&saved, &exit);
         #[cfg(feature = "worker-fixture-hooks")]
         if retained_completion.is_some() {
@@ -1175,6 +1178,28 @@ impl Execution<'_> {
         let session = s.store.run(&self.id).await?["sessionId"]
             .as_str()
             .map(str::to_owned);
+        if workspace.prepared["backend"] == "native"
+            && let Some(attempt) = saved.runner_id()
+        {
+            if exit.code != Some(0) {
+                let deadline = self
+                    .checkpoint
+                    .deadline()
+                    .into_iter()
+                    .chain(saved.held_environment.as_ref().map(|held| held.expires_at))
+                    .min();
+                super::held::settle_failed_native_turn_disk_activity(
+                    s,
+                    self.run,
+                    attempt,
+                    self.cancel,
+                    deadline,
+                )
+                .await;
+            } else if saved.held_environment.is_none() {
+                super::held::harvest_native_disk_activity(s, self.run, attempt).await;
+            }
+        }
         let stopped_by_controller =
             !self.cancel.is_cancelled() && !exit.timed_out && !exit.exhausted;
         let managed = matches!(
@@ -1327,10 +1352,9 @@ impl Execution<'_> {
 
     async fn wait_for_next_turn(&mut self, workspace: &mut Workspace) -> Result<bool> {
         let s = self.s;
-        let held = self
-            .checkpoint
-            .snapshot()
-            .await
+        let saved = self.checkpoint.snapshot().await;
+        let native = saved.native_execution(self.run);
+        let held = saved
             .held_environment
             .ok_or_else(|| Error::conflict("Missing retained environment identity."))?;
         s.worker.held.lock().await.insert(self.id.clone());
@@ -1343,6 +1367,7 @@ impl Execution<'_> {
                 .map_or(held.expires_at, |deadline| deadline.min(held.expires_at))
         };
         let expired = || checkpoint.expired() || now() >= held.expires_at;
+        let mut disk_results_seen = Vec::new();
         let result = async {
             if let Some(account) = self.account.take() {
                 s.accounts.release(s, &account).await?;
@@ -1434,10 +1459,14 @@ impl Execution<'_> {
                     return Ok(HeldTurn::Resume);
                 }
                 let id = self.id.clone();
-                let pending = s.store.read(move |db| {
-                    let jobs: i64 = db.0.query_row("SELECT count(*) FROM background_jobs WHERE run_id=? AND (outcome IS NULL OR json_extract(outcome,'$.state')='running')", [id], |row| row.get(0))?;
-                    Ok(jobs > 0)
+                let (pending, recovering) = s.store.read(move |db| {
+                    Ok((super::jobs::has_pending_job(db, &id, None)?, super::jobs::has_recovering_job(db, &id)?))
                 }).await?;
+                if recovering {
+                    // The node already received a settled receipt. Its guest may
+                    // be frozen at the shared disk reserve during classification.
+                    continue;
+                }
                 let activity = super::held::observe(
                     s,
                     self.run,
@@ -1452,7 +1481,14 @@ impl Execution<'_> {
                     return Ok(HeldTurn::Expired);
                 }
                 match activity {
-                    Ok(crate::background_jobs::protocol::Event::Activity { jobs, containers, .. }) => {
+                    Ok(crate::background_jobs::protocol::Event::Activity { jobs, containers, disk, .. }) => {
+                        if let Some(disk) = disk {
+                            let pending = disk.pending;
+                            super::held::record_disk_activity(s, &self.id, &held.attempt, &mut disk_results_seen, disk).await?;
+                            if pending {
+                                continue;
+                            }
+                        }
                         if !pending && !jobs && !containers {
                             if let Some(retirement) = self.close_idle_environment().await? {
                                 return Ok(retirement);
@@ -1520,6 +1556,16 @@ impl Execution<'_> {
                 .deadline()
                 .map_or(held.expires_at, |deadline| deadline.min(held.expires_at))
         });
+        if native {
+            tokio::join!(
+                super::jobs::harvest_retiring_native_jobs(s, self.run, &held.attempt),
+                async {
+                    if reached_deadline {
+                        super::held::harvest_native_disk_activity(s, self.run, &held.attempt).await;
+                    }
+                },
+            );
+        }
         let interruption = result
             .err()
             .or(early_failure)
@@ -1528,12 +1574,14 @@ impl Execution<'_> {
         let original_hold = held.clone();
         self.checkpoint
             .decide(move |state, db| {
-                super::jobs::unknown(
-                    db,
-                    &id,
-                    &original_hold.attempt,
-                    "Background supervision ended before job completion was confirmed.",
-                )?;
+                if !native {
+                    super::jobs::unknown(
+                        db,
+                        &id,
+                        &original_hold.attempt,
+                        "Background supervision ended before job completion was confirmed.",
+                    )?;
+                }
                 let Some(retiring) = state.held_environment.take() else {
                     // Idle closure released the hold before the helper request.
                     // A follow-up may already own the checkpoint now.

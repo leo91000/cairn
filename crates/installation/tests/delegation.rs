@@ -1256,6 +1256,8 @@ impl SnapshotRunner {
                 runner.jobs.lock().await.insert(
                     job_id.clone(),
                     Outcome::Finished {
+                        disk_error: None,
+                        disk_recovery: None,
                         receipt: Receipt {
                             exit_code,
                             signal: None,

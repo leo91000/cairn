@@ -22,7 +22,7 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin},
-    sync::mpsc,
+    sync::{mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -177,7 +177,7 @@ fn input(body: &str, attachments: &Value, inbox: &Path) -> String {
 }
 
 /// The Cairn conversation item for one native step, or `None` for steps users never see.
-pub(super) fn step_item(id: &str, step: &Value, text_so_far: &str) -> Option<Value> {
+pub(super) fn step_item(id: &str, step: &Value, text_so_far: &str, native: bool) -> Option<Value> {
     let status = match text(step, "state") {
         "DONE" => "completed",
         "ERROR" | "CANCELED" | "CANCELLED" => "failed",
@@ -202,13 +202,23 @@ pub(super) fn step_item(id: &str, step: &Value, text_so_far: &str) -> Option<Val
                 .unwrap_or_default();
             let parameters = &info["parameters"];
             if name == "run_command" {
-                json!({
+                let error = info["error"]["message"].as_str();
+                let mut item = json!({
                     "id": id,
                     "type": "command_execution",
                     "command": parameters["CommandLine"],
-                    "aggregated_output": info["output"].as_str().or(info["error"]["message"].as_str()).unwrap_or_default(),
+                    "aggregated_output": info["output"].as_str().or(error).unwrap_or_default(),
                     "status": status,
-                })
+                });
+                if native
+                    && status == "failed"
+                    && error.is_some_and(|error| {
+                        crate::run_output::reports_disk_error(error, true, true)
+                    })
+                {
+                    item["error"] = DISK_ERROR_MESSAGE.into();
+                }
+                item
             } else if name == "call_mcp_tool" {
                 json!({
                     "id": id,
@@ -961,10 +971,11 @@ impl Turn<'_> {
             _ => {}
         }
         self.replayable = false;
+        let native = self.plan["backend"] == "native";
         if self.finished.contains(&index) {
             if matches!(self.transport, Transport::Acp(_))
                 && matches!(text(step, "step_type"), "file_change" | "tool")
-                && let Some(item) = step_item(&self.item_id(index), step, "")
+                && let Some(item) = step_item(&self.item_id(index), step, "", native)
             {
                 emit(
                     &self.events,
@@ -1005,7 +1016,7 @@ impl Turn<'_> {
         } else {
             &entry.1
         };
-        let Some(item) = step_item(&id, step, content) else {
+        let Some(item) = step_item(&id, step, content, native) else {
             return Ok(());
         };
         if acp_preview {
@@ -1130,6 +1141,7 @@ impl Turn<'_> {
         stderr_error: Option<&Value>,
         diagnostic_complete: bool,
         acknowledged: bool,
+        disk_reported: bool,
     ) -> Result<bool> {
         let correlated = self.unanswered.len() == 1;
         let Some(id) = self.unanswered.pop_front() else {
@@ -1141,6 +1153,16 @@ impl Turn<'_> {
             && text(result, "status") != "SUCCESS"
             && expired_token(stderr_error.filter(|_| correlated), text(result, "error"));
         let acp = matches!(self.transport, Transport::Acp(_));
+        let verified_diagnostic = correlated && diagnostic_complete && stderr_error.is_some();
+        let provider_outcome =
+            verified_diagnostic && stderr_error.is_some_and(confirmed_provider_diagnostic);
+        let explicit_disk_error =
+            crate::run_output::reports_disk_error(text(result, "error"), true, true);
+        let disk_failure = self.plan["backend"] == "native"
+            && result["status"] == "ERROR"
+            && !token_expired
+            && !provider_outcome
+            && (explicit_disk_error || (disk_reported && !(acp && verified_diagnostic)));
         let renew = token_expired && !self.paid_retry && (diagnostic_complete || !acp);
         // ACP can persist a prompt before streaming any output. Renew from
         // saved history only when Cairn saw the input reach the native turn.
@@ -1166,6 +1188,9 @@ impl Turn<'_> {
                 // Stream-json acknowledges the native user step before answering.
                 self.resend.push(id.clone());
             }
+        }
+        if disk_failure {
+            return Err(antigravity_disk_error());
         }
         match text(result, "status") {
             "SUCCESS" => self.replayable = false,
@@ -1356,7 +1381,7 @@ async fn execute(
         if let Some(receipt) = &saved {
             receipt.replay_deliveries(&events).await?;
         }
-        return report_uncertain_retry(&events).await;
+        return report_uncertain_retry(&events, false).await;
     }
     let manual_resume = plan["antigravityManualResume"] == true;
     let input_never_started = plan["antigravityInputNeverStarted"] == true;
@@ -1384,7 +1409,7 @@ async fn execute(
         // Local hints can choose the payload and transport of an authorized
         // Resume. They cannot establish that an automatic resend is safe.
         if text(&plan, "sessionId").is_empty() {
-            return report_unconfirmed_acp(&events).await;
+            return report_unconfirmed_acp(&events, false).await;
         }
         return failure::report(
             &events,
@@ -1415,7 +1440,7 @@ async fn execute(
         // Stop can requeue a message that agy accepted before it streamed an
         // acknowledgement. The saved conversation cannot settle that delivery.
         receipt.replay_deliveries(&events).await?;
-        return report_unconfirmed_acp(&events).await;
+        return report_unconfirmed_acp(&events, false).await;
     }
     let continue_saved_session = manual_resume
         && !input_never_started
@@ -1444,7 +1469,7 @@ async fn execute(
             )
             .await;
         }
-        return report_unconfirmed_acp(&events).await;
+        return report_unconfirmed_acp(&events, false).await;
     }
     let mut replayable = retry_authorized
         || input_never_started
@@ -1514,6 +1539,7 @@ async fn execute(
         // Credential files never stay on an execution node's disk after this launch.
         let _files = CredentialFiles(home.clone());
         super::prepare_native_home(config, &home, Some(&credentials)).await?;
+        let launching_at = Instant::now();
         let (mut child, use_acp) = launch(
             config,
             &home,
@@ -1530,13 +1556,13 @@ async fn execute(
             // interrupted input never reached Antigravity.
             group.stop();
             let _ = child.wait().await;
-            return report_unconfirmed_acp(&events).await;
+            return report_unconfirmed_acp(&events, false).await;
         }
         if renewal == 0 && (use_acp || receipt.acp || ambiguous_receipt) && continue_saved_session {
             if !receipt.delivered.contains(initial) {
                 group.stop();
                 let _ = child.wait().await;
-                return report_unconfirmed_acp(&events).await;
+                return report_unconfirmed_acp(&events, false).await;
             }
             message = RESUME_SAVED_ACP.into();
             attachments = json!([]);
@@ -1546,10 +1572,14 @@ async fn execute(
         // queued message's failure cannot overwrite the preceding result.
         let (error_tx, mut error_rx) = mpsc::channel::<ProviderDiagnostic>(8);
         let worker_stderr = Arc::new(acp::WorkerStderr::default());
-        let drain = tokio::spawn(drain_provider_stderr(
+        let (reported_disk_failure, disk_failure) = watch::channel(None);
+        let native = plan["backend"] == "native";
+        let disk_failure = native.then_some(disk_failure);
+        let mut drain = tokio::spawn(drain_provider_stderr(
             stderr,
             use_acp.then(|| worker_stderr.clone()),
             error_tx,
+            native.then_some(reported_disk_failure),
         ));
         // Keep partial lines even as the execution polls its inbox and timers.
         let (line_tx, mut lines) = mpsc::channel::<Result<String>>(64);
@@ -1568,9 +1598,19 @@ async fn execute(
                 Err(error) => {
                     group.stop();
                     let _ = child.wait().await;
+                    if disk_failure.is_some() {
+                        let _ = tokio::time::timeout(Duration::from_millis(250), &mut drain).await;
+                    }
                     drain.abort();
                     if mode == Mode::Plan {
                         let _ = tokio::fs::remove_dir_all(&home).await;
+                    }
+                    if !cancel.is_cancelled()
+                        && (error.message == crate::coding_agent::acp::CLOSED_BEFORE_REPLY
+                            || error.is_internal())
+                        && reported_disk_error(disk_failure.as_ref(), launching_at)
+                    {
+                        return Err(antigravity_disk_error());
                     }
                     return Err(error);
                 }
@@ -1638,7 +1678,8 @@ async fn execute(
                 }
                 turn.initialize(&init).await?;
             } else if retry_authorized {
-                await_paid_init(&mut turn, &mut lines, &mut error_rx).await?;
+                await_paid_init(&mut turn, &mut lines, &mut error_rx, disk_failure.as_ref())
+                    .await?;
             }
             if cancel.is_cancelled() {
                 return Err(Error::bad_gateway(STOPPED));
@@ -1648,8 +1689,20 @@ async fn execute(
         }
         .await;
         let outcome = match submission {
-            Ok(()) if use_acp => drive_acp(&mut turn, &mut error_rx, &cancel).await,
-            Ok(()) => drive(&mut turn, &mut child, &mut lines, &mut error_rx, &cancel).await,
+            Ok(()) if use_acp => {
+                drive_acp(&mut turn, &mut error_rx, &cancel, disk_failure.as_ref()).await
+            }
+            Ok(()) => {
+                drive(
+                    &mut turn,
+                    &mut child,
+                    &mut lines,
+                    &mut error_rx,
+                    &cancel,
+                    disk_failure.as_ref(),
+                )
+                .await
+            }
             Err(error) => Err(error),
         };
         if outcome.is_err() {
@@ -1657,24 +1710,16 @@ async fn execute(
             // Keep the original error if forwarding the final activity also fails.
             let _ = turn.finish_interrupted_acp_prompt(false).await;
         }
-        let outcome = match outcome {
-            Err(error)
-                if retry_authorized
-                    && turn.stop.submitted
-                    && !cancel.is_cancelled()
-                    && error.code.is_none() =>
-            {
-                report_uncertain_retry(&events).await
-            }
-            Err(error)
-                if use_acp
-                    && turn.submission_started
-                    && !cancel.is_cancelled()
-                    && error.code.is_none() =>
-            {
-                report_unconfirmed_acp(&events).await
-            }
-            outcome => outcome,
+        let outcome = if cancel.is_cancelled() {
+            outcome
+        } else {
+            settle_uncertain_submission(
+                outcome,
+                &events,
+                retry_authorized && turn.stop.submitted,
+                use_acp && turn.submission_started,
+            )
+            .await
         };
         turn.sides.stop();
         receipt = std::mem::take(&mut turn.receipt);
@@ -1736,24 +1781,66 @@ async fn execute(
     unreachable!("the renewal loop returns")
 }
 
-async fn report_unconfirmed_acp<T>(events: &mpsc::Sender<Value>) -> Result<T> {
-    failure::report(
+async fn settle_uncertain_submission<T>(
+    outcome: Result<T>,
+    events: &mpsc::Sender<Value>,
+    paid_submitted: bool,
+    acp_submitted: bool,
+) -> Result<T> {
+    let Err(error) = &outcome else {
+        return outcome;
+    };
+    let disk = error.code.as_deref() == Some(crate::error::NATIVE_DISK_IO_FAILURE);
+    if error.code.is_some() && !disk {
+        return outcome;
+    }
+    if paid_submitted {
+        return report_uncertain_retry(events, disk).await;
+    }
+    if acp_submitted {
+        return report_unconfirmed_acp(events, disk).await;
+    }
+    outcome
+}
+
+async fn report_unconfirmed_acp<T>(events: &mpsc::Sender<Value>, disk: bool) -> Result<T> {
+    report_unconfirmed_input(
         events,
-        json!({
-            "code": "antigravity_acp_unconfirmed",
-            "message": "Cairn could not confirm what happened in the interrupted Antigravity turn. Send a new message to continue.",
-            "requiresFreshInput": true,
-        }),
+        "antigravity_acp_unconfirmed",
+        "Cairn could not confirm what happened in the interrupted Antigravity turn. Send a new message to continue.",
+        disk,
     )
     .await
 }
 
-async fn report_uncertain_retry<T>(events: &mpsc::Sender<Value>) -> Result<T> {
+async fn report_uncertain_retry<T>(events: &mpsc::Sender<Value>, disk: bool) -> Result<T> {
+    report_unconfirmed_input(
+        events,
+        "antigravity_retry_unconfirmed",
+        failure::RETRY_UNCONFIRMED_MESSAGE,
+        disk,
+    )
+    .await
+}
+
+async fn report_unconfirmed_input<T>(
+    events: &mpsc::Sender<Value>,
+    code: &str,
+    message: &str,
+    disk: bool,
+) -> Result<T> {
+    let message = if disk {
+        format!(
+            "Cairn could not record the turn due to a local disk-space or disk-quota error (ENOSPC or EDQUOT). {message}"
+        )
+    } else {
+        message.to_owned()
+    };
     failure::report(
         events,
         json!({
-            "code": "antigravity_retry_unconfirmed",
-            "message": failure::RETRY_UNCONFIRMED_MESSAGE,
+            "code": code,
+            "message": message,
             "requiresFreshInput": true,
         }),
     )
@@ -1778,6 +1865,7 @@ async fn await_paid_init(
     turn: &mut Turn<'_>,
     lines: &mut mpsc::Receiver<Result<String>>,
     errors: &mut mpsc::Receiver<ProviderDiagnostic>,
+    disk_failure: Option<&watch::Receiver<Option<Instant>>>,
 ) -> Result<()> {
     let initialization = async {
         while let Some(line) = lines.recv().await.transpose()? {
@@ -1794,16 +1882,27 @@ async fn await_paid_init(
             }
             return turn.initialize(&event).await;
         }
-        if let Some(error) = receive_provider_error(errors).await.error {
-            if session_not_found(&error, &turn.conversation) {
-                return Err(unavailable_session());
+        let since = crate::run_output::disk_error_window(Instant::now());
+        let provider = receive_provider_error(errors).await.error;
+        match provider {
+            Some(error) if session_not_found(&error, &turn.conversation) => {
+                Err(unavailable_session())
             }
-            let diagnostic = failure::normalize(Some(&error), "", true, failure::Recovery::Manual);
-            return Err(Error::bad_gateway(text(&diagnostic, "message")));
+            error
+                if !error.as_ref().is_some_and(confirmed_provider_diagnostic)
+                    && reported_disk_error(disk_failure, since) =>
+            {
+                Err(antigravity_disk_error())
+            }
+            Some(error) => {
+                let diagnostic =
+                    failure::normalize(Some(&error), "", true, failure::Recovery::Manual);
+                Err(Error::bad_gateway(text(&diagnostic, "message")))
+            }
+            None => Err(Error::bad_gateway(
+                "Antigravity closed before confirming the saved session.",
+            )),
         }
-        Err(Error::bad_gateway(
-            "Antigravity closed before confirming the saved session.",
-        ))
     };
     tokio::time::timeout(Duration::from_secs(30), initialization)
         .await
@@ -1819,10 +1918,22 @@ pub(super) struct DiagnosticRead {
     timed_out: bool,
 }
 
+pub(super) const DISK_ERROR_MESSAGE: &str =
+    "Antigravity reported a local disk error (ENOSPC or EDQUOT).";
+
+pub(super) fn antigravity_disk_error() -> Error {
+    Error::coded(
+        409,
+        crate::run_output::NATIVE_DISK_FAILURE_CODE,
+        DISK_ERROR_MESSAGE,
+    )
+}
+
 pub(super) async fn drain_provider_stderr(
     stderr: tokio::process::ChildStderr,
     capture: Option<Arc<acp::WorkerStderr>>,
     errors: mpsc::Sender<ProviderDiagnostic>,
+    disk_failure: Option<watch::Sender<Option<Instant>>>,
 ) {
     let mut reader = BufReader::new(stderr);
     loop {
@@ -1838,6 +1949,11 @@ pub(super) async fn drain_provider_stderr(
             capture.record(&line);
         }
         let line = line_text(&line);
+        if let Some(seen) = &disk_failure
+            && crate::run_output::reports_disk_error(&line, true, true)
+        {
+            seen.send_replace(Some(Instant::now()));
+        }
         let line = line.trim_start();
         if line.starts_with("AGY_ERROR:")
             && errors.send(parse_agy_error(line).ok_or(())).await.is_err()
@@ -1845,6 +1961,13 @@ pub(super) async fn drain_provider_stderr(
             break;
         }
     }
+}
+
+fn reported_disk_error(
+    diagnostics: Option<&watch::Receiver<Option<Instant>>>,
+    since: Instant,
+) -> bool {
+    diagnostics.is_some_and(|seen| seen.borrow().is_some_and(|at| at >= since))
 }
 
 impl DiagnosticRead {
@@ -1914,10 +2037,15 @@ pub(super) async fn apply_acp_stderr(
     structured
 }
 
+fn confirmed_provider_diagnostic(error: &Value) -> bool {
+    failure::confirms_provider_failure(error) || expired_token(Some(error), "")
+}
+
 async fn drive_acp(
     turn: &mut Turn<'_>,
     errors: &mut mpsc::Receiver<ProviderDiagnostic>,
     cancel: &CancellationToken,
+    disk_failure: Option<&watch::Receiver<Option<Instant>>>,
 ) -> Result<Outcome> {
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     loop {
@@ -1960,10 +2088,17 @@ async fn drive_acp(
             }
             message = session.receive() => {
                 let Some(message) = message? else {
+                    let since = crate::run_output::disk_error_window(Instant::now());
                     turn.finish_interrupted_acp_prompt(false).await?;
                     let diagnostic = receive_acp_diagnostics(errors, Duration::from_secs(1)).await;
+                    let verified = diagnostic.verified_error();
+                    if !verified.is_some_and(confirmed_provider_diagnostic)
+                        && reported_disk_error(disk_failure, since)
+                    {
+                        return Err(antigravity_disk_error());
+                    }
                     return turn
-                        .report_failure(diagnostic.verified_error(), "", true, Refusal::Unknown)
+                        .report_failure(verified, "", true, Refusal::Unknown)
                         .await;
                 };
 
@@ -1992,14 +2127,12 @@ async fn drive_acp(
                             diagnostic,
                             acknowledged,
                         } => {
+                            let since = crate::run_output::disk_error_window(Instant::now());
                             let structured = apply_acp_stderr(&mut result, errors).await;
                             // A structured diagnostic must substantiate the refusal
                             // on its own unless stderr also verified the ACP warning.
                             let native_error = structured.verified_error();
-                            let verified_structured = native_error.is_some_and(|error| {
-                                failure::confirms_provider_failure(error)
-                                    || expired_token(Some(error), "")
-                            });
+                            let verified_structured = native_error.is_some_and(confirmed_provider_diagnostic);
                             let warning = match &diagnostic {
                                 Some(acp::NativeWarning::Complete(warning)) => {
                                     Some(json!({ "short_error": warning }))
@@ -2022,7 +2155,13 @@ async fn drive_acp(
                                 && (verified_structured || warning.is_some());
                             let error = native_error.or(warning);
                             let finished = turn
-                                .on_result(&result, error, complete, acknowledged || complete)
+                                .on_result(
+                                    &result,
+                                    error,
+                                    complete,
+                                    acknowledged || complete,
+                                    reported_disk_error(disk_failure, since),
+                                )
                                 .await?;
 
                             if turn.renew {
@@ -2049,6 +2188,7 @@ async fn drive(
     lines: &mut mpsc::Receiver<Result<String>>,
     errors: &mut mpsc::Receiver<ProviderDiagnostic>,
     cancel: &CancellationToken,
+    disk_failure: Option<&watch::Receiver<Option<Instant>>>,
 ) -> Result<Outcome> {
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     let mut stdout_complete = true;
@@ -2062,6 +2202,7 @@ async fn drive(
             }
             line = lines.recv() => {
                 let Some(line) = line.transpose()? else {
+                    let since = crate::run_output::disk_error_window(Instant::now());
                     let mut first_error = None;
                     let status = loop {
                         tokio::select! {
@@ -2080,10 +2221,12 @@ async fn drive(
                     }
                     return match &first_error {
                         Some(error) if session_not_found(error, &turn.conversation) => Err(unavailable_session()),
+                        error if !error.as_ref().is_some_and(confirmed_provider_diagnostic)
+                            && reported_disk_error(disk_failure, since) => Err(antigravity_disk_error()),
                         Some(error) => {
                             turn.report_failure(Some(error), "", turn.unanswered.len() <= 1, Refusal::Unknown).await
                         }
-                        None if turn.paid_retry => report_uncertain_retry(&turn.events).await,
+                        None if turn.paid_retry => report_uncertain_retry(&turn.events, false).await,
                         None if matches!(turn.recovery(false, false), failure::Recovery::FollowUp) => {
                             turn.report_failure(None, "", false, Refusal::Unknown).await
                         }
@@ -2098,6 +2241,7 @@ async fn drive(
                     "init" => turn.initialize(&event).await?,
                     "step_update" => turn.on_step(&event["step_update"]).await?,
                     "result" => {
+                        let since = crate::run_output::disk_error_window(Instant::now());
                         let diagnostic = if event["result"]["status"] == "ERROR" {
                             receive_provider_error(errors).await
                         } else {
@@ -2108,7 +2252,13 @@ async fn drive(
                             && !diagnostic.damaged
                             && !diagnostic.timed_out;
                         if turn
-                            .on_result(&event["result"], diagnostic.error.as_ref(), complete, true)
+                            .on_result(
+                                &event["result"],
+                                diagnostic.error.as_ref(),
+                                complete,
+                                true,
+                                reported_disk_error(disk_failure, since),
+                            )
                             .await?
                         {
                             turn.poll_inbox(errors).await?;
@@ -2131,6 +2281,53 @@ async fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_native_receipt_error_preserves_disk_evidence_and_requires_fresh_input() {
+        for (paid, code) in [
+            (false, "antigravity_acp_unconfirmed"),
+            (true, "antigravity_retry_unconfirmed"),
+        ] {
+            let (events, mut received) = mpsc::channel(1);
+            let failed_write: Result<()> = Err(Error::coded(
+                409,
+                crate::error::NATIVE_DISK_IO_FAILURE,
+                "PRIVATE EDQUOT",
+            ));
+            let terminal = settle_uncertain_submission(failed_write, &events, paid, !paid)
+                .await
+                .unwrap_err();
+            assert_eq!(terminal.code.as_deref(), Some(code));
+            let frame = received.recv().await.unwrap();
+            assert_eq!(frame["error"]["requiresFreshInput"], true);
+            assert!(crate::run_output::native_disk_failure_hint(&frame));
+            assert!(!frame.to_string().contains("PRIVATE"));
+        }
+    }
+
+    #[tokio::test]
+    async fn antigravity_startup_stderr_sets_only_the_disk_symptom() {
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "printf 'PRIVATE ANTIGRAVITY ENOSPC\\n' >&2; exit 1"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (send, mut diagnostics) = mpsc::channel(8);
+        let started_at = Instant::now();
+        let (reported, disk_failure) = watch::channel(None);
+        drain_provider_stderr(stderr, None, send, Some(reported)).await;
+        assert!(!child.wait().await.unwrap().success());
+        assert!(reported_disk_error(Some(&disk_failure), started_at));
+        assert!(!reported_disk_error(
+            Some(&disk_failure),
+            Instant::now() + Duration::from_secs(1),
+        ));
+        assert!(diagnostics.recv().await.is_none());
+        let error = antigravity_disk_error();
+        assert!(error.message.contains("ENOSPC"));
+        assert!(!error.message.contains("PRIVATE"));
+    }
 
     #[test]
     fn stop_with_an_unsettled_acp_receipt_only_restores_a_new_initial_input() {
@@ -2179,6 +2376,7 @@ mod tests {
                 "tool_info": { "name": "run_command", "parameters": { "CommandLine": "ls" }, "output": "file" },
             }),
             "",
+            false,
         )
         .unwrap();
         assert_eq!(command["type"], "command_execution");
@@ -2197,6 +2395,7 @@ mod tests {
                 },
             }),
             "",
+            false,
         )
         .unwrap();
         assert_eq!(mcp["server"], "cairn_workspace");
@@ -2204,7 +2403,25 @@ mod tests {
         assert_eq!(mcp["status"], "failed");
         assert_eq!(mcp["error"], "denied");
 
-        assert!(step_item("c", &json!({ "step_type": "checkpoint" }), "").is_none());
+        assert!(step_item("c", &json!({ "step_type": "checkpoint" }), "", false).is_none());
+    }
+
+    #[test]
+    fn native_command_keeps_disk_failure_evidence_beside_present_output() {
+        let step = json!({
+            "step_type": "tool", "state": "ERROR", "tool_name": "run_command",
+            "tool_info": {
+                "parameters": {"CommandLine":"touch result"},
+                "output": "",
+                "error": {"message":"PRIVATE WORKSPACE EDQUOT"},
+            }
+        });
+        let item = step_item("command", &step, "", true).unwrap();
+        assert_eq!(item["aggregated_output"], "");
+        assert_eq!(item["error"], DISK_ERROR_MESSAGE);
+        assert!(crate::run_output::native_disk_failure_hint(
+            &json!({"type":"item.completed","item":item}),
+        ));
     }
 
     #[test]

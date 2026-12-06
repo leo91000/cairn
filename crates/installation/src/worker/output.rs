@@ -301,6 +301,19 @@ pub(super) async fn record(
         record_raw(s, id, "output", raw, secrets, log_total).await?;
         return Ok(false);
     };
+    if event["type"] == "runtime.disk_failure_hint" {
+        // A provider can finish before the controller's recovery probe.
+        // Preserve the reported symptom in the sealed turn's activity.
+        let run = id.to_owned();
+        let scoped = checkpoint.snapshot().await.runner_id().map(str::to_owned);
+        s.store.write(move |db| {
+            let message = "An execution process reported a disk-space or disk-quota error. Check the workspace quota and the failing path before retrying.";
+            db.event(&run, &EventKind::EngineNotice, message, Some(&json!({
+                "level": "warning", "message": message, "diskFailureAttempt": scoped,
+            })))
+        }).await?;
+        return Ok(false);
+    }
     if event["type"] == "runtime.disk_notice" {
         let event = run_output::payload(&event, secrets);
         let message = text(&event, "text").to_owned();
@@ -528,7 +541,7 @@ pub(super) async fn record(
         // Even an exhausted log budget cannot certify an unsupported protocol.
         checkpoint.mark_progress_incomplete().await?;
     }
-    let exhausted = run_output::exhausted(&event);
+    let exhausted = event["runtimeDiskFailure"] != true && run_output::exhausted(&event);
     // Every activity item has its own detail limit, regardless of earlier output.
     let conversation = run_output::conversation_item(&event)
         || CONVERSATION_EVENTS.contains(&text(&event, "type"))
@@ -696,9 +709,10 @@ async fn store_event(
     }
 
     let provider_failure = event["type"] == "turn.failed";
+    let retryable_provider_failure = provider_failure && event["runtimeDiskFailure"] != true;
     let controller_failure = event["type"] == "runner.failed";
-    let antigravity_probe_failed =
-        provider_failure && event["error"]["code"] == crate::antigravity::CLI_UNAVAILABLE_CODE;
+    let antigravity_probe_failed = retryable_provider_failure
+        && event["error"]["code"] == crate::antigravity::CLI_UNAVAILABLE_CODE;
     let failure = text(&event["error"], "message");
     let failure = if provider_failure && failure.is_empty() {
         "Agent turn failed."
@@ -709,14 +723,14 @@ async fn store_event(
         let message = truncate(&run_output::redact(failure, secrets), ERROR_LIMIT);
         let mut error = run_output::payload(&event["error"], secrets);
         error["message"] = message.clone().into();
-        let antigravity = (antigravity_adapter && provider_failure)
+        let antigravity = (antigravity_adapter && retryable_provider_failure)
             .then(|| crate::antigravity::retry_cause(&error))
             .flatten();
         let antigravity_retry = antigravity
             .is_some()
             .then(|| error["retryAfterMs"].as_i64());
         let cause = antigravity.or_else(|| {
-            provider_failure
+            retryable_provider_failure
                 .then(|| crate::run_retry::Cause::classify(&error))
                 .flatten()
         });
@@ -752,7 +766,7 @@ async fn store_event(
         changed = true;
     }
     let antigravity_unavailable_session = antigravity_adapter
-        && provider_failure
+        && retryable_provider_failure
         && event["error"]["code"] == crate::antigravity::SESSION_UNAVAILABLE_CODE;
     if antigravity_unavailable_session {
         changes.session_id = Some(None);
@@ -765,7 +779,7 @@ async fn store_event(
     }
     let antigravity_retry = failure.as_ref().and_then(|(_, _, retry)| *retry);
     let antigravity_quota_refusal = antigravity_adapter
-        && provider_failure
+        && retryable_provider_failure
         && (event["error"]["accountQuotaExhausted"] == true || run_output::exhausted(event));
     checkpoint
         .record_event(

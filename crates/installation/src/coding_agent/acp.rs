@@ -22,6 +22,7 @@ use tokio::{
     task::{AbortHandle, JoinHandle},
 };
 
+pub(super) const CLOSED_BEFORE_REPLY: &str = "The ACP agent closed before responding.";
 const MAX_LINE: u64 = 16_000_000;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const SESSION_ID_MISMATCH: &str = "acp_session_identity_mismatch";
@@ -182,7 +183,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             let opened = self
                 .call_with_events("session/new", params, SETUP_TIMEOUT, on_event)
                 .await?
-                .map_err(|error| method_failure("session/new", error.code))?;
+                .map_err(|error| method_failure("session/new", &error))?;
             if !opened["sessionId"]
                 .as_str()
                 .is_some_and(|id| !id.is_empty())
@@ -210,13 +211,14 @@ impl<W: AsyncWrite + Unpin> Client<W> {
             Err(error)
                 if method == "session/resume"
                     && self.capabilities["loadSession"] == true
-                    && matches!(error.code, -32601 | -32603) =>
+                    && matches!(error.code, -32601 | -32603)
+                    && !native_disk_failure(&error) =>
             {
                 self.call_with_events("session/load", params, SETUP_TIMEOUT, on_event)
                     .await?
-                    .map_err(|error| method_failure("session/load", error.code))?
+                    .map_err(|error| method_failure("session/load", &error))?
             }
-            opened => opened.map_err(|error| method_failure(method, error.code))?,
+            opened => opened.map_err(|error| method_failure(method, &error))?,
         };
         // Older agents omit the ID when reopening the session.
         if result.is_null() {
@@ -259,7 +261,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         self.call_with_events(method, params, SETUP_TIMEOUT, |_| {})
             .await?
-            .map_err(|error| method_failure(method, error.code))
+            .map_err(|error| method_failure(method, &error))
     }
 
     /// Run an exclusive exchange and deliver its updates and notifications.
@@ -289,9 +291,7 @@ impl<W: AsyncWrite + Unpin> Client<W> {
                     }
                 }
             }
-            Err(Error::bad_gateway(
-                "The ACP agent closed before responding.",
-            ))
+            Err(Error::bad_gateway(CLOSED_BEFORE_REPLY))
         })
         .await;
         match result {
@@ -414,7 +414,20 @@ fn invalid_message() -> Error {
     Error::bad_gateway("The agent returned an invalid ACP message.")
 }
 
-fn method_failure(method: &str, code: i64) -> Error {
+pub(super) fn native_disk_failure(error: &jsonrpc::ErrorObject) -> bool {
+    std::env::var_os(crate::run_output::NATIVE_ATTEMPT_ENV).is_some()
+        && crate::run_output::reports_disk_error(&error.message, true, true)
+}
+
+fn method_failure(method: &str, error: &jsonrpc::ErrorObject) -> Error {
+    if native_disk_failure(error) {
+        return Error::coded(
+            409,
+            crate::run_output::NATIVE_DISK_FAILURE_CODE,
+            "The native agent reported a local disk error (ENOSPC or EDQUOT).",
+        );
+    }
+    let code = error.code;
     Error::coded(
         502,
         format!("acp_{code}"),

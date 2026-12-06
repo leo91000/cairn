@@ -15,16 +15,17 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Component, Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
-    sync::mpsc,
+    sync::{mpsc, watch},
 };
 use tokio_util::sync::CancellationToken;
 
 const STOPPED: &str = "Claude execution stopped.";
+const DISCONNECTED: &str = "Claude Code disconnected before completing its response.";
 pub(crate) const MAX_LINE: usize = 32_000_000;
 const MAX_IMAGE: usize = 10_000_000;
 
@@ -1169,6 +1170,11 @@ impl Turn<'_> {
     async fn on_result(&mut self, value: &Value) -> Result<bool> {
         let result = text(value, "result");
         if value["is_error"] == true || value["subtype"] != "success" {
+            if native_result_reports_disk_failure(value, self.plan["backend"] == "native") {
+                return Err(Error::conflict(
+                    "Claude Code reported a local disk error (ENOSPC or EDQUOT).",
+                ));
+            }
             let message = if result.is_empty() {
                 "Claude Code could not complete this turn. Check sign-in, model access, or usage limits."
             } else {
@@ -1318,9 +1324,7 @@ impl Turn<'_> {
 /// the line is complete.
 fn take_line(bytes: &[u8], buffer: &mut Vec<u8>) -> Result<(usize, bool)> {
     if bytes.is_empty() {
-        return Err(Error::bad_gateway(
-            "Claude Code disconnected before completing its response.",
-        ));
+        return Err(Error::bad_gateway(DISCONNECTED));
     }
     let end = bytes.iter().position(|b| *b == b'\n').map(|i| i + 1);
     let count = end.unwrap_or(bytes.len());
@@ -1331,6 +1335,24 @@ fn take_line(bytes: &[u8], buffer: &mut Vec<u8>) -> Result<(usize, bool)> {
     }
     buffer.extend_from_slice(&bytes[..count]);
     Ok((count, end.is_some()))
+}
+
+fn native_result_reports_disk_failure(value: &Value, native: bool) -> bool {
+    native
+        && (crate::run_output::reports_disk_error(text(value, "result"), true, true)
+            || strings(&value["errors"])
+                .any(|error| crate::run_output::reports_disk_error(error, true, true)))
+}
+
+#[cfg(test)]
+#[test]
+fn claude_structured_terminal_disk_error_works_without_result_or_stderr() {
+    let value = json!({
+        "type": "result", "subtype": "error_during_execution", "is_error": true,
+        "errors": ["EDQUOT: disk quota exceeded"],
+    });
+    assert!(native_result_reports_disk_failure(&value, true));
+    assert!(!native_result_reports_disk_failure(&value, false));
 }
 
 fn prepare_stdio_tool_selections(plan: &mut Value) -> Result<Vec<tempfile::NamedTempFile>> {
@@ -1470,21 +1492,28 @@ pub async fn run(
     let stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut stderr = child.stderr.take().unwrap();
-    // Only a fixed sandbox failure is recognized; diagnostics are never reported.
+    // Classify fixed symptoms while keeping raw diagnostics inside the drain.
+    let native_disk_diagnostics = plan["backend"] == "native";
+    let (observed_disk_failure, confirmed_disk_failure) = watch::channel(None);
     let mut drain = tokio::spawn(async move {
         const NEEDLE: &[u8] = b"sandbox required but unavailable";
         let mut chunk = [0; 8192];
         let mut window = Vec::new();
         let mut sandbox_unavailable = false;
+        let mut disk = crate::run_output::DiskErrorObservation::default();
         while let Ok(count) = stderr.read(&mut chunk).await
             && count > 0
         {
+            if native_disk_diagnostics && let Some(at) = disk.push(&chunk[..count]) {
+                observed_disk_failure.send_replace(Some(at));
+            }
             window.extend_from_slice(&chunk[..count]);
             sandbox_unavailable |= window.windows(NEEDLE.len()).any(|bytes| bytes == NEEDLE);
             // Keep only enough bytes to match a phrase split across reads.
             let keep = window.len().saturating_sub(NEEDLE.len());
             window.drain(..keep);
         }
+        observed_disk_failure.send_replace(disk.finish());
         sandbox_unavailable
     });
     let mut turn = Turn {
@@ -1537,6 +1566,7 @@ pub async fn run(
         side_available: false,
     };
     let operation = turn.execute(&mut stdout, auth.as_mut(), &cancel).await;
+    let stderr_cutoff = crate::run_output::disk_error_window(Instant::now());
     let closed = turn.close_side_admission().await;
     // Preserve an original stop/provider error while retiring admission before
     // the potentially slow child-group and stderr cleanup.
@@ -1545,14 +1575,27 @@ pub async fn run(
     drop(turn);
     stop(&mut child, pid).await;
     let sandbox_unavailable = match tokio::time::timeout(Duration::from_secs(1), &mut drain).await {
-        Ok(result) => result.unwrap_or(false),
+        Ok(result) => result.unwrap_or_default(),
         Err(_) => {
             drain.abort();
             false
         }
     };
+    let disk_failure = confirmed_disk_failure
+        .borrow()
+        .is_some_and(|at| at >= stderr_cutoff);
     if operation.is_err() && sandbox_unavailable {
         return Err(Error::unavailable(SANDBOX_UNAVAILABLE));
+    }
+    if !cancel.is_cancelled()
+        && disk_failure
+        && operation
+            .as_ref()
+            .is_err_and(|error| error.message == DISCONNECTED || error.is_internal())
+    {
+        return Err(Error::conflict(
+            "Claude Code reported a local disk error (ENOSPC or EDQUOT).",
+        ));
     }
     operation
 }

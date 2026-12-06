@@ -15,6 +15,8 @@ pub struct Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+pub(crate) const NATIVE_DISK_IO_FAILURE: &str = "native_disk_io_failure";
+
 impl Error {
     pub fn new(status: u16, message: impl Into<String>) -> Self {
         Self {
@@ -154,15 +156,31 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
+fn native_io_error(kind: Option<std::io::ErrorKind>, native: bool) -> Option<Error> {
+    use std::io::ErrorKind;
+
+    if !native {
+        return None;
+    }
+    let message = match kind {
+        Some(ErrorKind::StorageFull) => "A native storage operation ran out of space (ENOSPC).",
+        Some(ErrorKind::QuotaExceeded) => "A native storage operation reached its quota (EDQUOT).",
+        _ => return None,
+    };
+    Some(Error::coded(409, NATIVE_DISK_IO_FAILURE, message))
+}
+
 impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self {
-        Self::internal(e)
+    fn from(error: std::io::Error) -> Self {
+        let native = std::env::var_os(crate::run_output::NATIVE_ATTEMPT_ENV).is_some();
+        native_io_error(Some(error.kind()), native).unwrap_or_else(|| Self::internal(error))
     }
 }
 
 impl From<serde_json::Error> for Error {
-    fn from(e: serde_json::Error) -> Self {
-        Self::internal(e)
+    fn from(error: serde_json::Error) -> Self {
+        let native = std::env::var_os(crate::run_output::NATIVE_ATTEMPT_ENV).is_some();
+        native_io_error(error.io_error_kind(), native).unwrap_or_else(|| Self::internal(error))
     }
 }
 
@@ -174,6 +192,24 @@ pub fn required<T>(value: Option<T>, message: &str) -> Result<T> {
 mod tests {
     use super::*;
     use axum::body::to_bytes;
+
+    #[test]
+    fn native_disk_errno_survives_direct_and_serialized_writes_without_raw_diagnostics() {
+        for (errno, code) in [(libc::ENOSPC, "ENOSPC"), (libc::EDQUOT, "EDQUOT")] {
+            let error = std::io::Error::from_raw_os_error(errno);
+            let native = native_io_error(Some(error.kind()), true).unwrap();
+            assert_eq!(native.code.as_deref(), Some(NATIVE_DISK_IO_FAILURE));
+            assert!(native.message.contains(code));
+            assert!(native_io_error(Some(error.kind()), false).is_none());
+            let wrapped = serde_json::Error::io(error);
+            assert!(
+                native_io_error(wrapped.io_error_kind(), true)
+                    .unwrap()
+                    .message
+                    .contains(code)
+            );
+        }
+    }
 
     #[tokio::test]
     async fn coded_errors_add_a_code_without_changing_legacy_error_bodies() {

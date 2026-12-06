@@ -23,7 +23,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -67,6 +67,7 @@ pub struct Session {
     stop: CancellationToken,
     finished: Option<oneshot::Receiver<()>>,
     telemetry: Option<crate::performance::native::Collector>,
+    disk_error: Option<Arc<AtomicBool>>,
 }
 
 impl Drop for Session {
@@ -171,7 +172,18 @@ async fn read_frame_with_limit(
     }
 }
 
-fn response_error(jsonrpc: bool, error: &Value) -> Error {
+fn native_disk_error() -> Error {
+    Error::conflict("Codex reported a local disk error (ENOSPC or EDQUOT).")
+}
+
+fn response_error(jsonrpc: bool, native_disk_diagnostics: bool, error: &Value) -> Error {
+    if native_disk_diagnostics
+        && error["message"]
+            .as_str()
+            .is_some_and(|message| crate::run_output::reports_disk_error(message, true, true))
+    {
+        return native_disk_error();
+    }
     let not_found = error["code"] == METHOD_NOT_FOUND;
     let status = if jsonrpc && not_found { 501 } else { 502 };
     let message = if not_found {
@@ -186,6 +198,7 @@ fn response_error(jsonrpc: bool, error: &Value) -> Error {
 async fn read_frames(
     stdout: impl AsyncRead + Unpin,
     jsonrpc: bool,
+    native_disk_diagnostics: bool,
     incoming: mpsc::Sender<Incoming>,
     pending: Pending,
 ) -> ReadFailure {
@@ -216,7 +229,7 @@ async fn read_frames(
             continue;
         };
         let result = match message.get("error") {
-            Some(error) => Err(response_error(jsonrpc, error)),
+            Some(error) => Err(response_error(jsonrpc, native_disk_diagnostics, error)),
             None => Ok(message["result"].clone()),
         };
         // The caller may have timed out and dropped its receiver.
@@ -224,20 +237,30 @@ async fn read_frames(
     }
 }
 
-/// Count what was actually read; retain no stderr content and never let stderr
-/// EOF select the transport's initiating failure. Cancellation leaves Partial.
+/// Count bytes and classify a fixed disk symptom without retaining diagnostics.
+/// EOF does not select the transport's initiating failure.
 async fn drain_stderr(
     stderr: &mut (impl AsyncRead + Unpin),
     observation: &mut Stderr,
-) -> Infallible {
+    disk: Option<&mut crate::run_output::DiskErrorObservation>,
+) {
+    let mut disk = disk;
     let mut buffer = [0; 8192];
     loop {
         match stderr.read(&mut buffer).await {
             Ok(0) => {
                 observation.availability = Availability::Eof;
+                if let Some(scan) = &mut disk {
+                    let _ = scan.finish();
+                }
                 break;
             }
-            Ok(bytes) => observation.bytes = observation.bytes.saturating_add(bytes as u64),
+            Ok(bytes) => {
+                observation.bytes = observation.bytes.saturating_add(bytes as u64);
+                if let Some(scan) = &mut disk {
+                    let _ = scan.push(&buffer[..bytes]);
+                }
+            }
             Err(error) => {
                 observation.availability = Availability::Io;
                 observation.io_kind = Some(error.kind().into());
@@ -245,7 +268,6 @@ async fn drain_stderr(
             }
         }
     }
-    std::future::pending().await
 }
 
 /// Keep the existing SIGTERM/two-second/kill ownership sequence. Observe status
@@ -308,6 +330,18 @@ impl Session {
         cwd: Option<&Path>,
         stop: &CancellationToken,
     ) -> Result<Self> {
+        let observe_disk = std::env::var_os(crate::run_output::NATIVE_ATTEMPT_ENV).is_some();
+        Self::start_codex(config, home, args, cwd, stop, observe_disk).await
+    }
+
+    async fn start_codex(
+        config: &Config,
+        home: &Path,
+        args: &[String],
+        cwd: Option<&Path>,
+        stop: &CancellationToken,
+        observe_disk: bool,
+    ) -> Result<Self> {
         let mut args = args.to_vec();
         let guest_endpoint = crate::performance::native::guest_endpoint();
         let telemetry = if guest_endpoint.is_none() {
@@ -345,16 +379,16 @@ impl Session {
             cwd,
         );
         command.stdin(Stdio::piped());
-        let mut session = Self::spawn(command).await?;
+        let mut session = Self::spawn_process(command, false, observe_disk).await?;
         session.telemetry = telemetry;
         let initialized = tokio::select! {
             result = session.initialize_codex() => result,
             () = stop.cancelled() => Err(Error::unavailable("Codex initialization stopped.")),
         };
         if let Err(error) = initialized {
-            // The caller cannot close a session that failed to initialize. Reap its
-            // process here before relinquishing ownership (and its account lease).
-            session.close().await;
+            // The caller cannot close a session that failed to initialize.
+            let error = session.classify_native_disk_failure(error, stop).await;
+            session.shutdown().await;
             return Err(error);
         }
         Ok(session)
@@ -402,8 +436,16 @@ impl Session {
     }
 
     pub async fn spawn_with_protocol(
+        command: tokio::process::Command,
+        jsonrpc: bool,
+    ) -> Result<Self> {
+        Self::spawn_process(command, jsonrpc, false).await
+    }
+
+    async fn spawn_process(
         mut command: tokio::process::Command,
         jsonrpc: bool,
+        native_disk_diagnostics: bool,
     ) -> Result<Self> {
         command
             .stdin(Stdio::piped())
@@ -434,14 +476,27 @@ impl Session {
             diagnostics: diagnostics.clone(),
         };
         let stopping = stop.clone();
+        let disk_error = native_disk_diagnostics.then(|| Arc::new(AtomicBool::new(false)));
+        let observed_disk_error = disk_error.clone();
         tokio::spawn(async move {
             let mut stderr_observation = Stderr::default();
+            let mut disk =
+                native_disk_diagnostics.then(crate::run_output::DiskErrorObservation::default);
             // Finish the select before probing/waiting/killing the child. Its
             // futures must relinquish their pipe/child borrows first.
             let (mut observation, read_error) = {
                 let writer = write_frames(&mut stdin, &mut output);
-                let reader = read_frames(stdout, jsonrpc, incoming, pending.clone());
-                let drain = drain_stderr(&mut stderr, &mut stderr_observation);
+                let reader = read_frames(
+                    stdout,
+                    jsonrpc,
+                    native_disk_diagnostics,
+                    incoming,
+                    pending.clone(),
+                );
+                let drain = async {
+                    drain_stderr(&mut stderr, &mut stderr_observation, disk.as_mut()).await;
+                    std::future::pending::<Infallible>().await
+                };
                 tokio::select! {
                     () = stopping.cancelled() => (Termination::new(Initiator::Stop), None),
                     () = closed.cancelled() => (Termination::new(Initiator::RpcClosed), None),
@@ -470,7 +525,7 @@ impl Session {
                     never = drain => match never {},
                 }
             };
-            observation.stderr = stderr_observation;
+            let stderr_cutoff = crate::run_output::disk_error_window(Instant::now());
             if let Some(diagnostics) = &diagnostics {
                 diagnostics.closing();
             }
@@ -482,6 +537,22 @@ impl Session {
                 let _ = reply.send(Err(unavailable()));
             }
             terminate(&mut child, &mut observation).await;
+            if let Some(scan) = disk.as_mut() {
+                if matches!(stderr_observation.availability, Availability::Partial) {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        drain_stderr(&mut stderr, &mut stderr_observation, Some(scan)),
+                    )
+                    .await;
+                }
+                if let Some(observed_disk_error) = &observed_disk_error {
+                    observed_disk_error.store(
+                        scan.latest().is_some_and(|at| at >= stderr_cutoff),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            observation.stderr = stderr_observation;
             if let Some(diagnostics) = diagnostics {
                 diagnostics.closed(observation);
             }
@@ -495,6 +566,7 @@ impl Session {
             stop,
             finished: Some(finished),
             telemetry: None,
+            disk_error,
         })
     }
 
@@ -528,6 +600,31 @@ impl Session {
                 }
             }
         }
+    }
+
+    pub(crate) async fn classify_native_disk_failure(
+        &mut self,
+        error: Error,
+        cancel: &CancellationToken,
+    ) -> Error {
+        if self.disk_error.is_none()
+            || cancel.is_cancelled()
+            || !(self.rpc.closed.is_cancelled() || matches!(error.status, 503 | 504))
+        {
+            return error;
+        }
+        // The channel can report a disconnect before the stderr drain is
+        // complete. Wait for the process we are already retiring before
+        // selecting a disk diagnosis or a retryable startup error.
+        self.shutdown().await;
+        if self
+            .disk_error
+            .as_ref()
+            .is_some_and(|seen| seen.load(Ordering::Relaxed))
+        {
+            return native_disk_error();
+        }
+        error
     }
 
     pub async fn close(mut self) {
@@ -769,12 +866,18 @@ mod tests {
     async fn actual_reader_boundaries_preserve_eof_parse_io_and_incoming_closure() {
         let (incoming, receiver) = mpsc::channel(1);
         let pending = Pending::default();
-        let failure = read_frames(&b""[..], false, incoming.clone(), pending.clone()).await;
+        let failure = read_frames(&b""[..], false, false, incoming.clone(), pending.clone()).await;
         assert_eq!(failure.observation().1.outcome, ReaderOutcome::Eof);
-        let failure =
-            read_frames(&b"{invalid\n"[..], false, incoming.clone(), pending.clone()).await;
+        let failure = read_frames(
+            &b"{invalid\n"[..],
+            false,
+            false,
+            incoming.clone(),
+            pending.clone(),
+        )
+        .await;
         assert_eq!(failure.observation().1.outcome, ReaderOutcome::Parse);
-        let failure = read_frames(FaultIo, false, incoming.clone(), pending.clone()).await;
+        let failure = read_frames(FaultIo, false, false, incoming.clone(), pending.clone()).await;
         assert_eq!(
             failure.observation().1.io_kind,
             Some(diagnostics::IoKind::ConnectionReset)
@@ -788,6 +891,7 @@ mod tests {
         let failure = read_frames(
             oversized.as_slice(),
             true,
+            false,
             incoming.clone(),
             pending.clone(),
         )
@@ -800,8 +904,14 @@ mod tests {
             "MCP response exceeded the 2000000-byte limit."
         );
         drop(receiver);
-        let failure =
-            read_frames(&b"{\"method\":\"fixture\"}\n"[..], false, incoming, pending).await;
+        let failure = read_frames(
+            &b"{\"method\":\"fixture\"}\n"[..],
+            false,
+            false,
+            incoming,
+            pending,
+        )
+        .await;
         assert_eq!(
             failure.observation().1.outcome,
             ReaderOutcome::IncomingClosed
@@ -836,7 +946,10 @@ mod tests {
         writing.write_all(private).await.unwrap();
         let mut observation = Stderr::default();
         {
-            let draining = drain_stderr(&mut reading, &mut observation);
+            let draining = async {
+                drain_stderr(&mut reading, &mut observation, None).await;
+                std::future::pending::<Infallible>().await
+            };
             tokio::pin!(draining);
             tokio::select! {
                 biased;
@@ -852,6 +965,109 @@ mod tests {
                 .unwrap()
                 .contains("PRIVATE_STDERR_CONTENT")
         );
+    }
+
+    #[tokio::test]
+    async fn native_codex_rpc_disk_failure_redacts_the_reply_while_connected() {
+        let (mut child, response) = tokio::io::duplex(128);
+        let (incoming, _receiver) = mpsc::channel(1);
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (reply, result) = oneshot::channel();
+        pending.lock().await.insert(7, reply);
+        let reader = tokio::spawn(read_frames(response, false, true, incoming, pending));
+        child
+            .write_all(b"{\"id\":7,\"error\":{\"message\":\"PRIVATE RPC EDQUOT\"}}\n")
+            .await
+            .unwrap();
+        let err = result.await.unwrap().unwrap_err();
+        assert!(err.message.contains("EDQUOT"));
+        assert!(!err.message.contains("PRIVATE RPC"));
+        assert!(!reader.is_finished());
+        drop(child);
+        assert!(matches!(reader.await.unwrap(), ReadFailure::Eof));
+    }
+
+    #[tokio::test]
+    async fn native_codex_stderr_disk_failure_is_reported_without_retry_or_raw_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let executable = root.path().join("codex");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\nprintf 'PRIVATE STDERR ENOSPC\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = Config::load().unwrap();
+        config.codex_bin = executable.to_string_lossy().into_owned();
+        config.data_dir = root.path().join("data");
+        config.home = root.path().into();
+        let result = Session::start_codex(
+            &config,
+            root.path(),
+            &[],
+            Some(root.path()),
+            &CancellationToken::new(),
+            true,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("failed provider cannot initialize")
+        };
+        assert!(error.message.contains("ENOSPC"));
+        assert!(!error.message.contains("PRIVATE STDERR"));
+        assert!(crate::run_retry::startup_failure(&error).is_none());
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+read -r line
+printf '{"id":1,"result":{"userAgent":"codex/2 linux"}}\n'
+read -r line
+read -r line
+printf 'PRIVATE STDERR EDQUOT\n' >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        let cancel = CancellationToken::new();
+        let mut session =
+            Session::start_codex(&config, root.path(), &[], Some(root.path()), &cancel, true)
+                .await
+                .unwrap();
+        let generic = session
+            .request("thread/resume", json!({}))
+            .await
+            .unwrap_err();
+        let diagnosed = session.classify_native_disk_failure(generic, &cancel).await;
+        assert!(diagnosed.message.contains("EDQUOT"));
+        assert!(!diagnosed.message.contains("PRIVATE STDERR"));
+        assert!(crate::run_retry::startup_failure(&diagnosed).is_none());
+
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+printf 'optional startup cache EDQUOT\n' >&2
+read -r line
+printf '{"id":1,"result":{"userAgent":"codex/2 linux"}}\n'
+read -r line
+read -r line
+sleep 1.2
+exit 1
+"#,
+        )
+        .unwrap();
+        let mut session =
+            Session::start_codex(&config, root.path(), &[], Some(root.path()), &cancel, true)
+                .await
+                .unwrap();
+        let generic = session
+            .request("thread/resume", json!({}))
+            .await
+            .unwrap_err();
+        let expected = generic.message.clone();
+        let diagnosed = session.classify_native_disk_failure(generic, &cancel).await;
+        assert_eq!(diagnosed.message, expected);
     }
 
     #[tokio::test]

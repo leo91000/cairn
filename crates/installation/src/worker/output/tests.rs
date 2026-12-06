@@ -917,6 +917,68 @@ async fn controller_cleanup_does_not_replace_a_provider_failure_or_its_retry() {
 }
 
 #[tokio::test]
+async fn terminal_native_disk_failure_clears_a_previous_provider_retry() {
+    let mut fixture = Fixture::new().await;
+    fixture
+        .event(json!({
+            "type": "turn.failed",
+            "error": { "message": "Provider unavailable", "code": "server_error" },
+        }))
+        .await;
+    assert!(
+        fixture
+            .checkpoint
+            .snapshot()
+            .await
+            .retry_cause
+            .flatten()
+            .is_some()
+    );
+
+    let bytes = run_output::event_line(&json!({
+        "type": "turn.failed",
+        "runtimeDiskFailure": true,
+        "error": { "message": "ENOSPC", "requiresFreshInput": true, "details": "x".repeat(LINE_LIMIT + 1) },
+    }));
+    assert!(bytes.len() < ITEM_DETAIL_LIMIT);
+    fixture
+        .service
+        .store
+        .change_run(
+            &fixture.id,
+            crate::runs::RunChanges {
+                resume_available: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    record(
+        &fixture.service,
+        &Output::line(&bytes, &[]),
+        &fixture.checkpoint,
+        Attempt {
+            antigravity_adapter: true,
+            ..Attempt::default()
+        },
+        &[],
+        &mut fixture.log_total,
+        &mut fixture.activity,
+    )
+    .await
+    .unwrap();
+    let saved = fixture.checkpoint.snapshot().await;
+    assert!(saved.provider_failed());
+    assert_eq!(saved.last_error(), "ENOSPC");
+    assert!(saved.retry_cause.flatten().is_none());
+    assert_eq!(saved.terminal_disk_failure_in_budget, Some(true));
+    assert_eq!(
+        fixture.service.store.run(&fixture.id).await.unwrap()["resumeAvailable"],
+        false
+    );
+}
+
+#[tokio::test]
 async fn controller_failures_survive_exhausted_logs_without_provider_retry() {
     let mut fixture = Fixture::new().await;
     fixture.log_total = LOG_BUDGET;

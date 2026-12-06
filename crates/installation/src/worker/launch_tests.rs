@@ -148,23 +148,73 @@ fn explicit_session_restart_and_provider_switch_require_environment_fencing() {
 }
 
 #[tokio::test]
-async fn retained_antigravity_stop_distinguishes_preparation_from_remote_dispatch() {
-    use axum::{Router, routing::post};
+async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_storage_refusal() {
+    use crate::background_jobs::protocol::{Event, RESUME_PAUSED_BY_STORAGE, Request};
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        response::{IntoResponse, Response},
+        routing::post,
+    };
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    for hold_preparation in [false, true] {
+    enum Scenario {
+        StopBeforeDispatch,
+        StopAfterDispatch,
+        ResumeAfterThaw,
+        RevokeDuringPause,
+    }
+    for scenario in [
+        Scenario::StopBeforeDispatch,
+        Scenario::StopAfterDispatch,
+        Scenario::ResumeAfterThaw,
+        Scenario::RevokeDuringPause,
+    ] {
+        let hold_preparation = matches!(scenario, Scenario::StopBeforeDispatch);
+        let native = matches!(
+            scenario,
+            Scenario::ResumeAfterThaw | Scenario::RevokeDuringPause
+        );
+        let revoke_after_refusal = matches!(scenario, Scenario::RevokeDuringPause);
         let root = tempfile::tempdir().unwrap();
         let (original, mut run) = preparation_fixture(root.path()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let requested = CancellationToken::new();
+        let revoked = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(AtomicUsize::new(0));
         let app = Router::new().route(
             "/runs/{attempt}/environment",
             post({
                 let requested = requested.clone();
-                move || async move {
+                let revoked = revoked.clone();
+                let requests = requests.clone();
+                move |Json(request): Json<Request>| async move {
+                    if native {
+                        let Request::ResumeTurn {
+                            request_id, plan, ..
+                        } = request
+                        else {
+                            panic!("expected a retained turn");
+                        };
+                        assert_eq!(plan["backend"], "native");
+                        if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                            revoked.store(revoke_after_refusal, Ordering::SeqCst);
+                            return (
+                                StatusCode::BAD_GATEWAY,
+                                Json(json!({ "code": RESUME_PAUSED_BY_STORAGE })),
+                            )
+                                .into_response();
+                        }
+                        assert!(
+                            !revoked.load(Ordering::SeqCst),
+                            "Must recheck before redispatch"
+                        );
+                        return Json(Event::Accepted { request_id }).into_response();
+                    }
                     requested.cancel();
-                    std::future::pending::<axum::http::StatusCode>().await
+                    std::future::pending::<Response>().await
                 }
             }),
         );
@@ -182,6 +232,13 @@ async fn retained_antigravity_stop_distinguishes_preparation_from_remote_dispatc
         }
         let id = text(&run, "id").to_owned();
         run["chatExecution"] = json!({ "messageId": "message" });
+        if native {
+            run = service
+                .store
+                .update_run_boundary(&id, json!({ "chatExecution": run["chatExecution"] }))
+                .await
+                .unwrap();
+        }
         let runner = crate::config::id();
         let turn = crate::config::id();
         let mut saved = RunCheckpoint::fresh(None);
@@ -196,9 +253,10 @@ async fn retained_antigravity_stop_distinguishes_preparation_from_remote_dispatc
         checkpoint.persist().await.unwrap();
         let plans = service.config.data_dir.join("runner-plans");
         tokio::fs::create_dir_all(&plans).await.unwrap();
+        let backend = if native { "native" } else { "firecracker" };
         atomic_write(
             &plans.join(format!("{runner}.json")),
-            b"{\"backend\":\"firecracker\"}",
+            &serde_json::to_vec(&json!({"backend": backend})).unwrap(),
         )
         .await
         .unwrap();
@@ -230,7 +288,15 @@ async fn retained_antigravity_stop_distinguishes_preparation_from_remote_dispatc
             mcp: json!({}),
             authorization: crate::plugins::run_credentials::Authorization::new(
                 &service,
-                Authority::default(),
+                Authority::default().with_guard({
+                    let revoked = revoked.clone();
+                    move |_| {
+                        if revoked.load(Ordering::SeqCst) {
+                            return Err(Error::forbidden("Credential supplier was revoked."));
+                        }
+                        Ok(())
+                    }
+                }),
                 &RunCredentials::default(),
             ),
         };
@@ -240,6 +306,9 @@ async fn retained_antigravity_stop_distinguishes_preparation_from_remote_dispatc
             prompt: String::new(),
         };
         let stop = async {
+            if native {
+                return None;
+            }
             let writer = if hold_preparation {
                 // Pair with the manager's local credential read without returning
                 // any bytes until its request future has been cancelled.
@@ -276,7 +345,15 @@ async fn retained_antigravity_stop_distinguishes_preparation_from_remote_dispatc
 
         drop(writer);
         let saved = checkpoint.snapshot().await;
-        if hold_preparation {
+        if revoke_after_refusal {
+            let error = result.unwrap_err();
+            assert_eq!(error.status, 403);
+            assert_eq!(error.message, "Credential supplier was revoked.");
+            assert!(revoked.load(Ordering::SeqCst));
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert!(launch.args.is_empty());
+            assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
+        } else if hold_preparation {
             assert!(
                 result
                     .unwrap_err()
@@ -288,6 +365,9 @@ async fn retained_antigravity_stop_distinguishes_preparation_from_remote_dispatc
             assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
         } else {
             result.unwrap();
+            if native {
+                assert_eq!(requests.load(Ordering::SeqCst), 2);
+            }
             assert_eq!(launch.args, ["runner-client", runner.as_str()]);
             assert_eq!(workspace.env.get("CAIRN_PROVIDER_TURN"), Some(&turn));
             assert_eq!(saved.launched_turn.as_deref(), Some("message"));
@@ -362,6 +442,492 @@ async fn queued_turn_wins_over_an_idle_environment_close() {
 }
 
 #[tokio::test]
+async fn failed_native_turn_waits_for_an_existing_recovery_and_keeps_its_notice_for_the_next_turn()
+{
+    verify_native_foreground_diagnosis(false).await;
+}
+
+#[tokio::test]
+async fn recovery_fence_keeps_a_settled_foreground_disk_diagnosis() {
+    verify_native_foreground_diagnosis(true).await;
+}
+
+async fn verify_native_foreground_diagnosis(fencing: bool) {
+    use crate::background_jobs::{
+        DiskRecovery,
+        protocol::{DiskActivity, DiskActivityResult, Event, NATIVE_DISK_RECEIPTS_PATH, Request},
+    };
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        response::IntoResponse,
+        routing::{delete, post},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    let (original, run) = preparation_fixture(root.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut service = (*original).clone();
+    service.config.runner_url = format!("http://{}", listener.local_addr().unwrap());
+    let run_id = text(&run, "id").to_owned();
+    let attempt = crate::config::id();
+    let notice = crate::config::id();
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let calls = request_count.clone();
+    let route = format!("/runs/{attempt}/{NATIVE_DISK_RECEIPTS_PATH}");
+    let router = Router::new()
+        .route(
+            &format!("/runs/{attempt}"),
+            delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            &route,
+            post(move |Json(request): Json<Request>| {
+                let calls = calls.clone();
+                let notice = notice.clone();
+                async move {
+                    let Request::Activity { request_id } = request else {
+                        panic!("only observation is allowed")
+                    };
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    if !fencing && call == 0 {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    let pending = !fencing && call == 1;
+                    let results = if pending {
+                        Vec::new()
+                    } else {
+                        vec![DiskActivityResult {
+                            id: notice,
+                            recovery: DiskRecovery::QuotaApplied {
+                                quota_bytes: 40 << 30,
+                            },
+                        }]
+                    };
+                    Json(Event::Activity {
+                        request_id,
+                        jobs: false,
+                        containers: false,
+                        disk: Some(DiskActivity { pending, results }),
+                    })
+                    .into_response()
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let id = run_id.clone();
+    let owner = attempt.clone();
+    let saved = service
+        .store
+        .transaction(move |db| {
+            let mut saved = RunCheckpoint::from_value(json!({
+                "prepared": { "backend": "native", "isolated": true },
+                "providerFailed": true,
+                "terminalDiskFailureInBudget": true,
+            }))?;
+            saved.runner_id = Some(Some(owner.clone()));
+            saved.store_in(db, &id)?;
+            db.event(
+                &id,
+                &cairn_contracts::EventKind::EngineNotice,
+                "Disk failure",
+                Some(&json!({"diskFailureAttempt": owner})),
+            )?;
+            Ok(saved)
+        })
+        .await
+        .unwrap();
+    if fencing {
+        crate::recovery::fence_attempt(&service, &run, Some(&saved))
+            .await
+            .unwrap();
+    } else {
+        super::super::held::settle_failed_native_turn_disk_activity(
+            &service,
+            &run,
+            &attempt,
+            &CancellationToken::new(),
+            Some(now() + 5_000),
+        )
+        .await;
+    }
+    assert_eq!(
+        request_count.load(Ordering::SeqCst),
+        if fencing { 1 } else { 3 }
+    );
+    service
+        .store
+        .transaction(move |db| {
+            let diagnostic = super::super::held::foreground_recovery_context(db, &run_id)?;
+            assert_eq!(diagnostic.len(), 1);
+            assert!(diagnostic[0].contains("40.00 GiB"));
+            db.event(
+                &run_id,
+                &cairn_contracts::EventKind::TurnStarted,
+                "Turn started",
+                None,
+            )?;
+            assert!(super::super::held::foreground_recovery_context(db, &run_id)?.is_empty());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn manager_restart_recovers_a_native_job_exit_before_invalidating_the_hold() {
+    verify_native_job_receipt(NativeJobReceipt::Startup).await;
+}
+
+#[tokio::test]
+async fn manager_restart_preserves_a_native_receipt_that_misses_the_startup_read() {
+    verify_native_job_receipt(NativeJobReceipt::LateRetirement).await;
+}
+
+#[tokio::test]
+async fn fencing_preserves_a_completed_resize_after_a_provisional_startup_receipt() {
+    verify_native_job_receipt(NativeJobReceipt::PendingAtStartup).await;
+}
+
+#[tokio::test]
+async fn stopping_a_native_hold_preserves_the_cached_disk_job_exit() {
+    verify_native_job_receipt(NativeJobReceipt::CancelHeld).await;
+}
+
+#[tokio::test]
+async fn legacy_native_controller_cache_reads_do_not_enter_the_guest() {
+    verify_native_job_receipt(NativeJobReceipt::OldController).await;
+}
+
+enum NativeJobReceipt {
+    OldController,
+    Startup,
+    LateRetirement,
+    PendingAtStartup,
+    CancelHeld,
+}
+
+async fn verify_native_job_receipt(case: NativeJobReceipt) {
+    use crate::background_jobs::{
+        DiskRecovery, Outcome, Receipt,
+        protocol::{Event, NATIVE_DISK_RECEIPTS_PATH, Request},
+    };
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        routing::{delete, post},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let old_controller = matches!(case, NativeJobReceipt::OldController);
+    let late = matches!(case, NativeJobReceipt::LateRetirement);
+    let startup_pending = matches!(case, NativeJobReceipt::PendingAtStartup);
+    let cancelling = matches!(case, NativeJobReceipt::CancelHeld);
+    let root = tempfile::tempdir().unwrap();
+    let (original, mut run) = preparation_fixture(root.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut service = (*original).clone();
+    service.config.public_url = format!("http://{}", listener.local_addr().unwrap());
+    let service = Arc::new(service);
+    let run_id = text(&run, "id").to_owned();
+    run["snapshot"]["agent"]["access"]["backend"] = "native".into();
+    let native_snapshot = serde_json::from_value(run["snapshot"].clone()).unwrap();
+    let attempt = crate::config::id();
+    let job = crate::config::id();
+    let node = crate::config::id();
+
+    let guest_read_count = Arc::new(AtomicUsize::new(0));
+    let guest_reads = guest_read_count.clone();
+    let route = format!("/internal/execution/{node}/runs/{attempt}");
+    let router = Router::new()
+        .route(&route, delete(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            &format!("{route}/environment"),
+            post(move |Json(request): Json<Request>| {
+                let guest_reads = guest_reads.clone();
+                async move {
+                    if let Request::Close { request_id } = request {
+                        assert!(cancelling);
+                        return Json(Event::Accepted { request_id });
+                    }
+                    guest_reads.fetch_add(1, Ordering::Relaxed);
+                    std::future::pending::<Json<Event>>().await
+                }
+            }),
+        );
+    let router = if old_controller {
+        router
+    } else {
+        let requests = Arc::new(AtomicUsize::new(0));
+        router.route(
+            &format!("{route}/{NATIVE_DISK_RECEIPTS_PATH}"),
+            post(move |Json(request): Json<Request>| {
+                let requests = requests.clone();
+                async move {
+                    let Request::JobStatus { request_id, job_id } = request else {
+                        panic!("restart must only query the owned receipt");
+                    };
+                    let request = requests.fetch_add(1, Ordering::Relaxed);
+                    if request < 2 && late {
+                        std::future::pending::<()>().await;
+                    }
+                    let recovery = if !startup_pending {
+                        DiskRecovery::PoolFull
+                    } else if request == 0 {
+                        DiskRecovery::Pending
+                    } else {
+                        DiskRecovery::QuotaApplied {
+                            quota_bytes: 40_u64 << 30,
+                        }
+                    };
+                    Json(Event::JobStatus {
+                        request_id,
+                        job_id,
+                        outcome: Outcome::Finished {
+                            receipt: Receipt {
+                                exit_code: Some(23),
+                                signal: None,
+                                elapsed_ms: 12,
+                                stopped: false,
+                                timed_out: false,
+                                log_tail: "PRIVATE JOB OUTPUT".into(),
+                                log_truncated: false,
+                            },
+                            disk_error: None,
+                            disk_recovery: Some(recovery),
+                        },
+                    })
+                }
+            }),
+        )
+    };
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let tracked_job = job.clone();
+    let retiring_attempt = attempt.clone();
+    service
+        .store
+        .transaction(move |db| {
+            db.change_run(
+                &run_id,
+                crate::runs::RunChanges {
+                    snapshot: Some(native_snapshot),
+                    status: Some(if cancelling {
+                        RunStatus::Succeeded
+                    } else {
+                        RunStatus::Waiting
+                    }),
+                    cancel_requested_at: cancelling.then(|| Some(now())),
+                    ..Default::default()
+                },
+            )?;
+            let mut saved = RunCheckpoint::from_value(json!({
+                "prepared": { "backend": "native", "isolated": true },
+                "remainingMs": null
+            }))?;
+            saved.runner_id = Some(Some(attempt.clone()));
+            saved.node_id = Some(Some(node));
+            saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
+                attempt: attempt.clone(),
+                generation: crate::config::id(),
+                expires_at: now() + 60_000,
+            });
+            saved.store_in(db, &run_id)?;
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES('request',?,?,?,'hash',NULL)",
+                rusqlite::params![run_id, attempt, tracked_job],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    if cancelling {
+        let id = text(&run, "id").to_owned();
+        let mut current = service.store.run(&id).await.unwrap();
+        let saved = RunCheckpoint::load(&service.store, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut workspace = Workspace {
+            prepared: json!({ "backend": "native" }),
+            state_home: root.path().into(),
+            env: Environment::new(),
+            mcp: json!({}),
+            authorization: crate::plugins::run_credentials::Authorization::new(
+                &service,
+                Authority::default(),
+                &RunCredentials::default(),
+            ),
+        };
+        let mut execution = Execution {
+            s: &service,
+            id,
+            admission_revision: current["environmentAdmissionRevision"].clone(),
+            run: &mut current,
+            account: &mut None,
+            preparation: None,
+            cancel: &cancel,
+            checkpoint: &checkpoint,
+            sensitive: &History::default(),
+            observation: None,
+            provider: Provider::Codex,
+            directory: root.path().to_owned(),
+            attempt_id: retiring_attempt,
+            reservation: None,
+            retained: true,
+            turn: String::new(),
+            output_probe: None,
+        };
+        assert!(!execution.wait_for_next_turn(&mut workspace).await.unwrap());
+    } else {
+        service.worker.initialize(&service).await.unwrap();
+        if late {
+            super::super::jobs::refresh_all(&service).await.unwrap();
+            let run = service.store.run(text(&run, "id")).await.unwrap();
+            super::super::jobs::harvest_retiring_native_jobs(&service, &run, &retiring_attempt)
+                .await;
+        }
+        if startup_pending {
+            let id = text(&run, "id");
+            let current = service.store.run(id).await.unwrap();
+            let saved = RunCheckpoint::load(&service.store, id)
+                .await
+                .unwrap()
+                .unwrap();
+            let result = service
+                .store
+                .read({
+                    let job = job.clone();
+                    let current = current.clone();
+                    move |db| super::super::jobs::result(db, &current, &job, false)
+                })
+                .await
+                .unwrap();
+            assert!(
+                result.is_none(),
+                "startup must leave the resize provisional"
+            );
+
+            let (earlier_receipt, _) = service.worker.lock_job_receipts(id).await;
+            let mut fence = std::pin::pin!(crate::recovery::fence_attempt(
+                &service,
+                &current,
+                Some(&saved)
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(2200), &mut fence)
+                    .await
+                    .is_err()
+            );
+            drop(earlier_receipt);
+            fence.await.unwrap();
+        }
+    }
+    assert_eq!(guest_read_count.load(Ordering::Relaxed), 0);
+    service
+        .store
+        .read(move |db| {
+            let observed = super::super::jobs::result(db, &run, &job, false)?;
+            if old_controller {
+                assert!(observed.is_none());
+                return Ok(());
+            }
+            let observed = observed.unwrap();
+            assert_eq!(observed.state, "completed");
+            let detail = observed.display.unwrap().detail;
+            assert!(detail.contains("Exit 23"));
+            if startup_pending {
+                assert!(detail.contains("40.00 GiB"));
+            } else {
+                assert!(detail.contains("shared work volume"));
+            }
+            assert!(!detail.contains("PRIVATE JOB OUTPUT"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn held_growth_requires_current_job_or_foreground_pressure() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    service
+        .store
+        .transaction(move |db| {
+            use super::super::held::owns_held_work_for_growth;
+
+            let id = text(&run, "id");
+            let at = now();
+            db.change_run(
+                id,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Succeeded),
+                    ..Default::default()
+                },
+            )?;
+            let run = db.run(id)?.unwrap();
+            let mut saved = RunCheckpoint::fresh(None);
+            saved.runner_id = Some(Some("attempt".into()));
+            saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
+                attempt: "attempt".into(),
+                generation: "generation".into(),
+                expires_at: at + 60_000,
+            });
+            saved.store_in(db, id)?;
+            assert!(!owns_held_work_for_growth(db, &run, "attempt", at)?);
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES('request',?,'attempt','job','hash',NULL)",
+                [id],
+            )?;
+            assert!(owns_held_work_for_growth(db, &run, "attempt", at)?);
+            assert!(!owns_held_work_for_growth(db, &run, "older-attempt", at)?);
+            assert!(!owns_held_work_for_growth(
+                db,
+                &run,
+                "attempt",
+                at + 60_000
+            )?);
+
+            saved.closing_held_generation = Some("generation".into());
+            saved.store_in(db, id)?;
+            assert!(!owns_held_work_for_growth(db, &run, "attempt", at)?);
+            saved.closing_held_generation = None;
+            saved.store_in(db, id)?;
+            db.0.execute(
+                "UPDATE background_jobs SET outcome=? WHERE request_id='request'",
+                [json!({"state": "unknown", "message": "Job no longer observable"}).to_string()],
+            )?;
+            assert!(!owns_held_work_for_growth(db, &run, "attempt", at)?);
+            db.event_at(
+                id,
+                &cairn_contracts::EventKind::EngineNotice,
+                "Disk failure",
+                Some(&json!({"diskFailureAttempt": "attempt"})),
+                at,
+            )?;
+            assert!(owns_held_work_for_growth(db, &run, "attempt", at)?);
+            assert!(!owns_held_work_for_growth(db, &run, "older-attempt", at)?);
+            assert!(!owns_held_work_for_growth(
+                db,
+                &run,
+                "attempt",
+                at + 30_001
+            )?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn ready_job_wakeup_prevents_idle_close_before_scheduler_adoption() {
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;
@@ -383,7 +949,7 @@ async fn ready_job_wakeup_prevents_idle_close_before_scheduler_adoption() {
                 },
             }))?))?;
             db.0.execute("INSERT INTO background_jobs VALUES('request',?,'attempt','77d595dc-97b7-4c13-923d-e163baf49ea8','hash',?)",
-                rusqlite::params![id, serde_json::to_string(&crate::background_jobs::Outcome::Finished { receipt: crate::background_jobs::Receipt { exit_code:Some(0),signal:None,elapsed_ms:1,stopped:false,timed_out:false,log_tail:"done".into(),log_truncated:false } })?])?;
+                rusqlite::params![id, serde_json::to_string(&crate::background_jobs::Outcome::Finished { disk_error: None, disk_recovery: None, receipt: crate::background_jobs::Receipt { exit_code:Some(0),signal:None,elapsed_ms:1,stopped:false,timed_out:false,log_tail:"done".into(),log_truncated:false } })?])?;
             Ok(())
         }
     }).await.unwrap();
@@ -626,9 +1192,15 @@ async fn confirmed_turn_keeps_success_when_finish_crosses_the_budget() {
 }
 
 #[tokio::test]
-async fn pending_native_cleanup_survives_expiry_during_observation_without_hiding_a_real_timeout() {
+async fn confirmed_native_failure_survives_diagnostic_wait_without_hiding_a_real_timeout() {
     use crate::run_fixture::DbRunFixture;
-    for timed_out in [false, true] {
+    for (timed_out, terminal_disk_failure) in [
+        (false, None),
+        (true, None),
+        (false, Some(true)),
+        (false, Some(false)),
+        (true, Some(true)),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let (service, mut run) = preparation_fixture(root.path()).await;
         let id = text(&run, "id").to_owned();
@@ -644,14 +1216,20 @@ async fn pending_native_cleanup_survives_expiry_during_observation_without_hidin
                 &RunCredentials::default(),
             ),
         };
-        let saved = RunCheckpoint::from_value(json!({
+        let mut checkpoint_value = json!({
             "prepared": { "backend": "native", "isolated": true },
             "runnerId": "attempt",
-            "finalizationFailureAttempt": "attempt",
-            "lastError": "Native cleanup: Disk cleanup is pending.",
             "remainingMs": 0
-        }))
-        .unwrap();
+        });
+        if let Some(in_budget) = terminal_disk_failure {
+            checkpoint_value["terminalDiskFailureInBudget"] = json!(in_budget);
+            checkpoint_value["providerFailed"] = json!(true);
+            checkpoint_value["lastError"] = json!("ENOSPC");
+        } else {
+            checkpoint_value["finalizationFailureAttempt"] = json!("attempt");
+            checkpoint_value["lastError"] = json!("Native cleanup: Disk cleanup is pending.");
+        }
+        let saved = RunCheckpoint::from_value(checkpoint_value).unwrap();
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved.clone());
         assert!(checkpoint.expired());
         let cancel = CancellationToken::new();
@@ -685,10 +1263,10 @@ async fn pending_native_cleanup_survives_expiry_during_observation_without_hidin
             .await
             .unwrap();
 
-        let expected = if timed_out {
-            "Run exceeded its time limit."
-        } else {
-            "Disk cleanup is pending."
+        let expected = match (timed_out, terminal_disk_failure) {
+            (true, _) | (false, Some(false)) => "Run exceeded its time limit.",
+            (false, Some(true)) => "ENOSPC",
+            (false, None) => "Disk cleanup is pending.",
         };
         let state = service.store.run_state(&id).await.unwrap();
         assert_eq!(state.error.as_deref(), Some(expected));

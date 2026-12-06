@@ -147,6 +147,70 @@ async fn any_resumes_at_the_first_result_and_leaves_the_others_without_one() {
 }
 
 #[tokio::test]
+async fn a_plugin_winner_freezes_the_group_before_a_late_job_receipt() {
+    let f = Fixture::new().await;
+    let job = id();
+    let run = f.run.clone();
+    f.s.store
+        .transaction({
+            let job = job.clone();
+            move |db| {
+                db.0.execute(
+                    "INSERT INTO background_jobs VALUES('request',?,'attempt',?,'fixture',NULL)",
+                    [run, job],
+                )?;
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+    let wait = f
+        .group(
+            "any",
+            vec![
+                f.github_condition(),
+                json!({
+                    "type": "job_finished", "jobId": job,
+                }),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(wait["deferred"], true);
+    f.finish().await;
+
+    f.github_state("completed", Some("success"), 0);
+    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
+    chat["wakeup"]["members"][0]["nextCheckAt"] = 0.into();
+    f.s.store.save_conversation_boundary(chat).await.unwrap();
+    conditions::poll_once(&f.s).await.unwrap();
+
+    let frozen = f.wakeup().await["observation"].clone();
+    assert_eq!(
+        frozen["members"][0]["result"]["pluginResult"]["conclusion"],
+        "success"
+    );
+    assert!(frozen["members"][1]["result"].is_null());
+    f.s.store
+        .transaction(move |db| {
+            let receipt = json!({ "state": "finished", "receipt": {
+                "exitCode": 0, "elapsedMs": 5, "stopped": false,
+                "timedOut": false, "logTail": "", "logTruncated": false,
+            }});
+            db.0.execute(
+                "UPDATE background_jobs SET outcome=? WHERE job_id=?",
+                [receipt.to_string(), job],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f.record_groups().await;
+    assert_eq!(f.wakeup().await["observation"], frozen);
+    assert_eq!(f.ready_events().await, vec![frozen]);
+}
+
+#[tokio::test]
 async fn plugin_results_in_a_group_are_recorded_one_by_one() {
     let f = Fixture::new().await;
     let first = f.target().await;

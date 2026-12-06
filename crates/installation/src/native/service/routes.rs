@@ -1,5 +1,20 @@
 use super::*;
 
+fn job_status_for_reader(
+    request_id: &str,
+    mut outcome: crate::background_jobs::Outcome,
+) -> crate::background_jobs::Outcome {
+    use crate::background_jobs::{Outcome, protocol::JOB_STATUS_WITH_RECOVERY};
+
+    if request_id.starts_with(JOB_STATUS_WITH_RECOVERY) {
+        return outcome;
+    }
+    if let Outcome::Finished { disk_recovery, .. } = &mut outcome {
+        *disk_recovery = None;
+    }
+    outcome
+}
+
 pub(super) async fn input(request: Request, limit: usize) -> Result<Value> {
     let bytes = axum::body::to_bytes(request.into_body(), limit)
         .await
@@ -14,7 +29,10 @@ pub(super) async fn handler(
     State(controller): State<Controller>,
     request: Request,
 ) -> Result<Response> {
-    if request.method() == "GET" {
+    if request.method() == "GET"
+        || request.uri().path().rsplit('/').next()
+            == Some(crate::background_jobs::protocol::NATIVE_DISK_RECEIPTS_PATH)
+    {
         return route(controller, request).await;
     }
     // A disconnected caller must not release physical ownership while a restore,
@@ -444,17 +462,176 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             )
                 .into_response());
         }
+        (
+            "POST",
+            [
+                "runs",
+                id,
+                crate::background_jobs::protocol::NATIVE_DISK_RECEIPTS_PATH,
+            ],
+        ) => {
+            use crate::background_jobs::{
+                Outcome,
+                protocol::{Event, Request as Operation},
+            };
+
+            // A distinct route keeps the read entirely outside the guest
+            // control channel, including with an older installed controller.
+            let operation: Operation = serde_json::from_value(input(request, 16384).await?)?;
+            let mut capacity = controller.capacity.lock().await;
+            let response = match operation {
+                Operation::JobStatus { request_id, job_id } => Event::JobStatus {
+                    request_id,
+                    outcome: capacity
+                        .disk_failure_job(id, &job_id)
+                        .unwrap_or(Outcome::Running),
+                    job_id,
+                },
+                Operation::Activity { request_id } => Event::Activity {
+                    request_id,
+                    jobs: false,
+                    containers: false,
+                    disk: capacity.disk_activity(id),
+                },
+                _ => return Err(Error::bad("Unsupported disk receipt query.")),
+            };
+            return Ok(Json(response).into_response());
+        }
         ("POST", ["runs", id, "environment"]) => {
+            use super::super::disk_recovery::failed_job;
+            use crate::background_jobs::{
+                DiskRecovery, Outcome,
+                protocol::{
+                    ACTIVITY_WITH_DISK_RECOVERY, Event, RESUME_WITH_STORAGE_GATE,
+                    Request as Operation, resume_paused_by_storage,
+                },
+            };
+
             let value = input(request, 2_000_000).await?;
-            let operation = serde_json::from_value(value)?;
-            let control = controller
-                .environments
-                .lock()
-                .await
-                .get(*id)
-                .cloned()
+            let operation: Operation = serde_json::from_value(value)?;
+            if let Operation::JobStatus { request_id, job_id } = &operation
+                && let Some(outcome) = controller
+                    .capacity
+                    .lock()
+                    .await
+                    .disk_failure_job(id, job_id)
+            {
+                return Ok(Json(Event::JobStatus {
+                    request_id: request_id.clone(),
+                    job_id: job_id.clone(),
+                    outcome: job_status_for_reader(request_id, outcome),
+                })
+                .into_response());
+            }
+            let recovery_activity = matches!(&operation, Operation::Activity { request_id }
+                if request_id.starts_with(ACTIVITY_WITH_DISK_RECOVERY));
+            let disk_activity = if recovery_activity {
+                controller.capacity.lock().await.disk_activity(id)
+            } else {
+                None
+            };
+            let control = controller.environments.lock().await.get(*id).cloned();
+            // Existing managers do not recognize a pre-dispatch refusal.
+            let gated_resume = matches!(&operation, Operation::ResumeTurn { request_id, .. }
+                if request_id.starts_with(RESUME_WITH_STORAGE_GATE));
+            let storage = if gated_resume
+                || matches!(
+                    operation,
+                    Operation::JobStatus { .. }
+                        | Operation::LookupJob { .. }
+                        | Operation::Activity { .. }
+                ) {
+                controller.attempt_storage(id).await
+            } else {
+                None
+            };
+            let storage_paused = || {
+                storage
+                    .as_ref()
+                    .is_some_and(|storage| storage.blocks_control())
+            };
+            let frozen = storage_paused();
+            let known_frozen = frozen && control.is_some();
+            if let Operation::Activity { request_id } = &operation
+                && recovery_activity
+                && (known_frozen
+                    || disk_activity
+                        .as_ref()
+                        .is_some_and(|disk| disk.pending || control.is_none()))
+            {
+                // A pending probe is a hold reason in its own right. While
+                // frozen, leave ownership intact until we can see guest jobs.
+                return Ok(Json(Event::Activity {
+                    request_id: request_id.clone(),
+                    jobs: known_frozen,
+                    containers: false,
+                    disk: disk_activity,
+                })
+                .into_response());
+            }
+            let control = control
                 .ok_or_else(|| Error::unavailable("Execution environment is not active."))?;
-            serde_json::to_value(control.request(operation).await?)?
+            if frozen {
+                // A frozen guest cannot confirm new completions or admissions.
+                // Keep both pending until the existing owner can observe them.
+                return match operation {
+                    Operation::JobStatus { request_id, job_id } => Ok(Json(Event::JobStatus {
+                        request_id,
+                        job_id,
+                        outcome: Outcome::Running,
+                    })
+                    .into_response()),
+                    Operation::LookupJob { request_id, .. } => Ok(Json(Event::JobLookup {
+                        request_id,
+                        job_id: None,
+                    })
+                    .into_response()),
+                    Operation::ResumeTurn { .. } => Err(resume_paused_by_storage()),
+                    _ => Err(Error::coded(
+                        504,
+                        "environment_observation_delayed",
+                        "Native storage protection has paused this workspace.",
+                    )),
+                };
+            }
+            let mut response = if gated_resume {
+                control
+                    .resume_with_storage_gate(operation, &storage_paused)
+                    .await?
+            } else {
+                control.request(operation).await?
+            };
+            if let Event::JobStatus {
+                request_id,
+                job_id,
+                outcome,
+            } = &mut response
+            {
+                let failed = failed_job(outcome);
+                let status = failed.is_some().then_some(DiskRecovery::Unconfirmed);
+                if let Some(receipt) = failed
+                    && let Some(observed) = controller
+                        .observe_disk_failure(id, Some((job_id, receipt)))
+                        .await
+                {
+                    *outcome = job_status_for_reader(request_id, observed);
+                    return Ok(Json(response).into_response());
+                }
+                if let Outcome::Finished {
+                    disk_recovery,
+                    disk_error,
+                    ..
+                } = outcome
+                {
+                    *disk_error = None;
+                    *disk_recovery = status;
+                }
+                *outcome = job_status_for_reader(request_id, outcome.clone());
+            }
+            if let Event::Activity { disk, .. } = &mut response {
+                *disk = disk_activity;
+            }
+            serde_json::to_value(response)?
         }
         ("GET", ["runs", id, "turn", turn]) | ("GET", ["runs", id, "turn", turn, "start"]) => {
             use crate::background_jobs::controller::{

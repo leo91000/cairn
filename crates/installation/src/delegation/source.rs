@@ -260,7 +260,7 @@ impl Source {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                     }
                     Event::JobStatus {
-                        outcome: Outcome::Finished { receipt },
+                        outcome: Outcome::Finished { receipt, .. },
                         ..
                     } => return Ok(receipt),
                     _ => {

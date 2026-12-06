@@ -13,7 +13,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::{Receipt, Request};
+use super::{Receipt, Request, process::ProcessReceipt};
 use crate::{
     error::{Error, Result},
     process::Environment,
@@ -28,12 +28,68 @@ pub enum Outcome {
     Running,
     Finished {
         receipt: Receipt,
+        #[serde(rename = "diskError", default, skip_serializing_if = "Option::is_none")]
+        disk_error: Option<bool>,
+        #[serde(
+            rename = "diskRecovery",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        disk_recovery: Option<DiskRecovery>,
     },
     /// Helper failure cannot prove that its descendants have stopped. The
     /// environment still owns and must fence the workload before releasing it.
     Unknown {
         message: String,
     },
+}
+
+/// Controller evidence accompanying the original native job result.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "state",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum DiskRecovery {
+    Pending,
+    QuotaApplied { quota_bytes: u64 },
+    QuotaHasRoom { quota_bytes: u64 },
+    PoolFull,
+    Unconfirmed,
+    TaskLimit,
+    ExecutionEnded,
+    Unsupported,
+    CapacityUnavailable,
+    GrantNotApplied,
+    ObservationTimedOut,
+}
+
+impl DiskRecovery {
+    pub(crate) fn message(self) -> String {
+        let detail = match self {
+            Self::Pending => "Cairn is checking the workspace quota. Wait for confirmation before retrying the command.".into(),
+            Self::QuotaApplied { quota_bytes } => format!(
+                "The workspace quota has increased to {:.2} GiB. Check the failed command's partial output before retrying it.",
+                quota_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            ),
+            Self::QuotaHasRoom { quota_bytes } => format!(
+                "The workspace is currently below its verified {:.2} GiB quota. Check available space at the failing path and inspect partial output before retrying.",
+                quota_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+            ),
+            Self::PoolFull => "The node's shared work volume has reached its usable space or file-entry limit. Additional workspace quota cannot free space on the shared volume.".into(),
+            Self::Unconfirmed => "Cairn could not confirm that the workspace quota or the node's shared work volume caused the error. Check which path the command was writing to.".into(),
+            Self::TaskLimit => "The workspace has reached the installation's quota limit. Free confirmed regenerable build output or obsolete temporary files before retrying.".into(),
+            Self::ExecutionEnded => "The workspace reached its quota and the execution has ended. Check current space and partial output before retrying.".into(),
+            Self::Unsupported => "This node and installation do not support automatic quota increases. Free confirmed regenerable build output or obsolete temporary files before retrying.".into(),
+            Self::CapacityUnavailable => "Cairn did not verify extra usable quota before recovery timed out. Check available space and free confirmed regenerable output if needed.".into(),
+            Self::GrantNotApplied => "Additional quota was reserved but the node has not confirmed that it is usable. Check the workspace's current capacity before retrying.".into(),
+            Self::ObservationTimedOut => "Cairn did not verify recovery in time. Check available space before retrying.".into(),
+        };
+        format!(
+            "Cairn runtime disk notice (operational information): An execution process reported a disk-space or disk-quota error. {detail}"
+        )
+    }
 }
 
 struct Job {
@@ -169,7 +225,14 @@ impl Registry {
         tokio::spawn(async move {
             let observed = observe(child, &mut control, &request, stop).await;
             let outcome = match observed {
-                Ok(receipt) => Outcome::Finished { receipt },
+                Ok(ProcessReceipt {
+                    receipt,
+                    disk_error,
+                }) => Outcome::Finished {
+                    receipt,
+                    disk_error,
+                    disk_recovery: None,
+                },
                 Err(error) => Outcome::Unknown {
                     message: error.message,
                 },
@@ -269,7 +332,7 @@ async fn observe(
     control: &mut UnixStream,
     request: &[u8],
     stop: CancellationToken,
-) -> Result<Receipt> {
+) -> Result<ProcessReceipt> {
     if stop.is_cancelled() {
         control.shutdown().await?;
         let _ = child.wait().await;
@@ -281,7 +344,8 @@ async fn observe(
             timed_out: false,
             log_tail: String::new(),
             log_truncated: false,
-        });
+        }
+        .into());
     }
     let delivery = async {
         control.write_all(request).await?;
@@ -316,9 +380,11 @@ async fn observe(
             "The job supervisor did not confirm process termination.",
         ));
     }
-    serde_json::from_slice(&bytes).map_err(|_| {
-        Error::unavailable("The job supervisor returned an invalid completion receipt.")
-    })
+    serde_json::from_slice(&bytes)
+        .or_else(|_| serde_json::from_slice::<Receipt>(&bytes).map(ProcessReceipt::from))
+        .map_err(|_| {
+            Error::unavailable("The job supervisor returned an invalid completion receipt.")
+        })
 }
 
 #[cfg(test)]
@@ -376,7 +442,7 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        assert!(result.stopped);
+        assert!(result.receipt.stopped);
         assert!(!marker.exists());
     }
 

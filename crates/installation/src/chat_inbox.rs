@@ -6,6 +6,13 @@ pub(crate) const ADAPTER_LIMIT: usize = 2_000_000;
 // Transport reads allow headroom above the adapters’ 2 MB validation limit.
 pub(crate) const TRANSPORT_LIMIT: usize = 16_000_000;
 
+use crate::run_output::NATIVE_ATTEMPT_ENV;
+
+pub(crate) fn recovery_name(attempt: &str) -> Result<String> {
+    crate::validation::uuid(attempt)?;
+    Ok(format!("disk-recovery-{attempt}.json"))
+}
+
 /// The inbox's messages alone, without the controller's notice lane.
 pub(crate) async fn messages(directory: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
     let Ok(file) = tokio::fs::File::open(directory.join("messages.json")).await else {
@@ -31,20 +38,26 @@ pub(crate) fn joins_turn(message: &serde_json::Value, plan: &serde_json::Value) 
 /// The controller owns a separate notice lane. Replacing user steering cannot
 /// lose a disk warning, and a warning never creates a user message or authority.
 pub(crate) async fn read(directory: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
+    let attempt = std::env::var(NATIVE_ATTEMPT_ENV).ok();
+    read_at_attempt(directory, limit, attempt.as_deref()).await
+}
+
+async fn read_at_attempt(
+    directory: &Path,
+    limit: usize,
+    attempt: Option<&str>,
+) -> Result<Option<Vec<u8>>> {
     let original = messages(directory, limit).await?;
-    let Ok(file) = tokio::fs::File::open(directory.join("disk-notice.json")).await else {
-        return Ok(original);
-    };
-    let Ok(bytes) = crate::process::read_bounded(file, 16384).await else {
-        return Ok(original);
-    };
-    let Ok(notice) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Ok(original);
-    };
-    if notice["operationalNotice"] != true
-        || notice["id"].as_str().is_none()
-        || notice["text"].as_str().is_none()
+    let current_notice = notice_json(&directory.join("disk-notice.json"))
+        .await
+        .filter(valid_notice);
+    let mut recovery = Vec::new();
+    if let Some(name) = attempt.and_then(|id| recovery_name(id).ok())
+        && let Some(serde_json::Value::Array(reports)) = notice_json(&directory.join(name)).await
     {
+        recovery.extend(reports.into_iter().filter(valid_notice));
+    }
+    if current_notice.is_none() && recovery.is_empty() {
         return Ok(original);
     }
     let mut inbox: Vec<serde_json::Value> = match original.as_deref() {
@@ -54,17 +67,81 @@ pub(crate) async fn read(directory: &Path, limit: usize) -> Result<Option<Vec<u8
         },
         None => Vec::new(),
     };
-    inbox.push(notice);
-    let encoded = serde_json::to_vec(&inbox)?;
-    if encoded.len() > limit {
+    let mut remaining = limit.saturating_sub(serde_json::to_vec(&inbox)?.len());
+    let mut admitted = Vec::new();
+    for notice in recovery.into_iter().rev().chain(current_notice) {
+        let separator = usize::from(!inbox.is_empty() || !admitted.is_empty());
+        let bytes = serde_json::to_vec(&notice)?.len() + separator;
+        if bytes <= remaining {
+            admitted.push(notice);
+            remaining -= bytes;
+        }
+    }
+    if admitted.is_empty() {
         return Ok(original);
     }
-    Ok(Some(encoded))
+    inbox.extend(admitted.into_iter().rev());
+    Ok(Some(serde_json::to_vec(&inbox)?))
+}
+
+async fn notice_json(path: &Path) -> Option<serde_json::Value> {
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let bytes = crate::process::read_bounded(file, 16384).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn valid_notice(notice: &serde_json::Value) -> bool {
+    notice["operationalNotice"] == true && notice["id"].is_string() && notice["text"].is_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_notice_is_independent_of_capacity_advice_and_scoped_to_its_attempt() {
+        let root = tempfile::tempdir().unwrap();
+        let attempt = crate::config::id();
+        let capacity =
+            serde_json::json!({"id":"capacity","operationalNotice":true,"text":"Capacity advice"});
+        let recovery =
+            serde_json::json!({"id":"recovery","operationalNotice":true,"text":"Quota verified"});
+        let later = serde_json::json!({"id":"later","operationalNotice":true,"text":"Pool full"});
+        tokio::fs::write(root.path().join("disk-notice.json"), capacity.to_string())
+            .await
+            .unwrap();
+        tokio::fs::write(
+            root.path().join(recovery_name(&attempt).unwrap()),
+            serde_json::json!([recovery, later]).to_string(),
+        )
+        .await
+        .unwrap();
+
+        let bytes = read_at_attempt(root.path(), ADAPTER_LIMIT, Some(&attempt))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).unwrap(),
+            [capacity.clone(), recovery, later.clone()]
+        );
+        let later_only = serde_json::to_vec(&[later]).unwrap();
+        let bytes = read_at_attempt(root.path(), later_only.len(), Some(&attempt))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, later_only);
+
+        let replacement = crate::config::id();
+        let bytes = read_at_attempt(root.path(), ADAPTER_LIMIT, Some(&replacement))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).unwrap(),
+            [capacity]
+        );
+    }
 
     #[tokio::test]
     async fn operational_notices_survive_steering_replacement_without_becoming_user_messages() {

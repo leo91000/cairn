@@ -470,6 +470,13 @@ async function print() {
     if (content.includes('fixture:agy-expired-before-user-step') && failExpiredToken())
       return
 
+    if (content.includes('fixture:agy-disk-result')) {
+      insert.run(step++, 'user', content)
+      process.stderr.write('PRIVATE WORKSPACE ENOSPC\n')
+      result({ status: 'ERROR', error: 'Could not finish saving the conversation.' })
+      return
+    }
+
     const earlier = count()
     const userIndex = step++
     insert.run(userIndex, 'user', content)

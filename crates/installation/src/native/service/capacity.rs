@@ -1,8 +1,76 @@
 use super::super::capacity::Capacity;
+use super::super::disk_recovery::{Observation, Pressure};
 use super::*;
+use crate::background_jobs::{Outcome, Receipt};
 use std::os::unix::fs::MetadataExt;
 
+static QUOTA_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static RECOVERY_NOTICES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 impl Controller {
+    pub(super) async fn attempt_storage(
+        &self,
+        id: &str,
+    ) -> Option<Arc<super::super::directory::Volume>> {
+        let run = self
+            .capacity
+            .lock()
+            .await
+            .attempts
+            .get(id)
+            .map(|attempt| attempt.run.clone());
+        let mounted = self.mounted.lock().await;
+        run.as_ref()
+            .and_then(|run| mounted.get(run))
+            .map(|handle| handle.volume.clone())
+    }
+
+    pub(super) async fn observe_disk_failure(
+        &self,
+        id: &str,
+        job: Option<(&str, &Receipt)>,
+    ) -> Option<Outcome> {
+        let mut capacity = self.capacity.lock().await;
+        capacity.record_disk_failure(id, job);
+        job.and_then(|(job, _)| capacity.disk_failure_job(id, job))
+    }
+
+    async fn disk_recovery_sample(&self, run: &str) -> Option<Observation> {
+        let permit = QUOTA_PROBES.try_acquire().ok()?;
+        let (state, run) = (self.state.clone(), run.to_owned());
+        let sampled_at = std::time::Instant::now();
+        let sample = tokio::task::spawn_blocking(move || {
+            // Hold the permit in the blocking task. A stuck kernel read must
+            // not enqueue another read each time supervision gets a tick.
+            let _permit = permit;
+            if super::super::directory::work_pool_protected(&state)? {
+                return Ok((Pressure::PoolFull, None));
+            }
+            super::super::quota::recovery_pressure(&state, &run)
+        });
+        let sample = tokio::time::timeout(Duration::from_millis(500), sample)
+            .await
+            .ok()?
+            .ok()?;
+        let (pressure, quota_bytes) = sample.unwrap_or((Pressure::Unconfirmed, None));
+        Some(Observation {
+            pressure,
+            quota_bytes,
+            sampled_at,
+        })
+    }
+
+    pub(super) async fn diagnose_disk_after_exit(&self, id: &str, run: &str) {
+        if self.capacity.lock().await.disk_recovery_pending(id)
+            && let Some(sample) = self.disk_recovery_sample(run).await
+        {
+            let diagnosis = self.capacity.lock().await.observe_disk_recovery(id, sample);
+            if let Some(message) = diagnosis {
+                tracing::info!(attempt = id, run, %message, "Native disk diagnosis after exit");
+            }
+        }
+    }
+
     pub(super) async fn monitor_capacity(
         &self,
         id: &str,
@@ -15,42 +83,40 @@ impl Controller {
         let filesystem = mounted.as_ref().map_or(self.disk_budget(plan), |handle| {
             handle.filesystem.load(std::sync::atomic::Ordering::Acquire)
         });
-        let (allowance, notice, negotiated) = {
+        // Process-only attempts can report the symptom, but cannot reuse a
+        // managed turn. Diagnose them after exit without requesting space.
+        let pending = plan["environmentProtocol"] == 1
+            && self.capacity.lock().await.disk_recovery_pending(id);
+        let pressure = if pending {
+            Some(
+                self.disk_recovery_sample(run)
+                    .await
+                    .unwrap_or_else(|| Observation {
+                        pressure: Pressure::ProbeUnavailable,
+                        quota_bytes: None,
+                        sampled_at: std::time::Instant::now(),
+                    }),
+            )
+        } else {
+            None
+        };
+        let (allowance, notice, recovery, negotiated) = {
             let mut capacity = self.capacity.lock().await;
             let (allowance, notice) = capacity
                 .observe(id, workspace, temporary, filesystem)
                 .unwrap_or((self.disk_budget(plan), None));
-            (allowance, notice, capacity.negotiated)
+            let recovery = pressure.and_then(|sample| capacity.observe_disk_recovery(id, sample));
+            (allowance, notice, recovery, capacity.negotiated)
         };
-        if let Some(mounted) = &mounted {
-            // Apply current grants even while geometry growth retries. Managed
-            // /tmp shares the task allowance and cannot finance journal writes.
+        let growing = negotiated && allowance > filesystem;
+        if let Some(mounted) = &mounted
+            && !growing
+        {
+            // Reassert the current quota, including the managed /tmp share.
+            // Increases go through the owned resize below and can be retried.
             mounted.volume.limit_backing(allowance)?;
         }
-        if let Some(notice) = notice {
-            let directory = self.data.join("runs").join(run).join("chat-input");
-            crate::nodes::workspace::publish_native_notice(
-                &directory,
-                &serde_json::to_vec(&notice)?,
-            )
-            .await?;
-            let event = json!({
-                "type": "runtime.disk_notice", "text": notice["text"],
-                "capacity": { "capturedAt": crate::config::now(), "workspaceBytes": workspace, "temporaryBytes": temporary,
-                    "allowanceBytes": allowance, "filesystemBytes": filesystem },
-            });
-            self.append(
-                id,
-                false,
-                format!("{event}\n").as_bytes(),
-                LogPurpose::Execution,
-            )
-            .await?;
-        }
-        if negotiated
-            && allowance > filesystem
-            && let Some(mounted) = mounted
-        {
+        if growing && let Some(mounted) = mounted {
             let attempt = id.to_owned();
             // The lifecycle lock pins the mount through the metadata commit and
             // resize, while supervision remains responsive to lease/cancellation.
@@ -67,7 +133,93 @@ impl Controller {
                 }
             });
         }
+        if let Some(message) = recovery {
+            // The provider may already have sealed its output range.
+            tracing::info!(attempt = id, run, %message, "Native disk recovery");
+        }
+        self.send_recovery_notice(id, run).await;
+        if let Some(notice) = notice {
+            let directory = self.data.join("runs").join(run).join("chat-input");
+            if let Err(error) = crate::nodes::workspace::publish_native_notice(
+                &directory,
+                &serde_json::to_vec(&notice)?,
+            )
+            .await
+            {
+                tracing::debug!(
+                    attempt = id,
+                    status = error.status,
+                    "Native capacity advice could not be delivered"
+                );
+            }
+            let event = json!({
+                "type": "runtime.disk_notice", "text": notice["text"],
+                "capacity": {
+                    "capturedAt": crate::config::now(), "workspaceBytes": workspace,
+                    "temporaryBytes": temporary, "allowanceBytes": allowance,
+                    "filesystemBytes": filesystem,
+                },
+            });
+            if let Err(error) = self
+                .append(
+                    id,
+                    false,
+                    format!("{event}\n").as_bytes(),
+                    LogPurpose::CapacityNotice {
+                        needs_open_turn: plan["environmentProtocol"] == 1,
+                    },
+                )
+                .await
+            {
+                tracing::debug!(
+                    attempt = id,
+                    status = error.status,
+                    "Native capacity advice could not be recorded"
+                );
+            }
+        }
         Ok(allowance)
+    }
+
+    async fn send_recovery_notice(&self, id: &str, run: &str) {
+        let Ok(permit) = RECOVERY_NOTICES.try_acquire() else {
+            return;
+        };
+        let Some(notice) = self.capacity.lock().await.claim_recovery_notice(id) else {
+            return;
+        };
+        let capacity = self.capacity.clone();
+        let directory = self.data.join("runs").join(run).join("chat-input");
+        let attempt = id.to_owned();
+        tokio::spawn(async move {
+            let payload = notice.to_string();
+            let owner = attempt.clone();
+            let result = async {
+                super::super::cleanup::spawn(async move {
+                    let _permit = permit;
+                    crate::nodes::workspace::publish_disk_recovery(
+                        &directory,
+                        &owner,
+                        payload.as_bytes(),
+                    )
+                    .await
+                })?
+                .await
+                .map_err(Error::internal)?
+            }
+            .await;
+            capacity
+                .lock()
+                .await
+                .finish_recovery_notice(&attempt, &notice, result.is_ok());
+            if let Err(error) = result {
+                tracing::debug!(
+                    attempt,
+                    status = error.status,
+                    "Native disk recovery notice publication delayed"
+                );
+            }
+        });
     }
 
     pub(super) fn disk_budget(&self, plan: &Value) -> u64 {

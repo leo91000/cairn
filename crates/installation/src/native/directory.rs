@@ -27,6 +27,7 @@ pub struct Volume {
     state: PathBuf,
     pub stop: CancellationToken,
     paused: AtomicBool,
+    pause_pending: AtomicBool,
     pressure: AtomicU8,
     observed: AtomicU64,
 }
@@ -53,6 +54,16 @@ impl Volume {
 
     pub fn paused(&self) -> bool {
         self.paused.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_pause_pending(&self, pending: bool) {
+        self.pause_pending.store(pending, Ordering::Release);
+    }
+
+    pub(super) fn blocks_control(&self) -> bool {
+        self.pause_pending.load(Ordering::Acquire)
+            || self.paused()
+            || matches!(self.cpu_pause_reason(), Ok(Some(_)))
     }
 
     pub fn limit_backing(&self, bytes: u64) -> Result<()> {
@@ -255,6 +266,7 @@ pub async fn mount(
             state: state.to_owned(),
             stop: CancellationToken::new(),
             paused: AtomicBool::new(false),
+            pause_pending: AtomicBool::new(false),
             pressure: AtomicU8::new(2),
             observed: AtomicU64::new(crate::nodes::boot_ms()),
         }),
@@ -1347,6 +1359,26 @@ pub(super) fn require_retained_tree(workload: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn work_pool_protected(state: &Path) -> Result<bool> {
+    // Project statfs can report a virtual quota. Observe the whole
+    // pool here; the independent capacity monitor handles task limits.
+    let pool = workspace::data_root(state);
+    if super::disk::active_allowances_only(state) {
+        let (_, free) = storage::policy::physical_space(&pool)?;
+        return Ok(free <= super::disk::METADATA_RESERVE);
+    }
+    let (total, free) = storage::policy::space(&pool)?;
+    let policy = match std::fs::read(state.join("storage-policy.json")) {
+        Ok(bytes) => storage::policy::from_persisted(&bytes)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            storage::policy::Policy::default()
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let reserve = super::disk::physical_reserve(state, &pool, &policy, total);
+    Ok(free <= reserve.max(super::disk::MIB))
+}
+
 fn observe(volume: std::sync::Weak<Volume>) {
     tokio::spawn(async move {
         loop {
@@ -1356,25 +1388,7 @@ fn observe(volume: std::sync::Weak<Volume>) {
             let state = current.state.clone();
             let stop = current.stop.clone();
             drop(current);
-            let sample = tokio::task::spawn_blocking(move || -> Result<bool> {
-                // Project statfs can report a virtual quota. Observe the whole
-                // pool here; the independent capacity monitor handles task limits.
-                let pool = workspace::data_root(&state);
-                if super::disk::active_allowances_only(&state) {
-                    let (_, free) = storage::policy::physical_space(&pool)?;
-                    return Ok(free <= super::disk::METADATA_RESERVE);
-                }
-                let (total, free) = storage::policy::space(&pool)?;
-                let policy = match std::fs::read(state.join("storage-policy.json")) {
-                    Ok(bytes) => storage::policy::from_persisted(&bytes)?,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        storage::policy::Policy::default()
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                let reserve = super::disk::physical_reserve(&state, &pool, &policy, total);
-                Ok(free <= reserve.max(super::disk::MIB))
-            });
+            let sample = tokio::task::spawn_blocking(move || work_pool_protected(&state));
             let result = tokio::select! {
                 () = stop.cancelled() => return,
                 result = sample => result,
@@ -1404,6 +1418,30 @@ fn observe(volume: std::sync::Weak<Volume>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_waits_for_confirmed_thaw_after_the_pressure_signal_clears() {
+        let volume = Volume {
+            root: PathBuf::new(),
+            state: PathBuf::new(),
+            stop: CancellationToken::new(),
+            paused: AtomicBool::new(false),
+            pause_pending: AtomicBool::new(false),
+            pressure: AtomicU8::new(0),
+            observed: AtomicU64::new(crate::nodes::boot_ms()),
+        };
+        assert!(!volume.blocks_control());
+        volume.set_pause_pending(true);
+        assert!(volume.blocks_control());
+        volume.set_paused(true);
+        volume.set_pause_pending(false);
+        assert!(volume.blocks_control());
+        volume.pressure.store(2, Ordering::Release);
+        volume.set_paused(false);
+        assert!(volume.blocks_control());
+        volume.pressure.store(0, Ordering::Release);
+        assert!(!volume.blocks_control());
+    }
 
     #[tokio::test]
     async fn shared_copy_headroom_honors_a_peer_reservation_before_bytes_arrive() {

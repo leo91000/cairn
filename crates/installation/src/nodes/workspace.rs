@@ -1420,6 +1420,14 @@ async fn inbox_directory(path: &Path) -> Result<()> {
 /// Publish controller information into an already mounted read-only inbox.
 /// Its directory stays traversable and final bytes are readable before rename.
 pub(crate) async fn publish_native_notice(root: &Path, bytes: &[u8]) -> Result<()> {
+    publish_notice_file(root, "disk-notice.json".into(), bytes).await
+}
+
+pub(crate) async fn publish_disk_recovery(root: &Path, attempt: &str, bytes: &[u8]) -> Result<()> {
+    publish_notice_file(root, crate::chat_inbox::recovery_name(attempt)?, bytes).await
+}
+
+async fn publish_notice_file(root: &Path, name: String, bytes: &[u8]) -> Result<()> {
     inbox_directory(root).await?;
     let (root, bytes) = (root.to_owned(), bytes.to_owned());
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -1429,8 +1437,7 @@ pub(crate) async fn publish_native_notice(root: &Path, bytes: &[u8]) -> Result<(
         file.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o444))?;
         file.as_file().sync_all()?;
-        file.persist(root.join("disk-notice.json"))
-            .map_err(|error| error.error)?;
+        file.persist(root.join(name)).map_err(|error| error.error)?;
         std::fs::File::open(root)?.sync_all()
     })
     .await
