@@ -51,7 +51,7 @@ impl Controller {
         let Some(deadline) = deadline.filter(|until| *until > crate::nodes::boot_ms()) else {
             return Err(resume_deadline_elapsed());
         };
-        if self.stop.is_cancelled() || !matches!(self.file(id, "stopped").try_exists(), Ok(false)) {
+        if self.native_stop_pending(id) {
             return Err(Error::conflict("The execution environment is stopping."));
         }
         if storage_paused() {
@@ -957,7 +957,7 @@ impl Controller {
 
         uuid(id)?;
         let control = self.environments.lock().await.get(id).cloned();
-        let sealed_unstarted = if let Some(control) = &control {
+        let mut sealed_unstarted = if let Some(control) = &control {
             // A retained request can still be refreshing files or proving quota.
             // Close admission immediately, independently of storage writes.
             control.seal_native_admission(turn).await
@@ -989,6 +989,18 @@ impl Controller {
             let unregistered = stop.is_none() && self.was_never_registered(id);
             (stop, unregistered)
         };
+        // Registration publishes the control while holding the active lock.
+        // With the stop marker written and that lock observed, the second read
+        // also seals a control that was still registering at the first read.
+        let control = if control.is_none() {
+            let control = self.environments.lock().await.get(id).cloned();
+            if let Some(control) = &control {
+                sealed_unstarted = control.seal_native_admission(turn).await;
+            }
+            control
+        } else {
+            control
+        };
         if let Some(turn) = turn {
             // A startup returning a canonical capacity refusal owns this
             // lock until it has sealed and published the stronger evidence.
@@ -1004,7 +1016,6 @@ impl Controller {
             }
         }
         if !self.stop.is_cancelled() {
-            let control = self.environments.lock().await.get(id).cloned();
             let path = self.file(id, UNSTARTED_TURN_FILE);
             if let Some(control) = control {
                 control

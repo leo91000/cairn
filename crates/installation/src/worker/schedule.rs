@@ -1336,9 +1336,11 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
                 return Ok(false);
             }
             if let Some(saved) = &mut checkpoint {
-                let refused = refusal
-                    .as_ref()
-                    .is_some_and(|receipt| saved.record_native_recovery_refusal(receipt));
+                let refused = if let Some(receipt) = &refusal {
+                    saved.settle_native_recovery_refusal_in(db, &id, receipt)?
+                } else {
+                    false
+                };
                 if let Some(deadline) = recovery_deadline {
                     saved.remaining_ms = Some(Some(deadline.saturating_sub(now()).max(0)));
                 }

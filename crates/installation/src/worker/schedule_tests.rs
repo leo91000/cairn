@@ -3958,6 +3958,18 @@ async fn restarted_replacement_settles_a_quota_refusal_published_during_fencing(
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let (_root, service, _chat, run, _workspace) =
         fixture_with_runner(format!("http://{address}")).await;
+    service
+        .store
+        .change_run(
+            &run,
+            crate::runs::RunChanges {
+                session_id: Some(Some("saved-session".into())),
+                resume_available: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let saved = RunCheckpoint::from_value(json!({
         "prepared": { "backend": "native", "isolated": true },
         "runnerId": "old-attempt", "completed": false, "terminalCode": 1,
@@ -3977,7 +3989,20 @@ async fn restarted_replacement_settles_a_quota_refusal_published_during_fencing(
         .unwrap();
     assert!(!saved.native_resume_uncertain());
     assert_eq!(saved.launched_turn.as_deref(), Some("previous-input"));
-    assert_eq!(service.store.run(&run).await.unwrap()["error"], message);
+    service
+        .store
+        .read(move |db| {
+            let current = db.run(&run)?.unwrap();
+            assert_eq!(current["error"], message);
+            assert!(super::super::control::has_saved_work_resume(
+                db,
+                &current,
+                &db.run_state(&run)?.unwrap(),
+            )?);
+            Ok(())
+        })
+        .await
+        .unwrap();
     service.shutdown.cancel();
     server.abort();
 }

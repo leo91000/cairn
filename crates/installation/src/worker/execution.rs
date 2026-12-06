@@ -198,8 +198,9 @@ async fn settle_native_recovery_refusal(
     let Some(refusal) = super::held::read_native_recovery_refusal(s, saved).await else {
         return Ok(false);
     };
+    let id = checkpoint.id.clone();
     checkpoint
-        .decide(move |current, _| Ok(current.record_native_recovery_refusal(&refusal)))
+        .decide(move |current, db| current.settle_native_recovery_refusal_in(db, &id, &refusal))
         .await
 }
 

@@ -725,6 +725,33 @@ impl RunCheckpoint {
             && matches!(self.native_resume, Some(NativeResume::Preparing { .. }))
     }
 
+    pub(super) fn settle_native_recovery_refusal_in(
+        &mut self,
+        db: &Db<'_>,
+        run_id: &str,
+        refusal: &crate::background_jobs::protocol::NativeRecoveryRefusal,
+    ) -> Result<bool> {
+        if !self.record_native_recovery_refusal(refusal) {
+            return Ok(false);
+        }
+        if !refusal.capacity
+            && self.finalization_error().is_none()
+            && self.output_error().is_none()
+            && db
+                .run_state(run_id)?
+                .is_some_and(|run| run.session_id.is_some())
+        {
+            db.change_run(
+                run_id,
+                crate::runs::RunChanges {
+                    resume_available: Some(true),
+                    ..Default::default()
+                },
+            )?;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn native_replay_refused(&self) -> bool {
         matches!(self.native_resume, Some(NativeResume::Dispatched { .. }))
             && !self

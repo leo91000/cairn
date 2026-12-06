@@ -434,9 +434,11 @@ impl Controller {
 
             let storage = self.attempt_storage(id).await;
             let paused = || {
-                storage
-                    .as_ref()
-                    .is_some_and(|storage| storage.blocks_control())
+                self.native_stop_pending(id)
+                    || stop.is_cancelled()
+                    || storage
+                        .as_ref()
+                        .is_some_and(|storage| storage.blocks_control())
             };
             let check = async {
                 let refused =
@@ -444,7 +446,7 @@ impl Controller {
                 let quota = self.resume_quota_sample(id).await;
                 let deadline = self.continuation_deadline(id, text(plan, "nativeRecoveryBootId"), until)
                     .await.ok_or_else(|| refused("The original native continuation deadline elapsed or its node rebooted."))?;
-                if stop.is_cancelled() {
+                if stop.is_cancelled() || self.native_stop_pending(id) {
                     return Err(refused(
                         "Execution stopped before the native continuation started.",
                     ));
@@ -644,6 +646,10 @@ impl Controller {
             .await
             .map(|lease| lease.min(cutoff))
             .filter(|until| *until > crate::nodes::boot_ms())
+    }
+
+    fn native_stop_pending(&self, id: &str) -> bool {
+        self.stop.is_cancelled() || !matches!(self.file(id, "stopped").try_exists(), Ok(false))
     }
 
     async fn persist_mode(&self, state: &Value) -> Result<()> {

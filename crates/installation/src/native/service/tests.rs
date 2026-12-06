@@ -1639,6 +1639,71 @@ async fn start_path_observes_deadline_and_cancellation_before_storage_admission(
 }
 
 #[tokio::test]
+async fn stop_seals_a_control_registered_while_its_marker_is_written() {
+    use crate::background_jobs::controller::{
+        Control, NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal,
+    };
+
+    let (_fixture, controller) = fixture().await;
+    let (run, attempt, turn) = (
+        crate::config::id(),
+        crate::config::id(),
+        crate::config::id(),
+    );
+    let admission = controller.admission.lock().await;
+    let mut active = controller.active.lock().await;
+    let stopping = tokio::spawn({
+        let controller = controller.clone();
+        let (attempt, turn) = (attempt.clone(), turn.clone());
+        async move { controller.stop_attempt_turn(&attempt, Some(&turn)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !controller.native_stop_pending(&attempt) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), Control::default());
+    active.insert(
+        attempt.clone(),
+        Attempt {
+            run,
+            expires: None,
+            stop: CancellationToken::new(),
+            started: false,
+            protection: None,
+            suspension: Arc::new(super::super::suspension::Suspension::new(
+                &controller.state,
+                &attempt,
+            )),
+            live_access: Arc::default(),
+        },
+    );
+    drop(active);
+    let path = controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE);
+    let proof = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(proof) = native_recovery_refusal(&path, &attempt, &turn).await {
+                break proof;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!proof.capacity);
+    // Keep global admission held so the test never calls the systemd backend.
+    stopping.abort();
+    assert!(stopping.await.unwrap_err().is_cancelled());
+    drop(admission);
+}
+
+#[tokio::test]
 async fn native_disk_admission_waits_without_holding_the_global_storage_lock() {
     let (_fixture, controller) = fixture().await;
     let (run, id, plan) = busy_disk_fixture(&controller).await;
