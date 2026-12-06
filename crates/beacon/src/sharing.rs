@@ -11,6 +11,10 @@ use sqlx_core::transaction::Transaction;
 use sqlx_core::{query::query, query_as::query_as};
 use sqlx_postgres::{PgConnection, Postgres};
 
+pub(super) fn owner_access_id(installation: &str, owner: &str) -> String {
+    format!("owner:{installation}:{owner}")
+}
+
 /// The machine may check scheduling authors, but browser access stays authoritative here.
 pub(super) async fn task_authors(
     State(service): State<Service>,
@@ -43,7 +47,7 @@ pub(super) async fn task_authors(
     ).bind(&installation).fetch_all(&mut *transaction).await?;
     let policy = cairn_protocol::TaskAuthorPolicy {
         owner: cairn_protocol::TaskAuthorGrant {
-            access_id: format!("owner:{installation}:{owner}"),
+            access_id: owner_access_id(&installation, &owner),
             account_id: owner,
         },
         members: members

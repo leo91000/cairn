@@ -24,6 +24,7 @@ mod program_cache;
 pub mod program_installation;
 pub mod programs;
 pub mod projects;
+pub(crate) mod provider_webhooks;
 pub mod queues;
 pub mod registry;
 pub mod resources;
@@ -57,6 +58,10 @@ use tokio::sync::Notify;
 pub struct Plugins {
     pub host: Host,
     pub changed: Notify,
+    pub(crate) conditions_changed: Notify,
+    pub(crate) provider_sources_changed: Notify,
+    pub(crate) provider_synchronization: tokio::sync::Mutex<()>,
+    pub(crate) provider_reconnected: std::sync::atomic::AtomicBool,
     /// Plugin HTTP never follows redirects, so credentials can't leave declared hosts.
     pub http: reqwest::Client,
     test_origin: Mutex<Option<String>>,
@@ -81,6 +86,10 @@ impl Default for Plugins {
         Self {
             host: Host::default(),
             changed: Notify::new(),
+            conditions_changed: Notify::new(),
+            provider_sources_changed: Notify::new(),
+            provider_synchronization: tokio::sync::Mutex::new(()),
+            provider_reconnected: std::sync::atomic::AtomicBool::new(false),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 // Some APIs refuse requests without one; packages may set their own.

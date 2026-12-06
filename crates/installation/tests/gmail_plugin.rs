@@ -37,6 +37,8 @@ struct Google {
     send_error: Mutex<bool>,
     broken_send: Mutex<bool>,
     pause_refresh: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    broken_watch: std::sync::atomic::AtomicBool,
+    broken_profile: std::sync::atomic::AtomicBool,
     /// What users.history.list answers; null answers 404, as for an expired position.
     history: Mutex<Value>,
 }
@@ -87,6 +89,12 @@ async fn answer(google: Arc<Google>, request: Request<Body>) -> Response {
         .strip_prefix("Bearer access-")
         .unwrap_or("invalid");
     if path.ends_with("/profile") {
+        if google
+            .broken_profile
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         return axum::Json(json!({
             "emailAddress": format!("{account}@example.test"),
             "historyId": "18446744073709551610",
@@ -94,6 +102,15 @@ async fn answer(google: Arc<Google>, request: Request<Body>) -> Response {
             "threadsTotal": 3,
         }))
         .into_response();
+    }
+    if path.ends_with("/watch") {
+        if google
+            .broken_watch
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        return axum::Json(json!({"historyId":"18446744073709551610","expiration":(now() + 6 * 86_400_000).to_string()})).into_response();
     }
     if path.ends_with("/history") {
         let history = google.history.lock().unwrap().clone();
@@ -1338,9 +1355,39 @@ async fn refresh_does_not_post_after_revocation_during_credential_preparation() 
     assert!(f.s.vault.get(&key).await.unwrap().as_ref() == Some(&credential));
 }
 
-/// Releases the account's due timers into its worker once.
+async fn tick_timer(
+    f: &Fixture,
+    account: &Connection,
+    session: &mut cairn_plugin_host::Session,
+    name: &str,
+) {
+    let (instance, name) = (account.id.clone(), name.to_owned());
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "UPDATE plugin_timers SET at=0 WHERE instance_id=?1 AND name=?2",
+                [&instance, &name],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    cairn_installation::plugins::runtime::pump(&f.s, account, session)
+        .await
+        .unwrap();
+}
+
 async fn tick(f: &Fixture, account: &Connection, session: &mut cairn_plugin_host::Session) {
-    common::expire_plugin_timers(&f.s.store, &account.id).await;
+    tick_timer(f, account, session, "read-history").await;
+}
+
+async fn signal(
+    f: &Fixture,
+    account: &Connection,
+    session: &mut cairn_plugin_host::Session,
+    name: &str,
+) {
+    common::provider_event(&f.s.store, account, name, Value::Null).await;
     cairn_installation::plugins::runtime::pump(&f.s, account, session)
         .await
         .unwrap();
@@ -1358,12 +1405,15 @@ fn history_calls(f: &Fixture) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn mailbox_history_becomes_hooks_from_where_the_worker_started() {
+async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
     let f = fixture().await;
     // Mail for rules is off by default: that mailbox's worker never reads it.
     let quiet = connect(&f, "bob").await;
     let mut watching = settings();
     watching["watchMail"] = json!(true);
+    watching["pushTopic"] = json!("projects/test/topics/gmail");
+    watching["pushSubscription"] = json!("projects/test/subscriptions/gmail");
+    watching["pushServiceAccount"] = json!("gmail@test.iam.gserviceaccount.com");
     let account = connect_with(&f, "alice", watching).await;
     for hook in [
         "message-received",
@@ -1407,8 +1457,10 @@ async fn mailbox_history_becomes_hooks_from_where_the_worker_started() {
         .await
         .unwrap();
 
-    // The first read only takes the mailbox's position.
+    // Until Beacon accepts the push configuration no provider check is scheduled.
     tick(&f, &account, &mut session).await;
+    signal(&f, &account, &mut session, "provider-ready").await;
+    tick_timer(&f, &account, &mut session, "renew-watch").await;
     assert!(history_calls(&f).is_empty());
     assert!(
         common::queued_hooks(&f.s.store, &account.id)
@@ -1430,6 +1482,27 @@ async fn mailbox_history_becomes_hooks_from_where_the_worker_started() {
             { "id": "18446744073709551615", "messagesAdded": [{ "message": { "id": "m-spam", "threadId": "t2", "labelIds": ["SPAM"] } }] },
         ],
     });
+    signal(&f, &account, &mut session, "provider-webhook").await;
+    let read_due = |id: String| async {
+        f.s.store
+            .read(move |db| {
+                Ok(db
+                    .plugin_timers(&id, i64::MAX)?
+                    .into_iter()
+                    .find(|timer| timer.name == "read-history")
+                    .unwrap()
+                    .id)
+            })
+            .await
+            .unwrap()
+    };
+    let pending = read_due(account.id.clone()).await;
+    signal(&f, &account, &mut session, "provider-webhook").await;
+    assert_eq!(
+        read_due(account.id.clone()).await,
+        pending,
+        "a later push cannot defer an already scheduled history read"
+    );
     // A full queue refuses the first change: nothing is lost, the same history is read again.
     let (instance, revision, digest) = (
         account.id.clone(),
@@ -1462,6 +1535,9 @@ async fn mailbox_history_becomes_hooks_from_where_the_worker_started() {
             )?;
             Ok(())
         })
+        .await
+        .unwrap();
+    cairn_installation::plugins::runtime::begin(&f.s, &account, &mut session)
         .await
         .unwrap();
     tick(&f, &account, &mut session).await;
@@ -1499,14 +1575,35 @@ async fn mailbox_history_becomes_hooks_from_where_the_worker_started() {
     );
     assert_eq!(hook("deleted:m-old")["payload"]["threadId"], "t0");
 
-    // The next read starts after the last change; an expired position starts over.
+    // A profile failure during recovery retains the previous cursor through restart.
     *f.google.history.lock().unwrap() = Value::Null;
+    f.google
+        .broken_profile
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    signal(&f, &account, &mut session, "provider-webhook").await;
+    tick(&f, &account, &mut session).await;
+    let instance = account.id.clone();
+    let expired =
+        f.s.store
+            .read(move |db| db.plugin_storage(&instance, "history"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(expired["historyId"], "18446744073709551615");
+    assert_eq!(expired["historyGap"], true);
+    f.google
+        .broken_profile
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    cairn_installation::plugins::runtime::begin(&f.s, &account, &mut session)
+        .await
+        .unwrap();
     tick(&f, &account, &mut session).await;
     assert_eq!(
         history_calls(&f).last().unwrap(),
         "maxResults=100&startHistoryId=18446744073709551615"
     );
     *f.google.history.lock().unwrap() = json!({ "historyId": "18446744073709551610" });
+    signal(&f, &account, &mut session, "provider-ready").await;
     tick(&f, &account, &mut session).await;
     assert_eq!(
         history_calls(&f).last().unwrap(),
@@ -1527,6 +1624,7 @@ async fn mailbox_history_becomes_hooks_from_where_the_worker_started() {
     *f.google.history.lock().unwrap() =
         json!({ "historyId": "20000000000000000100", "history": records });
     let start = history_calls(&f).len();
+    signal(&f, &account, &mut session, "provider-webhook").await;
     for _ in 0..4 {
         tick(&f, &account, &mut session).await;
     }
@@ -1541,11 +1639,43 @@ async fn mailbox_history_becomes_hooks_from_where_the_worker_started() {
         "the second read resumes within the page: {reads:?}"
     );
     assert!(
-        reads.contains(&"maxResults=100&startHistoryId=20000000000000000100".to_owned()),
+        !reads.contains(&"maxResults=100&startHistoryId=20000000000000000100".to_owned()),
         "{reads:?}"
     );
     *f.google.history.lock().unwrap() = json!({ "historyId": "18446744073709551610" });
     tick(&f, &account, &mut session).await;
+
+    let instance = account.id.clone();
+    let saved =
+        f.s.store
+            .read(move |db| db.plugin_storage(&instance, "history"))
+            .await
+            .unwrap()
+            .unwrap();
+    let before = history_calls(&f).len();
+    tick_timer(&f, &account, &mut session, "renew-watch").await;
+    tick(&f, &account, &mut session).await;
+    assert_eq!(
+        &history_calls(&f)[before..],
+        [format!(
+            "maxResults=100&startHistoryId={}",
+            text(&saved, "historyId")
+        )],
+        "successful watch renewal must catch up from the saved cursor without a push or daily timer"
+    );
+
+    f.google
+        .broken_watch
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let before = history_calls(&f).len();
+    tick_timer(&f, &account, &mut session, "renew-watch").await;
+    tick_timer(&f, &account, &mut session, "reconcile-history").await;
+    tick(&f, &account, &mut session).await;
+    assert_eq!(
+        history_calls(&f).len(),
+        before + 1,
+        "daily catch-up must work when watch renewal fails"
+    );
 
     // Turned off, the mailbox forgets where it was: turned on again, it starts from then
     // instead of replaying the mail received meanwhile.
@@ -1563,7 +1693,327 @@ async fn mailbox_history_becomes_hooks_from_where_the_worker_started() {
     assert_eq!(
         history_calls(&f).len(),
         calls,
-        "the first read only takes the position"
+        "an unregistered mailbox does not poll"
     );
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn storage_and_timer_faults_preserve_the_gmail_cursor_and_recoverable_timer() {
+    use cairn_installation::plugins::capabilities::{Context, call};
+    use cairn_plugin_host::Denied;
+
+    let f = fixture().await;
+    let mut watching = settings();
+    watching["watchMail"] = json!(true);
+    watching["pushTopic"] = json!("projects/test/topics/gmail");
+    watching["pushSubscription"] = json!("projects/test/subscriptions/gmail");
+    watching["pushServiceAccount"] = json!("gmail@test.iam.gserviceaccount.com");
+    let account = connect_with(&f, "alice", watching).await;
+    let package = registry::active(&f.s, "gmail").await.unwrap();
+    let worker = PathBuf::from(env!("CARGO_BIN_EXE_cairn"));
+    let mut session =
+        f.s.plugins
+            .host
+            .start(&worker, &package.manifest, &package.source)
+            .await
+            .unwrap();
+    cairn_installation::plugins::runtime::begin(&f.s, &account, &mut session)
+        .await
+        .unwrap();
+    let instance = account.id.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.save_plugin_storage(
+                &instance,
+                "history",
+                &json!({"historyId":"18446744073709551601"}),
+            )
+        })
+        .await
+        .unwrap();
+    signal(&f, &account, &mut session, "provider-ready").await;
+    let timers = common::plugin_timers(&f.s.store).await.unwrap();
+    let timer = |name| timers.iter().find(|timer| timer["name"] == name).unwrap();
+    let renewed = timer("renew-watch");
+    let reconciliation = timer("reconcile-history");
+    let context = Context {
+        management: None,
+        connection: account.clone(),
+        manifest: package.manifest.clone(),
+        package_digest: Some(package.digest.clone()),
+        event: json!({"name":"timer"}),
+        link: None,
+        draft: None,
+    };
+    let payload =
+        |timer: &Value| json!({"id":timer["id"],"name":timer["name"],"payload":timer["payload"]});
+    let (service, ctx) = (&f.s, &context);
+    let failed = session
+        .dispatch("timer", payload(renewed), |method, args| async move {
+            if method == "storage.get" && args["key"] == "history" {
+                return Err(Denied("unavailable"));
+            }
+            Box::pin(call(service, ctx, &method, args)).await
+        })
+        .await;
+    assert!(failed.is_err());
+    let instance = account.id.clone();
+    let history =
+        f.s.store
+            .read(move |db| db.plugin_storage(&instance, "history"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(history["historyId"], "18446744073709551601");
+    let timers = common::plugin_timers(&f.s.store).await.unwrap();
+    let retry = timers
+        .iter()
+        .find(|timer| timer["name"] == "renew-watch")
+        .unwrap();
+    session
+        .dispatch("timer", payload(retry), |method, args| async move {
+            if method == "http.request"
+                && args["url"]
+                    .as_str()
+                    .is_some_and(|url| url.ends_with("/watch"))
+            {
+                return Err(Denied("unavailable"));
+            }
+            Box::pin(call(service, ctx, &method, args)).await
+        })
+        .await
+        .unwrap();
+    let instance = account.id.clone();
+    let watch =
+        f.s.store
+            .read(move |db| db.plugin_storage(&instance, "watch"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(watch["errorTopic"], "projects/test/topics/gmail");
+    assert!(
+        common::plugin_timers(&f.s.store)
+            .await
+            .unwrap()
+            .iter()
+            .any(|timer| timer["name"] == "renew-watch")
+    );
+    let failed = session
+        .dispatch(
+            "timer",
+            payload(reconciliation),
+            |method, args| async move {
+                if method == "timers.after" && args["name"] == "reconcile-history" {
+                    return Err(Denied("unavailable"));
+                }
+                Box::pin(call(service, ctx, &method, args)).await
+            },
+        )
+        .await;
+    assert!(failed.is_err());
+    let instance = account.id.clone();
+    let previous =
+        f.s.store
+            .read(move |db| db.plugin_storage(&instance, "timer:reconcile-history"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(previous["id"], reconciliation["id"].as_str().unwrap());
+    session
+        .dispatch(
+            "timer",
+            payload(reconciliation),
+            |method, args| async move { Box::pin(call(service, ctx, &method, args)).await },
+        )
+        .await
+        .unwrap();
+    let instance = account.id.clone();
+    let successor =
+        f.s.store
+            .read(move |db| db.plugin_storage(&instance, "timer:reconcile-history"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        successor["id"]
+            .as_str()
+            .is_some_and(|id| id != reconciliation["id"].as_str().unwrap())
+    );
+    cairn_installation::plugins::runtime::begin(&f.s, &account, &mut session)
+        .await
+        .unwrap();
+    let restarted = common::plugin_timers(&f.s.store).await.unwrap();
+    assert!(
+        restarted.iter().any(|timer| timer["name"] == "renew-watch"),
+        "a restart must resume the first watch even when its initial attempt failed"
+    );
+    assert!(
+        restarted
+            .iter()
+            .any(|timer| timer["name"] == "reconcile-history")
+    );
+    let instance = account.id.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.save_plugin_storage(&instance, "history", &json!("bad fixture state"))
+        })
+        .await
+        .unwrap();
+    tick_timer(&f, &account, &mut session, "reconcile-history").await;
+    for _ in 0..6 {
+        let instance = account.id.clone();
+        f.s.store
+            .transaction(move |db| {
+                let mut failed = db
+                    .plugin_events(&instance, i64::MAX)?
+                    .into_iter()
+                    .find(|event| {
+                        event.name == "timer" && event.payload["name"] == "reconcile-history"
+                    })
+                    .expect("a consumed reconciliation timer must remain retryable");
+                failed.next_attempt_at = 0;
+                db.save_plugin_event(&failed)
+            })
+            .await
+            .unwrap();
+        cairn_installation::plugins::runtime::pump(&f.s, &account, &mut session)
+            .await
+            .unwrap();
+    }
+    let instance = account.id.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.save_plugin_storage(
+                &instance,
+                "history",
+                &json!({"historyId":"18446744073709551601"}),
+            )?;
+            let mut pending = db
+                .plugin_events(&instance, i64::MAX)?
+                .into_iter()
+                .find(|event| event.name == "timer" && event.payload["name"] == "reconcile-history")
+                .unwrap();
+            pending.next_attempt_at = 0;
+            db.save_plugin_event(&pending)
+        })
+        .await
+        .unwrap();
+    cairn_installation::plugins::runtime::pump(&f.s, &account, &mut session)
+        .await
+        .unwrap();
+    let recovered = common::plugin_timers(&f.s.store).await.unwrap();
+    assert!(
+        recovered
+            .iter()
+            .any(|timer| timer["name"] == "reconcile-history")
+    );
+    session.stop().await;
+}
+
+#[tokio::test]
+async fn turning_rules_off_on_a_disabled_mailbox_clears_its_cursor() {
+    let f = fixture().await;
+    let mut watching = settings();
+    watching["watchMail"] = json!(true);
+    let account = connect_with(&f, "alice", watching.clone()).await;
+    common::save_plugin(
+        &f.s,
+        "gmail",
+        &json!({"name":"Alice","enabled":false,"settings":watching}),
+        Some(&account.id),
+    )
+    .await
+    .unwrap();
+    let instance = account.id.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.save_plugin_storage(
+                &instance,
+                "history",
+                &json!({"historyId":"18446744073709551601"}),
+            )?;
+            db.save_plugin_storage(&instance, "watch", &json!({"generation":1}))
+        })
+        .await
+        .unwrap();
+    watching["watchMail"] = json!(false);
+    let saved = common::save_plugin(
+        &f.s,
+        "gmail",
+        &json!({"name":"Alice","enabled":false,"settings":watching}),
+        Some(&account.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved["enabled"], false);
+    let instance = account.id.clone();
+    f.s.store
+        .read(move |db| {
+            assert!(db.plugin_storage(&instance, "history")?.is_none());
+            assert!(db.plugin_storage(&instance, "watch")?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_stale_mail_worker_cannot_remove_current_revision_readiness_or_timers() {
+    let f = fixture().await;
+    let previous = connect(&f, "alice").await;
+    let package = registry::active(&f.s, "gmail").await.unwrap();
+    let worker = PathBuf::from(env!("CARGO_BIN_EXE_cairn"));
+    let mut session =
+        f.s.plugins
+            .host
+            .start(&worker, &package.manifest, &package.source)
+            .await
+            .unwrap();
+    cairn_installation::plugins::runtime::begin(&f.s, &previous, &mut session)
+        .await
+        .unwrap();
+
+    let mut current = previous.clone();
+    current.revision = uuid::Uuid::new_v4().to_string();
+    current.settings["watchMail"] = json!(true);
+    let current_snapshot = current.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.save_plugin_instance(&current_snapshot)?;
+            db.save_plugin_timer(&cairn_installation::plugins::state::Timer {
+                id: uuid::Uuid::new_v4().to_string(),
+                instance_id: current_snapshot.id.clone(),
+                revision: current_snapshot.revision.clone(),
+                name: "renew-watch".into(),
+                payload: json!({"generation":2}),
+                at: 0,
+            })
+        })
+        .await
+        .unwrap();
+    common::provider_event(
+        &f.s.store,
+        &current,
+        "provider-ready",
+        json!({"sourceId":current.id,"configurationDigest":"current"}),
+    )
+    .await;
+
+    let stale = cairn_installation::plugins::runtime::pump(&f.s, &previous, &mut session)
+        .await
+        .unwrap_err();
+    assert_eq!(stale.status, 409);
+    let events =
+        f.s.store
+            .plugin_events(&current.id, i64::MAX)
+            .await
+            .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].name, "provider-ready");
+    assert_eq!(events[0].revision, current.revision);
+    let timers = common::plugin_timers(&f.s.store).await.unwrap();
+    assert_eq!(timers.len(), 1);
+    assert_eq!(timers[0]["revision"], current.revision);
     session.stop().await;
 }

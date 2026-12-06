@@ -124,6 +124,19 @@ impl Fixture {
         .await
     }
 
+    pub async fn with_webhooks(oauth: cairn_beacon::OAuthProviders) -> Self {
+        Self::with_server(
+            oauth,
+            5,
+            cairn_beacon::TrustedProxies::default(),
+            None,
+            None,
+            false,
+            cairn_beacon::Relay::default().with_webhook_key([37; 32]),
+        )
+        .await
+    }
+
     async fn with_socket_buffer(
         oauth: cairn_beacon::OAuthProviders,
         connections: u32,
@@ -131,6 +144,27 @@ impl Fixture {
         push: Option<Arc<dyn cairn_beacon::PushSender>>,
         send_buffer: Option<u32>,
         subdomains: bool,
+    ) -> Self {
+        Self::with_server(
+            oauth,
+            connections,
+            proxies,
+            push,
+            send_buffer,
+            subdomains,
+            cairn_beacon::Relay::default(),
+        )
+        .await
+    }
+
+    async fn with_server(
+        oauth: cairn_beacon::OAuthProviders,
+        connections: u32,
+        proxies: cairn_beacon::TrustedProxies,
+        push: Option<Arc<dyn cairn_beacon::PushSender>>,
+        send_buffer: Option<u32>,
+        subdomains: bool,
+        relay: cairn_beacon::Relay,
     ) -> Self {
         let database = std::env::var("CAIRN_BEACON_TEST_DATABASE_URL")
             .expect("Set CAIRN_BEACON_TEST_DATABASE_URL to a disposable Postgres database");
@@ -165,7 +199,6 @@ impl Fixture {
             url.clone()
         };
         let mail = Arc::new(Mailbox::default());
-        let relay = cairn_beacon::Relay::default();
         let app = cairn_beacon::router_with_installation_hosts(
             pool.clone(),
             mail.clone(),

@@ -23,6 +23,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -332,18 +333,21 @@ fun Editor(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val scroll = rememberScrollState()
-    var revealFeedback by remember { mutableStateOf(false) }
-    // Save feedback sits above the form: bring it back into view after a failed save.
-    LaunchedEffect(busy, error) {
-        if (!revealFeedback || busy) return@LaunchedEffect
-        revealFeedback = false
-        if (error != null) scroll.animateScrollTo(0)
+    var saveAttempt by remember { mutableIntStateOf(0) }
+    var handledSaveAttempt by remember { mutableIntStateOf(0) }
+
+    // A retry can finish with the same error before a busy frame is drawn.
+    LaunchedEffect(saveAttempt, busy, error) {
+        if (saveAttempt == handledSaveAttempt || busy) return@LaunchedEffect
+        if (error != null) scroll.scrollTo(0)
+        handledSaveAttempt = saveAttempt
     }
     Dialog(
         onDismissRequest = { if (!busy) close() },
         properties =
             DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
+        val focusManager = LocalFocusManager.current
         Scaffold(
             modifier = Modifier.fillMaxSize().imePadding(),
             topBar = {
@@ -358,7 +362,10 @@ fun Editor(
                         actions = {
                             TextButton(
                                 onClick = {
-                                    revealFeedback = true
+                                    // A focused field can scroll itself back into view as the IME
+                                    // resizes.
+                                    focusManager.clearFocus()
+                                    saveAttempt++
                                     save()
                                 },
                                 enabled = valid && !busy,

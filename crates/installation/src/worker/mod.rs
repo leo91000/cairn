@@ -107,6 +107,8 @@ impl Worker {
             .spawn(crate::project_archives::maintain(s.clone()));
         self.tasks
             .spawn(crate::plugins::conditions::maintain(s.clone()));
+        self.tasks
+            .spawn(crate::plugins::provider_webhooks::maintain(s.clone()));
         // Disks are local to their node: no publication, eviction or remote
         // object collection runs. Storage status is still observed.
         self.tasks.spawn(crate::nodes::storage::monitor(s.clone()));

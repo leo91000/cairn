@@ -50,6 +50,9 @@ async fn dispatch_inner(s: &Arc<Service>, input: &Input) -> Result<Value> {
         .split('/')
         .collect::<Vec<_>>();
     let route = (input.method.as_str(), segments.as_slice());
+    if input.method == "POST" && input.path == cairn_protocol::provider_webhooks::DELIVERY_PATH {
+        return crate::plugins::provider_webhooks::deliver(s, input).await;
+    }
     if let ("GET", ["notification-recipients", chat, question]) = route {
         let recipients =
             crate::notifications::recipients(s, input.identity.as_ref(), chat, question).await?;

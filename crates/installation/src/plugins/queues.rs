@@ -159,8 +159,60 @@ impl Db<'_> {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(super) fn provider_readiness_pending(
+        &self,
+        instance: &str,
+        source: &str,
+        fingerprint: &str,
+    ) -> Result<bool> {
+        self.0.execute(
+            "DELETE FROM plugin_events WHERE instance_id=?1 AND name='provider-ready' AND
+             NOT (json_extract(payload,'$.sourceId') IS ?2 AND json_extract(payload,'$.configurationDigest') IS ?3)",
+            params![instance, source, fingerprint],
+        )?;
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM plugin_events WHERE instance_id=?1 AND name='provider-ready'
+             AND json_extract(payload,'$.sourceId')=?2 AND json_extract(payload,'$.configurationDigest')=?3)",
+            params![instance, source, fingerprint],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    pub(super) fn provider_queue_full(
+        &self,
+        instance: &str,
+        repository_source: Option<&str>,
+    ) -> Result<bool> {
+        let instance_full = self.0.query_row(
+            "SELECT count(*) >= 128 FROM (SELECT id FROM plugin_events WHERE instance_id = ?1 LIMIT 128)",
+            [instance], |row| row.get::<_, bool>(0),
+        )?;
+        if instance_full {
+            return Ok(true);
+        }
+        let Some(source) = repository_source else {
+            return Ok(false);
+        };
+        // Leave headroom for other repositories even when this repository must
+        // retry indefinitely within its delivery window.
+        Ok(self.0.query_row(
+            "SELECT count(*) >= 32 FROM (SELECT id FROM plugin_events WHERE instance_id=?1
+             AND name='provider-webhook' AND json_extract(payload,'$.sourceId')=?2 LIMIT 32)",
+            params![instance, source],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
     pub fn save_plugin_event(&self, value: &Event) -> Result<()> {
         self.0.execute("INSERT INTO plugin_events(id,instance_id,revision,name,payload,author_id,attempts,created_at,next_attempt_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(id) DO UPDATE SET instance_id=excluded.instance_id,revision=excluded.revision,name=excluded.name,payload=excluded.payload,author_id=excluded.author_id,attempts=excluded.attempts,created_at=excluded.created_at,next_attempt_at=excluded.next_attempt_at",params![value.id,value.instance_id,value.revision,value.name,serde_json::to_string(&value.payload)?,value.author_id,value.attempts,value.created_at,value.next_attempt_at])?;
+        Ok(())
+    }
+
+    pub(super) fn retry_plugin_event(&self, value: &Event) -> Result<()> {
+        self.0.execute(
+            "UPDATE plugin_events SET revision=?2, attempts=?3, next_attempt_at=?4 WHERE id=?1 AND instance_id=?5",
+            params![value.id, value.revision, value.attempts, value.next_attempt_at, value.instance_id],
+        )?;
         Ok(())
     }
 
