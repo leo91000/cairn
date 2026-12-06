@@ -370,16 +370,154 @@ fn task_descriptors(task: &File) -> io::Result<Vec<(PathBuf, bool)>> {
     Ok(descriptors)
 }
 
+type Namespaces = BTreeMap<(u64, u64), File>;
+
+fn namespace_identity(namespace: &File) -> io::Result<(u64, u64)> {
+    let metadata = namespace.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+fn inspect_descriptor(
+    source: &Source,
+    mounts: &str,
+    path: &Path,
+    skip_file: bool,
+    hold_namespace: &mut impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    let target = match fs::read_link(path) {
+        Ok(target) => target,
+        Err(error) if vanished(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if target.as_os_str().as_encoded_bytes().starts_with(b"mnt:[") {
+        hold_namespace(path)?;
+        return Ok(false);
+    }
+    if skip_file || source.project == Some(0) {
+        return Ok(false);
+    }
+
+    let metadata = match fs::metadata(path) {
+        Ok(value) => value,
+        Err(error) if vanished(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if metadata.dev() != source.directory.metadata()?.dev()
+        || !(metadata.is_file() || metadata.is_dir())
+    {
+        return Ok(false);
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if vanished(&error) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match source.project {
+        Some(project) => Ok(crate::native::quota::project_io(&file)? == project),
+        None => Ok(source.owns_mount(&source.device, &origin(&target, &source.device, mounts)?)),
+    }
+}
+
+fn inspect_process(
+    source: &Source,
+    process_path: &Path,
+    is_current: bool,
+    namespaces: &mut Namespaces,
+) -> io::Result<bool> {
+    let mut found = Namespaces::new();
+    let mut identity_error = None;
+    let mut inspect = || -> io::Result<bool> {
+        let process = directory(process_path)?;
+        let path = descriptor(&process);
+        let mounts = if source.project.is_none() {
+            read(&path.join("mountinfo"))?
+        } else {
+            String::new()
+        };
+        let mut hold_namespace = |path: &Path| {
+            let namespace = match File::open(path) {
+                Ok(namespace) => namespace,
+                Err(error) if vanished(&error) => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            match namespace_identity(&namespace) {
+                Ok(identity) if !namespaces.contains_key(&identity) => {
+                    found.entry(identity).or_insert(namespace);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    identity_error.get_or_insert(error);
+                }
+            }
+            Ok(())
+        };
+
+        let mut files = false;
+        for task in fs::read_dir(path.join("task"))? {
+            let task = task?;
+            let task = match directory(&task.path()) {
+                Ok(task) => task,
+                Err(error) if vanished(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            let descriptors = match task_descriptors(&task) {
+                Ok(paths) => paths,
+                Err(error) if vanished(&error) => continue,
+                Err(error) => return Err(error),
+            };
+            // Snapshot FD names before opening namespace references, including
+            // when the process being inspected is the controller itself.
+            hold_namespace(&descriptor(&task).join("ns/mnt"))?;
+            for (path, filesystem_reference) in descriptors {
+                files |= inspect_descriptor(
+                    source,
+                    &mounts,
+                    &path,
+                    is_current && !filesystem_reference,
+                    &mut hold_namespace,
+                )?;
+            }
+        }
+        for mapping in fs::read_dir(path.join("map_files"))? {
+            files |= inspect_descriptor(
+                source,
+                &mounts,
+                &mapping?.path(),
+                false,
+                &mut hold_namespace,
+            )?;
+        }
+        Ok(files)
+    };
+
+    match inspect() {
+        Ok(files) => {
+            // If the process vanished, discard its observations. Identity
+            // errors in a completed observation are fatal, even ENOENT/ESRCH.
+            if let Some(error) = identity_error {
+                return Err(error);
+            }
+            namespaces.extend(found);
+            Ok(files)
+        }
+        Err(error) if vanished(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn remaining(source: &Source) -> io::Result<usize> {
-    let mut namespaces = std::collections::BTreeMap::new();
+    let mut namespaces = Namespaces::new();
     let mut remaining = 0;
     let current = std::process::id().to_string();
     for reference in
         crate::native::block::holders::namespace_mounts(&read(Path::new("/proc/self/mountinfo"))?)?
     {
         let namespace = reference.open()?;
-        let metadata = namespace.metadata()?;
-        namespaces.insert((metadata.dev(), metadata.ino()), namespace);
+        namespaces.insert(namespace_identity(&namespace)?, namespace);
     }
     for process in fs::read_dir("/proc")? {
         let process = process?;
@@ -387,102 +525,12 @@ fn remaining(source: &Source) -> io::Result<usize> {
         if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
             continue;
         }
-        let inspect = || -> io::Result<(Vec<File>, bool)> {
-            let process_file = directory(&process.path())?;
-            let path = descriptor(&process_file);
-            let mut held = Vec::new();
-            let mut descriptors = Vec::new();
-            let mut pinned_tasks = Vec::new();
-            for task in fs::read_dir(path.join("task"))? {
-                let task = task?;
-                let task = match directory(&task.path()) {
-                    Ok(task) => task,
-                    Err(error) if vanished(&error) => continue,
-                    Err(error) => return Err(error),
-                };
-                match task_descriptors(&task) {
-                    Ok(paths) => descriptors.extend(paths),
-                    Err(error) if vanished(&error) => continue,
-                    Err(error) => return Err(error),
-                }
-                match File::open(descriptor(&task).join("ns/mnt")) {
-                    Ok(namespace) => held.push(namespace),
-                    Err(error) if vanished(&error) => {}
-                    Err(error) => return Err(error),
-                }
-                pinned_tasks.push(task);
-            }
-            // Include task-less namespaces pinned only by an FD, even those
-            // held by the controller. Snapshot names before opening duplicates.
-            descriptors.extend(
-                fs::read_dir(path.join("map_files"))?
-                    .map(|entry| entry.map(|entry| (entry.path(), true)))
-                    .collect::<io::Result<Vec<_>>>()?,
-            );
-            let mut files = false;
-            let mounts = if source.project.is_none() {
-                read(&path.join("mountinfo"))?
-            } else {
-                String::new()
-            };
-            for (path, filesystem_reference) in descriptors {
-                let target = match fs::read_link(&path) {
-                    Ok(target) => target,
-                    Err(error) if vanished(&error) => continue,
-                    Err(error) => return Err(error),
-                };
-                if target.as_os_str().as_encoded_bytes().starts_with(b"mnt:[") {
-                    match File::open(&path) {
-                        Ok(namespace) => held.push(namespace),
-                        Err(error) if vanished(&error) => {}
-                        Err(error) => return Err(error),
-                    }
-                    continue;
-                }
-                if name == current.as_str() && !filesystem_reference || source.project == Some(0) {
-                    continue;
-                }
-                let metadata = match fs::metadata(&path) {
-                    Ok(value) => value,
-                    Err(error) if vanished(&error) => continue,
-                    Err(error) => return Err(error),
-                };
-                if metadata.dev() != source.directory.metadata()?.dev()
-                    || !(metadata.is_file() || metadata.is_dir())
-                {
-                    continue;
-                }
-                let file = match OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(path)
-                {
-                    Ok(file) => file,
-                    Err(error) if vanished(&error) => continue,
-                    Err(error) => return Err(error),
-                };
-                let owned = match source.project {
-                    Some(project) => crate::native::quota::project_io(&file)? == project,
-                    None => source
-                        .owns_mount(&source.device, &origin(&target, &source.device, &mounts)?),
-                };
-                files |= owned;
-            }
-            Ok((held, files))
-        };
-        match inspect() {
-            Ok((held, files)) => {
-                remaining += usize::from(files);
-                for namespace in held {
-                    let metadata = namespace.metadata()?;
-                    namespaces
-                        .entry((metadata.dev(), metadata.ino()))
-                        .or_insert(namespace);
-                }
-            }
-            Err(error) if vanished(&error) => {}
-            Err(error) => return Err(error),
-        }
+        remaining += usize::from(inspect_process(
+            source,
+            &process.path(),
+            name == current.as_str(),
+            &mut namespaces,
+        )?);
     }
     for namespace in namespaces.into_values() {
         remaining += usize::from(inspect_namespace(
@@ -581,6 +629,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn many_threads_fit_within_the_open_file_limit() {
+        const CHILD: &str = "CAIRN_TEST_DIRECTORY_CONSUMER_NOFILE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "native::systemd::directory_consumers::tests::many_threads_fit_within_the_open_file_limit",
+                ])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // Change the limit only in the isolated test process.
+        let limits = libc::rlimit {
+            rlim_cur: 32,
+            rlim_max: 32,
+        };
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) }, 0);
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        fs::create_dir(&data).unwrap();
+        let payload = data.join("payload");
+        fs::write(&payload, b"retained").unwrap();
+        let source = Source {
+            // Use an FD on the same filesystem outside the observed subtree.
+            directory: directory(root.path()).unwrap(),
+            ..Source::open_tree(&data, false).unwrap()
+        };
+        let process = root.path().join("process");
+        fs::create_dir(&process).unwrap();
+        // Read real task inventories without needing privileged access to map_files.
+        std::os::unix::fs::symlink("/proc/self/task", process.join("task")).unwrap();
+        std::os::unix::fs::symlink("/proc/self/mountinfo", process.join("mountinfo")).unwrap();
+        fs::create_dir(process.join("map_files")).unwrap();
+        let shared_namespace = File::open("/proc/self/ns/mnt").unwrap();
+        let mut namespaces = Namespaces::new();
+        assert!(!inspect_process(&source, &process, false, &mut namespaces).unwrap());
+
+        let threads = (0..64)
+            .map(|index| {
+                let payload = payload.clone();
+                let (ready, observed) = std::sync::mpsc::channel();
+                let (release, released) = std::sync::mpsc::channel();
+                let thread = std::thread::spawn(move || {
+                    let _file = if index == 0 {
+                        assert_eq!(unsafe { libc::unshare(libc::CLONE_FILES) }, 0);
+                        Some(File::open(payload).unwrap())
+                    } else {
+                        None
+                    };
+                    ready.send(()).unwrap();
+                    let _ = released.recv();
+                });
+                observed.recv().unwrap();
+                (thread, release)
+            })
+            .collect::<Vec<_>>();
+
+        namespaces.clear();
+        assert!(inspect_process(&source, &process, false, &mut namespaces).unwrap());
+        assert_eq!(
+            namespaces.keys().copied().collect::<Vec<_>>(),
+            [namespace_identity(&shared_namespace).unwrap()]
+        );
+        namespaces.clear();
+        fs::remove_dir(process.join("map_files")).unwrap();
+        assert!(!inspect_process(&source, &process, false, &mut namespaces).unwrap());
+        assert!(namespaces.is_empty());
+
+        for (thread, release) in threads {
+            release.send(()).unwrap();
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
     #[ignore = "requires CAP_SYS_ADMIN in a disposable mount namespace"]
     fn persistent_mount_namespace_keeps_directory_ownership_without_tasks() {
         use std::os::unix::ffi::OsStrExt;
@@ -633,7 +766,20 @@ mod tests {
             finish.recv().unwrap();
         });
         let tid = receive.recv().unwrap();
-        let namespace = std::ffi::CString::new(format!("/proc/{tid}/ns/mnt")).unwrap();
+        let namespace_path = format!("/proc/{tid}/ns/mnt");
+        let private = namespace_identity(&File::open(&namespace_path).unwrap()).unwrap();
+        let shared = namespace_identity(&File::open("/proc/self/ns/mnt").unwrap()).unwrap();
+        assert_ne!(private, shared);
+        let mut namespaces = Namespaces::new();
+        // The private namespace is reachable through the live task.
+        let process = PathBuf::from(format!("/proc/{}", std::process::id()));
+        inspect_process(&source, &process, true, &mut namespaces).unwrap();
+        assert!(namespaces.contains_key(&private));
+        assert!(namespaces.contains_key(&shared));
+        namespaces.clear();
+
+        let namespace_fd = File::open(&namespace_path).unwrap();
+        let namespace = std::ffi::CString::new(namespace_path).unwrap();
         let pin_name = std::ffi::CString::new(pin.as_os_str().as_bytes()).unwrap();
         assert_eq!(
             unsafe {
@@ -650,6 +796,11 @@ mod tests {
         release.send(()).unwrap();
         task.join().unwrap();
         assert!(!Path::new(&format!("/proc/self/task/{tid}")).exists());
+        // The controller's FD now supplies the private namespace to the process scan.
+        inspect_process(&source, &process, true, &mut namespaces).unwrap();
+        assert!(namespaces.contains_key(&private));
+        drop(namespaces);
+        drop(namespace_fd);
         // There is no surviving member task or namespace FD. Only the nsfs
         // mount pins the private bind; the ownership fence must still find it.
         let result = remaining(&source);
