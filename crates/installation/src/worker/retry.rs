@@ -77,6 +77,15 @@ pub(super) fn schedule_in(
     run: &cairn_contracts::RunState,
     cause: crate::run_retry::Cause,
 ) -> Result<bool> {
+    if current.native_replay_refused() {
+        return Ok(false);
+    }
+    let native_preparation = match current.native_resume {
+        Some(super::checkpoint::NativeResume::Dispatched { deadline }) if cause.startup => {
+            Some(super::checkpoint::NativeResume::Preparing { deadline })
+        }
+        _ => None,
+    };
     let at = now();
     let Some(mut retry) = Retry::next(run.retry.as_ref(), cause, at) else {
         return Ok(false);
@@ -88,6 +97,11 @@ pub(super) fn schedule_in(
         if retry.deadline_at.is_some_and(|deadline| *next >= deadline) {
             return Ok(false);
         }
+    }
+    if let Some(super::checkpoint::NativeResume::Preparing { deadline }) = native_preparation
+        && retry.next_attempt_at.is_some_and(|next| next >= deadline)
+    {
+        return Ok(false);
     }
     let delay_ms = retry.next_attempt_at.unwrap().saturating_sub(at);
     let seconds = (delay_ms + 999) / 1000;
@@ -108,6 +122,11 @@ pub(super) fn schedule_in(
     };
     if current.managed() {
         current.provider_retry_reservation = current.runner_id().map(str::to_owned);
+    }
+    // A native startup refusal can retry known-unsent input under the same cutoff.
+    current.native_resume_refused(native_preparation);
+    if native_preparation.is_none() {
+        current.native_resume_quota_required = None;
     }
     db.change_run(id, patch)?;
     db.event(

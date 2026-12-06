@@ -281,9 +281,10 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 .filter(|_| current.cancel_requested_at.is_none() && saved.settled().is_none());
             let received_completion = received.is_some();
             let expired = !closing && now() >= held.expires_at;
+            let queued_turn =
+                current.status == RunStatus::Queued && saved.turn_pending == Some(true);
             let held_between_turns =
-                matches!(current.status, RunStatus::Waiting | RunStatus::Succeeded)
-                    || (current.status == RunStatus::Queued && saved.turn_pending == Some(true));
+                matches!(current.status, RunStatus::Waiting | RunStatus::Succeeded) || queued_turn;
             if let (Some(receipt), Some(run)) = (received, running_chat.as_ref()) {
                 let mut patch = crate::runs::RunChanges {
                     status: Some(RunStatus::Succeeded),
@@ -319,6 +320,21 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 // Older checkpoints already published success without a turn
                 // receipt. Fencing the environment still cannot undo it.
                 saved.settled = Some(Some(checkpoint::Settled::from_state(&current)));
+            }
+            if can_harvest_at_fence && !closing && !expired {
+                saved.remember_native_wake(db, &id, &held.attempt, held.expires_at)?;
+            }
+            if can_harvest_at_fence
+                && !closing
+                && !expired
+                && current.cancel_requested_at.is_none()
+                && current.session_id.is_some()
+                && saved.native_resume.is_none()
+                && (awaiting_launch || queued_turn)
+            {
+                saved.native_resume = Some(checkpoint::NativeResume::Preparing {
+                    deadline: held.expires_at,
+                });
             }
             if expired
                 && saved.settled().is_none()
@@ -601,34 +617,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retirement_and_restart_keep_the_parked_native_wakeup_cutoff() {
+        use crate::run_fixture::DbRunFixture;
+
+        for (restarting, paused, deferred, expired) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (false, true, true, false),
+            (true, false, true, true),
+            (true, true, true, true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let store = Store::open(root.path()).unwrap();
+            store
+            .transaction(move |db| {
+                let at = now();
+                let deadline = at + if expired { -1_000 } else { 60_000 };
+                let agent = crate::agents::new_agent(serde_json::from_value(json!({
+                    "name": "Wait fixture",
+                    "access": cairn_contracts::AccessPolicy { installation: true, ..Default::default() },
+                    "exclusiveNodes": [], "plugins": [],
+                }))?, None);
+                db.save_agent(&agent)?;
+                let agent_snapshot = db.agent_snapshot(&agent.id.to_string())?.unwrap();
+                let run = db.add_run_fixture(
+                    &json!({
+                        "id": "run", "taskId": "chat", "status": "succeeded", "trigger": "chat",
+                        "sessionId": "saved-session", "snapshot": {"agent": agent_snapshot},
+                        "chatExecution": {"messageId": "previous-turn", "text": "Wait", "attachments": []},
+                    }),
+                    None,
+                )?;
+                let mut wakeup = json!({
+                    "id": "wake", "messageId": "previous-turn", "reason": "Wait for the build",
+                    "createdAt": at, "wakeAt": if deferred { deadline + 60_000 } else { at + 100 }, "seconds": 1,
+                });
+                if expired {
+                    let target = crate::config::id();
+                    db.add_run_fixture(&json!({
+                        "id": target, "taskId": "target", "status": "succeeded", "finishedAt": at,
+                    }), None)?;
+                    wakeup["condition"] = json!({"type": "run_finished", "runId": target});
+                    wakeup["createdAt"] = (deadline - 100).into();
+                }
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run", "paused": paused, "wakeup": wakeup,
+                }))?;
+                if expired {
+                    let observed = crate::waits::observation(db, "chat", &run, at)?.unwrap();
+                    assert_eq!(observed["finishedAt"], at, "The target resolved after hold expiry");
+                }
+                db.save_checkpoint_boundary("run", &json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "runnerId": "attempt", "completed": true,
+                    "heldEnvironment": { "attempt": "attempt", "generation": "generation", "expiresAt": deadline },
+                }))?;
+
+                if restarting {
+                    restore_after_restart(db)?;
+                } else {
+                    let mut saved = checkpoint::RunCheckpoint::load_in(db, "run")?.unwrap();
+                    saved.held_environment = None;
+                    held::settle_retirement(db, "run", &mut saved, held::Retirement::Close, deadline, None)?;
+                    saved.store_in(db, "run")?;
+                }
+                let saved = checkpoint::RunCheckpoint::load_in(db, "run")?.unwrap();
+                assert!(saved.held_environment.is_none());
+                assert_eq!(
+                    saved.retired_native_wake,
+                    Some(checkpoint::RetiredNativeWake { id: "wake".into(), deadline: (!deferred).then_some(deadline) }),
+                );
+                assert!(db.conversation("chat")?.unwrap().wakeup.is_some());
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn restart_preserves_queued_turn_while_fencing_held_background_work() {
         use crate::run_fixture::DbRunFixture;
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({"id":"held", "taskId":"task", "status":"queued"}),
-                    None,
-                )?;
-                let mut saved = checkpoint::RunCheckpoint::fresh(None);
-                saved.runner_id = Some(Some("attempt".into()));
-                saved.completed = Some(false);
-                saved.turn_pending = Some(true);
-                saved.held_environment = Some(checkpoint::HeldEnvironment {
-                    attempt: "attempt".into(),
-                    generation: "generation".into(),
-                    expires_at: now() + 60_000,
-                });
-                saved.store_in(db, "held")?;
+                let deadline = now() + 60_000;
+                for (id, session) in [("held", Some("saved-session")), ("fresh", None)] {
+                    db.add_run_fixture(
+                        &json!({"id":id, "taskId":id, "status":"queued", "sessionId":session}),
+                        None,
+                    )?;
+                    let mut saved = checkpoint::RunCheckpoint::fresh(None);
+                    saved.runner_id = Some(Some(format!("{id}-attempt")));
+                    saved.completed = Some(false);
+                    saved.turn_pending = Some(true);
+                    saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+                    saved.held_environment = Some(checkpoint::HeldEnvironment {
+                        attempt: format!("{id}-attempt"),
+                        generation: "generation".into(),
+                        expires_at: deadline,
+                    });
+                    saved.store_in(db, id)?;
+                }
                 restore_after_restart(db)?;
-                let run = db.run_state("held")?.unwrap();
-                assert_eq!(run.status, RunStatus::Queued);
-                assert!(run.recovery_pending);
-                let saved = checkpoint::RunCheckpoint::load_in(db, "held")?.unwrap();
-                assert_eq!(saved.turn_pending, Some(true));
-                assert!(!saved.completed());
-                assert!(saved.held_environment.is_none());
+                for (id, native_resume) in [
+                    (
+                        "held",
+                        Some(checkpoint::NativeResume::Preparing { deadline }),
+                    ),
+                    ("fresh", None),
+                ] {
+                    let run = db.run_state(id)?.unwrap();
+                    assert_eq!(run.status, RunStatus::Queued);
+                    assert!(run.recovery_pending);
+                    let saved = checkpoint::RunCheckpoint::load_in(db, id)?.unwrap();
+                    assert_eq!(saved.turn_pending, Some(true));
+                    assert!(!saved.completed());
+                    assert!(saved.held_environment.is_none());
+                    assert_eq!(saved.native_resume, native_resume);
+                    assert!(saved.settled().is_none());
+                }
                 Ok(())
             })
             .await

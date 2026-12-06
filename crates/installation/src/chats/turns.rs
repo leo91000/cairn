@@ -59,15 +59,15 @@ pub(super) fn steering_run(db: &Db<'_>, expected: &Value) -> Result<Option<Value
     let unchanged = current
         .as_ref()
         .is_some_and(|current| same_turn(expected, current));
-    if !unchanged || RunCheckpoint::held_deadline_elapsed_in(db, id, now())? {
+    if !unchanged || RunCheckpoint::held_steering_blocked_in(db, id, now())? {
         return Ok(None);
     }
     Ok(current)
 }
 
-/// Marks compatible steering messages as sending. A message keeps its own turn
-/// when a later launch cannot honor its explicit agent settings or plan mode.
-pub(super) fn claim_steering(
+/// Selects compatible messages without claiming input that may be omitted from
+/// the inbox. A later turn can still honor its own agent settings or plan mode.
+pub(super) fn steering_candidates(
     db: &Db<'_>,
     chat_id: &str,
     paused: bool,
@@ -91,7 +91,6 @@ pub(super) fn claim_steering(
             && steering_fits_turn(db, &message, run)?
         {
             message.status = MessageStatus::Sending;
-            db.save_message(&message)?;
             // Common questionnaire replies are delivered as structured text;
             // the persisted answer map is not needed by any native adapter.
             message.answers = None;
@@ -101,20 +100,80 @@ pub(super) fn claim_steering(
     Ok(steering)
 }
 
+/// Mark only the inbox prefix that is about to be written. The caller has
+/// already prepared it and confirmed that the same execution can receive it.
+pub(super) fn claim_steering(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+    selected: &[Value],
+) -> Result<Option<Vec<String>>> {
+    let chat = conversation(db, chat_id)?;
+    let current = steering_candidates(db, chat_id, chat.paused, run)?;
+    if !current.starts_with(selected) {
+        return Ok(None);
+    }
+    let mut newly_claimed = Vec::new();
+    for message in selected {
+        let id = text(message, "id");
+        let mut pending = find_message(db, chat_id, id)?
+            .ok_or_else(|| Error::conflict("A selected steering message disappeared."))?;
+        if pending.status == MessageStatus::Queued {
+            pending.status = MessageStatus::Sending;
+            db.save_message(&pending)?;
+            newly_claimed.push(id.to_owned());
+        }
+    }
+    Ok(Some(newly_claimed))
+}
+
+fn cancel_uncertain_message(db: &Db<'_>, chat_id: &str, message: &mut Message) -> Result<()> {
+    message.status = MessageStatus::Cancelled;
+    db.save_message(message)?;
+    if let Some(question_id) = message.question_id.as_deref()
+        && let Some(mut question) = find_question(db, chat_id, question_id)?
+        && question.status == QuestionStatus::Answering
+        && question.message_id.as_deref() == Some(message.id.as_str())
+    {
+        question.status = QuestionStatus::Cancelled;
+        question.blocking = false;
+        save_question(db, &question)?;
+    }
+    Ok(())
+}
+
 /// Requeues messages left sending by an interrupted turn and returns the next one.
 pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
-    let paused = conversation(db, chat_id)?.paused;
+    let chat = conversation(db, chat_id)?;
+    let guarded_success = if let Some(run_id) = &chat.run_id {
+        db.run_state(run_id)?
+            .is_some_and(|run| run.status == RunStatus::Succeeded)
+            && RunCheckpoint::native_replay_refused_in(db, run_id)?
+    } else {
+        false
+    };
     let mut messages = db.conversation_messages(chat_id)?;
     for message in &mut messages {
         if message.status == MessageStatus::Sending {
-            message.status = MessageStatus::Queued;
-            db.save_message(message)?;
+            if guarded_success {
+                cancel_uncertain_message(db, chat_id, message)?;
+            } else {
+                message.status = MessageStatus::Queued;
+                db.save_message(message)?;
+            }
+        }
+    }
+    if guarded_success && chat.wakeup.is_some() {
+        let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
+        if super::continuation::holds_queue(db, &chat, run.as_ref())? {
+            return Ok(None);
         }
     }
     messages
         .into_iter()
         .find(|message| {
-            message.status == MessageStatus::Queued && (!paused || message.question_id.is_some())
+            message.status == MessageStatus::Queued
+                && (!chat.paused || message.question_id.is_some())
         })
         .map(serde_json::to_value)
         .transpose()
@@ -165,7 +224,10 @@ pub(super) fn turn_end(db: &Db<'_>, run: &Value) -> Result<i64> {
 /// starts the next turn. A turn message held behind the pause is replayed first, as a
 /// recovery, so the agent that may have it is told to check what it already did.
 pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool> {
-    if turn_returned(db, text(run, "id"))? || RunCheckpoint::antigravity_replay_refused_in(db, run)?
+    let run_id = text(run, "id");
+    if turn_returned(db, run_id)?
+        || RunCheckpoint::antigravity_replay_refused_in(db, run)?
+        || RunCheckpoint::native_replay_refused_in(db, run_id)?
     {
         return Ok(true);
     }
@@ -221,6 +283,16 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let ended_at = turn_end(db, run)?;
     let mut unsent = Unsent::default();
     let replay_refused = RunCheckpoint::antigravity_replay_refused_in(db, run)?;
+    let checkpoint = RunCheckpoint::load_in(db, text(run, "id"))?;
+    let native_uncertain = checkpoint
+        .as_ref()
+        .is_some_and(RunCheckpoint::native_replay_refused);
+    let preserve_queued = checkpoint.as_ref().is_some_and(|saved| {
+        saved.native_resume_quota_required == Some(true)
+            || (saved.native_steering_ready != Some(true)
+                && native_uncertain
+                && saved.native_recovery_turn.is_some())
+    });
     let mut received = None;
     for message in db.conversation_messages(chat_id)? {
         let pending = matches!(
@@ -240,6 +312,10 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
             }
             continue;
         }
+        if preserve_queued && !own && message.status == MessageStatus::Queued {
+            unsent.held.push(message);
+            continue;
+        }
         // The turn's own message, and steering being sent to it, reached the agent only if a
         // process launched for this turn.
         let uncertain = if own || message.status == MessageStatus::Sending {
@@ -250,6 +326,12 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         } else {
             false
         };
+        if native_uncertain && uncertain {
+            // This input may have reached the provider. Keep it in the transcript,
+            // but neither return it as undelivered nor queue it ahead of new input.
+            unsent.cancelled.push(message);
+            continue;
+        }
         let author = if message.question_id.is_some() || (uncertain && !replay_refused) {
             None
         } else {
@@ -279,7 +361,7 @@ pub(super) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
 /// Returns a person's unsent messages to them instead of replaying them, and holds the rest
 /// behind a pause, queued again. The run is read again here: a manual resume since the
 /// tick read it keeps its message.
-pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<()> {
+pub(crate) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<()> {
     let Some(run) = db.run(text(ended, "id"))? else {
         return Ok(());
     };
@@ -308,17 +390,7 @@ pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
         pause_in(db, chat_id, true)?;
     }
     for mut message in unsent.cancelled {
-        message.status = MessageStatus::Cancelled;
-        db.save_message(&message)?;
-        if let Some(question_id) = message.question_id.as_deref()
-            && let Some(mut question) = find_question(db, chat_id, question_id)?
-            && question.status == QuestionStatus::Answering
-            && question.message_id.as_deref() == Some(message.id.as_str())
-        {
-            question.status = QuestionStatus::Cancelled;
-            question.blocking = false;
-            save_question(db, &question)?;
-        }
+        cancel_uncertain_message(db, chat_id, &mut message)?;
     }
     for (mut message, author) in unsent.returning {
         // This turn cannot be replayed once its message went back to its author.
@@ -458,6 +530,13 @@ pub(super) fn continue_run(
     if checkpoint.antigravity_replay_refused(Some(&execution.message_id)) {
         return Err(Error::conflict(crate::antigravity::FRESH_INPUT_MESSAGE));
     }
+    if checkpoint.native_replay_refused()
+        && run["chatExecution"]["messageId"].as_str() == Some(execution.message_id.as_str())
+    {
+        return Err(Error::conflict(
+            crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+        ));
+    }
     let provider = Provider::of_run(snapshot)?;
     let expired = chat.environment_state == Some(EnvironmentState::Expired)
         || run["environmentState"] == "expired";
@@ -486,7 +565,8 @@ pub(super) fn continue_run(
         || new_input_without_antigravity_session
         || chat.session_restart_requested
         || checkpoint.fresh_session == Some(true);
-    if provider != Provider::of_run(run)? || restart_requested {
+    let keeps_session = provider == Provider::of_run(run)? && !restart_requested;
+    if !keeps_session {
         if !expired
             && !retired_shared_checkout
             && (run["sessionId"].is_string() || new_input_without_antigravity_session)
@@ -534,9 +614,65 @@ pub(super) fn continue_run(
             execution.text
         );
     }
+    // A due wake can adopt this run without passing through next_queued.
+    // Close its possibly published steering before replacing its checkpoint.
+    if run["status"] == RunStatus::Succeeded && checkpoint.native_replay_refused() {
+        for mut message in db.conversation_messages(&chat.id)? {
+            if message.status == MessageStatus::Sending {
+                cancel_uncertain_message(db, &chat.id, &mut message)?;
+            }
+        }
+    }
     checkpoint.completed = Some(false);
     checkpoint.output_interrupted = None;
     checkpoint.provider_failed = None;
+    // Queue the cutoff with the input, before the held worker can lose its
+    // environment to shutdown and leave a replacement to finish the turn.
+    let retired_wake = checkpoint
+        .retired_native_wake
+        .take()
+        .filter(|wake| Some(wake.id.as_str()) == wakeup_id);
+    let native_continuation = keeps_session
+        && run["status"] == RunStatus::Succeeded
+        && run["sessionId"].is_string()
+        && checkpoint.native_execution(run);
+    let fresh_wake_budget = native_continuation
+        && checkpoint.held_environment.is_none()
+        && retired_wake
+            .as_ref()
+            .is_some_and(|wake| wake.deadline.is_none());
+    let native_deadline = if native_continuation {
+        checkpoint
+            .held_environment
+            .as_ref()
+            .filter(|held| {
+                checkpoint.runner_id() == Some(held.attempt.as_str())
+                    && checkpoint.closing_held_generation.as_deref()
+                        != Some(held.generation.as_str())
+                    && now() < held.expires_at
+            })
+            .map(|held| held.expires_at)
+            .or_else(|| {
+                retired_wake.map(|wake| {
+                    wake.deadline.unwrap_or_else(|| {
+                        let maximum = crate::microvm::plan::MAX_ENVIRONMENT_MS;
+                        now().saturating_add(
+                            crate::run_limits::budget_ms(agent)
+                                .unwrap_or(maximum)
+                                .min(maximum),
+                        )
+                    })
+                })
+            })
+    } else {
+        None
+    };
+    checkpoint.native_resume = native_deadline
+        .map(|deadline| crate::worker::checkpoint::NativeResume::Preparing { deadline });
+    checkpoint.native_resume_quota_required =
+        (checkpoint.native_resume.is_some() && wakeup_id.is_some()).then_some(true);
+    checkpoint.native_recovery_turn = None;
+    checkpoint.native_steering_ready = None;
     checkpoint.antigravity_probe_retry = None;
     checkpoint.turn_pending = Some(true);
     checkpoint.recovery_deadline_ms = None;
@@ -568,7 +704,10 @@ pub(super) fn continue_run(
     let resumes_migrated_wait = wakeup_id.is_some()
         && (wakeup_id == migrated_wakeup_id.as_deref()
             || db.unsettled_migrated_occurrence(&chat.id, run_id)?);
-    if checkpoint.held_environment.is_none() && !resumes_migrated_wait {
+    if checkpoint.held_environment.is_none()
+        && (checkpoint.native_resume.is_none() || fresh_wake_budget)
+        && !resumes_migrated_wait
+    {
         checkpoint.remaining_ms = Some(crate::run_limits::budget_ms(agent));
     }
     checkpoint.last_message = None;

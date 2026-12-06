@@ -216,6 +216,7 @@ impl Service {
                             "",
                             &directory,
                             Vec::new(),
+                            None,
                         )
                         .await?;
                     }
@@ -289,52 +290,54 @@ impl Service {
     ) -> Result<()> {
         let chat_id = chat.id.clone();
         let paused = chat.paused;
-        let claiming = run.clone();
-        // Only a reply that announced side questions, with some to receive, reads them; a
-        // later tick sees an announcement or a question made since this one read them.
+        let selecting = run.clone();
+        let selection_chat = chat_id.clone();
+        // Only a reply that announced side questions, with some to receive, reads them.
         let announced = side_open && run["sideQuestions"] == true;
-        let Some((mut steering, side_turn)) = self
+        let Some((mut candidates, message_count, side_turn)) = self
             .store
-            .transaction(move |db| {
-                let Some(current) = steering_run(db, &claiming)? else {
+            .read(move |db| {
+                let Some(current) = steering_run(db, &selecting)? else {
                     return Ok(None);
                 };
-                let mut steering = claim_steering(db, &chat_id, paused, &current)?;
-                // Side questions are not chat messages: the queue, pause and steering never
-                // hold them, and the adapter answers them beside the turn. The run is read
-                // again here: a launch since the tick read it withdrew its announcement.
+                let mut candidates = steering_candidates(db, &selection_chat, paused, &current)?;
+                let message_count = candidates.len();
                 let mut side_turn = String::new();
                 if announced {
-                    steering.extend(side_questions::deliveries(db, &chat_id, &current)?);
+                    candidates.extend(side_questions::deliveries(db, &selection_chat, &current)?);
                     side_turn = text(&current["chatExecution"], "messageId").to_owned();
                 }
-                Ok(Some((steering, side_turn)))
+                Ok(Some((candidates, message_count, side_turn)))
             })
             .await?
         else {
             return Ok(());
         };
+
+        // Choose the final prefix before claiming it in the database. Messages
+        // omitted from this write stay queued unless an earlier write claimed them.
         let skills = &run["snapshot"]["skills"];
-        for message in &mut steering {
-            let side =
-                message["sideQuestion"].is_object() || message["sideQuestionCancelled"] == true;
-            if side {
-                continue;
-            }
-            self.prepare_chat_files(text(run, "id"), &message["attachments"])
-                .await?;
-            message["text"] = with_invoked_skills(text(message, "text"), skills).into();
-        }
-        // Publish a bounded prefix. Unacknowledged messages remain pending and
-        // join a later batch once the adapter has received this one.
+        let mut steering = Vec::new();
         let mut encoded_bytes = 2;
-        for (index, message) in steering.iter().enumerate() {
-            encoded_bytes += serde_json::to_vec(message)?.len() + usize::from(index != 0);
+        for (index, candidate) in candidates.iter().enumerate() {
+            let mut message = candidate.clone();
+            if index < message_count {
+                message["text"] = with_invoked_skills(text(&message, "text"), skills).into();
+                if let Some(turn) = run["chatExecution"]["messageId"].as_str() {
+                    message["inboxTurn"] = turn.into();
+                }
+            }
+            encoded_bytes += serde_json::to_vec(&message)?.len() + usize::from(index != 0);
             if encoded_bytes > crate::chat_inbox::ADAPTER_LIMIT {
-                steering.truncate(index);
                 break;
             }
+            if index < message_count {
+                self.prepare_chat_files(text(run, "id"), &message["attachments"])
+                    .await?;
+            }
+            steering.push(message);
         }
+        candidates.truncate(message_count.min(steering.len()));
         let directory = self
             .config
             .data_dir
@@ -349,6 +352,11 @@ impl Service {
             &side_turn,
             &directory,
             steering,
+            Some(side_questions::SteeringClaim {
+                run: run.clone(),
+                chat_id,
+                candidates,
+            }),
         )
         .await
     }

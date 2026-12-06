@@ -24,7 +24,7 @@ pub(super) const CODEX_RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
 // Job drain, guest sync, VMM shutdown and host image sync all precede the exit.
 pub(super) const CODEX_CLOSE_TIMEOUT: Duration = Duration::from_secs(90);
 const VM_STOP_WAIT_REASON: &str = "Waiting for the previous VM to stop.";
-const CONTROLLER_CAPACITY_RETRY_MS: i64 = 30_000;
+pub(super) const CONTROLLER_CAPACITY_RETRY_MS: i64 = 30_000;
 const MEASUREMENT_RETRY_MS: i64 = 1_000; // One worker scheduling tick.
 
 /// Executes a run, records how it ended and releases what it held once its
@@ -98,6 +98,10 @@ pub(super) async fn execute(
         }
     }
     let fenced = fence(s, &checkpoint).await?;
+    if fenced {
+        let saved = checkpoint.snapshot().await;
+        settle_native_recovery_refusal(s, &checkpoint, &saved).await?;
+    }
     stop_heartbeat.cancel();
     let _ = heartbeat.await;
     #[cfg(feature = "worker-fixture-hooks")]
@@ -186,6 +190,20 @@ async fn heartbeat(s: Arc<Service>, checkpoint: Arc<Checkpoint>, stop: Cancellat
     let _ = renewal.await;
 }
 
+async fn settle_native_recovery_refusal(
+    s: &Service,
+    checkpoint: &Checkpoint,
+    saved: &RunCheckpoint,
+) -> Result<bool> {
+    let Some(refusal) = super::held::read_native_recovery_refusal(s, saved).await else {
+        return Ok(false);
+    };
+    let id = checkpoint.id.clone();
+    checkpoint
+        .decide(move |current, db| current.settle_native_recovery_refusal_in(db, &id, &refusal))
+        .await
+}
+
 /// Last read of the same attempt before spending a replay or settling a failure.
 /// The active heartbeat retains existing leases; cancellation and time limits
 /// interrupt this read without opening or transferring disk ownership.
@@ -195,6 +213,9 @@ pub(super) async fn reconcile(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let saved = checkpoint.snapshot().await;
+    if settle_native_recovery_refusal(s, checkpoint, &saved).await? {
+        return Ok(());
+    }
     if !saved.managed()
         || saved.terminal_code.is_some()
         || saved.start_rejected == Some(true)
@@ -598,13 +619,16 @@ async fn record_failure_for_revision(
             if cancelled {
                 saved.fence_unobserved_antigravity_stop(turn);
             }
-            let replay_refused = saved.antigravity_replay_refused(turn);
+            let native_uncertain = saved.native_resume_uncertain();
+            let replay_refused = saved.antigravity_replay_refused(turn) || saved.native_replay_refused();
             let message = if cancelled && replay_refused {
                 "Run stopped. Send a new message to continue."
             } else if cancelled {
                 "Run stopped. You can resume this conversation."
             } else if expired && !saved.confirmed_disk_failure_before_expiry() {
                 "Run exceeded its time limit."
+            } else if native_uncertain {
+                super::checkpoint::NativeResume::UNCERTAIN_MESSAGE
             } else {
                 &summary
             };
@@ -646,6 +670,10 @@ fn can_recover_controller(
         || saved.has_controller_recovery_reservation();
     unavailable
         && saved.managed()
+        && saved
+            .native_resume
+            .and_then(super::checkpoint::NativeResume::failure)
+            .is_none()
         && !saved.completed()
         && !saved.provider_failed()
         && may_retry
@@ -768,7 +796,9 @@ async fn release(
             .accept_handoff(run_id, &pending.attempt);
     } else if fenced
         && !restart_cleanup
-        && (saved.settled().is_some() || saved.finalization_failure_attempt.is_some())
+        && (saved.settled().is_some()
+            || saved.finalization_failure_attempt.is_some()
+            || saved.native_recovery_capacity_refused())
     {
         let id = run_id.to_owned();
         let mut expected = saved.clone();

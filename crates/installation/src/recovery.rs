@@ -397,8 +397,14 @@ async fn fence_attempt_authorized(
                     attempt,
                     &authorize,
                     settled_status,
-                    may_defer,
-                    may_wait_for_reuse,
+                    if may_defer {
+                        Some(DeferredCleanupState::Observing)
+                    } else {
+                        may_wait_for_reuse.then_some(DeferredCleanupState::AwaitingRetirement)
+                    },
+                    checkpoint
+                        .as_ref()
+                        .and_then(|saved| saved.native_recovery_turn.as_deref()),
                 )
                 .await?
             }
@@ -591,8 +597,8 @@ pub(crate) async fn fence_retired(
             attempt,
             &crate::authorization::Authorization::default(),
             None,
-            false,
-            false,
+            None,
+            None,
         )
         .await?;
     }
@@ -773,8 +779,8 @@ async fn fence_runner(
     attempt: &str,
     authorize: &crate::authorization::Authorization,
     settled_status: Option<RunStatus>,
-    may_defer: bool,
-    may_wait_for_reuse: bool,
+    defer_cleanup: Option<DeferredCleanupState>,
+    turn: Option<&str>,
 ) -> Result<FencedCleanup> {
     authorize.recheck().await?;
     if runner_url.is_empty() {
@@ -785,9 +791,10 @@ async fn fence_runner(
     let credential = secret(&s.config.data_dir, "runner-secret").await?;
     authorize.recheck().await?;
     let url = format!("{runner_url}/runs/{attempt}");
+    let delete_url = turn.map_or_else(|| url.clone(), |turn| format!("{url}?turn={turn}"));
     let response = s
         .http
-        .delete(&url)
+        .delete(delete_url)
         .bearer_auth(&credential)
         .timeout(Duration::from_secs(10))
         .send()
@@ -798,7 +805,7 @@ async fn fence_runner(
             let mut status_protocol = None;
             if let Ok(value) = response.json::<Value>().await {
                 cleanup = crate::runner::client_cleanup_result(&value, attempt);
-                if may_defer
+                if defer_cleanup == Some(DeferredCleanupState::Observing)
                     && cleanup.is_none()
                     && value["FinalizationFailed"] != true
                     && value["NativeCleanupRetired"]["attemptId"].as_str() == Some(attempt)
@@ -815,15 +822,8 @@ async fn fence_runner(
                 .and_then(|result| result.native_cleanup.as_ref())
             {
                 if status_protocol == Some(crate::runner::NATIVE_CLEANUP_STATUS_PROTOCOL)
-                    && (may_defer || may_wait_for_reuse)
+                    && let Some(state) = defer_cleanup
                 {
-                    let state = if may_wait_for_reuse {
-                        // Older checkpoints lack the durable observation. The
-                        // controller can now prove reuse for this exact fence.
-                        DeferredCleanupState::AwaitingRetirement
-                    } else {
-                        DeferredCleanupState::Observing
-                    };
                     return Ok(FencedCleanup::Deferred(PendingNativeCleanup {
                         attempt: attempt.to_owned(),
                         state,

@@ -32,7 +32,10 @@ pub(crate) async fn messages(directory: &Path, limit: usize) -> Result<Option<Ve
 /// it was written to the inbox for an earlier turn. Other messages join any turn, which
 /// keeps its own restrictions.
 pub(crate) fn joins_turn(message: &serde_json::Value, plan: &serde_json::Value) -> bool {
-    message["plan"] != true || plan["planning"] == true
+    (message["plan"] != true || plan["planning"] == true)
+        && message
+            .get("inboxTurn")
+            .is_none_or(|turn| turn.is_string() && *turn == plan["execution"]["messageId"])
 }
 
 /// The controller owns a separate notice lane. Replacing user steering cannot
@@ -97,6 +100,19 @@ fn valid_notice(notice: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_steering_cannot_join_a_later_provider_turn() {
+        let old_entry = serde_json::json!({"id": "steering", "inboxTurn": "first"});
+        let active = serde_json::json!({"execution": {"messageId": "first"}});
+        let next = serde_json::json!({"execution": {"messageId": "second"}});
+        assert!(joins_turn(&old_entry, &active));
+        assert!(!joins_turn(&old_entry, &next));
+        assert!(joins_turn(
+            &serde_json::json!({"operationalNotice": true}),
+            &next
+        ));
+    }
 
     #[tokio::test]
     async fn recovery_notice_is_independent_of_capacity_advice_and_scoped_to_its_attempt() {
