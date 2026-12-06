@@ -325,6 +325,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 && !closing
                 && !expired
                 && current.cancel_requested_at.is_none()
+                && current.session_id.is_some()
                 && saved.native_resume.is_none()
                 && (awaiting_launch || queued_turn)
             {
@@ -619,35 +620,42 @@ mod tests {
         let store = Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({"id":"held", "taskId":"task", "status":"queued"}),
-                    None,
-                )?;
-                let mut saved = checkpoint::RunCheckpoint::fresh(None);
-                saved.runner_id = Some(Some("attempt".into()));
-                saved.completed = Some(false);
-                saved.turn_pending = Some(true);
-                saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
                 let deadline = now() + 60_000;
-                saved.held_environment = Some(checkpoint::HeldEnvironment {
-                    attempt: "attempt".into(),
-                    generation: "generation".into(),
-                    expires_at: deadline,
-                });
-                saved.store_in(db, "held")?;
+                for (id, session) in [("held", Some("saved-session")), ("fresh", None)] {
+                    db.add_run_fixture(
+                        &json!({"id":id, "taskId":id, "status":"queued", "sessionId":session}),
+                        None,
+                    )?;
+                    let mut saved = checkpoint::RunCheckpoint::fresh(None);
+                    saved.runner_id = Some(Some(format!("{id}-attempt")));
+                    saved.completed = Some(false);
+                    saved.turn_pending = Some(true);
+                    saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+                    saved.held_environment = Some(checkpoint::HeldEnvironment {
+                        attempt: format!("{id}-attempt"),
+                        generation: "generation".into(),
+                        expires_at: deadline,
+                    });
+                    saved.store_in(db, id)?;
+                }
                 restore_after_restart(db)?;
-                let run = db.run_state("held")?.unwrap();
-                assert_eq!(run.status, RunStatus::Queued);
-                assert!(run.recovery_pending);
-                let saved = checkpoint::RunCheckpoint::load_in(db, "held")?.unwrap();
-                assert_eq!(saved.turn_pending, Some(true));
-                assert!(!saved.completed());
-                assert!(saved.held_environment.is_none());
-                assert_eq!(
-                    saved.native_resume,
-                    Some(checkpoint::NativeResume::Preparing { deadline })
-                );
-                assert!(saved.settled().is_none());
+                for (id, native_resume) in [
+                    (
+                        "held",
+                        Some(checkpoint::NativeResume::Preparing { deadline }),
+                    ),
+                    ("fresh", None),
+                ] {
+                    let run = db.run_state(id)?.unwrap();
+                    assert_eq!(run.status, RunStatus::Queued);
+                    assert!(run.recovery_pending);
+                    let saved = checkpoint::RunCheckpoint::load_in(db, id)?.unwrap();
+                    assert_eq!(saved.turn_pending, Some(true));
+                    assert!(!saved.completed());
+                    assert!(saved.held_environment.is_none());
+                    assert_eq!(saved.native_resume, native_resume);
+                    assert!(saved.settled().is_none());
+                }
                 Ok(())
             })
             .await

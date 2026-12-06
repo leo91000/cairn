@@ -579,7 +579,7 @@ fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint
 pub(crate) fn has_saved_work_resume(db: &Db<'_>, run: &Value, state: &RunState) -> Result<bool> {
     let checkpoint = RunCheckpoint::load_in(db, &state.id)?;
     if checkpoint.as_ref().is_some_and(|saved| {
-        saved.antigravity_replay_refused_for(run) || saved.native_resume_uncertain()
+        saved.antigravity_replay_refused_for(run) || saved.native_replay_refused()
     }) {
         return Ok(false);
     }
@@ -636,7 +636,7 @@ pub(crate) fn requeue(
     let checkpoint = RunCheckpoint::load_in(db, id)?;
     if checkpoint
         .as_ref()
-        .is_some_and(RunCheckpoint::native_resume_uncertain)
+        .is_some_and(RunCheckpoint::native_replay_refused)
     {
         return Err(Error::conflict(
             super::checkpoint::NativeResume::UNCERTAIN_MESSAGE,

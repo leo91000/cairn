@@ -1526,12 +1526,12 @@ impl Execution<'_> {
                 .await
                 .unwrap_or_else(|| self.redact_summary(saved.last_message()))
         };
-        let native_uncertain = saved.native_resume_uncertain();
+        let native_replay_refused = saved.native_replay_refused();
         let resume_available = (status != RunStatus::Succeeded
             || self.run["chatExecution"].is_object())
             && has_session
             && !saved.antigravity_replay_refused_for(self.run)
-            && !native_uncertain;
+            && (status == RunStatus::Succeeded || !native_replay_refused);
         let error =
             (!error.is_empty()).then(|| run_output::redact(&error, &self.sensitive.snapshot()));
         // A failed run's final status says why it ended when no earlier event did.
@@ -1588,7 +1588,7 @@ impl Execution<'_> {
                     patch.summary = Some(message.clone());
                     patch.error = Some(Some(message));
                 }
-                if status == RunStatus::Cancelled && native_uncertain {
+                if status == RunStatus::Cancelled && native_replay_refused {
                     let message = "Run stopped. Send a new message to continue.";
                     patch.summary = Some(message.into());
                     patch.error = Some(Some(message.into()));
@@ -1621,7 +1621,7 @@ impl Execution<'_> {
             if saved.antigravity_replay_refused_for(self.run) {
                 return format!("Run stopped. {}", crate::antigravity::FRESH_INPUT_MESSAGE);
             }
-            if saved.native_resume_uncertain() {
+            if saved.native_replay_refused() {
                 return "Run stopped. Send a new message to continue.".into();
             }
             return "Run stopped. You can resume this conversation.".into();

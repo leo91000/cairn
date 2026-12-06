@@ -205,6 +205,18 @@ impl Worker {
         if recovering && !recover_or_wait(s, &run).await? {
             return Ok(());
         }
+        if !recovering
+            && checkpoint
+                .as_ref()
+                .and_then(|saved| saved.native_resume)
+                .is_some_and(super::checkpoint::NativeResume::preparation_expired)
+        {
+            let id = run_id.clone();
+            s.store
+                .transaction(move |db| expire_native_preparation(db, &id))
+                .await?;
+            return Ok(());
+        }
         let eligibility_id = run_id.clone();
         if !s
             .store
@@ -842,6 +854,27 @@ fn controller_budget_exhausted(
         && saved.has_controller_recovery_reservation())
 }
 
+fn expire_native_preparation(db: &crate::store::Db<'_>, id: &str) -> Result<()> {
+    let Some(run) = db.run_state(id)? else {
+        return Ok(());
+    };
+    let expired = RunCheckpoint::load_in(db, id)?
+        .and_then(|saved| saved.native_resume)
+        .is_some_and(super::checkpoint::NativeResume::preparation_expired);
+    if expired
+        && run.status == RunStatus::Queued
+        && !run.recovery_pending
+        && run.cancel_requested_at.is_none()
+    {
+        let settled = Settled::failure(
+            RunStatus::Failed,
+            super::checkpoint::NativeResume::PREPARATION_EXPIRED,
+        );
+        db.change_run(id, settled.run_changes())?;
+    }
+    Ok(())
+}
+
 fn recovery_cannot_replay(
     checkpoint: Option<&RunCheckpoint>,
     recovery_deadline: Option<i64>,
@@ -850,6 +883,9 @@ fn recovery_cannot_replay(
 ) -> bool {
     checkpoint.is_some_and(|saved| {
         recovery_deadline.is_some_and(|deadline| now() >= deadline)
+            || saved
+                .native_resume
+                .is_some_and(super::checkpoint::NativeResume::preparation_expired)
             || matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))
             || saved.finalization_error().is_some()
             || saved.output_error().is_some()
@@ -929,23 +965,6 @@ async fn refresh_recovery_pause(
 async fn recover(s: &Service, run: &Value) -> Result<bool> {
     let run_id = text(run, "id");
     let mut checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
-    if let Some(saved) = &checkpoint
-        && let Some(refusal) = super::held::read_native_recovery_refusal(s, saved).await
-    {
-        let id = run_id.to_owned();
-        checkpoint = s
-            .store
-            .transaction(move |db| {
-                let Some(mut current) = RunCheckpoint::load_in(db, &id)? else {
-                    return Ok(None);
-                };
-                if current.record_native_recovery_refusal(&refusal) {
-                    current.store_in(db, &id)?;
-                }
-                Ok(Some(current))
-            })
-            .await?;
-    }
     let initial_state = s.store.run_state(run_id).await?;
     if initial_state.cancel_requested_at.is_none()
         && checkpoint
@@ -1302,6 +1321,13 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
         return Ok(false);
     }
     s.accounts.recover_run(s, run).await?;
+    // The node can still be writing a refusal while recovery is stopping the
+    // old attempt. Only the successful fence makes the final read conclusive.
+    let refusal = if let Some(saved) = &current {
+        super::held::read_native_recovery_refusal(s, saved).await
+    } else {
+        None
+    };
     let id = run_id.to_owned();
     s.store
         .transaction(move |db| {
@@ -1309,9 +1335,16 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
             if !recovery::same_execution(checkpoint.as_ref(), expected_fenced.as_ref()) {
                 return Ok(false);
             }
-            if let (Some(saved), Some(deadline)) = (&mut checkpoint, recovery_deadline) {
-                saved.remaining_ms = Some(Some(deadline.saturating_sub(now()).max(0)));
-                saved.store_in(db, &id)?;
+            if let Some(saved) = &mut checkpoint {
+                let refused = refusal
+                    .as_ref()
+                    .is_some_and(|receipt| saved.record_native_recovery_refusal(receipt));
+                if let Some(deadline) = recovery_deadline {
+                    saved.remaining_ms = Some(Some(deadline.saturating_sub(now()).max(0)));
+                }
+                if refused || recovery_deadline.is_some() {
+                    saved.store_in(db, &id)?;
+                }
             }
             finish_recovery(db, &id, checkpoint.as_ref())
         })
@@ -1392,7 +1425,9 @@ fn finish_recovery_in(
         .or_else(|| current.finished_at.filter(|_| expiring_native));
     let settlement_changes = |outcome: &Settled| {
         let mut patch = outcome.run_changes();
-        if checkpoint.is_some_and(RunCheckpoint::native_resume_uncertain) {
+        if outcome.status.is_resumable()
+            && checkpoint.is_some_and(RunCheckpoint::native_replay_refused)
+        {
             patch.resume_available = Some(false);
         }
         if matches!(outcome.status, RunStatus::Failed | RunStatus::Interrupted)
@@ -1458,7 +1493,7 @@ fn finish_recovery_in(
                 saved.store_in(db, id)?;
             }
             requires_fresh_input =
-                saved.antigravity_replay_refused(turn) || saved.native_resume_uncertain();
+                saved.antigravity_replay_refused(turn) || saved.native_replay_refused();
         }
         let completed_at = (current.status == RunStatus::Succeeded && current.recovery_pending)
             .then_some(current.finished_at)
@@ -1591,6 +1626,17 @@ fn finish_recovery_in(
             // A compaction completed during restart preserves the preceding reply.
             crate::chats::keep_reply_after_compaction(&record.boundary, &mut patch)?;
             db.change_run(id, patch)?;
+            return Ok(false);
+        }
+        if checkpoint
+            .native_resume
+            .is_some_and(super::checkpoint::NativeResume::preparation_expired)
+        {
+            let settled = Settled::failure(
+                RunStatus::Failed,
+                super::checkpoint::NativeResume::PREPARATION_EXPIRED,
+            );
+            db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
         }
         if !provider_paid

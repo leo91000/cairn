@@ -3867,6 +3867,89 @@ async fn managed_completed_recovery_requires_healthy_finalization_and_cancellati
     service.shutdown.cancel();
 }
 
+#[test]
+fn native_dispatch_disallows_replay_after_failure_or_completion() {
+    let attempted = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "runnerId": "attempt", "completed": false, "providerFailed": true,
+        "providerFailureAttempt": "attempt", "terminalCode": 1,
+        "nativeResume": { "state": "dispatched", "deadline": now() + 10_000 },
+        "retryCause": { "kind": "connection", "message": "The response stream disconnected.", "startup": false },
+    })).unwrap();
+    assert!(attempted.confirmed_provider_failure().is_some());
+    assert!(attempted.native_replay_refused());
+    let mut completed = attempted.clone();
+    completed.completed = Some(true);
+    assert!(!completed.native_resume_uncertain());
+    assert!(completed.native_replay_refused());
+    let mut unsent = attempted;
+    unsent
+        .retry_cause
+        .as_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .startup = true;
+    assert!(!unsent.native_replay_refused());
+}
+
+#[tokio::test]
+async fn restarted_replacement_settles_a_quota_refusal_published_during_fencing() {
+    use axum::{Router, extract::Request, response::IntoResponse, routing::any};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let fenced = Arc::new(AtomicBool::new(false));
+    let message = "The retained native workspace still has insufficient project quota.";
+    let app = Router::new().fallback(any({
+        let fenced = fenced.clone();
+        move |request: Request| {
+            let fenced = fenced.clone();
+            async move {
+                match (request.method().as_str(), request.uri().path()) {
+                    ("DELETE", "/runs/old-attempt") => {
+                        fenced.store(true, Ordering::SeqCst);
+                        axum::http::StatusCode::NO_CONTENT.into_response()
+                    }
+                    ("GET", "/runs/old-attempt/turn/controller-turn/native-recovery-refusal")
+                        if fenced.load(Ordering::SeqCst) =>
+                    {
+                        axum::Json(json!({
+                            "attemptId": "old-attempt", "turnId": "controller-turn", "message": message,
+                        })).into_response()
+                    }
+                    _ => axum::http::StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_root, service, _chat, run, _workspace) =
+        fixture_with_runner(format!("http://{address}")).await;
+    let saved = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "runnerId": "old-attempt", "completed": false, "terminalCode": 1,
+        "launched": true, "launchedTurn": "current-input", "launchedTurnBefore": "previous-input",
+        "nativeResume": { "state": "dispatched", "deadline": now() + 10_000 },
+        "nativeRecoveryTurn": "controller-turn",
+    }))
+    .unwrap();
+    saved.store(&service.store, &run).await.unwrap();
+
+    let current = service.store.run(&run).await.unwrap();
+    assert!(!recover(&service, &current).await.unwrap());
+    assert!(fenced.load(Ordering::SeqCst));
+    let saved = RunCheckpoint::load(&service.store, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!saved.native_resume_uncertain());
+    assert_eq!(saved.launched_turn.as_deref(), Some("previous-input"));
+    assert_eq!(service.store.run(&run).await.unwrap()["error"], message);
+    service.shutdown.cancel();
+    server.abort();
+}
+
 #[tokio::test]
 async fn fencing_rejects_replacement_before_and_during_delete() {
     use axum::{Router, extract::Request, response::IntoResponse, routing::any};

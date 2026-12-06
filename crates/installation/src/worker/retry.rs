@@ -77,6 +77,9 @@ pub(super) fn schedule_in(
     run: &cairn_contracts::RunState,
     cause: crate::run_retry::Cause,
 ) -> Result<bool> {
+    if current.native_replay_refused() {
+        return Ok(false);
+    }
     let at = now();
     let Some(mut retry) = Retry::next(run.retry.as_ref(), cause, at) else {
         return Ok(false);

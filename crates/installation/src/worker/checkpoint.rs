@@ -308,6 +308,9 @@ pub(crate) enum NativeResume {
 }
 
 impl NativeResume {
+    pub(super) const PREPARATION_EXPIRED: &'static str =
+        "The original native continuation deadline elapsed before startup.";
+
     pub(crate) const UNCERTAIN_MESSAGE: &'static str = "The native continuation may already have reached the agent. Check its partial output and send a new message to continue.";
 
     pub(crate) fn failure(self) -> Option<&'static str> {
@@ -325,6 +328,11 @@ impl NativeResume {
             Self::Preparing { deadline } => Some(deadline),
             _ => None,
         }
+    }
+
+    pub(super) fn preparation_expired(self) -> bool {
+        self.preparing_until()
+            .is_some_and(|deadline| now() >= deadline)
     }
 }
 
@@ -675,14 +683,19 @@ impl RunCheckpoint {
         true
     }
 
-    pub(crate) fn native_resume_uncertain(&self) -> bool {
+    pub(crate) fn native_replay_refused(&self) -> bool {
         matches!(self.native_resume, Some(NativeResume::Dispatched { .. }))
-            && !self.provider_failed()
-            && !self.completed()
+            && !self
+                .confirmed_provider_failure()
+                .is_some_and(|cause| cause.startup)
     }
 
-    pub(crate) fn native_resume_uncertain_in(db: &Db<'_>, run_id: &str) -> Result<bool> {
-        Ok(Self::load_in(db, run_id)?.is_some_and(|saved| saved.native_resume_uncertain()))
+    pub(crate) fn native_resume_uncertain(&self) -> bool {
+        self.native_replay_refused() && !self.completed()
+    }
+
+    pub(crate) fn native_replay_refused_in(db: &Db<'_>, run_id: &str) -> Result<bool> {
+        Ok(Self::load_in(db, run_id)?.is_some_and(|saved| saved.native_replay_refused()))
     }
 
     pub(super) fn retries_antigravity_without_session(&self, message: Option<&str>) -> bool {

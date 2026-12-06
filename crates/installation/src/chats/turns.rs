@@ -168,7 +168,7 @@ pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bo
     let run_id = text(run, "id");
     if turn_returned(db, run_id)?
         || RunCheckpoint::antigravity_replay_refused_in(db, run)?
-        || RunCheckpoint::native_resume_uncertain_in(db, run_id)?
+        || RunCheckpoint::native_replay_refused_in(db, run_id)?
     {
         return Ok(true);
     }
@@ -224,7 +224,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let ended_at = turn_end(db, run)?;
     let mut unsent = Unsent::default();
     let replay_refused = RunCheckpoint::antigravity_replay_refused_in(db, run)?;
-    let native_uncertain = RunCheckpoint::native_resume_uncertain_in(db, text(run, "id"))?;
+    let native_uncertain = RunCheckpoint::native_replay_refused_in(db, text(run, "id"))?;
     let mut received = None;
     for message in db.conversation_messages(chat_id)? {
         let pending = matches!(
@@ -468,7 +468,7 @@ pub(super) fn continue_run(
     if checkpoint.antigravity_replay_refused(Some(&execution.message_id)) {
         return Err(Error::conflict(crate::antigravity::FRESH_INPUT_MESSAGE));
     }
-    if checkpoint.native_resume_uncertain()
+    if checkpoint.native_replay_refused()
         && run["chatExecution"]["messageId"].as_str() == Some(execution.message_id.as_str())
     {
         return Err(Error::conflict(

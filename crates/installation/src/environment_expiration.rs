@@ -12,7 +12,7 @@ use crate::{
     service::Service,
     store::Db,
     validation::text,
-    worker::checkpoint::RunCheckpoint,
+    worker::checkpoint::{NativeResume, RunCheckpoint},
 };
 use cairn_contracts::{
     ConversationEnvironmentState, EnvironmentExpirationCause as Cause, EventKind,
@@ -1263,11 +1263,16 @@ fn detach_environment_in(
         || (run["snapshot"]["agent"]["provider"] == "antigravity"
             && run["retry"]["cause"]["startup"] == false
             && run["retry"]["nextAttemptAt"].is_number());
-    let native_uncertain = checkpoint.native_resume_uncertain();
+    let native_replay_refused = checkpoint.native_replay_refused();
+    let native_storage_wait = matches!(
+        checkpoint.native_resume,
+        Some(NativeResume::WaitingForStorage { .. })
+    );
     let resume = expiration.continue_turn
         && chat_ready
         && !replay_refused
-        && !native_uncertain
+        && !native_replay_refused
+        && !native_storage_wait
         && run["chatExecution"].is_object();
     let legacy_environment = environment["trigger"]
         .as_str()
@@ -1351,6 +1356,11 @@ fn detach_environment_in(
         // An earlier attempt of this turn may have delivered its message.
         fresh.launched_turn = checkpoint.launched_turn.clone();
         fresh.turn_pending = Some(true);
+        // A planned move may continue known-unsent work under its existing
+        // startup cutoff. A confirmed storage wait belonged to the old hold.
+        fresh.native_resume = checkpoint
+            .native_resume
+            .filter(|resume| matches!(resume, NativeResume::Preparing { .. }));
         if !keep_budget {
             fresh.remaining_ms = Some(crate::run_limits::budget_ms(&run["snapshot"]["agent"]));
         }
@@ -1378,15 +1388,17 @@ fn detach_environment_in(
     }
     changes.boundary = Some(boundary);
     let settled = db.change_run(run_id, changes)?;
-    if native_uncertain {
-        // Retiring the environment cannot determine whether its provider received
-        // this turn. Settle with the original checkpoint still available.
+    if native_replay_refused || native_storage_wait {
+        // Settle before discarding the launch evidence. Retiring the disk
+        // cannot revoke input the provider may already have received.
         if let Some(chat) = &chat
             && let Some(ended) = db.run(run_id)?
         {
             crate::chats::settle_turn(db, &chat.id, &ended)?;
         }
-        fresh.completed = None;
+    }
+    if native_replay_refused {
+        fresh.completed = checkpoint.completed;
         fresh.native_resume = checkpoint.native_resume;
         fresh.launched = checkpoint.launched;
         fresh.launched_turn.clone_from(&checkpoint.launched_turn);
@@ -1421,7 +1433,8 @@ fn detach_environment_in(
         })),
     )?;
 
-    if let Some(mut chat) = chat {
+    // Terminal settlement can pause the chat and advance its revision.
+    if let Some(mut chat) = db.conversation_for_run(run_id)? {
         chat.environment_state = if resume {
             None
         } else {
@@ -2247,6 +2260,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn moving_pending_native_work_keeps_its_admission_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let deadline = now() + 60_000;
+                for (native_state, status, expected) in [
+                    (
+                        "preparing",
+                        "queued",
+                        Some(NativeResume::Preparing { deadline }),
+                    ),
+                    ("waiting_for_storage", "cancelled", None),
+                ] {
+                    let (run, chat, turn) = (id(), id(), id());
+                    db.add_run_fixture(&json!({
+                    "id": run, "taskId": chat, "trigger": "chat", "status": "running",
+                    "sessionId": "saved-session", "startedAt": 1,
+                    "chatExecution": { "messageId": turn, "text": "Wake", "attachments": [] },
+                }), None)?;
+                    db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;
+                    db.save_checkpoint_boundary(
+                        &run,
+                        &json!({
+                            "launched": true, "launchedTurn": "previous-turn", "runnerId": id(),
+                            "prepared": { "backend": "native", "isolated": true },
+                            "nativeResume": { "state": native_state, "deadline": deadline },
+                        }),
+                    )?;
+                    request_in(
+                        db,
+                        &run,
+                        &Expiration {
+                            cause: Cause::NodeChange,
+                            destination: Some(id()),
+                            continue_turn: true,
+                            preserve_pins: false,
+                        },
+                        false,
+                    )?;
+                    let saved = RunCheckpoint::load_in(db, &run)?.unwrap();
+                    assert_eq!(saved.native_resume, expected);
+                    assert_eq!(db.run(&run)?.unwrap()["status"], status);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn moving_an_uncertain_native_turn_preserves_only_fresh_input() {
         use cairn_contracts::MessageStatus;
 
@@ -2254,7 +2318,7 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                let (run, chat, turn, fresh) = (id(), id(), id(), id());
+                let (run, chat, turn, fresh, pending_rule) = (id(), id(), id(), id(), id());
                 db.add_run_fixture(
                     &json!({
                         "id": run, "taskId": chat, "trigger": "chat", "status": "failed",
@@ -2272,7 +2336,11 @@ mod tests {
                         "nativeResume": { "state": "dispatched", "deadline": 1000 },
                     }),
                 )?;
-                for (id, status, created_at) in [(&turn, "sending", 20), (&fresh, "queued", 950)] {
+                for (id, status, created_at) in [
+                    (&turn, "sending", 20),
+                    (&pending_rule, "queued", 850),
+                    (&fresh, "queued", 950),
+                ] {
                     db.put_message(&json!({
                     "id": id, "chatId": chat, "text": id, "status": status, "createdAt": created_at,
                 }))?;
@@ -2292,7 +2360,8 @@ mod tests {
                 let detached = db.run(&run)?.unwrap();
                 assert_eq!(detached["status"], "failed");
                 assert!(detached["sessionId"].is_null());
-                assert!(RunCheckpoint::native_resume_uncertain_in(db, &run)?);
+                assert!(RunCheckpoint::native_replay_refused_in(db, &run)?);
+                assert!(db.conversation(&chat)?.unwrap().paused);
                 let messages = db.conversation_messages(&chat)?;
                 assert_eq!(
                     messages.iter().find(|msg| msg.id == turn).unwrap().status,
