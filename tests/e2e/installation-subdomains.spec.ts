@@ -827,7 +827,7 @@ async function runInstallationSubdomainJourney(
       return
     }
 
-    if (scenario !== 'account-access') {
+    if (scenario !== 'account-access' && scenario !== 'account-reauth') {
       const workspace = `${hostedOrigin}/chats`
       await enableChatPlan(installationRequest)
       if (scenario === 'provisional-session' || scenario === 'provisional-quota') {
