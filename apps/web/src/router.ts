@@ -23,6 +23,7 @@ import { transferInstallationDrafts, transferParameter } from './draft-transfer'
 import { newComposerHash } from './workspace-actions'
 import {
   accountDraftReturnParam,
+  activeAccountDraftReturnId,
   activeWorkingDraftId,
   activeWorkingDraftScope,
   stashAccountDrafts,
@@ -172,6 +173,7 @@ export function workspaceRouter(base = '/') {
       && to.path === '/settings/account' && from.path !== '/settings/account'
       && !(accountDraftReturnParam in to.query)) {
       const draftReturn = stashAccountDrafts(state.accountId, state.installationId, { linkToWorkspace: true })
+        ?? activeAccountDraftReturnId({ accountId: state.accountId, installationId: state.installationId })
       if (draftReturn) {
         // Browser Back returns to this entry without following the Account link.
         rememberAccountDraftReturn(draftReturn)
@@ -182,9 +184,19 @@ export function workspaceRouter(base = '/') {
 
     return state.installationRole === 'member' && ownerPage(to.path) ? '/settings' : true
   })
-  router.afterEach((_to, _from, failure) => {
-    if (!failure && activeWorkingDraftId())
+  router.afterEach((to, _from, failure) => {
+    if (failure)
+      return
+    if (activeWorkingDraftId())
       rememberWorkingDraft(activeWorkingDraftId(), activeWorkingDraftScope())
+    if (state.accountId && state.installationId && to.path !== '/settings/account') {
+      const recoveryReturnId = activeAccountDraftReturnId({
+        accountId: state.accountId,
+        installationId: state.installationId,
+      })
+      if (recoveryReturnId)
+        rememberAccountDraftReturn(recoveryReturnId)
+    }
   })
   return router
 }

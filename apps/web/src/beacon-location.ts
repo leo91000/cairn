@@ -1,6 +1,11 @@
 import { legacyDraftHandoffId, legacyDraftHandoffParam } from './legacy-draft-location'
 import { settingsPage } from './settings-paths'
-import { accountDraftReturnParam, stashAccountDrafts, validAccountDraftReturn } from './workspace-drafts'
+import {
+  accountDraftReturnParam,
+  activeAccountDraftReturnId,
+  stashAccountDrafts,
+  validAccountDraftReturn,
+} from './workspace-drafts'
 
 // Server-injected configuration avoids assuming a production hostname in the browser.
 const root = typeof document !== 'undefined' ? document.getElementById('app') : null
@@ -213,6 +218,7 @@ export function accountSettingsUrl(slug: string, confirm = false, accountId?: st
   url.searchParams.set('workspace_return', installationUrl(slug, returnTarget))
   if (installationHost === slug && accountId && installationId) {
     const draftReturn = stashAccountDrafts(accountId, installationId, { linkToWorkspace: true })
+      ?? activeAccountDraftReturnId({ accountId, installationId })
     if (draftReturn) {
       url.searchParams.set(accountDraftReturnParam, draftReturn)
       try {

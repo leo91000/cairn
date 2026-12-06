@@ -284,6 +284,9 @@ watch(session, (value) => {
         pendingAccountDraftReturn = undefined
         rememberAccountDraftReturn()
       }
+      else if (pendingAccountDraftReturn) {
+        rememberAccountDraftReturn(pendingAccountDraftReturn)
+      }
 
       if (installationHost) {
         try {
