@@ -975,7 +975,8 @@ async function runInstallationSubdomainJourney(
     const desktopViewport = page.viewportSize()!
     const chat = await page.evaluate(async ({ id, headers }) => (await fetch(`/api/installations/${id}/api/chats`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: '{}' })).json(), { id: installation.id, headers: csrf })
     if (scenario === 'account-reauth') {
-      await page.goto(`${hostedOrigin}/chats/${chat.slug}`)
+      const conversationReturnUrl = `${hostedOrigin}/chats/${chat.slug}?source=account#reply`
+      await page.goto(conversationReturnUrl)
       await page.getByLabel('Message', { exact: true }).fill('Keep this draft across origins')
       await page.getByRole('button', { name: /^(Send|Queue)$/, exact: true }).click()
       await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
@@ -1002,6 +1003,8 @@ async function runInstallationSubdomainJourney(
         await expect(page.getByText('My passkey', { exact: true })).toBeVisible()
         await page.getByRole('button', { name: 'Add Google', exact: true }).click()
         await expect(page.getByRole('button', { name: 'Remove Google subdomain-owner@example.test', exact: true })).toBeVisible()
+        await page.getByRole('button', { name: 'Back to installation', exact: true }).click()
+        await expect(page).toHaveURL(conversationReturnUrl)
         await page.goto(`${hostedOrigin}/chats/${chat.slug}`)
         await expect(page.getByRole('heading', { name: 'Keep this draft across origins', exact: true })).toBeVisible()
       }

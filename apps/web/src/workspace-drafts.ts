@@ -286,7 +286,54 @@ function mergeInheritedWorkingDrafts(...groups: (InheritedWorkingDraft[] | undef
   }
 
   const entries = [...merged.values()]
-  return entries.length ? entries.slice(-16) : undefined
+  return entries.length ? entries : undefined
+}
+
+function liveInheritedWorkingDrafts(
+  scope: DraftScope,
+  inherited: InheritedWorkingDraft[] | undefined,
+  batchCache: Map<string, Map<string, WorkspaceDraft> | null>,
+) {
+  if (!inherited?.length)
+    return undefined
+
+  const live: InheritedWorkingDraft[] = []
+  for (const link of inherited) {
+    let entries = batchCache.get(link.batchId)
+    if (entries === undefined) {
+      let raw: string | null
+      try {
+        raw = localStorage.getItem(batchKey(workingPrefix, scope, link.batchId))
+      }
+      catch {
+        entries = null
+        raw = null
+      }
+
+      if (entries !== null) {
+        entries = new Map<string, WorkspaceDraft>()
+        if (raw !== null) {
+          try {
+            const parsed = JSON.parse(raw)
+            if (typeof parsed?.expiresAt === 'number' && parsed.expiresAt > Date.now() && Array.isArray(parsed.entries)) {
+              for (const entry of parsed.entries) {
+                if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[1])
+                  entries.set(entry[0], entry[1])
+              }
+            }
+          }
+          catch {}
+        }
+      }
+
+      batchCache.set(link.batchId, entries)
+    }
+
+    if (entries === null || entries.get(link.key)?.rev === link.rev)
+      live.push(link)
+  }
+
+  return live.length ? live : undefined
 }
 
 function readBatch(key: string): DraftBatch | undefined {
@@ -322,10 +369,11 @@ function readEntries(prefix: string, scope: DraftScope, id: string | undefined) 
   return entries
 }
 
-function pruneDraftBatches(keepKey?: string) {
+function pruneDraftBatches(keepKeys: Iterable<string> = []) {
+  const keep = new Set(keepKeys)
   const others: { key: string, expiresAt: number }[] = []
   for (const key of storageKeys(localStorage)) {
-    if (!isDraftBatchKey(key) || key === keepKey)
+    if (!isDraftBatchKey(key) || keep.has(key))
       continue
     const expiresAt = readBatch(key)?.expiresAt
     if (expiresAt === undefined || expiresAt <= Date.now())
@@ -337,16 +385,25 @@ function pruneDraftBatches(keepKey?: string) {
   return others
 }
 
-function writeBatch(key: string, entries: Map<string, WorkspaceDraft>, inherited?: InheritedWorkingDraft[]) {
+function writeBatch(
+  key: string,
+  entries: Map<string, WorkspaceDraft>,
+  inherited?: InheritedWorkingDraft[],
+  preserveKeys?: string[],
+) {
   const value = JSON.stringify({
     expiresAt: Date.now() + lifetime,
     entries: [...entries],
     ...(inherited?.length ? { inherited } : {}),
   })
-  writeWithDraftEviction(key, value)
+  writeWithDraftEviction(key, value, { preserveKeys })
 }
 
-function writeWithDraftEviction(key: string, value: string, { evictTombstones = false } = {}) {
+function writeWithDraftEviction(
+  key: string,
+  value: string,
+  { evictTombstones = false, preserveKeys = [] }: { evictTombstones?: boolean, preserveKeys?: string[] } = {},
+) {
   try {
     localStorage.setItem(key, value)
   }
@@ -356,7 +413,7 @@ function writeWithDraftEviction(key: string, value: string, { evictTombstones = 
 
     const rank = (candidateKey: string) => candidateKey.startsWith(workingPrefix) ? 1 : 0
     const oldestFirst = (a: { expiresAt: number }, b: { expiresAt: number }) => a.expiresAt - b.expiresAt
-    const candidates = pruneDraftBatches(key).sort((a, b) => rank(a.key) - rank(b.key) || oldestFirst(a, b))
+    const candidates = pruneDraftBatches([key, ...preserveKeys]).sort((a, b) => rank(a.key) - rank(b.key) || oldestFirst(a, b))
     if (evictTombstones) {
       for (const { key: candidate, draft } of storedTombstones(true, key).sort((a, b) => oldestFirst(a.draft, b.draft)))
         candidates.push({ key: candidate, expiresAt: draft.expiresAt })
@@ -393,7 +450,7 @@ function workingEntries() {
   return working ? readEntries(workingPrefix, working.scope, working.id) : new Map<string, WorkspaceDraft>()
 }
 
-function writeWorkingDrafts(scope: DraftScope, entries: Map<string, WorkspaceDraft>) {
+function writeWorkingDrafts(scope: DraftScope, entries: Map<string, WorkspaceDraft>, preserveKeys?: string[]) {
   const current = working && workspaceDraftStorageScope(working.scope) === workspaceDraftStorageScope(scope) ? working : undefined
   if (!entries.size) {
     if (current?.owned)
@@ -407,10 +464,15 @@ function writeWorkingDrafts(scope: DraftScope, entries: Map<string, WorkspaceDra
   // keeps each draft's exact inherited revisions so Send never erases an
   // independent edit made in the original tab after duplication.
   const normalized = new Map<string, WorkspaceDraft>()
+  const inheritedBatchCache = new Map<string, Map<string, WorkspaceDraft> | null>()
   for (const [entryKey, entry] of entries) {
-    const inherited = mergeInheritedWorkingDrafts(
-      entry.inherited,
-      !current?.owned ? current?.inherited?.get(entryKey) : undefined,
+    const inherited = liveInheritedWorkingDrafts(
+      scope,
+      mergeInheritedWorkingDrafts(
+        entry.inherited,
+        !current?.owned ? current?.inherited?.get(entryKey) : undefined,
+      ),
+      inheritedBatchCache,
     )
     normalized.set(entryKey, {
       ...entry,
@@ -420,7 +482,7 @@ function writeWorkingDrafts(scope: DraftScope, entries: Map<string, WorkspaceDra
   }
 
   const id = current?.owned ? current.id : crypto.randomUUID()
-  writeBatch(batchKey(workingPrefix, scope, id), normalized)
+  writeBatch(batchKey(workingPrefix, scope, id), normalized, undefined, preserveKeys)
   working = {
     scope,
     id,
@@ -638,7 +700,50 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
   }
 
   const batchCache = new Map<string, Map<string, WorkspaceDraft>>()
+  const loadWorkingBatch = (batchId: string) => {
+    let entries = batchCache.get(batchId)
+    if (!entries) {
+      entries = new Map<string, WorkspaceDraft>()
+      const batch = readBatch(batchKey(workingPrefix, scope, batchId))
+      if (batch && batch.expiresAt > Date.now()) {
+        for (const entry of batch.entries) {
+          if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[1])
+            entries.set(entry[0], entry[1])
+        }
+      }
+
+      batchCache.set(batchId, entries)
+    }
+
+    return entries
+  }
+
+  const retiredRevisions = new Map<string, { keepPlan: boolean, revs: Set<string> }>()
+  const trackRetiredRevision = (key: string, rev: string | undefined, keepPlan: boolean) => {
+    if (!rev)
+      return
+    let tracked = retiredRevisions.get(key)
+    if (!tracked) {
+      tracked = { keepPlan, revs: new Set() }
+      retiredRevisions.set(key, tracked)
+    }
+    else if (keepPlan) {
+      tracked.keepPlan = true
+    }
+
+    tracked.revs.add(rev)
+  }
+
   for (const [key, original] of submitted) {
+    const activeMatch = activeEntries?.get(key)
+    const activeRev = activeMatch
+      && activeMatch.updatedAt === original.updatedAt
+      && activeMatch.text === original.text
+      && activeMatch.plan === original.plan
+      ? activeMatch.rev
+      : undefined
+    trackRetiredRevision(key, original.rev ?? activeRev, original.plan === 'true')
+
     const inherited = mergeInheritedWorkingDrafts(
       original.inherited,
       activeEntries?.get(key)?.inherited,
@@ -646,24 +751,11 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
       activeBatch?.inherited?.filter(entry => entry.key === key),
     ) ?? []
     for (const { batchId, key: inheritedKey, rev } of inherited) {
+      trackRetiredRevision(inheritedKey, rev, original.plan === 'true')
       if (batchId === workingId && inheritedKey === key)
         continue
 
-      let entries = batchCache.get(batchId)
-      if (!entries) {
-        entries = new Map<string, WorkspaceDraft>()
-        const batch = readBatch(batchKey(workingPrefix, scope, batchId))
-        if (batch && batch.expiresAt > Date.now()) {
-          for (const entry of batch.entries) {
-            if (Array.isArray(entry) && typeof entry[0] === 'string' && entry[1])
-              entries.set(entry[0], entry[1])
-          }
-        }
-
-        batchCache.set(batchId, entries)
-      }
-
-      const stored = entries.get(inheritedKey)
+      const stored = loadWorkingBatch(batchId).get(inheritedKey)
       if (stored && stored.rev === rev)
         addTarget(batchId, inheritedKey, stored, original.plan === 'true')
     }
@@ -717,6 +809,39 @@ export function prepareWorkspaceDraftSend(scope: DraftScope, originKey: string, 
             rev: crypto.randomUUID(),
           })
           : undefined)
+      }
+      catch {}
+    }
+
+    if (retiredRevisions.size) {
+      try {
+        const scopeWorkingPrefix = batchKey(workingPrefix, scope, '')
+        for (const storageKey of storageKeys(localStorage)) {
+          if (!storageKey.startsWith(scopeWorkingPrefix))
+            continue
+          const batchId = storageKey.slice(scopeWorkingPrefix.length)
+          if (!validAccountDraftReturn(batchId))
+            continue
+
+          for (const [key, { keepPlan, revs }] of retiredRevisions) {
+            if (deleted.some(conversation => conversationDraftMatches(key, conversation)))
+              continue
+            try {
+              // Also retire exact-revision unchanged copies carried into sibling
+              // forks before or during Send, without touching independent edits.
+              updateDraftBatch(storageKey, (candidate, entry) =>
+                candidate === key && !!entry?.rev && revs.has(entry.rev), keepPlan
+                ? entry => ({
+                  text: '',
+                  plan: 'true',
+                  updatedAt: entry.updatedAt,
+                  rev: crypto.randomUUID(),
+                })
+                : undefined)
+            }
+            catch {}
+          }
+        }
       }
       catch {}
     }
@@ -937,8 +1062,12 @@ export function restoreAccountDrafts(id: string | undefined, workingId: string |
     // second working batch that could outlive Send in another history entry.
     let persisted = true
     if (remaining.size !== savedWorking.size || [...remaining].some(([key, draft]) => draft !== savedWorking.get(key))) {
+      const preserveKeys = [
+        ...(validAccountDraftReturn(id) ? [batchKey(snapshotPrefix, scope, id)] : []),
+        ...(!owned && validAccountDraftReturn(workingId) ? [batchKey(workingPrefix, scope, workingId)] : []),
+      ]
       try {
-        writeWorkingDrafts(scope, remaining)
+        writeWorkingDrafts(scope, remaining, preserveKeys)
       }
       catch {
         persisted = false
@@ -952,7 +1081,7 @@ export function restoreAccountDrafts(id: string | undefined, workingId: string |
       }
     }
 
-    return true
+    return persisted
   }
   catch { return false }
 }

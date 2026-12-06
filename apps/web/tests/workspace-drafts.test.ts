@@ -1067,3 +1067,107 @@ it('retires the first draft in a 65-draft quota-fallback batch after a duplicate
   expect(readWorkspaceDraft(keys[1]!)).toEqual({ text: 'Draft 2', plan: 'false' })
   expect(readWorkspaceDraft(keys[64]!)).toEqual({ text: 'Draft 65', plan: 'false' })
 })
+
+it('reports false when restoreAccountDrafts cannot persist under double quota so the Account snapshot stays retryable', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  const local = storage()
+  vi.stubGlobal('localStorage', local)
+
+  saveWorkspaceDraft(chat, 'Account return draft', 'true', { scope })
+  const snapshotId = stashAccountDrafts(scope.accountId, scope.installationId)!
+  expect(snapshotId).toBeTruthy()
+  const snapshotKey = `cairn-account-drafts:account:member:-:installation:${snapshotId}`
+  const snapshotValue = local.getItem(snapshotKey)!
+  expect(snapshotValue).toBeTruthy()
+
+  // Simulate returning from Account with sessionStorage full and localStorage unable to fit a working copy.
+  clearPendingWorkspaceDrafts()
+  const baseSetItem = local.setItem.bind(local)
+  let localFull = true
+  vi.spyOn(local, 'setItem').mockImplementation((key, value) => {
+    if (localFull)
+      throw new DOMException('Storage full', 'QuotaExceededError')
+    baseSetItem(key, value)
+  })
+
+  expect(restoreAccountDrafts(snapshotId, undefined, scope)).toBe(false)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: 'Account return draft', plan: 'true' })
+  expect(local.getItem(snapshotKey)).toBe(snapshotValue)
+
+  // Reloading once localStorage has room retries from the preserved snapshot ID.
+  clearPendingWorkspaceDrafts()
+  localFull = false
+  expect(restoreAccountDrafts(snapshotId, undefined, scope)).toBe(true)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: 'Account return draft', plan: 'true' })
+})
+
+it('retires unchanged sibling-fork copies when sending from the original tab while preserving independent edits', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  vi.stubGlobal('localStorage', storage())
+
+  const draftA = workspaceDraftKey(scope, 'chat-a', '', '')
+  const draftB = workspaceDraftKey(scope, 'chat-b', '', '')
+  saveWorkspaceDraft(draftA, 'Draft A', 'false', { scope })
+  saveWorkspaceDraft(draftB, 'Draft B', 'false', { scope })
+  const originalWorkingId = activeWorkingDraftId()!
+
+  // Duplicate tab 2 edits only B, creating a forked working batch that copies A with the same revision.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  saveWorkspaceDraft(draftB, 'Draft B edited in tab 2', 'false', { scope })
+  const siblingWorkingId = activeWorkingDraftId()!
+  expect(siblingWorkingId).not.toBe(originalWorkingId)
+
+  // Duplicate tab 3 independently edits A, giving A a distinct revision.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  saveWorkspaceDraft(draftA, 'Draft A edited independently in tab 3', 'false', { scope })
+  const independentWorkingId = activeWorkingDraftId()!
+
+  // Original tab sends A.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, originalWorkingId, scope)
+  const accept = prepareWorkspaceDraftSend(scope, draftA, { text: 'Draft A', plan: false })
+  accept()
+
+  // Sibling tab 2 must no longer read A or stash A into a new Account snapshot, while keeping B.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, siblingWorkingId, scope)
+  expect(readWorkspaceDraft(draftA)).toEqual({ text: null, plan: null })
+  expect(readWorkspaceDraft(draftB)).toEqual({ text: 'Draft B edited in tab 2', plan: 'false' })
+  const stashedFromSibling = stashAccountDrafts(scope.accountId, scope.installationId)!
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(stashedFromSibling, undefined, scope)
+  expect(readWorkspaceDraft(draftA)).toEqual({ text: null, plan: null })
+  expect(readWorkspaceDraft(draftB)).toEqual({ text: 'Draft B edited in tab 2', plan: 'false' })
+
+  // Tab 3's independent edit of A remains intact.
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, independentWorkingId, scope)
+  expect(readWorkspaceDraft(draftA)).toEqual({ text: 'Draft A edited independently in tab 3', plan: 'false' })
+})
+
+it('retires the first ancestor across more than 16 successive quota-backed forks of one draft', () => {
+  vi.stubGlobal('sessionStorage', storage(true))
+  vi.stubGlobal('localStorage', storage())
+
+  saveWorkspaceDraft(chat, 'Fork 0', 'false', { scope })
+  const firstWorkingId = activeWorkingDraftId()!
+  let currentWorkingId = firstWorkingId
+
+  for (let step = 1; step <= 18; step++) {
+    clearPendingWorkspaceDrafts()
+    restoreAccountDrafts(undefined, currentWorkingId, scope)
+    saveWorkspaceDraft(chat, `Fork ${step}`, 'false', { scope })
+    const nextWorkingId = activeWorkingDraftId()!
+    expect(nextWorkingId).not.toBe(currentWorkingId)
+    currentWorkingId = nextWorkingId
+  }
+
+  const accept = prepareWorkspaceDraftSend(scope, chat, { text: 'Fork 18', plan: false })
+  accept()
+
+  clearPendingWorkspaceDrafts()
+  restoreAccountDrafts(undefined, firstWorkingId, scope)
+  expect(readWorkspaceDraft(chat)).toEqual({ text: null, plan: null })
+})
