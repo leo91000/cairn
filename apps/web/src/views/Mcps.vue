@@ -69,12 +69,12 @@ const healthLabels: Record<ConnectionHealth, string> = {
   'off': 'Off',
 }
 const healthTones: Record<ConnectionHealth, string> = {
-  'error': 'text-coral',
+  'error': 'text-danger',
   'sign-in': 'text-warning',
   'credentials': 'text-warning',
   'untested': 'text-muted',
   'connected': 'text-success',
-  'off': 'text-subtle',
+  'off': 'text-muted',
 }
 
 function matches(connection: McpView) {
@@ -167,7 +167,7 @@ function openFixSettings(item: McpView) {
 </script>
 
 <template>
-  <div class="page-heading mb-7 flex items-end justify-between gap-5 phone:mb-5 phone:items-center">
+  <div class="page-heading mb-7 flex flex-wrap items-end justify-between gap-4 phone:mb-5 phone:items-center">
     <div>
       <h1>MCPs</h1>
       <p class="mt-2 text-[13px] text-muted phone:hidden">
@@ -200,15 +200,15 @@ function openFixSettings(item: McpView) {
       />
     </div>
 
-    <div v-if="sections.length" class="overflow-hidden rounded-2xl border border-line bg-surface">
+    <div v-if="sections.length" class="@container overflow-hidden rounded-2xl border border-line bg-surface">
       <section v-for="section in sections" :key="section.key" :aria-labelledby="`mcps-${section.key}`">
         <h2
           :id="`mcps-${section.key}`"
-          class="grid h-9 grid-cols-[minmax(0,1fr)_150px_150px_170px_20px] items-center gap-5 border-b border-line bg-inset px-4.5 text-3xs! font-bold! uppercase tracking-[.12em] text-subtle [&:not(:first-child)]:border-t tablet:grid-cols-1"
+          class="grid h-9 grid-cols-[minmax(0,1fr)_150px_150px_170px_20px] items-center gap-5 border-b border-line bg-inset px-4.5 text-3xs! font-bold! uppercase tracking-[.12em] text-muted [&:not(:first-child)]:border-t @max-[820px]:grid-cols-1"
         >
           <span>{{ section.title }}</span>
           <template v-if="section.key === 'connected'">
-            <span class="tablet:hidden">Tools enabled</span><span class="tablet:hidden">Agents</span><span class="tablet:hidden">Health</span>
+            <span class="@max-[820px]:hidden">Tools enabled</span><span class="@max-[820px]:hidden">Agents</span><span class="@max-[820px]:hidden">Health</span>
           </template>
         </h2>
         <article
@@ -216,12 +216,12 @@ function openFixSettings(item: McpView) {
           :key="item.id"
           class="mcp-row relative grid min-h-17 items-center gap-x-5 gap-y-2 border-b border-line px-4.5 py-3.5 last:border-b-0 hover:bg-hover"
           :class="[
-            section.key === 'attention' ? 'grid-cols-[minmax(0,1fr)_auto_20px] tablet:grid-cols-[minmax(0,1fr)_20px]' : 'grid-cols-[minmax(0,1fr)_150px_150px_170px_20px] tablet:grid-cols-[minmax(0,1fr)_20px]',
+            section.key === 'attention' ? 'grid-cols-[minmax(0,1fr)_auto_20px] @max-[820px]:grid-cols-[minmax(0,1fr)_20px]' : 'grid-cols-[minmax(0,1fr)_150px_150px_170px_20px] @max-[820px]:grid-cols-[minmax(0,1fr)_20px]',
             connectionHealth(item) === 'error' ? 'bg-[linear-gradient(90deg,color-mix(in_srgb,var(--color-coral)_7%,transparent),transparent_60%)]' : '',
           ]"
           :data-health="connectionHealth(item)"
         >
-          <div class="flex min-w-0 items-center gap-3.5 tablet:items-start">
+          <div class="flex min-w-0 items-center gap-3.5 @max-[820px]:items-start">
             <McpMark
               :name="item.name"
               :identity="item.id"
@@ -252,13 +252,13 @@ function openFixSettings(item: McpView) {
                   </button>.
                 </p>
               </template>
-              <p v-else class="mt-1.5 hidden flex-wrap items-center gap-x-2.5 gap-y-1 text-2xs text-muted tablet:flex">
+              <p v-else class="mt-1.5 hidden flex-wrap items-center gap-x-2.5 gap-y-1 text-2xs text-muted @max-[820px]:flex">
                 <span class="inline-flex items-center gap-1.5 font-semibold" :class="healthTones[connectionHealth(item)]"><span class="size-1.5 rounded-full bg-current" />{{ healthLabels[connectionHealth(item)] }}</span>
                 <span v-if="item.enabled">{{ enabledToolCount(item) }}/{{ item.tools.length }} tools</span>
                 <span v-if="agentsOf(item).length">{{ agentsOf(item).length }} {{ agentsOf(item).length === 1 ? 'agent' : 'agents' }}</span>
-                <span v-if="item.checkedAt" class="text-subtle">{{ checkedLabel(item.checkedAt) }}</span>
+                <span v-if="item.checkedAt">{{ checkedLabel(item.checkedAt) }}</span>
               </p>
-              <div v-if="section.key === 'attention'" class="relative z-1 mt-2.5 hidden gap-2 tablet:flex">
+              <div v-if="section.key === 'attention'" class="relative z-1 mt-2.5 hidden gap-2 @max-[820px]:flex">
                 <UiButton
                   v-if="connectionFix(item) === 'sign-in'"
                   size="small"
@@ -288,7 +288,7 @@ function openFixSettings(item: McpView) {
             </div>
           </div>
 
-          <div v-if="section.key === 'attention'" class="relative z-1 flex gap-2 tablet:hidden">
+          <div v-if="section.key === 'attention'" class="relative z-1 flex gap-2 @max-[820px]:hidden">
             <UiButton size="small" :disabled="!!busy[item.id]" @click="run(item, 'test')">
               <Icon
                 v-if="busy[item.id] === 'test'"
@@ -316,7 +316,7 @@ function openFixSettings(item: McpView) {
             </UiButton>
           </div>
           <template v-else>
-            <div class="text-xs text-muted tablet:hidden">
+            <div class="text-xs text-muted @max-[820px]:hidden">
               <template v-if="item.enabled">
                 <strong class="text-[13px] text-ink">{{ item.enabledTools === null ? `All ${item.tools.length}` : enabledToolCount(item) }}</strong>
                 {{ item.enabledTools === null ? '· new ones too' : `of ${item.tools.length}` }}
@@ -326,7 +326,7 @@ function openFixSettings(item: McpView) {
                 {{ item.tools.length }} tools
               </template>
             </div>
-            <div class="flex min-w-0 items-center text-xs text-muted tablet:hidden">
+            <div class="flex min-w-0 items-center text-xs text-muted @max-[820px]:hidden">
               <template v-if="agentsOf(item).length">
                 <span class="flex shrink-0">
                   <AgentAvatar
@@ -342,12 +342,12 @@ function openFixSettings(item: McpView) {
               </template>
               <span v-else>{{ item.enabled ? 'No agent yet' : 'Hidden from agents' }}</span>
             </div>
-            <div class="text-xs tablet:hidden">
+            <div class="text-xs @max-[820px]:hidden">
               <span class="flex items-center gap-1.5 font-semibold" :class="healthTones[connectionHealth(item)]"><span class="size-1.5 rounded-full bg-current" />{{ healthLabels[connectionHealth(item)] }}</span>
-              <span v-if="item.checkedAt" class="mt-0.5 block pl-3 text-2xs text-subtle">{{ checkedLabel(item.checkedAt) }}</span>
+              <span v-if="item.checkedAt" class="mt-0.5 block pl-3 text-2xs text-muted">{{ checkedLabel(item.checkedAt) }}</span>
             </div>
           </template>
-          <span class="text-subtle tablet:self-center"><Icon :name="ChevronRight" :size="17" /></span>
+          <span class="text-subtle @max-[820px]:self-center"><Icon :name="ChevronRight" :size="17" /></span>
         </article>
       </section>
     </div>

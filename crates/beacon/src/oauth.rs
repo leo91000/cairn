@@ -160,6 +160,8 @@ struct OAuthState {
     verifier: String,
     #[serde(default)]
     native: bool,
+    #[serde(default)]
+    return_id: Option<String>,
 }
 
 pub(super) fn browser_cookie(service: &Service, name: &str, token: &str, max_age: u16) -> String {
@@ -171,15 +173,25 @@ pub(super) fn browser_cookie(service: &Service, name: &str, token: &str, max_age
     format!("{name}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}")
 }
 
+const SHARED_BROWSER_COOKIE: &str = "cairn_oauth";
+
+fn attempt_cookie(state: &str) -> String {
+    format!("cairn_oauth_{state}")
+}
+
 pub(super) async fn start(
     State(service): State<Service>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(name): Path<String>,
     headers: HeaderMap,
-    input: Option<Json<NativeStart>>,
+    input: Option<Json<OAuthStart>>,
 ) -> Result<Response, ApiError> {
     let provider = service.oauth.provider(&name)?;
-    let native = input.is_some_and(|Json(input)| input.native);
+    let Json(input) = input.unwrap_or_default();
+    let native = input.native;
+    let return_id = input.return_id.filter(|id| {
+        !native && uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id)
+    });
     if native && name == "google" {
         return google_start(&service, peer, &headers).await;
     }
@@ -222,7 +234,7 @@ pub(super) async fn start(
     query("INSERT INTO sign_in_challenges (id, kind, browser_digest, account_id, session_digest, state) VALUES ($1, $2, $3, $4, $5, $6)")
         .bind(&state).bind(format!("oauth:{name}")).bind(digest(&browser)).bind(&account_id)
         .bind(digest(session_token(&headers)))
-        .bind(serde_json::to_string(&OAuthState { verifier, native }).map_err(|_| unavailable())?)
+        .bind(serde_json::to_string(&OAuthState { verifier, native, return_id }).map_err(|_| unavailable())?)
         .execute(&mut *transaction).await?;
 
     if native {
@@ -256,7 +268,7 @@ pub(super) async fn start(
     Ok((
         [(
             header::SET_COOKIE,
-            browser_cookie(&service, "cairn_oauth", &browser, 300),
+            browser_cookie(&service, &attempt_cookie(&state), &browser, 300),
         )],
         Json(json!({ "url": url.as_str() })),
     )
@@ -283,45 +295,101 @@ fn rejected() -> ApiError {
     )
 }
 
+fn browser_return(return_id: Option<&str>, error: Option<&str>) -> String {
+    let mut url = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(id) = return_id {
+        url.append_pair("cairn_oauth_return", id);
+    }
+    if let Some(error) = error {
+        url.append_pair("sign_in_error", error);
+    }
+
+    let query = url.finish();
+    if query.is_empty() {
+        "/".to_owned()
+    } else {
+        format!("/?{query}")
+    }
+}
+
 pub(super) async fn callback(
     State(service): State<Service>,
     Path(name): Path<String>,
     headers: HeaderMap,
     query: Result<Query<Callback>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    let result = match query {
-        Ok(Query(input)) => complete_callback(&service, &name, &headers, input).await,
-        Err(_) => Err(rejected()),
-    };
+    let mut cookie = SHARED_BROWSER_COOKIE.to_owned();
+    let mut return_id = None;
+    let result = async {
+        let Query(input) = query.map_err(|_| rejected())?;
+        if input.state.len() != 64 || !input.state.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(rejected());
+        }
+
+        cookie = attempt_cookie(&input.state);
+        let attempt_token = cookie_token(&headers, &cookie);
+        let uses_shared_cookie = attempt_token.is_empty();
+        let token = if uses_shared_cookie { cookie_token(&headers, SHARED_BROWSER_COOKIE) } else { attempt_token };
+        let row: Option<(Option<String>, String, String)> = query_as("DELETE FROM sign_in_challenges WHERE id = $1 AND kind = $2 AND browser_digest = $3 AND expires_at > now() RETURNING account_id, session_digest, state")
+            .bind(&input.state).bind(format!("oauth:{name}")).bind(digest(token))
+            .fetch_optional(&service.pool).await?;
+
+        let (link_account, session_digest, state) = row.ok_or_else(rejected)?;
+        if uses_shared_cookie {
+            cookie = SHARED_BROWSER_COOKIE.to_owned();
+        }
+
+
+        let state: OAuthState = serde_json::from_str(&state).map_err(|_| rejected())?;
+        return_id.clone_from(&state.return_id);
+        let challenge = BrowserChallenge { account: link_account, session_digest, state };
+        complete_callback(&service, &name, &headers, input, challenge).await
+    }.await;
+
+    let return_id = return_id.as_deref();
+    let error_redirect =
+        |error| Redirect::to(&browser_return(return_id, Some(error))).into_response();
     let mut response = result.unwrap_or_else(|error| match error {
-        ApiError::Http(StatusCode::CONFLICT, _) => {
-            Redirect::to("/?sign_in_error=oauth_link_required").into_response()
+        ApiError::Http(StatusCode::CONFLICT, _) => error_redirect("oauth_link_required"),
+        ApiError::Http(StatusCode::FORBIDDEN, _) => error_redirect("oauth_proof"),
+        ApiError::Http(StatusCode::SERVICE_UNAVAILABLE, _) => {
+            let retry =
+                crate::html::escape_html(&browser_return(return_id, Some("oauth_unavailable")));
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::CONTENT_SECURITY_POLICY, SIGNAL_HTML_CSP)],
+                Html(signal_oauth_html(
+                    "en",
+                    "Sign-in provider unavailable",
+                    &format!(
+                        "<div class='badge warn' aria-hidden='true'>!</div>\
+                         <h1>Sign-in provider unavailable</h1>\
+                         <p class='lead'>Please try again or use another sign-in method.</p>\
+                         <a class='btn primary' href='{retry}'>Try again</a>"
+                    ),
+                )),
+            )
+                .into_response()
         }
-        ApiError::Http(StatusCode::FORBIDDEN, _) => {
-            Redirect::to("/?sign_in_error=oauth_proof").into_response()
-        }
-        ApiError::Http(StatusCode::SERVICE_UNAVAILABLE, _) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [(header::CONTENT_SECURITY_POLICY, SIGNAL_HTML_CSP)],
-            Html(signal_oauth_html(
-                "en",
-                "Sign-in provider unavailable",
-                "<div class='badge warn' aria-hidden='true'>!</div>\
-                 <h1>Sign-in provider unavailable</h1>\
-                 <p class='lead'>Please try again or use another sign-in method.</p>\
-                 <a class='btn primary' href='/?sign_in_error=oauth_unavailable'>Try again</a>",
-            )),
-        )
-            .into_response(),
-        _ => Redirect::to("/?sign_in_error=oauth").into_response(),
+        _ => error_redirect("oauth"),
     });
     response.headers_mut().append(
         header::SET_COOKIE,
-        browser_cookie(&service, "cairn_oauth", "", 0)
+        browser_cookie(&service, &cookie, "", 0)
             .parse()
-            .expect("static cookie"),
+            .expect("validated attempt cookie"),
     );
     response
+        .headers_mut()
+        .entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
+    response
+}
+
+struct BrowserChallenge {
+    account: Option<String>,
+    session_digest: String,
+    state: OAuthState,
 }
 
 async fn complete_callback(
@@ -329,14 +397,14 @@ async fn complete_callback(
     name: &str,
     headers: &HeaderMap,
     input: Callback,
+    challenge: BrowserChallenge,
 ) -> Result<Response, ApiError> {
     let provider = service.oauth.provider(name)?;
-    let row: Option<(Option<String>, String, String)> = query_as("DELETE FROM sign_in_challenges WHERE id = $1 AND kind = $2 AND browser_digest = $3 AND expires_at > now() RETURNING account_id, session_digest, state")
-        .bind(&input.state).bind(format!("oauth:{name}")).bind(digest(cookie_token(headers, "cairn_oauth")))
-        .fetch_optional(&service.pool).await?;
-
-    let (link_account, session_digest, state) = row.ok_or_else(rejected)?;
-    let state: OAuthState = serde_json::from_str(&state).map_err(|_| rejected())?;
+    let BrowserChallenge {
+        account: link_account,
+        session_digest,
+        state,
+    } = challenge;
     if link_account.is_some() {
         if state.native {
             let mut connection = service.pool.acquire().await?;
@@ -407,7 +475,8 @@ async fn complete_callback(
         complete_identity(service, name, headers, identity, link_account, None).await?;
 
     // Provider tokens are deliberately discarded: GitHub identification grants no agent access.
-    let mut response = Redirect::to("/").into_response();
+    let mut response =
+        Redirect::to(&browser_return(state.return_id.as_deref(), None)).into_response();
     for cookie in session_response.headers().get_all(header::SET_COOKIE) {
         response
             .headers_mut()
@@ -676,10 +745,12 @@ async fn complete_identity(
     Ok(session_response)
 }
 
-#[derive(Deserialize)]
-pub(super) struct NativeStart {
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct OAuthStart {
     #[serde(default)]
     native: bool,
+    return_id: Option<String>,
 }
 
 async fn lock_and_confirm_linking_session(
@@ -730,7 +801,7 @@ async fn google_start(
     Ok((
         [(
             header::SET_COOKIE,
-            browser_cookie(service, "cairn_oauth", &browser, 300),
+            browser_cookie(service, SHARED_BROWSER_COOKIE, &browser, 300),
         )],
         Json(json!({
             "challenge": challenge,
@@ -759,7 +830,7 @@ pub(super) async fn google_credential(
     }
     let provider = service.oauth.provider("google")?;
     let row: Option<(Option<String>, String, String)> = query_as("DELETE FROM sign_in_challenges WHERE id = $1 AND kind = 'google-native' AND browser_digest = $2 AND expires_at > now() RETURNING account_id, session_digest, state")
-        .bind(&input.challenge).bind(digest(cookie_token(&headers, "cairn_oauth"))).fetch_optional(&service.pool).await?;
+        .bind(&input.challenge).bind(digest(cookie_token(&headers, SHARED_BROWSER_COOKIE))).fetch_optional(&service.pool).await?;
     let (link_account, session, nonce) = row.ok_or_else(rejected)?;
     if let Some(account) = link_account.as_ref() {
         let confirmed = account::confirmed_session(&service, &headers).await?;
@@ -870,7 +941,7 @@ pub(super) async fn native_browser(
     let mut response = Redirect::to(&authorization).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        browser_cookie(&service, "cairn_oauth", &browser, 300)
+        browser_cookie(&service, SHARED_BROWSER_COOKIE, &browser, 300)
             .parse()
             .map_err(|_| unavailable())?,
     );

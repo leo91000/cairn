@@ -329,86 +329,88 @@ async function remove() {
   <UiAlert v-if="error && !open">
     {{ error }}
   </UiAlert>
-  <div v-if="items.length" class="resource-grid grid" :class="isAgent ? 'grid-cols-2 gap-4 tablet:grid-cols-1' : 'grid-cols-1 border-t border-line'">
-    <article
-      v-for="item in items"
-      :key="item.id"
-      class="resource-card grid min-w-0 gap-x-3"
-      :class="isAgent ? 'grid-cols-[36px_minmax(0,1fr)] grid-rows-[1fr_auto] gap-y-4 rounded-xl border border-line/70 bg-surface/50 p-5 phone:p-4' : 'grid-cols-[36px_minmax(0,1fr)_auto] items-center border-b border-line py-4 phone:items-start phone:gap-y-2'"
-    >
-      <AgentAvatar v-if="isAgent" :name="item.name" :identity="item.id" />
-      <span v-else class="grid size-9 place-items-center rounded-lg text-accent bg-soft"><Icon :name="FolderGit2" :size="20" /></span>
-      <div class="min-w-0" :class="!isAgent ? 'flex items-center gap-5 phone:block' : ''">
-        <div class="min-w-0 flex-1">
-          <h2 class="text-sm font-semibold">
+  <div v-if="items.length" class="@container">
+    <div class="resource-grid grid" :class="isAgent ? 'grid-cols-2 gap-4 @max-[680px]:grid-cols-1' : 'grid-cols-1 border-t border-line'">
+      <article
+        v-for="item in items"
+        :key="item.id"
+        class="resource-card grid min-w-0 gap-x-3"
+        :class="isAgent ? 'grid-cols-[36px_minmax(0,1fr)] grid-rows-[1fr_auto] gap-y-4 rounded-xl border border-line/70 bg-surface/50 p-5 phone:p-4' : 'grid-cols-[36px_minmax(0,1fr)_auto] items-center border-b border-line py-4 @max-[540px]:grid-cols-[36px_minmax(0,1fr)] @max-[540px]:items-start @max-[540px]:gap-y-2'"
+      >
+        <AgentAvatar v-if="isAgent" :name="item.name" :identity="item.id" />
+        <span v-else class="grid size-9 place-items-center rounded-lg text-accent bg-soft"><Icon :name="FolderGit2" :size="20" /></span>
+        <div class="min-w-0" :class="!isAgent ? 'flex items-center gap-5 @max-[540px]:block' : ''">
+          <div class="min-w-0 flex-1">
+            <h2 class="text-sm font-semibold">
+              <RouterLink
+                v-if="state.installationRole === 'owner' && isAgent"
+                :to="`/agents/${item.id}`"
+                class="block max-w-full truncate text-left hover:text-accent focus-visible:rounded"
+                :title="item.name"
+              >
+                {{ item.name }}
+              </RouterLink>
+              <button
+                v-else-if="state.installationRole === 'owner'"
+                class="max-w-full truncate text-left hover:text-accent focus-visible:rounded"
+                :title="item.name"
+                @click="edit(item as Project)"
+              >
+                {{ item.name }}
+              </button>
+              <span v-else>{{ item.name }}</span>
+            </h2>
+            <p v-if="isAgent && item.description" class="mt-1 line-clamp-2 text-xs text-muted" :title="item.description">
+              {{ item.description }}
+            </p>
+            <p v-if="'path' in item" class="mt-0.5 truncate text-xs text-muted" :title="repositoryLabel(item.origin)">
+              {{ repositoryLabel(item.origin) }}
+            </p>
+          </div>
+          <div v-if="'reasoning' in item" class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted">
+            <span class="max-w-full truncate" :title="item.model || 'Provider default'">{{ `${codingAgents[item.provider || 'codex'].label} · ${item.model || 'Provider default'}` }}</span>
+            <span class="inline-flex min-w-0 items-center gap-1.5"><Icon :name="ShieldCheck" :size="13" class="shrink-0" /><span class="min-w-0">{{ agentAccessText(item as Agent) }}</span></span>
+          </div>
+          <div v-else-if="'path' in item" class="flex shrink-0 items-center gap-5 pr-6 text-xs text-muted @max-[540px]:mt-2 @max-[540px]:gap-4 @max-[540px]:pr-0">
+            <span class="inline-flex max-w-36 items-center gap-1.5" :title="item.baseBranch"><Icon :name="GitBranch" :size="13" /><span class="truncate">{{ item.baseBranch }}</span></span>
+          </div>
+        </div>
+        <div class="flex items-center justify-between gap-4" :class="isAgent ? 'col-span-2 border-t border-line/60 pt-3' : 'col-start-3 row-start-1 @max-[540px]:col-start-2 @max-[540px]:row-start-2'">
+          <NewConversationLink v-if="!isAgent || canUseAgent(state.usableAgents, item.id)" :query="{ [isAgent ? 'agent' : 'project']: item.id }" class="inline-flex min-h-8 items-center gap-2 rounded-lg text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent @max-[540px]:min-h-11">
+            <Icon :name="MessageCircle" :size="15" />Start chat
+          </NewConversationLink>
+          <div v-if="state.installationRole === 'owner'" class="flex items-center gap-1">
             <RouterLink
-              v-if="state.installationRole === 'owner' && isAgent"
+              v-if="isAgent"
               :to="`/agents/${item.id}`"
-              class="block max-w-full truncate text-left hover:text-accent focus-visible:rounded"
-              :title="item.name"
+              :class="iconButton"
+              :aria-label="`Edit ${item.name}`"
+              :title="`Edit ${item.name}`"
             >
-              {{ item.name }}
+              <Icon :name="Pencil" :size="15" />
             </RouterLink>
             <button
-              v-else-if="state.installationRole === 'owner'"
-              class="max-w-full truncate text-left hover:text-accent focus-visible:rounded"
-              :title="item.name"
+              v-else
+              :class="iconButton"
+              :aria-label="`Edit ${item.name}`"
+              :title="`Edit ${item.name}`"
               @click="edit(item as Project)"
             >
-              {{ item.name }}
+              <Icon :name="Pencil" :size="15" />
             </button>
-            <span v-else>{{ item.name }}</span>
-          </h2>
-          <p v-if="isAgent && item.description" class="mt-1 line-clamp-2 text-xs text-muted" :title="item.description">
-            {{ item.description }}
-          </p>
-          <p v-if="'path' in item" class="mt-0.5 truncate text-xs text-muted" :title="repositoryLabel(item.origin)">
-            {{ repositoryLabel(item.origin) }}
-          </p>
+            <button
+              v-if="item.id !== MAIN_AGENT_ID"
+              :class="iconButton"
+              :aria-label="`Delete ${item.name}`"
+              :title="`Delete ${item.name}`"
+              @click="deleting = item"
+            >
+              <Icon :name="Trash2" :size="15" />
+            </button>
+          </div>
         </div>
-        <div v-if="'reasoning' in item" class="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted">
-          <span class="max-w-full truncate" :title="item.model || 'Provider default'">{{ `${codingAgents[item.provider || 'codex'].label} · ${item.model || 'Provider default'}` }}</span>
-          <span class="inline-flex min-w-0 items-center gap-1.5"><Icon :name="ShieldCheck" :size="13" class="shrink-0" /><span class="min-w-0">{{ agentAccessText(item as Agent) }}</span></span>
-        </div>
-        <div v-else-if="'path' in item" class="flex shrink-0 items-center gap-5 pr-6 text-xs text-muted phone:mt-2 phone:gap-4 phone:pr-0">
-          <span class="inline-flex max-w-36 items-center gap-1.5" :title="item.baseBranch"><Icon :name="GitBranch" :size="13" /><span class="truncate">{{ item.baseBranch }}</span></span>
-        </div>
-      </div>
-      <div class="flex items-center justify-between gap-4" :class="isAgent ? 'col-span-2 border-t border-line/60 pt-3' : 'col-start-3 row-start-1 phone:col-start-2 phone:row-start-2'">
-        <NewConversationLink v-if="!isAgent || canUseAgent(state.usableAgents, item.id)" :query="{ [isAgent ? 'agent' : 'project']: item.id }" class="inline-flex min-h-8 items-center gap-2 rounded-lg text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent phone:min-h-11">
-          <Icon :name="MessageCircle" :size="15" />Start chat
-        </NewConversationLink>
-        <div v-if="state.installationRole === 'owner'" class="flex items-center gap-1">
-          <RouterLink
-            v-if="isAgent"
-            :to="`/agents/${item.id}`"
-            :class="iconButton"
-            :aria-label="`Edit ${item.name}`"
-            :title="`Edit ${item.name}`"
-          >
-            <Icon :name="Pencil" :size="15" />
-          </RouterLink>
-          <button
-            v-else
-            :class="iconButton"
-            :aria-label="`Edit ${item.name}`"
-            :title="`Edit ${item.name}`"
-            @click="edit(item as Project)"
-          >
-            <Icon :name="Pencil" :size="15" />
-          </button>
-          <button
-            v-if="item.id !== MAIN_AGENT_ID"
-            :class="iconButton"
-            :aria-label="`Delete ${item.name}`"
-            :title="`Delete ${item.name}`"
-            @click="deleting = item"
-          >
-            <Icon :name="Trash2" :size="15" />
-          </button>
-        </div>
-      </div>
-    </article>
+      </article>
+    </div>
   </div>
   <Empty
     v-else

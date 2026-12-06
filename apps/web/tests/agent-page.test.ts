@@ -1,12 +1,21 @@
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
-import { expect, it, vi } from 'vitest'
+import {
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest'
 import * as vue from 'vue'
 import { compileScript, parse } from 'vue/compiler-sfc'
 import * as agentAccess from '../src/agent-access'
+import * as agentPageMeta from '../src/agent-page-meta'
 import * as agentUse from '../src/agent-use'
+import * as discardNavigation from '../src/discard-navigation'
+import * as navigationFocus from '../src/navigation-focus'
 import * as pluginGrants from '../src/plugin-grants'
+import * as stickySaveBar from '../src/sticky-save-bar'
 
 // Execute the actual page setup and save path without mounting its unrelated presentation.
 // API calls are observed at the generated-client boundary; draft/computed logic stays real.
@@ -41,8 +50,12 @@ function pageSetup() {
     },
     'vue-router': { useRoute: () => ({ params: { id: original.id }, query: {} }), useRouter: () => ({}), onBeforeRouteLeave() {} },
     '../agent-access': agentAccess,
+    '../agent-page-meta': agentPageMeta,
     '../plugin-grants': pluginGrants,
     '../agent-use': agentUse,
+    '../discard-navigation': discardNavigation,
+    '../navigation-focus': navigationFocus,
+    '../sticky-save-bar': stickySaveBar,
     // The owner's member list is not part of these save paths.
     '../agent-people': {
       useAgentPeople: () => ({
@@ -95,7 +108,9 @@ function pageSetup() {
       return {}
     },
   })
-  const page = exports.default.setup({}, { expose() {} })
+  const scope = vue.effectScope()
+  onTestFinished(() => scope.stop())
+  const page = scope.run(() => exports.default.setup({}, { expose() {} }))
   page.agent.value = original
   page.saved.value = agentAccess.draftOf(original as any)
   page.draft.value = agentAccess.draftOf(original as any)

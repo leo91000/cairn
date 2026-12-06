@@ -3,6 +3,7 @@ import type { ChatView } from '../../../packages/contracts/chats'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { ActivityEntry } from './activity'
 import type { UsableAgents } from './agent-use'
+import { providers } from '../../../packages/contracts/accounts'
 import { canDirectChat } from './agent-use'
 import { isQuotaWait } from './chat-quota'
 import { waitTarget } from './chat-wait'
@@ -22,7 +23,7 @@ export function identityColor(key: string) {
 
 export const initial = (name: string) => name.trim().match(/[\p{L}\p{N}]/u)?.[0]?.toUpperCase() ?? '?'
 
-export type FilKind = 'question' | 'failed' | 'review' | 'unread' | 'running' | 'queued' | 'waiting' | 'snoozed' | 'paused' | 'suspended' | 'recent'
+export type FilKind = 'question' | 'reconnect' | 'failed' | 'review' | 'unread' | 'running' | 'queued' | 'waiting' | 'snoozed' | 'paused' | 'suspended' | 'recent'
 
 export interface FilItem {
   key: string
@@ -88,6 +89,11 @@ export function tomorrowMorning(now = Date.now()) {
 /** Finished work waiting to be read, as opposed to what needs an answer or a decision. */
 export const isUnread = (item: FilItem) => item.unread ?? (item.kind === 'unread' || item.kind === 'review')
 
+export function filReadShortcutItem(items: FilItem[], focusedRowKey?: string, openChatId?: string | null) {
+  const key = focusedRowKey ?? (openChatId ? `chat:${openChatId}` : undefined)
+  return items.find(item => item.key === key && isUnread(item))
+}
+
 /**
  * What needs the user first (questions, failures, blocked conversations to review, then finished
  * work they have not read), then live work, waiting/snoozed conversations, then recent conversations.
@@ -152,6 +158,9 @@ export function filOf(
     }
     else if (chat.status === 'failed' || chat.status === 'interrupted' || (chat.paused && chat.error)) {
       forYou.push({ ...base, kind: 'failed', subtitle: chat.error || (chat.status === 'interrupted' ? 'Interrupted' : 'Failed') })
+    }
+    else if (['running', 'queued'].includes(chat.status) && chat.accountRequired) {
+      forYou.push({ ...base, kind: 'reconnect', subtitle: `${providers[chat.accountRequired].label} account needed` })
     }
     else if (blocked && (unread || !chat.wakeup || chat.paused)) {
       const item = {
@@ -235,8 +244,31 @@ export function filOf(
 /** Compact reception views: acknowledging a notification never changes its execution status. */
 export function filViews(fil: Fil) {
   const all = [...fil.forYou, ...fil.live, ...fil.waiting, ...fil.recent].sort((a, b) => b.at - a.at)
-  const ongoing = all.filter(item => ['question', 'running', 'queued', 'waiting', 'snoozed', 'suspended', 'review'].includes(item.kind))
+  const ongoing = all.filter(item => ['question', 'reconnect', 'running', 'queued', 'waiting', 'snoozed', 'suspended', 'review'].includes(item.kind))
   return { unread: all.filter(isUnread), ongoing, all }
+}
+
+export type FilSectionKey = 'needs' | 'unread' | 'running' | 'waiting' | 'recent'
+
+export interface FilSection {
+  key: FilSectionKey
+  label: string
+  items: FilItem[]
+}
+
+/**
+ * The Fil as one list in sections, most urgent first: what needs an answer or a decision,
+ * finished work not read yet, live work, waits, then everything else. Empty sections are left out.
+ */
+export function filSections(fil: Fil): FilSection[] {
+  const sections: FilSection[] = [
+    { key: 'needs', label: 'Needs you', items: fil.forYou.filter(item => item.kind !== 'unread') },
+    { key: 'unread', label: 'Unread', items: fil.forYou.filter(item => item.kind === 'unread') },
+    { key: 'running', label: 'Running', items: fil.live },
+    { key: 'waiting', label: 'Waiting', items: fil.waiting },
+    { key: 'recent', label: 'Recent', items: fil.recent },
+  ]
+  return sections.filter(section => section.items.length)
 }
 
 /**

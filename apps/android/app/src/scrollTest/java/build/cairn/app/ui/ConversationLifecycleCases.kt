@@ -236,12 +236,7 @@ abstract class ConversationLifecycleCases {
                     }
                 }
             }
-            if (fromFil) {
-                compose.waitUntil(20000) {
-                    compose.onAllNodesWithText("Tout").fetchSemanticsNodes().isNotEmpty()
-                }
-                compose.onNodeWithText("Tout").performClick()
-            }
+            if (fromFil && !working) compose.openRecentFilSection()
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText(chat.title).fetchSemanticsNodes().isNotEmpty()
             }

@@ -17,7 +17,7 @@ const tones = {
   accent: 'bg-soft text-accent',
   warning: 'bg-warning-surface text-warning',
   muted: 'bg-hover text-muted',
-  attention: 'bg-coral-soft text-coral',
+  attention: 'bg-coral-soft text-danger',
 }
 </script>
 

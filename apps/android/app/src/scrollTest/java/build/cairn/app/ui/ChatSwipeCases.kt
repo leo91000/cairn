@@ -388,10 +388,7 @@ abstract class ChatSwipeCases {
     }
 
     private fun open(name: String) {
-        compose.waitUntil(10000) {
-            compose.onAllNodesWithText("Tout").fetchSemanticsNodes().isNotEmpty()
-        }
-        compose.onNodeWithText("Tout").performClick()
+        compose.openRecentFilSection()
         compose.waitUntil(10000) {
             compose.onAllNodesWithText(name).fetchSemanticsNodes().isNotEmpty()
         }

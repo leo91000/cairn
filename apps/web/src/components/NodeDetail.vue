@@ -108,8 +108,8 @@ const banner = computed(() => ({
   reserved: 'bg-power-surface text-power',
   paused: 'bg-hover text-muted',
   revoked: 'bg-hover text-muted',
-  attention: 'bg-coral-soft text-coral',
-  offline: 'bg-coral-soft text-coral',
+  attention: 'bg-coral-soft text-danger',
+  offline: 'bg-coral-soft text-danger',
 })[health.value.state])
 const exclusive = computed(() => (props.node.exclusiveAgents ?? []).map(id => state.agents.find(agent => agent.id === id)?.name ?? 'Removed agent'))
 // The larger of the two free-space reserves applies.
@@ -181,7 +181,7 @@ const reserve = computed(() => {
                 Open host privileges
               </button>
             </p>
-            <ul v-if="diagnostics.length" class="grid list-disc gap-1 pl-5 text-xs text-coral" :aria-label="`Why ${node.name} cannot take new work`">
+            <ul v-if="diagnostics.length" class="grid list-disc gap-1 pl-5 text-xs text-danger" :aria-label="`Why ${node.name} cannot take new work`">
               <li v-for="reason in diagnostics" :key="reason">
                 {{ reason }}
               </li>
@@ -189,7 +189,7 @@ const reserve = computed(() => {
             <p v-if="node.maintenance" class="text-xs" role="status">
               {{ node.maintenance === 'draining' ? 'Pausing and saving conversations for an update' : 'Ready to restart for the update' }}
             </p>
-            <p v-if="node.maintenance && node.maintenanceError" role="alert" class="text-xs text-coral">
+            <p v-if="node.maintenance && node.maintenanceError" role="alert" class="text-xs text-danger">
               {{ node.maintenanceError }}
             </p>
             <p v-if="node.staleDisks?.count" class="text-xs">

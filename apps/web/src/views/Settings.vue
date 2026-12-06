@@ -4,7 +4,8 @@ import type { InstallationSettings } from '../../../../packages/contracts/genera
 import { twMerge } from 'tailwind-merge'
 import {
   computed,
-  onBeforeUnmount,
+  inject,
+  nextTick,
   onMounted,
   ref,
   watch,
@@ -20,12 +21,20 @@ import {
   redirect,
   state,
 } from '../api'
-import { accountSettingsUrl, beaconOrigin, installationHost } from '../beacon-location'
+import {
+  accountKeyboardFocusParam,
+  accountSettingsUrl,
+  beaconOrigin,
+  centralAccount,
+  installationHost,
+  installationSubdomains,
+} from '../beacon-location'
 import AccountConfirmation from '../components/AccountConfirmation.vue'
 import ChatPlanSettings from '../components/ChatPlanSettings.vue'
 import ConversationRetentionSettings from '../components/ConversationRetentionSettings.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import SettingsNav from '../components/SettingsNav.vue'
 import TaskStorageSettings from '../components/TaskStorageSettings.vue'
 import ThemeControl from '../components/ThemeControl.vue'
 import UiAlert from '../components/UiAlert.vue'
@@ -36,22 +45,61 @@ import {
   KeyRound,
   Plus,
 } from '../icons'
+import { installationKey } from '../installation-context'
+import { focusAndReveal, focusIsUnclaimed } from '../navigation-focus'
+import { pendingPhoneSectionFocus, phoneLayoutKey, phoneSettingsFocusParam } from '../settings-paths'
 import { iconButton } from '../ui'
 
 const route = useRoute()
 const router = useRouter()
+const installation = inject(installationKey, null)
+const navigationDisabled = computed(() => Boolean(installation?.current.value?.disabled))
 const section = computed(() => String(route.params.section || ''))
-const sections = [
-  { id: 'account', label: 'Account' },
-  { id: 'installation', label: 'Installation' },
-  { id: 'sensitive', label: 'Sensitive zone' },
-]
+// Bare /settings shows Account on wide screens, and only the list of sections on phones.
+const phone = inject(phoneLayoutKey)!
+const sectionList = ref<HTMLElement>()
+onMounted(async () => {
+  if (section.value)
+    return
+  const targetSection = pendingPhoneSectionFocus.get(router)
+  pendingPhoneSectionFocus.delete(router)
+  if (!phone.value || !targetSection)
+    return
 
-// Bare /settings shows Account beside the sections on wide screens, and only the list on phones.
-const phoneQuery = window.matchMedia('(width <= 640px)')
-const phone = ref(phoneQuery.matches)
-const onPhone = () => phone.value = phoneQuery.matches
-const currentSection = computed(() => section.value || (phone.value ? '' : 'account'))
+  await nextTick()
+  const link = sectionList.value?.querySelector<HTMLAnchorElement>(`nav[aria-label="Settings sections"] a[href$="/settings/${targetSection}"]`)
+  link?.focus({ preventScroll: true })
+  link?.scrollIntoView({ block: 'nearest' })
+})
+// Once a panel has mounted (e.g., an active email sign-in challenge), keep it mounted across width resizes.
+const panelInitialized = ref(Boolean(section.value || !phone.value))
+const sectionPanel = ref<HTMLElement>()
+const accountHeading = ref<HTMLElement>()
+watch([section, phone], ([currentSection, isPhone]) => {
+  if (currentSection || !isPhone)
+    panelInitialized.value = true
+})
+watch([section, navigationDisabled, () => route.query[accountKeyboardFocusParam]], async ([currentSection, disabled, marker]) => {
+  const accountArrival = centralAccount && currentSection === 'account' && marker === '1'
+  if (!currentSection || (!accountArrival && !phone.value) || disabled)
+    return
+
+  await nextTick()
+  if (section.value !== currentSection || navigationDisabled.value)
+    return
+
+  if (accountArrival && route.query[accountKeyboardFocusParam] === '1') {
+    if (focusIsUnclaimed(document) || document.activeElement?.matches('[data-account-menu-trigger]'))
+      focusAndReveal(accountHeading.value)
+
+    const query = { ...route.query }
+    delete query[accountKeyboardFocusParam]
+    await router.replace({ path: route.path, query, hash: route.hash })
+  }
+  else if (phone.value && focusIsUnclaimed(document)) {
+    sectionPanel.value?.querySelector<HTMLButtonElement>('[data-settings-back]')?.focus({ preventScroll: true })
+  }
+}, { immediate: true })
 
 // An installation awaiting an update cannot answer: its settings wait until it can.
 const installationSettingsAvailable = computed(() => section.value === 'installation' && state.installationRole === 'owner' && !state.installationUpdateRequired)
@@ -86,11 +134,15 @@ watch(installationSettingsAvailable, (available) => {
     void load()
 }, { immediate: true })
 
-onMounted(() => phoneQuery.addEventListener('change', onPhone))
-onBeforeUnmount(() => phoneQuery.removeEventListener('change', onPhone))
-
 // Return to the section list this screen was opened from; a deep link has no such entry.
 function backToSettings() {
+  if (installationSubdomains && centralAccount && phone.value && section.value === 'account') {
+    // The router carries this one-shot focus target into the installation's new document.
+    void router.push({ path: '/settings', query: { [phoneSettingsFocusParam]: 'account' } })
+    return
+  }
+
+  pendingPhoneSectionFocus.set(router, section.value)
   if (router.options.history.state.back === '/settings')
     router.back()
   else
@@ -137,39 +189,54 @@ async function copy(value: string) {
 <template>
   <div class="page-heading flex items-center justify-between gap-5 mb-[27px] phone:gap-2.5 phone:flex-wrap phone:mb-[21px]">
     <div>
-      <h1>Settings</h1>
+      <h1 tabindex="-1" class="focus:outline-none">
+        Settings
+      </h1>
     </div>
   </div>
   <UiAlert v-if="error">
     {{ error }}
   </UiAlert>
-  <div class="grid min-w-0 grid-cols-[200px_minmax(0,1fr)] gap-10 phone:grid-cols-1 phone:gap-0">
-    <nav aria-label="Settings sections" class="self-start grid gap-1.5 phone:gap-3" :class="section ? 'phone:hidden' : ''">
-      <RouterLink
-        v-for="item in sections"
-        :key="item.id"
-        :to="`/settings/${item.id}`"
-        class="min-h-11 rounded-lg border border-transparent px-4 py-3 text-sm font-semibold phone:border-line phone:bg-raised"
-        :class="currentSection === item.id ? 'bg-soft text-accent' : item.id === 'sensitive' ? 'text-danger hover:bg-danger-surface' : 'text-muted hover:bg-hover hover:text-ink'"
-        :aria-current="currentSection === item.id ? 'page' : undefined"
-      >
-        {{ item.label }}
-      </RouterLink>
-    </nav>
-    <div class="min-w-0" :class="!section ? 'phone:hidden' : ''">
+  <!-- Wide screens list the sections in the settings sidebar; on phones bare /settings is that list. -->
+  <div ref="sectionList" class="grid min-w-0 grid-cols-1">
+    <SettingsNav v-if="!section && phone" variant="page" class="grid" />
+    <section
+      v-if="!section && phone"
+      class="panel border-b border-line overflow-hidden settings-section mt-6 mb-5.5 appearance-section px-0 py-5"
+    >
+      <div class="section-intro flex gap-[13px] items-start mb-6">
+        <div><h2>Appearance</h2></div>
+      </div>
+      <ThemeControl />
+      <p class="appearance-hint text-2xs text-muted mt-4">
+        Saved in this browser. System follows your device’s appearance automatically.
+      </p>
+    </section>
+    <div
+      v-if="panelInitialized"
+      v-show="section || !phone"
+      ref="sectionPanel"
+      class="min-w-0"
+      :data-installation-panel="section === 'installation' ? '' : undefined"
+      :data-sensitive-panel="section === 'sensitive' ? '' : undefined"
+      :data-responsive-nav-fallback="section ? undefined : '/settings/account'"
+    >
       <UiButton
         v-if="section"
         size="small"
         class="mb-5 hidden phone:inline-flex"
+        :disabled="navigationDisabled"
+        data-settings-back
+        :data-responsive-nav="`/settings/${section}`"
         @click="backToSettings"
       >
         Back to settings
       </UiButton>
       <template v-if="section === 'account' || !section">
-        <h2 class="text-xl font-heading">
+        <h2 ref="accountHeading" tabindex="-1" class="text-xl font-heading">
           Account
         </h2>
-        <UiButton v-if="installationHost" @click="redirect(accountSettingsUrl(installationHost))">
+        <UiButton v-if="installationHost" @click="redirect(accountSettingsUrl(installationHost, false, state.accountId, state.installationId, $event.detail === 0))">
           Open account settings
         </UiButton>
         <slot v-else name="account" />
@@ -197,14 +264,14 @@ async function copy(value: string) {
         </slot>
         <slot name="installation" />
         <template v-if="settings && installationSettingsAvailable">
-          <section class="border-b border-line py-7">
+          <section class="@container border-b border-line py-7">
             <h2 class="text-lg font-heading">
               Coding agent defaults
             </h2>
             <p class="mt-2 text-sm text-muted">
               Native settings shared by this installation. Agents can personalize their own configuration.
             </p>
-            <div class="mt-5 grid grid-cols-2 gap-3 phone:grid-cols-1">
+            <div class="mt-5 grid grid-cols-1 gap-3 @min-[420px]:grid-cols-2">
               <RouterLink
                 v-for="engine in [{ id: 'codex', name: 'Codex', file: 'config.toml' }, { id: 'claude', name: 'Claude Code', file: 'settings.json' }, { id: 'opencode', name: 'OpenCode', file: 'opencode.jsonc' }, { id: 'antigravity', name: 'Antigravity', file: 'settings.json' }]"
                 :key="engine.id"

@@ -465,15 +465,15 @@ function revoke() {
 </script>
 
 <template>
-  <div class="mx-auto max-w-240 px-8 py-8 phone:px-4">
-    <header class="page-heading mb-6 flex items-end justify-between gap-5 phone:mb-5 phone:items-center">
-      <div>
+  <div class="@container mx-auto max-w-240 px-8 py-8 phone:px-4">
+    <header class="page-heading mb-6 flex flex-wrap items-end justify-between gap-4 phone:mb-5 phone:items-center">
+      <div class="min-w-0">
         <h1>Nodes</h1>
         <p class="mt-2 text-[13px] text-muted phone:hidden">
           Machines that run your agents’ conversations.
         </p>
       </div>
-      <div class="flex shrink-0 gap-2 phone:flex-none!">
+      <div class="flex flex-wrap items-center gap-2 phone:flex-none!">
         <UiButton aria-label="Runtime settings" title="Runtime settings" @click="configureRecovery">
           <Icon :name="Settings2" :size="15" /><span class="phone:hidden">Runtime settings</span>
         </UiButton>
@@ -504,7 +504,7 @@ function revoke() {
           <dt class="text-xs text-muted">
             {{ summary.attention === 1 ? 'needs attention' : 'need attention' }}
           </dt>
-          <dd class="font-heading text-xl font-bold tabular-nums" :class="{ 'text-coral': summary.attention }">
+          <dd class="font-heading text-xl font-bold tabular-nums" :class="{ 'text-danger': summary.attention }">
             {{ summary.attention }}
           </dd>
         </div>
@@ -603,9 +603,9 @@ function revoke() {
     >
       Machines
     </h2>
-    <section class="overflow-hidden rounded-2xl border border-line bg-surface shadow-arcade" aria-labelledby="machines-heading">
-      <div class="grid grid-cols-[minmax(0,1fr)_7rem_5.5rem_8.5rem_5rem_1rem] gap-4 bg-inset px-4.5 py-2 text-[10.5px] tracking-[.06em] text-muted uppercase max-[1024px]:grid-cols-[minmax(0,1fr)_7rem_5.5rem_1rem] phone:hidden" aria-hidden="true">
-        <span>Machine</span><span>Runtime</span><span>Slots</span><span class="max-[1024px]:hidden">Usage</span><span class="max-[1024px]:hidden">Agents</span><span />
+    <section class="@container/machines overflow-hidden rounded-2xl border border-line bg-surface shadow-arcade" aria-labelledby="machines-heading">
+      <div class="node-grid node-grid-heading bg-inset py-2 text-[10.5px] tracking-[.06em] text-muted uppercase" aria-hidden="true">
+        <span>Machine</span><span>Runtime</span><span>Slots</span><span class="node-usage">Usage</span><span class="node-agents">Agents</span><span />
       </div>
       <ul aria-label="Machines" class="[&>li:first-child>button]:border-t-0">
         <li v-for="node in visible" :key="node.id">

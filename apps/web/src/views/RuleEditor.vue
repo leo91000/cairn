@@ -15,7 +15,7 @@ import {
   ref,
   watch,
 } from 'vue'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { createHookRule } from '../../../../packages/contracts/generated/createHookRule'
 import { getHookRule } from '../../../../packages/contracts/generated/getHookRule'
 import { getHookRuleCatalog } from '../../../../packages/contracts/generated/getHookRuleCatalog'
@@ -31,6 +31,7 @@ import RuleFlow from '../components/RuleFlow.vue'
 import RuleStepEditor from '../components/RuleStepEditor.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
+import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
 import {
   catalogHook,
   describeTrigger,
@@ -87,7 +88,7 @@ const validated = ref(false)
 const validationError = ref('')
 let disposed = false
 let leavingAfterSave = false
-const pendingLeave = ref<string | null>(null)
+const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()
 const conflict = ref<HookRule | null>(null)
 const comparingConflict = ref(false)
 const removingId = ref<string | null>(null)
@@ -615,20 +616,11 @@ onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload)
   void load()
 })
-onBeforeRouteLeave((to) => {
+guardEditorNavigation(() => {
   if (leavingAfterSave || !definition.value || JSON.stringify(definition.value) === loadedDefinition.value)
     return true
-  pendingLeave.value = to.fullPath
-  return false
-})
-
-function confirmLeave() {
-  const target = pendingLeave.value
-  pendingLeave.value = null
-  leavingAfterSave = true
-  if (target)
-    void router.push(target)
-}
+  return confirmLeave()
+}, 'id')
 
 function beforeUnload(event: BeforeUnloadEvent) {
   if (!leavingAfterSave && definition.value && JSON.stringify(definition.value) !== loadedDefinition.value)
@@ -656,7 +648,12 @@ onBeforeUnmount(() => {
     <header class="flex flex-wrap items-center gap-3 border-b border-line pb-3" :inert="celebrating">
       <!-- On narrow screens, validation must not change the title's wrapping mid-press. -->
       <div class="flex min-w-0 flex-1 items-center gap-3 max-[480px]:basis-full">
-        <RouterLink :to="rule ? { path: '/rules', query: { rule: rule.id } } : '/rules'" class="grid size-10 shrink-0 place-items-center rounded-full border border-line text-ink hover:bg-hover" aria-label="Back to the rules">
+        <RouterLink
+          :to="rule ? { path: '/rules', query: { rule: rule.id } } : '/rules'"
+          class="grid size-10 shrink-0 place-items-center rounded-full border border-line text-ink hover:bg-hover"
+          aria-label="Back to the rules"
+          data-editor-arrival-focus
+        >
           <Icon :name="ArrowLeft" :size="18" />
         </RouterLink>
         <div class="min-w-0 flex-1">
@@ -856,15 +853,15 @@ onBeforeUnmount(() => {
         </UiButton>
       </footer>
     </Modal>
-    <Modal v-if="pendingLeave" title="Discard your unsaved changes?" @close="pendingLeave = null">
+    <Modal v-if="pendingLeave" title="Discard your unsaved changes?" @close="resolveLeave(false)">
       <div class="px-6 py-5 text-sm text-muted">
         Your rule has changes that have not been saved yet.
       </div>
       <footer class="flex justify-end gap-2 border-t border-line px-6 py-4">
-        <UiButton @click="pendingLeave = null">
+        <UiButton @click="resolveLeave(false)">
           Keep editing
         </UiButton>
-        <UiButton variant="danger" @click="confirmLeave">
+        <UiButton variant="danger" @click="resolveLeave(true)">
           Discard changes
         </UiButton>
       </footer>

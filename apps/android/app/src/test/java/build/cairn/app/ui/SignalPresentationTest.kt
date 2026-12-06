@@ -112,13 +112,73 @@ class SignalPresentationTest {
                 it.subtitle == "En attente de quota" && it.wakeAt == null && !it.working
             }
         )
-        assertEquals(listOf("chat:question", "chat:failed"), feed.forYou.map { it.key })
+        assertEquals(
+            listOf("chat:question", "chat:failed", "chat:reconnect"),
+            feed.forYou.map { it.key },
+        )
+        assertEquals(FeedKind.RECONNECT, feed.forYou.last().kind)
+        assertEquals("Compte Codex requis pour continuer", feed.forYou.last().subtitle)
         assertEquals(listOf("chat:paused"), feed.recent.map { it.key })
-        assertEquals(listOf("chat:reconnect", "chat:suspended"), feed.running.map { it.key })
+        assertEquals(listOf("chat:suspended"), feed.running.map { it.key })
         assertEquals(
             FeedKind.RUNNING_CHAT,
             buildFeed(listOf(quota.copy(accountWaitReason = null))).running.single().kind,
         )
+        // The live conversation list projects accountRequired on the chat without embedding run.
+        val listProjected =
+            buildFeed(
+                listOf(
+                    Chat(
+                        id = "claude-missing",
+                        status = "queued",
+                        accountRequired = "claude",
+                        accountWaitReason =
+                            "Connect a Claude Code account in Connections before running this agent.",
+                    ),
+                    Chat(
+                        id = "paused-missing",
+                        status = "queued",
+                        paused = true,
+                        accountRequired = "claude",
+                    ),
+                    Chat(
+                        id = "paused-running",
+                        status = "running",
+                        paused = true,
+                        accountRequired = "claude",
+                    ),
+                )
+            )
+        assertEquals(
+            setOf("chat:claude-missing", "chat:paused-missing", "chat:paused-running"),
+            listProjected.forYou.map { it.key }.toSet(),
+        )
+        assertTrue(listProjected.forYou.all { it.kind == FeedKind.RECONNECT })
+        assertEquals(
+            setOf("Compte Claude Code requis pour continuer"),
+            listProjected.forYou.map { it.subtitle }.toSet(),
+        )
+        assertTrue(listProjected.running.isEmpty())
+        assertTrue(listProjected.recent.isEmpty())
+        // An expired snooze on a reconnect-blocked chat returns to Besoin de vous while staying
+        // unread.
+        val expiredReconnect =
+            buildFeed(
+                listOf(
+                    Chat(
+                        id = "claude-reminder",
+                        status = "queued",
+                        accountRequired = "claude",
+                        snoozedUntil = 50,
+                        unread = true,
+                        readAt = 100,
+                    )
+                ),
+                now = 100,
+            )
+        assertEquals(listOf(FeedSectionKind.NEEDS_YOU), expiredReconnect.sections.map { it.kind })
+        assertEquals(FeedKind.RECONNECT, expiredReconnect.forYou.single().kind)
+        assertTrue(expiredReconnect.forYou.single().unread)
     }
 
     private val zone = ZoneId.of("Europe/Paris")
@@ -333,10 +393,22 @@ class SignalPresentationTest {
         val before = buildFeed(chats).keys()
         val after =
             buildFeed(chats.map { if (it.id == "a") it.copy(unread = false) else it }).keys()
-        assertEquals(listOf("chat:a", "chat:b", "chat:c"), after)
+        assertEquals(listOf("chat:b", "chat:a", "chat:c"), after)
         val held = pagerKeys(after, before, 0)
         assertEquals(listOf("chat:a", "chat:b", "chat:c"), held)
         assertEquals("chat:b", held[1])
+    }
+
+    @Test
+    fun `consecutive forward swipes keep the initial order as results are read`() {
+        val initial = listOf("chat:a", "chat:b", "chat:c")
+        val afterOpeningA = pagerKeys(listOf("chat:b", "chat:c", "chat:a"), initial, page = 0)
+        assertEquals(initial, afterOpeningA)
+        assertEquals("chat:b", afterOpeningA[1])
+
+        val afterOpeningB = pagerKeys(listOf("chat:c", "chat:b", "chat:a"), afterOpeningA, page = 1)
+        assertEquals(initial, afterOpeningB)
+        assertEquals("chat:c", afterOpeningB[2])
     }
 
     @Test
@@ -362,7 +434,10 @@ class SignalPresentationTest {
         )
         val read = buildFeed(chats, read = mapOf("chat:a" to 30L, "chat:b" to 40L))
         assertEquals(FilAttention(), filAttention(read))
-        assertEquals(listOf("b"), read.ongoing.map { it.chatId })
+        assertEquals(
+            listOf("b"),
+            read.sections.single { it.kind == FeedSectionKind.NEEDS_YOU }.items.map { it.chatId },
+        )
     }
 
     @Test

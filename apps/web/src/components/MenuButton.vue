@@ -6,6 +6,8 @@ import {
   ref,
   useId,
 } from 'vue'
+import { trackMenuAnchor } from '../menu-anchor'
+import { revealClippedFocus } from '../navigation-focus'
 
 // A trigger and a small action menu in the top layer, so it is never clipped by a scroller or a
 // rounded mosaic and still opens above modal dialogs. Arrow keys, Home/End, Escape and Tab follow
@@ -16,6 +18,7 @@ const props = withDefaults(defineProps<{
   title?: string
   disabled?: boolean
   triggerClass?: ClassValue
+  responsiveNav?: string
   placement?: 'below' | 'above'
   /** Which trigger edge the menu lines up with. */
   align?: 'start' | 'end'
@@ -24,6 +27,8 @@ const props = withDefaults(defineProps<{
   describedby?: string
   /** Keep a menu at screen scale when its trigger lives in a zoomed graph. */
   teleport?: boolean
+  /** Where to return focus when the trigger has scrolled out of view. */
+  clippedTriggerFocus?: () => HTMLElement | null | undefined
 }>(), { placement: 'below', align: 'end', width: 224 })
 const emit = defineEmits<{ open: [], close: [] }>()
 const trigger = ref<HTMLButtonElement>()
@@ -31,11 +36,10 @@ const menu = ref<HTMLElement>()
 const open = ref(false)
 const position = ref<Record<string, string>>({})
 const id = useId()
-let frame = 0
+let stopTracking: (() => void) | undefined
 let contents: MutationObserver | undefined
 
-function place() {
-  const rect = trigger.value!.getBoundingClientRect()
+function place(rect: DOMRect) {
   // The natural height, not the height a previous placement capped.
   const box = menu.value
   const height = box ? box.scrollHeight + box.offsetHeight - box.clientHeight : 0
@@ -62,7 +66,13 @@ function items() {
 }
 
 function dismiss() {
-  hide(false)
+  const restore = !!menu.value?.contains(document.activeElement) && !!trigger.value?.getClientRects().length
+  hide(restore)
+}
+
+function dismissForPalette(event: FocusEvent) {
+  if (event.target instanceof Element && event.target.closest('[data-command-palette]'))
+    hide(false)
 }
 
 async function show(focus: 'first' | 'last' = 'first') {
@@ -71,8 +81,13 @@ async function show(focus: 'first' | 'last' = 'first') {
   open.value = true
   emit('open')
   await nextTick()
+  const anchor = trigger.value
+  if (!open.value || !anchor)
+    return
+
   menu.value?.showPopover?.()
-  place()
+  const bounds = anchor.getBoundingClientRect()
+  place(bounds)
   // Focus once the height limit applies, so a scrolling menu shows the item it focuses.
   await nextTick()
   if (!open.value)
@@ -106,8 +121,9 @@ async function show(focus: 'first' | 'last' = 'first') {
   }
 
   document.addEventListener('pointerdown', outside, true)
+  document.addEventListener('focusin', dismissForPalette)
   window.addEventListener('resize', dismiss)
-  window.addEventListener('scroll', scrolled, true)
+  stopTracking = trackMenuAnchor(anchor, bounds, place, dismissClipped)
 }
 
 function hide(restore = true) {
@@ -117,10 +133,10 @@ function hide(restore = true) {
   contents?.disconnect()
   contents = undefined
   document.removeEventListener('pointerdown', outside, true)
+  document.removeEventListener('focusin', dismissForPalette)
   window.removeEventListener('resize', dismiss)
-  window.removeEventListener('scroll', scrolled, true)
-  cancelAnimationFrame(frame)
-  frame = 0
+  stopTracking?.()
+  stopTracking = undefined
   if (menu.value?.matches(':popover-open'))
     menu.value.hidePopover()
   if (restore)
@@ -128,19 +144,14 @@ function hide(restore = true) {
   emit('close')
 }
 
-// A streaming conversation scrolls on its own: the menu follows its trigger, and closes only once
-// the trigger is gone or out of sight.
-function scrolled(event: Event) {
-  if (menu.value?.contains(event.target as Node) || frame)
-    return
-  frame = requestAnimationFrame(() => {
-    frame = 0
-    const rect = trigger.value?.isConnected ? trigger.value.getBoundingClientRect() : undefined
-    if (!rect || rect.bottom < 0 || rect.top > innerHeight || !rect.width)
-      hide(false)
-    else if (open.value)
-      place()
-  })
+function dismissClipped() {
+  const hadFocus = menu.value?.contains(document.activeElement)
+  const fallback = hadFocus ? props.clippedTriggerFocus?.() : undefined
+  hide(Boolean(hadFocus && !fallback && trigger.value?.isConnected && trigger.value.getClientRects().length))
+  if (fallback?.getClientRects().length) {
+    fallback.focus({ preventScroll: true })
+    revealClippedFocus(fallback)
+  }
 }
 
 function outside(event: Event) {
@@ -164,6 +175,9 @@ function triggerKeydown(event: KeyboardEvent) {
 }
 
 function menuKeydown(event: KeyboardEvent) {
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k')
+    return
+
   // Keep arrows and Escape from reaching a surrounding viewer or dialog.
   event.stopPropagation()
   if (event.key === 'Escape') {
@@ -200,6 +214,7 @@ defineExpose({ show, hide, trigger })
 
 <template>
   <button
+    :id="`${id}-trigger`"
     ref="trigger"
     type="button"
     :class="triggerClass"
@@ -208,6 +223,7 @@ defineExpose({ show, hide, trigger })
     aria-haspopup="menu"
     :aria-expanded="open"
     :aria-controls="open ? id : undefined"
+    :data-responsive-nav="responsiveNav"
     :disabled="disabled"
     @click.stop="toggle"
     @keydown="triggerKeydown"
@@ -219,6 +235,7 @@ defineExpose({ show, hide, trigger })
     <div
       ref="menu"
       popover="manual"
+      :data-menu-trigger="`${id}-trigger`"
       tabindex="-1"
       :style="{ width: `${width}px`, ...position }"
       class="fixed inset-auto m-0 overflow-y-auto overscroll-contain rounded-xl border border-line bg-raised p-1.5 text-ink shadow-[0_9px_25px_#0003] outline-none"
@@ -230,6 +247,7 @@ defineExpose({ show, hide, trigger })
         <div
           :id="id"
           role="menu"
+          class="[&_[role=menuitem]:focus-visible]:inset-focus-ring"
           :aria-label="menuLabel ?? label"
           :aria-describedby="describedby"
         >
@@ -257,7 +275,6 @@ defineExpose({ show, hide, trigger })
 .menu-item:hover:not(:disabled),
 .menu-item:focus {
   background: var(--color-hover);
-  outline: none;
 }
 .menu-item:disabled { opacity: .5; cursor: default; }
 @media (pointer: coarse) {

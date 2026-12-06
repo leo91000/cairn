@@ -9,15 +9,204 @@ import {
   expect,
   expectSingleScroll,
   expectUncovered,
+  isolatedWorkspaceTest,
   openAgentSection,
   saveAgent,
   test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectNewConversationFocusHandoff } from './navigation'
 import { withSettledRoutes } from './route-lifecycle'
 
 const MAIN_AGENT_ID = '00000000-0000-4000-8000-000000000001'
+
+isolatedWorkspaceTest('New conversation returns focus to an unsaved Agent field or opens the composer', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 844 })
+  await page.goto(workspacePath('/agents/new?section=identity'))
+  await authenticateWorkspace(page)
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved agent name')
+  await expectNewConversationFocusHandoff(page, name)
+})
+
+isolatedWorkspaceTest('keyboard palette navigation restores or hands off focus after an Agent discard prompt', async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 844 })
+  await page.goto(workspacePath('/agents/new'))
+  await authenticateWorkspace(page)
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved agent name')
+
+  const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+
+  async function goToRules() {
+    await page.keyboard.press('Control+k')
+    const palette = page.getByRole('dialog', { name: 'Search and commands' })
+    await palette.getByRole('combobox').fill('rules')
+    await expect(palette.getByRole('option', { selected: true })).toContainText('Go to Rules')
+    await page.keyboard.press('Enter')
+    await expect(discard).toBeVisible()
+  }
+
+  await goToRules()
+  await page.keyboard.press('Escape')
+  await expect(discard).toBeHidden()
+  await expect(page).toHaveURL(workspacePath('/agents/new?section=identity'))
+  await expect(name).toHaveValue('Unsaved agent name')
+  await expect(name).toBeFocused()
+
+  await goToRules()
+  await discard.getByRole('button', { name: 'Keep editing', exact: true }).press('Enter')
+  await expect(name).toHaveValue('Unsaved agent name')
+  await expect(name).toBeFocused()
+
+  await goToRules()
+  await discard.getByRole('button', { name: 'Discard changes', exact: true }).press('Enter')
+  await expect(page).toHaveURL(workspacePath('/rules'))
+  await expect(page.getByRole('heading', { name: 'Rules', level: 1, exact: true })).toBeFocused()
+})
+
+isolatedWorkspaceTest('browser history between Agent profiles asks before discarding the draft', async ({ page, workspace }) => {
+  const first = workspace.service.agent({ name: 'First history agent' })
+  const second = workspace.service.agent({ name: 'Second history agent' })
+  await page.goto(workspacePath(`/agents/${first.id}`))
+  await authenticateWorkspace(page)
+  await expect(page.getByRole('heading', { name: first.name, level: 1 })).toBeVisible()
+  await page.getByRole('link', { name: 'Back to agents' }).click()
+  await page.getByRole('link', { name: second.name, exact: true }).click()
+  await openAgentSection(page, 'Identity & instructions')
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved history draft')
+  const secondUrl = page.url()
+  const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+
+  // Jump straight past the list and the second Agent's overview.
+  await page.evaluate(() => history.go(-3))
+  await expect(discard).toBeVisible()
+  await discard.getByRole('button', { name: 'Keep editing' }).press('Enter')
+  await expect(page).toHaveURL(secondUrl)
+  await expect(name).toHaveValue('Unsaved history draft')
+  await expect(name).toBeFocused()
+
+  await page.evaluate(() => history.go(-3))
+  await expect(discard).toBeVisible()
+  await discard.getByRole('button', { name: 'Discard changes' }).press('Enter')
+  await expect(page).toHaveURL(workspacePath(`/agents/${first.id}`))
+  await expect(page.getByRole('heading', { name: first.name, level: 1 })).toBeFocused()
+})
+
+isolatedWorkspaceTest('All settings returns keyboard focus to the compact Agent section control', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 768, height: 440 })
+  const agent = workspace.service.agent({ name: 'Keyboard focus agent' })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+
+  const control = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Nodes/ })
+  await control.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Nodes', level: 2, exact: true })).toBeFocused()
+  await page.getByRole('link', { name: 'All settings', exact: true }).press('Enter')
+  await expect(control).toBeFocused()
+  await expect(control).toBeInViewport({ ratio: 1 })
+})
+
+isolatedWorkspaceTest('browser Back from compact Agent identity restores its control and keeps the draft', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 844 })
+  const agent = workspace.service.agent({ name: 'Browser Back agent' })
+  const overview = workspacePath(`/agents/${agent.id}`)
+  await page.goto(overview)
+  await authenticateWorkspace(page)
+
+  const identity = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Identity & instructions/ })
+  await identity.press('Enter')
+  await expect(page.getByRole('link', { name: 'All settings', exact: true })).toBeVisible()
+  const name = page.getByRole('textbox', { name: 'Name', exact: true })
+  await name.fill('Unsaved agent name')
+  await expect(name).toBeFocused()
+
+  await page.goBack()
+  await expect(page).toHaveURL(overview)
+  await expect(identity).toBeFocused()
+  await expect(identity).toBeInViewport({ ratio: 1 })
+  await expect(page.getByRole('button', { name: 'Discard', exact: true })).toBeVisible()
+  await identity.press('Enter')
+  await expect(name).toHaveValue('Unsaved agent name')
+})
+
+isolatedWorkspaceTest('the Agent save bar leaves focused fields visible at short window heights', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Short window agent' })
+  for (const { width, height, field } of [
+    { width: 1024, height: 520, field: 'Description' },
+    { width: 720, height: 320, field: 'Additional instructions' },
+    { width: 390, height: 420, field: 'Additional instructions' },
+  ]) {
+    await page.setViewportSize({ width, height })
+    await page.goto(workspacePath(`/agents/${agent.id}?section=identity`))
+    await authenticateWorkspace(page)
+    const name = page.getByLabel('Name', { exact: true })
+    await name.focus()
+    await page.keyboard.type('X')
+    const saveBar = page.getByRole('region', { name: 'Unsaved changes' })
+    await expect(saveBar).toBeVisible()
+
+    await page.keyboard.press('Tab')
+    if (field === 'Additional instructions')
+      await page.keyboard.press('Tab')
+    const focused = page.getByLabel(field, { exact: true })
+    await expect(focused).toBeFocused()
+    await expectUncovered(focused)
+    await expect.poll(async () => {
+      const bounds = await focused.boundingBox()
+      const bar = await saveBar.boundingBox()
+      return bounds && bar ? bounds.y + bounds.height - bar.y : Infinity
+    }).toBeLessThanOrEqual(1)
+  }
+})
+
+isolatedWorkspaceTest('Agent section navigation keeps keyboard focus when resizing', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 800 })
+  const agent = workspace.service.agent({ name: 'Resize focus agent' })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+  const sections = page.getByRole('navigation', { name: 'Agent sections' })
+  const activeSection = sections.getByRole('link', { name: /^Identity & instructions/ })
+  const overview = sections.getByRole('link', { name: 'Overview', exact: true })
+  await overview.focus()
+  await expect(overview).toBeFocused()
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(overview).toBeHidden()
+  await expect(page.getByRole('heading', { name: agent.name, level: 1, exact: true })).toBeFocused()
+
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await activeSection.click()
+  await overview.focus()
+  await page.keyboard.press('Tab')
+  await expect(activeSection).toBeFocused()
+
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(page.getByRole('link', { name: 'All settings', exact: true })).toBeFocused()
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await expect(activeSection).toBeFocused()
+})
+
+isolatedWorkspaceTest('Agent Overview card focus moves to its section when the editor becomes compact', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 800 })
+  const agent = workspace.service.agent({ name: 'Overview card focus agent' })
+  await page.goto(workspacePath(`/agents/${agent.id}`))
+  await authenticateWorkspace(page)
+
+  const card = page.getByRole('button', { name: /^Projects\b/ })
+  const section = page.getByRole('navigation', { name: 'Agent sections' }).getByRole('link', { name: /^Projects\b/ })
+  await card.focus()
+  await expect(card).toBeFocused()
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(card).toBeHidden()
+  await expect(section).toBeFocused()
+  await expect(section).toBeInViewport({ ratio: 1 })
+
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await expect(card).toBeVisible()
+  await expect(section).toBeFocused()
+})
 
 test('automatic placement saves ordered node priorities on the agent', async ({ page, workspace, browserName }) => {
   test.setTimeout(60000)
@@ -38,13 +227,26 @@ test('automatic placement saves ordered node priorities on the agent', async ({ 
   await page.getByRole('button', { name: 'Prioritize Priority machine three', exact: true }).click()
   const priorities = page.getByRole('list', { name: 'Node priorities', exact: true })
   const handle = (name: string) => priorities.getByRole('button', { name: `Drag Priority machine ${name} to reorder`, exact: true })
+  const dragPoints = async (from: string, to: string) => {
+    // Both endpoints must remain reachable after scrolling, including on phones.
+    await priorities.evaluate(list => list.scrollIntoView({ block: 'center' }))
+    const source = handle(from)
+    const target = handle(to)
+    await expectUncovered(source)
+    await expectUncovered(target)
+    const start = (await source.boundingBox())!
+    const end = (await target.boundingBox())!
+    return {
+      start: { x: start.x + start.width / 2, y: start.y + start.height / 2 },
+      end: { x: end.x + end.width / 2, y: end.y + end.height / 2 },
+    }
+  }
+
   const drag = async (from: string, to: string, cancel = false) => {
-    await handle(from).scrollIntoViewIfNeeded()
-    const start = (await handle(from).boundingBox())!
-    const end = (await handle(to).boundingBox())!
-    await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2)
+    const { start, end } = await dragPoints(from, to)
+    await page.mouse.move(start.x, start.y)
     await page.mouse.down()
-    await page.mouse.move(end.x + end.width / 2, end.y + end.height / 2, { steps: 12 })
+    await page.mouse.move(end.x, end.y, { steps: 12 })
     if (cancel)
       await page.keyboard.press('Escape')
     await page.mouse.up()
@@ -71,15 +273,14 @@ test('automatic placement saves ordered node priorities on the agent', async ({ 
     const session = await page.context().newCDPSession(page)
     await session.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 })
     const touchDrag = async (from: string, to: string, cancel = false) => {
-      const start = (await handle(from).boundingBox())!
-      const end = (await handle(to).boundingBox())!
-      const x = start.x + start.width / 2
-      const y = start.y + start.height / 2
-      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+      const { start, end } = await dragPoints(from, to)
+      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [start] })
       for (let step = 1; step <= 10; step++) {
+        const x = start.x + (end.x - start.x) * step / 10
+        const y = start.y + (end.y - start.y) * step / 10
         await session.send('Input.dispatchTouchEvent', {
           type: 'touchMove',
-          touchPoints: [{ x, y: y + (end.y + end.height / 2 - y) * step / 10 }],
+          touchPoints: [{ x, y }],
         })
       }
 

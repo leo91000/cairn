@@ -824,9 +824,13 @@ jobs:
           - group: journeys-3
             projects: journeys*
             shard: 3/4
+            # Subdomain draft and conversation suites can push this shard past ten minutes.
+            test-timeout-minutes: 14
           - group: journeys-4
             projects: journeys*
             shard: 4/4
+            # MCP, skill bundle and layout suites can push this shard past ten minutes.
+            test-timeout-minutes: 14
           - group: chromium-1
             projects: layout-chromium-*
           - group: webkit-1
@@ -840,9 +844,13 @@ jobs:
           - group: webkit-3
             projects: layout-webkit-*
             shard: 3/4
+            # Subdomain draft and conversation suites can push this shard past ten minutes.
+            test-timeout-minutes: 14
           - group: webkit-4
             projects: layout-webkit-*
             shard: 4/4
+            # MCP, skill bundle and layout suites can push this shard past ten minutes.
+            test-timeout-minutes: 14
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: ./.github/actions/setup-pnpm

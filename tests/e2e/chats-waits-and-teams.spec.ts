@@ -11,8 +11,9 @@ import {
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { filList } from './navigation'
 
-isolatedWorkspaceTest('a durable scheduled wait stays out of À lire and resumes after restart', async ({ page, workspace }) => {
+isolatedWorkspaceTest('a durable scheduled wait stays out of Unread and resumes after restart', async ({ page, workspace }) => {
   isolatedWorkspaceTest.setTimeout(90000)
   await workspace.api('/api/chats')
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -33,10 +34,10 @@ isolatedWorkspaceTest('a durable scheduled wait stays out of À lire and resumes
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   const chatRow = page.locator(`[data-fil-key="chat:${chat.id}"]`)
-  await expect(page.getByRole('tab', { name: 'En cours 1', exact: true })).toBeVisible()
-  await expect(page.getByRole('tab', { name: 'À lire', exact: true })).toBeVisible()
-  await expect(chatRow).toHaveCount(0)
-  await page.getByRole('tab', { name: 'En cours 1', exact: true }).click()
+  const waiting = filList(page).getByRole('region', { name: 'Waiting', exact: true })
+  await expect(waiting.getByRole('button', { name: 'Waiting 1', exact: true })).toHaveAttribute('aria-expanded', 'true')
+  await expect(filList(page).getByRole('region', { name: 'Unread', exact: true })).toHaveCount(0)
+  await expect(waiting.locator(`[data-fil-key="chat:${chat.id}"]`)).toHaveCount(1)
   await expect(chatRow).toHaveAttribute('data-fil-kind', 'waiting')
   await expect(chatRow).not.toHaveAttribute('data-unread')
 
@@ -49,7 +50,6 @@ isolatedWorkspaceTest('a durable scheduled wait stays out of À lire and resumes
   await expect(page.getByRole('button', { name: 'Cancel scheduled wait', exact: true })).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Message' })).toHaveAttribute('placeholder', 'Reply now — this cancels the wait')
   // The Fil lists it apart, until it resumes.
-  const waiting = page.getByRole('region', { name: 'En cours', exact: true })
   await expect(waiting.locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText(/Resumes at .+\d min/)
   await expect(page.locator('.agent-waiting')).toHaveCount(0)
   for (const width of [1280, 390]) {
@@ -200,8 +200,7 @@ test('a durable condition wait follows a dependency across restart and queue pau
     }
 
     await page.setViewportSize({ width: 1280, height: 720 })
-    await page.getByRole('tab', { name: /^En cours/ }).click()
-    await expect(page.getByRole('region', { name: 'En cours', exact: true }).locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('Another run')
+    await expect(filList(page).getByRole('region', { name: 'Waiting', exact: true }).locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('Another run')
     await expect(page.locator('.agent-waiting')).toHaveCount(0)
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 844 })
@@ -266,8 +265,7 @@ test('a large grouped wait pages through every condition and resumes once all ar
     await expect(card.getByTestId('wait-member').first()).toContainText('The run failed')
     await expect(card.getByTestId('wait-member').last()).toContainText('Waiting for it to finish')
     await expect(card).toContainText('1/23')
-    await page.getByRole('tab', { name: /^En cours/ }).click()
-    await expect(page.getByRole('region', { name: 'En cours', exact: true }).locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('1 of 23 results')
+    await expect(filList(page).getByRole('region', { name: 'Waiting', exact: true }).locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('1 of 23 results')
     await expect(card.getByRole('link', { name: `Open run ${first.id.slice(0, 8)}` })).toHaveAttribute('href', new RegExp(`/runs/${first.id}$`))
     await expect(card.getByRole('button', { name: 'Previous conditions' })).toBeDisabled()
     await card.getByRole('button', { name: 'Next conditions' }).click()

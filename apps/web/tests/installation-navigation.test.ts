@@ -51,6 +51,8 @@ async function navigationSetup() {
   vi.stubGlobal('fetch', fetch)
   const api = await import('../src/api')
   const beaconSession = await import('../src/beacon-session')
+  const legacyDraftLocation = await import('../src/legacy-draft-location')
+  const workspaceDrafts = await import('../src/workspace-drafts')
   const transfer = Promise.withResolvers<string | undefined>()
   const handoff = vi.fn(() => transfer.promise)
   const imports: Record<string, any> = {
@@ -80,7 +82,9 @@ async function navigationSetup() {
       },
     },
     './client-performance-runtime': { startClientPerformance: () => ({ stop() {} }) },
-    './draft-transfer': { transferInstallationDrafts: handoff },
+    './draft-transfer': { transferInstallationDrafts: handoff, transferParameter: 'cairn_draft_transfer' },
+    './legacy-draft-location': legacyDraftLocation,
+    './workspace-drafts': workspaceDrafts,
   }
   const source = readFileSync(new URL('../src/BeaconApp.vue', import.meta.url), 'utf8')
   const script = compileScript(parse(source).descriptor, { id: 'installation-navigation-test' }).content
@@ -132,7 +136,7 @@ it('keeps direct authorization stopped while canonical navigation waits for brow
   try {
     await vue.nextTick()
     await new Promise(resolve => setTimeout(resolve, 0))
-    expect(fixture.handoff).toHaveBeenCalledWith('install', 'quiet-cedar', 'account')
+    expect(fixture.handoff).toHaveBeenCalledWith('install', 'quiet-cedar', 'account', { legacyDraft: undefined })
     expect(fixture.authorizations()).toEqual([])
     expect(fixture.state.redirecting).toBe(true)
     expect(fixture.location.assign).not.toHaveBeenCalled()
@@ -163,5 +167,88 @@ it('resumes direct authorization and availability polls if the draft handoff fai
   }
   finally {
     fixture.scope.stop()
+  }
+})
+
+it.each(['Private palette phrase', ''])('marks a keyboard conversation destination and waits for opaque transfer when it has text (%j)', async (text) => {
+  vi.resetModules()
+  const location = new URL('https://cairn.test/installations/quiet-cedar/settings/account')
+  vi.stubGlobal('window', { location })
+  vi.stubGlobal('document', { getElementById: () => ({ getAttribute: (name: string) => name === 'data-beacon-subdomains' ? 'true' : null }) })
+  const redirect = vi.fn()
+  const transfer = Promise.withResolvers<string>()
+  const handoff = vi.fn(() => transfer.promise)
+  vi.doMock('../src/api', () => ({
+    installationRoute: 'quiet-cedar',
+    state: {
+      authenticated: true,
+      ready: true,
+      accountId: 'account',
+      installationId: 'install',
+    },
+    redirect,
+  }))
+  vi.doMock('../src/draft-transfer', () => ({ transferInstallationDrafts: handoff, transferParameter: 'cairn_draft_transfer' }))
+
+  try {
+    const { startConversationFromCentralAccount } = await import('../src/router')
+    const navigating = startConversationFromCentralAccount(text, true)
+    const expected = new URL('https://quiet-cedar.cairn.test/chats?cairn_workspace_keyboard=destination#new-message')
+    if (text) {
+      expect(handoff).toHaveBeenCalledWith('install', 'quiet-cedar', 'account', { conversationText: text })
+      expect(redirect).not.toHaveBeenCalled()
+      transfer.resolve('opaque-handoff')
+      expected.searchParams.set('cairn_draft_transfer', 'opaque-handoff')
+    }
+    else {
+      expect(handoff).not.toHaveBeenCalled()
+    }
+
+    expect(await navigating).toBe(true)
+    expect(redirect).toHaveBeenCalledExactlyOnceWith(expected.href)
+  }
+  finally {
+    vi.doUnmock('../src/api')
+    vi.doUnmock('../src/draft-transfer')
+    vi.unstubAllGlobals()
+    vi.resetModules()
+  }
+})
+
+it('marks keyboard settings destinations leaving central Account without marking pointer clicks', async () => {
+  vi.resetModules()
+  const location = new URL('https://cairn.test/installations/quiet-cedar/settings/account')
+  vi.stubGlobal('window', { location })
+  vi.stubGlobal('document', { getElementById: () => ({ getAttribute: (name: string) => name === 'data-beacon-subdomains' ? 'true' : null }) })
+  vi.doMock('../src/api', () => ({
+    installationRoute: 'quiet-cedar',
+    state: {
+      authenticated: true,
+      ready: true,
+      accountId: 'account',
+      installationId: 'install',
+    },
+    redirect: vi.fn(),
+  }))
+
+  try {
+    const { workspaceNavigationTarget } = await import('../src/router')
+    const resolved = {
+      path: '/connections',
+      fullPath: '/connections',
+      query: {},
+      hash: '',
+    } as any
+    expect(workspaceNavigationTarget(resolved, true)).toEqual({
+      path: '/connections',
+      query: { cairn_workspace_keyboard: 'destination' },
+      hash: '',
+    })
+    expect(workspaceNavigationTarget(resolved, false)).toBe('/connections')
+  }
+  finally {
+    vi.doUnmock('../src/api')
+    vi.unstubAllGlobals()
+    vi.resetModules()
   }
 })

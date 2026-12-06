@@ -17,13 +17,12 @@ import type { GrantDraft } from '../plugin-grants'
 import type { Catalog } from '../plugins'
 import {
   computed,
-  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
   watch,
 } from 'vue'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { providers as codingAgents } from '../../../../packages/contracts/accounts'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { createAgent } from '../../../../packages/contracts/generated/createAgent'
@@ -94,6 +93,7 @@ import NewConversationLink from '../components/NewConversationLink.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiSwitch from '../components/UiSwitch.vue'
+import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
 import {
   ArrowLeft,
   ChevronRight,
@@ -104,6 +104,7 @@ import {
   TriangleAlert,
 } from '../icons'
 import { modelCatalogs } from '../models'
+import { useEditorSectionReturn } from '../navigation-focus'
 import {
   grantDescription,
   grantDetails,
@@ -115,6 +116,7 @@ import {
 import { pluginRequest } from '../plugin-operations'
 import { cachedPluginResourcePath, resolvePluginResourcePath } from '../plugin-resource-paths'
 import { useResourceSave } from '../resourceSave'
+import { useStickySaveBar } from '../sticky-save-bar'
 import { buttonBase, buttonSizes, buttonVariants } from '../ui'
 
 const route = useRoute()
@@ -128,6 +130,17 @@ const section = computed<SectionId | undefined>(() => {
   const value = String(route.query.section ?? '')
   return value in titles ? value as SectionId : undefined
 })
+
+const {
+  editorRoot,
+  sectionList,
+  overviewPanel,
+  editorHeading,
+  sectionHeading: heading,
+  sectionPanel,
+  compactReturn,
+} = useEditorSectionReturn(section)
+const saveBar = useStickySaveBar()
 
 const loaded = ref(false)
 const loadError = ref('')
@@ -156,9 +169,8 @@ const fieldErrors = ref<Partial<Record<SectionId, string>>>({})
 const review = ref<{ lines: ReviewLine[], delegations: DelegationEffect[], nativeNodes: string[] } | null>(null)
 const reviewError = ref('')
 const leaving = ref(false)
-const pendingLeave = ref<string | null>(null)
+const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()
 const deleting = ref(false)
-const heading = ref<HTMLElement>()
 // Account access applies immediately and never joins the unsaved profile draft.
 const people = useAgentPeople(computed(() => isNew.value || notFound.value ? null : id.value))
 // Until access loads, the overview neither claims the agent is private nor shared.
@@ -1030,31 +1042,12 @@ function open(target?: SectionId) {
   void router.push({ query: target ? { section: target } : {} })
 }
 
-onBeforeRouteLeave((to) => {
-  if (leaving.value || !dirty.value || busy.value)
-    return true
-  pendingLeave.value = to.fullPath
-  return false
-})
-
-function confirmLeave() {
-  const target = pendingLeave.value
-  pendingLeave.value = null
-  leaving.value = true
-  if (target)
-    void router.push(target)
-}
+guardEditorNavigation(() => leaving.value || !dirty.value ? true : confirmLeave(), 'id')
 
 function beforeUnload(event: BeforeUnloadEvent) {
   if (dirty.value && !leaving.value)
     event.preventDefault()
 }
-
-// Focus follows the opened section so keyboard and screen reader users land on it.
-watch(section, async () => {
-  await nextTick()
-  heading.value?.focus()
-})
 
 onMounted(async () => {
   window.addEventListener('beforeunload', beforeUnload)
@@ -1069,30 +1062,30 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
 </script>
 
 <template>
-  <div class="agent-page mx-auto flex w-full max-w-310 min-w-0 flex-col">
-    <header class="mb-6 flex min-w-0 items-center gap-4 phone:mb-4 phone:gap-3">
+  <div class="agent-page @container mx-auto flex w-full max-w-310 min-w-0 flex-col">
+    <header class="mb-6 flex min-w-0 items-center gap-4 @max-[660px]:mb-4 @max-[660px]:flex-wrap @max-[660px]:gap-3">
       <RouterLink
         to="/agents"
-        class="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-lg text-sm text-muted hover:text-ink phone:min-w-11 phone:justify-center"
+        class="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-lg text-sm text-muted hover:text-ink @max-[660px]:min-w-11 @max-[660px]:justify-center"
         aria-label="Back to agents"
       >
-        <span class="hidden phone:inline-flex"><Icon :name="ArrowLeft" :size="18" /></span><span class="inline-flex items-center gap-1 phone:hidden">Agents<Icon :name="ChevronRight" :size="14" /></span>
+        <span class="hidden @max-[660px]:inline-flex"><Icon :name="ArrowLeft" :size="18" /></span><span class="inline-flex items-center gap-1 @max-[660px]:hidden">Agents<Icon :name="ChevronRight" :size="14" /></span>
       </RouterLink>
       <AgentAvatar :name="draft.name || 'New agent'" :identity="isNew ? '' : id" :size="44" />
       <div class="min-w-0 flex-1">
-        <h1 class="truncate text-2xl! leading-tight! tracking-[-0.03em]! phone:text-xl!">
+        <h1 ref="editorHeading" tabindex="-1" class="truncate text-2xl! leading-tight! tracking-[-0.03em]! @max-[660px]:text-xl!">
           {{ isNew ? (draft.name.trim() || 'New agent') : (saved.name || 'Agent') }}
         </h1>
         <p v-if="!isNew && saved.description" class="truncate text-sm text-muted">
           {{ saved.description }}
         </p>
       </div>
-      <div v-if="!isNew && loaded && !loadError && !notFound" class="flex shrink-0 items-center gap-2">
+      <div v-if="!isNew && loaded && !loadError && !notFound" class="flex shrink-0 items-center gap-2 @max-[660px]:w-full">
         <RouterLink :to="{ path: '/rules', query: { agent: id } }" :class="linkButton" aria-label="Rules for this agent">
           Rules
         </RouterLink>
         <NewConversationLink :query="{ agent: id }" :class="linkButton" aria-label="Chat with this agent">
-          <Icon :name="MessageCircle" :size="15" /><span class="phone:hidden">Chat</span>
+          <Icon :name="MessageCircle" :size="15" /><span class="@max-[660px]:hidden">Chat</span>
         </NewConversationLink>
         <UiButton
           v-if="!isMain"
@@ -1101,7 +1094,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
           :aria-label="`Delete ${saved.name}`"
           @click="deleting = true"
         >
-          <Icon :name="Trash2" :size="15" /><span class="phone:hidden">Delete</span>
+          <Icon :name="Trash2" :size="15" /><span class="@max-[660px]:hidden">Delete</span>
         </UiButton>
       </div>
     </header>
@@ -1120,443 +1113,476 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
       </RouterLink>
     </div>
 
-    <div v-else-if="loaded && !loadError" class="grid min-w-0 flex-1 grid-cols-[232px_minmax(0,1fr)] items-start gap-8 phone:grid-cols-1 phone:gap-0">
-      <nav class="sticky top-0 grid min-w-0 gap-0.5 short:static phone:static" :class="section ? 'phone:hidden' : ''" aria-label="Agent sections">
-        <p v-if="isMain" class="mb-3 hidden rounded-xl bg-soft px-4 py-3 text-xs leading-relaxed phone:block">
-          The main agent always has access to every project, skill and MCP connection, including future ones. Create another agent for restricted access.
-        </p>
-        <button
-          v-if="issues.length"
-          type="button"
-          class="mb-3 hidden min-h-11 items-center gap-2 rounded-xl bg-warning-surface px-4 text-left text-sm text-warning phone:flex"
-          @click="open(issues[0]!.section)"
+    <div v-else-if="loaded && !loadError" ref="editorRoot" class="@container min-w-0 flex-1">
+      <div class="grid min-w-0 grid-cols-[232px_minmax(0,1fr)] items-start gap-8 @max-[660px]:grid-cols-1 @max-[660px]:gap-0">
+        <nav
+          ref="sectionList"
+          class="sticky top-0 grid min-w-0 gap-0.5 short:static @max-[660px]:static"
+          :class="section ? '@max-[660px]:hidden' : ''"
+          aria-label="Agent sections"
         >
-          <Icon :name="TriangleAlert" :size="16" />{{ issues.length }} {{ issues.length === 1 ? 'thing' : 'things' }} to check
-        </button>
-        <RouterLink
-          :to="{ query: {} }"
-          class="flex min-h-10 items-center rounded-lg px-3.5 text-sm font-semibold phone:hidden"
-          :class="!section ? 'bg-soft text-accent' : 'text-muted hover:bg-hover hover:text-ink'"
-          :aria-current="!section ? 'page' : undefined"
-        >
-          Overview
-        </RouterLink>
-        <template v-for="group in navGroups" :key="group.title">
-          <p class="mt-4 mb-1 px-3.5 text-3xs font-semibold uppercase tracking-[.12em] text-subtle phone:mt-5 phone:px-1">
-            {{ group.title }}
+          <p v-if="isMain" class="mb-3 hidden rounded-xl bg-soft px-4 py-3 text-xs leading-relaxed @max-[660px]:block">
+            The main agent always has access to every project, skill and MCP connection, including future ones. Create another agent for restricted access.
           </p>
+          <button
+            v-if="issues.length"
+            type="button"
+            class="mb-3 hidden min-h-11 items-center gap-2 rounded-xl bg-warning-surface px-4 text-left text-sm text-warning @max-[660px]:flex"
+            :data-editor-overview-section="issues[0]!.section"
+            @click="open(issues[0]!.section)"
+          >
+            <Icon :name="TriangleAlert" :size="16" />{{ issues.length }} {{ issues.length === 1 ? 'thing' : 'things' }} to check
+          </button>
           <RouterLink
-            v-for="item in group.items"
-            :key="item"
-            :to="{ query: { section: item } }"
-            class="flex min-h-10 min-w-0 items-center gap-2 rounded-lg px-3.5 text-sm phone:min-h-16 phone:rounded-none phone:border-b phone:border-line phone:px-1 phone:py-2.5"
-            :class="section === item ? 'bg-soft font-semibold text-accent' : 'text-ink hover:bg-hover'"
-            :aria-current="section === item ? 'page' : undefined"
+            :to="{ query: {} }"
+            class="flex min-h-10 items-center rounded-lg px-3.5 text-sm font-semibold @max-[660px]:hidden"
+            :class="!section ? 'bg-soft text-accent' : 'text-muted hover:bg-hover hover:text-ink'"
+            :aria-current="!section ? 'page' : undefined"
+            data-editor-section="overview"
           >
-            <span class="min-w-0 flex-1">
-              <span class="block truncate">{{ titles[item] }}</span>
-              <span class="hidden truncate text-xs text-muted phone:block">{{ summaries[item].long }}</span>
-            </span>
-            <span
-              v-if="fieldErrors[item]"
-              class="size-2 shrink-0 rounded-full bg-danger"
-              aria-label="Has an error"
-              role="img"
-            />
-            <span
-              v-else-if="changed.includes(item)"
-              class="size-2 shrink-0 rounded-full bg-accent"
-              aria-label="Changed"
-              role="img"
-            />
-            <AccessChip v-if="isMain && mainLockedSections.includes(item)" tone="fixed" class="hidden phone:inline-flex">
-              Fixed
-            </AccessChip>
-            <span v-else class="shrink-0 text-xs text-muted tabular-nums phone:hidden">{{ summaries[item].short }}</span>
-            <span class="hidden shrink-0 text-muted phone:inline-flex"><Icon :name="ChevronRight" :size="16" /></span>
+            Overview
           </RouterLink>
-        </template>
-      </nav>
-
-      <div class="min-w-0 pb-6" :class="!section ? 'phone:hidden' : ''">
-        <RouterLink :to="{ query: {} }" class="mb-4 hidden min-h-11 items-center gap-1.5 text-sm text-muted hover:text-ink phone:inline-flex">
-          <Icon :name="ArrowLeft" :size="16" />All settings
-        </RouterLink>
-
-        <template v-if="!section">
-          <p v-if="isMain" class="mb-5 rounded-xl bg-soft px-5 py-3.5 text-sm leading-relaxed">
-            The main agent always has access to every project, skill and MCP connection, including future ones. Create another agent for restricted access.
-          </p>
-          <div v-if="issues.length" class="mb-5 rounded-xl bg-warning-surface px-5 py-3.5 text-sm text-warning" role="status">
-            <p class="flex items-center gap-2 font-semibold">
-              <Icon :name="TriangleAlert" :size="16" />{{ issues.length }} {{ issues.length === 1 ? 'thing' : 'things' }} to check
+          <template v-for="group in navGroups" :key="group.title">
+            <p class="mt-4 mb-1 px-3.5 text-3xs font-semibold uppercase tracking-[.12em] text-muted @max-[660px]:mt-5 @max-[660px]:px-1">
+              {{ group.title }}
             </p>
-            <ul class="mt-1.5 grid gap-1">
-              <li v-for="issue in issues" :key="issue.text">
-                <button type="button" class="text-left underline-offset-2 hover:underline" @click="open(issue.section)">
-                  {{ issue.text }}
-                </button>
-              </li>
-            </ul>
-          </div>
-          <AgentOverview :groups="overviewShown" @open="open" />
-        </template>
-
-        <section v-else :aria-labelledby="`agent-section-${section}`" class="grid min-w-0 gap-5">
-          <h2
-            :id="`agent-section-${section}`"
-            ref="heading"
-            tabindex="-1"
-            class="text-xl! font-heading outline-none"
-          >
-            {{ titles[section] }}
-          </h2>
-          <UiAlert v-if="fieldErrors[section]" class="my-0">
-            {{ fieldErrors[section] }}
-          </UiAlert>
-          <p v-if="isMain && mainLockedSections.includes(section)" class="rounded-xl bg-soft px-5 py-3.5 text-sm leading-relaxed">
-            The main agent always has access to every project, skill and MCP connection, including future ones. Create another agent for restricted access.
-          </p>
-
-          <template v-if="section === 'identity'">
-            <AgentPortraitEditor
-              :key="id"
-              :agent-id="isNew ? null : id"
-              :name="draft.name"
-              :disabled="busy"
-            />
-            <label>Name<input
-              v-model="draft.name"
-              required
-              maxlength="100"
-              placeholder="e.g. Release engineer"
-              :aria-invalid="Boolean(fieldErrors.identity)"
-            ></label>
-            <label>Description<textarea
-              v-model="draft.description"
-              rows="2"
-              maxlength="500"
-              placeholder="A short reminder of what this is for."
-            /></label>
-            <label>Additional instructions<textarea
-              v-model="draft.instructions"
-              rows="6"
-              placeholder="Conventions, responsibilities, or checks this agent should always follow."
-            /></label>
-          </template>
-
-          <template v-else-if="section === 'model'">
-            <AssistantPicker
-              v-model:provider="draft.provider"
-              v-model:model="draft.model"
-              v-model:reasoning="draft.reasoning"
-              v-model:speed="draft.speed"
-              variant="field"
-              :disabled="busy"
-              :saved-assistant="agent ? saved : undefined"
-              :require-connection="!agent || draft.provider !== saved.provider"
-              :inherit="!!agent"
-              :default-model="agent?.codingAgentDefaults?.[draft.provider]?.model || ''"
-              :default-reasoning="agent?.codingAgentDefaults?.[draft.provider]?.reasoning || ''"
-              :default-speed="agent?.codingAgentDefaults?.[draft.provider]?.speed || ''"
-            />
-            <p class="flex items-start gap-2 rounded-xl bg-soft px-4 py-3 text-xs leading-relaxed">
-              <Icon :name="Info" :size="15" class="mt-px shrink-0" />Uses the shared {{ provider.label }} account pool from Connections. Choosing a model grants no permission.
-            </p>
-            <RouterLink v-if="!isNew && !dirty" :to="`/agents/${id}/configuration/${draft.provider}`" class="flex min-h-12 items-center justify-between gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-sm font-semibold hover:bg-soft">
-              Native configuration <Icon :name="ChevronRight" :size="16" />
-            </RouterLink>
-            <UiButton v-else-if="!isNew" disabled>
-              Save the agent to open native configuration
-            </UiButton>
-            <p v-if="!isNew" class="text-xs text-muted">
-              Context, native features and advanced options. Installation defaults apply until personalized.
-            </p>
-          </template>
-
-          <template v-else-if="section === 'people'">
-            <AgentPeopleSection
-              :agent-name="saved.name"
-              :is-new="isNew"
-              :installation="saved.access.installation || access.installation"
-              :rows="people.rows.value"
-              :invited="people.invited.value"
-              :loading="people.loading.value"
-              :loaded="people.loaded.value"
-              :error="people.error.value"
-              :outdated="people.outdated.value"
-              :saving="people.saving.value"
-              :failure="people.failure.value"
-              @retry="people.load"
-              @change="people.setAccess"
-            />
-          </template>
-
-          <template v-else-if="isMain && mainLockedSections.includes(section)">
-            <div class="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface px-5 py-4">
-              <span class="min-w-0">
-                <span class="block text-sm font-semibold">{{ titles[section] }}</span>
-                <span class="block text-xs text-muted">All, including future</span>
+            <RouterLink
+              v-for="item in group.items"
+              :key="item"
+              :to="{ query: { section: item } }"
+              class="flex min-h-10 min-w-0 items-center gap-2 rounded-lg px-3.5 text-sm @max-[660px]:min-h-16 @max-[660px]:rounded-none @max-[660px]:border-b @max-[660px]:border-line @max-[660px]:px-1 @max-[660px]:py-2.5"
+              :class="section === item ? 'bg-soft font-semibold text-accent' : 'text-ink hover:bg-hover'"
+              :aria-current="section === item ? 'page' : undefined"
+              :data-editor-section="item"
+            >
+              <span class="min-w-0 flex-1">
+                <span class="block truncate">{{ titles[item] }}</span>
+                <span class="hidden truncate text-xs text-muted @max-[660px]:block">{{ summaries[item].long }}</span>
               </span>
-              <AccessChip tone="fixed">
+              <span
+                v-if="fieldErrors[item]"
+                class="size-2 shrink-0 rounded-full bg-danger"
+                aria-label="Has an error"
+                role="img"
+              />
+              <span
+                v-else-if="changed.includes(item)"
+                class="size-2 shrink-0 rounded-full bg-accent"
+                aria-label="Changed"
+                role="img"
+              />
+              <AccessChip v-if="isMain && mainLockedSections.includes(item)" tone="fixed" class="hidden @max-[660px]:inline-flex">
                 Fixed
               </AccessChip>
-            </div>
+              <span v-else class="shrink-0 text-xs text-muted tabular-nums @max-[660px]:hidden">{{ summaries[item].short }}</span>
+              <span class="hidden shrink-0 text-muted @max-[660px]:inline-flex"><Icon :name="ChevronRight" :size="16" /></span>
+            </RouterLink>
           </template>
+        </nav>
 
-          <template v-else-if="section === 'projects'">
-            <div v-if="!state.workspaceLoaded" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
-              <p class="text-sm">
-                Projects could not be loaded, so this agent’s projects cannot be shown or changed.
-              </p>
-              <p class="text-sm text-muted">
-                {{ access.projects === null ? 'All, including future' : access.projects.length ? `${access.projects.length} selected` : 'None' }}
-              </p>
-              <div>
-                <UiButton size="small" :disabled="workspaceLoading" @click="retryWorkspace">
-                  {{ workspaceLoading ? 'Loading…' : 'Try again' }}
-                </UiButton>
-              </div>
-            </div>
-            <AgentSelection
-              v-else
-              v-model="allProjects"
-              title="Projects"
-              noun="project"
-              :items="projectItems"
+        <div class="min-w-0 pb-6" :class="!section ? '@max-[660px]:hidden' : ''">
+          <RouterLink
+            v-if="section"
+            v-slot="{ href, navigate }"
+            :to="{ query: {} }"
+            custom
+          >
+            <a
+              ref="compactReturn"
+              :href="href"
+              class="mb-4 hidden min-h-11 items-center gap-1.5 text-sm text-muted hover:text-ink @max-[660px]:inline-flex"
+              @click="navigate"
             >
-              <template #all>
-                <p>Every project, including those added later.</p>
-              </template>
-              <template #empty>
-                No projects registered yet. <RouterLink to="/projects" class="text-accent hover:underline">
-                  Add one in Projects ›
-                </RouterLink>
-              </template>
-              <template #missing>
-                Removed project
-              </template>
-            </AgentSelection>
-          </template>
+              <Icon :name="ArrowLeft" :size="16" />All settings
+            </a>
+          </RouterLink>
 
-          <template v-else-if="section === 'skills'">
-            <div v-if="!state.workspaceLoaded" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
-              <p class="text-sm">
-                Skills could not be loaded, so this agent’s skills cannot be shown or changed.
-              </p>
-              <p class="text-sm text-muted">
-                {{ access.skills === null ? 'All, including future' : access.skills.length ? `${access.skills.length} selected` : 'None' }}
-              </p>
-              <div>
-                <UiButton size="small" :disabled="workspaceLoading" @click="retryWorkspace">
-                  {{ workspaceLoading ? 'Loading…' : 'Try again' }}
-                </UiButton>
-              </div>
-            </div>
-            <AgentSelection
-              v-else
-              v-model="draft.access.skills"
-              title="Skills"
-              noun="skill"
-              :items="skillItems"
-            >
-              <template #all>
-                <p>Every valid skill, including future ones, limited to global skills and those of allowed projects.</p>
-              </template>
-              <template #empty>
-                No skill is available to this agent. Global skills and skills of allowed projects appear here.
-              </template>
-              <template #missing="{ id: key }">
-                {{ skillLabel(key, state.projects).name }} · {{ skillLabel(key, state.projects).origin }}
-              </template>
-            </AgentSelection>
-          </template>
-
-          <template v-else-if="section === 'mcps'">
-            <div v-if="!state.workspaceLoaded" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
-              <p class="text-sm">
-                MCP connections could not be loaded, so this agent’s MCP connections cannot be shown or changed.
-              </p>
-              <p class="text-sm text-muted">
-                {{ access.mcps === null ? 'All, including future' : access.mcps.length ? `${access.mcps.length} selected` : 'None' }}{{ Object.keys(access.mcpTools ?? {}).length ? ` · tools limited on ${Object.keys(access.mcpTools).length}` : '' }}
-              </p>
-              <div>
-                <UiButton size="small" :disabled="workspaceLoading" @click="retryWorkspace">
-                  {{ workspaceLoading ? 'Loading…' : 'Try again' }}
-                </UiButton>
-              </div>
-            </div>
-            <AgentMcpSection v-else v-model:access="draft.access" :mcps="state.mcps" />
-          </template>
-
-          <template v-else-if="section === 'plugins'">
-            <div v-if="catalogError || grantsError" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
-              <p class="text-sm">
-                Plugins could not be loaded, so this agent’s plugin access cannot be shown or changed. {{ catalogError || grantsError }}
-              </p>
-              <ul v-if="heldPluginAccess.length" class="grid gap-1 text-sm text-muted" aria-label="Held plugin access">
-                <li v-for="grant in heldPluginAccess" :key="grant">
-                  Granted instance {{ grant.slice(0, 8) }}…
-                </li>
-              </ul>
-              <div>
-                <UiButton size="small" :disabled="catalogLoading" @click="retryCatalog(); loadGrants()">
-                  {{ catalogLoading ? 'Loading…' : 'Try again' }}
-                </UiButton>
-              </div>
-            </div>
-            <AgentPluginsSection
-              v-else
-              v-model:grants="grants"
-              :agent-id="isNew ? null : id"
-              :packages="catalog.packages"
-              :connections="catalog.connections"
-              :suspended="suspended"
-              :disabled="busy"
-            />
-            <p v-if="!catalogError && !grantablePackages(catalog.packages).length && !catalog.packages.length" class="text-xs text-muted">
-              Plugins add secrets and tools that you grant per agent.
+          <div v-if="!section" ref="overviewPanel">
+            <p v-if="isMain" class="mb-5 rounded-xl bg-soft px-5 py-3.5 text-sm leading-relaxed">
+              The main agent always has access to every project, skill and MCP connection, including future ones. Create another agent for restricted access.
             </p>
-          </template>
-
-          <template v-else-if="section === 'nodes'">
-            <div v-if="nodesError" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
-              <p class="text-sm">
-                Nodes could not be loaded, so this agent’s node access cannot be shown or changed. {{ nodesError }}
+            <div v-if="issues.length" class="mb-5 rounded-xl bg-warning-surface px-5 py-3.5 text-sm text-warning" role="status">
+              <p class="flex items-center gap-2 font-semibold">
+                <Icon :name="TriangleAlert" :size="16" />{{ issues.length }} {{ issues.length === 1 ? 'thing' : 'things' }} to check
               </p>
-              <ul class="grid gap-1 text-sm text-muted" aria-label="Held node access">
-                <li v-if="access.nodes === null">
-                  Can run on all nodes, including future
-                </li>
-                <li v-for="node in access.nodes ?? []" :key="`run-${node}`">
-                  Can run on {{ node === LOCAL_NODE_ID ? 'the current runner' : `node ${node.slice(0, 8)}…` }}
-                </li>
-                <li v-if="access.nodes?.length === 0">
-                  Cannot run on any node
-                </li>
-                <li v-for="node in draft.exclusiveNodes" :key="`exclusive-${node}`">
-                  Can reserve {{ node === LOCAL_NODE_ID ? 'the current runner' : `node ${node.slice(0, 8)}…` }} exclusively
+              <ul class="mt-1.5 grid gap-1">
+                <li v-for="issue in issues" :key="issue.text">
+                  <button
+                    type="button"
+                    class="text-left underline-offset-2 hover:underline"
+                    :data-editor-overview-section="issue.section"
+                    @click="open(issue.section)"
+                  >
+                    {{ issue.text }}
+                  </button>
                 </li>
               </ul>
-              <div>
-                <UiButton size="small" :disabled="nodesLoading" @click="retryNodes">
-                  {{ nodesLoading ? 'Loading…' : 'Try again' }}
-                </UiButton>
-              </div>
             </div>
-            <AgentNodesSection
-              v-else
-              v-model:access="draft.access"
-              v-model:exclusive-nodes="draft.exclusiveNodes"
-              v-model:node-priorities="draft.nodePriorities"
-              :nodes="nodes"
-              :agent-id="agent?.id"
-            />
-          </template>
+            <AgentOverview :groups="overviewShown" @open="open" />
+          </div>
 
-          <template v-else-if="section === 'sandbox'">
-            <fieldset class="grid gap-2.5">
-              <legend class="sr-only">
-                Execution mode
-              </legend>
-              <label
-                v-for="option in modes"
-                :key="option.value"
-                class="grid! grid-cols-[auto_1fr] items-start gap-x-3! gap-y-0.5! rounded-xl border px-4 py-3.5 font-normal! text-ink!"
-                :class="access.sandbox === option.value ? 'border-accent bg-soft/50' : 'border-line bg-surface'"
+          <section
+            v-else
+            ref="sectionPanel"
+            :aria-labelledby="`agent-section-${section}`"
+            class="grid min-w-0 gap-5"
+          >
+            <h2
+              :id="`agent-section-${section}`"
+              ref="heading"
+              tabindex="-1"
+              class="text-xl! font-heading outline-none"
+            >
+              {{ titles[section] }}
+            </h2>
+            <UiAlert v-if="fieldErrors[section]" class="my-0">
+              {{ fieldErrors[section] }}
+            </UiAlert>
+            <p v-if="isMain && mainLockedSections.includes(section)" class="rounded-xl bg-soft px-5 py-3.5 text-sm leading-relaxed">
+              The main agent always has access to every project, skill and MCP connection, including future ones. Create another agent for restricted access.
+            </p>
+
+            <template v-if="section === 'identity'">
+              <AgentPortraitEditor
+                :key="id"
+                :agent-id="isNew ? null : id"
+                :name="draft.name"
+                :disabled="busy"
+              />
+              <label>Name<input
+                v-model="draft.name"
+                required
+                maxlength="100"
+                placeholder="e.g. Release engineer"
+                :aria-invalid="Boolean(fieldErrors.identity)"
+              ></label>
+              <label>Description<textarea
+                v-model="draft.description"
+                rows="2"
+                maxlength="500"
+                placeholder="A short reminder of what this is for."
+              /></label>
+              <label>Additional instructions<textarea
+                v-model="draft.instructions"
+                rows="6"
+                placeholder="Conventions, responsibilities, or checks this agent should always follow."
+              /></label>
+            </template>
+
+            <template v-else-if="section === 'model'">
+              <AssistantPicker
+                v-model:provider="draft.provider"
+                v-model:model="draft.model"
+                v-model:reasoning="draft.reasoning"
+                v-model:speed="draft.speed"
+                variant="field"
+                :disabled="busy"
+                :saved-assistant="agent ? saved : undefined"
+                :require-connection="!agent || draft.provider !== saved.provider"
+                :inherit="!!agent"
+                :default-model="agent?.codingAgentDefaults?.[draft.provider]?.model || ''"
+                :default-reasoning="agent?.codingAgentDefaults?.[draft.provider]?.reasoning || ''"
+                :default-speed="agent?.codingAgentDefaults?.[draft.provider]?.speed || ''"
+              />
+              <p class="flex items-start gap-2 rounded-xl bg-soft px-4 py-3 text-xs leading-relaxed">
+                <Icon :name="Info" :size="15" class="mt-px shrink-0" />Uses the shared {{ provider.label }} account pool from Connections. Choosing a model grants no permission.
+              </p>
+              <RouterLink v-if="!isNew && !dirty" :to="`/agents/${id}/configuration/${draft.provider}`" class="flex min-h-12 items-center justify-between gap-3 rounded-xl border border-line bg-surface px-4 py-3 text-sm font-semibold hover:bg-soft">
+                Native configuration <Icon :name="ChevronRight" :size="16" />
+              </RouterLink>
+              <UiButton v-else-if="!isNew" disabled>
+                Save the agent to open native configuration
+              </UiButton>
+              <p v-if="!isNew" class="text-xs text-muted">
+                Context, native features and advanced options. Installation defaults apply until personalized.
+              </p>
+            </template>
+
+            <template v-else-if="section === 'people'">
+              <AgentPeopleSection
+                :agent-name="saved.name"
+                :is-new="isNew"
+                :installation="saved.access.installation || access.installation"
+                :rows="people.rows.value"
+                :invited="people.invited.value"
+                :loading="people.loading.value"
+                :loaded="people.loaded.value"
+                :error="people.error.value"
+                :outdated="people.outdated.value"
+                :saving="people.saving.value"
+                :failure="people.failure.value"
+                @retry="people.load"
+                @change="people.setAccess"
+              />
+            </template>
+
+            <template v-else-if="isMain && mainLockedSections.includes(section)">
+              <div class="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface px-5 py-4">
+                <span class="min-w-0">
+                  <span class="block text-sm font-semibold">{{ titles[section] }}</span>
+                  <span class="block text-xs text-muted">All, including future</span>
+                </span>
+                <AccessChip tone="fixed">
+                  Fixed
+                </AccessChip>
+              </div>
+            </template>
+
+            <template v-else-if="section === 'projects'">
+              <div v-if="!state.workspaceLoaded" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
+                <p class="text-sm">
+                  Projects could not be loaded, so this agent’s projects cannot be shown or changed.
+                </p>
+                <p class="text-sm text-muted">
+                  {{ access.projects === null ? 'All, including future' : access.projects.length ? `${access.projects.length} selected` : 'None' }}
+                </p>
+                <div>
+                  <UiButton size="small" :disabled="workspaceLoading" @click="retryWorkspace">
+                    {{ workspaceLoading ? 'Loading…' : 'Try again' }}
+                  </UiButton>
+                </div>
+              </div>
+              <AgentSelection
+                v-else
+                v-model="allProjects"
+                title="Projects"
+                noun="project"
+                :items="projectItems"
               >
-                <input
-                  v-model="draft.access.sandbox"
-                  type="radio"
-                  class="mt-1 size-4 w-4!"
-                  :value="option.value"
-                ><span class="text-sm font-semibold">{{ option.label }}</span>
-                <small class="col-start-2">{{ option.description }}</small>
-              </label>
-            </fieldset>
-            <p class="text-xs text-muted">
-              {{ isolationNote(backend) }}
-            </p>
-          </template>
-
-          <template v-else-if="section === 'powers'">
-            <div class="flex items-center justify-between gap-4 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
-              <div class="min-w-0">
-                <p class="flex flex-wrap items-center gap-2 text-sm font-semibold">
-                  Installation management<AccessChip v-if="access.installation" tone="power">
-                    Power
-                  </AccessChip>
-                </p>
-                <p class="mt-1 text-xs leading-relaxed text-muted">
-                  Create and change agents (including their permissions), projects, skills, MCP connections and conversations across the whole installation, on behalf of the owner. Applies even when the access above is restricted. Exclusive reservations and plugin grants stay with you.
-                </p>
-              </div>
-              <UiSwitch v-model="draft.access.installation" power label="Installation management" />
-            </div>
-            <div class="flex items-center justify-between gap-4 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
-              <div class="min-w-0">
-                <p class="flex flex-wrap items-center gap-2 text-sm font-semibold">
-                  Task delegation<AccessChip v-if="access.delegation" tone="power">
-                    Power
-                  </AccessChip>
-                </p>
-                <p class="mt-1 text-xs leading-relaxed text-muted">
-                  Hand tasks from a conversation to new conversations that report back to it, on any coding agent and model. Each runs as this agent, or as another agent whose access this one covers, in its own workspace. Delegated conversations cannot delegate further, and at most 5 work at a time.
-                </p>
-              </div>
-              <UiSwitch v-model="draft.access.delegation" power label="Task delegation" />
-            </div>
-            <div class="flex items-center justify-between gap-4 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
-              <div class="min-w-0">
-                <p class="text-sm font-semibold">
-                  Exclusive reservation
-                </p>
-                <p class="mt-1 text-xs text-muted">
-                  {{ nodesError ? 'Not loaded: nodes could not be loaded' : exclusiveNodes.length ? `Granted on ${names(exclusiveNodes, node => nodeName(nodes.find(item => item.id === node), node), 5)}` : 'Not granted on any node' }} ·
-                  <RouterLink :to="{ query: { section: 'nodes' } }" class="text-accent hover:underline">
-                    Set per node ›
+                <template #all>
+                  <p>Every project, including those added later.</p>
+                </template>
+                <template #empty>
+                  No projects registered yet. <RouterLink to="/projects" class="text-accent hover:underline">
+                    Add one in Projects ›
                   </RouterLink>
-                </p>
-              </div>
-              <AccessChip :tone="nodesError ? 'unavailable' : exclusiveNodes.length ? 'power' : 'none'">
-                {{ nodesError ? 'Unavailable' : exclusiveNodes.length ? `${exclusiveNodes.length} ${exclusiveNodes.length === 1 ? 'node' : 'nodes'}` : 'None' }}
-              </AccessChip>
-            </div>
-            <div class="rounded-xl bg-inset px-5 py-4 text-xs leading-relaxed text-muted">
-              <p class="mb-1 flex items-center gap-1.5 font-semibold text-ink">
-                <Icon :name="Lock" :size="13" />Always available, without settings
-              </p>
-              {{ alwaysAvailable }}
-            </div>
-          </template>
+                </template>
+                <template #missing>
+                  Removed project
+                </template>
+              </AgentSelection>
+            </template>
 
-          <template v-else-if="section === 'advanced'">
-            <label class="flex-row! items-center gap-2! text-sm font-normal! text-ink!">
-              <input
-                type="checkbox"
-                class="size-4 w-4!"
-                :checked="draft.timeoutMinutes === 0"
-                @change="draft.timeoutMinutes = ($event.target as HTMLInputElement).checked ? 0 : 120"
-              >No time limit
-            </label>
-            <label v-if="draft.timeoutMinutes !== 0" class="max-w-60">Time limit (minutes)<input
-              v-model.number="draft.timeoutMinutes"
-              type="number"
-              min="1"
-              max="720"
-              required
-              :aria-invalid="Boolean(fieldErrors.advanced)"
-            ></label>
-            <p class="text-xs text-muted">
-              Runs that reach the limit stop.
-            </p>
-          </template>
-        </section>
+            <template v-else-if="section === 'skills'">
+              <div v-if="!state.workspaceLoaded" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
+                <p class="text-sm">
+                  Skills could not be loaded, so this agent’s skills cannot be shown or changed.
+                </p>
+                <p class="text-sm text-muted">
+                  {{ access.skills === null ? 'All, including future' : access.skills.length ? `${access.skills.length} selected` : 'None' }}
+                </p>
+                <div>
+                  <UiButton size="small" :disabled="workspaceLoading" @click="retryWorkspace">
+                    {{ workspaceLoading ? 'Loading…' : 'Try again' }}
+                  </UiButton>
+                </div>
+              </div>
+              <AgentSelection
+                v-else
+                v-model="draft.access.skills"
+                title="Skills"
+                noun="skill"
+                :items="skillItems"
+              >
+                <template #all>
+                  <p>Every valid skill, including future ones, limited to global skills and those of allowed projects.</p>
+                </template>
+                <template #empty>
+                  No skill is available to this agent. Global skills and skills of allowed projects appear here.
+                </template>
+                <template #missing="{ id: key }">
+                  {{ skillLabel(key, state.projects).name }} · {{ skillLabel(key, state.projects).origin }}
+                </template>
+              </AgentSelection>
+            </template>
+
+            <template v-else-if="section === 'mcps'">
+              <div v-if="!state.workspaceLoaded" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
+                <p class="text-sm">
+                  MCP connections could not be loaded, so this agent’s MCP connections cannot be shown or changed.
+                </p>
+                <p class="text-sm text-muted">
+                  {{ access.mcps === null ? 'All, including future' : access.mcps.length ? `${access.mcps.length} selected` : 'None' }}{{ Object.keys(access.mcpTools ?? {}).length ? ` · tools limited on ${Object.keys(access.mcpTools).length}` : '' }}
+                </p>
+                <div>
+                  <UiButton size="small" :disabled="workspaceLoading" @click="retryWorkspace">
+                    {{ workspaceLoading ? 'Loading…' : 'Try again' }}
+                  </UiButton>
+                </div>
+              </div>
+              <AgentMcpSection v-else v-model:access="draft.access" :mcps="state.mcps" />
+            </template>
+
+            <template v-else-if="section === 'plugins'">
+              <div v-if="catalogError || grantsError" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
+                <p class="text-sm">
+                  Plugins could not be loaded, so this agent’s plugin access cannot be shown or changed. {{ catalogError || grantsError }}
+                </p>
+                <ul v-if="heldPluginAccess.length" class="grid gap-1 text-sm text-muted" aria-label="Held plugin access">
+                  <li v-for="grant in heldPluginAccess" :key="grant">
+                    Granted instance {{ grant.slice(0, 8) }}…
+                  </li>
+                </ul>
+                <div>
+                  <UiButton size="small" :disabled="catalogLoading" @click="retryCatalog(); loadGrants()">
+                    {{ catalogLoading ? 'Loading…' : 'Try again' }}
+                  </UiButton>
+                </div>
+              </div>
+              <AgentPluginsSection
+                v-else
+                v-model:grants="grants"
+                :agent-id="isNew ? null : id"
+                :packages="catalog.packages"
+                :connections="catalog.connections"
+                :suspended="suspended"
+                :disabled="busy"
+              />
+              <p v-if="!catalogError && !grantablePackages(catalog.packages).length && !catalog.packages.length" class="text-xs text-muted">
+                Plugins add secrets and tools that you grant per agent.
+              </p>
+            </template>
+
+            <template v-else-if="section === 'nodes'">
+              <div v-if="nodesError" class="grid gap-3 rounded-xl border border-line bg-surface p-5" role="alert">
+                <p class="text-sm">
+                  Nodes could not be loaded, so this agent’s node access cannot be shown or changed. {{ nodesError }}
+                </p>
+                <ul class="grid gap-1 text-sm text-muted" aria-label="Held node access">
+                  <li v-if="access.nodes === null">
+                    Can run on all nodes, including future
+                  </li>
+                  <li v-for="node in access.nodes ?? []" :key="`run-${node}`">
+                    Can run on {{ node === LOCAL_NODE_ID ? 'the current runner' : `node ${node.slice(0, 8)}…` }}
+                  </li>
+                  <li v-if="access.nodes?.length === 0">
+                    Cannot run on any node
+                  </li>
+                  <li v-for="node in draft.exclusiveNodes" :key="`exclusive-${node}`">
+                    Can reserve {{ node === LOCAL_NODE_ID ? 'the current runner' : `node ${node.slice(0, 8)}…` }} exclusively
+                  </li>
+                </ul>
+                <div>
+                  <UiButton size="small" :disabled="nodesLoading" @click="retryNodes">
+                    {{ nodesLoading ? 'Loading…' : 'Try again' }}
+                  </UiButton>
+                </div>
+              </div>
+              <AgentNodesSection
+                v-else
+                v-model:access="draft.access"
+                v-model:exclusive-nodes="draft.exclusiveNodes"
+                v-model:node-priorities="draft.nodePriorities"
+                :nodes="nodes"
+                :agent-id="agent?.id"
+              />
+            </template>
+
+            <template v-else-if="section === 'sandbox'">
+              <fieldset class="grid gap-2.5">
+                <legend class="sr-only">
+                  Execution mode
+                </legend>
+                <label
+                  v-for="option in modes"
+                  :key="option.value"
+                  class="grid! grid-cols-[auto_1fr] items-start gap-x-3! gap-y-0.5! rounded-xl border px-4 py-3.5 font-normal! text-ink!"
+                  :class="access.sandbox === option.value ? 'border-accent bg-soft/50' : 'border-line bg-surface'"
+                >
+                  <input
+                    v-model="draft.access.sandbox"
+                    type="radio"
+                    class="mt-1 size-4 w-4!"
+                    :value="option.value"
+                  ><span class="text-sm font-semibold">{{ option.label }}</span>
+                  <small class="col-start-2">{{ option.description }}</small>
+                </label>
+              </fieldset>
+              <p class="text-xs text-muted">
+                {{ isolationNote(backend) }}
+              </p>
+            </template>
+
+            <template v-else-if="section === 'powers'">
+              <div class="flex items-center justify-between gap-4 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
+                <div class="min-w-0">
+                  <p class="flex flex-wrap items-center gap-2 text-sm font-semibold">
+                    Installation management<AccessChip v-if="access.installation" tone="power">
+                      Power
+                    </AccessChip>
+                  </p>
+                  <p class="mt-1 text-xs leading-relaxed text-muted">
+                    Create and change agents (including their permissions), projects, skills, MCP connections and conversations across the whole installation, on behalf of the owner. Applies even when the access above is restricted. Exclusive reservations and plugin grants stay with you.
+                  </p>
+                </div>
+                <UiSwitch v-model="draft.access.installation" power label="Installation management" />
+              </div>
+              <div class="flex items-center justify-between gap-4 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
+                <div class="min-w-0">
+                  <p class="flex flex-wrap items-center gap-2 text-sm font-semibold">
+                    Task delegation<AccessChip v-if="access.delegation" tone="power">
+                      Power
+                    </AccessChip>
+                  </p>
+                  <p class="mt-1 text-xs leading-relaxed text-muted">
+                    Hand tasks from a conversation to new conversations that report back to it, on any coding agent and model. Each runs as this agent, or as another agent whose access this one covers, in its own workspace. Delegated conversations cannot delegate further, and at most 5 work at a time.
+                  </p>
+                </div>
+                <UiSwitch v-model="draft.access.delegation" power label="Task delegation" />
+              </div>
+              <div class="flex items-center justify-between gap-4 rounded-xl border border-power/30 bg-surface px-5 py-4 phone:px-4">
+                <div class="min-w-0">
+                  <p class="text-sm font-semibold">
+                    Exclusive reservation
+                  </p>
+                  <p class="mt-1 text-xs text-muted">
+                    {{ nodesError ? 'Not loaded: nodes could not be loaded' : exclusiveNodes.length ? `Granted on ${names(exclusiveNodes, node => nodeName(nodes.find(item => item.id === node), node), 5)}` : 'Not granted on any node' }} ·
+                    <RouterLink :to="{ query: { section: 'nodes' } }" class="text-accent hover:underline">
+                      Set per node ›
+                    </RouterLink>
+                  </p>
+                </div>
+                <AccessChip :tone="nodesError ? 'unavailable' : exclusiveNodes.length ? 'power' : 'none'">
+                  {{ nodesError ? 'Unavailable' : exclusiveNodes.length ? `${exclusiveNodes.length} ${exclusiveNodes.length === 1 ? 'node' : 'nodes'}` : 'None' }}
+                </AccessChip>
+              </div>
+              <div class="rounded-xl bg-inset px-5 py-4 text-xs leading-relaxed text-muted">
+                <p class="mb-1 flex items-center gap-1.5 font-semibold text-ink">
+                  <Icon :name="Lock" :size="13" />Always available, without settings
+                </p>
+                {{ alwaysAvailable }}
+              </div>
+            </template>
+
+            <template v-else-if="section === 'advanced'">
+              <label class="flex-row! items-center gap-2! text-sm font-normal! text-ink!">
+                <input
+                  type="checkbox"
+                  class="size-4 w-4!"
+                  :checked="draft.timeoutMinutes === 0"
+                  @change="draft.timeoutMinutes = ($event.target as HTMLInputElement).checked ? 0 : 120"
+                >No time limit
+              </label>
+              <label v-if="draft.timeoutMinutes !== 0" class="max-w-60">Time limit (minutes)<input
+                v-model.number="draft.timeoutMinutes"
+                type="number"
+                min="1"
+                max="720"
+                required
+                :aria-invalid="Boolean(fieldErrors.advanced)"
+              ></label>
+              <p class="text-xs text-muted">
+                Runs that reach the limit stop.
+              </p>
+            </template>
+          </section>
+        </div>
       </div>
     </div>
 
     <div
       v-if="loaded && !loadError && !notFound && (dirty || isNew || serverError || conflict)"
+      ref="saveBar"
       class="sticky bottom-0 z-10 -mx-2 flex flex-wrap items-center gap-3 rounded-t-xl border border-b-0 border-line bg-raised px-5 py-3.5 shadow-lift phone:-mx-1 phone:px-4 phone:pb-[max(14px,env(safe-area-inset-bottom))]"
       role="region"
       aria-label="Unsaved changes"
@@ -1619,17 +1645,17 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
       @close="review = null"
       @confirm="commit"
     />
-    <Modal v-if="pendingLeave" title="Discard unsaved changes?" @close="pendingLeave = null">
+    <Modal v-if="pendingLeave" title="Discard unsaved changes?" @close="resolveLeave(false)">
       <div class="px-6.5 py-6 phone:p-5">
         <p class="text-sm">
           {{ changed.length }} unsaved {{ changed.length === 1 ? 'change' : 'changes' }} to this agent will be lost.
         </p>
       </div>
       <footer class="modal-actions sticky bottom-0 flex justify-end gap-2.5 border-t border-line bg-surface px-6.5 py-4.5 phone:flex-wrap phone:px-5 phone:py-4">
-        <UiButton @click="pendingLeave = null">
+        <UiButton @click="resolveLeave(false)">
           Keep editing
         </UiButton>
-        <UiButton variant="danger" @click="confirmLeave">
+        <UiButton variant="danger" @click="resolveLeave(true)">
           Discard changes
         </UiButton>
       </footer>

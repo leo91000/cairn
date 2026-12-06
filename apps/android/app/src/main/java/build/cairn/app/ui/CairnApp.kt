@@ -763,6 +763,15 @@ private fun WorkspaceApp(
                             composable("settings") {
                                 SettingsScreen(vm, state) { nav.navigate(it) }
                             }
+                            composable("settings/notifications") {
+                                Page { NotificationSettings(vm) }
+                            }
+                            composable("settings/account") {
+                                Page { AccountSettings(vm, state) }
+                            }
+                            composable("settings/appearance") {
+                                Page { AppearanceSettings(vm) }
+                            }
                             if (state.isOwner)
                                 composable("coding-agent-configuration/{provider}") { entry ->
                                     CodingAgentConfigurationScreen(

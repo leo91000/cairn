@@ -12,7 +12,6 @@ import PluginReview from '../components/PluginReview.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import {
-  ArrowLeft,
   ArrowUpRight,
   BookOpen,
   ChevronRight,
@@ -70,7 +69,7 @@ interface Card {
 const tones = {
   ok: 'bg-[light-dark(#dff3ee,#163a33)] text-success',
   muted: 'bg-hover text-muted',
-  coral: 'bg-coral-soft text-coral',
+  coral: 'bg-coral-soft text-danger',
   warn: 'bg-warning-surface text-warning',
 }
 
@@ -171,12 +170,9 @@ async function install() {
 </script>
 
 <template>
-  <div class="mx-auto w-full max-w-260 px-8 pb-16 pt-8 phone:px-4 phone:pb-32 phone:pt-[max(18px,env(safe-area-inset-top))]">
-    <RouterLink to="/atelier" class="inline-flex items-center gap-1.5 text-xs font-medium text-muted hover:text-ink">
-      <Icon :name="ArrowLeft" :size="14" />Atelier
-    </RouterLink>
-    <div class="mt-3 flex items-end justify-between gap-4 phone:flex-wrap">
-      <div>
+  <div class="@container mx-auto w-full max-w-260 px-8 pb-16 pt-8 phone:px-4 phone:pb-32 phone:pt-[max(18px,env(safe-area-inset-top))]">
+    <div class="flex flex-wrap items-end justify-between gap-4">
+      <div class="min-w-0">
         <h1 class="font-heading text-[28px]! font-extrabold leading-none! tracking-[-0.03em]!">
           Plugins
         </h1>
@@ -184,7 +180,7 @@ async function install() {
           Give your agents new abilities and new places to work. Plugins run in an isolated Luau sandbox and only get the access you approve.
         </p>
       </div>
-      <div class="flex shrink-0 items-center gap-1">
+      <div class="flex flex-wrap items-center gap-1">
         <a
           :href="guide"
           target="_blank"
@@ -240,7 +236,7 @@ async function install() {
               <span v-if="item.effort" class="inline-flex h-5.5 items-center rounded-full px-2.25 text-2xs font-semibold" :class="item.effort.tone === 'warn' ? 'bg-warning-surface text-warning' : 'bg-soft text-accent'">
                 {{ item.effort.label }}
               </span>
-              <span v-if="item.requests" class="inline-flex h-5.5 items-center rounded-full bg-coral-soft px-2.25 text-2xs font-semibold text-coral">
+              <span v-if="item.requests" class="inline-flex h-5.5 items-center rounded-full bg-coral-soft px-2.25 text-2xs font-semibold text-danger">
                 {{ item.requests }} request{{ item.requests > 1 ? 's' : '' }}
               </span>
               <span class="text-2xs text-muted">{{ item.meta }}</span>

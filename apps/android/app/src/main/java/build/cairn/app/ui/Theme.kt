@@ -202,9 +202,9 @@ internal data class CairnSignal(
 internal val LightSignal =
     CairnSignal(
         answer = Color(0xFF7150A0),
-        attention = Color(0xFFE2512F),
+        attention = Color(0xFFB93815),
         attentionSoft = Color(0xFFFBE6DF),
-        success = Color(0xFF1E8A57),
+        success = Color(0xFF187047),
         warning = Color(0xFF8A6412),
         warningSoft = Color(0xFFFFF0B5),
         ink = Color(0xFF16151D),

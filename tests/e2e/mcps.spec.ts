@@ -1,15 +1,18 @@
 import type { Page } from '@playwright/test'
 import { mcpProvider } from '../fixtures/mcp-provider'
+import { renderedTextContrast } from '../fixtures/text-contrast'
 import {
   signIn as authenticateWorkspace,
   createAgent,
   expect,
   expectSingleScroll,
+  expectUncovered,
   openAgentSection,
   isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
+import { expectNewConversationFocusHandoff } from './navigation'
 
 function connectionState(page: Page) {
   return page.getByTestId('mcp-state')
@@ -17,7 +20,285 @@ function connectionState(page: Page) {
 
 test.describe.configure({ mode: 'parallel' })
 
-type OAuthDepartureProbe = { kind: 'background' } | { kind: 'offer', closed: boolean }
+test('New conversation returns focus to an unsaved MCP field or opens the composer', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 844 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Original keyboard MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  await page.goto(workspacePath(`/mcps/${connection.id}?section=server`))
+  await authenticateWorkspace(page)
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved keyboard MCP')
+  await expectNewConversationFocusHandoff(page, name)
+})
+
+test('cancelling keyboard palette navigation returns to the edited MCP field', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 844 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Original keyboard MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  const editor = `${workspace.url}${workspacePath(`/mcps/${connection.id}?section=server`)}`
+  await page.goto(editor)
+  await authenticateWorkspace(page)
+  const name = page.getByLabel('Name', { exact: true })
+  await name.fill('Unsaved keyboard MCP')
+
+  async function goToRules() {
+    await page.keyboard.press('Control+k')
+    const palette = page.getByRole('dialog', { name: 'Search and commands' })
+    await palette.getByRole('combobox').fill('rules')
+    await expect(palette.getByRole('option', { selected: true })).toContainText('Go to Rules')
+    await page.keyboard.press('Enter')
+    const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+    await expect(discard).toBeVisible()
+    return discard
+  }
+
+  const discard = await goToRules()
+  await page.keyboard.press('Escape')
+  await expect(discard).toBeHidden()
+  await expect(page).toHaveURL(editor)
+  await expect(name).toHaveValue('Unsaved keyboard MCP')
+  await expect(name).toBeFocused()
+
+  await (await goToRules()).getByRole('button', { name: 'Discard changes', exact: true }).press('Enter')
+  await expect(page).toHaveURL(`${workspace.url}${workspacePath('/rules')}`)
+  await expect(page.getByRole('heading', { name: 'Rules', level: 1, exact: true })).toBeFocused()
+})
+
+test('compact MCP Overview controls precede the section list in Tab order', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 844 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Compact overview MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  await page.goto(workspacePath(`/mcps/${connection.id}`))
+  await authenticateWorkspace(page)
+
+  const overview = page.getByRole('region', { name: 'Overview', exact: true })
+  const sections = page.getByRole('navigation', { name: 'MCP sections' })
+  const server = sections.getByRole('button', { name: /^Server/ })
+  const tools = overview.getByRole('button', { name: /tools enabled/ })
+  expect((await tools.boundingBox())!.y).toBeLessThan((await server.boundingBox())!.y)
+  await page.getByRole('button', { name: `Actions for ${connection.name}` }).focus()
+  for (const next of [
+    tools,
+    overview.getByRole('button', { name: /agents? with access/i }).first(),
+    overview.getByRole('button', { name: 'Copy server URL' }),
+    overview.getByRole('button', { name: /Sign-in/ }),
+    overview.getByRole('button', { name: /Agents with access/ }).last(),
+    server,
+  ]) {
+    await page.keyboard.press('Tab')
+    await expect(next).toBeFocused()
+  }
+})
+
+test('MCP Overview section headings meet AA contrast in both themes', async ({ page, workspace }) => {
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'MCP section contrast',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  await page.goto(workspacePath(`/mcps/${connection.id}`))
+  await authenticateWorkspace(page)
+  const sections = page.getByRole('navigation', { name: 'MCP sections' })
+
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme })
+    for (const name of ['Connection', 'Access', 'Advanced']) {
+      const label = sections.getByText(name, { exact: true })
+      await expect(label).toBeVisible()
+      await expect.poll(() => renderedTextContrast(label), { message: `${name} in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+    }
+  }
+})
+
+test('compact MCP health, last-checked labels and tool identifiers meet AA contrast in both themes', async ({ page, workspace }) => {
+  const provider = await mcpProvider()
+  try {
+    const connection = await workspace.api('/api/mcps', 'POST', {
+      name: 'Contrast fixture MCP',
+      transport: 'http',
+      url: `${provider.origin}/mcp`,
+      auth: 'bearer',
+      token: 'fixture-access-token',
+      allowPrivateNetwork: true,
+    })
+    expect(await workspace.api(`/api/mcps/${connection.id}/test`, 'POST', {})).toMatchObject({
+      state: 'connected',
+      checkedAt: expect.any(Number),
+    })
+
+    await page.setViewportSize({ width: 1100, height: 844 })
+    await page.goto(workspacePath('/mcps'))
+    await authenticateWorkspace(page)
+    const row = page.locator('.mcp-row').filter({ has: page.getByRole('link', { name: connection.name, exact: true }) })
+    const labels = [
+      row.getByText('Connected', { exact: true }).filter({ visible: true }),
+      row.getByText(/^Checked /).filter({ visible: true }),
+    ]
+
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme })
+      for (const hover of [false, true]) {
+        if (hover)
+          await row.hover()
+        else
+          await page.getByRole('heading', { name: 'MCPs', level: 1 }).hover()
+
+        for (const label of labels) {
+          await expect(label).toBeVisible()
+          await expect.poll(() => renderedTextContrast(label), { message: `${colorScheme} contrast${hover ? ' on hover' : ''}` }).toBeGreaterThanOrEqual(4.5)
+        }
+      }
+    }
+
+    await page.goto(workspacePath(`/mcps/${connection.id}?section=tools`))
+    await expect(page.getByText('Echo message', { exact: true })).toBeVisible()
+    const identifier = page.locator('.mcp-tool code').filter({ hasText: /^echo$/ })
+    await expect(identifier).toBeVisible()
+    for (const colorScheme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme })
+      await expect.poll(() => renderedTextContrast(identifier), { message: `MCP tool identifier in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
+    }
+  }
+  finally {
+    await provider.close()
+  }
+})
+
+test('Overview returns keyboard focus to the compact MCP section control', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 440 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Keyboard focus MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  await page.goto(workspacePath(`/mcps/${connection.id}`))
+  await authenticateWorkspace(page)
+
+  const control = page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Network/ })
+  await control.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Network', level: 2, exact: true })).toBeFocused()
+  await page.getByRole('link', { name: 'Overview', exact: true }).press('Enter')
+  await expect(control).toBeFocused()
+  await expect(control).toBeInViewport({ ratio: 1 })
+})
+
+test('browser Back from compact MCP Server restores its control and keeps the draft', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 920, height: 844 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Browser Back MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  const overview = workspacePath(`/mcps/${connection.id}`)
+  await page.goto(overview)
+  await authenticateWorkspace(page)
+
+  const server = page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Server/ })
+  await server.press('Enter')
+  await expect(page.getByRole('link', { name: 'Overview', exact: true })).toBeVisible()
+  const name = page.getByRole('textbox', { name: 'Name', exact: true })
+  await name.fill('Unsaved MCP name')
+  await expect(name).toBeFocused()
+
+  await page.goBack()
+  await expect(page).toHaveURL(overview)
+  await expect(server).toBeFocused()
+  await expect(server).toBeInViewport({ ratio: 1 })
+  await expect(page.getByRole('button', { name: 'Discard', exact: true })).toBeVisible()
+  await server.press('Enter')
+  await expect(name).toHaveValue('Unsaved MCP name')
+})
+
+test('MCP section navigation keeps keyboard focus when resizing', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 800 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Resize focus MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  await page.goto(workspacePath(`/mcps/${connection.id}`))
+  await authenticateWorkspace(page)
+
+  const toolsCard = page.getByRole('region', { name: 'Overview', exact: true }).getByRole('button', { name: /tools enabled/ })
+  await toolsCard.focus()
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(toolsCard).toBeFocused()
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await expect(toolsCard).toBeFocused()
+
+  const sections = page.getByRole('navigation', { name: 'MCP sections' })
+  const activeSection = sections.getByRole('button', { name: /^Server/ })
+  const overview = sections.getByRole('button', { name: 'Overview', exact: true })
+  await overview.focus()
+  await expect(overview).toBeFocused()
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(overview).toBeHidden()
+  await expect(page.getByRole('heading', { name: connection.name, level: 1, exact: true })).toBeFocused()
+
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await activeSection.click()
+  await overview.focus()
+  await page.keyboard.press('Tab')
+  await expect(activeSection).toBeFocused()
+
+  await page.setViewportSize({ width: 920, height: 800 })
+  await expect(page.getByRole('link', { name: 'Overview', exact: true })).toBeFocused()
+  await page.setViewportSize({ width: 1440, height: 800 })
+  await expect(activeSection).toBeFocused()
+
+  await page.setViewportSize({ width: 720, height: 320 })
+  await expect(page.getByRole('link', { name: 'Overview', exact: true })).toBeFocused()
+  const name = page.getByLabel('Name', { exact: true })
+  await page.keyboard.press('Tab')
+  await expect(name).toBeFocused()
+  await page.keyboard.type('X')
+  await expect(page.getByRole('region', { name: 'Unsaved changes' })).toBeVisible()
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Remote URL', exact: true })).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Command in the agent VM', exact: true })).toBeFocused()
+  await page.keyboard.press('Tab')
+  const url = page.getByLabel('Server URL', { exact: true })
+  await expect(url).toBeFocused()
+  await expectUncovered(url)
+})
+
+test('MCP Overview reveals Network when its focused control moves below the viewport', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 1440, height: 844 })
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Network focus MCP',
+    transport: 'http',
+    url: 'https://example.com/mcp',
+    auth: 'none',
+  })
+  await page.goto(workspacePath(`/mcps/${connection.id}`))
+  await authenticateWorkspace(page)
+
+  const control = page.getByRole('navigation', { name: 'MCP sections' }).getByRole('button', { name: /^Network/ })
+  await control.focus()
+  await expect(control).toBeInViewport({ ratio: 1 })
+  await page.setViewportSize({ width: 641, height: 720 })
+  await expect(control).toBeFocused()
+  await expect(control).toBeInViewport({ ratio: 1 })
+})
+
+type OAuthDepartureProbe = { kind: 'background' } | { kind: 'authorization-abort' } | { kind: 'offer', closed: boolean }
 
 declare global {
   interface Window { cairnOAuthProbe: (probe: OAuthDepartureProbe) => Promise<void> }
@@ -74,6 +355,45 @@ test('failed saves keep feedback visible above a scrolled MCP form', async ({ pa
   expect(await dialog.locator('.modal-inner').evaluate(element => element.scrollTop)).toBeGreaterThan(0)
   await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue('Preserved MCP')
   expect(saves).toBe(1)
+})
+
+test('the MCP save bar leaves a pressed editor button in place until release', async ({ page, workspace }) => {
+  const connection = await workspace.api('/api/mcps', 'POST', {
+    name: 'Sticky save bar fixture',
+    transport: 'stdio',
+    command: 'printf',
+    args: Array.from({ length: 10 }, (_, index) => `arg-${index}`),
+    auth: 'none',
+  })
+  await page.setViewportSize({ width: 390, height: 440 })
+  await page.goto(workspacePath(`/mcps/${connection.id}`))
+  await authenticateWorkspace(page)
+  await page.getByRole('button', { name: /^Server/ }).click()
+  await page.getByLabel('Command', { exact: true }).fill('echo')
+  const save = page.getByRole('region', { name: 'Unsaved changes' })
+  await expect(save).toBeVisible()
+  await page.evaluate(() => document.fonts.ready)
+  // The save bar's resize observer schedules focus scrolling for the next frame.
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+  }))
+
+  const add = page.getByRole('button', { name: 'Add argument', exact: true })
+  const point = await add.evaluate((button) => {
+    const scroller = button.closest('.page')!
+    const footer = scroller.querySelector('[aria-label="Unsaved changes"]')!
+    scroller.scrollTop += button.getBoundingClientRect().top - footer.getBoundingClientRect().top + 5
+    const rect = button.getBoundingClientRect()
+    return { x: rect.left + rect.width / 2, y: footer.getBoundingClientRect().top - 2 }
+  })
+  const hitsAdd = () => add.evaluate((button, { x, y }) => button.contains(document.elementFromPoint(x, y)), point)
+  expect(await hitsAdd()).toBe(true)
+  await page.mouse.move(point.x, point.y)
+  await page.mouse.down()
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve(null))))
+  expect(await hitsAdd()).toBe(true)
+  await page.mouse.up()
+  await expect(page.getByRole('textbox', { name: 'Argument 11', exact: true })).toBeVisible()
 })
 
 test('workspace consent shows the signed-in account and defaults to the current installation', async ({ page, workspace }) => {
@@ -150,10 +470,16 @@ for (const pending of ['authorization', 'offer'] as const) {
     const name = `Slow OAuth (${pending})`
     let backgroundRequests = 0
     const closedOffers: boolean[] = []
+    const authorizationAborted = Promise.withResolvers<void>()
     const offerCompleted = Promise.withResolvers<void>()
     await page.exposeFunction('cairnOAuthProbe', (probe: OAuthDepartureProbe) => {
       if (probe.kind === 'background') {
         backgroundRequests++
+        return
+      }
+
+      if (probe.kind === 'authorization-abort') {
+        authorizationAborted.resolve()
         return
       }
 
@@ -166,16 +492,17 @@ for (const pending of ['authorization', 'offer'] as const) {
       const request = window.fetch
       window.fetch = (...args) => {
         const path = args[0]
-        if (typeof path === 'string' && path.endsWith('/direct/authorize')) {
-          const signal = args[1]?.signal
-          if (signal?.aborted) {
+        const signal = args[1]?.signal
+        if (signal && typeof path === 'string' && path.endsWith('/direct/authorize')) {
+          const abort = () => {
             departing = true
+            void window.cairnOAuthProbe({ kind: 'authorization-abort' })
           }
-          else {
-            signal?.addEventListener('abort', () => {
-              departing = true
-            }, { once: true })
-          }
+
+          if (signal.aborted)
+            abort()
+          else
+            signal.addEventListener('abort', abort, { once: true })
         }
 
         const background = typeof path === 'string' && (path === '/api/installations' || path.endsWith('/tasks/activity') || path.endsWith('/direct/authorize'))
@@ -226,7 +553,6 @@ for (const pending of ['authorization', 'offer'] as const) {
       },
     })
     const errors: string[] = []
-    let directCancelled = false
     let directCancellationUrl: string | undefined
     let directCancellationReason: string | undefined
     page.on('pageerror', error => errors.push(error.message))
@@ -243,7 +569,6 @@ for (const pending of ['authorization', 'offer'] as const) {
       const directCompleted = Promise.withResolvers<void>()
       page.on('requestfailed', (request) => {
         if (request.url().endsWith('/direct/authorize')) {
-          directCancelled = true
           directCancellationUrl = request.url()
           directCancellationReason = request.failure()?.errorText
         }
@@ -269,8 +594,10 @@ for (const pending of ['authorization', 'offer'] as const) {
       const row = page.locator('.mcp-row').filter({ hasText: name })
       const connecting = row.getByRole('button', { name: `Sign in to ${name}`, exact: true }).click()
       await authorizing.promise
+      // The abort signal is observable even when route fulfillment races the
+      // browser's requestfailed event.
       if (pending === 'authorization')
-        await directCompleted.promise
+        await Promise.all([authorizationAborted.promise, directCompleted.promise])
       else
         await offerCompleted.promise
 
@@ -289,8 +616,6 @@ for (const pending of ['authorization', 'offer'] as const) {
       expect(backgroundRequests).toBe(0)
       if (pending === 'offer')
         expect(closedOffers).toEqual([true])
-      else
-        expect(directCancelled).toBe(true)
       // WebKit reports this held, cancelled fetch as an access-control page error.
       const expectedWebKitCancellation = browserName === 'webkit'
         && pending === 'authorization'
@@ -320,6 +645,7 @@ for (const pending of ['authorization', 'offer'] as const) {
 }
 
 test('adds, signs in, narrows tools and shows agent access for MCP connections on desktop and mobile', async ({ page, workspace }, testInfo) => {
+  test.setTimeout(90000)
   const provider = await mcpProvider()
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
@@ -358,7 +684,9 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     // The provider requires a document navigation. Use workspace links from here
     // so the journey doesn't interrupt unrelated background requests with reloads.
     const documentTimeOrigin = await page.evaluate(() => performance.timeOrigin)
-    const atelierSections = page.getByRole('navigation', { name: 'Atelier sections' })
+    const settingsSections = page.getByRole('navigation', { name: 'Settings sections' })
+    const integrations = page.getByRole('navigation', { name: 'Integrations', exact: true })
+    const backToSettings = page.getByRole('main').getByRole('link', { name: 'Back to settings', exact: true })
     const backToMcps = page.getByRole('link', { name: 'Back to MCPs', exact: true })
     const designWorkspace = page.getByRole('link', { name: 'Design workspace', exact: true })
     const mcpSections = page.getByRole('navigation', { name: 'MCP sections' })
@@ -391,8 +719,20 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     }
 
     await backToMcps.click()
-    await atelierSections.getByRole('link', { name: 'Agents', exact: true }).click()
+    await backToSettings.click()
+    await settingsSections.getByRole('link', { name: 'Agents', exact: true }).click()
     await page.getByRole('link', { name: 'New agent', exact: true }).click()
+    for (const width of [680, 768]) {
+      await page.setViewportSize({ width, height: 900 })
+      const nameBox = await page.getByLabel('Name', { exact: true }).boundingBox()
+      expect(nameBox?.width ?? 0).toBeGreaterThanOrEqual(240)
+      const headingBox = await page.getByRole('heading', { level: 1 }).boundingBox()
+      expect(headingBox?.width ?? 0).toBeGreaterThanOrEqual(100)
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+      await expect.poll(() => page.locator('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    }
+
+    await page.setViewportSize({ width: 390, height: 844 })
     await page.getByLabel('Name', { exact: true }).fill('MCP reader')
     await openAgentSection(page, 'MCP & tools')
     await page.getByRole('group', { name: 'MCP connections access' }).getByRole('button', { name: 'Choose', exact: true }).click()
@@ -406,12 +746,37 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     const reader = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === agentId)
     expect(reader.access.mcpTools).toEqual({ [reader.access.mcps[0]]: ['echo'] })
 
+    // Existing non-main agent headers with Rules, Chat and Delete keep their title and avoid pane overflow at 680 px.
+    await page.setViewportSize({ width: 680, height: 900 })
+    const agentHeadingBox = await page.getByRole('heading', { name: 'MCP reader', level: 1 }).boundingBox()
+    expect(agentHeadingBox?.width ?? 0).toBeGreaterThanOrEqual(100)
+    await expect.poll(() => page.locator('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+
     // The connection lists the agents that reach it and links to their access.
     await page.getByRole('link', { name: 'Back to agents', exact: true }).click()
-    await atelierSections.getByRole('link', { name: 'MCPs', exact: true }).click()
+    await settingsSections.getByRole('link', { name: 'Integrations', exact: true }).click()
+    await integrations.getByRole('link', { name: 'MCPs', exact: true }).click()
     await designWorkspace.click()
     await mcpSections.getByRole('button', { name: /^Agents/ }).click()
     await expect(page).toHaveURL(new RegExp(`/mcps/${id}\\?section=agents$`))
+
+    // Tablet widths beside the sidebar switch MCP editor and header to compact layout without pane overflow.
+    for (const width of [680, 768]) {
+      await page.setViewportSize({ width, height: 900 })
+      const agentsRegion = page.getByRole('region', { name: 'Agents', exact: true })
+      const box = await agentsRegion.boundingBox()
+      expect(box?.width ?? 0).toBeGreaterThanOrEqual(240)
+      const mcpHeadingBox = await page.getByRole('heading', { name: 'Design workspace', level: 1 }).boundingBox()
+      expect(mcpHeadingBox?.width ?? 0).toBeGreaterThanOrEqual(100)
+      await expect(page.getByRole('switch', { name: 'Available to agents', exact: true })).toBeVisible()
+      await expect(page.getByText('Available to agents', { exact: true })).toBeVisible()
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+      await expect.poll(() => page.locator('main').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+    }
+
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect(page.getByRole('switch', { name: 'Available to agents', exact: true })).toBeVisible()
+    await expect(page.getByText('Available to agents', { exact: true })).toBeVisible()
     const reach = page.getByRole('region', { name: 'Agents', exact: true })
     await expect(reach.getByText('MCP reader', { exact: true })).toBeVisible()
     await expect(reach.getByText('1 of 1 tool', { exact: true })).toBeVisible()
@@ -445,6 +810,14 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     await expect(row).toHaveAttribute('data-health', 'connected')
     await expect(row).toContainText('1 of 2')
     await page.screenshot({ path: testInfo.outputPath('dark-1440-list.png'), animations: 'disabled' })
+    await page.setViewportSize({ width: 1100, height: 844 })
+    await expect(row.getByText('1/2 tools', { exact: true })).toBeInViewport({ ratio: 1 })
+    await expect(row.getByText(/^\d+ agents?$/).filter({ visible: true })).toBeInViewport({ ratio: 1 })
+    // Narrow desktops switch to compact rows so connection names keep readable width beside the sidebar.
+    await page.setViewportSize({ width: 920, height: 900 })
+    const nameBox = await row.getByRole('link', { name: 'Design workspace', exact: true }).boundingBox()
+    expect(nameBox?.width ?? 0).toBeGreaterThanOrEqual(100)
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
 
     // A pasted command keeps its variables and opens on its own page once added.
     await page.setViewportSize({ width: 390, height: 844 })
@@ -498,6 +871,7 @@ test('adds, signs in, narrows tools and shows agent access for MCP connections o
     // The open actions menu floats above the header instead of squeezing the name.
     await designWorkspace.click()
     const heading = page.getByRole('heading', { name: 'Design workspace', exact: true, level: 1 })
+    await expect(heading).toBeVisible()
     const closedHeading = await heading.boundingBox()
     await page.getByRole('button', { name: 'Actions for Design workspace' }).click()
     await expect(page.getByRole('menuitem', { name: 'Remove credentials', exact: true })).toBeVisible()
@@ -2242,16 +2616,16 @@ test('discarding a draft continues the original browser Back navigation', async 
     command: 'node',
     args: ['history.js'],
   })
-  await page.goto(workspacePath('/agents'))
+  await page.goto(workspacePath('/connections'))
   await authenticateWorkspace(page)
-  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'MCPs', exact: true }).click()
   await page.getByRole('link', { name, exact: true }).click()
   await page.getByRole('switch', { name: 'Available to agents' }).click()
   await page.evaluate(() => history.back())
   await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard changes' }).click()
   await expect(page).toHaveURL(url => url.pathname.endsWith('/mcps'))
   await page.evaluate(() => history.back())
-  await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+  await expect(page).toHaveURL(url => url.pathname.endsWith('/connections'))
 })
 
 test('a browser history jump between connections asks before discarding edits', async ({ page, workspace }) => {
@@ -2269,7 +2643,7 @@ test('a browser history jump between connections asks before discarding edits', 
   const dialog = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
   await expect(dialog).toBeVisible()
   await dialog.getByRole('button', { name: 'Discard changes', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Earlier connection', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Earlier connection', exact: true })).toBeFocused()
 })
 
 test('a late test result cannot restore a deleted connection when refreshing fails', async ({ page, workspace }) => {
@@ -2313,9 +2687,9 @@ test('a late deletion does not change the destination chosen with Back', async (
   await useRelayForHttpMocks(page)
   const name = 'Delayed deletion'
   const created = await workspace.api('/api/mcps', 'POST', { name, transport: 'stdio', command: 'printf' })
-  await page.goto(workspacePath('/agents'))
+  await page.goto(workspacePath('/connections'))
   await authenticateWorkspace(page)
-  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'MCPs', exact: true }).click()
   await page.getByRole('link', { name, exact: true }).click()
 
   const received = Promise.withResolvers<void>()
@@ -2333,7 +2707,7 @@ test('a late deletion does not change the destination chosen with Back', async (
     await page.evaluate(() => history.back())
     await expect(page).toHaveURL(url => url.pathname.endsWith('/mcps'))
     await page.evaluate(() => history.back())
-    await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+    await expect(page).toHaveURL(url => url.pathname.endsWith('/connections'))
     const refreshed = page.waitForResponse(async (response) => {
       if (!response.url().endsWith('/api/mcps') || response.request().method() !== 'GET' || !response.ok())
         return false
@@ -2348,7 +2722,7 @@ test('a late deletion does not change the destination chosen with Back', async (
   }
 
   await expect(page.getByText('MCP deleted', { exact: true })).toBeVisible()
-  await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+  await expect(page).toHaveURL(url => url.pathname.endsWith('/connections'))
   expect(await workspace.api('/api/mcps')).not.toContainEqual(expect.objectContaining({ id: created.id }))
 })
 
@@ -2379,9 +2753,9 @@ test('a saved OAuth addition does not start sign-in after the user goes Back', a
     return route.fulfill({ status: 400, json: { error: 'Unexpected sign-in' } })
   })
 
-  await page.goto(workspacePath('/agents'))
+  await page.goto(workspacePath('/connections'))
   await authenticateWorkspace(page)
-  await page.getByRole('navigation', { name: 'Atelier sections' }).getByRole('link', { name: 'MCPs', exact: true }).click()
+  await page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'MCPs', exact: true }).click()
   await page.getByRole('button', { name: 'Add MCP', exact: true }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByLabel('Server URL, command or JSON config').fill('https://detached.example.test/mcp')
@@ -2389,14 +2763,14 @@ test('a saved OAuth addition does not start sign-in after the user goes Back', a
     await dialog.getByRole('button', { name: 'Add and sign in', exact: true }).click()
     await received.promise
     await page.evaluate(() => history.back())
-    await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+    await expect(page).toHaveURL(url => url.pathname.endsWith('/connections'))
   }
   finally {
     release.resolve()
   }
 
   await expect(page.getByText('Connection saved.', { exact: true })).toBeVisible()
-  await expect(page).toHaveURL(url => url.pathname.endsWith('/agents'))
+  await expect(page).toHaveURL(url => url.pathname.endsWith('/connections'))
   expect(signIns).toBe(0)
   expect(await workspace.api('/api/mcps')).toContainEqual(expect.objectContaining({ name: 'Detached OAuth', auth: 'oauth' }))
 })

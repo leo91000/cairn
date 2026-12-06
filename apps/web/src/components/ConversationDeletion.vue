@@ -5,6 +5,7 @@ import { deleteChat } from '../../../../packages/contracts/generated/deleteChat'
 import { api, state } from '../api'
 import { cacheScope, forgetHistory, removeRunLogs } from '../history-cache'
 import { cacheSession } from '../use-live-run'
+import { forgetConversationDrafts } from '../workspace-drafts'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
 
@@ -18,14 +19,15 @@ async function remove() {
     return
   deleting.value = true
   error.value = ''
+  const { id, slug } = props.chat
+  const installationId = state.installationId
+  const installationSlug = state.installationSlug
   try {
-    await deleteChat(api, { chatId: props.chat.id, confirm: true })
-    const draftScope = state.installationId ? `${state.installationId}:` : ''
-    sessionStorage.removeItem(`cairn-chat-draft:${draftScope}${props.chat.id}`)
-    sessionStorage.removeItem(`cairn-chat-draft:${draftScope}${props.chat.id}:plan`)
+    await deleteChat(api, { chatId: id, confirm: true })
+    forgetConversationDrafts(installationId, id, slug, installationSlug)
     // Its saved copy goes at once, as on Android; other devices drop it from list changes.
     const scope = await cacheScope(cacheSession()).catch(() => undefined)
-    for (const key of new Set([props.chat.slug || props.chat.id, props.chat.id])) {
+    for (const key of new Set([slug || id, id])) {
       if (scope)
         void forgetHistory(scope, `/chats/${key}/stream`)
     }
@@ -33,7 +35,7 @@ async function remove() {
     if (scope)
       void removeRunLogs(scope)
 
-    emit('deleted', props.chat.id)
+    emit('deleted', id)
   }
   catch (e) {
     error.value = (e as Error).message

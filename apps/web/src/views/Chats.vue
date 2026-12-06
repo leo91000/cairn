@@ -24,6 +24,7 @@ import {
 import { useRoute, useRouter } from 'vue-router'
 import { providers } from '../../../../packages/contracts/accounts'
 import { latestArtifacts } from '../../../../packages/contracts/artifacts'
+import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
 import { compactChat } from '../../../../packages/contracts/generated/compactChat'
 import { createChat } from '../../../../packages/contracts/generated/createChat'
 import { deleteChatMessage } from '../../../../packages/contracts/generated/deleteChatMessage'
@@ -55,6 +56,7 @@ import {
   MAX_MESSAGE_SIZE,
   validateSelection,
 } from '../attachments'
+import { rememberWorkingDraft } from '../beacon-location'
 import {
   chatDelivery,
   chatWaitNotice,
@@ -107,6 +109,7 @@ import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
+import { takeTransferredConversationText } from '../draft-transfer'
 import { launchFirstMessage } from '../first-send'
 import {
   ArrowUp,
@@ -138,6 +141,7 @@ import {
   X,
 } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
+import { takeLegacyDraft } from '../legacy-draft-location'
 import { modelCatalogs } from '../models'
 import { useReadWhileOpen } from '../reads'
 import { useRetryState } from '../run-retry'
@@ -159,27 +163,40 @@ import {
 import { delegatedChatsKey, openSubagentKey, subagentState } from '../subagents'
 import { iconButton } from '../ui'
 import { useLiveRun } from '../use-live-run'
+import { workspaceActionsKey } from '../workspace-actions'
+import {
+  activeWorkingDraftId,
+  captureWorkspaceDraftScope,
+  migrateWorkspaceDraft,
+  onDraftCleanup,
+  prepareWorkspaceDraftSend,
+  readWorkspaceDraft,
+  reconcileConversationDraft,
+  saveWorkspaceDraft,
+  workspaceDraftKey,
+  workspaceDraftStorageScope,
+} from '../workspace-drafts'
 import { chatPath } from '../workspace-links'
 
 const router = useRouter()
 const route = useRoute()
+const workspaceActions = inject(workspaceActionsKey)
 const detail = ref<ChatDetail | null>(null)
 const recoverable = computed(() => detail.value?.lifecycle === 'trash' && (detail.value?.purgeAt ?? 0) > Date.now())
 const inactive = computed(() => !!detail.value?.lifecycle && detail.value.lifecycle !== 'active')
 const chatId = computed(() => typeof route.params.id === 'string' ? route.params.id : undefined)
 const draftAgent = computed(() => !chatId.value && typeof route.query.agent === 'string' ? route.query.agent : '')
 const draftProject = computed(() => !chatId.value && typeof route.query.project === 'string' ? route.query.project : '')
-const selectedChatId = computed(() => {
+const resolvedChat = computed(() => {
   const key = chatId.value
   if (!key)
-    return undefined
-  const known = chats.value.find(chat => chat.id === key || chat.slug === key)
-  if (known)
-    return known.id
-  if (detail.value && (detail.value.id === key || detail.value.slug === key))
-    return detail.value.id
-  return key
+    return
+
+  return chats.value.find(chat => chat.id === key || chat.slug === key)
+    ?? (detail.value && (detail.value.id === key || detail.value.slug === key) ? detail.value : undefined)
 })
+const selectedChatId = computed(() => resolvedChat.value?.id ?? chatId.value)
+const resolvedChatSlug = computed(() => resolvedChat.value?.slug)
 // While a conversation opens, the header names it from the Fil.
 const listed = computed(() => chats.value.find(chat => chat.id === selectedChatId.value))
 const heading = computed(() => detail.value ?? listed.value)
@@ -615,10 +632,6 @@ const phoneDescription = computed(() => [
   connectionDescription.value,
 ].filter(Boolean).join(' · '))
 const agents = computed(() => state.agents.filter(agent => canUseAgent(state.usableAgents, agent.id)))
-watch(() => state.usableAgents, (usable) => {
-  if (!route.params.id && !canUseAgent(usable, agentId.value))
-    agentId.value = defaultAgent(usable, state.agents)
-})
 const currentProvider = computed(() => detail.value?.run?.snapshot.agent.provider || selectedAgent.value?.provider || 'codex')
 const savedAssistant = computed(() => {
   const message = editing.value && detail.value?.messages.find(message => message.id === editing.value)
@@ -695,52 +708,104 @@ const projects = computed(() => [{
   value: '',
   label: 'All authorized projects',
 }, ...state.projects.filter(project => selectedAgent.value?.access.projects === null || selectedAgent.value?.access.projects.includes(project.id)).map(project => ({ value: project.id, label: project.name }))])
-const draftScope = state.installationId ? `${state.installationId}:` : ''
+const draftScope = captureWorkspaceDraftScope(state.accountId, state.installationId, state.installationSlug)
 let createdChat: Chat | undefined
 let draftKey = ''
 let restoringDraft = false
+let draftEdited = false
+let waitingForDraftAgent = state.usableAgents === null
 
-function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
-  if (!key)
-    return
-  sessionStorage.setItem(key, text)
-  sessionStorage.setItem(`${key}:plan`, String(plan))
+function slugDraftKey() {
+  const slug = resolvedChatSlug.value
+  return slug ? workspaceDraftKey(draftScope, slug, agentId.value, projectId.value) : undefined
 }
 
-function loadDraft(keepPlanning = false) {
+function persistDraft(key: string, text: string | null, plan: string | null, options?: { sent?: boolean }) {
+  saveWorkspaceDraft(key, text, plan, { scope: draftScope, ...options })
+  rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
+}
+
+function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
+  if (key)
+    persistDraft(key, text, String(plan))
+}
+
+function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boolean, previousKey?: string } = {}) {
   restoringDraft = true
   try {
-    draftKey = `cairn-chat-draft:${draftScope}${selectedChatId.value || `new:${agentId.value}:${projectId.value}`}`
-    draft.value = sessionStorage.getItem(draftKey) ?? (typeof route.query.draft === 'string' ? route.query.draft : '')
-    const savedPlan = sessionStorage.getItem(`${draftKey}:plan`)
-    if (savedPlan !== null || !keepPlanning)
-      planning.value = savedPlan === 'true'
+    if (previousKey && !projects.value.some(project => project.value === projectId.value))
+      projectId.value = ''
+
+    draftKey = workspaceDraftKey(draftScope, selectedChatId.value, agentId.value, projectId.value)
+    if (previousKey)
+      migrateWorkspaceDraft(previousKey, draftKey, draftScope, draftEdited)
+    const slugKey = slugDraftKey()
+    if (slugKey)
+      reconcileConversationDraft(slugKey, draftKey, draftScope)
+    const saved = readWorkspaceDraft(draftKey)
+    rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
+    const conversationText = window.location.pathname === '/chats'
+      ? takeTransferredConversationText(draftScope.accountId, draftScope.installationId)
+      : undefined
+    const incomingText = takeLegacyDraft(window.location.pathname, state.installationId, state.installationSlug)
+    draft.value = conversationText ?? saved.text ?? incomingText ?? ''
+    if (saved.plan !== null || !keepPlanning)
+      planning.value = saved.plan === 'true'
+    if (conversationText !== undefined || (saved.text === null && incomingText))
+      persistDraft(draftKey, draft.value, saved.plan)
   }
   finally {
+    draftEdited = false
     restoringDraft = false
   }
 }
 
-loadDraft()
-watch(selectedChatId, (id, previous) => {
-  // Text or an explicit Plan choice can arrive before a slug resolves to its UUID.
-  if (id && previous === chatId.value && id !== previous) {
-    const previousKey = `cairn-chat-draft:${draftScope}${previous}`
-    const destinationKey = `cairn-chat-draft:${draftScope}${id}`
-    const text = sessionStorage.getItem(previousKey) ?? draft.value
-    const plan = sessionStorage.getItem(`${previousKey}:plan`)
-    if (text)
-      saveDraft(destinationKey, text, plan === 'true')
-    else if (plan !== null)
-      sessionStorage.setItem(`${destinationKey}:plan`, plan)
+// On a path-based installation, access can finish loading while Account settings is open.
+const linkedAgent = typeof route.query.agent === 'string' ? route.query.agent : ''
+const requestedMain = !linkedAgent || linkedAgent === MAIN_AGENT_ID
+const provisionalMainKey = !route.params.id && requestedMain && agentId.value && !canUseAgent(state.usableAgents, MAIN_AGENT_ID)
+  ? workspaceDraftKey(draftScope, undefined, MAIN_AGENT_ID, projectId.value)
+  : undefined
+loadDraft({ previousKey: provisionalMainKey })
+const stopDraftCleanup = onDraftCleanup((matches) => {
+  if (matches(draftKey)) {
+    draftKey = ''
+    draftEdited = false
+    draft.value = ''
+    planning.value = false
+  }
+})
+onBeforeUnmount(stopDraftCleanup)
+watch([() => state.usableAgents, agents], ([usable]) => {
+  if (route.params.id || usable === null)
+    return
+
+  if (canUseAgent(usable, agentId.value)) {
+    waitingForDraftAgent = false
+    return
   }
 
-  loadDraft(!!createdChat && (id === createdChat.id || chatId.value === createdChat.slug))
+  const agent = requestedAgent()
+  if (agent === agentId.value)
+    return
+
+  agentId.value = agent
+  // The initial agent can be a placeholder while a member's access is loading.
+  if (waitingForDraftAgent && agent)
+    loadDraft({ previousKey: draftKey })
+
+  if (agent)
+    waitingForDraftAgent = false
+})
+watch([selectedChatId, resolvedChatSlug], ([id]) => {
+  loadDraft({ keepPlanning: !!createdChat && (id === createdChat.id || chatId.value === createdChat.slug) })
 })
 watch([draft, planning], () => {
   // Save user changes before a navigation can change the destination key.
-  if (!restoringDraft)
+  if (!restoringDraft && draftKey) {
+    draftEdited = true
     saveDraft()
+  }
 }, { flush: 'sync' })
 watch(agentId, () => {
   if (!projects.value.some(project => project.value === projectId.value))
@@ -820,7 +885,7 @@ function newConversation(text = '', { focus = true } = {}) {
   const generation = replaceComposition()
   if (chatId.value)
     saveDraft()
-  else
+  else if (draft.value || planning.value)
     saveDraft(draftKey, '', false)
   // The composer resets belong to the destination, not the previous draft.
   draftKey = ''
@@ -841,7 +906,7 @@ function newConversation(text = '', { focus = true } = {}) {
   submission = undefined
   editing.value = null
   error.value = ''
-  void router.push('/chats').finally(() => {
+  return router.push('/chats').finally(() => {
     if (generation !== compositionGeneration)
       return
     loadDraft()
@@ -857,16 +922,22 @@ function openConversations(view: 'active' | 'trash' = 'active') {
   history.value = true
 }
 
-defineExpose({ newConversation, focusNewComposer, openTrash: () => openConversations('trash') })
+defineExpose({
+  newConversation,
+  focusNewComposer,
+  setDraft: (text: string) => { draft.value = text },
+  openTrash: () => openConversations('trash'),
+})
 
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
   const originalDraft = draft.value
+  const originalPlan = planRequested.value
   const text = planApproval ? 'Implement the plan you proposed.' : originalDraft.trim()
   if (readOnly.value || noAgent.value || (!planApproval && !canSend.value) || busy.value)
     return
   // Submission authority belongs to the originating draft, never the draft
   // navigation might load while creation or attachment uploads are outstanding.
-  const requestedPlan = !planApproval && planRequested.value
+  const requestedPlan = !planApproval && originalPlan
   const selectedProvider = chosenProvider.value
   const selectedModel = model.value
   const selectedReasoning = reasoning.value
@@ -876,6 +947,7 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   const target = detail.value ?? createdChat
   const targetAgent = agentId.value
   const targetProject = projectId.value || null
+  const acceptDraftSend = prepareWorkspaceDraftSend(draftScope, draftKey, { text: originalDraft, plan: originalPlan }, target?.id, target?.slug)
   submitting.value = true
   const origin = chatId.value
   const generation = compositionGeneration
@@ -963,19 +1035,30 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
       await editChatMessage(api, { chatId: chat.id, messageId: editingMessage, message: submission.message })
     else
       await sendChatMessage(api, { chatId: chat.id, message: submission.message })
+    acceptDraftSend()
+    rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
+
+    const sentDraft = currentComposition() && draft.value === originalDraft && planRequested.value === originalPlan
+    if (sentDraft) {
+      restoringDraft = true
+      try {
+        draft.value = ''
+      }
+      finally { restoringDraft = false }
+    }
+
     if (resumes)
       await setChatPaused(api, { chatId: chat.id, paused: false })
     // Another conversation was opened meanwhile; its composer is not this message's.
     if (!currentComposition())
       return
 
-    if (draft.value === originalDraft)
-      draft.value = ''
     editing.value = null
     clearAttachments()
     submission = undefined
     if (!detail.value) {
-      saveDraft(`cairn-chat-draft:${draftScope}${chat.id}`)
+      const key = workspaceDraftKey(draftScope, chat.id, agentId.value, projectId.value)
+      persistDraft(key, draft.value, String(planning.value), { sent: sentDraft && !draft.value })
       await router.push(chatPath(chat))
     }
 
@@ -1490,7 +1573,7 @@ function loadConversation(id: string | undefined, previousId: string | undefined
   }
 
   // Plan mode follows the first message into the conversation it created.
-  loadDraft(opening)
+  loadDraft({ keepPlanning: opening })
 }
 
 watch([chatId, draftAgent, draftProject], ([id], [previousId]) => loadConversation(id, previousId))
@@ -1622,7 +1705,7 @@ function key(event: KeyboardEvent) {
         :selected="selectedChatId"
         :anchor="switcherAnchor"
         @close="history = false"
-        @create="newConversation"
+        @create="workspaceActions ? workspaceActions.followNewConversation($event) : newConversation()"
         @deleted="id => { if (id === selectedChatId) newConversation('', { focus: false }) }"
       />
       <!-- One row, as on Android: who and what on the left, files and the ⋯ menu on the right. -->
@@ -1631,8 +1714,20 @@ function key(event: KeyboardEvent) {
         <h1 class="sr-only hidden phone:block">
           {{ heading?.title || 'New conversation' }}
         </h1>
-        <RouterLink to="/" class="hidden size-11 shrink-0 place-items-center rounded-full text-ink hover:bg-hover phone:grid" aria-label="Back to the Fil">
-          <Icon :name="ChevronLeft" :size="22" />
+        <RouterLink
+          v-slot="{ href, navigate }"
+          to="/"
+          custom
+        >
+          <a
+            :href="href"
+            class="hidden size-11 shrink-0 place-items-center rounded-full text-ink hover:bg-hover phone:grid"
+            aria-label="Back to the Fil"
+            data-responsive-nav="fil-conversation-back"
+            @click="workspaceActions ? workspaceActions.returnToPhoneFil($event, navigate) : navigate($event)"
+          >
+            <Icon :name="ChevronLeft" :size="22" />
+          </a>
         </RouterLink>
         <!-- On phones the trigger is the conversation itself: agent, title and where it runs. -->
         <button
@@ -1656,7 +1751,7 @@ function key(event: KeyboardEvent) {
               <span class="flex min-w-0 items-center gap-1 text-[14px] font-semibold leading-tight text-ink">
                 <span class="truncate">{{ heading?.title || 'New conversation' }}</span><Icon :name="ChevronDown" :size="14" class="shrink-0 text-muted" />
               </span>
-              <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] font-normal leading-tight" :class="headerState?.failed ? 'text-coral' : 'text-muted'" :title="connectionDescription || undefined">
+              <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11.5px] font-normal leading-tight" :class="headerState?.failed ? 'text-danger' : 'text-muted'" :title="connectionDescription || undefined">
                 <span class="size-1.5 shrink-0 rounded-full" :class="connectionTone(currentInstallation, state.transportRoute)" />
                 <span class="truncate" :data-header-status="headerState ? '' : undefined">{{ headerState?.label || headerProject || headerAgent }}</span>
               </span>
@@ -1692,7 +1787,7 @@ function key(event: KeyboardEvent) {
               v-if="headerState"
               data-header-status
               class="flex max-w-[45%] shrink-0 items-center gap-1.5 rounded-full px-2.5 leading-6 font-medium"
-              :class="headerState.failed ? 'bg-coral-soft text-coral' : 'bg-hover'"
+              :class="headerState.failed ? 'bg-danger-surface text-danger' : 'bg-hover text-muted'"
               :title="headerState.label"
             ><Icon
               v-if="headerState.failed"
@@ -1706,7 +1801,7 @@ function key(event: KeyboardEvent) {
               ref="contextPill"
               :aria-description="canCompact ? 'Opens compaction' : undefined"
               class="flex max-w-[25%] shrink-0 items-center gap-1.5 rounded-full px-2.5 leading-6 font-medium tabular-nums"
-              :class="(context.percent ?? 0) >= 85 ? 'bg-coral-soft text-coral' : 'bg-warning-surface text-warning'"
+              :class="(context.percent ?? 0) >= 85 ? 'bg-danger-surface text-danger' : 'bg-warning-surface text-warning'"
               :title="[context.label, ...context.details].join('\n')"
               :aria-haspopup="canCompact ? 'dialog' : undefined"
               data-testid="context-indicator"
@@ -2209,7 +2304,7 @@ function key(event: KeyboardEvent) {
             />
             <form
               ref="composerForm"
-              class="chat-composer relative rounded-[26px] border border-line bg-surface p-1 focus-within:border-accent/50"
+              class="chat-composer relative rounded-[26px] border border-line bg-surface p-1 focus-within:border-focus-ring"
               @submit.prevent="send(editing ? editedMode : steers ? 'steer' : 'queue')"
               @dragenter.prevent="dragging++"
               @dragover.prevent
