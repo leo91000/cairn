@@ -951,7 +951,7 @@ async fn automatic_clock_admission_requires_live_beacon_authority_for_all_owner_
     let app = App::new().await;
     let scheduled = now() - 3_600_000;
     let mut rules = Vec::new();
-    for migrated in [false, true] {
+    for source in ["app", "publicMcp"] {
         let definition = schedule_rule_definition(
             "Scheduled review",
             &json!({ "type": "clock", "cron": "*/5 * * * *", "timezone": "UTC" }),
@@ -974,12 +974,10 @@ async fn automatic_clock_admission_requires_live_beacon_authority_for_all_owner_
                     "UPDATE hook_rule_schedules SET next_run=?1 WHERE rule_id=?2",
                     params![scheduled, rule_id],
                 )?;
-                if migrated {
-                    db.0.execute(
-                        "UPDATE hook_rule_versions SET source='migration' WHERE rule_id=?",
-                        [&rule_id],
-                    )?;
-                }
+                db.0.execute(
+                    "UPDATE hook_rule_versions SET source=?1 WHERE rule_id=?2",
+                    params![source, rule_id],
+                )?;
                 Ok(())
             })
             .await

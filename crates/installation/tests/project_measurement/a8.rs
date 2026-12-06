@@ -639,7 +639,7 @@ impl StorageEntity for PrivateAnswer {
     }
 
     fn reference_schema(db: &Connection) {
-        db.execute_batch("DROP TABLE question_legacy_answer_items; DROP TABLE question_answer_choices; DROP TABLE question_answers; DROP TABLE question_answer_deliveries; ALTER TABLE chat_messages ADD COLUMN answers TEXT CHECK(answers IS NULL OR json_valid(answers));").unwrap();
+        db.execute_batch("DROP TABLE question_answer_choices; DROP TABLE question_answers; DROP TABLE question_answer_deliveries; ALTER TABLE chat_messages ADD COLUMN answers TEXT CHECK(answers IS NULL OR json_valid(answers));").unwrap();
     }
 
     fn reference_read(db: &Db<'_>, id: &str) -> Self {
