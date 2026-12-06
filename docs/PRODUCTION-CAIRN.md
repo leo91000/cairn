@@ -58,26 +58,12 @@ work and update separately through their existing host supervisor.
 
 ## Data-preserving upgrades
 
-New installations create schema 39. Existing installations can upgrade from
-schema 37 or 38. The schema-39 migration converts missions to Clock rules, links
-their runs to conversations and retains waits, history and personal activity.
-
-For a schema-37 source, start a compatible manager that completed
-[local-disk retirement](migrations/0033-local-conversation-disks.md).
-Let that manager clean up abandoned backend conversion copies before stopping
-it. When present, `backend-migration-staging` in the manager data directory must
-be empty. The intermediate schema-38 step drops retired remote-disk
-coordination tables while retaining working files and the local retirement queue.
-For schemas 11–36, use a compatible schema-37 release such as Cairn v0.80.0
-and verify a successful start before attempting the schema-39 upgrade. Use
-the documented upgrade path for installations older than schema 11.
-
-Before the upgrade, stop the manager and retain a consistent database/WAL
-backup. Preserve the installation identity, configuration, data roots and
-node state. Before an S3-era upgrade, save working files that depend on remote
-storage and retain the corresponding bucket for rollback. Run matching manager,
-runner, node and guest versions. To roll back from schema 39, restore the
-corresponding pre-upgrade backup with its compatible manager.
+New installations create schema 40. An existing schema-39 database upgrades to
+schema 40 in a single transaction. The upgrade retains conversations, existing
+rule versions and delivered question text. Before updating, stop the manager
+and keep a consistent database/WAL backup together with its installation
+identity, configuration, data roots and node state. Restore that backup with
+the schema-39 manager to roll back.
 
 Beacon has its own Postgres migration ledger. The installation schema upgrade
 leaves Beacon data intact. Validate ledger compatibility before promotion.
@@ -95,13 +81,6 @@ remain necessary; historical production shapes also need this private check.
    coordinated stopped-manager backup that preserves the database and its WAL.
    Copying only a live `manager.db` file is not a consistent backup. Record its
    schema version and checksum. Keep directories owner-only and files private.
-   For schema 37, verify `backend-migration-staging` on the stopped manager's
-   data volume before rehearsing the database copy. Record its aggregate state
-   as absent or as a real, empty directory. If a real staging directory contains
-   abandoned copies, let the schema-37 manager finish cleaning it up. A symlink,
-   non-directory entry or unreadable staging path requires the operator to repair
-   the path or its permissions. Verify the staging state with the manager stopped
-   before retrying the upgrade.
 2. Make a separate writable rehearsal copy containing `manager.db`. Never pass
    the live installation directory or the untouched source backup to the helper.
    Keep all database copies on the installation host; do not upload them to CI,
@@ -120,9 +99,9 @@ remain necessary; historical production shapes also need this private check.
    This operation writes the supplied copy. It requires an existing `manager.db`
    and opens the Store without configuration loading, Service, Vault or credential
    refresh. It does not start a manager or verify application readiness.
-4. Require `versionBefore: 37` or `38` to match the source, `versionAfter: 39`,
+4. Require `versionBefore: 39`, `versionAfter: 40`,
    `quickCheck: "ok"` and `foreignKeyCheck: "ok"`. Reopen the copy to confirm
-   schema 39 and verify the untouched source checksum. Retain only aggregate
+   schema 40 and verify the untouched source checksum. Retain only aggregate
    verdicts and source and artifact identities in public evidence. Keep database
    contents, credentials and private paths out of published logs.
    A failure blocks the tag: preserve the private copies and repair the migration.

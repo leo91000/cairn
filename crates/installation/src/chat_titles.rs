@@ -97,9 +97,6 @@ pub async fn enqueue(s: &Service, run_id: &str) -> Result<()> {
             let Some(run) = db.run(&run_id)? else {
                 return Ok(());
             };
-            if run["trigger"] != "chat" {
-                return Ok(());
-            }
             let chat_id = text(&run, "taskId");
             let current = db
                 .conversation_boundary(chat_id)?

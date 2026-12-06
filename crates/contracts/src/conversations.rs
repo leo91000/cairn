@@ -42,27 +42,22 @@ impl PartialEq<ConversationLifecycle> for serde_json::Value {
     }
 }
 
-/// Retirement of a working environment leaves its conversation and files retained.
-/// `cleaning` is only reported by installations that still remove the old environment
-/// before accepting the next message.
+/// Retirement of a working environment preserves conversation history and published files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum ConversationEnvironmentState {
-    Cleaning,
     Expired,
 }
 
 impl ConversationEnvironmentState {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Cleaning => "cleaning",
             Self::Expired => "expired",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
-            "cleaning" => Some(Self::Cleaning),
             "expired" => Some(Self::Expired),
             _ => None,
         }
@@ -431,7 +426,7 @@ pub struct Chat {
     pub lifecycle_error: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
-    #[schemars(with = "Option<String>", pattern("^(cleaning|expired)$"))]
+    #[schemars(with = "Option<String>", pattern("^expired$"))]
     pub environment_state: Option<ConversationEnvironmentState>,
     #[serde(default, deserialize_with = "nullable_wire")]
     #[ts(optional = nullable, type = "number | null")]

@@ -696,7 +696,6 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
         assert!(migrated["pinnedNodeId"].is_null());
         assert_eq!(migrated["targetNodeId"], destination["id"]);
         assert!(migrated["backup"].is_null());
-        assert!(migrated["backendMigration"].is_null());
         assert!(migrated["sessionId"].is_null());
         let checkpoint = f
             .service

@@ -6,26 +6,42 @@ use cairn_installation::store::Store;
 use rusqlite::Connection;
 use serde_json::json;
 
+fn schema(db: &Connection) -> Vec<(String, String, String)> {
+    db.prepare("SELECT type,name,sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type,name")
+        .unwrap()
+        .query_map([], |row| {
+            let sql: String = row.get(2)?;
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                sql.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace(" )", ")"),
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+fn read(db: &Connection, sql: &str) -> String {
+    db.query_row(sql, [], |row| row.get::<_, String>(0))
+        .unwrap()
+}
+
 #[test]
 fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     let source = tempfile::tempdir().unwrap();
     let copy = tempfile::tempdir().unwrap();
-    drop(Store::open(source.path()).unwrap());
+    let fresh = tempfile::tempdir().unwrap();
     let source_file = source.path().join("manager.db");
     let copy_file = copy.path().join("manager.db");
     let db = Connection::open(&source_file).unwrap();
-    db.execute_batch(
-        "DROP TABLE account_snoozes;
-         ALTER TABLE account_reads ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat';
-         ALTER TABLE account_reads RENAME COLUMN chat_id TO item_id;
-         ALTER TABLE durable_wakeups ADD COLUMN mission_run_id TEXT;
-         INSERT INTO kv VALUES('migration:local-conversation-disks:v1','{\"completedAt\":1}',NULL);
-         INSERT INTO kv VALUES('retained-fixture','true',NULL);
-         CREATE TABLE shared_publications(id TEXT PRIMARY KEY,run_id TEXT NOT NULL);
-         INSERT INTO shared_publications VALUES('retired-publication','legacy-run');
-         PRAGMA user_version=37;",
-    )
-    .unwrap();
+    db.execute_batch(include_str!("fixtures/v39-schema.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("fixtures/v39-state.sql"))
+        .unwrap();
     db.execute("VACUUM INTO ?1", [copy_file.to_str().unwrap()])
         .unwrap();
     drop(db);
@@ -35,29 +51,109 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     assert_eq!(
         upgraded,
         json!({
-            "versionBefore": 37,
-            "versionAfter": 39,
+            "versionBefore": 39,
+            "versionAfter": 40,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
     );
     assert_eq!(std::fs::read(&source_file).unwrap(), original);
+
+    drop(Store::open(fresh.path()).unwrap());
+    let fresh = Connection::open(fresh.path().join("manager.db")).unwrap();
     let migrated = Connection::open(&copy_file).unwrap();
-    assert!(!migrated.table_exists(None, "shared_publications").unwrap());
+    assert_eq!(schema(&migrated), schema(&fresh));
+    for (sql, expected) in [
+        ("SELECT data FROM kv", "true"),
+        ("SELECT data FROM records WHERE kind='node-volumes'", "{}"),
+        (
+            "SELECT status FROM chat_questions WHERE blocking=0",
+            "cancelled",
+        ),
+        ("SELECT comment FROM question_answers", "A comment"),
+        ("SELECT option_id FROM question_answer_choices", "selected"),
+        (
+            "SELECT text FROM question_answer_deliveries WHERE private=1",
+            "Original private delivery text",
+        ),
+        ("SELECT kind FROM wait_conditions", "run_finished"),
+        ("SELECT source FROM hook_rule_versions", "app"),
+        (
+            "SELECT CAST(next_run AS TEXT) FROM hook_rule_schedules",
+            "300",
+        ),
+        ("SELECT environment_state FROM conversations", "expired"),
+        (
+            "SELECT boundary FROM runs",
+            r#"{"chatExecution":{"messageId":"turn"}}"#,
+        ),
+        (
+            "SELECT state FROM run_checkpoints",
+            r#"{"remainingMs":100}"#,
+        ),
+        (
+            "SELECT origin FROM hook_rule_conversations",
+            r#"{"hook":"clock","ruleName":"Monitor","schedule":true}"#,
+        ),
+        (
+            "SELECT status FROM hook_rule_triggerings WHERE finished_at=125",
+            "completed",
+        ),
+        (
+            "SELECT json_extract(result,'$.summary') FROM hook_rule_steps WHERE kind='startAgent'",
+            "Healthy",
+        ),
+        (
+            "SELECT json_extract(result,'$.conversationId') FROM hook_rule_steps",
+            "00000000-0000-4000-8000-000000000001",
+        ),
+        (
+            "SELECT document FROM coding_agent_configurations",
+            r#"model = "configured""#,
+        ),
+    ] {
+        assert_eq!(read(&migrated, sql), expected, "{sql}");
+    }
     assert_eq!(
         migrated
-            .query_row(
-                "SELECT data FROM kv WHERE key='retained-fixture'",
-                [],
-                |row| row.get::<_, String>(0)
-            )
+            .query_row("SELECT count(*) FROM question_answers", [], |row| row
+                .get::<_, i64>(0))
             .unwrap(),
-        "true"
+        1
     );
-    drop(migrated);
+
     let reopened = store_migration::upgrade_copy(copy.path()).unwrap();
-    assert_eq!(reopened["versionBefore"], 39);
-    assert_eq!(reopened["versionAfter"], 39);
+    assert_eq!(reopened["versionBefore"], 40);
+    assert_eq!(reopened["versionAfter"], 40);
+}
+
+#[test]
+fn upgrade_rolls_back_if_foreign_keys_do_not_validate() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = Connection::open(directory.path().join("manager.db")).unwrap();
+    db.execute_batch(include_str!("fixtures/v39-schema.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("fixtures/v39-state.sql"))
+        .unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF; INSERT INTO question_answer_choices VALUES ('missing','missing',0,'choice');")
+        .unwrap();
+
+    assert!(Store::open(directory.path()).is_err());
+    assert_eq!(
+        read(
+            &db,
+            "SELECT CAST(user_version AS TEXT) FROM pragma_user_version"
+        ),
+        "39"
+    );
+    assert_eq!(
+        read(&db, "SELECT source FROM hook_rule_versions"),
+        "migration"
+    );
+    assert!(
+        db.table_exists(None, "question_legacy_answer_items")
+            .unwrap()
+    );
 }
 
 #[test]
@@ -70,12 +166,14 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    db.pragma_update(None, "user_version", 36).unwrap();
-    let error = store_migration::upgrade_copy(root.path()).unwrap_err();
-    assert_eq!(error.message, MESSAGE);
-    assert_eq!(
-        db.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))
-            .unwrap(),
-        36
-    );
+    for version in [36, 37, 38, 41] {
+        db.pragma_update(None, "user_version", version).unwrap();
+        let error = store_migration::upgrade_copy(root.path()).unwrap_err();
+        assert_eq!(error.message, MESSAGE);
+        assert_eq!(
+            db.pragma_query_value::<i64, _>(None, "user_version", |row| row.get(0))
+                .unwrap(),
+            version
+        );
+    }
 }

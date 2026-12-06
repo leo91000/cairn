@@ -361,7 +361,7 @@ impl Service {
     ) -> Result<()> {
         let prompt = if message["questionId"].is_string() {
             // The structured response is carried by chatExecution, not by a
-            // mission prompt constrained to the ordinary composer budget.
+            // task prompt constrained to the ordinary composer budget.
             "Continue from the questionnaire response."
         } else if text(&message, "text").is_empty() {
             "Review the attached files."

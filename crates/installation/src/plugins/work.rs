@@ -804,11 +804,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
             continue;
         }
         let failed = kind == "turn.failed";
-        // An older adapter repeats the failure of the same turn before Cairn schedules its
-        // retry. The retry continues this message until the run stops before another turn ends.
-        let mut rest = history[index + 1..]
-            .iter()
-            .skip_while(|(_, next)| next == "turn.failed");
+        let mut rest = history[index + 1..].iter();
         let retried = rest
             .next()
             .is_some_and(|(_, next)| next == "retry.scheduled");

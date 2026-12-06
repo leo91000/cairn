@@ -41,7 +41,6 @@ const catalog = ref<HookRuleCatalog | null>(null)
 const shownRule = ref<HookRule | null>(null)
 const loading = ref(true)
 const error = ref('')
-const legacyLinkError = ref('')
 const catalogError = ref('')
 const catalogLoading = ref(false)
 const query = ref('')
@@ -103,8 +102,7 @@ async function scheduled(rule: HookRule) {
 }
 
 const chosenId = computed(() => typeof route.query.rule === 'string' ? route.query.rule : null)
-const legacyMission = computed(() => typeof route.query.mission === 'string' ? route.query.mission : null)
-const selectedId = computed(() => chosenId.value ?? (!legacyMission.value ? visible.value[0]?.id : undefined))
+const selectedId = computed(() => chosenId.value ?? visible.value[0]?.id)
 const shownId = computed(() => wide.value || chosenId.value || autoSheetId.value === selectedId.value ? selectedId.value : undefined)
 // Keep the same detail while the narrow layout shows only the list.
 const detailId = computed<string | undefined>(previous => shownId.value ?? (previous === selectedId.value ? previous : undefined))
@@ -291,24 +289,6 @@ watch([detailId, tab, listScope], async ([id, section], _previous, onCleanup) =>
   }
 })
 
-watch([legacyMission, listScope, () => state.authenticated], async ([mission, scope, authenticated]) => {
-  legacyLinkError.value = ''
-  if (!authenticated || !mission || chosenId.value)
-    return
-  const current = () => !disposed && state.authenticated && legacyMission.value === mission && listScope.value === scope && !chosenId.value
-  try {
-    const rule = await api<HookRule>(`/hook-rules/migrated/${encodeURIComponent(mission)}`)
-    if (current()) {
-      const { mission: _legacy, ...query } = route.query
-      void router.replace({ query: { ...query, rule: rule.id } })
-    }
-  }
-  catch (e) {
-    if (current())
-      legacyLinkError.value = (e as Error).message
-  }
-}, { immediate: true })
-
 async function loadCatalog() {
   catalogLoading.value = true
   catalogError.value = ''
@@ -364,8 +344,8 @@ onBeforeUnmount(() => {
     @close="schedule(false)"
     @created="scheduled"
   />
-  <UiAlert v-if="legacyLinkError || error">
-    {{ legacyLinkError || error }}
+  <UiAlert v-if="error">
+    {{ error }}
   </UiAlert>
   <Modal
     :open="sheetOpen"
@@ -510,7 +490,7 @@ onBeforeUnmount(() => {
           />
         </div>
       </Teleport>
-      <Empty v-if="!shownRule && !loading && !legacyMission" title="Your rules, in one place" description="Create a rule to answer events from your plugins." />
+      <Empty v-if="!shownRule && !loading" title="Your rules, in one place" description="Create a rule to answer events from your plugins." />
     </section>
   </div>
 </template>

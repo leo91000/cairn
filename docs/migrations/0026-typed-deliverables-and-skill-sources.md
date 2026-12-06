@@ -1,8 +1,7 @@
 # Typed deliverables and skill sources (25 → 26)
 
 This historical migration and its tests remain available at commit
-`a0109b792fa43d2e076073f34901d57eae2e3615`. See the current
-[upgrade procedure](../PRODUCTION-CAIRN.md#data-preserving-upgrades) for schema 38.
+`a0109b792fa43d2e076073f34901d57eae2e3615`.
 
 Schema-24 databases first run the existing coding-agent configuration upgrade
 to schema 25. This A16 migration then upgrades schema 25 to 26 automatically at

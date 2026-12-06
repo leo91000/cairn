@@ -40,7 +40,6 @@ pub(crate) fn provider_blocked(db: &Db<'_>, run: &Value) -> Result<bool> {
         return Ok(false);
     }
     if is_compaction(run)
-        || run["backendMigration"].is_object()
         || !run["cancelRequestedAt"].is_null()
         || RunCheckpoint::antigravity_replay_refused_in(db, run)?
     {

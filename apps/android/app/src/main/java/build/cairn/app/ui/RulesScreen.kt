@@ -652,7 +652,6 @@ private fun RuleVersionsPanel(
                             "publicMcp" -> "depuis le MCP public"
                             "duplicate" -> "par duplication"
                             "template" -> "depuis un modèle"
-                            "migration" -> "depuis une mission migrée"
                             else -> "depuis les applications"
                         }
                     Text("Enregistrée $source", style = MaterialTheme.typography.bodySmall)
@@ -802,21 +801,6 @@ internal fun RuleHistoryPanel(
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         else {
-                            val event = loaded.obj("event")
-                            val migrated =
-                                event
-                                    ?.takeIf {
-                                        it.text("hook") == "clock" &&
-                                            it.text("instanceId").isBlank()
-                                    }
-                                    ?.obj("payload")
-                                    ?.obj("migratedConversation")
-                            val conversationId = migrated.text("id")
-                            if (conversationId.isNotBlank()) {
-                                TextButton(onClick = { openConversation(conversationId) }) {
-                                    Text("Ouvrir la conversation · ${migrated.text("title")}")
-                                }
-                            }
                             loaded.list("steps").forEachIndexed { index, step ->
                                 Text(
                                     "${index + 1}. ${step.text("label").ifBlank { step.text("nodeId") }} · ${triggeringStatusTitles[step.text("status")] ?: step.text("status")}",
@@ -850,7 +834,7 @@ internal fun RuleHistoryPanel(
                                 RuleDataDisclosure("Résultat", step.jsonObject["result"])
                             }
                             RuleDataDisclosure(
-                                if (migrated == null) "Événement reçu" else "Exécution d’origine",
+                                "Événement reçu",
                                 loaded["event"],
                             )
                         }

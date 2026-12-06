@@ -1397,12 +1397,6 @@ async fn common_questionnaires_are_idempotent_and_keep_choices_distinct_from_com
             .len(),
         1
     );
-    // A native session closing must not erase a common questionnaire.
-    s.question_release(text(&run, "id"), None).await.unwrap();
-    assert_eq!(
-        s.chat_detail(&chat_id).await.unwrap()["questions"][0]["status"],
-        "pending"
-    );
     let invalid = json!({
         "id": id(),
         "answers": {

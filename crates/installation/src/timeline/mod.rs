@@ -252,17 +252,6 @@ pub(crate) fn record(db: &Db<'_>, run: &str, event: Event<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Cards whose source event was pruned can no longer be read; the history that
-/// referenced them is gone too, so the stream resets its readers.
-pub(crate) fn prune(db: &Db<'_>, run: &str) -> Result<()> {
-    db.0.prepare_cached(
-        "DELETE FROM timeline_entries WHERE run_id=?1
-           AND source<COALESCE((SELECT MIN(id) FROM events WHERE run_id=?1),9007199254740991)",
-    )?
-    .execute([run])?;
-    Ok(())
-}
-
 /// A source event, as the reader hydrates its card.
 struct Source {
     created_at: i64,

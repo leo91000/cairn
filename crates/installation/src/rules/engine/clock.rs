@@ -95,31 +95,23 @@ pub(crate) fn sync_schedule(
     row: &RuleRow,
     definition: &HookRuleDefinition,
     trigger_changed: bool,
-    reset_legacy_depth: bool,
 ) -> Result<Option<i64>> {
+    if !matches!(definition.trigger, HookRuleTrigger::Clock { .. }) {
+        db.delete_hook_rule_schedule(&row.id)?;
+        return Ok(None);
+    }
     let existing = db.hook_rule_schedule(&row.id)?;
     let mut schedule = existing.unwrap_or_else(|| ScheduleRow {
         rule_id: row.id.clone(),
         next_run: None,
         last_scheduled_for: None,
         fired_at: None,
-        legacy_chain_depth: 0,
     });
     if trigger_changed {
         schedule.last_scheduled_for = None;
         schedule.fired_at = None;
     }
-    if reset_legacy_depth {
-        schedule.legacy_chain_depth = 0;
-    }
-
-    let clock = matches!(definition.trigger, HookRuleTrigger::Clock { .. });
-    if !clock && schedule.legacy_chain_depth == 0 {
-        db.delete_hook_rule_schedule(&row.id)?;
-        return Ok(None);
-    }
-    if !clock
-        || row.disabled_at.is_some()
+    if row.disabled_at.is_some()
         || row.emergency_paused_at.is_some()
         || row.membership_ended_at.is_some()
         || row.budget_exhausted_at.is_some()
@@ -225,34 +217,6 @@ fn advance_schedule(
     db.save_hook_rule_schedule(&schedule)
 }
 
-/// Carries a v38 preparation failure that was stored on its mission without a run.
-pub(crate) fn record_migrated_failure(
-    db: &Db<'_>,
-    rule: &str,
-    timezone: &str,
-    scheduled_for: i64,
-    failed_at: i64,
-    message: &str,
-) -> Result<()> {
-    let event_id = scheduled_event_id(rule, scheduled_for);
-    let event = clock_event(
-        &event_id,
-        Some(scheduled_for),
-        failed_at,
-        timezone,
-        false,
-        0,
-    )?;
-    if let Some(triggering) = insert_triggering(db, rule, 1, &event_id, &event, failed_at)? {
-        let error: String = message.chars().take(4000).collect();
-        db.0.execute(
-            "UPDATE hook_rule_triggerings SET status='failed',error=?2,finished_at=?3 WHERE id=?1",
-            params![triggering, error, failed_at],
-        )?;
-    }
-    Ok(())
-}
-
 /// Emits one triggering for each due clock rule. After an interruption, missed slots
 /// produce a single triggering carrying the missed scheduled time, and the next slot
 /// is computed from now (ADR-0094).
@@ -319,17 +283,8 @@ async fn admit_due(s: &Service, due: Vec<(String, i64)>) -> Result<()> {
                         return Ok(());
                     }
                     let event_id = scheduled_event_id(&rule_id, scheduled);
-                    // Starting the migrated conversation adds one step. Preserve the
-                    // original mission run's depth, including runs already at the limit.
-                    let depth = schedule.legacy_chain_depth.saturating_sub(1);
-                    let record = clock_event(
-                        &event_id,
-                        Some(scheduled),
-                        emitted_at,
-                        timezone,
-                        false,
-                        depth,
-                    )?;
+                    let record =
+                        clock_event(&event_id, Some(scheduled), emitted_at, timezone, false, 0)?;
                     insert_triggering(
                         db,
                         &rule_id,
@@ -435,14 +390,6 @@ pub(crate) async fn run_now(
             if let Some(reason) = blocked(db, &row, &version)? {
                 return Err(Error::conflict(reason));
             }
-            let depth = if agent_author.is_some() {
-                let legacy_depth = db
-                    .hook_rule_schedule(&rule_id)?
-                    .map_or(0, |schedule| schedule.legacy_chain_depth.saturating_sub(1));
-                depth.max(legacy_depth)
-            } else {
-                depth
-            };
             let at = now();
             let event_id = format!("clock-manual:{}", id());
             let record = clock_event(&event_id, None, at, timezone, true, depth)?;

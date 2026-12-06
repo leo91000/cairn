@@ -120,7 +120,6 @@ const sources: Record<string, string> = {
   installationAgent: 'by an agent',
   duplicate: 'as a duplicate',
   template: 'from a template',
-  migration: 'from a migrated mission',
 }
 </script>
 

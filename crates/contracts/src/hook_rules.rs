@@ -455,8 +455,6 @@ pub enum HookRuleSource {
     Duplicate,
     /// A rule template from a plugin.
     Template,
-    /// Migrated from a legacy mission (ADR-0094).
-    Migration,
 }
 
 /// What the person viewing the rule may do with it.

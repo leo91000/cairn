@@ -794,51 +794,6 @@ pub(crate) fn restore_interrupted_deletion_fences(db: &Db<'_>) -> Result<()> {
             save_disk_deletion(db, &key, node, None, retirement.background)?;
         }
     }
-    reconcile_legacy_purge_fences(db)
-}
-
-fn reconcile_legacy_purge_fences(db: &Db<'_>) -> Result<()> {
-    for deletion in db.list(DISK_DELETIONS)? {
-        if deletion["wholeRetirement"] == true {
-            continue;
-        }
-        let node = text(&deletion, "nodeId");
-        let prefix = format!("{DISK_DELETIONS}:{node}:");
-        let Some((run, retirement)) = text(&deletion, "id")
-            .strip_prefix(&prefix)
-            .and_then(|key| key.split_once(':'))
-        else {
-            continue;
-        };
-        if crate::validation::uuid(run).is_err()
-            || crate::validation::uuid(retirement).is_err()
-            || !tracks_native_disk_deletion(db, node)?
-            || db.get(RETIREMENTS, retirement)?.is_some()
-            || db.run(run)?.is_some()
-            || db.conversation_for_run(run)?.is_some()
-            || db.checkpoint_boundary(run)?.is_some()
-            || db.get("node-volumes", &format!("{run}:{node}"))?.is_some()
-            || db
-                .get(PURGE_RELEASES, &purge_release_key(run, node))?
-                .is_some()
-        {
-            continue;
-        }
-        let active: bool = db.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM placements p JOIN attempts a ON a.id=p.id
-             WHERE p.run_id=?1 AND a.released=0)",
-            [run],
-            |row| row.get(0),
-        )?;
-        if active {
-            continue;
-        }
-        // A legacy permanent purge removed the run and its retirement only
-        // after the controller acknowledged the disk. Its per-run receipt
-        // is gone, so wait out any observation that could predate this check.
-        crate::nodes::disk_capacity::invalidate_retirement_baseline(db, node)?;
-        finish_disk_deletion(db, run, node, Some(retirement), None)?;
-    }
     Ok(())
 }
 
@@ -915,7 +870,7 @@ pub(crate) fn expire_node_in(
     Ok(expired)
 }
 
-/// Explicit Stop wins over the automatic continuation recorded by a self move or mission.
+/// Explicit Stop wins over the automatic continuation recorded by a self move.
 pub(crate) fn cancel_continuation_in(db: &Db<'_>, run: &str) -> Result<()> {
     if let Some(mut pending) = db.get(PENDING, run)? {
         pending["continueTurn"] = false.into();
@@ -1006,23 +961,15 @@ pub(crate) fn request_in(
         }),
     )?;
     db.revoke_mcp_run(run_id)?;
-    let executing = matches!(
-        RunStatus::of(&run),
-        Some(RunStatus::Queued | RunStatus::Running)
-    );
-    // An active mission resumes on its own; a scheduled wait keeps its continuation.
     let stopped = !run["cancelRequestedAt"].is_null();
     let mut expiration = expiration.clone();
-    expiration.continue_turn = !stopped
-        && (expiration.continue_turn
-            || run["trigger"] != "chat" && executing && !run["wakeup"].is_object());
+    expiration.continue_turn &= !stopped;
     if !live {
         detach_in(db, run_id, &expiration, expired_at)?;
         return Ok(false);
     }
-    let completing_chat = run["trigger"] == "chat"
-        && RunStatus::of(&run) == Some(RunStatus::Succeeded)
-        && run["recoveryPending"] == true;
+    let completing_chat =
+        RunStatus::of(&run) == Some(RunStatus::Succeeded) && run["recoveryPending"] == true;
     let finishing_native = RunCheckpoint::finishing_native_turn_in(db, run_id, completing_chat)?;
     if !stopped && !finishing_native {
         db.change_run(
@@ -1266,26 +1213,6 @@ fn detach_environment_in(
         && chat_ready
         && !replay_refused
         && run["chatExecution"].is_object();
-    let legacy_environment = environment["trigger"]
-        .as_str()
-        .is_some_and(|trigger| trigger != "chat");
-    let migrated_turn = if let Some(chat) = &chat
-        && (resume || waiting)
-    {
-        db.unsettled_migrated_occurrence(&chat.id, run_id)?
-    } else {
-        false
-    };
-    let migrated_wakeup_id = chat
-        .as_ref()
-        .and_then(|chat| chat.wakeup.as_ref())
-        .filter(|wake| {
-            migrated_turn
-                || checkpoint.migrated_mission_wakeup_id.as_deref() == Some(wake.id.as_str())
-        })
-        .map(|wake| wake.id.clone());
-    let keep_budget =
-        migrated_wakeup_id.is_some() || (resume && (legacy_environment || migrated_turn));
     let node_change = expiration.cause == Cause::NodeChange;
     let keep_pins = expiration.preserve_pins || expiration.cause == Cause::NodeRevocation;
 
@@ -1305,9 +1232,6 @@ fn detach_environment_in(
         "workspaces": [],
         "restoredAt": null,
         "contextUsage": null,
-        "backendMigration": null,
-        "backendMigrationError": null,
-        "resumeMissionAfterConversion": null,
     });
     let mut changes = crate::runs::RunChanges {
         session_id: Some(None),
@@ -1332,8 +1256,6 @@ fn detach_environment_in(
     };
     let mut fresh = RunCheckpoint {
         completed: Some(true),
-        migrated_mission_wakeup_id: migrated_wakeup_id,
-        remaining_ms: keep_budget.then_some(checkpoint.remaining_ms).flatten(),
         antigravity_fresh_input_for: replay_refused.then(|| {
             crate::waits::execution_id(&run)
                 .as_str()
@@ -1348,9 +1270,7 @@ fn detach_environment_in(
         // An earlier attempt of this turn may have delivered its message.
         fresh.launched_turn = checkpoint.launched_turn.clone();
         fresh.turn_pending = Some(true);
-        if !keep_budget {
-            fresh.remaining_ms = Some(crate::run_limits::budget_ms(&run["snapshot"]["agent"]));
-        }
+        fresh.remaining_ms = Some(crate::run_limits::budget_ms(&run["snapshot"]["agent"]));
         let mut execution = run["chatExecution"].clone();
         execution["context"] = crate::chats::handoff_context(db, run_id)?.into();
         execution["recovery"] = false.into();
@@ -1374,9 +1294,8 @@ fn detach_environment_in(
         ));
     }
     changes.boundary = Some(boundary);
-    let settled = db.change_run(run_id, changes)?;
+    db.change_run(run_id, changes)?;
     fresh.store_in(db, run_id)?;
-    db.record_migrated_settlement(&settled)?;
 
     let destination = expiration
         .destination
@@ -1425,30 +1344,6 @@ fn detach_environment_in(
         "chat.environment.expired",
         &json!({ "runId": run_id, "cause": expiration.cause, "nodeId": expiration.destination }),
     )
-}
-
-/// Conversations left removing their environment by an earlier version expire now,
-/// with their previous expiration time and inactivity as cause.
-pub(crate) fn finish_legacy_cleaning(db: &Db<'_>) -> Result<()> {
-    for chat in db.conversations()? {
-        if chat.environment_state != Some(ConversationEnvironmentState::Cleaning) {
-            continue;
-        }
-        let expired_at = chat.environment_expired_at.unwrap_or_else(now);
-        match chat.run_id.as_deref() {
-            Some(run) if db.run(run)?.is_some() => {
-                detach_in(db, run, &Expiration::new(Cause::Inactivity), expired_at)?;
-            }
-            _ => {
-                let mut chat = chat;
-                chat.environment_state = Some(ConversationEnvironmentState::Expired);
-                chat.environment_error = None;
-                chat.environment_retry_after = None;
-                db.save_conversation(&chat)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 impl Service {
@@ -2092,93 +1987,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migrated_pending_retirement_preserves_only_the_current_wait() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                for (cancelled, persisted_wakeup, subsequent_wait) in [
-                    (false, false, false), (false, true, false), (true, false, false), (false, true, true),
-                ] {
-                    let (run, chat, turn) = (id(), id(), id());
-                    let mut environment = db.add_run_fixture(&json!({
-                    "id": run,
-                    "taskId": chat,
-                    "status": "cancelled",
-                    "trigger": "chat",
-                    "createdAt": 1,
-                    "chatExecution": { "messageId": turn, "text": "Continue", "attachments": [] },
-                }), None)?;
-                    db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;
-                    environment["trigger"] = if subsequent_wait { "chat" } else { "schedule" }.into();
-                    environment["status"] = "waiting".into();
-                    environment["wakeup"] = json!({
-                        "id": "kept-wake",
-                        "messageId": "old-turn",
-                        "reason": "Wait before checking again",
-                        "seconds": 60,
-                        "createdAt": 1,
-                        "wakeAt": 60_001,
-                    });
-                    if persisted_wakeup {
-                        let mut wakeup = environment["wakeup"].clone();
-                        wakeup["messageId"] = turn.clone().into();
-                        let mut stored_chat = db.conversation(&chat)?.unwrap();
-                        stored_chat.wakeup = Some(serde_json::from_value(wakeup)?);
-                        db.save_conversation(&stored_chat)?;
-                    }
-                    if subsequent_wait {
-                        db.0.execute(
-                            "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,run_id,created_at)
-                             VALUES(?1,'fixture-owner',?2,?3,'{\"legacyRun\":{\"status\":null}}',?4,1)",
-                            rusqlite::params![chat, crate::config::MAIN_AGENT_ID, id(), run],
-                        )?;
-                    }
-                    db.save_checkpoint_boundary(
-                        &run,
-                        &json!({ "remainingMs": 12_000, "migratedMissionWakeupId": (!subsequent_wait).then_some("kept-wake") }),
-                    )?;
-                    db.put(
-                        PENDING,
-                        &serde_json::to_value(Pending {
-                            id: run.clone(),
-                            run_id: run.clone(),
-                            expired_at: 42,
-                            expiration: Expiration::new(Cause::NodeChange),
-                            environment,
-                            cancelled,
-                        })?,
-                    )?;
-
-                    detach_pending_in(db, &run)?;
-
-                    let detached = db.run(&run)?.unwrap();
-                    let wake = db.conversation(&chat)?.unwrap().wakeup;
-                    let checkpoint = RunCheckpoint::load_in(db, &run)?.unwrap();
-                    if !persisted_wakeup {
-                        assert_eq!(detached["status"], "cancelled");
-                        assert!(wake.is_none());
-                        assert!(checkpoint.migrated_mission_wakeup_id.is_none());
-                    } else {
-                        assert_eq!(detached["status"], "succeeded");
-                        assert_eq!(detached["finishedAt"], 42);
-                        let wake = wake.unwrap();
-                        assert_eq!(wake.id, "kept-wake");
-                        assert_eq!(wake.message_id.as_deref(), Some(turn.as_str()));
-                        assert_eq!(checkpoint.remaining_ms, Some(Some(12_000)));
-                        assert_eq!(
-                            checkpoint.migrated_mission_wakeup_id.as_deref(),
-                            Some(wake.id.as_str()),
-                        );
-                    }
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
     async fn environment_detachment_settles_the_old_native_cleanup_before_replacing_its_checkpoint()
     {
         let root = tempfile::tempdir().unwrap();
@@ -2265,37 +2073,6 @@ mod tests {
             assert_eq!(db.conversation_boundary(&chat)?.unwrap()["environmentError"],"new cleanup failure");
             save_progress(db,old,None,true)?;
             assert_eq!(db.conversation_boundary(&chat)?.unwrap()["environmentError"],"new cleanup failure");
-            Ok(())
-        }).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn startup_finishes_legacy_cleaning_once_and_preserves_its_expiration_time() {
-        use crate::attempt_fixture::DbAttemptFixture;
-        use crate::node_fixture::DbNodeFixture;
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        let (run, attempt, released) = (id(), id(), id());
-        let node = crate::nodes::LOCAL_NODE_ID.to_owned();
-        store.transaction(move |db| {
-            db.add_run_fixture(&json!({ "id": run, "taskId": "chat", "trigger": "chat", "status": "succeeded", "createdAt": 0, "isolated":true }), None)?;
-            db.save_conversation_boundary(&json!({ "id": "chat", "runId": run, "environmentState": "cleaning", "environmentExpiredAt": 1234, "environmentError": "offline" }))?;
-            db.put_node_fixture(&json!({ "id":node }))?;
-            db.put_attempt_fixture(&json!({ "id":released,"runId":run,"nodeId":node,"released":true }))?;
-            db.save_checkpoint_boundary(&run, &json!({ "runnerId":attempt,"completed":true,"prepared":{"isolated":true} }))?;
-            finish_legacy_cleaning(db)?;
-            finish_legacy_cleaning(db)?;
-            let chat = db.conversation_boundary("chat")?.unwrap();
-            assert_eq!(chat["environmentState"], "expired");
-            assert_eq!(chat["environmentExpiredAt"], 1234);
-            assert!(chat["environmentError"].is_null());
-            assert_eq!(db.run(&run)?.unwrap()["environmentExpirationCause"], "inactivity");
-            assert_eq!(db.list(RETIREMENTS)?.len(), 1);
-            let queued: Retirement = serde_json::from_value(db.list(RETIREMENTS)?.remove(0))?;
-            assert!(queued.nodes.contains(&node));
-            let mut expected = vec![attempt, released]; expected.sort();
-            assert_eq!(queued.attempts_on_node(&node), expected);
-            assert!(queued.attempts_on_node(&id()).is_empty());
             Ok(())
         }).await.unwrap();
     }

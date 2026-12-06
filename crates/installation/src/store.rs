@@ -36,9 +36,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-const PRE_COMPACTION_DATABASE_VERSION: i64 = 37;
-const PRE_MISSION_SUNSET_DATABASE_VERSION: i64 = crate::migrations::PRE_MISSION_SUNSET_VERSION;
-pub(crate) const DATABASE_VERSION: i64 = crate::migrations::TARGET_VERSION;
+pub(crate) const DATABASE_VERSION: i64 = 40;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -101,88 +99,6 @@ fn enable_wal(connection: &Connection, timeout: Duration) -> rusqlite::Result<()
     connection.busy_timeout(timeout)
 }
 
-fn upgrade_compact_schema(writer: &mut Connection, directory: &Path) -> Result<()> {
-    let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if matches!(
-        version,
-        PRE_MISSION_SUNSET_DATABASE_VERSION | DATABASE_VERSION
-    ) {
-        return Ok(());
-    }
-    if version != PRE_COMPACTION_DATABASE_VERSION {
-        return Err(Error::bad(
-            "Unexpected database version during storage compaction.",
-        ));
-    }
-
-    let retired = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM kv WHERE key='migration:local-conversation-disks:v1')",
-        [],
-        |row| row.get::<_, bool>(0),
-    )?;
-    if !retired {
-        return Err(Error::bad(
-            "Local-disk retirement is incomplete; start a compatible schema-37 manager before upgrading.",
-        ));
-    }
-
-    // The earlier startup marker only covers database detachment. Private
-    // conversion copies may still be waiting for its background cleanup.
-    let staging = directory.join("backend-migration-staging");
-    let staging_error = |operation: &str, error: std::io::Error| {
-        Error::new(
-            500,
-            format!(
-                "Could not {operation} backend-migration-staging or its parent in the manager data directory ({error}). Check the path, permissions and storage before upgrading."
-            ),
-        )
-    };
-    let directory_to_sync = match std::fs::symlink_metadata(&staging) {
-        Ok(metadata) if metadata.is_dir() => {
-            let empty = std::fs::read_dir(&staging)
-                .and_then(|mut entries| entries.next().transpose())
-                .map_err(|error| staging_error("read", error))?
-                .is_none();
-            empty.then_some(staging.as_path())
-        }
-        Ok(_) => {
-            return Err(Error::bad(
-                "Legacy backend conversion staging path must be a real directory. Repair it before upgrading.",
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(directory),
-        Err(error) => return Err(staging_error("inspect", error)),
-    }
-    .ok_or_else(|| {
-        Error::bad(
-            "Legacy backend conversion cleanup is pending; complete it with a schema-37 manager before upgrading.",
-        )
-    })?;
-    // The previous manager could have stopped after unlinking the last copy
-    // but before syncing the directory. Make that cleanup durable first.
-    std::fs::File::open(directory_to_sync)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| staging_error("sync", error))?;
-
-    // Drop the retired dependants before their referenced tables. The earlier
-    // manager already detached S3 environments and queued local retirement.
-    tx.execute_batch(
-        "DROP TABLE IF EXISTS direct_journal_acknowledgements;
-         DROP TABLE IF EXISTS direct_storage_grants;
-         DROP TABLE IF EXISTS direct_read_authorizations;
-         DROP TABLE IF EXISTS direct_object_quarantines;
-         DROP TABLE IF EXISTS shared_references;
-         DROP TABLE IF EXISTS shared_publications;
-         DROP TABLE IF EXISTS shared_objects;
-         DROP TABLE IF EXISTS remote_deletions;",
-    )?;
-    Db(&tx).remove("manager-staging-retirements", "backend-conversion")?;
-    tx.pragma_update(None, "user_version", PRE_MISSION_SUNSET_DATABASE_VERSION)?;
-    tx.commit()?;
-    Ok(())
-}
-
 impl Store {
     pub fn open(directory: &Path) -> Result<Self> {
         std::fs::create_dir_all(directory)?;
@@ -190,32 +106,27 @@ impl Store {
         let fresh = !file.exists();
         let mut writer = Connection::open(&file)?;
         let version: i64 = writer.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !fresh
-            && !matches!(
-                version,
-                PRE_COMPACTION_DATABASE_VERSION
-                    | PRE_MISSION_SUNSET_DATABASE_VERSION
-                    | DATABASE_VERSION
-            )
-        {
-            return Err(Error::bad(
-                "Unsupported installation database version; use a compatible release or an explicit migration.",
-            ));
+        if !matches!(version, 39 | DATABASE_VERSION) && !(fresh && version == 0) {
+            return Err(Error::bad("Unsupported installation database version."));
         }
         writer.set_prepared_statement_cache_capacity(128);
         enable_wal(&writer, Duration::from_secs(5))?;
         // Allow durable writes on a slow disk to finish under contention.
         writer.busy_timeout(Duration::from_secs(30))?;
-        writer.execute_batch("PRAGMA foreign_keys=ON;")?;
-        if version == PRE_COMPACTION_DATABASE_VERSION {
-            upgrade_compact_schema(&mut writer, directory)?;
-            crate::migrations::upgrade_to_v39(&mut writer)?;
-        } else if version == PRE_MISSION_SUNSET_DATABASE_VERSION {
-            crate::migrations::upgrade_to_v39(&mut writer)?;
-        } else if fresh {
-            let tx = writer.transaction()?;
-            tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind NOT IN ('node-attempts','node-exclusive-requests','agentAccounts','chats','nodes','projects','agents','tasks','mcps','plugin-connections','plugin-packages','plugin-requests','plugin-activity','plugin-timers','plugin-events','plugin-deliveries','plugin-storage','plugin-http-receipts')),data TEXT NOT NULL,updated_at INTEGER NOT NULL);
+        if version != DATABASE_VERSION {
+            // Rebuilding tables requires foreign keys to be off on this connection.
+            // Check the resulting database before committing the upgrade.
+            writer.pragma_update(None, "foreign_keys", version != 39)?;
+            let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+            let empty = fresh
+                && version == 0
+                && !tx
+                    .prepare("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")?
+                    .exists([])?;
+            if empty {
+                tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind NOT IN ('node-attempts','node-exclusive-requests','agentAccounts','chats','nodes','projects','agents','tasks','mcps','plugin-connections','plugin-packages','plugin-requests','plugin-activity','plugin-timers','plugin-events','plugin-deliveries','plugin-storage','plugin-http-receipts')),data TEXT NOT NULL,updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS records_kind ON records(kind,updated_at DESC);
 CREATE INDEX IF NOT EXISTS records_node_backups_run ON records(json_extract(data,'$.runId')) WHERE kind='node-backups';
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),type TEXT NOT NULL CHECK(length(type)>0),text TEXT NOT NULL,payload TEXT CHECK(payload IS NULL OR json_valid(payload)));
@@ -223,48 +134,60 @@ CREATE TABLE run_checkpoints(run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id
 CREATE INDEX IF NOT EXISTS events_run ON events(run_id,id);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY CHECK(key NOT LIKE 'run-checkpoint:%' AND key NOT LIKE 'chat-coding-agent:%' AND key NOT LIKE 'chat-coding-agent-request:%' AND key NOT LIKE 'chat-question:%' AND key NOT LIKE 'chat-attachment:%' AND key!='conversation-expiration' AND key NOT LIKE 'read-since:%' AND key NOT LIKE 'read:%' AND key NOT LIKE 'dismissed:%' AND key NOT GLOB 'artifact:*' AND key NOT GLOB 'artifact-share:*' AND key NOT GLOB 'skill-source:*'),data TEXT NOT NULL,expires INTEGER);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at INTEGER NOT NULL,action TEXT NOT NULL,detail TEXT NOT NULL);",
-        )?;
-            tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
-            // Backwards history excludes superseded text snapshots. These small keys
-            // bound both the next-turn lookup and the same-message revision lookup.
-            tx.execute_batch("CREATE INDEX IF NOT EXISTS events_turns ON events(run_id,id) WHERE type='turn.started';
+            )?;
+                tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
+                // Backwards history excludes superseded text snapshots. These small keys
+                // bound both the next-turn lookup and the same-message revision lookup.
+                tx.execute_batch("CREATE INDEX IF NOT EXISTS events_turns ON events(run_id,id) WHERE type='turn.started';
 CREATE INDEX IF NOT EXISTS events_turn_boundaries ON events(run_id,id) WHERE (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true'));
 CREATE INDEX IF NOT EXISTS events_user_input ON events(run_id,id) WHERE type='chat.user';
 CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload,'$.item.id'),id) WHERE json_extract(payload,'$.item.type')='agent_message';")?;
-            tx.execute_batch(crate::runs::SCHEMA)?;
-            tx.execute_batch(crate::worker::progress::SCHEMA)?;
-            tx.execute_batch(crate::accounts::sql::SCHEMA)?;
-            tx.execute_batch(crate::projects::SCHEMA)?;
-            tx.execute_batch(crate::nodes::inventory::SCHEMA)?;
-            tx.execute_batch(crate::nodes::attempts::SCHEMA)?;
-            tx.execute_batch(crate::nodes::exclusive_state::SCHEMA)?;
-            tx.execute_batch(crate::agents::SCHEMA)?;
-            tx.execute_batch(crate::agent_access::SCHEMA)?;
-            tx.execute_batch(crate::coding_agent_configuration::SCHEMA)?;
-            tx.execute_batch(crate::mcps::sql::SCHEMA)?;
-            tx.execute_batch(crate::plugins::instances::SCHEMA)?;
-            tx.execute_batch(crate::plugins::state::SCHEMA)?;
-            tx.execute_batch(crate::plugins::queues::SCHEMA)?;
-            tx.execute_batch(crate::plugins::hooks::SCHEMA)?;
-            crate::plugins::registry::initialize(&Db(&tx))?;
-            tx.execute_batch(crate::agent_grants::SCHEMA)?;
-            tx.execute_batch(crate::plugins::grants::SCHEMA)?;
-            tx.execute_batch(crate::rules::SCHEMA)?;
-            tx.execute_batch(crate::rules::engine::SCHEMA)?;
-            tx.execute_batch(crate::conversation_writers::SCHEMA)?;
-            tx.execute_batch(crate::chats::storage::SCHEMA)?;
-            tx.execute_batch(crate::chats::question_storage::SCHEMA)?;
-            tx.execute_batch(crate::rules::engine::conversations::SCHEMA)?;
-            tx.execute_batch(crate::attachments::sql::SCHEMA)?;
-            tx.execute_batch(crate::reads::sql::SCHEMA)?;
-            tx.execute_batch(crate::artifacts::sql::SCHEMA)?;
-            tx.execute_batch(crate::skills::sql::SCHEMA)?;
-            tx.execute_batch(crate::waits::sql::SCHEMA)?;
-            tx.execute_batch(crate::worker::jobs::SCHEMA)?;
-            tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
-            tx.execute_batch(crate::timeline::SCHEMA)?;
+                tx.execute_batch(crate::runs::SCHEMA)?;
+                tx.execute_batch(crate::worker::progress::SCHEMA)?;
+                tx.execute_batch(crate::accounts::sql::SCHEMA)?;
+                tx.execute_batch(crate::projects::SCHEMA)?;
+                tx.execute_batch(crate::nodes::inventory::SCHEMA)?;
+                tx.execute_batch(crate::nodes::attempts::SCHEMA)?;
+                tx.execute_batch(crate::nodes::exclusive_state::SCHEMA)?;
+                tx.execute_batch(crate::agents::SCHEMA)?;
+                tx.execute_batch(crate::agent_access::SCHEMA)?;
+                tx.execute_batch(crate::coding_agent_configuration::SCHEMA)?;
+                tx.execute_batch(crate::mcps::sql::SCHEMA)?;
+                tx.execute_batch(crate::plugins::instances::SCHEMA)?;
+                tx.execute_batch(crate::plugins::state::SCHEMA)?;
+                tx.execute_batch(crate::plugins::queues::SCHEMA)?;
+                tx.execute_batch(crate::plugins::hooks::SCHEMA)?;
+                crate::plugins::registry::initialize(&Db(&tx))?;
+                tx.execute_batch(crate::agent_grants::SCHEMA)?;
+                tx.execute_batch(crate::plugins::grants::SCHEMA)?;
+                tx.execute_batch(crate::rules::SCHEMA)?;
+                tx.execute_batch(crate::rules::engine::SCHEMA)?;
+                tx.execute_batch(crate::conversation_writers::SCHEMA)?;
+                tx.execute_batch(crate::chats::storage::SCHEMA)?;
+                tx.execute_batch(crate::chats::question_storage::SCHEMA)?;
+                tx.execute_batch(crate::rules::engine::conversations::SCHEMA)?;
+                tx.execute_batch(crate::attachments::sql::SCHEMA)?;
+                tx.execute_batch(crate::reads::sql::SCHEMA)?;
+                tx.execute_batch(crate::artifacts::sql::SCHEMA)?;
+                tx.execute_batch(crate::skills::sql::SCHEMA)?;
+                tx.execute_batch(crate::waits::sql::SCHEMA)?;
+                tx.execute_batch(crate::worker::jobs::SCHEMA)?;
+                tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
+                tx.execute_batch(crate::timeline::SCHEMA)?;
+            } else if version == 39 {
+                tx.execute_batch(include_str!("schema_v40.sql"))?;
+                if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                    return Err(Error::bad(
+                        "Installation database upgrade failed its foreign key check.",
+                    ));
+                }
+            } else if version != DATABASE_VERSION {
+                return Err(Error::bad("Unsupported installation database version."));
+            }
             tx.commit()?;
         }
+        writer.pragma_update(None, "foreign_keys", true)?;
+
         // total_changes also counts rows undone by a transition savepoint. Keep
         // their count on this writer connection so committed work alone wakes readers.
         let discarded_changes = Arc::new(AtomicU64::new(0));
@@ -892,21 +815,6 @@ impl Db<'_> {
                     payload,
                 },
             )?;
-            // Prune in batches instead of executing a delete for every streamed delta.
-            if id % 256 == 0 {
-                let pruned = self
-                    .0
-                    .prepare_cached(
-                        "DELETE FROM events
-                     WHERE run_id=?1
-                       AND id<(SELECT COALESCE(MAX(id),0)-10000 FROM events WHERE run_id=?1)
-                       AND run_id IN (SELECT id FROM runs WHERE trigger!='chat')",
-                    )?
-                    .execute([run])?;
-                if pruned > 0 {
-                    crate::timeline::prune(self, run)?;
-                }
-            }
             Ok(())
         })();
         match result {
@@ -948,7 +856,7 @@ impl Db<'_> {
         }
         let mut query = self.0.prepare_cached(
             "SELECT r.id,r.summary,r.finished_at FROM runs r
-             WHERE r.status='succeeded' AND r.trigger='chat'
+             WHERE r.status='succeeded'
                AND (?1 IS NULL OR r.id=?1)
                AND NOT EXISTS (
                  SELECT 1 FROM conversations c WHERE c.run_id=r.id AND c.lifecycle!='active'
@@ -1428,168 +1336,6 @@ mod schema_tests {
     }
 
     #[test]
-    fn compaction_accepts_a_concurrent_upgrade_to_schema_38() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut writer = Connection::open(directory.path().join("manager.db")).unwrap();
-        writer
-            .pragma_update(None, "user_version", PRE_MISSION_SUNSET_DATABASE_VERSION)
-            .unwrap();
-
-        upgrade_compact_schema(&mut writer, directory.path()).unwrap();
-    }
-
-    #[tokio::test]
-    async fn compaction_requires_completed_retirement_and_preserves_live_v37_data() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path()).unwrap();
-        store
-            .set("retained", json!({ "value": 42 }), None)
-            .await
-            .unwrap();
-        drop(store);
-
-        let file = root.path().join("manager.db");
-        let mut db = Connection::open(&file).unwrap();
-        db.execute_batch(
-            "PRAGMA foreign_keys=ON;
-             CREATE TABLE shared_objects(id TEXT PRIMARY KEY);
-             CREATE TABLE shared_publications(id TEXT PRIMARY KEY);
-             CREATE TABLE shared_references(publication TEXT REFERENCES shared_publications(id),object TEXT REFERENCES shared_objects(id));
-             CREATE TABLE direct_journal_acknowledgements(publication TEXT REFERENCES shared_publications(id));
-             CREATE TABLE direct_storage_grants(object TEXT REFERENCES shared_objects(id));
-             CREATE TABLE direct_read_authorizations(id TEXT PRIMARY KEY);
-             CREATE TABLE direct_object_quarantines(id TEXT PRIMARY KEY);
-             CREATE TABLE remote_deletions(id TEXT PRIMARY KEY);
-             INSERT INTO shared_objects VALUES('object');
-             INSERT INTO shared_publications VALUES('publication');
-             INSERT INTO shared_references VALUES('publication','object');
-             INSERT INTO direct_journal_acknowledgements VALUES('publication');
-             INSERT INTO direct_storage_grants VALUES('object');",
-        )
-        .unwrap();
-        db.execute_batch("DROP TABLE account_snoozes; ALTER TABLE account_reads ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat'; ALTER TABLE account_reads RENAME COLUMN chat_id TO item_id; ALTER TABLE durable_wakeups ADD COLUMN mission_run_id TEXT;")
-            .unwrap();
-        db.pragma_update(None, "user_version", PRE_COMPACTION_DATABASE_VERSION)
-            .unwrap();
-
-        let error = Store::open(root.path()).err().unwrap();
-        assert!(error.message.contains("retirement is incomplete"));
-        assert!(db.table_exists(None, "shared_references").unwrap());
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            PRE_COMPACTION_DATABASE_VERSION
-        );
-        Db(&db)
-            .set(
-                "migration:local-conversation-disks:v1",
-                &json!({ "completedAt": 1 }),
-                None,
-            )
-            .unwrap();
-        Db(&db)
-            .put(
-                "manager-staging-retirements",
-                &json!({ "id": "backend-conversion" }),
-            )
-            .unwrap();
-
-        let staging = root.path().join("backend-migration-staging");
-        std::fs::create_dir(&staging).unwrap();
-        let image = staging.join("source.ext4");
-        std::fs::write(&image, b"private conversion copy").unwrap();
-        let error = Store::open(root.path()).err().unwrap();
-        assert!(error.message.contains("conversion cleanup is pending"));
-        assert!(image.is_file());
-        assert!(db.table_exists(None, "shared_publications").unwrap());
-        std::fs::remove_file(image).unwrap();
-        std::fs::remove_dir(&staging).unwrap();
-
-        let target = root.path().join("other-directory");
-        std::fs::create_dir(&target).unwrap();
-        std::os::unix::fs::symlink(&target, &staging).unwrap();
-        let error = Store::open(root.path()).err().unwrap();
-        assert!(
-            error
-                .message
-                .contains("staging path must be a real directory")
-        );
-        assert_eq!(std::fs::read_link(&staging).unwrap(), target);
-        std::fs::remove_file(&staging).unwrap();
-
-        std::fs::write(&staging, b"not a directory").unwrap();
-        let error = Store::open(root.path()).err().unwrap();
-        assert!(
-            error
-                .message
-                .contains("staging path must be a real directory")
-        );
-        assert_eq!(std::fs::read(&staging).unwrap(), b"not a directory");
-        assert!(db.table_exists(None, "shared_publications").unwrap());
-        let error = upgrade_compact_schema(&mut db, &file).unwrap_err();
-        assert_eq!(error.status, 500);
-        assert!(
-            error
-                .message
-                .contains("Could not inspect backend-migration-staging")
-        );
-        let missing = root.path().join("missing-data-directory");
-        let error = upgrade_compact_schema(&mut db, &missing).unwrap_err();
-        assert_eq!(error.status, 500);
-        assert!(
-            error
-                .message
-                .contains("Could not sync backend-migration-staging")
-        );
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            PRE_COMPACTION_DATABASE_VERSION
-        );
-        std::fs::remove_file(&staging).unwrap();
-        std::fs::create_dir(&staging).unwrap();
-        drop(db);
-
-        let compacted = Store::open(root.path()).unwrap();
-        assert_eq!(
-            compacted.kv("retained").await.unwrap(),
-            Some(json!({ "value": 42 }))
-        );
-        let db = Connection::open(&file).unwrap();
-        assert!(staging.is_dir());
-        assert!(
-            Db(&db)
-                .get("manager-staging-retirements", "backend-conversion")
-                .unwrap()
-                .is_none()
-        );
-        for table in [
-            "shared_objects",
-            "shared_publications",
-            "shared_references",
-            "direct_journal_acknowledgements",
-            "direct_storage_grants",
-            "direct_read_authorizations",
-            "direct_object_quarantines",
-            "remote_deletions",
-        ] {
-            assert!(!db.table_exists(None, table).unwrap(), "{table}");
-        }
-        assert_eq!(
-            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
-                .unwrap(),
-            DATABASE_VERSION
-        );
-        assert!(
-            !db.prepare("PRAGMA foreign_key_check")
-                .unwrap()
-                .exists([])
-                .unwrap()
-        );
-        assert!(Store::open(root.path()).is_ok());
-    }
-
-    #[test]
     fn fresh_databases_index_all_history_turn_boundaries() {
         let root = tempfile::tempdir().unwrap();
         drop(Store::open(root.path()).unwrap());
@@ -1662,14 +1408,13 @@ mod schema_tests {
 
     #[test]
     fn existing_other_versions_fail_without_changing_the_database() {
-        let unsupported_versions =
-            (0..PRE_COMPACTION_DATABASE_VERSION).chain([DATABASE_VERSION + 1, 99]);
+        let unsupported_versions = (0..39).chain([DATABASE_VERSION + 1, 99]);
         for version in unsupported_versions {
             let root = tempfile::tempdir().unwrap();
             let db = Connection::open(root.path().join("manager.db")).unwrap();
             db.pragma_update(None, "user_version", version).unwrap();
             let error = Store::open(root.path()).err().unwrap();
-            assert!(error.message.contains("compatible release"));
+            assert_eq!(error.message, "Unsupported installation database version.");
             assert_eq!(
                 db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                     .unwrap(),

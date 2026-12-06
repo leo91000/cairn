@@ -153,9 +153,6 @@ pub(crate) fn requester(db: &Db<'_>, bearer: &str) -> Result<(Value, Conversatio
             "Delegation is not enabled for this agent.",
         ));
     }
-    if run["trigger"] != "chat" {
-        return Err(Error::forbidden("Only conversations can delegate tasks."));
-    }
     let chat = db
         .conversation_for_run(text(&run, "id"))?
         .ok_or_else(|| Error::conflict("The conversation no longer exists."))?;

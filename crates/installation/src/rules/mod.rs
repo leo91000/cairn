@@ -392,13 +392,7 @@ fn save_version(
         },
         &checked.uses,
     )?;
-    engine::clock::sync_schedule(
-        db,
-        row,
-        definition,
-        trigger_changed,
-        writer.source != HookRuleSource::InstallationAgent,
-    )?;
+    engine::clock::sync_schedule(db, row, definition, trigger_changed)?;
     Ok(())
 }
 
@@ -511,7 +505,7 @@ fn blocks(
 ) -> Result<Vec<HookRuleBlock>> {
     let mut blocks = Vec::new();
     // Both apps use the first block as the rule's status. Ended membership
-    // is permanent, even when the legacy mission also arrived disabled.
+    // is permanent.
     if let Some(at) = row.membership_ended_at {
         blocks.push(HookRuleBlock {
             kind: HookRuleBlockKind::MembershipEnded,
@@ -876,7 +870,7 @@ where
             row.updated_at = now();
             db.save_hook_rule(&row)?;
             if let Some(version) = db.hook_rule_version(&row.id, row.version)? {
-                engine::clock::sync_schedule(db, &row, &version.definition, false, false)?;
+                engine::clock::sync_schedule(db, &row, &version.definition, false)?;
             }
             db.audit(action, &json!({ "ruleId": row.id }))?;
             view(db, &rule, &viewer)
@@ -1151,25 +1145,6 @@ pub(crate) async fn get(s: &Service, input: HookRuleInput, actor: Actor) -> Resu
         .read(move |db| {
             actor.authorize(db)?;
             view(db, &input.rule_id.to_string(), &viewer)
-        })
-        .await
-}
-
-/// Resolve a pre-upgrade mission link, even if its UUID was already used by a rule.
-pub(crate) async fn get_migrated(s: &Service, mission: &str, actor: Actor) -> Result<HookRule> {
-    let mission = uuid::Uuid::parse_str(mission).map_err(|_| Error::not_found("Rule not found"))?;
-    actor.require_scope("read")?;
-    actor.recheck().await?;
-    let viewer = actor.viewer();
-    s.store
-        .read(move |db| {
-            let snapshot = db.0.unchecked_transaction()?;
-            actor.authorize(db)?;
-            let key = crate::migrations::migrated_rule_key(&mission.to_string());
-            let id: String = required(db.kv_as(&key)?, "Rule not found")?;
-            let rule = view(db, &id, &viewer)?;
-            snapshot.commit()?;
-            Ok(rule)
         })
         .await
 }

@@ -686,10 +686,7 @@ async fn dates_are_absolute_timezone_aware_and_repeated_calls_keep_the_deadline(
     assert_eq!(result["deferred"], true);
     let wake = &result["wakeup"];
     assert_eq!(wake["wakeAt"], deadline);
-    assert!(
-        wake["condition"].is_null(),
-        "Keep the legacy timer shape for older binaries"
-    );
+    assert_eq!(wake["timeCondition"]["type"], "at");
     let offset = chrono::FixedOffset::east_opt(7200).unwrap();
     let equivalent = json!({
         "conditions": [{ "type": "at", "date": date.with_timezone(&offset).to_rfc3339() }],
