@@ -162,10 +162,12 @@ Actions:
   they are never ambiguous and never replayed. A refusal (a bound key, a lost access,
   a person's pause, the chain depth, native authority) is recorded as the failed
   action and ends the triggering; nothing it would have changed is kept. Their result
-  is `{conversationId, messageId, key, started: true}` for a start, `{conversationId, messageId}` for
-  a steer, `{conversationId, messageId, key, started: false}` for a start that steered,
-`{conversationId, key, started: false, duplicate: true}` for a repeated deduplication
-key, `{conversationId, questionId, messageId}` for an answer,
+  is `{conversationId, messageId, key, started: true}` for a start, `{conversationId,
+  messageId}` for a steer, `{conversationId, messageId, key, started: false}` for a
+  start that steered, `{conversationId, key, started: false, duplicate: true}` for a
+  repeated deduplication key, `{conversationId, key, started: false, held: true,
+  reason}` for a start that held a conversation waiting for a person,
+  `{conversationId, questionId, messageId}` for an answer,
   `{conversationId, runId?, cancelled}` for a cancellation and the value for
   `storeValue`.
 
@@ -260,12 +262,17 @@ Two events for the same key can overlap: two rules, two hooks, or a batch of
 deliveries. A `conversationExists` condition is evaluated before the action's
 transaction, so both triggerings may decide to start. `startAgent` with
 `ifBound: "steer"` makes that choice inside its transaction: it starts the
-conversation of a free key, or queues its prompt in the bound one with every check of
-`steerConversation` (access to that conversation's agent, pause, failed turn, chain
-depth, native authority, conversation cap). Its `deduplicationKey`, for example
+conversation of a free key, or queues its prompt in the bound one with the checks of
+`steerConversation` (access to that conversation's agent, chain depth, native
+authority, conversation cap). A bound conversation that waits for a person, because
+it is paused or its last turn failed, receives nothing: the action succeeds with
+`held: true` and `reason` (`paused` or `lastTurnFailed`), so a loop over several keys
+goes on, and its deduplication key stays unused for a later event once a person
+resumes it. Its `deduplicationKey`, for example
 `{{pr.headSha}}:{{pr.baseSha}}`, is text of 1 to 200 characters: the conversation of
 the key receives each value at most once, whichever rule or triggering sends it. A
-repeat succeeds without effect and does not count against the conversation cap. Cairn
+repeat succeeds without effect and, like a held conversation, does not count against
+the conversation cap. Cairn
 keeps the 100 newest values of each conversation and forgets them with the
 conversation or its keys. Both settings need a key; Clock rules have none
 ([ADR-0095](adr/0095-start-or-steer-by-key-with-deduplication.md)).

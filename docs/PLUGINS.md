@@ -1054,27 +1054,32 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
 ### Resolving pull request conflicts
 
 GitHub reports no event when a pull request becomes conflicting. Rules detect it
-from the native events instead, without AI and without polling. The execution agent
-needs the hooks below and both reads, restricted to the repositories concerned; the
-repositories are watched and their webhooks send `pull_request` and `push`.
+from the native events instead, without AI and without polling. The GitHub package
+ships this configuration as the rule template **Resolve pull request conflicts**
+(`pull-request-conflicts`): install it from the rules list on web or Android, or with
+`install_hook_rule_template` through the public MCP or `cairn_installation`. Its
+parameters are the agent, the people whose pull requests are resolved and the seconds
+to wait while GitHub compares (default 10). The agent needs, on the instance, the
+hooks `pull-request-opened`, `pull-request-reopened`, `pull-request-synchronized`,
+`pull-request-base-changed` and `pushed` and both pull request reads, restricted to
+the repositories concerned. Those repositories are watched, and their webhooks send
+`pull_request` and `push`. It creates five ordinary rules:
 
-- One rule per pull request hook (`pull-request-opened`, `pull-request-reopened`,
-  `pull-request-synchronized`, `pull-request-base-changed`) reads the pull request,
-  reads it once more after a short wait while it is `unknown`, and acts on a confirmed
-  conflict only.
-- A `pushed` rule lists the open pull requests whose `base` is the pushed `branch`, so
-  a push on the target branch finds them even if their own branch did not move. A
-  loop cannot wait: the rule lists again once after a wait when one of them is
-  `unknown`, then loops.
-- Both start or steer the same conversation, keyed by pull request, once per pair of
-  commits ([ADR-0095](adr/0095-start-or-steer-by-key-with-deduplication.md)). An
-  `authorIn` condition keeps the pull requests of chosen people.
+- One per pull request hook reads the pull request, reads it once more after the wait
+  while it is `unknown`, and acts on a confirmed conflict only.
+- A `pushed` rule lists up to 100 open pull requests whose `base` is the pushed
+  `branch`, so a push on the target branch finds them even if their own branch did not
+  move. A loop cannot wait: the rule lists again once after the wait when one of them
+  is `unknown`, then loops.
+- Each action starts or steers the conversation keyed by pull request, once per pair
+  of commits ([ADR-0095](adr/0095-start-or-steer-by-key-with-deduplication.md)), when
+  the pull request is open, conflicting and opened by one of the chosen people:
 
 ```json
 {
   "type": "startAgent",
   "agentId": "<agent>",
-  "prompt": { "type": "template", "text": "Resolve the merge conflict of {{pr.url}}: head {{pr.headSha}}, base {{pr.baseSha}}." },
+  "prompt": { "type": "template", "text": "Resolve the merge conflict of {{pr.url}} ({{pr.head}} into {{pr.base}}): update the branch so that it merges cleanly, then push. Head {{pr.headSha}}, base {{pr.baseSha}}." },
   "key": { "type": "template", "text": "github:{{pr.repository}}#{{pr.number}}" },
   "author": { "type": "formula", "expression": "pr.authorLogin" },
   "ifBound": "steer",
@@ -1083,14 +1088,19 @@ repositories are watched and their webhooks send `pull_request` and `push`.
 ```
 
 Here `pr` is the pull request read (`steps.read`), or the loop's item over
-`steps.list.pullRequests`. The complete rules, replayed with representative GitHub
-deliveries (`crates/beacon/tests/fixtures/github/pull-request-conflicts.json`), are
-in `crates/installation/tests/github_pr_conflicts.rs`. A merged, closed, mergeable or
-still unknown pull request starts nothing. A paused conversation, or one whose last
-turn failed, refuses the message and fails that triggering until a person resumes it.
-Cairn adds no periodic scan. Clock rules cannot bind keys, and no other entry point
-runs a plugin rule on demand: pull requests already in conflict are found by the
-next push to their target branch or event of their own.
+`steps.list.pullRequests`. `crates/installation/tests/github_pr_conflicts.rs` installs
+the template and replays representative GitHub deliveries
+(`crates/beacon/tests/fixtures/github/pull-request-conflicts.json`) through it. A
+merged, closed, mergeable or still unknown pull request starts nothing. A paused
+conversation, or one whose last turn failed, is held: it receives nothing and the loop
+goes on, and the same pair reaches it with a later event once a person resumes it.
+Each new pair of a conflicting pull request counts against the hourly conversation
+cap (30 in the template, at most 100): raise it for repositories where more pull
+requests stay in conflict across pushes. GitHub may keep comparing longer than the
+wait; the pull request is then left alone until its next event. Cairn adds no
+periodic scan. Clock rules cannot bind keys, and no other entry point runs a plugin
+rule on demand: pull requests already in conflict are found by the next push to their
+target branch or event of their own.
 
 Plugin HTTP follows no redirects: a repository renamed or transferred on GitHub answers
 with a redirect, which the package reports as unavailable. Register the project again

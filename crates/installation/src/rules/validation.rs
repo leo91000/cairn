@@ -827,6 +827,14 @@ impl Checker {
                             "A deduplication key applies to the conversation of a key: add one.",
                         );
                     }
+                    if let RuleValue::Literal { value } = deduplication
+                        && crate::rules::engine::conversations::deduplication_key(value).is_err()
+                    {
+                        self.problem(
+                            &deduplication_path,
+                            "A deduplication key is text of 1 to 200 characters.",
+                        );
+                    }
                     self.value(deduplication, &deduplication_path, scope);
                 }
             }

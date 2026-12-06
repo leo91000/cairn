@@ -711,7 +711,10 @@ fn text_input(input: &Json, field: &str, what: &str) -> Result<String> {
 }
 
 /// Starts a conversation for the creator, optionally bound to a key. A bound key fails,
-/// unless the action steers that conversation instead (`ifBound: steer`).
+/// unless the action steers that conversation instead (`ifBound: steer`). Steering that
+/// way holds, without failing, a conversation that waits for a person: one paused, or
+/// whose last turn failed. Nothing is sent and its deduplication key stays unused, so a
+/// later event delivers it once a person resumes the conversation.
 fn start(
     db: &Db<'_>,
     acting: &Acting<'_>,
@@ -728,10 +731,16 @@ fn start(
         && bound(db, &row.creator_account_id, key)?.is_some()
     {
         let prompt = text_input(input, "prompt", "prompt")?;
-        let mut sent = send(db, acting, key, &prompt)?;
-        if let (Some(deduplication), Some(chat)) = (deduplication, sent["conversationId"].as_str())
-        {
-            record_delivery(db, chat, deduplication)?;
+        let reached = reach(db, row, version, key)?;
+        if let Some(reason) = waiting_for_person(db, &reached.chat)? {
+            return Ok(json!({
+                "conversationId": reached.chat.id, "key": key, "started": false,
+                "held": true, "reason": reason,
+            }));
+        }
+        let mut sent = deliver(db, acting, reached, &prompt)?;
+        if let Some(deduplication) = deduplication {
+            record_delivery(db, text(&sent, "conversationId"), deduplication)?;
         }
         sent["key"] = key.as_str().into();
         sent["started"] = false.into();
@@ -757,7 +766,13 @@ fn start(
                 "The key {key} is already bound to a conversation. Steer it instead."
             )));
         }
-        // A key whose conversation was deleted or merged away is free again.
+        // A key whose conversation was deleted or merged away is free again, and what
+        // it delivered is forgotten with it.
+        db.0.execute(
+            "DELETE FROM hook_rule_conversation_deliveries WHERE chat_id IN \
+             (SELECT chat_id FROM hook_rule_conversations WHERE creator_account_id=?1 AND key=?2)",
+            params![row.creator_account_id, key],
+        )?;
         db.0.execute(
             "UPDATE hook_rule_conversations SET key=NULL WHERE creator_account_id=?1 AND key=?2",
             params![row.creator_account_id, key],
@@ -855,7 +870,27 @@ pub(super) fn duplicate(
 /// starts, which a person does by writing or resuming. A stop or cancellation pauses it,
 /// which the pause checks cover.
 fn require_person_after_failure(db: &Db<'_>, chat: &Conversation) -> Result<()> {
-    let failed = chat
+    if last_turn_failed(db, chat)? {
+        return Err(Error::conflict(
+            "This conversation's last turn failed. Rules can continue it once its next turn starts.",
+        ));
+    }
+    Ok(())
+}
+
+/// Why a conversation waits for a person before rules can write to it, if it does.
+fn waiting_for_person(db: &Db<'_>, chat: &Conversation) -> Result<Option<&'static str>> {
+    Ok(if chat.paused {
+        Some("paused")
+    } else if last_turn_failed(db, chat)? {
+        Some("lastTurnFailed")
+    } else {
+        None
+    })
+}
+
+fn last_turn_failed(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
+    Ok(chat
         .run_id
         .as_deref()
         .map(|run| db.run_state(run))
@@ -866,13 +901,7 @@ fn require_person_after_failure(db: &Db<'_>, chat: &Conversation) -> Result<()> 
                 run.status,
                 crate::run_status::RunStatus::Failed | crate::run_status::RunStatus::Interrupted
             )
-        });
-    if failed {
-        return Err(Error::conflict(
-            "This conversation's last turn failed. Rules can continue it once its next turn starts.",
-        ));
-    }
-    Ok(())
+        }))
 }
 
 /// Sends a message to the conversation of a key, which Cairn delivers after its current
@@ -886,7 +915,13 @@ fn steer(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
 
 /// Queues a message for the conversation of a key, with every check of steering.
 fn send(db: &Db<'_>, acting: &Acting<'_>, key: &str, message: &str) -> Result<Json> {
-    let Reached { chat, origin, .. } = reach(db, acting.row, acting.version, key)?;
+    let reached = reach(db, acting.row, acting.version, key)?;
+    deliver(db, acting, reached, message)
+}
+
+/// Queues a message for a reached conversation, unless it waits for a person.
+fn deliver(db: &Db<'_>, acting: &Acting<'_>, reached: Reached, message: &str) -> Result<Json> {
+    let Reached { chat, origin } = reached;
     if chat.paused {
         return Err(Error::conflict(
             "This conversation is paused. Rules can steer it again once a person resumes it.",

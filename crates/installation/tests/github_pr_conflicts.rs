@@ -168,6 +168,41 @@ impl Fixture {
         text(&rule, "id").to_owned()
     }
 
+    /// Installs the GitHub package's pull request conflict template for `ada`, and
+    /// returns its rules by hook.
+    async fn install_reference(&self) -> std::collections::BTreeMap<String, String> {
+        let (status, installed) = self
+            .call(
+                "POST",
+                "/api/hook-rules/templates/install",
+                json!({
+                    "instanceId": self.instance,
+                    "template": "pull-request-conflicts",
+                    "parameters": {
+                        "agent": MAIN_AGENT_ID,
+                        "people": [{ "resourceType": "person", "id": "ada" }],
+                        "settle": 1,
+                    },
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{installed}");
+        let rules: std::collections::BTreeMap<_, _> = installed["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|rule| {
+                assert_eq!(rule["blocks"], json!([]), "{rule}");
+                (
+                    text(&rule["definition"]["trigger"], "hook").to_owned(),
+                    text(rule, "id").to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(rules.len(), 5, "{installed}");
+        rules
+    }
+
     async fn connection(&self) -> Connection {
         self.s
             .store
@@ -350,74 +385,6 @@ fn resolve(id: &str, pr: &str) -> Value {
     })
 }
 
-fn read(id: &str) -> Value {
-    json!({ "type": "action", "id": id, "action": {
-        "type": "callTool", "instanceId": "", "tool": "github_pull_request",
-        "input": { "repository": formula("repository"), "number": formula("number") },
-    } })
-}
-
-fn list(id: &str) -> Value {
-    json!({ "type": "action", "id": id, "action": {
-        "type": "callTool", "instanceId": "", "tool": "github_open_pull_requests",
-        "input": { "repository": formula("repository"), "base": formula("branch") },
-    } })
-}
-
-fn wait() -> Value {
-    json!({ "type": "action", "id": "computing", "action": {
-        "type": "wait", "seconds": { "type": "literal", "value": 1 },
-    } })
-}
-
-/// The rule for a pull request event: read it, read it once more while GitHub is still
-/// comparing, and act only on a confirmed conflict.
-fn pull_request_steps(instance: &str) -> Value {
-    with_instance(
-        json!([
-            read("read"),
-            {
-                "type": "if", "id": "unknown",
-                "condition": { "type": "compare", "left": formula("steps.read.mergeable"),
-                    "operator": "equals", "right": { "type": "literal", "value": "unknown" } },
-                "then": [wait(), read("reread"), resolve("again", "steps.reread")],
-                "otherwise": [resolve("start", "steps.read")],
-            },
-        ]),
-        instance,
-    )
-}
-
-/// The rule for a push: the open pull requests merging into the pushed branch, even
-/// when none of their own branches moved.
-fn push_steps(instance: &str) -> Value {
-    let each = |id: &str, source: &str| {
-        json!({
-            "type": "forEach", "id": format!("{id}Each"), "itemName": "pr",
-            "items": formula(source),
-            "body": [resolve(id, "pr")],
-        })
-    };
-    with_instance(
-        json!([{
-            "type": "if", "id": "isBranch",
-            "condition": { "type": "compare", "left": formula("branch"), "operator": "present" },
-            "then": [
-                list("list"),
-                {
-                    "type": "if", "id": "unknown",
-                    "condition": { "type": "formula",
-                        "expression": "steps.list.pullRequests.exists(p, p.mergeable == 'unknown')" },
-                    "then": [wait(), list("relist"), each("again", "steps.relist.pullRequests")],
-                    "otherwise": [each("start", "steps.list.pullRequests")],
-                },
-            ],
-            "otherwise": [],
-        }]),
-        instance,
-    )
-}
-
 fn with_instance(mut steps: Value, instance: &str) -> Value {
     fn visit(value: &mut Value, instance: &str) {
         match value {
@@ -447,18 +414,9 @@ fn completed_actions(triggerings: &[Value]) -> Vec<(String, Value)> {
 #[tokio::test]
 async fn native_deliveries_start_one_conversation_per_conflicting_pull_request_and_pair() {
     let f = fixture().await;
-    let mut rules = Vec::new();
-    for hook in [
-        "pull-request-opened",
-        "pull-request-reopened",
-        "pull-request-synchronized",
-        "pull-request-base-changed",
-    ] {
-        rules.push(f.rule(hook, hook, pull_request_steps(&f.instance)).await);
-    }
-    let push = f
-        .rule("Target pushed", "pushed", push_steps(&f.instance))
-        .await;
+    // The reference configuration: the package's own rule template.
+    let rules = f.install_reference().await;
+    let push = rules["pushed"].clone();
     let mut session = f.session().await;
 
     // Two pull requests open together. GitHub is still comparing #12 at first; #14
@@ -488,11 +446,11 @@ async fn native_deliveries_start_one_conversation_per_conflicting_pull_request_a
     assert_eq!(
         f.messages(&chat).await,
         [format!(
-            "Resolve the merge conflict of https://github.com/octo/app/pull/12: head {H1}, base {B1}."
+            "Resolve the merge conflict of https://github.com/octo/app/pull/12 (feature/rules into main): update the branch so that it merges cleanly, then push. Head {H1}, base {B1}."
         )]
     );
     assert_eq!(f.reads("octo/app"), 3, "{:?}", f.github.calls());
-    let opened = f.triggerings(&rules[0]).await;
+    let opened = f.triggerings(&rules["pull-request-opened"]).await;
     assert_eq!(opened.len(), 2, "{opened:?}");
     assert!(
         opened
@@ -523,11 +481,13 @@ async fn native_deliveries_start_one_conversation_per_conflicting_pull_request_a
     let messages = f.messages(&chat).await;
     assert_eq!(messages.len(), 2, "{messages:?}");
     assert!(
-        messages[1].contains(&format!("head {H2}, base {B2}")),
+        messages[1].contains(&format!("Head {H2}, base {B2}")),
         "{messages:?}"
     );
     let mut actions = completed_actions(&f.triggerings(&push).await);
-    actions.extend(completed_actions(&f.triggerings(&rules[2]).await));
+    actions.extend(completed_actions(
+        &f.triggerings(&rules["pull-request-synchronized"]).await,
+    ));
     let deliveries: Vec<_> = actions
         .iter()
         .filter(|(node, _)| node == "start" || node == "again")
@@ -557,7 +517,7 @@ async fn native_deliveries_start_one_conversation_per_conflicting_pull_request_a
         .await;
     f.settle().await;
     assert_eq!(f.conversations().await.len(), 1);
-    let retargeted = f.triggerings(&rules[3]).await;
+    let retargeted = f.triggerings(&rules["pull-request-base-changed"]).await;
     assert_eq!(retargeted[0]["status"], "completed", "{retargeted:?}");
     assert_eq!(
         completed_actions(&retargeted)

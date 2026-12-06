@@ -1046,7 +1046,8 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
             match outcome {
                 Ok(result) => {
                     db.0.execute_batch("RELEASE rule_action")?;
-                    if meters {
+                    // A held conversation received nothing either.
+                    if meters && result["held"] != true {
                         conversations::record_conversation(db, &acting, position)?;
                     }
                     let completed = StepRecord {

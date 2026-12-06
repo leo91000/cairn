@@ -25,20 +25,25 @@ par d’autres actions.
 qui exigent une clé et restent génériques :
 
 - **`ifBound: steer`** : si la clé est déjà liée, l’action envoie son message à cette
-  conversation, avec toutes les vérifications de `steerConversation` (accès du
-  créateur à l’agent de la conversation, pause, tour échoué, profondeur de chaîne,
-  autorité native, plafond horaire). Sinon elle démarre la conversation. Le choix
-  et l’effet ont lieu dans la même transaction, comme toute action de conversation.
+  conversation, avec les vérifications de `steerConversation` (accès du créateur à
+  l’agent de la conversation, profondeur de chaîne, autorité native, plafond
+  horaire). Sinon elle démarre la conversation. Le choix et l’effet ont lieu dans la
+  même transaction, comme toute action de conversation. Une conversation qui attend
+  une personne (en pause, ou dont le dernier tour a échoué) ne reçoit rien : l’action
+  réussit avec `held: true`, sans échouer, pour qu’une boucle sur plusieurs clés
+  continue ; la pause reste celle de la personne, qui seule la lève.
 - **`deduplicationKey`** : une valeur calculée par la règle (par exemple les deux
   commits d’une pull request). La conversation de la clé reçoit au plus un démarrage
   ou un message par valeur, quelles que soient la règle et le déclenchement qui
   l’envoient. Une répétition est une action réussie sans effet (`duplicate: true`),
-  qui ne compte pas dans le plafond de conversations. Cairn retient les 100 dernières
-  valeurs de chaque conversation, supprimées avec elle ou avec ses clés.
+  qui ne compte pas dans le plafond de conversations. Une conversation retenue
+  n’utilise pas la valeur. Cairn retient les 100 dernières valeurs de chaque
+  conversation, supprimées avec elle ou avec ses clés.
 
 Le reste d’ADR-0075 est inchangé : les clés appartiennent au créateur de la règle,
-une conversation en pause ou dont le dernier tour a échoué refuse le message jusqu’à
-ce qu’une personne la reprenne, et un refus arrête le déclenchement. L’Horloge ne lie
+`steerConversation` et le démarrage par défaut échouent toujours sur une conversation
+en pause ou dont le dernier tour a échoué, et un autre refus (accès, profondeur,
+autorité native, plafond) arrête le déclenchement. L’Horloge ne lie
 pas de clé et n’utilise donc aucun de ces réglages.
 
 ## Conséquences

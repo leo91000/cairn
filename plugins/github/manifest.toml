@@ -885,3 +885,645 @@ repository = { type = "string", description = "owner/name." }
 number = { type = "integer", description = "The issue or pull request's number, when it is one." }
 url = { type = "string", description = "A link to it on GitHub." }
 updatedAt = { type = "string", description = "When it was updated (ISO 8601)." }
+
+# A reference configuration for pull request conflicts: see docs/PLUGINS.md.
+[[ruleTemplates]]
+name = "pull-request-conflicts"
+title = "Resolve pull request conflicts"
+description = "Starts or steers one conversation per pull request GitHub confirms in conflict, once per pair of commits, when chosen people opened it. Reacts to pull requests opened, reopened, updated or retargeted and to pushes on their target branch; no polling. The agent holds these hooks and both pull request reads."
+
+[[ruleTemplates.parameters]]
+name = "agent"
+title = "Agent"
+kind = "agent"
+required = true
+description = "Runs the rules and resolves the conflicts. It needs the pull request and push hooks and both pull request reads."
+
+[[ruleTemplates.parameters]]
+name = "people"
+title = "Authors"
+kind = "resources"
+resourceType = "person"
+required = true
+description = "Only their pull requests are resolved."
+
+[[ruleTemplates.parameters]]
+name = "settle"
+title = "Seconds to wait while GitHub compares"
+kind = "number"
+default = 10
+
+[[ruleTemplates.rules]]
+name = "Pull request conflicts: opened"
+trigger = { type = "plugin", hook = "pull-request-opened" }
+executionAgentId = { "$parameter" = "agent" }
+limits = { triggeringsPerHour = 120, conversationsPerHour = 30 }
+
+[[ruleTemplates.rules.steps]]
+type = "action"
+id = "read"
+label = "Read the pull request"
+
+[ruleTemplates.rules.steps.action]
+type = "callTool"
+tool = "github_pull_request"
+
+[ruleTemplates.rules.steps.action.input]
+repository = { type = "formula", expression = "repository" }
+number = { type = "formula", expression = "number" }
+
+[[ruleTemplates.rules.steps]]
+type = "if"
+id = "unknown"
+
+[ruleTemplates.rules.steps.condition]
+type = "compare"
+left = { type = "formula", expression = "steps.read.mergeable" }
+operator = "equals"
+right = { type = "literal", value = "unknown" }
+
+[[ruleTemplates.rules.steps.then]]
+type = "action"
+id = "computing"
+label = "Let GitHub compare"
+action = { type = "wait", seconds = { type = "literal", value = { "$parameter" = "settle" } } }
+
+[[ruleTemplates.rules.steps.then]]
+type = "action"
+id = "reread"
+label = "Read the pull request"
+
+[ruleTemplates.rules.steps.then.action]
+type = "callTool"
+tool = "github_pull_request"
+
+[ruleTemplates.rules.steps.then.action.input]
+repository = { type = "formula", expression = "repository" }
+number = { type = "formula", expression = "number" }
+
+[[ruleTemplates.rules.steps.then]]
+type = "if"
+id = "againOwned"
+otherwise = []
+
+[ruleTemplates.rules.steps.then.condition]
+type = "all"
+
+[[ruleTemplates.rules.steps.then.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.reread.conflicting" }
+operator = "equals"
+right = { type = "literal", value = true }
+
+[[ruleTemplates.rules.steps.then.condition.conditions]]
+type = "authorIn"
+author = { type = "formula", expression = "steps.reread.authorLogin" }
+people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.then.then]]
+type = "action"
+id = "again"
+label = "Resolve the conflict"
+
+[ruleTemplates.rules.steps.then.then.action]
+type = "startAgent"
+agentId = { "$parameter" = "agent" }
+key = { type = "template", text = "github:{{steps.reread.repository}}#{{steps.reread.number}}" }
+author = { type = "formula", expression = "steps.reread.authorLogin" }
+ifBound = "steer"
+deduplicationKey = { type = "template", text = "{{steps.reread.headSha}}:{{steps.reread.baseSha}}" }
+
+[ruleTemplates.rules.steps.then.then.action.prompt]
+type = "template"
+text = "Resolve the merge conflict of {{steps.reread.url}} ({{steps.reread.head}} into {{steps.reread.base}}): update the branch so that it merges cleanly, then push. Head {{steps.reread.headSha}}, base {{steps.reread.baseSha}}."
+
+[[ruleTemplates.rules.steps.otherwise]]
+type = "if"
+id = "startOwned"
+otherwise = []
+
+[ruleTemplates.rules.steps.otherwise.condition]
+type = "all"
+
+[[ruleTemplates.rules.steps.otherwise.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.read.conflicting" }
+operator = "equals"
+right = { type = "literal", value = true }
+
+[[ruleTemplates.rules.steps.otherwise.condition.conditions]]
+type = "authorIn"
+author = { type = "formula", expression = "steps.read.authorLogin" }
+people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.otherwise.then]]
+type = "action"
+id = "start"
+label = "Resolve the conflict"
+
+[ruleTemplates.rules.steps.otherwise.then.action]
+type = "startAgent"
+agentId = { "$parameter" = "agent" }
+key = { type = "template", text = "github:{{steps.read.repository}}#{{steps.read.number}}" }
+author = { type = "formula", expression = "steps.read.authorLogin" }
+ifBound = "steer"
+deduplicationKey = { type = "template", text = "{{steps.read.headSha}}:{{steps.read.baseSha}}" }
+
+[ruleTemplates.rules.steps.otherwise.then.action.prompt]
+type = "template"
+text = "Resolve the merge conflict of {{steps.read.url}} ({{steps.read.head}} into {{steps.read.base}}): update the branch so that it merges cleanly, then push. Head {{steps.read.headSha}}, base {{steps.read.baseSha}}."
+
+[[ruleTemplates.rules]]
+name = "Pull request conflicts: reopened"
+trigger = { type = "plugin", hook = "pull-request-reopened" }
+executionAgentId = { "$parameter" = "agent" }
+limits = { triggeringsPerHour = 120, conversationsPerHour = 30 }
+
+[[ruleTemplates.rules.steps]]
+type = "action"
+id = "read"
+label = "Read the pull request"
+
+[ruleTemplates.rules.steps.action]
+type = "callTool"
+tool = "github_pull_request"
+
+[ruleTemplates.rules.steps.action.input]
+repository = { type = "formula", expression = "repository" }
+number = { type = "formula", expression = "number" }
+
+[[ruleTemplates.rules.steps]]
+type = "if"
+id = "unknown"
+
+[ruleTemplates.rules.steps.condition]
+type = "compare"
+left = { type = "formula", expression = "steps.read.mergeable" }
+operator = "equals"
+right = { type = "literal", value = "unknown" }
+
+[[ruleTemplates.rules.steps.then]]
+type = "action"
+id = "computing"
+label = "Let GitHub compare"
+action = { type = "wait", seconds = { type = "literal", value = { "$parameter" = "settle" } } }
+
+[[ruleTemplates.rules.steps.then]]
+type = "action"
+id = "reread"
+label = "Read the pull request"
+
+[ruleTemplates.rules.steps.then.action]
+type = "callTool"
+tool = "github_pull_request"
+
+[ruleTemplates.rules.steps.then.action.input]
+repository = { type = "formula", expression = "repository" }
+number = { type = "formula", expression = "number" }
+
+[[ruleTemplates.rules.steps.then]]
+type = "if"
+id = "againOwned"
+otherwise = []
+
+[ruleTemplates.rules.steps.then.condition]
+type = "all"
+
+[[ruleTemplates.rules.steps.then.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.reread.conflicting" }
+operator = "equals"
+right = { type = "literal", value = true }
+
+[[ruleTemplates.rules.steps.then.condition.conditions]]
+type = "authorIn"
+author = { type = "formula", expression = "steps.reread.authorLogin" }
+people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.then.then]]
+type = "action"
+id = "again"
+label = "Resolve the conflict"
+
+[ruleTemplates.rules.steps.then.then.action]
+type = "startAgent"
+agentId = { "$parameter" = "agent" }
+key = { type = "template", text = "github:{{steps.reread.repository}}#{{steps.reread.number}}" }
+author = { type = "formula", expression = "steps.reread.authorLogin" }
+ifBound = "steer"
+deduplicationKey = { type = "template", text = "{{steps.reread.headSha}}:{{steps.reread.baseSha}}" }
+
+[ruleTemplates.rules.steps.then.then.action.prompt]
+type = "template"
+text = "Resolve the merge conflict of {{steps.reread.url}} ({{steps.reread.head}} into {{steps.reread.base}}): update the branch so that it merges cleanly, then push. Head {{steps.reread.headSha}}, base {{steps.reread.baseSha}}."
+
+[[ruleTemplates.rules.steps.otherwise]]
+type = "if"
+id = "startOwned"
+otherwise = []
+
+[ruleTemplates.rules.steps.otherwise.condition]
+type = "all"
+
+[[ruleTemplates.rules.steps.otherwise.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.read.conflicting" }
+operator = "equals"
+right = { type = "literal", value = true }
+
+[[ruleTemplates.rules.steps.otherwise.condition.conditions]]
+type = "authorIn"
+author = { type = "formula", expression = "steps.read.authorLogin" }
+people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.otherwise.then]]
+type = "action"
+id = "start"
+label = "Resolve the conflict"
+
+[ruleTemplates.rules.steps.otherwise.then.action]
+type = "startAgent"
+agentId = { "$parameter" = "agent" }
+key = { type = "template", text = "github:{{steps.read.repository}}#{{steps.read.number}}" }
+author = { type = "formula", expression = "steps.read.authorLogin" }
+ifBound = "steer"
+deduplicationKey = { type = "template", text = "{{steps.read.headSha}}:{{steps.read.baseSha}}" }
+
+[ruleTemplates.rules.steps.otherwise.then.action.prompt]
+type = "template"
+text = "Resolve the merge conflict of {{steps.read.url}} ({{steps.read.head}} into {{steps.read.base}}): update the branch so that it merges cleanly, then push. Head {{steps.read.headSha}}, base {{steps.read.baseSha}}."
+
+[[ruleTemplates.rules]]
+name = "Pull request conflicts: branch updated"
+trigger = { type = "plugin", hook = "pull-request-synchronized" }
+executionAgentId = { "$parameter" = "agent" }
+limits = { triggeringsPerHour = 120, conversationsPerHour = 30 }
+
+[[ruleTemplates.rules.steps]]
+type = "action"
+id = "read"
+label = "Read the pull request"
+
+[ruleTemplates.rules.steps.action]
+type = "callTool"
+tool = "github_pull_request"
+
+[ruleTemplates.rules.steps.action.input]
+repository = { type = "formula", expression = "repository" }
+number = { type = "formula", expression = "number" }
+
+[[ruleTemplates.rules.steps]]
+type = "if"
+id = "unknown"
+
+[ruleTemplates.rules.steps.condition]
+type = "compare"
+left = { type = "formula", expression = "steps.read.mergeable" }
+operator = "equals"
+right = { type = "literal", value = "unknown" }
+
+[[ruleTemplates.rules.steps.then]]
+type = "action"
+id = "computing"
+label = "Let GitHub compare"
+action = { type = "wait", seconds = { type = "literal", value = { "$parameter" = "settle" } } }
+
+[[ruleTemplates.rules.steps.then]]
+type = "action"
+id = "reread"
+label = "Read the pull request"
+
+[ruleTemplates.rules.steps.then.action]
+type = "callTool"
+tool = "github_pull_request"
+
+[ruleTemplates.rules.steps.then.action.input]
+repository = { type = "formula", expression = "repository" }
+number = { type = "formula", expression = "number" }
+
+[[ruleTemplates.rules.steps.then]]
+type = "if"
+id = "againOwned"
+otherwise = []
+
+[ruleTemplates.rules.steps.then.condition]
+type = "all"
+
+[[ruleTemplates.rules.steps.then.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.reread.conflicting" }
+operator = "equals"
+right = { type = "literal", value = true }
+
+[[ruleTemplates.rules.steps.then.condition.conditions]]
+type = "authorIn"
+author = { type = "formula", expression = "steps.reread.authorLogin" }
+people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.then.then]]
+type = "action"
+id = "again"
+label = "Resolve the conflict"
+
+[ruleTemplates.rules.steps.then.then.action]
+type = "startAgent"
+agentId = { "$parameter" = "agent" }
+key = { type = "template", text = "github:{{steps.reread.repository}}#{{steps.reread.number}}" }
+author = { type = "formula", expression = "steps.reread.authorLogin" }
+ifBound = "steer"
+deduplicationKey = { type = "template", text = "{{steps.reread.headSha}}:{{steps.reread.baseSha}}" }
+
+[ruleTemplates.rules.steps.then.then.action.prompt]
+type = "template"
+text = "Resolve the merge conflict of {{steps.reread.url}} ({{steps.reread.head}} into {{steps.reread.base}}): update the branch so that it merges cleanly, then push. Head {{steps.reread.headSha}}, base {{steps.reread.baseSha}}."
+
+[[ruleTemplates.rules.steps.otherwise]]
+type = "if"
+id = "startOwned"
+otherwise = []
+
+[ruleTemplates.rules.steps.otherwise.condition]
+type = "all"
+
+[[ruleTemplates.rules.steps.otherwise.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.read.conflicting" }
+operator = "equals"
+right = { type = "literal", value = true }
+
+[[ruleTemplates.rules.steps.otherwise.condition.conditions]]
+type = "authorIn"
+author = { type = "formula", expression = "steps.read.authorLogin" }
+people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.otherwise.then]]
+type = "action"
+id = "start"
+label = "Resolve the conflict"
+
+[ruleTemplates.rules.steps.otherwise.then.action]
+type = "startAgent"
+agentId = { "$parameter" = "agent" }
+key = { type = "template", text = "github:{{steps.read.repository}}#{{steps.read.number}}" }
+author = { type = "formula", expression = "steps.read.authorLogin" }
+ifBound = "steer"
+deduplicationKey = { type = "template", text = "{{steps.read.headSha}}:{{steps.read.baseSha}}" }
+
+[ruleTemplates.rules.steps.otherwise.then.action.prompt]
+type = "template"
+text = "Resolve the merge conflict of {{steps.read.url}} ({{steps.read.head}} into {{steps.read.base}}): update the branch so that it merges cleanly, then push. Head {{steps.read.headSha}}, base {{steps.read.baseSha}}."
+
+[[ruleTemplates.rules]]
+name = "Pull request conflicts: retargeted"
+trigger = { type = "plugin", hook = "pull-request-base-changed" }
+executionAgentId = { "$parameter" = "agent" }
+limits = { triggeringsPerHour = 120, conversationsPerHour = 30 }
+
+[[ruleTemplates.rules.steps]]
+type = "action"
+id = "read"
+label = "Read the pull request"
+
+[ruleTemplates.rules.steps.action]
+type = "callTool"
+tool = "github_pull_request"
+
+[ruleTemplates.rules.steps.action.input]
+repository = { type = "formula", expression = "repository" }
+number = { type = "formula", expression = "number" }
+
+[[ruleTemplates.rules.steps]]
+type = "if"
+id = "unknown"
+
+[ruleTemplates.rules.steps.condition]
+type = "compare"
+left = { type = "formula", expression = "steps.read.mergeable" }
+operator = "equals"
+right = { type = "literal", value = "unknown" }
+
+[[ruleTemplates.rules.steps.then]]
+type = "action"
+id = "computing"
+label = "Let GitHub compare"
+action = { type = "wait", seconds = { type = "literal", value = { "$parameter" = "settle" } } }
+
+[[ruleTemplates.rules.steps.then]]
+type = "action"
+id = "reread"
+label = "Read the pull request"
+
+[ruleTemplates.rules.steps.then.action]
+type = "callTool"
+tool = "github_pull_request"
+
+[ruleTemplates.rules.steps.then.action.input]
+repository = { type = "formula", expression = "repository" }
+number = { type = "formula", expression = "number" }
+
+[[ruleTemplates.rules.steps.then]]
+type = "if"
+id = "againOwned"
+otherwise = []
+
+[ruleTemplates.rules.steps.then.condition]
+type = "all"
+
+[[ruleTemplates.rules.steps.then.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.reread.conflicting" }
+operator = "equals"
+right = { type = "literal", value = true }
+
+[[ruleTemplates.rules.steps.then.condition.conditions]]
+type = "authorIn"
+author = { type = "formula", expression = "steps.reread.authorLogin" }
+people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.then.then]]
+type = "action"
+id = "again"
+label = "Resolve the conflict"
+
+[ruleTemplates.rules.steps.then.then.action]
+type = "startAgent"
+agentId = { "$parameter" = "agent" }
+key = { type = "template", text = "github:{{steps.reread.repository}}#{{steps.reread.number}}" }
+author = { type = "formula", expression = "steps.reread.authorLogin" }
+ifBound = "steer"
+deduplicationKey = { type = "template", text = "{{steps.reread.headSha}}:{{steps.reread.baseSha}}" }
+
+[ruleTemplates.rules.steps.then.then.action.prompt]
+type = "template"
+text = "Resolve the merge conflict of {{steps.reread.url}} ({{steps.reread.head}} into {{steps.reread.base}}): update the branch so that it merges cleanly, then push. Head {{steps.reread.headSha}}, base {{steps.reread.baseSha}}."
+
+[[ruleTemplates.rules.steps.otherwise]]
+type = "if"
+id = "startOwned"
+otherwise = []
+
+[ruleTemplates.rules.steps.otherwise.condition]
+type = "all"
+
+[[ruleTemplates.rules.steps.otherwise.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "steps.read.conflicting" }
+operator = "equals"
+right = { type = "literal", value = true }
+
+[[ruleTemplates.rules.steps.otherwise.condition.conditions]]
+type = "authorIn"
+author = { type = "formula", expression = "steps.read.authorLogin" }
+people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.otherwise.then]]
+type = "action"
+id = "start"
+label = "Resolve the conflict"
+
+[ruleTemplates.rules.steps.otherwise.then.action]
+type = "startAgent"
+agentId = { "$parameter" = "agent" }
+key = { type = "template", text = "github:{{steps.read.repository}}#{{steps.read.number}}" }
+author = { type = "formula", expression = "steps.read.authorLogin" }
+ifBound = "steer"
+deduplicationKey = { type = "template", text = "{{steps.read.headSha}}:{{steps.read.baseSha}}" }
+
+[ruleTemplates.rules.steps.otherwise.then.action.prompt]
+type = "template"
+text = "Resolve the merge conflict of {{steps.read.url}} ({{steps.read.head}} into {{steps.read.base}}): update the branch so that it merges cleanly, then push. Head {{steps.read.headSha}}, base {{steps.read.baseSha}}."
+
+[[ruleTemplates.rules]]
+name = "Pull request conflicts: target branch pushed"
+trigger = { type = "plugin", hook = "pushed" }
+executionAgentId = { "$parameter" = "agent" }
+limits = { triggeringsPerHour = 120, conversationsPerHour = 30 }
+
+[[ruleTemplates.rules.steps]]
+type = "if"
+id = "isBranch"
+condition = { type = "compare", left = { type = "formula", expression = "branch" }, operator = "present" }
+otherwise = []
+
+[[ruleTemplates.rules.steps.then]]
+type = "action"
+id = "list"
+label = "List its open pull requests"
+
+[ruleTemplates.rules.steps.then.action]
+type = "callTool"
+tool = "github_open_pull_requests"
+
+[ruleTemplates.rules.steps.then.action.input]
+repository = { type = "formula", expression = "repository" }
+base = { type = "formula", expression = "branch" }
+limit = { type = "literal", value = 100 }
+
+[[ruleTemplates.rules.steps.then]]
+type = "if"
+id = "unknown"
+condition = { type = "formula", expression = "steps.list.pullRequests.exists(p, p.mergeable == 'unknown')" }
+
+[[ruleTemplates.rules.steps.then.then]]
+type = "action"
+id = "computing"
+label = "Let GitHub compare"
+action = { type = "wait", seconds = { type = "literal", value = { "$parameter" = "settle" } } }
+
+[[ruleTemplates.rules.steps.then.then]]
+type = "action"
+id = "relist"
+label = "List its open pull requests"
+
+[ruleTemplates.rules.steps.then.then.action]
+type = "callTool"
+tool = "github_open_pull_requests"
+
+[ruleTemplates.rules.steps.then.then.action.input]
+repository = { type = "formula", expression = "repository" }
+base = { type = "formula", expression = "branch" }
+limit = { type = "literal", value = 100 }
+
+[[ruleTemplates.rules.steps.then.then]]
+type = "forEach"
+id = "againEach"
+itemName = "pr"
+items = { type = "formula", expression = "steps.relist.pullRequests" }
+
+[[ruleTemplates.rules.steps.then.then.body]]
+type = "if"
+id = "againOwned"
+otherwise = []
+
+[ruleTemplates.rules.steps.then.then.body.condition]
+type = "all"
+
+[[ruleTemplates.rules.steps.then.then.body.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "pr.conflicting" }
+operator = "equals"
+right = { type = "literal", value = true }
+
+[[ruleTemplates.rules.steps.then.then.body.condition.conditions]]
+type = "authorIn"
+author = { type = "formula", expression = "pr.authorLogin" }
+people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.then.then.body.then]]
+type = "action"
+id = "again"
+label = "Resolve the conflict"
+
+[ruleTemplates.rules.steps.then.then.body.then.action]
+type = "startAgent"
+agentId = { "$parameter" = "agent" }
+key = { type = "template", text = "github:{{pr.repository}}#{{pr.number}}" }
+author = { type = "formula", expression = "pr.authorLogin" }
+ifBound = "steer"
+deduplicationKey = { type = "template", text = "{{pr.headSha}}:{{pr.baseSha}}" }
+
+[ruleTemplates.rules.steps.then.then.body.then.action.prompt]
+type = "template"
+text = "Resolve the merge conflict of {{pr.url}} ({{pr.head}} into {{pr.base}}): update the branch so that it merges cleanly, then push. Head {{pr.headSha}}, base {{pr.baseSha}}."
+
+[[ruleTemplates.rules.steps.then.otherwise]]
+type = "forEach"
+id = "startEach"
+itemName = "pr"
+items = { type = "formula", expression = "steps.list.pullRequests" }
+
+[[ruleTemplates.rules.steps.then.otherwise.body]]
+type = "if"
+id = "startOwned"
+otherwise = []
+
+[ruleTemplates.rules.steps.then.otherwise.body.condition]
+type = "all"
+
+[[ruleTemplates.rules.steps.then.otherwise.body.condition.conditions]]
+type = "compare"
+left = { type = "formula", expression = "pr.conflicting" }
+operator = "equals"
+right = { type = "literal", value = true }
+
+[[ruleTemplates.rules.steps.then.otherwise.body.condition.conditions]]
+type = "authorIn"
+author = { type = "formula", expression = "pr.authorLogin" }
+people = { "$parameter" = "people" }
+
+[[ruleTemplates.rules.steps.then.otherwise.body.then]]
+type = "action"
+id = "start"
+label = "Resolve the conflict"
+
+[ruleTemplates.rules.steps.then.otherwise.body.then.action]
+type = "startAgent"
+agentId = { "$parameter" = "agent" }
+key = { type = "template", text = "github:{{pr.repository}}#{{pr.number}}" }
+author = { type = "formula", expression = "pr.authorLogin" }
+ifBound = "steer"
+deduplicationKey = { type = "template", text = "{{pr.headSha}}:{{pr.baseSha}}" }
+
+[ruleTemplates.rules.steps.then.otherwise.body.then.action.prompt]
+type = "template"
+text = "Resolve the merge conflict of {{pr.url}} ({{pr.head}} into {{pr.base}}): update the branch so that it merges cleanly, then push. Head {{pr.headSha}}, base {{pr.baseSha}}."
