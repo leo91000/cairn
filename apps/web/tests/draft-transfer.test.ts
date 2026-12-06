@@ -178,6 +178,7 @@ it.each(['', 'A newer draft'])('preserves a newer target draft, including an exp
   const transfer = await import('../src/draft-transfer')
   const key = mailbox()
   sessionStorage.setItem(draftKey, value)
+  sessionStorage.setItem(`${draftKey}:plan`, 'false')
   transfer.prepareDraftTransfer()
   transfer.restoreInstallationDrafts('installation-id', 'account-id')
   expect(sessionStorage.getItem(draftKey)).toBe(value)

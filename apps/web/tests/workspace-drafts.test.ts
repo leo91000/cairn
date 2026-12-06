@@ -95,12 +95,12 @@ it('moves an explicit edit in this mount even when its recorded timestamp is old
   expect(readWorkspaceDraft(provisional)).toMatchObject({ text: null, plan: null })
 })
 
-it('migrates a legacy draft with no timestamp when the destination is empty', () => {
-  sessionStorage.setItem(provisional, 'Draft from an older client')
+it('ignores a saved draft without a Plan choice', () => {
+  sessionStorage.setItem(provisional, 'Draft without a Plan choice')
   migrateWorkspaceDraft(provisional, authorized, scope)
 
-  expect(readWorkspaceDraft(authorized)).toMatchObject({ text: 'Draft from an older client', plan: null })
-  expect(readWorkspaceDraft(provisional)).toMatchObject({ text: null, plan: null })
+  expect(readWorkspaceDraft(authorized)).toEqual({ text: null, plan: null })
+  expect(readWorkspaceDraft(provisional)).toEqual({ text: null, plan: null })
 })
 
 it('restores a quota-limited draft to the departing account and scrubs its session and backups on sign-out', () => {
@@ -357,9 +357,9 @@ it.each([false, true])('consumes only the submitted snapshot text after switchin
   expect(readWorkspaceDraft(chat).text).toBe(edited ? 'Original Account draft' : null)
 })
 
-it.each([null, 'false'])('only consumes the sent Plan revision of identical Account text (original Plan: %j)', (originalPlan) => {
+it('only consumes the sent Plan revision of identical Account text', () => {
   const text = 'Same words with two Plan choices'
-  saveWorkspaceDraft(chat, text, originalPlan, { scope })
+  saveWorkspaceDraft(chat, text, 'false', { scope })
   const ordinary = stashAccountDrafts(scope.accountId, scope.installationId, { linkToWorkspace: true })!
   expect(sessionStorage.getItem(chat.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'))).toContain(ordinary)
 
@@ -372,7 +372,7 @@ it.each([null, 'false'])('only consumes the sent Plan revision of identical Acco
   clearPendingWorkspaceDrafts()
   vi.stubGlobal('sessionStorage', storage())
   restoreAccountDrafts(ordinary, undefined, scope)
-  expect(readWorkspaceDraft(chat)).toEqual({ text, plan: originalPlan })
+  expect(readWorkspaceDraft(chat)).toEqual({ text, plan: 'false' })
 })
 
 it('invalidates an Account return snapshot when the submitted text and Plan match after two toggles', () => {
