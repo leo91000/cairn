@@ -159,6 +159,66 @@ agent the caller covers, a project, a coding agent (`codex`, `claude`,
 delegated conversation; `task_status` with its `chatId` returns its state, outcome,
 pending questions and final report. See [delegated tasks](adr/0059-delegated-tasks.md).
 
+Omit `workspace` to use the project's normal checkout. To delegate an unpushed
+commit or working changes, select a Git project already open in the current
+workspace, or inherit it from the conversation. For example:
+
+```json
+{
+  "task": "Review the local commit and run the changed tests",
+  "project": {
+    "type": "selected",
+    "projectId": "00000000-0000-4000-8000-000000000001"
+  },
+  "workspace": {
+    "type": "parent_project",
+    "includeUntracked": ["tests/fixtures/new-case.json"]
+  }
+}
+```
+
+The child starts at the parent's exact Git commit in a detached checkout. It
+gets the commit's reachable history, staged Git contents and the current
+working copies of tracked files, including changes in file mode and deletions.
+Optional `includeUntracked` lists individual untracked files by exact
+repository-relative path. Cairn applies repository-local ignore rules.
+Each conversation gets a separate checkout with its own sandbox permissions.
+The capture uses no remote Git push, and the child's edits stay with the
+child. The requester and target must both be authorized for the project.
+The snapshot is private to the delegated task and follows its deletion
+lifecycle. Reuse the same `requestId` when retrying after an uncertain reply.
+
+This option uses managed, writable Linux parent environments with Git and
+Python 3, and a managed Linux target. The configured project directories must
+remain accessible to the manager for the child's normal skill discovery and
+workspace admission. The captured Git revision and files come from the open
+parent checkout. The capture accepts complete SHA-1 and SHA-256
+checkouts with locally available objects and a resolved index. Shallow or sparse
+checkouts, linked worktrees, submodules and intent-to-add index entries
+(`git add -N`) are refused. The capture and its cleanup reserve two managed job
+slots in the parent. The capture accepts up to 64 extra paths, 20,000 files,
+20,000 directories including the project root, and 128 MiB of encoded data.
+Each path is at most 1,024 UTF-8 bytes, and Git
+index and diff listings are limited to 4 MiB each. The local capture has a
+50-second limit. An installation
+retains up to 128 snapshots and 2 GiB across delegated conversations.
+
+The capture selects repository files and Git objects. It excludes the parent
+home, Git refs and config, agent state, private directories, and known
+credential and cache paths. Environment templates named `.env.example`,
+`.env.sample` or `.env.template` are project files. Ignore rules apply to the
+selected untracked files. Tracked files follow Git's index.
+
+The Git objects reachable from the selected commit include the repository's
+committed contents. A reserved path already tracked at the starting commit
+retains that committed index entry. Its working copy and local edits stay in
+the parent. Regular files
+and relative symbolic links are supported. Links with parent traversal or
+private targets, hardlinks and special files are refused.
+Pause edits during capture. Cairn reports detected concurrent changes, capture
+errors and unsupported environments. If the child cannot prepare the saved
+checkout, its task status shows the startup error.
+
 Before choosing a model, call `task_models` with the coding agent's `provider`.
 It returns the same catalog as public MCP and `cairn_installation`'s `list_models`,
 without granting installation management. For OpenCode, copy the entry's

@@ -268,6 +268,7 @@ fn main() {
     .unwrap();
 
     export::<DelegationProject>(root, &mut generator, Contract::Deserialize);
+    export::<DelegationWorkspace>(root, &mut generator, Contract::Deserialize);
     export::<DelegateTaskInput>(root, &mut generator, Contract::Deserialize);
     export::<TaskCancelInput>(root, &mut generator, Contract::Deserialize);
     export::<TaskStatusInput>(root, &mut generator, Contract::Deserialize);

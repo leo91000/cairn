@@ -51,13 +51,7 @@ abstract class BackgroundWaitCases {
     fun rejectedQuotaSwitchRemainsVisibleAfterOptionsRefresh() =
         conversation("running", quota = true, codingAgentChoices = true, rejectSwitch = true) { _, _
             ->
-            compose.waitUntil(5000) {
-                compose
-                    .onAllNodesWithText("Continuer avec Codex")
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Continuer avec Codex").performScrollTo().performClick()
+            clickQuotaAction("Continuer avec Codex")
             // The changed label proves the options response after the POST was rendered.
             compose.waitUntil(5000) {
                 compose
@@ -114,7 +108,7 @@ abstract class BackgroundWaitCases {
             }
             compose.onNodeWithText("Continuer avec Codex").performScrollTo().assertIsDisplayed()
             capture("quota-switch-android")
-            compose.onNodeWithText("Continuer avec Codex").performClick()
+            clickQuotaAction("Continuer avec Codex")
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
             }
@@ -124,20 +118,14 @@ abstract class BackgroundWaitCases {
             assertTrue(body["runId"] == JsonPrimitive(SAVED_RUN_ID))
             assertTrue(body["turnId"] == JsonPrimitive("quota-turn"))
             assertTrue(body["requestId"]!!.jsonPrimitive.content.isNotBlank())
-            compose.waitUntil(5000) {
-                compose
-                    .onAllNodes(hasText("Annuler le changement") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Annuler le changement").performScrollTo().performClick()
+            clickQuotaAction("Annuler le changement")
             compose.waitUntil(5000) {
                 compose
                     .onAllNodes(hasText("Continuer avec Codex") and isEnabled())
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose.onNodeWithText("Claude Code").assertIsSelected()
             compose.onNodeWithText("Codex").assertIsNotSelected()
         }
@@ -321,17 +309,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithContentDescription("Masquer l’erreur").assertDoesNotExist()
             compose.onNodeWithText("L’agent a rencontré une erreur").assertDoesNotExist()
             compose.onNodeWithText("Exécution en échec").assertDoesNotExist()
-            compose.waitUntil(10000) {
-                compose
-                    .onAllNodes(hasText("Reprendre la conversation") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose
-                .onNodeWithText("Reprendre la conversation")
-                .performScrollTo()
-                .assertIsDisplayed()
-                .performClick()
+            clickQuotaAction("Reprendre la conversation")
             val effects = mutableListOf<String>()
             var resumeBody: JsonObject? = null
             compose.waitUntil(10000) {
@@ -384,7 +362,7 @@ abstract class BackgroundWaitCases {
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("GPT-6 Sol").fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose
                 .onNode(hasText("Modèle de la conversation") and isSelectable())
                 .assertIsSelected()
@@ -392,7 +370,7 @@ abstract class BackgroundWaitCases {
             compose.onNodeWithText("GPT-6 Luna").performScrollTo().performClick()
             compose.onNodeWithTag("reasoning-slider").assert(hasStateDescription("Faible"))
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -430,10 +408,10 @@ abstract class BackgroundWaitCases {
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("Sonnet").fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose.onNodeWithText("OpenCode Zen · Crédits").performScrollTo().performClick()
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -474,14 +452,14 @@ abstract class BackgroundWaitCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             val pinnedRoute = compose.onNode(hasText("OpenCode Zen · Crédits") and hasClickAction())
             pinnedRoute.assertIsSelected()
             val automaticRoute = compose.onNode(hasText("Auto") and hasClickAction())
             automaticRoute.performClick()
             automaticRoute.assertIsSelected()
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -517,7 +495,7 @@ abstract class BackgroundWaitCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -555,7 +533,7 @@ abstract class BackgroundWaitCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             val inheritedEffort = compose.onNodeWithTag("reasoning-default")
             inheritedEffort.assertIsSelected()
             inheritedEffort.assert(hasText("Par défaut · Moyen", substring = true))
@@ -564,7 +542,7 @@ abstract class BackgroundWaitCases {
                 .performClick()
             inheritedEffort.assertIsSelected()
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -603,7 +581,7 @@ abstract class BackgroundWaitCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose
                 .onNode(
                     hasText("GPT-6 Sol", substring = false) and
@@ -620,7 +598,7 @@ abstract class BackgroundWaitCases {
                 .performClick()
             defaultEffort.assertIsSelected()
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -656,7 +634,7 @@ abstract class BackgroundWaitCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose
                 .onNode(
                     hasText("GPT-6 Sol", substring = false) and
@@ -672,7 +650,7 @@ abstract class BackgroundWaitCases {
             }
             compose.onNodeWithTag("reasoning-slider").assert(hasStateDescription("Faible"))
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -712,7 +690,7 @@ abstract class BackgroundWaitCases {
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
-            compose.onNodeWithTag("model-picker").performClick()
+            openResumeModelPicker()
             compose
                 .onNode(
                     hasText("GPT-6 Sol", substring = false) and
@@ -727,7 +705,7 @@ abstract class BackgroundWaitCases {
                 .performScrollTo()
                 .performClick()
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -751,7 +729,7 @@ abstract class BackgroundWaitCases {
     fun prelaunchQuotaFailureUsesOrdinaryResumeWithoutSavedSelection() =
         conversation("failed", quota = true, resumePrelaunch = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -775,7 +753,7 @@ abstract class BackgroundWaitCases {
     fun savedCodexResumeKeepsUntouchedBlankModelWhenNothingChanges() =
         conversation("failed", quota = true, resumeBlankModelNoChange = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -803,7 +781,7 @@ abstract class BackgroundWaitCases {
                 .onNode(hasText("Standard") and hasAnyAncestor(hasTestTag("speed-options")))
                 .performClick()
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -836,7 +814,7 @@ abstract class BackgroundWaitCases {
             }
             compose.onNodeWithTag("reasoning-slider").assert(hasStateDescription("Élevé"))
             compose.onNodeWithText("Terminé").performClick()
-            compose.onNodeWithText("Reprendre la conversation").performScrollTo().performClick()
+            clickQuotaAction("Reprendre la conversation")
 
             val request = generateSequence {
                 server.takeRequest(5, TimeUnit.SECONDS)
@@ -853,6 +831,15 @@ abstract class BackgroundWaitCases {
             org.junit.Assert.assertEquals("high", selection["reasoning"]!!.jsonPrimitive.content)
             org.junit.Assert.assertEquals("standard", selection["speed"]!!.jsonPrimitive.content)
         }
+
+    private fun clickQuotaAction(label: String) {
+        // The quota card can render while installation startup still disables its actions.
+        val enabledAction = hasText(label) and isEnabled()
+        compose.waitUntil(10000) {
+            compose.onAllNodes(enabledAction).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNode(enabledAction).performScrollTo().assertIsDisplayed().performClick()
+    }
 
     private fun openResumeModelPicker() {
         // The quota card can render while installation startup still disables the picker.

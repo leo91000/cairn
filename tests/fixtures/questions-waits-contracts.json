@@ -311,6 +311,19 @@
       "task": "Review this branch"
     },
     {
+      "task": "Review the unpushed commit",
+      "workspace": {
+        "type": "parent_project"
+      }
+    },
+    {
+      "task": "Test the unpushed changes and the new fixture",
+      "workspace": {
+        "type": "parent_project",
+        "includeUntracked": ["tests/fixture.txt"]
+      }
+    },
+    {
       "task": "Review without a project",
       "project": {
         "type": "none"
@@ -335,6 +348,25 @@
     }
   ],
   "invalidDelegates": [
+    {
+      "task": "Review",
+      "workspace": {
+        "type": "parent_project\n"
+      }
+    },
+    {
+      "task": "Review",
+      "workspace": {
+        "type": "shared"
+      }
+    },
+    {
+      "task": "Review",
+      "workspace": {
+        "type": "parent_project",
+        "includeUntracked": "tests/fixture.txt"
+      }
+    },
     {
       "task": "Review",
       "project": {

@@ -162,6 +162,16 @@ pub(super) async fn prepare_project(
     } else {
         root.join(&project_id)
     };
+    if run["delegatedProject"]["project"] == project_id {
+        let revision =
+            crate::delegation::snapshot::materialize(config, run, &target, project).await?;
+        return Ok(Workspace {
+            project_id,
+            path: target,
+            kind: WorkspaceKind::Clone,
+            revision,
+        });
+    }
     let kind = if !source.join(".git").exists() {
         context.recheck().await?;
         copy_tree(&source, &target, false).await?;
