@@ -730,6 +730,40 @@ impl Execution<'_> {
         node_id: &str,
         authorization: &crate::plugins::run_credentials::Authorization,
     ) -> Result<()> {
+        let stage = self.stage_remote_workspace(runner_url, runner, node_id, authorization);
+        let Some(deadline) = self
+            .checkpoint
+            .read(|saved| saved.native_resume.and_then(NativeResume::preparing_until))
+            .await
+        else {
+            return stage.await;
+        };
+        let deadline = self
+            .checkpoint
+            .deadline()
+            .map_or(deadline, |limit| limit.min(deadline));
+        let remaining = Duration::from_millis(deadline.saturating_sub(now()).max(0) as u64);
+        if remaining.is_zero() {
+            return Err(Error::conflict(NativeResume::PREPARATION_EXPIRED));
+        }
+        // The persisted placement owns fencing even if the request has
+        // started staging files on the node when this future is dropped.
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
+            () = self.s.shutdown.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
+            () = tokio::time::sleep(remaining) => Err(Error::conflict(NativeResume::PREPARATION_EXPIRED)),
+            result = stage => result,
+        }
+    }
+
+    async fn stage_remote_workspace(
+        &self,
+        runner_url: &str,
+        runner: &str,
+        node_id: &str,
+        authorization: &crate::plugins::run_credentials::Authorization,
+    ) -> Result<()> {
         let s = self.s;
         let secret = execution::secret(&s.config.data_dir, "runner-secret").await?;
         authorization.recheck().await?;

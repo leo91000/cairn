@@ -1034,6 +1034,58 @@ async fn a_new_message_supersedes_an_uncertain_native_wakeup() {
 }
 
 #[tokio::test]
+async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adoption() {
+    use crate::worker::checkpoint::{HeldEnvironment, NativeResume};
+
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            for handoff in [false, true] {
+                let id = crate::config::id();
+                let run = db.add_run_fixture(
+                    &json!({
+                        "id": id, "taskId": id, "status": "succeeded", "trigger": "chat",
+                        "sessionId": "saved-session",
+                        "snapshot": {"agent": {"provider": "codex"}},
+                    }),
+                    None,
+                )?;
+                let chat = json!({"id": id, "runId": id, "agentId": "agent"});
+                db.save_conversation_boundary(&chat)?;
+                let deadline = now() + 60_000;
+                let mut saved = RunCheckpoint::fresh(None);
+                saved.runner_id = Some(Some("attempt".into()));
+                saved.prepared = Some(Some(json!({"backend": "native", "isolated": true})));
+                saved.held_environment = Some(HeldEnvironment {
+                    attempt: "attempt".into(),
+                    generation: "generation".into(),
+                    expires_at: deadline,
+                });
+                saved.fresh_session = handoff.then_some(true);
+                saved.store_in(db, &id)?;
+                let execution = serde_json::from_value(json!({
+                    "messageId": "new-input", "text": "Continue", "attachments": [],
+                }))?;
+                continue_run(db, &chat, &run, &run, execution)?;
+
+                let queued = db.run(&id)?.unwrap();
+                assert_eq!(queued["status"], RunStatus::Queued);
+                assert_eq!(queued["sessionId"].is_null(), handoff);
+                let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                assert_eq!(saved.turn_pending, Some(true));
+                assert_eq!(
+                    saved.native_resume,
+                    (!handoff).then_some(NativeResume::Preparing { deadline })
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_new_message_can_start_when_antigravity_has_no_verified_session() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();

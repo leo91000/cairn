@@ -4019,6 +4019,7 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
     let clock = crate::nodes::disk_capacity::PoolStamp::capture().unwrap();
     let plan = json!({
         "id": attempt, "runId": run, "backend": "native", "nodeLeaseRequired": true,
+        "expires": null,
         "cwd": stage.join("workspace"), "projectRoot": stage.join("workspace"),
         "sandbox": "workspace-write", "args": [], "prompt": "fixture",
         "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },

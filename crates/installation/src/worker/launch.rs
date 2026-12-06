@@ -1452,6 +1452,9 @@ impl Execution<'_> {
                         let deadline = expires_at();
                         self.checkpoint.decide(move |saved, db| {
                             owner.authorize_current(db, Some(&revision))?;
+                            let deadline = saved.native_resume
+                                .and_then(NativeResume::preparing_until)
+                                .map_or(deadline, |queued| queued.min(deadline));
                             saved.native_resume = Some(NativeResume::Preparing { deadline });
                             Ok(())
                         }).await?;

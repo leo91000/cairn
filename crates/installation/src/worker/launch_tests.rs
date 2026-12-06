@@ -1980,6 +1980,85 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
 }
 
 #[tokio::test]
+async fn remote_native_replacement_staging_stops_on_cancel_or_original_deadline() {
+    use axum::{Router, routing::post};
+    use tokio::sync::Notify;
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, mut run) = preparation_fixture(root.path()).await;
+    let authority = Authority::for_run(&service, &run).await.unwrap();
+    let authorization = crate::plugins::run_credentials::Authorization::new(
+        &service,
+        authority,
+        &RunCredentials::default(),
+    );
+    let stage_started = Arc::new(Notify::new());
+    let stage = stage_started.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/prepare/attempt",
+        post(move || async move {
+            stage.notify_one();
+            std::future::pending::<axum::Json<Value>>().await
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    for stop in [true, false] {
+        let id = text(&run, "id").to_owned();
+        let mut saved = RunCheckpoint::fresh(Some(60_000));
+        saved.native_resume = Some(NativeResume::Preparing {
+            deadline: now() + if stop { 60_000 } else { 2_000 },
+        });
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+        let cancel = CancellationToken::new();
+        let mut account = None;
+        let sensitive = History::default();
+        let execution = Execution {
+            s: &service,
+            id,
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run: &mut run,
+            account: &mut account,
+            preparation: None,
+            cancel: &cancel,
+            checkpoint: &checkpoint,
+            sensitive: &sensitive,
+            observation: None,
+            provider: Provider::Codex,
+            directory: root.path().into(),
+            attempt_id: String::new(),
+            reservation: None,
+            retained: false,
+            turn: String::new(),
+            output_probe: None,
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                execution.prepare_remote(&url, "attempt", "remote", &authorization),
+                async {
+                    stage_started.notified().await;
+                    if stop {
+                        cancel.cancel();
+                    }
+                },
+            )
+        })
+        .await
+        .expect("staging must reach the node and return promptly");
+        let expected = if stop {
+            "Execution stopped before launch."
+        } else {
+            NativeResume::PREPARATION_EXPIRED
+        };
+        assert_eq!(result.unwrap_err().message, expected);
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
     use axum::{Router, routing::post};
     let root = tempfile::tempdir().unwrap();

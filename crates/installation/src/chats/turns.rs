@@ -503,7 +503,8 @@ pub(super) fn continue_run(
         || new_input_without_antigravity_session
         || chat.session_restart_requested
         || checkpoint.fresh_session == Some(true);
-    if provider != Provider::of_run(run)? || restart_requested {
+    let keeps_session = provider == Provider::of_run(run)? && !restart_requested;
+    if !keeps_session {
         if !expired
             && !retired_shared_checkout
             && (run["sessionId"].is_string() || new_input_without_antigravity_session)
@@ -554,7 +555,22 @@ pub(super) fn continue_run(
     checkpoint.completed = Some(false);
     checkpoint.output_interrupted = None;
     checkpoint.provider_failed = None;
-    checkpoint.native_resume = None;
+    // Queue the cutoff with the input, before the held worker can lose its
+    // environment to shutdown and leave a replacement to finish the turn.
+    checkpoint.native_resume = checkpoint
+        .held_environment
+        .as_ref()
+        .filter(|held| {
+            keeps_session
+                && run["sessionId"].is_string()
+                && checkpoint.native_execution(run)
+                && checkpoint.runner_id() == Some(held.attempt.as_str())
+                && checkpoint.closing_held_generation.as_deref() != Some(held.generation.as_str())
+                && now() < held.expires_at
+        })
+        .map(|held| crate::worker::checkpoint::NativeResume::Preparing {
+            deadline: held.expires_at,
+        });
     checkpoint.native_recovery_turn = None;
     checkpoint.antigravity_probe_retry = None;
     checkpoint.turn_pending = Some(true);

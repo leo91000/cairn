@@ -1388,7 +1388,10 @@ fn detach_environment_in(
     }
     changes.boundary = Some(boundary);
     let settled = db.change_run(run_id, changes)?;
-    if native_replay_refused || native_storage_wait {
+    if (native_replay_refused || native_storage_wait)
+        && !checkpoint.completed()
+        && run["status"] != RunStatus::Succeeded
+    {
         // Settle before discarding the launch evidence. Retiring the disk
         // cannot revoke input the provider may already have received.
         if let Some(chat) = &chat
@@ -2311,67 +2314,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn moving_an_uncertain_native_turn_preserves_only_fresh_input() {
+    async fn detaching_native_turns_preserves_followups_for_completed_work() {
         use cairn_contracts::MessageStatus;
 
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                let (run, chat, turn, fresh, pending_rule) = (id(), id(), id(), id(), id());
-                db.add_run_fixture(
+                for completed in [false, true] {
+                    let run_status = if completed { "succeeded" } else { "failed" };
+                    let (run, chat, turn, fresh, pending_rule) = (id(), id(), id(), id(), id());
+                    db.add_run_fixture(
                     &json!({
-                        "id": run, "taskId": chat, "trigger": "chat", "status": "failed",
+                        "id": run, "taskId": chat, "trigger": "chat", "status": run_status,
                         "sessionId": "saved-session", "startedAt": 1, "finishedAt": 900,
                         "chatExecution": { "messageId": turn, "text": "Wake", "attachments": [] },
                     }),
                     None,
                 )?;
-                db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;
-                db.save_checkpoint_boundary(
-                    &run,
-                    &json!({
-                        "launched": true, "launchedTurn": turn, "runnerId": id(),
-                        "prepared": { "backend": "native", "isolated": true },
-                        "nativeResume": { "state": "dispatched", "deadline": 1000 },
-                    }),
-                )?;
-                for (id, status, created_at) in [
-                    (&turn, "sending", 20),
-                    (&pending_rule, "queued", 850),
-                    (&fresh, "queued", 950),
-                ] {
-                    db.put_message(&json!({
+                    db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;
+                    db.save_checkpoint_boundary(
+                        &run,
+                        &json!({
+                            "launched": true, "launchedTurn": turn, "runnerId": id(),
+                            "completed": completed,
+                            "prepared": { "backend": "native", "isolated": true },
+                            "nativeResume": { "state": "dispatched", "deadline": 1000 },
+                        }),
+                    )?;
+                    for (id, status, created_at) in [
+                        (&turn, if completed { "delivered" } else { "sending" }, 20),
+                        (&pending_rule, "queued", 850),
+                        (&fresh, "queued", 950),
+                    ] {
+                        db.put_message(&json!({
                     "id": id, "chatId": chat, "text": id, "status": status, "createdAt": created_at,
                 }))?;
-                }
-                request_in(
-                    db,
-                    &run,
-                    &Expiration {
-                        cause: Cause::NodeChange,
-                        destination: Some(id()),
-                        continue_turn: true,
-                        preserve_pins: false,
-                    },
-                    false,
-                )?;
+                    }
+                    request_in(
+                        db,
+                        &run,
+                        &Expiration {
+                            cause: Cause::NodeChange,
+                            destination: Some(id()),
+                            continue_turn: true,
+                            preserve_pins: false,
+                        },
+                        false,
+                    )?;
 
-                let detached = db.run(&run)?.unwrap();
-                assert_eq!(detached["status"], "failed");
-                assert!(detached["sessionId"].is_null());
-                assert!(RunCheckpoint::native_replay_refused_in(db, &run)?);
-                assert!(db.conversation(&chat)?.unwrap().paused);
-                let messages = db.conversation_messages(&chat)?;
-                assert_eq!(
-                    messages.iter().find(|msg| msg.id == turn).unwrap().status,
-                    MessageStatus::Cancelled
-                );
-                assert_eq!(
-                    messages.iter().find(|msg| msg.id == fresh).unwrap().status,
-                    MessageStatus::Queued
-                );
-                assert!(!crate::chats::turn_returned(db, &run)?);
+                    let detached = db.run(&run)?.unwrap();
+                    assert_eq!(detached["status"], run_status);
+                    assert!(detached["sessionId"].is_null());
+                    assert!(RunCheckpoint::native_replay_refused_in(db, &run)?);
+                    assert_eq!(db.conversation(&chat)?.unwrap().paused, !completed);
+                    let messages = db.conversation_messages(&chat)?;
+                    assert_eq!(
+                        messages.iter().find(|msg| msg.id == turn).unwrap().status,
+                        if completed {
+                            MessageStatus::Delivered
+                        } else {
+                            MessageStatus::Cancelled
+                        }
+                    );
+                    if completed {
+                        assert_eq!(
+                            messages
+                                .iter()
+                                .find(|msg| msg.id == pending_rule)
+                                .unwrap()
+                                .status,
+                            MessageStatus::Queued
+                        );
+                    }
+                    assert_eq!(
+                        messages.iter().find(|msg| msg.id == fresh).unwrap().status,
+                        MessageStatus::Queued
+                    );
+                    assert!(!crate::chats::turn_returned(db, &run)?);
+                }
                 Ok(())
             })
             .await
