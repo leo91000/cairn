@@ -82,7 +82,6 @@ abstract class NodePlacementCases {
                 capabilities =
                     NodeCapabilities(
                         backend = NATIVE_BACKEND,
-                        ublk = true,
                         os = "",
                         arch = "",
                         cpu = 1,
@@ -614,17 +613,10 @@ abstract class NodePlacementCases {
                 grant["agentIds"]!!.jsonArray.map { it.jsonPrimitive.content },
             )
             assertEquals(JsonPrimitive(true), grant["add"])
-            // The ublk storage policy applies to native disks; technical details name ublk.
+            // The storage policy applies to native directories.
             compose.onNodeWithText("Voir les détails de Desk").performScrollTo().performClick()
             compose.onNodeWithText("Stockage").performScrollTo().assertExists()
             compose.onNodeWithText("Détails techniques").performScrollTo().performClick()
-            compose.onNodeWithText("disque · ublk indisponible", substring = true).assertExists()
-            compose
-                .onNodeWithText(
-                    "ublk indisponible : cette node a besoin d’un runtime natif à jour",
-                    substring = true,
-                )
-                .assertExists()
             compose.onNodeWithText("Révoquer").performScrollTo().performClick()
             compose.onNodeWithText("grep ^/var/lib/cairn-native/", substring = true).assertExists()
             compose.onNodeWithText("Copier la commande").performScrollTo().assertIsDisplayed()
@@ -1205,7 +1197,7 @@ abstract class NodePlacementCases {
                         val body =
                             when (request.path!!.substringBefore('?')) {
                                 "/api/installations/fixture/api/nodes/placement/beac7d45-75ca-544c-a4f6-a61c1e5787f2" ->
-                                    """{"nodes":[{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"Bureau GPU","status":"online","capabilities":{"backend":"native","ublk":true},"nativeModeStatus":"${privilegeStatus.get()}","nativeModeObserved":{"mode":"${if (privilegeStatus.get() == "applied") "administrator" else "protected"}"}}]}"""
+                                    """{"nodes":[{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"Bureau GPU","status":"online","capabilities":{"backend":"native"},"nativeModeStatus":"${privilegeStatus.get()}","nativeModeObserved":{"mode":"${if (privilegeStatus.get() == "applied") "administrator" else "protected"}"}}]}"""
                                 "/api/installations" -> beaconInstallationsFixture()
                                 "/api/account/session" -> beaconAccountFixture("fixture")
                                 "/api/installations/fixture/api/overview" ->
@@ -1264,7 +1256,7 @@ abstract class NodePlacementCases {
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Disque local").fetchSemanticsNodes().isNotEmpty()
             }
-            // Native ublk disks synchronize while running, like VM disks.
+            // Native directories synchronize while running, like VM disks.
             compose.runOnIdle {
                 run.value = run.value.copy(storage = RunStorage(mode = "on-demand", dirtyBytes = 0))
             }

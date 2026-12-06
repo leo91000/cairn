@@ -1,4 +1,4 @@
-//! Runtime configuration stays outside the journal. Bind only the generated
+//! Runtime configuration stays outside the retained tree. Bind only the generated
 //! files into the durable home; skills are one immutable per-attempt directory.
 use crate::{
     error::{Error, Result},
@@ -128,7 +128,7 @@ async fn prepare_admitted(
         }
         if relative == Path::new(CLAUDE_CREDENTIALS) {
             // The secure-store override reads this through transient storage.
-            // Never bind a generated credential onto the journal.
+            // Never bind a generated credential onto the retained tree.
             if !metadata.is_file() {
                 return Err(Error::bad("Native Claude credential seed was redirected."));
             }

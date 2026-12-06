@@ -1139,7 +1139,6 @@ async fn a_node_keeps_the_execution_backend_it_enrolled_with() {
     let vm = capabilities(true, 8, 16384, 65536);
     let mut native = capabilities(false, 8, 16384, 65536);
     native["backend"] = "native".into();
-    native["ublk"] = true.into();
 
     let identity = owner.enroll("Workstation", &vm).await;
     let token = identity["token"].as_str().unwrap();

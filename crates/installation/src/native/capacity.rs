@@ -24,7 +24,6 @@ pub(super) struct Allowance {
     pub reason: String,
     notice: Option<(u64, u8, String)>,
     last_notice_at: i64,
-    workspace_bytes: u64,
 }
 
 #[derive(Clone)]
@@ -371,7 +370,6 @@ impl Capacity {
                 reason: String::new(),
                 notice: None,
                 last_notice_at: 0,
-                workspace_bytes: 0,
             },
         );
     }
@@ -443,7 +441,6 @@ impl Capacity {
         filesystem: u64,
     ) -> Option<(u64, Option<Value>)> {
         let attempt = self.attempts.get_mut(id)?;
-        attempt.workspace_bytes = workspace;
         let used = workspace.saturating_add(temporary);
         let pressure = used >= attempt.bytes.saturating_mul(4) / 5
             || workspace >= filesystem.saturating_mul(4) / 5;
@@ -568,7 +565,7 @@ impl Capacity {
             let mut owned_bytes = HashMap::new();
             let mut requests = Vec::new();
             for (id, attempt) in &attempts {
-                owned_bytes.insert(id.clone(), owned_backing(&state, attempt, active_only)?);
+                owned_bytes.insert(id.clone(), owned_backing(&state, attempt)?);
                 if attempt.requested || attempt.deferred_grant {
                     requests.push(GrowthRequest {
                         attempt_id: id.clone(),
@@ -609,9 +606,7 @@ impl Capacity {
                 None
             };
             let free_bytes = if let Some(free) = observed_free_bytes {
-                let pending = crate::storage::cache::pending_write_bytes();
                 free.min(free_before)
-                    .saturating_sub(pending)
                     .saturating_sub(super::disk::METADATA_RESERVE)
             } else {
                 crate::storage::policy::space(filesystem)?.1
@@ -620,7 +615,7 @@ impl Capacity {
                 // A workload can free its allocation while the pool is sampled.
                 // Retain only the lower quota attribution around that reading.
                 bound_owned_bytes(&mut owned_bytes, |id| {
-                    owned_backing(&state, &attempts[id], true).unwrap_or(0)
+                    owned_backing(&state, &attempts[id]).unwrap_or(0)
                 });
             }
             let max_retained = targets
@@ -682,7 +677,7 @@ impl Capacity {
     }
 }
 
-fn owned_backing(state: &Path, attempt: &Allowance, active_only: bool) -> Result<u64> {
+fn owned_backing(state: &Path, attempt: &Allowance) -> Result<u64> {
     let directory = crate::storage::environment::directory(state, &attempt.run)?;
     if directory.join("directory.json").exists() {
         let workload = super::workspace::workload(state, &attempt.run)?;
@@ -690,17 +685,7 @@ fn owned_backing(state: &Path, attempt: &Allowance, active_only: bool) -> Result
             .unwrap_or(0)
             .min(attempt.bytes));
     }
-    // Legacy journals live on the controller filesystem. Their backing does
-    // not reduce the room required for a fresh copy in the work pool.
-    if active_only {
-        return Ok(0);
-    }
-    let root = super::workspace::directory(state, &attempt.run)?;
-    let local =
-        crate::storage::LazyDisk::cached_backing_bytes(&directory.join("lazy")).unwrap_or(0);
-    Ok(local
-        .min(attempt.workspace_bytes)
-        .saturating_add(super::workspace::credit_bytes(&root.join("tmp")).unwrap_or(0)))
+    Ok(0)
 }
 
 fn bound_owned_bytes(owned: &mut HashMap<String, u64>, read: impl Fn(&str) -> u64) {
@@ -711,8 +696,7 @@ fn bound_owned_bytes(owned: &mut HashMap<String, u64>, read: impl Fn(&str) -> u6
     }
 }
 
-/// A quota observation is valid only for this owned journal directory and
-/// execution. Restoring/rebuilding a journal changes its inode and invalidates it.
+/// A quota observation is bound to the retained environment and its execution.
 pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: u64) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let metadata = tokio::fs::metadata(directory).await?;
@@ -720,7 +704,7 @@ pub(super) async fn record_retained(directory: &Path, attempt: &str, workspace: 
         &directory.join("capacity.json"),
         &serde_json::to_vec(&json!({
             "attempt": attempt, "workspaceBytes": workspace,
-            "journalDevice": metadata.dev(), "journalInode": metadata.ino(),
+            "journalInode": metadata.ino(),
             "filesystemId": crate::storage::policy::filesystem_id(&std::fs::File::open(directory)?)?,
         }))?,
     )
@@ -787,16 +771,10 @@ fn retained_credits(
         else {
             continue;
         };
-        let environment = crate::storage::environment::directory(state, &run)?;
-        let direct = environment.join("directory.json").exists();
-        if active_only && !direct {
+        let directory = crate::storage::environment::directory(state, &run)?;
+        if !directory.join("directory.json").exists() {
             continue;
         }
-        let directory = if direct {
-            environment
-        } else {
-            environment.join("lazy")
-        };
         let marker = directory.join("capacity.json");
         let Ok(metadata) = std::fs::symlink_metadata(&marker) else {
             continue;
@@ -819,67 +797,55 @@ fn retained_credits(
         else {
             continue;
         };
-        let filesystem_matches = if usage.get("filesystemId").is_some() {
-            usage["filesystemId"]
-                == serde_json::to_value(crate::storage::policy::filesystem_id(
-                    &std::fs::File::open(&directory)?,
-                )?)?
-        } else {
-            usage["journalDevice"] == metadata.dev()
-        };
+        let filesystem_matches = usage["filesystemId"]
+            == serde_json::to_value(crate::storage::policy::filesystem_id(
+                &std::fs::File::open(&directory)?,
+            )?)?;
         if usage["attempt"] != attempt
             || !filesystem_matches
             || usage["journalInode"] != metadata.ino()
         {
             continue;
         }
-        let owned = if direct {
-            let workload = super::workspace::workload(state, &run)?;
-            let usage = super::quota::retained_usage(&workload).ok();
-            if active_only && let Some((bytes, inodes, migrated_inode_limit)) = usage {
-                inventory.quotas.insert(
+        let workload = super::workspace::workload(state, &run)?;
+        let usage = super::quota::retained_usage(&workload).ok();
+        if active_only && let Some((bytes, inodes, migrated_inode_limit)) = usage {
+            inventory.quotas.insert(
+                run.clone(),
+                RetainedQuota {
+                    attempt_id: attempt.clone(),
+                    bytes,
+                    inodes,
+                    initialized: root.join("initialized").is_file(),
+                    migrated_inode_limit,
+                },
+            );
+        }
+        let owned = usage.map_or(0, |(bytes, _, _)| bytes.min(workspace));
+        if owned > 0
+            && let Some(mounts) = &mounts
+        {
+            if super::workspace::contains_mount(&workload, mounts) {
+                // A mounted generation cannot be retired while the mount is
+                // present. Distinguish its zero reclaim credit from a scan
+                // still in flight, while preserving ordinary quota credit.
+                inventory.unavailable.insert(
                     run.clone(),
-                    RetainedQuota {
-                        attempt_id: attempt.clone(),
-                        bytes,
-                        inodes,
-                        initialized: root.join("initialized").is_file(),
-                        migrated_inode_limit,
+                    ReclaimableFootprint {
+                        bytes: 0,
+                        attempt_id: attempt,
                     },
                 );
+            } else {
+                let allowance = std::fs::read_to_string(directory.join("directory-limit"))
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .unwrap_or(u64::MAX);
+                inventory
+                    .targets
+                    .insert(run.clone(), (attempt, workload, allowance));
             }
-            let owned = usage.map_or(0, |(bytes, _, _)| bytes.min(workspace));
-            if owned > 0
-                && let Some(mounts) = &mounts
-            {
-                if super::workspace::contains_mount(&workload, mounts) {
-                    // A mounted generation cannot be retired while the mount is
-                    // present. Distinguish its zero reclaim credit from a scan
-                    // still in flight, while preserving ordinary quota credit.
-                    inventory.unavailable.insert(
-                        run.clone(),
-                        ReclaimableFootprint {
-                            bytes: 0,
-                            attempt_id: attempt,
-                        },
-                    );
-                } else {
-                    let allowance = std::fs::read_to_string(directory.join("directory-limit"))
-                        .ok()
-                        .and_then(|value| value.trim().parse::<u64>().ok())
-                        .unwrap_or(u64::MAX);
-                    inventory
-                        .targets
-                        .insert(run.clone(), (attempt, workload, allowance));
-                }
-            }
-            owned
-        } else {
-            crate::storage::LazyDisk::cached_backing_bytes(&directory)
-                .unwrap_or(0)
-                .min(workspace)
-                .saturating_add(super::workspace::credit_bytes(&root.join("tmp")).unwrap_or(0))
-        };
+        }
         inventory.credits.insert(run, owned);
     }
     Ok(Some(inventory))
@@ -1278,75 +1244,6 @@ mod tests {
         assert_eq!(owned["stable"], 5 * MIB);
     }
 
-    fn local_manifest(hash: &str) -> Value {
-        let block = 4 * MIB;
-        json!({ "version": 1, "size": 5 * block, "blockSize": block,
-            "blocks": (0..5).map(|index| json!({ "offset": index * block, "size": block, "hash": hash })).collect::<Vec<_>>() })
-    }
-
-    #[tokio::test]
-    async fn retained_credit_survives_controller_restart_but_not_a_journal_replacement() {
-        let state = tempfile::tempdir().unwrap();
-        let (run, attempt) = (crate::config::id(), crate::config::id());
-        let directory = crate::storage::environment::directory(state.path(), &run)
-            .unwrap()
-            .join("lazy");
-        let root = super::super::workspace::directory(state.path(), &run).unwrap();
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("attempt"), &attempt).unwrap();
-        let payload = vec![7; 4 * MIB as usize];
-        let hash = crate::storage::digest::block(&payload);
-        std::fs::create_dir_all(directory.join("cache")).unwrap();
-        std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
-        let disk = crate::storage::LazyDisk::create(&directory, &local_manifest(&hash)).unwrap();
-        std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
-        record_retained(&directory, &attempt, 20 * MIB)
-            .await
-            .unwrap();
-        let sample = Capacity::default()
-            .report(state.path(), u64::MAX, None, || Ok((4 * MIB).into()))
-            .await
-            .unwrap();
-        assert!(sample.retained_bytes[&run] > 0);
-        let storage = crate::file_lock::exclusive(
-            &state.path().join("storage.lock"),
-            "Background preparation owns storage.",
-        )
-        .unwrap();
-        let busy_sample = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            Capacity::default().report(state.path(), u64::MAX, None, || Ok((4 * MIB).into())),
-        )
-        .await
-        .expect("busy storage must not delay fresh telemetry")
-        .unwrap();
-        assert!(busy_sample.retained_bytes.is_empty());
-        assert!(busy_sample.retained_inventory_busy);
-        assert_eq!(busy_sample.protocol, 1);
-        drop(storage);
-        super::super::disk::use_active_allowances(state.path())
-            .await
-            .unwrap();
-        let negotiated = Capacity::default()
-            .report(state.path(), u64::MAX, None, || Ok((4 * MIB).into()))
-            .await
-            .unwrap();
-        assert!(!negotiated.retained_bytes.contains_key(&run));
-        drop(disk);
-        let original = directory.with_file_name("previous");
-        std::fs::rename(&directory, &original).unwrap();
-        std::fs::create_dir(&directory).unwrap();
-        std::fs::copy(
-            original.join("capacity.json"),
-            directory.join("capacity.json"),
-        )
-        .unwrap();
-        let legacy = retained_credits(state.path(), &HashSet::new(), false)
-            .unwrap()
-            .unwrap();
-        assert!(!legacy.credits.contains_key(&run));
-    }
-
     #[tokio::test]
     async fn negotiated_observation_reports_preparation_commitments_by_attempt() {
         let state = tempfile::tempdir().unwrap();
@@ -1360,16 +1257,6 @@ mod tests {
         )
         .await
         .unwrap();
-        let legacy = capacity
-            .report(state.path(), u64::MAX, None, || Ok((0).into()))
-            .await
-            .unwrap();
-        let legacy_wire = serde_json::to_value(&legacy).unwrap();
-        assert!(legacy_wire.get("stamp").is_none());
-        assert!(legacy_wire.get("reclaimable").is_none());
-        assert!(legacy_wire.get("measuringReclaimable").is_none());
-        assert!(legacy_wire.get("preparationBytes").is_none());
-
         super::super::disk::use_active_allowances(state.path())
             .await
             .unwrap();
@@ -1389,65 +1276,6 @@ mod tests {
         assert_eq!(negotiated.preparation_bytes[&attempt], 1024 * MIB);
         assert_eq!(negotiated.used_bytes, 512 * MIB);
         assert!(released.preparation_bytes.is_empty());
-    }
-
-    #[tokio::test]
-    async fn observations_exclude_repeated_journal_overwrites_sparse_tmp_and_old_cache_generations()
-    {
-        use crate::storage::Disk;
-        let state = tempfile::tempdir().unwrap();
-        let (run, attempt) = (crate::config::id(), crate::config::id());
-        let directory = crate::storage::environment::directory(state.path(), &run)
-            .unwrap()
-            .join("lazy");
-        let payload = vec![7; 4 * MIB as usize];
-        let hash = crate::storage::digest::block(&payload);
-        std::fs::create_dir_all(directory.join("cache")).unwrap();
-        std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
-        let disk = crate::storage::LazyDisk::create(&directory, &local_manifest(&hash)).unwrap();
-        for byte in 1..=16 {
-            disk.write_at(0, &vec![byte; MIB as usize]).unwrap();
-        }
-        disk.sync().unwrap();
-        assert!(disk.accounting().unwrap()["journalBytes"].as_u64().unwrap() > 8 * MIB);
-        let temporary = super::super::workspace::directory(state.path(), &run)
-            .unwrap()
-            .join("tmp");
-        std::fs::create_dir_all(&temporary).unwrap();
-        std::fs::File::create(temporary.join("sparse"))
-            .unwrap()
-            .set_len(16 * MIB)
-            .unwrap();
-        let mut capacity = Capacity::default();
-        capacity.register(&attempt, &run, 64 * MIB);
-        capacity
-            .observe(&attempt, 20 * MIB, 16 * MIB, 64 * MIB)
-            .unwrap();
-        let sample = capacity
-            .report(state.path(), u64::MAX, None, || Ok((40 * MIB).into()))
-            .await
-            .unwrap();
-        assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
-        std::fs::write(directory.join("cache").join(&hash), &payload).unwrap();
-        std::fs::write(directory.join("cache").join("obsolete-hash"), &payload).unwrap();
-        let sample = capacity
-            .report(state.path(), u64::MAX, None, || Ok((48 * MIB).into()))
-            .await
-            .unwrap();
-        assert!(sample.owned_bytes[&attempt] > 0 && sample.owned_bytes[&attempt] <= 4 * MIB);
-        std::fs::hard_link(
-            directory.join("cache").join(&hash),
-            state.path().join("shared"),
-        )
-        .unwrap();
-        assert_eq!(
-            capacity
-                .report(state.path(), u64::MAX, None, || Ok((48 * MIB).into()))
-                .await
-                .unwrap()
-                .owned_bytes[&attempt],
-            0
-        );
     }
 
     #[test]

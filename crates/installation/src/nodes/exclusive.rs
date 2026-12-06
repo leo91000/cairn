@@ -106,7 +106,6 @@ fn authorize_run(db: &Db<'_>, run: &Value, node_id: &str) -> Result<String> {
     let agent = serde_json::to_value(&profile)?;
     if run["status"] != RunStatus::Running
         || !run["cancelRequestedAt"].is_null()
-        || run["moveRequest"].is_object()
         || node["revoked"] == true
         || !profile
             .settings
@@ -731,9 +730,6 @@ async fn administrative_pause_at(s: &Service, node: &str, attempt: &str) -> Resu
         .send()
         .await
         .map_err(|_| Error::unavailable("Execution suspension accounting unavailable."))?;
-    if response.status().as_u16() == 404 {
-        return Ok(0);
-    }
     if !response.status().is_success() {
         return Err(Error::unavailable(
             "Execution suspension accounting unavailable.",

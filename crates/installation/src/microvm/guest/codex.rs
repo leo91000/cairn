@@ -1,15 +1,13 @@
-//! The guest owns a private, unprivileged service for its entire VM lifetime.
-//! Attempt output is attached only while a runner owns that service; idle logs
-//! are drained without retaining an account or an unbounded output buffer.
-use super::{AGENT_ID, AUTH_SOCKET, forward_event, unprivileged};
+//! Anonymous Codex readiness is checked before a VM is assigned.
+use super::{AGENT_ID, AUTH_SOCKET, unprivileged};
 use crate::{
     error::{Error, Result},
-    microvm::{plan::ENTRYPOINT, protocol::Event},
+    microvm::plan::ENTRYPOINT,
 };
 use std::{
     process::Stdio,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -17,33 +15,13 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, BufReader},
     process::{Child, Command},
-    sync::{Mutex, mpsc, oneshot},
+    sync::{Mutex, oneshot},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
 
 pub(super) const SOCKET: &str = "/run/cairn-codex/service.sock";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
-
-#[derive(Clone)]
-struct Output {
-    events: mpsc::Sender<Event>,
-    stop: CancellationToken,
-}
-
-type Sink = Arc<StdMutex<Option<Output>>>;
-
-/// Detaching also cancels a pending send, so draining an exited runner cannot
-/// wait forever on the still-live service's output sender.
-pub(super) struct OutputLease(Sink);
-
-impl Drop for OutputLease {
-    fn drop(&mut self) {
-        if let Some(output) = self.0.lock().unwrap().take() {
-            output.stop.cancel();
-        }
-    }
-}
 
 struct Service {
     stop: CancellationToken,
@@ -61,7 +39,6 @@ pub(super) struct Codex {
     service: Mutex<Option<Service>>,
     started: AtomicBool,
     ready: Arc<AtomicBool>,
-    output: Sink,
 }
 
 impl Codex {
@@ -124,7 +101,7 @@ impl Codex {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .kill_on_drop(true);
         let child = command.spawn()?;
         let (notify, readiness) = oneshot::channel();
@@ -132,7 +109,6 @@ impl Codex {
         let task = tokio::spawn(supervise(
             child,
             self.ready.clone(),
-            self.output.clone(),
             stopping.clone(),
             timeout,
             notify,
@@ -146,23 +122,6 @@ impl Codex {
         readiness
             .await
             .map_err(|_| Error::unavailable("Guest Codex initialization stopped."))?
-    }
-
-    pub fn attach(&self, events: mpsc::Sender<Event>) -> Result<OutputLease> {
-        if self.socket()?.is_none() {
-            return Err(Error::unavailable(
-                "Guest Codex service was not initialized.",
-            ));
-        }
-        let mut output = self.output.lock().unwrap();
-        if output.is_some() {
-            return Err(Error::conflict("Guest Codex output is already leased."));
-        }
-        *output = Some(Output {
-            events,
-            stop: CancellationToken::new(),
-        });
-        Ok(OutputLease(self.output.clone()))
     }
 
     /// Intentional retirement before the multi-turn supervisor takes ownership.
@@ -185,18 +144,11 @@ impl Codex {
 async fn supervise(
     mut child: Child,
     ready: Arc<AtomicBool>,
-    output: Sink,
     stop: CancellationToken,
     timeout: Duration,
     notify: oneshot::Sender<Result<()>>,
 ) -> Result<()> {
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let draining = CancellationToken::new();
-    let stderr = tokio::spawn(drain(
-        child.stderr.take().unwrap(),
-        output,
-        draining.clone(),
-    ));
     let started = tokio::select! {
         () = stop.cancelled() => Err(Error::unavailable("Guest Codex warmup was cancelled.")),
         result = tokio::time::timeout(timeout, read_ready(&mut stdout)) => {
@@ -221,8 +173,6 @@ async fn supervise(
     // SIGTERM lets the Rust adapter close and reap its native process. Killing
     // only the adapter on request cancellation would leave native work running.
     terminate(&mut child).await;
-    draining.cancel();
-    let _ = stderr.await;
     result
 }
 
@@ -258,28 +208,6 @@ async fn terminate(child: &mut Child) {
     }
 }
 
-async fn drain(mut stderr: impl AsyncRead + Unpin, output: Sink, stop: CancellationToken) {
-    let mut buffer = vec![0; 32768];
-    loop {
-        let count = tokio::select! {
-            () = stop.cancelled() => return,
-            result = stderr.read(&mut buffer) => match result {
-                Ok(0) | Err(_) => return,
-                Ok(count) => count,
-            },
-        };
-        let current = output.lock().unwrap().clone();
-        let Some(current) = current else {
-            continue;
-        };
-        tokio::select! {
-            () = stop.cancelled() => return,
-            () = current.stop.cancelled() => {},
-            _ = current.events.send(forward_event(true, &buffer[..count])) => {},
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,36 +216,6 @@ mod tests {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
         command
-    }
-
-    #[tokio::test]
-    async fn exited_runner_finishes_while_native_service_remains_ready() {
-        let codex = Codex::default();
-        codex
-            .start(
-                fixture("printf '{\"ready\":true}\\n'; exec sleep 60"),
-                CancellationToken::new(),
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap();
-        let (sender, events) = mpsc::channel(1);
-        let lease = codex.attach(sender).unwrap();
-        let runner = Command::new("true").spawn().unwrap();
-        let mut output = Vec::new();
-        let status = tokio::time::timeout(
-            Duration::from_secs(1),
-            super::super::wait_agent(&mut output, runner, events, Some(lease)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(status.success());
-        assert!(
-            codex.ready(),
-            "Completing an attempt retains the VM's initialized native process"
-        );
-        codex.close().await;
     }
 
     #[tokio::test]
@@ -373,32 +271,5 @@ mod tests {
                 .await
                 .unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn detaching_a_full_output_queue_releases_pending_service_senders() {
-        let codex = Codex::default();
-        codex.started.store(true, Ordering::Release);
-        codex.ready.store(true, Ordering::Release);
-        let (sender, mut events) = mpsc::channel(1);
-        sender.send(forward_event(true, b"existing")).await.unwrap();
-        let lease = codex.attach(sender).unwrap();
-        let output = codex.output.clone();
-        let draining = tokio::spawn(async move {
-            drain(
-                b"resident timing".as_slice(),
-                output,
-                CancellationToken::new(),
-            )
-            .await;
-        });
-        tokio::task::yield_now().await;
-        drop(lease);
-        tokio::time::timeout(Duration::from_secs(1), draining)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(events.recv().await.is_some());
-        assert!(events.recv().await.is_none());
     }
 }

@@ -71,7 +71,7 @@ pub(in crate::native) async fn require_settled(state: &Path) -> Result<()> {
                     ));
                 }
             }
-            super::super::block::require_writable(&pool).map_err(|error| {
+            super::super::directory::require_writable(&pool).map_err(|error| {
                 if error.raw_os_error() == Some(libc::EROFS) {
                     Error::conflict("The migrated XFS pool is read-only. Remount it writable before starting the node.")
                 } else {
@@ -139,11 +139,6 @@ fn classify(state: &Path, pool: &std::fs::File, run: &str) -> Result<Environment
     let file = open(&workload)?;
     if !file.metadata()?.is_dir() || file.metadata()?.dev() != pool.metadata()?.dev() {
         return Err(Error::conflict("is not a directory of the data pool"));
-    }
-    if control.join("directory-conversion-verified").exists() {
-        return Err(Error::conflict(
-            "has an unfinished legacy journal conversion; start the node and let it finish first",
-        ));
     }
     if control.join(crate::native::spares::CLAIM).exists()
         || control.join(crate::native::spares::ADOPTED_BY).exists()

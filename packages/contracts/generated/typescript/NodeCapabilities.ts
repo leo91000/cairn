@@ -6,7 +6,6 @@ export interface NodeCapabilities {
   arch: string
   backend: NodeBackend
   kvm: boolean
-  ublk: boolean
   nativeModeProtocol: number
   cpu: number
   memoryMiB: number

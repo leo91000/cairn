@@ -288,7 +288,7 @@ pub fn charge_disk(state: &Path, bytes: u64) -> io::Result<()> {
     Ok(())
 }
 
-/// Restrict filesystem headroom to the shared local cache/journal budget, if configured.
+/// Restrict filesystem headroom to the shared image budget, if configured.
 pub fn disk_space(path: &Path, total: u64, free: u64) -> io::Result<(u64, u64)> {
     for state in path.ancestors() {
         let file = state.join(FILE);
@@ -309,9 +309,8 @@ pub fn disk_space(path: &Path, total: u64, free: u64) -> io::Result<(u64, u64)> 
         let remaining = limit.saturating_sub(committed_disk_bytes(state)?);
         let policy: crate::storage::policy::Policy =
             match std::fs::read(state.join("storage-policy.json")) {
-                Ok(bytes) => {
-                    crate::storage::policy::from_persisted(&bytes).map_err(io::Error::other)?
-                }
+                Ok(bytes) => serde_json::from_slice::<crate::storage::policy::Policy>(&bytes)
+                    .map_err(io::Error::other)?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     crate::storage::policy::Policy::default()
                 }

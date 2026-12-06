@@ -207,7 +207,6 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
     // Earlier versions removed an expired environment before the next message
     // and moved environments between nodes. Neither survives an update.
     crate::environment_expiration::finish_legacy_cleaning(db)?;
-    crate::nodes::moves::abandon_legacy_moves(db)?;
     crate::backend_migration::abandon_legacy_conversions(db)?;
     // A controller may still own jobs after manager loss. Invalidate their
     // outcome explicitly and enqueue existing fencing, never replay commands.

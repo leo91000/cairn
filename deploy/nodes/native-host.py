@@ -67,7 +67,6 @@ PREREQUISITES = {
     'e2fsprogs': 'Native storage migration requires e2fsprogs (mkfs.ext4/e2fsck/resize2fs).',
     'rsync': 'Native directory seeding and verified migration require rsync.',
     'quota': 'Mount a dedicated XFS (reflink=1) or ext4 filesystem with prjquota at /var/lib/cairn-native/state/native-data, on a different filesystem from controller state. See docs/NATIVE-NODES.md.',
-    'ublk': 'Native storage requires the ublk_drv kernel module and /dev/ublk-control character device; install the matching kernel modules before enrolling.',
     'cgroup': 'Native execution requires cgroup v2 with CPU, memory, PID and IO controllers.',
 }
 
@@ -640,12 +639,6 @@ def require_data_pool():
         raise PrerequisiteError('quota') from error
 
 
-def legacy_storage_present():
-    return any((ROOT / 'state/ublk-devices').glob('*.json')) or any((ROOT / 'state/native-block').glob('*/root/disk.blk')) \
-        or any(any((ROOT / 'state' / base).glob(f'*/{source}/journal-v2.sqlite'))
-               for base in ('disks', 'environments') for source in ('lazy', 'resize-source'))
-
-
 def require_storage():
     require_storage_kernel()
     require_data_pool()
@@ -654,19 +647,6 @@ def require_storage():
     for binary in ('mkfs.ext4', 'e2fsck', 'resize2fs'):
         if shutil.which(binary) is None:
             raise PrerequisiteError('e2fsprogs')
-    if not legacy_storage_present():
-        return
-    if not Path('/sys/module/ublk_drv').is_dir():
-        try:
-            subprocess.run(['modprobe', 'ublk_drv'], check=True, capture_output=True, timeout=10)
-        except (OSError, subprocess.SubprocessError) as error:
-            raise PrerequisiteError('ublk') from error
-    try:
-        control = Path('/dev/ublk-control').stat()
-    except OSError as error:
-        raise PrerequisiteError('ublk') from error
-    if not stat.S_ISCHR(control.st_mode):
-        raise PrerequisiteError('ublk')
 
 
 def install(manager):

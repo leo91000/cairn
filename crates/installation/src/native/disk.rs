@@ -91,7 +91,7 @@ pub(super) fn physical_headroom_and_deficit(
     peers: u64,
 ) -> Result<(u64, u64, u64)> {
     let policy = match std::fs::read(state.join("storage-policy.json")) {
-        Ok(bytes) => crate::storage::policy::from_persisted(&bytes)?,
+        Ok(bytes) => serde_json::from_slice::<crate::storage::policy::Policy>(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
         Err(error) => return Err(error.into()),
     };
@@ -107,9 +107,7 @@ pub(super) fn physical_headroom_for_policy(
     policy.validate().map_err(Error::bad)?;
     let (total, free) = crate::storage::policy::physical_space(filesystem)?;
     let reserve = physical_reserve(state, filesystem, policy, total);
-    let committed = reserve
-        .saturating_add(crate::storage::cache::pending_write_bytes())
-        .saturating_add(peers);
+    let committed = reserve.saturating_add(peers);
     Ok((
         free.saturating_sub(committed),
         committed.saturating_sub(free),
@@ -324,7 +322,7 @@ pub(crate) fn usage_scans_of(state: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-/// Count file-backed staging conservatively, but charge journal/cache blocks
+/// Count file-backed staging conservatively and charge retained files
 /// by allocated bytes. Mounted views refer to those same blocks and add no charge.
 /// Base contents live on the data pool and are counted there; `native-bases`
 /// holds only their small control records.
@@ -1615,53 +1613,6 @@ mod tests {
         assert!(available(1024 * MIB, charged) < 700 * MIB);
         drop(first);
         assert!(used(data.path(), state.path()).await.unwrap() < MIB);
-    }
-
-    #[tokio::test]
-    async fn native_block_pool_counts_retained_journals_and_staging_without_scanning_the_mounted_view()
-     {
-        use std::os::unix::fs::MetadataExt;
-        let fixture = tempfile::tempdir().unwrap();
-        let (data, state) = (fixture.path().join("data"), fixture.path().join("state"));
-        crate::skills::private_dir(&data).await.unwrap();
-        crate::skills::private_dir(&state).await.unwrap();
-        for _ in 0..2 {
-            let run = crate::config::id();
-            let journal = state.join("disks").join(&run).join("lazy");
-            crate::skills::private_dir(&journal).await.unwrap();
-            tokio::fs::write(journal.join("segment"), vec![1; 20 * MIB as usize])
-                .await
-                .unwrap();
-            let root = super::super::workspace::directory(&state, &run).unwrap();
-            crate::skills::private_dir(&root.join("data"))
-                .await
-                .unwrap();
-            tokio::fs::write(root.join("block-initialized"), b"1")
-                .await
-                .unwrap();
-            let view = root.join("data/virtual-model");
-            tokio::fs::File::create(&view)
-                .await
-                .unwrap()
-                .set_len(20 * 1024 * MIB)
-                .await
-                .unwrap();
-            assert_eq!(std::fs::metadata(view).unwrap().blocks(), 0);
-        }
-        let retained = used(&data, &state).await.unwrap();
-        assert!((40 * MIB..41 * MIB).contains(&retained));
-        assert_eq!(
-            available(32 * MIB, retained),
-            0,
-            "both retained conversations must be charged"
-        );
-        crate::skills::private_dir(&data.join("seed"))
-            .await
-            .unwrap();
-        tokio::fs::write(data.join("seed/incoming"), vec![2; MIB as usize])
-            .await
-            .unwrap();
-        assert!(used(&data, &state).await.unwrap() >= retained + MIB);
     }
 
     #[tokio::test]

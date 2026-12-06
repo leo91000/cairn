@@ -205,7 +205,7 @@ async fn request_during_native_delete(stop: bool, response: NativeDeleteResponse
     use crate::environment_expiration::Expiration;
     use axum::{
         Json, Router,
-        routing::{delete, post},
+        routing::{delete, get, post},
     };
     use tokio::sync::Notify;
 
@@ -218,7 +218,6 @@ async fn request_during_native_delete(stop: bool, response: NativeDeleteResponse
             "FinalizationFailed": true,
             "NativeCleanup": {
                 "attemptId": attempt, "workloadFenced": true,
-                "cleanupStatusProtocol": crate::runner::NATIVE_CLEANUP_STATUS_PROTOCOL,
                 "message": "Native disk cleanup is still in progress."
             }
         }),
@@ -231,7 +230,6 @@ async fn request_during_native_delete(stop: bool, response: NativeDeleteResponse
         NativeDeleteResponse::Flushed => json!({
             "StatusCode": 0,
             "PhysicalFinalized": true,
-            "NativeCleanupRetired": { "attemptId": attempt },
         }),
     };
     let app = Router::new().route(
@@ -244,6 +242,17 @@ async fn request_during_native_delete(stop: bool, response: NativeDeleteResponse
                 reply.notified().await;
                 Json(receipt)
             }
+        }),
+    );
+    let cleanup_attempt = attempt.clone();
+    let app = app.route(
+        "/runs/{attempt}/cleanup-status",
+        get(move || async move {
+            Json(json!({
+                "attemptId": cleanup_attempt,
+                "flushed": response == NativeDeleteResponse::Flushed,
+                "reusable": matches!(response, NativeDeleteResponse::Flushed | NativeDeleteResponse::Aborted),
+            }))
         }),
     );
     let app = if response == NativeDeleteResponse::Aborted {
@@ -402,167 +411,6 @@ async fn request_during_native_delete(stop: bool, response: NativeDeleteResponse
 }
 
 #[tokio::test]
-async fn native_cleanup_reads_legacy_evidence_through_an_older_controller_or_relay() {
-    use crate::recovery::DeferredCleanupState;
-    use axum::{
-        Json, Router,
-        http::{StatusCode, Uri},
-        routing::{delete, get, post},
-    };
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Evidence {
-        Clean,
-        Reusable,
-        Pending,
-    }
-
-    for (status, awaiting_retirement, evidence, matching, expect_retired) in [
-        (StatusCode::NOT_FOUND, false, Evidence::Clean, true, true),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            false,
-            Evidence::Clean,
-            true,
-            true,
-        ),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            true,
-            Evidence::Reusable,
-            true,
-            true,
-        ),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            false,
-            Evidence::Reusable,
-            true,
-            false,
-        ),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            true,
-            Evidence::Reusable,
-            false,
-            false,
-        ),
-        (StatusCode::NOT_FOUND, false, Evidence::Clean, false, false),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            true,
-            Evidence::Pending,
-            true,
-            false,
-        ),
-        (StatusCode::BAD_REQUEST, false, Evidence::Clean, true, false),
-    ] {
-        let attempt = crate::config::id();
-        let observed = Arc::new(AtomicUsize::new(0));
-        let stops = observed.clone();
-        let receipt_attempt = if matching {
-            attempt.clone()
-        } else {
-            crate::config::id()
-        };
-        let wait_attempt = attempt.clone();
-        let reuse_attempt = receipt_attempt.clone();
-        let app = Router::new()
-            .route(
-                "/runs/{attempt}/cleanup-status",
-                get(move || async move { status }),
-            )
-            .route(
-                "/runs/{attempt}/wait",
-                post(move |uri: Uri| async move {
-                    assert_eq!(
-                        uri.query(),
-                        Some(crate::runner::NATIVE_CLEANUP_RETIREMENT_QUERY)
-                    );
-                    let mut receipt = json!({
-                        "StatusCode": crate::runner::CONTROLLER_FAILED,
-                        "FinalizationFailed": true,
-                        "NativeCleanup": {
-                            "attemptId": wait_attempt, "workloadFenced": true,
-                            "message": "Native disk cleanup was pending.",
-                        },
-                    });
-                    match evidence {
-                        Evidence::Clean => receipt["NativeCleanup"]["retired"] = true.into(),
-                        Evidence::Reusable => {
-                            receipt["NativeCleanupReusable"] =
-                                json!({ "attemptId": reuse_attempt });
-                        }
-                        Evidence::Pending => {}
-                    }
-                    Json(receipt)
-                }),
-            )
-            .route(
-                "/runs/{attempt}",
-                delete(move || async move {
-                    stops.fetch_add(1, Ordering::Relaxed);
-                    Json(json!({ "NativeCleanupRetired": { "attemptId": receipt_attempt } }))
-                }),
-            );
-        let (_root, service, server) = fence_service(app).await;
-        let id = crate::config::id();
-        let fixture_id = id.clone();
-        let initial = if awaiting_retirement {
-            DeferredCleanupState::AwaitingRetirement
-        } else {
-            DeferredCleanupState::Observing
-        };
-        let saved = service
-            .store
-            .transaction(move |db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": fixture_id, "taskId": fixture_id, "trigger": "chat",
-                        "status": if awaiting_retirement { "failed" } else { "succeeded" },
-                        "isolated": true, "recoveryPending": !awaiting_retirement,
-                    }),
-                    None,
-                )?;
-                let saved = RunCheckpoint::from_value(json!({
-                    "runnerId": attempt,
-                    "prepared": { "backend": "native", "isolated": true },
-                    "pendingNativeCleanup": {
-                        "attempt": attempt, "state": initial, "until": now() + 60_000,
-                        "message": "Native disk cleanup was pending.",
-                    },
-                }))?;
-                saved.store_in(db, &fixture_id)?;
-                Ok(saved)
-            })
-            .await
-            .unwrap();
-        crate::recovery::observe_pending_native_cleanup(&service, &id, saved)
-            .await
-            .unwrap();
-        let saved = RunCheckpoint::load(&service.store, &id)
-            .await
-            .unwrap()
-            .unwrap();
-        let confirmed_clean = status != StatusCode::BAD_REQUEST && evidence == Evidence::Clean;
-        assert_eq!(
-            observed.load(Ordering::Relaxed),
-            usize::from(confirmed_clean)
-        );
-        assert_eq!(
-            saved.pending_native_cleanup().unwrap().state,
-            if expect_retired {
-                DeferredCleanupState::Retired
-            } else {
-                initial
-            },
-        );
-        server.abort();
-    }
-}
-
-#[tokio::test]
 async fn restarted_recovery_hands_off_before_waiting_on_the_account() {
     use axum::{Json, Router, routing::delete};
 
@@ -572,7 +420,6 @@ async fn restarted_recovery_hands_off_before_waiting_on_the_account() {
         "FinalizationFailed": true,
         "NativeCleanup": {
             "attemptId": attempt, "workloadFenced": true,
-            "cleanupStatusProtocol": crate::runner::NATIVE_CLEANUP_STATUS_PROTOCOL,
             "message": "Native disk cleanup is still in progress."
         }
     });
@@ -797,7 +644,6 @@ async fn late_native_flush_preserves_settled_success_when_quarantine_clears() {
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Retirement {
-        WithinGrace,
         FirstProbeUnavailable,
         Deferred,
         Expired,
@@ -829,41 +675,12 @@ async fn late_native_flush_preserves_settled_success_when_quarantine_clears() {
             "message": "Native disk cleanup is still in progress."
         }
     });
-    for (final_stop, cleared, retirement) in [
-        (
-            json!({ "NativeCleanupRetired": { "attemptId": attempt } }),
-            true,
-            Retirement::WithinGrace,
-        ),
-        (json!({}), false, Retirement::WithinGrace),
-        (receipt.clone(), false, Retirement::WithinGrace),
-        (
-            json!({ "NativeCleanupRetired": { "attemptId": crate::config::id() } }),
-            false,
-            Retirement::WithinGrace,
-        ),
-        (
-            json!({ "NativeCleanupRetired": { "attemptId": attempt } }),
-            true,
-            Retirement::FirstProbeUnavailable,
-        ),
-        (
-            json!({ "NativeCleanupRetired": { "attemptId": attempt } }),
-            true,
-            Retirement::Expired,
-        ),
-        (
-            json!({ "NativeCleanupRetired": { "attemptId": attempt } }),
-            true,
-            Retirement::Deferred,
-        ),
+    for retirement in [
+        Retirement::FirstProbeUnavailable,
+        Retirement::Expired,
+        Retirement::Deferred,
     ] {
-        let after_grace = retirement != Retirement::WithinGrace;
-        let mut pending = receipt.clone();
-        if after_grace {
-            pending["NativeCleanup"]["cleanupStatusProtocol"] =
-                crate::runner::NATIVE_CLEANUP_STATUS_PROTOCOL.into();
-        }
+        let pending = receipt.clone();
         let stops = Arc::new(AtomicUsize::new(0));
         let observations = Arc::new(AtomicUsize::new(0));
         let retired_after_grace = Arc::new(AtomicBool::new(false));
@@ -879,7 +696,6 @@ async fn late_native_flush_preserves_settled_success_when_quarantine_clears() {
             match request.method().as_str() {
                 "GET" => {
                     assert_eq!(request.uri().path(), format!("{url}/cleanup-status"));
-                    assert!(after_grace);
                     let count = route_observations.fetch_add(1, Ordering::Relaxed);
                     if count == 0 && retirement == Retirement::FirstProbeUnavailable {
                         status = axum::http::StatusCode::SERVICE_UNAVAILABLE;
@@ -890,23 +706,7 @@ async fn late_native_flush_preserves_settled_success_when_quarantine_clears() {
                 }
                 "DELETE" => {
                     assert_eq!(request.uri().path(), url);
-                    let previous = route_stops.fetch_add(1, Ordering::Relaxed);
-                    if previous > 0 {
-                        assert!(!after_grace);
-                        result = final_stop.clone();
-                    }
-                }
-                "POST" => {
-                    assert_eq!(request.uri().path(), format!("{url}/wait"));
-                    assert_eq!(
-                        request.uri().query(),
-                        Some(crate::runner::NATIVE_CLEANUP_RETIREMENT_QUERY)
-                    );
-                    let observed = route_observations.fetch_add(1, Ordering::Relaxed);
-                    assert!(!after_grace || retirement == Retirement::FirstProbeUnavailable);
-                    if !after_grace && observed > 0 {
-                        result["NativeCleanup"]["retired"] = true.into();
-                    }
+                    route_stops.fetch_add(1, Ordering::Relaxed);
                 }
                 method => panic!("Unexpected fixture request: {method}"),
             }
@@ -948,16 +748,7 @@ async fn late_native_flush_preserves_settled_success_when_quarantine_clears() {
             .fence(&service, &service.store.run(&id).await.unwrap())
             .await
             .unwrap();
-        if !after_grace && cleared {
-            assert!(
-                RunCheckpoint::load(&service.store, &id)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .native_flush_confirmed()
-            );
-        }
-        if after_grace {
+        {
             let saved = RunCheckpoint::load(&service.store, &id)
                 .await
                 .unwrap()
@@ -967,18 +758,10 @@ async fn late_native_flush_preserves_settled_success_when_quarantine_clears() {
         }
         release(&service, &checkpoint, None, true).await.unwrap();
         let state = service.store.run_state(&id).await.unwrap();
-        if cleared {
-            assert_eq!(state.status, RunStatus::Succeeded);
-            assert_eq!(state.summary, "Completed reply");
-            assert!(state.error.is_none());
-        } else {
-            assert_eq!(state.status, RunStatus::Failed);
-            assert_eq!(
-                state.error.as_deref(),
-                Some("Native disk cleanup is still in progress.")
-            );
-        }
-        if after_grace {
+        assert_eq!(state.status, RunStatus::Succeeded);
+        assert_eq!(state.summary, "Completed reply");
+        assert!(state.error.is_none());
+        {
             assert!(state.recovery_pending);
             assert_eq!(state.finished_at, Some(42));
             assert_eq!(stops.load(Ordering::Relaxed), 1);
@@ -1118,9 +901,6 @@ async fn late_native_flush_preserves_settled_success_when_quarantine_clears() {
                     .is_some_and(crate::recovery::PendingNativeCleanup::awaiting_retirement,),
                 retirement == Retirement::Expired,
             );
-        } else {
-            assert_eq!(observations.load(Ordering::Relaxed), 2);
-            assert_eq!(stops.load(Ordering::Relaxed), 2);
         }
         service.shutdown.cancel();
         server.abort();

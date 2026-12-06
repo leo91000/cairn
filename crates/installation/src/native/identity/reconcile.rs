@@ -4,7 +4,7 @@ use super::{Identity, translate};
 use crate::native::bootstrap::{Cost, Counter, Trace};
 use crate::{
     error::{Error, Result},
-    native::{atomic_write, block},
+    native::{atomic_write, directory},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -113,7 +113,7 @@ fn remap_attribute(
     previous: Option<&Identity>,
     target: &Identity,
 ) -> Result<()> {
-    // A legacy disk has no namespace mapping. Its ACL qualifiers are opaque
+    // A previously unmapped tree has no namespace mapping. Its ACL qualifiers are opaque
     // host IDs, not all aliases of the file owner; retain their exact values.
     if previous.is_none() {
         return Ok(());
@@ -289,7 +289,9 @@ async fn replay(data: &Path, observation: &Trace) -> Result<()> {
         apply(data, &entry)?;
         observation.add(Counter::EntriesApplied, 1);
     }
-    observation.measure(Cost::Syncfs, block::sync(data)).await?;
+    observation
+        .measure(Cost::Syncfs, directory::sync(data))
+        .await?;
     observation.add(Counter::SyncfsCompleted, 1);
     observation
         .measure(Cost::PendingRetire, remove(data, PENDING, observation))
@@ -595,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_acl_qualifiers_are_preserved_without_collapsing_distinct_users() {
+    fn unmapped_acl_qualifiers_are_preserved_without_collapsing_distinct_users() {
         let target = Identity {
             user: "new".into(),
             root_uid: 902,

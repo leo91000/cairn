@@ -300,7 +300,11 @@ const reserve = computed(() => {
               <dt class="text-muted">
                 Platform
               </dt>
-              <dd>{{ node.capabilities.os }} {{ node.capabilities.arch }} · {{ native ? `ublk ${node.capabilities.ublk ? 'available' : 'unavailable'}` : `KVM ${node.capabilities.kvm ? 'available' : 'unavailable'}` }}</dd>
+              <dd>
+                {{ node.capabilities.os }} {{ node.capabilities.arch }}<template v-if="!native">
+                  · KVM {{ node.capabilities.kvm ? 'available' : 'unavailable' }}
+                </template>
+              </dd>
               <template v-if="node.tags.length">
                 <dt class="text-muted">
                   Tags

@@ -35,7 +35,6 @@ fn record_volume(db: &Db<'_>, run: &str, node: &str, status: &Value) -> Result<(
     };
     let mi_b = |key: &str| status[key].as_u64().unwrap_or(0).div_ceil(1_048_576);
     volume["storageMode"] = status["mode"].clone();
-    volume["activeDiskMiB"] = mi_b("activeLocalBytes").into();
     volume["diskMiB"] = mi_b("localBytes").into();
     db.put("node-volumes", &volume)?;
     Ok(())
@@ -64,19 +63,11 @@ pub async fn monitor(s: Arc<Service>) {
     }
 }
 
-/// Observe running and unconsolidated disks, including stopped native environments.
+/// Observe running environments and retained VMs.
 fn monitored_runs(db: &mut Db<'_>) -> Result<Vec<Value>> {
     let mut runs = db.active()?;
     let mut seen: std::collections::HashSet<String> =
         runs.iter().map(|run| text(run, "id").to_owned()).collect();
-    for run in db.json_rows(
-        "SELECT data FROM run_views WHERE json_extract(boundary,'$.storage.mode') IN ('on-demand','native')
-         AND json_extract(boundary,'$.storage.dirtyBytes')>0", [],
-    )? {
-        if seen.insert(text(&run, "id").to_owned()) {
-            runs.push(run);
-        }
-    }
     for node in db.nodes_boundary()? {
         if node["revoked"] == true {
             continue;
@@ -102,7 +93,7 @@ fn monitored_runs(db: &mut Db<'_>) -> Result<Vec<Value>> {
     Ok(runs)
 }
 
-/// Records local journal and base-block usage.
+/// Records local storage usage.
 pub async fn refresh(s: &Service, run: &Value) -> Result<()> {
     let id = text(run, "id");
     let request = json!({});
@@ -121,7 +112,7 @@ pub(super) async fn refresh_with_status(
     let observed_at = crate::config::now();
     if status["mode"] == "native" {
         if status["availability"] == "unavailable" {
-            if status["reason"] != crate::native::MISSING_NATIVE_JOURNAL_CODE {
+            if status["reason"] != crate::native::MISSING_NATIVE_DIRECTORY_CODE {
                 return Err(Error::unavailable(
                     "Node reported an unsupported native storage availability reason.",
                 ));
@@ -134,7 +125,7 @@ pub(super) async fn refresh_with_status(
             return s
                 .store
                 .transaction(move |db| {
-                    record_missing_native_journal(db, &id, &node, &status, observed_at)
+                    record_missing_native_directory(db, &id, &node, &status, observed_at)
                 })
                 .await;
         }
@@ -159,8 +150,8 @@ pub(super) async fn refresh_with_status(
         .await
 }
 
-/// Record that the node could not inspect the journal without replacing its last known metrics.
-fn record_missing_native_journal(
+/// Record that the node could not inspect its directory without replacing its last known metrics.
+fn record_missing_native_directory(
     db: &Db<'_>,
     id: &str,
     node: &str,
@@ -174,12 +165,16 @@ fn record_missing_native_journal(
         return Ok(());
     }
 
-    let storage = storage_with_missing_native_journal(&current["storage"], status, observed_at);
+    let storage = storage_with_missing_native_directory(&current["storage"], status, observed_at);
     db.update_run_boundary(id, &json!({ "storage": storage }))?;
     Ok(())
 }
 
-fn storage_with_missing_native_journal(current: &Value, status: &Value, observed_at: i64) -> Value {
+fn storage_with_missing_native_directory(
+    current: &Value,
+    status: &Value,
+    observed_at: i64,
+) -> Value {
     let mut storage = current.as_object().cloned().unwrap_or_default();
     storage.insert("mode".into(), "native".into());
     storage.insert("availability".into(), "unavailable".into());

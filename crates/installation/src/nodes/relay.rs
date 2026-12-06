@@ -239,9 +239,7 @@ fn route(method: &str, path: &str) -> Result<()> {
         ["runs", id, "projects", project] => method == "POST" && uuid(id) && uuid(project),
         ["storage-policy"] | ["storage-policy", "probe"] => method == "POST",
         ["disks", id, operation] => {
-            method == "POST"
-                && uuid(id)
-                && ["delete", "prune", "storage-status"].contains(operation)
+            method == "POST" && uuid(id) && ["delete", "storage-status"].contains(operation)
         }
         _ => false,
     };
@@ -882,7 +880,7 @@ mod tests {
             Duration::from_secs(25)
         );
         assert_eq!(
-            controller_timeout("POST", &format!("/disks/{run}/prune"), true),
+            controller_timeout("POST", &format!("/disks/{run}/storage-status"), true),
             Duration::from_secs(25)
         );
     }

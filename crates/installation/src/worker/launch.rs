@@ -81,13 +81,6 @@ async fn execute_inner(
 ) -> Result<()> {
     let id = text(run, "id").to_owned();
     if !run["environmentExpiredAt"].is_null() {
-        if !s.config.runner_url.is_empty() {
-            crate::conversation_deletion::ensure_local_retirement_protocol(s)
-                .await
-                .map_err(|error| {
-                    Error::unavailable(format!("{} {}", placement::NO_CAPACITY, error.message))
-                })?;
-        }
         crate::conversation_deletion::retired::mark_manager_namespace(s, &id).await?;
     }
     let mut timing = Operation::new("agent_prepare", &id, "mark_running");

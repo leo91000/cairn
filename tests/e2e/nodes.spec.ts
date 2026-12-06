@@ -89,7 +89,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     tags: [],
     capabilities: {
       backend: 'firecracker',
-      ublk: false,
 
       nativeModeProtocol: 0,
       diskTotalMiB: 0,
@@ -459,7 +458,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await heartbeat()
   await details.click()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
-  // A running native ublk conversation synchronizes like a VM: its last sync stays visible.
+  // A running native conversation synchronizes like a VM: its last sync stays visible.
   workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', localBytes: 191392768, dirtyBytes: 0 } } as any)
   await heartbeat()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
@@ -828,12 +827,9 @@ test('native enrollment requires explicit people and native agent grants', async
   await grant.getByRole('button', { name: 'Finish', exact: true }).click()
   await expect(grant).toHaveCount(0)
   expect((await finishing).postDataJSON()).toEqual({ agentIds: [agent.id], add: true })
-  await expect(nodeRow(page, 'Native desktop')).toContainText('ublk is unavailable')
   const node = await openNode(page, 'Native desktop')
   await expect(node).toContainText('Native process')
-  await expect(node.getByRole('list', { name: 'Why Native desktop cannot take new work' })).toContainText('ublk is unavailable')
-  await expect(figure(node, 'Platform')).toContainText('ublk unavailable')
-  // Native ublk disks honor the node storage policy like VM disks.
+  // Native directories honor the node storage policy.
   await showSection(node, 'Storage')
   await expect(node.getByRole('button', { name: 'Edit storage settings', exact: true })).toBeVisible()
   await showSection(node, 'Settings')
@@ -1051,7 +1047,6 @@ test('previews node administrator powers and keeps failed transitions visibly bl
       os: 'linux',
       arch: 'x86_64',
       backend: 'native',
-      ublk: true,
       nativeModeProtocol: 1,
       kvm: false,
       cpu: 4,
@@ -1166,7 +1161,6 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
       os: 'linux',
       arch: 'x86_64',
       backend: 'native',
-      ublk: true,
       nativeModeProtocol: 1,
       kvm: false,
       cpu: 4,

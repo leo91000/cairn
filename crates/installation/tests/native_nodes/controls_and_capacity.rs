@@ -874,6 +874,7 @@ async fn moved_conversations_claim_reservations_for_their_execution_backend() {
 async fn retained_conversations_exhaust_the_shared_native_admission_budget() {
     let f = Fixture::new().await;
     let mut node = f.node.clone();
+    node["limits"]["diskMiB"] = (64 * 1024).into();
     node["usage"] = json!({ "diskMiB": 20 * 1024 });
     f.service
         .store
@@ -897,7 +898,7 @@ async fn retained_conversations_exhaust_the_shared_native_admission_budget() {
 
 #[tokio::test]
 async fn native_admission_retains_allowances_below_the_configured_budget_minimum() {
-    for (budget, allowance) in [(256, 116), (264, 120)] {
+    for (budget, allowance) in [(256, 128), (264, 136)] {
         let f = Fixture::new().await;
         let mut node = f.node.clone();
         node["limits"]["diskMiB"] = budget.into();
@@ -955,7 +956,7 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
     common::add_run(&f.service.store, &run).await;
     let first = id();
     let selected = placement::reserve(&f.service, &run, &first).await.unwrap();
-    assert_eq!(selected["resources"]["diskMiB"], 31_000);
+    assert_eq!(selected["resources"]["diskMiB"], 32_640);
     common::set_checkpoint(
         &f.service.store,
         text(&run, "id"),
@@ -992,7 +993,7 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
         .unwrap();
     placement::check(&f.service, &run).await.unwrap();
     let selected = placement::reserve(&f.service, &run, &id()).await.unwrap();
-    assert_eq!(selected["resources"]["diskMiB"], 31_000);
+    assert_eq!(selected["resources"]["diskMiB"], 32_640);
 }
 
 #[tokio::test]
@@ -1001,7 +1002,7 @@ async fn native_disk_growth_is_idempotent_and_competes_atomically_with_admission
     let gib = 1024 * 1024 * 1024u64;
     let mut node = f.node.clone();
     node["slots"] = 4.into();
-    node["limits"]["diskMiB"] = (80 * 1024).into();
+    node["limits"]["diskMiB"] = (76 * 1024).into();
     node["capabilities"]["diskTotalMiB"] = (1024 * 1024).into();
     node["capabilities"]["diskMiB"] = (900 * 1024).into();
     f.service
@@ -1047,6 +1048,11 @@ async fn native_disk_growth_is_idempotent_and_competes_atomically_with_admission
         "nativeMode": { "mode": "protected", "generation": null, "status": "applied" },
         "usage": { "memoryMiB": 0, "diskMiB": 16384, "diskBytes": 16 * gib },
         "diskGrowth": { "protocol": 1, "capturedAt": now(), "usedBytes": 16 * gib, "freeBytes": 900 * gib,
+            "stamp": { "bootId": node["id"], "bootMs": 1 },
+            "exclusivePoolUsage": {
+                "unownedPoolBytes": 0, "outsidePoolBytes": 0, "usablePoolBytes": 900 * gib,
+                "matchedAttempts": attempts,
+            },
             "ownedBytes": { &attempts[0]: 8 * gib, &attempts[1]: 8 * gib },
             "requests": [
                 { "attemptId": attempts[0], "currentMiB": 32768 },
@@ -1214,6 +1220,7 @@ async fn native_disk_growth_stops_at_the_task_limit_and_preserves_older_allowanc
                 "usage": { "diskMiB": 0, "diskBytes": 0 },
                 "diskGrowth": {
                     "protocol": 1, "capturedAt": now(), "usedBytes": 0,
+                    "stamp": { "bootId": node["id"], "bootMs": 1 },
                     "freeBytes": 1800 * gib, "ownedBytes": {},
                     "requests": [{ "attemptId": attempt, "currentMiB": current_mib }],
                 },
@@ -1269,7 +1276,7 @@ async fn native_disk_growth_stops_at_the_task_limit_and_preserves_older_allowanc
 }
 
 #[tokio::test]
-async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
+async fn native_growth_counts_only_active_allowances() {
     let f = Fixture::new().await;
     let gib = 1024 * 1024 * 1024u64;
     let mut node = f.node.clone();
@@ -1334,7 +1341,6 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
     let mut allowance_release_epoch = None;
     for (boot_ms, current, expected, scenario) in [
         (1, 32768, 40960, "initial growth"),
-        (2, 40960, 40960, "queued legacy reservation"),
         (3, 40960, 40960, "unacknowledged retirement"),
         (4, 32768, 40960, "replay an allowance already issued"),
         (
@@ -1350,13 +1356,8 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
             "coherent observation after physical retirement",
         ),
         (7, 49152, 57344, "active-only reservations"),
-        (
-            8,
-            57344,
-            57344,
-            "basic upgrade handshake restarts reporting without admitting from an unstamped sample",
-        ),
-        (9, 57344, 65536, "extended observations resume growth"),
+        (8, 57344, 57344, "unstamped samples cannot grant more space"),
+        (9, 57344, 65536, "a stamped sample resumes growth"),
     ] {
         if boot_ms == 3 || boot_ms == 5 {
             let mut state = json!({"id": reclaim, "victim": victim});
@@ -1393,14 +1394,13 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
                 "requests": [{ "attemptId": attempt, "currentMiB": current }]
             }
         });
-        body["nativeCapacityReport"] = true.into();
-        if boot_ms >= 3 && boot_ms != 8 {
-            body["nativeDiskCapacity"] = json!({ "stamp": {"bootId": boot, "bootMs": boot_ms} });
+        if boot_ms != 8 {
+            body["diskGrowth"]["stamp"] = json!({"bootId": boot, "bootMs": boot_ms});
             if boot_ms != 5 {
-                body["nativeDiskCapacity"]["independentStorageGeneration"] = "".into();
+                body["diskGrowth"]["independentStorageGeneration"] = "".into();
             }
             if let Some(epoch) = &allowance_release_epoch {
-                body["allowanceReleaseAck"] = json!({
+                body["diskGrowth"]["allowanceReleaseAck"] = json!({
                     "epoch":epoch, "seenAt":{"bootId":boot,"bootMs":5},
                 });
             }
@@ -1427,8 +1427,8 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
                 );
             }
             body["diskGrowth"]["retainedBytes"] = retained.into();
-            body["nativeDiskCapacity"]["retainedQuota"] = quotas.into();
-            body["nativeDiskCapacity"]["reclaimable"] = footprints.into();
+            body["diskGrowth"]["retainedQuota"] = quotas.into();
+            body["diskGrowth"]["reclaimable"] = footprints.into();
             assert!(body.to_string().len() > 150_000);
         }
         let request = Request::builder()
@@ -1442,14 +1442,12 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
         let response = common::send(&f.router, request).await;
         assert_eq!(response.status(), StatusCode::OK);
         let reply = read_json(response).await;
-        assert_eq!(reply["nativeCapacityReport"], true);
         if boot_ms == 5 {
             allowance_release_epoch =
                 Some(reply["allowanceReleaseEpoch"].as_str().unwrap().to_owned());
         }
         if boot_ms == 8 {
             assert_eq!(reply["diskGrowth"]["protocol"], 1);
-            assert_eq!(reply["diskGrowth"]["nativePoolActiveAllowancesOnly"], true);
             assert_eq!(reply["diskGrowth"]["grants"], json!([]));
             let stored = f
                 .service
@@ -1472,7 +1470,6 @@ async fn queued_work_stops_reserving_space_after_active_only_negotiation() {
             );
             continue;
         }
-        assert_eq!(reply["diskGrowth"]["nativePoolActiveAllowancesOnly"], true);
         assert_eq!(
             reply["diskGrowth"]["grants"][0]["allowanceMiB"], expected,
             "{scenario}: {reply}"
@@ -1544,6 +1541,11 @@ async fn native_nodes_admit_six_attempts_only_after_the_configured_budget_is_app
             "nativeMode": f.node["nativeModeObserved"],
             "budget": { "slots": slots, "limits": f.node["limits"] },
             "pool": { "capacity": slots },
+            "diskGrowth": {
+                "protocol": 1, "capturedAt": now(), "usedBytes": 0,
+                "freeBytes": 100_000 * 1_048_576u64, "ownedBytes": {}, "requests": [],
+                "stamp": { "bootId": f.node["id"], "bootMs": slots },
+            },
         });
         common::send(
             &f.router,
@@ -1564,7 +1566,8 @@ async fn native_nodes_admit_six_attempts_only_after_the_configured_budget_is_app
     assert_eq!(send(6).await.status(), StatusCode::OK);
     let mut attempts = Vec::new();
     for _ in 0..6 {
-        let run = f.run();
+        let mut run = f.run();
+        run["resources"] = json!({"cpu": 1, "memoryMiB": 512, "diskMiB": 2048});
         common::add_run(&f.service.store, &run).await;
         let attempt = id();
         placement::reserve(&f.service, &run, &attempt)

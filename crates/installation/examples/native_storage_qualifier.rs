@@ -28,35 +28,7 @@ use std::{
 };
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-#[cfg(test)]
-use cairn_installation::storage::{Disk, LazyDisk};
-
 const TRUSTED: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
-
-#[cfg(test)]
-async fn inspect_stopped_journal<T: Send + 'static>(
-    directory: PathBuf,
-    inspect: impl FnOnce(Arc<LazyDisk>) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(move || {
-        // A Volume would start a consolidation monitor and retire the very
-        // generation being audited. This stopped inspection owns only a journal,
-        // with the normal cross-process lock and no possible remote reads.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let disk = loop {
-            match LazyDisk::open(&directory.join("lazy")) {
-                Ok(disk) => break disk,
-                Err(_) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
-        inspect(Arc::new(disk))
-    })
-    .await
-    .map_err(Error::internal)?
-}
 
 fn inspect_directory(directory: &std::path::Path) -> Result<Value> {
     use std::{collections::HashSet, io::Read, os::unix::fs::MetadataExt};
@@ -169,9 +141,6 @@ async fn dispatch(s: &Arc<Service>, requests: &AtomicU64, command: &Value) -> Re
             drop(lease);
             Ok(result)
         }
-        "restore" => Err(Error::conflict(
-            "Conversation disks are local; remote restore is no longer supported.",
-        )),
         "metrics" => Ok(json!({ "remoteRequests": requests.load(Ordering::SeqCst) })),
         "connector-seed-offer" => {
             let attempt = command["attempt"]
@@ -388,46 +357,5 @@ mod tests {
         bytes.extend_from_slice(secret);
         std::fs::write(root.path().join("credential"), bytes).unwrap();
         assert!(inspect_directory(root.path()).is_err());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stopped_inspection_keeps_its_generation_across_a_monitor_period() {
-        let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("disks/run");
-        let disk = LazyDisk::create(
-            &directory.join("lazy"),
-            &json!({
-                "version": 1, "size": 4096, "blockSize": 4194304,
-                "blocks": [{ "offset": 0, "size": 4096, "hash": null }]
-            }),
-        )
-        .unwrap();
-        disk.set_context(&json!({
-            "master": "http://127.0.0.1:1/", "grant": "inspection",
-            "policy": { "reserveMiB": 64, "reservePercent": 1 }
-        }))
-        .unwrap();
-        disk.write_at(0, b"kept").unwrap();
-        drop(disk);
-        let inspected = inspect_stopped_journal(directory, |disk| {
-            let generation = disk.seal_completed()?;
-            // Real Docker inspections exceed the Volume monitor's five-second
-            // interval. Keep the captured generation through that same window.
-            std::thread::sleep(std::time::Duration::from_secs(7));
-            if !disk.has_sealed(generation)? {
-                return Err(Error::bad(
-                    "Inspection generation was retired concurrently.",
-                ));
-            }
-            let mut bytes = vec![0; 4];
-            disk.read_at(0, &mut bytes)?;
-            Ok(bytes)
-        })
-        .await;
-        assert!(
-            inspected.is_ok(),
-            "inspection generation was retired concurrently: {inspected:?}"
-        );
-        assert_eq!(&inspected.unwrap()[..4], b"kept");
     }
 }

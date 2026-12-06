@@ -128,15 +128,8 @@ fn equal_exclusive_pool_usage(previous: &Value, current: &Value) -> bool {
 }
 
 fn can_forward_focused_report(previous: &Value, current: &Value) -> bool {
-    if !equal_report_fields(
-        &previous["diskGrowth"],
-        &current["diskGrowth"],
-        &["capturedAt"],
-    ) {
-        return false;
-    }
-    let previous = &previous["nativeDiskCapacity"];
-    let current = &current["nativeDiskCapacity"];
+    let previous = &previous["diskGrowth"];
+    let current = &current["diskGrowth"];
     current["stamp"].is_object()
         && current["retainedInventoryBusy"] != true
         && previous["stamp"]["bootId"] == current["stamp"]["bootId"]
@@ -144,6 +137,7 @@ fn can_forward_focused_report(previous: &Value, current: &Value) -> bool {
             previous,
             current,
             &[
+                "capturedAt",
                 "stamp",
                 "reclaimable",
                 "measuringReclaimable",
@@ -171,8 +165,8 @@ fn can_forward_focused_report(previous: &Value, current: &Value) -> bool {
 }
 
 fn covers_proofs(current: &Value, previous: &Value) -> bool {
-    let current = &current["nativeDiskCapacity"]["reclaimable"];
-    previous["nativeDiskCapacity"]["reclaimable"]
+    let current = &current["diskGrowth"]["reclaimable"];
+    previous["diskGrowth"]["reclaimable"]
         .as_object()
         .is_some_and(|proofs| {
             proofs
@@ -209,7 +203,6 @@ impl Controller {
                 // The original stamp covers the equivalent capacity inputs
                 // and this proof set. Ordinary health always comes from latest.
                 latest["diskGrowth"] = focused["diskGrowth"].clone();
-                latest["nativeDiskCapacity"] = focused["nativeDiskCapacity"].clone();
             }
             sample
         };
@@ -221,8 +214,6 @@ impl Controller {
         value["status"] = if fresh { "ok" } else { "degraded" }.into();
         value["backend"] = "native".into();
         value["nodeProtocol"] = 2.into();
-        value["environmentProtocol"] = 1.into();
-        value["diskRetirementProtocol"] = crate::storage::retirement::PROTOCOL.into();
         value["runtimeId"] = crate::nodes::component_runtime().into();
         value["dataRoot"] = json!(self.data);
         if let Ok(active) = self.active.try_lock() {
@@ -329,9 +320,7 @@ impl Controller {
                 .reclaimable
                 .values()
                 .any(|proof| proof.bytes > 0);
-        let (disk_growth, native_disk_capacity) =
-            crate::nodes::disk_capacity::split_report(observation)?;
-        let used = disk_growth["usedBytes"].as_u64().unwrap_or(0);
+        let used = observation.used_bytes;
         let usage = json!({
             "memoryMiB": 0, "diskMiB": used.div_ceil(disk::MIB), "diskBytes": used,
         });
@@ -348,8 +337,7 @@ impl Controller {
                 !capacity.shares_pool
                     && (capacity.headroom_bytes <= disk::METADATA_RESERVE || capacity.free_inodes == 0)
             }).then_some(STAGING_PRESSURE),
-            "diskGrowth": disk_growth,
-            "nativeDiskCapacity": native_disk_capacity,
+            "diskGrowth": observation,
             "storagePolicy": self.storage_policy.current().await,
             "dataPool": data_pool
         });
@@ -387,9 +375,9 @@ mod tests {
         let (_root, controller) = super::super::tests::fixture().await;
         let report = |at, reclaimable| {
             json!({
-                "diskGrowth": { "capturedAt": at, "freeBytes": 100 },
-            "nativeMode": { "observedAt": at },
-                "nativeDiskCapacity": {
+                "nativeMode": { "observedAt": at },
+                "diskGrowth": {
+                    "capturedAt": at, "freeBytes": 100,
                     "stamp": { "bootId": "boot", "bootMs": at },
                     "independentStorageGeneration": "pool",
                     "preparedWorkAttempts": ["first", "second"],
@@ -406,8 +394,8 @@ mod tests {
             telemetry.publish(report(10, json!({ "old": old })), true);
             telemetry.publish(report(11, json!({ "old": old, "new": new })), true);
             let mut fewer_proofs = report(12, json!({ "new": new }));
-            fewer_proofs["nativeDiskCapacity"]["preparedWorkAttempts"] = json!(["second", "first"]);
-            fewer_proofs["nativeDiskCapacity"]["exclusivePoolUsage"]["matchedAttempts"] =
+            fewer_proofs["diskGrowth"]["preparedWorkAttempts"] = json!(["second", "first"]);
+            fewer_proofs["diskGrowth"]["exclusivePoolUsage"]["matchedAttempts"] =
                 json!(["second", "first"]);
             telemetry.publish(fewer_proofs, true);
         }
@@ -426,7 +414,7 @@ mod tests {
         assert_eq!(sample["diskGrowth"]["capturedAt"], 11);
         assert_eq!(sample["nativeMode"]["observedAt"], 12);
         assert_eq!(
-            sample["nativeDiskCapacity"]["reclaimable"],
+            sample["diskGrowth"]["reclaimable"],
             json!({ "old": old, "new": new })
         );
         assert_eq!(
@@ -435,7 +423,7 @@ mod tests {
         );
 
         let mut newer = report(14, json!({ "new": new }));
-        newer["nativeDiskCapacity"]["retainedQuota"]["old"]["attemptId"] = "replacement".into();
+        newer["diskGrowth"]["retainedQuota"]["old"]["attemptId"] = "replacement".into();
         {
             let mut telemetry = controller.telemetry.0.lock().await;
             telemetry.publish(report(13, json!({ "old": old, "new": new })), true);
@@ -460,7 +448,7 @@ mod tests {
             let mut telemetry = controller.telemetry.0.lock().await;
             telemetry.publish(report(17, json!({ "old": old, "new": new })), true);
             let mut staging_changed = report(18, json!({ "new": new }));
-            staging_changed["nativeDiskCapacity"]["staging"]["freeInodes"] = 32.into();
+            staging_changed["diskGrowth"]["staging"]["freeInodes"] = 32.into();
             telemetry.publish(staging_changed, true);
         }
         assert_eq!(
@@ -583,13 +571,12 @@ mod tests {
             let (_root, controller) = super::super::tests::fixture().await;
             let run = crate::config::id();
             let root = workspace::directory(&controller.state, &run).unwrap();
-            let journal = storage::environment::directory(&controller.state, &run)
-                .unwrap()
-                .join("lazy");
+            let directory = storage::environment::directory(&controller.state, &run).unwrap();
             std::fs::create_dir_all(&root).unwrap();
-            std::fs::create_dir_all(&journal).unwrap();
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("directory.json"), b"{}").unwrap();
             std::fs::write(
-                journal.join("capacity.json"),
+                directory.join("capacity.json"),
                 serde_json::to_vec(&json!({ "workspaceBytes": disk::MIB })).unwrap(),
             )
             .unwrap();

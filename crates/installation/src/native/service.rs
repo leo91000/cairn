@@ -7,7 +7,7 @@ mod health;
 #[cfg(test)]
 mod terminal_tests;
 
-use super::{atomic_write, bootstrap, directory as block, disk, mode, systemd, workspace};
+use super::{atomic_write, bootstrap, directory, disk, mode, systemd, workspace};
 use crate::runner::exclusive::{Ledger, Reservations};
 use crate::{
     error::{Error, Result},
@@ -204,21 +204,11 @@ impl StorageClose {
         }
     }
 
-    #[cfg(test)]
-    pub(super) async fn finish_budgeted(
-        &mut self,
-        volume: &Arc<storage::runtime::Volume>,
-        closing: impl std::future::Future<Output = Result<block::Completion>>,
-    ) -> Result<block::Completion> {
-        volume.finish_fenced(self.finish(closing)).await
-    }
-
     pub(super) async fn finish(
         &mut self,
-        closing: impl std::future::Future<Output = Result<block::Completion>>,
-    ) -> Result<block::Completion> {
+        closing: impl std::future::Future<Output = Result<directory::Completion>>,
+    ) -> Result<directory::Completion> {
         self.drain().await?;
-        // The clean backend namespace removes host mount-inventory coupling.
         closing.await
     }
 
@@ -279,10 +269,10 @@ async fn settle_output(
     }
 }
 
-fn completion_status(previous: i32, completion: block::Completion) -> (i32, bool) {
+fn completion_status(previous: i32, completion: directory::Completion) -> (i32, bool) {
     (
         completion.exit_code(previous),
-        completion == block::Completion::FailedFlush,
+        completion == directory::Completion::FailedFlush,
     )
 }
 
@@ -323,7 +313,7 @@ struct Controller {
     state: PathBuf,
     active: Arc<Mutex<HashMap<String, Attempt>>>,
     capacity: Arc<Mutex<super::capacity::Capacity>>,
-    mounted: Arc<Mutex<HashMap<String, Arc<block::Handle>>>>,
+    mounted: Arc<Mutex<HashMap<String, Arc<directory::Handle>>>>,
     leases: Arc<Mutex<HashMap<String, u64>>>,
     admission: Arc<Mutex<()>>,
     starting: Arc<crate::nodes::coordination::Coordination>,
@@ -755,13 +745,11 @@ impl Controller {
         atomic_write(&self.file(id, "run"), text(&plan, "runId").as_bytes()).await?;
         atomic_write(&self.file(id, "active"), text(&plan, "runId").as_bytes()).await?;
         atomic_write(&self.file(id, "log"), b"").await?;
-        if plan["environmentProtocol"] == 1 {
-            if plan["chat"]["provider"] == "antigravity" {
-                tokio::fs::File::open(&self.state).await?.sync_all().await?;
-            }
-            let control = crate::background_jobs::controller::Control::for_plan(plan.clone());
-            self.environments.lock().await.insert(id.into(), control);
+        if plan["chat"]["provider"] == "antigravity" {
+            tokio::fs::File::open(&self.state).await?.sync_all().await?;
         }
+        let control = crate::background_jobs::controller::Control::for_plan(plan.clone());
+        self.environments.lock().await.insert(id.into(), control);
         active.insert(
             id.into(),
             Attempt {
@@ -1150,7 +1138,7 @@ impl Controller {
         }
     }
 
-    /// Busy journal/physical leases can outlive the previous systemd workload
+    /// Busy disk ownership can outlive the previous systemd workload
     /// while a capture finishes. Wait within this attempt rather than consuming
     /// controller recovery attempts. Never hold the node-wide storage lock while
     /// sleeping: the previous owner may need it to complete shutdown.
@@ -1161,7 +1149,7 @@ impl Controller {
         plan: &Value,
         stop: &CancellationToken,
         wait: Duration,
-    ) -> Result<(bool, block::Mounted)> {
+    ) -> Result<(bool, directory::Mounted)> {
         self.mount_after_release_observed(
             id,
             plan,
@@ -1186,7 +1174,7 @@ impl Controller {
         workspace_owner: Option<Arc<crate::file_lock::Guard>>,
         reservation: Option<&disk::Preparation>,
         mut spare_guard: Option<disk::StorageGuard>,
-    ) -> Result<(bool, block::Mounted)> {
+    ) -> Result<(bool, directory::Mounted)> {
         let (deadline, time_limited) = disk_admission_deadline(plan, wait);
         let require_spare = spare_guard.is_some();
         let mut reported = false;
@@ -1230,7 +1218,7 @@ impl Controller {
                 drop(owner);
                 return Err(self.disk_admission_timeout(id, true).await);
             }
-            let result: Result<(bool, block::Mounted)> = async {
+            let result: Result<(bool, directory::Mounted)> = async {
                 trace.phase(Phase::PoolAccounting);
                 if workspace_owner.is_none() {
                     self.check_preparation_space(plan, false).await?;
@@ -1246,8 +1234,13 @@ impl Controller {
                 let owned_stop = stop.clone();
                 let receive = super::cleanup::prepare(workspace_owner.clone(), move || {
                     Box::pin(async move {
-                        block::mount(&state, text(&owned_plan, "runId"), &owned_plan, &owned_stop)
-                            .await
+                        directory::mount(
+                            &state,
+                            text(&owned_plan, "runId"),
+                            &owned_plan,
+                            &owned_stop,
+                        )
+                        .await
                     })
                 })?;
                 let mut receive = receive;
@@ -1263,7 +1256,7 @@ impl Controller {
             .await;
             match result {
                 Ok((from_base, mounted)) => return Ok((from_base, mounted)),
-                Err(error) if error.is_conflict() && error.message == block::DISK_BUSY => {
+                Err(error) if error.is_conflict() && error.message == directory::DISK_BUSY => {
                     trace.phase(Phase::WorkspaceOwnership);
                     if !reported {
                         tracing::info!(
@@ -1379,7 +1372,7 @@ impl Controller {
         storage_identity: super::identity::Identity,
         from_base: bool,
         data: PathBuf,
-        mounted: Arc<block::Handle>,
+        mounted: Arc<directory::Handle>,
         trace: bootstrap::Trace,
         stop: CancellationToken,
         reservation: disk::Preparation,
@@ -1415,7 +1408,7 @@ impl Controller {
                 copied.lock().map_err(Error::internal)?.admit(bytes)
             }));
             trace.phase(Phase::FilesystemInitialize);
-            super::block::initialize_admitted(
+            super::directory::initialize_admitted(
                 &controller.state,
                 text(&plan, "runId"),
                 &plan,
@@ -1426,7 +1419,7 @@ impl Controller {
             )
             .await?;
             trace.phase(Phase::TemporaryPrepare);
-            let temporary = block::temporary(&controller.state, text(&plan, "runId")).await?;
+            let temporary = directory::temporary(&controller.state, text(&plan, "runId"))?;
             if temporary.exists() {
                 tokio::fs::remove_dir_all(&temporary).await?;
             }
@@ -1449,7 +1442,7 @@ impl Controller {
                 &mut |bytes| check.lock().map_err(Error::internal)?.admit(bytes),
             )
             .await?;
-            let view = block::view(&controller.state, text(&plan, "runId")).await?;
+            let view = directory::view(&controller.state, text(&plan, "runId")).await?;
             let administrator = plan["nativeMode"]["mode"] == "administrator";
             let docker_data = if administrator {
                 view.docker_data()?.with_file_name("docker-administrator")
@@ -1524,7 +1517,7 @@ impl Controller {
                 spare_guard,
             )
             .await?;
-        let mounted = Arc::new(block::Handle::new(mounted));
+        let mounted = Arc::new(directory::Handle::new(mounted));
         self.mounted
             .lock()
             .await
@@ -1542,7 +1535,7 @@ impl Controller {
         if administrator {
             identity.host_engine = Some((self.identity.uid, self.identity.gid));
         }
-        let view = block::view(&self.state, text(plan, "runId")).await?;
+        let view = directory::view(&self.state, text(plan, "runId")).await?;
         let data = view.filesystems[0].clone();
         let pool = workspace::data_root(&self.state);
         let mapping_supported = !administrator
@@ -1582,7 +1575,7 @@ impl Controller {
             )
             .await?;
         let stage = self.data.join("runs").join(text(plan, "runId"));
-        let temporary = block::temporary(&self.state, text(plan, "runId")).await?;
+        let temporary = directory::temporary(&self.state, text(plan, "runId"))?;
         let docker_data = if administrator {
             view.docker_data()?.with_file_name("docker-administrator")
         } else {
@@ -1618,13 +1611,11 @@ impl Controller {
             }
         }
         if administrator {
-            if plan["environmentProtocol"] == 1 {
-                let activation = runtime
-                    .join("runtime")
-                    .join(super::docker::administrator::ACTIVATION_DIRECTORY);
-                private_dir(&activation).await?;
-                std::os::unix::fs::lchown(&activation, Some(identity.uid()), Some(identity.gid()))?;
-            }
+            let activation = runtime
+                .join("runtime")
+                .join(super::docker::administrator::ACTIVATION_DIRECTORY);
+            private_dir(&activation).await?;
+            std::os::unix::fs::lchown(&activation, Some(identity.uid()), Some(identity.gid()))?;
             atomic_write(&runtime.join("runtime/daemon.json"), b"{}").await?;
             let wrapper = runtime.join("docker");
             atomic_write(&wrapper, super::docker::administrator::WRAPPER.as_bytes()).await?;
@@ -1740,7 +1731,7 @@ impl Controller {
         } else {
             None
         };
-        let auth = if plan["environmentProtocol"] == 1 {
+        let auth = {
             let relay_root = container.with_extension("r");
             private_dir(&relay_root).await?;
             tokio::fs::set_permissions(&relay_root, std::fs::Permissions::from_mode(0o711)).await?;
@@ -1762,8 +1753,6 @@ impl Controller {
                 tokio::spawn(relay_unix(listener, channel.clone(), mcp_stop.clone()));
             }
             auth_proxy
-        } else {
-            auth
         };
         let plan_file = container.with_extension("plan.json");
         let encoded_plan = serde_json::to_vec(&plan)?;
@@ -1795,7 +1784,7 @@ impl Controller {
         };
         let mapped_view = mapped
             .as_ref()
-            .map(|mounted| super::block::View::at(mounted.path()));
+            .map(|mounted| super::directory::View::at(mounted.path()));
         let launch_view = mapped_view.as_ref().unwrap_or(&view);
         let docker_data = if idmapped {
             launch_view.docker_data()?
@@ -1817,7 +1806,7 @@ impl Controller {
             temporary: &temporary,
             auth: auth.as_deref(),
         };
-        let environment = if plan["environmentProtocol"] == 1 {
+        let (listener, control, uid) = {
             if stop.is_cancelled() {
                 return Err(Error::conflict("Environment stopped before admission."));
             }
@@ -1845,9 +1834,7 @@ impl Controller {
             let bindings: Vec<super::home::Binding> =
                 serde_json::from_value(plan["nativeHomeBindings"].clone())?;
             control.bind_native_files(&bindings).await?;
-            Some((listener, control, uid))
-        } else {
-            None
+            (listener, control, uid)
         };
         let arguments = systemd::arguments(&launch)?;
         let launch_fence = launch_guard.lock().await;
@@ -1881,12 +1868,12 @@ impl Controller {
             return Err(error);
         }
         drop(launch_fence);
-        let environment_task = if let Some((listener, control, uid)) = environment {
+        let environment_task = {
             let controller = self.clone();
             let id = id.to_owned();
             let plan = plan.clone();
             let stop = stop.clone();
-            Some(tokio::spawn(async move {
+            tokio::spawn(async move {
                 if let Err(error) = controller
                     .environment(&id, &plan, uid, listener, control.clone(), stop.clone())
                     .await
@@ -1894,9 +1881,7 @@ impl Controller {
                     control.fail_with(error).await;
                     stop.cancel();
                 }
-            }))
-        } else {
-            None
+            })
         };
         // The submission has settled; coding-engine readiness and first
         // output retain their separate protocol observations.
@@ -1982,7 +1967,7 @@ impl Controller {
                 _ = timer.tick() => {
                     let leased = self.leased(id).await;
                     let expired = self.expired(id, plan["expires"].as_i64()).await;
-                    let (workspace_bytes, temporary_bytes) = block::usage(&self.state, text(&plan, "runId")).await?;
+                    let (workspace_bytes, temporary_bytes) = directory::usage(&self.state, text(&plan, "runId")).await?;
                     let conversation_bytes = workspace_bytes.saturating_add(temporary_bytes);
                     let conversation_limit = self.monitor_capacity(id, &plan, workspace_bytes, temporary_bytes).await?;
                     let node_bytes = disk::actual_used(&self.data, &self.state).await?;
@@ -2021,10 +2006,8 @@ impl Controller {
         };
         systemd::stop(id).await?;
         stop.cancel();
-        if let Some(task) = environment_task {
-            task.abort();
-            let _ = task.await;
-        }
+        environment_task.abort();
+        let _ = environment_task.await;
         let control = self.environments.lock().await.remove(id);
         if let Some(control) = control {
             control.fail("Execution environment stopped.".into()).await;
@@ -2129,8 +2112,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
             interrupted.push((attempt, run, entry.path()));
         }
     }
-    // Read-only attestation and private namespace preparation precede serving;
-    // physical retirement is owned by per-run workers, never by startup.
+    // Per-run workers own physical retirement so startup can serve other runs.
     let cleanup = super::cleanup::Registry::default();
     let mut pending = super::cleanup::records(&state)?
         .into_iter()
@@ -2138,14 +2120,6 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         .collect::<HashMap<_, _>>();
     for (attempt, run, _) in interrupted {
         interrupted_attempt(&mut pending, run, attempt);
-    }
-    for run in storage::ublk::stale_runs(&state)? {
-        if let std::collections::hash_map::Entry::Vacant(entry) = pending.entry(run) {
-            let root = workspace::directory(&state, entry.key())?;
-            let attempt = tokio::fs::read_to_string(root.join("attempt")).await?;
-            uuid(&attempt)?;
-            entry.insert(attempt);
-        }
     }
     disk::recover_preparations(&data, &state, &pending)?;
     for (run, attempt) in &pending {
@@ -2173,10 +2147,6 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
                         state: recovery_state.clone(),
                         run: run.clone(),
                         attempt: attempt.clone(),
-                        unmounted: false,
-                        retired: false,
-                        owner: None,
-                        disk: None,
                         fenced: None,
                         progress: progress.clone(),
                     };
@@ -2192,7 +2162,7 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
             });
         })
         .map_err(Error::internal)?;
-    // Ownership recovery only touches journal metadata, not native consumers.
+    // Ownership recovery only touches metadata, not native consumers.
     recover_preparations(&data, &state).await?;
     let budget_path = state.join(crate::microvm::budget::FILE);
     let checked = load_budget(&budget_path).await?;

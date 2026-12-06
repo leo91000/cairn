@@ -661,29 +661,6 @@ impl Worker {
     }
 }
 
-/// Minimal controller capability needed before emitting a multi-turn plan.
-pub(crate) async fn supported(
-    s: &crate::service::Service,
-    run: &serde_json::Value,
-) -> crate::error::Result<bool> {
-    let url = crate::nodes::transport::url(s, text(run, "id")).await?;
-    let response = s
-        .http
-        .get(format!("{url}/health"))
-        .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await;
-    let Ok(response) = response else {
-        return Ok(false);
-    };
-    if !response.status().is_success() {
-        return Ok(false);
-    }
-    let value: serde_json::Value = response.json().await.unwrap_or_default();
-    Ok(value["environmentProtocol"] == 1)
-}
-
 /// The controller owns each admission receipt; a late manager response must
 /// never be routed through a newly selected attempt.
 fn require_attempt(saved: &RunCheckpoint, expected: Option<&str>) -> crate::error::Result<()> {
@@ -869,20 +846,6 @@ async fn job_attempt(
     let attempt = checkpoint
         .runner_id()
         .ok_or_else(|| Error::conflict("No active environment."))?;
-    let plan: serde_json::Value = serde_json::from_slice(
-        &tokio::fs::read(
-            s.config
-                .data_dir
-                .join("runner-plans")
-                .join(format!("{attempt}.json")),
-        )
-        .await?,
-    )?;
-    if plan["environmentProtocol"] != 1 {
-        return Err(Error::conflict(
-            "This environment predates managed background jobs. Start a new environment to use start_job.",
-        ));
-    }
     Ok(attempt.to_owned())
 }
 

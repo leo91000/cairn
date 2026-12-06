@@ -13,8 +13,6 @@ pub(super) struct Retained {
     pub key: Value,
     pub expires: Instant,
     pub reservation: Reservation,
-    /// Keeps the journal open, with its consolidation, while the guest is idle.
-    pub _volume: Option<std::sync::Arc<crate::storage::runtime::Volume>>,
 }
 
 impl Retained {

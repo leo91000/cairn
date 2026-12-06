@@ -364,11 +364,6 @@ impl Executor {
                 let plan: Value = serde_json::from_slice(
                     &tokio::fs::read(plan_path(&self.data, attempt)).await?,
                 )?;
-                if plan["environmentProtocol"] != 1 {
-                    return Err(Error::conflict(
-                        "Environment does not support continuation.",
-                    ));
-                }
                 let _guard = self.preparation.lock(text(&plan, "runId")).await;
                 let home = self
                     .data

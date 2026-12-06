@@ -18,8 +18,6 @@ data class NodeCapabilities(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val nativeModeProtocol: Long = 0,
     val os: String,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val ublk: Boolean = false,
 ) {
     init {
         require(Regex("^(firecracker|native)\$").containsMatchIn(backend))

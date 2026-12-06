@@ -26,7 +26,7 @@ pub async fn monitor(
         let blocked = reason.is_some();
         if blocked != confirmed {
             // The backend/controller remain runnable while every process in the
-            // workload cgroup freezes. Publication can free journal headroom.
+            // workload cgroup freezes. Free space can recover while paused.
             let transition = suspension.set_reason(&Reason::Storage, blocked).await;
             if stop.is_cancelled() {
                 return Ok(());

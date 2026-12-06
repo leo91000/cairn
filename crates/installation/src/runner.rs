@@ -8,17 +8,16 @@ pub(crate) mod logs;
 mod routes;
 
 pub(crate) use broker::validate as validate_plan;
-pub(crate) use client::cleanup_result as client_cleanup_result;
+pub(crate) use client::native_cleanup_failure;
 pub(crate) use client::{
     ANTIGRAVITY_STOP_DRAIN, CODEX_CLOSE_WAIT_QUERY, ControllerResult,
     MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV, MANAGED_CODEX_RECOVERY_DIR_ENV, MANAGED_CODEX_RUN_ENV,
     NATIVE_CLEANUP_RETIREMENT_QUERY, RETAINED_ANTIGRAVITY_RELAY_ENV, observe_cleanup_retirement,
-    observe_plain_finalization_failure, plain_finalization_failure, read_cleanup_retirement,
-    read_codex_close, wait_for_exit,
+    observe_plain_finalization_failure, plain_finalization_failure, read_codex_close,
+    wait_for_exit,
 };
 pub use client::{TerminalReason, client};
 
-pub(crate) const NATIVE_CLEANUP_STATUS_PROTOCOL: u64 = 1;
 pub(crate) const CODEX_RECEIPT_QUERY: &str = "observe=codex-receipt";
 
 pub(crate) const CODEX_RECEIPT_REQUEST_TIMEOUT: std::time::Duration =
@@ -121,10 +120,6 @@ pub async fn serve(stop: CancellationToken) -> Result<()> {
         return Err(Error::unavailable(
             "Another VM controller owns this storage.",
         ));
-    }
-    // Reclaim obsolete export staging left by older controllers; it is never a disk base.
-    if state.join("snapshots").exists() {
-        tokio::fs::remove_dir_all(state.join("snapshots")).await?;
     }
     let image = host::assets(&state).await?;
     fence_interrupted_attempts(&state).await?;
@@ -900,103 +895,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn captured_legacy_attempts_reclaim_unmapped_logs_without_touching_replacements() {
-        use crate::node_fixture::StoreNodeFixture;
-        let root = tempfile::tempdir().unwrap();
-        let broker = fixture_broker(root.path()).await;
-        let (run, old, foreign, fresh, retirement) = (
-            crate::config::id(),
-            crate::config::id(),
-            crate::config::id(),
-            crate::config::id(),
-            crate::config::id(),
-        );
-        let state = broker.state.clone();
-        let log = broker.state_file(&old, "log");
-        std::fs::write(&log, b"private output left by the previous version").unwrap();
-        std::fs::write(broker.state_file(&old, "stopped"), b"").unwrap();
-        let mut captured = vec![old.clone()];
-        for _ in 0..crate::storage::retirement::MAX_ATTEMPTS {
-            let id = crate::config::id();
-            std::fs::write(
-                broker.state_file(&id, "log"),
-                b"another unmapped old output",
-            )
-            .unwrap();
-            captured.push(id);
-        }
-        let mut scopes = captured
-            .iter()
-            .map(|id| json!({ "id":id,"nodeId":crate::nodes::LOCAL_NODE_ID }))
-            .collect::<Vec<_>>();
-        scopes.push(json!({ "id":foreign,"nodeId":crate::config::id() }));
-        let foreign_log = broker.state_file(&foreign, "log");
-        std::fs::write(&foreign_log, b"not attributed to this node").unwrap();
-        let (url, server) = crate::common::serve_locally(router(broker)).await;
-        let mut config = crate::common::config(root.path());
-        config.runner_url = url.clone();
-        let manager = crate::service::Service::new(config).await.unwrap();
-        manager
-            .store
-            .put_node_fixture(json!({ "id":crate::nodes::LOCAL_NODE_ID, "local":true }))
-            .await
-            .unwrap();
-        let pending = json!({
-            "id":retirement, "runId":run, "cause":"inactivity", "expiredAt":crate::config::now(),
-            "nodes":[crate::nodes::LOCAL_NODE_ID], "attempt":old, "attemptNode":crate::nodes::LOCAL_NODE_ID,
-            "attempts":[], "managerPlans":[old,foreign],
-            "diskAttempts":scopes,
-            "process":null, "isolated":true, "accountId":null, "workspaces":[], "projects":[], "fenced":true, "local":true,
-            "cleaned":false, "error":null, "retryAfter":null
-        });
-        manager
-            .store
-            .write(move |db| db.put("environment-retirements", &pending))
-            .await
-            .unwrap();
-        manager.retire_environments().await.unwrap();
-        assert!(!log.exists());
-        for id in &captured {
-            assert!(!state.join(format!("{id}.log")).exists());
-        }
-        assert!(
-            manager
-                .store
-                .get("environment-retirements", &retirement)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(
-            std::fs::read(&foreign_log).unwrap(),
-            b"not attributed to this node"
-        );
-        let disk = crate::storage::environment::directory(&state, &run).unwrap();
-        std::fs::write(disk.join("replacement"), b"new disk").unwrap();
-        let fresh_log = state.join(format!("{fresh}.log"));
-        std::fs::write(&fresh_log, b"new private output").unwrap();
-        std::fs::write(state.join(format!("{fresh}.run")), &run).unwrap();
-        // Completed receipts still honor old cleanup hints, but cannot re-scan
-        // this run's new attempts or erase the replacement's canonical disk.
-        let response = manager
-            .http
-            .post(format!("{url}/disks/{run}/delete"))
-            .bearer_auth(SECRET)
-            .json(&json!({ "retirementId":retirement,"attempts":[old] }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(
-            std::fs::read(disk.join("replacement")).unwrap(),
-            b"new disk"
-        );
-        assert_eq!(std::fs::read(&fresh_log).unwrap(), b"new private output");
-        assert!(foreign_log.exists());
-        server.abort();
-    }
-
-    #[tokio::test]
     async fn late_retirement_retry_preserves_the_next_vm_environment() {
         async fn retire(app: &Router, run: &str, id: &str) -> axum::response::Response {
             app.clone()
@@ -1152,58 +1050,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_disk_deletion_needs_neither_publication_nor_readable_base_blocks() {
-        use crate::storage::Disk;
-        let root = tempfile::tempdir().unwrap();
-        let broker = fixture_broker(root.path()).await;
-        let state = broker.state.clone();
-        std::fs::write(
-            state.join("storage-policy.json"),
-            br#"{"reserveMiB":64,"reservePercent":1}"#,
-        )
-        .unwrap();
-        let app = router(broker);
-        for missing_base in [false, true] {
-            let run = crate::config::id();
-            let directory = state.join("disks").join(&run);
-            let lazy = directory.join("lazy");
-            let disk = crate::storage::runtime::create(
-                &lazy,
-                &json!({
-                    "version": 1, "size": 4096, "blockSize": 4194304,
-                    "blocks": [{ "offset": 0, "size": 4096, "hash": null }],
-                }),
-                &json!({
-                    "master": "http://127.0.0.1:1/", "grant": "local-fixture",
-                    "policy": { "reserveMiB": 64, "reservePercent": 1 },
-                }),
-            )
-            .await
-            .unwrap();
-            disk.write_at(0, b"local-only work").unwrap();
-            if missing_base {
-                disk.seal().unwrap();
-                disk.consolidate().unwrap();
-                let file = std::fs::read_dir(lazy.join("cache"))
-                    .unwrap()
-                    .next()
-                    .unwrap()
-                    .unwrap();
-                std::fs::remove_file(file.path()).unwrap();
-            } else {
-                assert_ne!(disk.accounting().unwrap()["dirtyBytes"], 0);
-            }
-            drop(disk);
-            assert_eq!(
-                request(&app, &run, "delete", &crate::config::id(), SECRET).await,
-                200
-            );
-            assert!(!lazy.exists());
-            assert!(directory.join("lock").exists());
-        }
-    }
-
-    #[tokio::test]
     async fn workspace_disk_deletion_uses_authenticated_http_and_preserves_the_lock() {
         let root = tempfile::TempDir::new().unwrap();
         let data = root.path().join("data");
@@ -1238,14 +1084,13 @@ mod tests {
             .unwrap();
         file.sync_all().unwrap();
         assert_eq!(request(&app, &run, "delete", &transfer, "wrong").await, 401);
-        std::fs::write(directory.join("stale-older.ext4"), "older copy").unwrap();
-        assert_eq!(request(&app, &run, "prune", &transfer, SECRET).await, 200);
-        assert!(!directory.join("stale-older.ext4").exists());
         assert!(directory.join("data.ext4").exists());
         assert_eq!(request(&app, &run, "export", &transfer, SECRET).await, 405);
         let lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
+            .create(true)
+            .truncate(false)
             .open(directory.join("lock"))
             .unwrap();
         assert_eq!(

@@ -87,7 +87,6 @@ const DETACHED: &str = "namespaces-detached";
 async fn detach_namespaces(s: &Service, run: &str, retirement: &str) -> Result<()> {
     crate::validation::uuid(run)?;
     crate::validation::uuid(retirement)?;
-    super::ensure_local_retirement_protocol(s).await?;
     let retired = directory(s, retirement);
     crate::skills::private_dir(&retired).await?;
     let phase = retired.join(DETACHED);

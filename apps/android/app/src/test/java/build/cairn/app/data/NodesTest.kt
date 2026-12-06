@@ -202,7 +202,6 @@ class NodesTest {
                 capabilities =
                     ready.capabilities.copy(
                         backend = NATIVE_BACKEND,
-                        ublk = true,
                         nativeModeProtocol = 1,
                     )
             )
@@ -306,7 +305,6 @@ class NodesTest {
                 capabilities =
                     waiting.capabilities.copy(
                         backend = NATIVE_BACKEND,
-                        ublk = true,
                         nativeModeProtocol = 1,
                     ),
                 nativeEnabled = true,
@@ -407,21 +405,14 @@ class NodesTest {
                 .startsWith("Aucun contact depuis 10 min")
         )
 
-        // Native nodes need ublk rather than KVM, and run under their own service.
+        // Native nodes use their own service.
         val native =
             node.copy(
                 nativeEnabled = true,
                 nativeAccounts = listOf("p"),
-                capabilities =
-                    node.capabilities.copy(backend = NATIVE_BACKEND, kvm = false, ublk = true),
+                capabilities = node.capabilities.copy(backend = NATIVE_BACKEND, kvm = false),
             )
         assertEquals(emptyList<String>(), nodeDiagnostics(native))
-        assertEquals(
-            listOf(
-                "ublk indisponible : cette node a besoin d’un runtime natif à jour et du module noyau ublk_drv (/dev/ublk-control) pour monter les disques de conversation locaux."
-            ),
-            nodeDiagnostics(native.copy(capabilities = native.capabilities.copy(ublk = false))),
-        )
         assertTrue(
             nodeDiagnostics(native.copy(status = "offline"), 600_000)
                 .first()

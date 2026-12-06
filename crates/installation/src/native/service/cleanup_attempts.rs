@@ -7,25 +7,8 @@ pub(super) async fn remove_environment_sockets(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A completed retirement reaps only its captured old attempts, never the new
-/// environment's canonical disk, bootstrap state or manager namespace.
-pub(super) async fn erase_native_attempts(
-    controller: &Controller,
-    run: &str,
-    known: &[String],
-    only_known: bool,
-) -> Result<()> {
-    if only_known && known.is_empty() {
-        return Ok(());
-    }
-    {
-        let active = controller.active.lock().await;
-        if known.iter().any(|id| active.contains_key(id)) {
-            return Err(Error::conflict("A retired native attempt is still active."));
-        }
-    }
-    crate::storage::retirement::seed_attempts(&controller.state, &controller.data, run, known)
-        .await?;
+/// Erase attempt data attributed to this conversation on the controller.
+pub(super) async fn erase_native_attempts(controller: &Controller, run: &str) -> Result<()> {
     let mut identities = Vec::new();
     let mut entries = tokio::fs::read_dir(&controller.state).await?;
     while let Some(entry) = entries.next_entry().await? {
@@ -42,9 +25,6 @@ pub(super) async fn erase_native_attempts(
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        if only_known && !known.contains(&id) {
-            continue;
-        }
         let owner = match tokio::fs::read_to_string(entry.path()).await {
             Ok(owner) => owner,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
