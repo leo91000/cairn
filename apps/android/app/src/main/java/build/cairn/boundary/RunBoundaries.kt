@@ -22,7 +22,5 @@ typealias ChatExecution = build.cairn.contracts.ChatExecution
 data class RunStorage(
     val mode: String = "",
     val localBytes: Long? = null,
-    val dirtyBytes: Long? = null,
-    val dirtySince: Long? = null,
     val waitingFor: String? = null,
 )

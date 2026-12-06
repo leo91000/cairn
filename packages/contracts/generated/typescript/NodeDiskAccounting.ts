@@ -7,5 +7,4 @@ export interface NodeDiskAccounting {
   hostFreeBytes: number
   hostReserveBytes: number
   poolReserveBytes: number
-  unconsolidatedBytes: number
 }

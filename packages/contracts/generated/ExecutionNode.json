@@ -255,11 +255,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "unconsolidatedBytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
         "unusedGrantedBytes": {
           "format": "uint64",
           "minimum": 0,
@@ -272,8 +267,7 @@
         "unusedGrantedBytes",
         "hostFreeBytes",
         "hostReserveBytes",
-        "poolReserveBytes",
-        "unconsolidatedBytes"
+        "poolReserveBytes"
       ],
       "type": "object"
     },

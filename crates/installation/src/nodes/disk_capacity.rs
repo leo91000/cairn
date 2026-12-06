@@ -1425,8 +1425,7 @@ pub(super) fn accounting(
         "unusedGrantedBytes": unused(attempts, node, &sample).0,
         "hostFreeBytes": sample.free_bytes.saturating_sub(model.preparations().pool.saturating_add(model.preparations().pending_pool)),
         "hostReserveBytes": 0,
-        "poolReserveBytes": 0,
-        "unconsolidatedBytes": 0
+        "poolReserveBytes": 0
     }))
 }
 

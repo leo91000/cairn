@@ -112,7 +112,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     hostFreeBytes: 90 * 1024 ** 3,
     hostReserveBytes: 20 * 1024 ** 3,
     poolReserveBytes: 5 * 1024 ** 3,
-    unconsolidatedBytes: 8 * 1024 ** 3,
   }
   node.exclusiveReservation = {
     id: 'reservation',
@@ -160,7 +159,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
   const details = panel.getByRole('region', { name: 'Disk capacity details' })
   await expect(figure(details, 'Stored locally')).toHaveText('80 GiB')
   await expect(details).not.toContainText('Reclaimable, at least')
-  await expect(figure(details, 'Awaiting consolidation')).toHaveText('8 GiB')
   await expect(details).toContainText('Disks remain on this node')
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(details).toBeVisible()
@@ -359,7 +357,7 @@ test('registers, configures and revokes a node through the owner interface', asy
   await expect(node.getByRole('button', { name: 'Configure' })).toHaveCount(0)
 })
 
-test('conversation placement distinguishes a preference from a strict pin and shows local disk consolidation', async ({ page, workspace }) => {
+test('conversation placement distinguishes a preference from a strict pin and shows local disk usage', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -453,13 +451,13 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   workspace.service.store.updateRun(detail.run.id, {
     status: 'running',
     executionBackend: 'native',
-    storage: { mode: 'native', localBytes: 191392768, dirtyBytes: 0 },
+    storage: { mode: 'native', localBytes: 191392768 },
   } as any)
   await heartbeat()
   await details.click()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   // A running native conversation synchronizes like a VM: its last sync stays visible.
-  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', localBytes: 191392768, dirtyBytes: 0 } } as any)
+  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', localBytes: 191392768 } } as any)
   await heartbeat()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   await expect(chip).toHaveCount(0)
@@ -499,32 +497,27 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     storage: {
       mode: 'on-demand',
       localBytes: 191392768,
-      dirtyBytes: 183890000,
-      dirtySince: Date.now() - 60000,
     },
   } as any)
   await heartbeat()
   await details.click()
-  await expect(nodeAction).toHaveAccessibleDescription(/awaiting consolidation/, { timeout: 15000 })
+  await expect(nodeAction).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 15000 })
   await nodeAction.click()
   await expect(panel).toContainText('182.5 MiB on this node')
-  await expect(panel).toContainText('175.4 MiB awaiting consolidation')
   workspace.service.store.updateRun(detail.run.id, {
     storage: {
       mode: 'on-demand',
       localBytes: 191392768,
-      dirtyBytes: 183890000,
-      dirtySince: Date.now() - 600000,
       waitingFor: 'disk-space',
     },
   } as any)
   await heartbeat()
-  // Pending journal consolidation is visible in the header.
+  // A full disk is visible in the header.
   await expect(chip).toHaveText('Disk full', { timeout: 15000 })
   await expect(chip).toHaveAccessibleName('Execution node: Disk full')
   // The chip appears already filled, so the header's mounted live region announces it.
   await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('Disk full')
-  await expect(panel).toContainText('The journal is durable on this node')
+  await expect(panel).toContainText('Paused until disk space is available.')
   await page.screenshot({ path: 'test-results/execution-desktop.png' })
   await page.keyboard.press('Escape')
   await expect(details).toBeFocused()
@@ -549,12 +542,11 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     storage: {
       mode: 'on-demand',
       localBytes: 191392768,
-      dirtyBytes: 183890000,
       waitingFor: null,
     },
   } as any)
   await heartbeat()
-  await expect(chip).toHaveAccessibleName('Execution node: 175.4 MiB awaiting consolidation', { timeout: 15000 })
+  await expect(chip).toHaveAccessibleName('Execution node: Local disk', { timeout: 15000 })
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
   await expect(chip).toHaveCount(0)

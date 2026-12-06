@@ -243,10 +243,7 @@ fun NodesScreen(
                                     "${formatBytes(disk.hostFreeBytes)} libres sur l’hôte · ${formatBytes(disk.hostReserveBytes)} réservés à l’hôte · ${formatBytes(disk.poolReserveBytes)} de réserve du pool"
                                 )
                                 Text(
-                                    "${formatBytes(disk.unconsolidatedBytes)} de journal durable en attente de consolidation locale."
-                                )
-                                Text(
-                                    "Ces mesures se recoupent. Les disques restent sur cette node ; consolidation, expiration et suppression libèrent de l’espace. Les conversations en attente passent avant un nouvel agrandissement.",
+                                    "Ces mesures se recoupent. Les disques restent sur cette node ; expiration et suppression libèrent de l’espace. Les conversations en attente passent avant un nouvel agrandissement.",
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }

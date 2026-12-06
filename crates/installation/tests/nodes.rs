@@ -2814,8 +2814,6 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
     let runner = Router::new().fallback(|| async {
         Json(json!({
             "mode": "on-demand",
-            "dirtyBytes": 114688,
-            "dirtySince": 1,
             "localBytes": 114688,
             "activeLocalBytes": 114688,
         }))
@@ -2825,7 +2823,7 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
     let run = id();
     let mut record = run_record(&run, RunStatus::Succeeded);
     record["nodeId"] = LOCAL_NODE_ID.into();
-    record["storage"] = json!({ "mode": "on-demand", "dirtyBytes": 0 });
+    record["storage"] = json!({ "mode": "on-demand", "localBytes": 0 });
     record["backup"] =
         json!({ "status": "ready", "requestedRevision": 1, "acknowledgedRevision": 1 });
     owner.add_run_fixture(&record).await;
@@ -2836,7 +2834,7 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
     common::eventually(
         Duration::from_secs(8),
         Duration::from_millis(50),
-        async || (owner.run(&run).await["storage"]["dirtyBytes"] == 114688).then_some(()),
+        async || (owner.run(&run).await["storage"]["localBytes"] == 114688).then_some(()),
     )
     .await;
     assert_eq!(owner.run(&run).await["status"], RunStatus::Succeeded);
@@ -2845,14 +2843,12 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
 }
 
 #[tokio::test]
-async fn completed_run_storage_refresh_clears_stale_dirty_counts() {
+async fn completed_run_storage_refresh_replaces_stale_local_usage() {
     use cairn_installation::nodes::storage;
 
     let runner = Router::new().fallback(|| async {
         Json(json!({
             "mode": "on-demand",
-            "dirtyBytes": 0,
-            "dirtySince": null,
             "localBytes": 4096,
             "activeLocalBytes": 4096,
         }))
@@ -2863,7 +2859,7 @@ async fn completed_run_storage_refresh_clears_stale_dirty_counts() {
     let volume = format!("{run}:{LOCAL_NODE_ID}");
     let mut record = run_record(&run, RunStatus::Succeeded);
     record["nodeId"] = LOCAL_NODE_ID.into();
-    record["storage"] = json!({ "mode": "on-demand", "dirtyBytes": 1_048_576, "dirtySince": 1 });
+    record["storage"] = json!({ "mode": "on-demand", "localBytes": 1_048_576 });
     owner.add_run_fixture(&record).await;
     owner
         .put(
@@ -2875,8 +2871,7 @@ async fn completed_run_storage_refresh_clears_stale_dirty_counts() {
     storage::refresh(&owner.service, &record).await.unwrap();
     let current = owner.run(&run).await;
     assert_eq!(current["status"], RunStatus::Succeeded);
-    assert_eq!(current["storage"]["dirtyBytes"], 0);
-    assert!(current["storage"]["dirtySince"].is_null());
+    assert_eq!(current["storage"]["localBytes"], 4096);
     let volume = owner.stored("node-volumes", &volume).await.unwrap();
     assert_eq!(volume["diskMiB"], 1);
 
@@ -2886,12 +2881,12 @@ async fn completed_run_storage_refresh_clears_stale_dirty_counts() {
         .store
         .update_run_boundary_fixture(
             &run,
-            json!({ "nodeId": id(), "storage": { "dirtyBytes": 42 } }),
+            json!({ "nodeId": id(), "storage": { "localBytes": 42 } }),
         )
         .await
         .unwrap();
     storage::refresh(&owner.service, &record).await.unwrap();
-    assert_eq!(owner.run(&run).await["storage"]["dirtyBytes"], 42);
+    assert_eq!(owner.run(&run).await["storage"]["localBytes"], 42);
     server.abort();
 }
 

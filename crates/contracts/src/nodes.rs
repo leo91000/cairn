@@ -425,8 +425,6 @@ pub struct NodeDiskAccounting {
     pub host_reserve_bytes: u64,
     #[ts(type = "number")]
     pub pool_reserve_bytes: u64,
-    #[ts(type = "number")]
-    pub unconsolidated_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

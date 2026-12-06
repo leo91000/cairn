@@ -442,15 +442,9 @@ const reserve = computed(() => {
               <dd class="text-right tabular-nums">
                 {{ formatBytes(node.diskAccounting.poolReserveBytes) }}
               </dd>
-              <dt class="text-muted">
-                Awaiting consolidation
-              </dt>
-              <dd class="text-right tabular-nums">
-                {{ formatBytes(node.diskAccounting.unconsolidatedBytes) }}
-              </dd>
             </dl>
             <p class="mt-3 text-xs text-muted">
-              These figures overlap. Disks remain on this node. Local journal consolidation, environment expiration and deletion release space; waiting conversations take priority over further growth.
+              These figures overlap. Disks remain on this node. Environment expiration and deletion release space; waiting conversations take priority over further growth.
             </p>
           </section>
           <section v-if="node.staleDisks?.count" class="flex items-center justify-between gap-3 border-b border-line px-6.5 py-4 text-sm phone:px-5">

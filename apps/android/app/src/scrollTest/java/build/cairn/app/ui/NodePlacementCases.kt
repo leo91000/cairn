@@ -1239,7 +1239,7 @@ abstract class NodePlacementCases {
                         status = "running",
                         nodeId = "aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503",
                         executionBackend = "native",
-                        storage = RunStorage(mode = "native", dirtyBytes = 0),
+                        storage = RunStorage(mode = "native"),
                         taskId = "",
                     )
                 )
@@ -1258,14 +1258,9 @@ abstract class NodePlacementCases {
             }
             // Native directories synchronize while running, like VM disks.
             compose.runOnIdle {
-                run.value = run.value.copy(storage = RunStorage(mode = "on-demand", dirtyBytes = 0))
+                run.value = run.value.copy(storage = RunStorage(mode = "on-demand"))
             }
             compose.onNodeWithText("Disque local").assertExists()
-            compose.runOnIdle {
-                run.value =
-                    run.value.copy(storage = RunStorage(mode = "on-demand", dirtyBytes = 4096))
-            }
-            compose.onNodeWithText("4 Kio à consolider").assertExists()
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Node : Bureau GPU").fetchSemanticsNodes().isNotEmpty()
             }
@@ -1421,8 +1416,6 @@ abstract class NodePlacementCases {
                                         RunStorage(
                                             mode = "on-demand",
                                             localBytes = 191392768,
-                                            dirtyBytes = 183890000,
-                                            dirtySince = System.currentTimeMillis() - 60000,
                                         ),
                                     taskId = "",
                                 ),
@@ -1438,9 +1431,7 @@ abstract class NodePlacementCases {
             }
             compose.onNodeWithText("Node : Mon serveur").performClick()
             compose.onNodeWithText("Fichiers chargés à la demande").assertExists()
-            compose
-                .onNodeWithText("182,5 Mio sur cette node · 175,4 Mio à consolider")
-                .assertExists()
+            compose.onNodeWithText("182,5 Mio sur cette node").assertExists()
             capture("execution-sheet")
             compose.onNodeWithText("Enregistrer").performScrollTo().assertIsNotEnabled()
             compose.onNodeWithText("Préférer").performClick()

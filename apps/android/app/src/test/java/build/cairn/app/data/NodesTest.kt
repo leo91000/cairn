@@ -371,10 +371,10 @@ class NodesTest {
         val decoded =
             wireJson.decodeFromString<ExecutionNode>(
                 nodeWireFixture(
-                    """{"id":"67096815-500d-5d8e-94fc-396f75f5aedf","name":"Desktop","status":"online","diskAccounting":{"capturedAt":10,"localBytes":4096,"unusedGrantedBytes":8192,"hostFreeBytes":16384,"hostReserveBytes":1024,"poolReserveBytes":512,"unconsolidatedBytes":1024}}"""
+                    """{"id":"67096815-500d-5d8e-94fc-396f75f5aedf","name":"Desktop","status":"online","diskAccounting":{"capturedAt":10,"localBytes":4096,"unusedGrantedBytes":8192,"hostFreeBytes":16384,"hostReserveBytes":1024,"poolReserveBytes":512}}"""
                 )
             )
-        assertEquals(1024L, decoded.diskAccounting?.unconsolidatedBytes)
+        assertEquals(512L, decoded.diskAccounting?.poolReserveBytes)
         assertNull(node.diskAccounting)
     }
 

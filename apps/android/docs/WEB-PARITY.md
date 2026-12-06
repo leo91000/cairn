@@ -724,10 +724,9 @@ difference between web and Android is introduced.
 
 ## Local disk status (ADR-0083)
 
-Web and Android show durable local journal bytes awaiting consolidation and
-integrity and disk-space warnings. Healthy local work continues while journal
-segments await consolidation. HTTP, public MCP and `cairn_installation` expose
-the same local run storage payload and disk reserve controls.
+Web and Android show local disk usage and integrity and disk-space warnings.
+HTTP, public MCP and `cairn_installation` expose the same local run storage
+payload and disk reserve controls.
 
 ## Skill suggestion frequency (2026-10-27)
 
@@ -865,10 +864,9 @@ French Material controls. Public MCP and `cairn_installation` expose the same
 generated `access.backend` and `nodePriorities` through agent create/replace.
 
 Native disk capacity: web and Android show the same `list_nodes` disk-accounting
-breakdown of local usage, unused disk allocations, host free space, reserves and
-unconsolidated journal bytes. Android uses French Material text; web uses an
-English capacity section.
-Both explain overlapping figures. Older runtimes may omit the breakdown.
+breakdown of local usage, unused disk allocations, host free space and reserves.
+Android uses French Material text; web uses an English capacity section.
+Both explain overlapping figures. VM nodes omit the breakdown.
 The public MCP and built-in installation tool return the same inventory fields.
 
 | Area | Native Android implementation | Validation |
@@ -1348,11 +1346,11 @@ The wait commands, cancellation and public MCP/agent tool contracts are unchange
 
 ### Local conversation disk reporting (ADR-0083)
 
-Web and Android show disk usage and durable journal bytes awaiting local
-consolidation. Neither app shows S3 publication age/errors, overdue remote sync,
-or space reclaimable by evicting an inactive environment. The node and run
-responses used by public MCP and `cairn_installation` expose the same local
-accounting (`unconsolidatedBytes`) and omit the obsolete backup view. Android
+Web and Android show local disk usage. Neither app shows S3 publication
+age/errors, overdue remote sync, or space reclaimable by evicting an inactive
+environment. The node and run responses used by public MCP and
+`cairn_installation` expose the same local accounting and omit the obsolete
+backup view. Android
 uses native French labels; web uses its execution panel and node capacity details.
 Both apps describe the native filesystem prerequisite. Public MCP and `cairn_installation` expose the same node capability payload.
 
