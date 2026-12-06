@@ -1,0 +1,197 @@
+-- Pull request reads for rules and agents: one by number, or the open ones of a
+-- repository by branch, with GitHub's own merge state and the current commits of both
+-- branches. Cairn checks the repository against the caller's grant before this runs.
+local github = require("./lib/github")
+
+local PAGE = 50
+local DEFAULT_LIMIT = 50
+local MAX_LIMIT = 100
+-- How long to wait when GitHub fails without saying: a read is safe to repeat.
+local UNAVAILABLE_RETRY = 30
+
+local FIELDS = [[
+fragment CairnPull on PullRequest {
+  number title url state isDraft mergeable updatedAt
+  author { login }
+  headRefName headRefOid baseRefName baseRefOid
+  baseRef { target { oid } }
+  headRepository { nameWithOwner }
+}
+]]
+
+local ONE = FIELDS .. [[
+query CairnPullRequest($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    pullRequest(number: $number) { ...CairnPull }
+  }
+}
+]]
+
+local OPEN = FIELDS .. [[
+query CairnOpenPullRequests($owner: String!, $name: String!, $base: String, $head: String, $first: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    pullRequests(states: [OPEN], baseRefName: $base, headRefName: $head, first: $first, after: $after,
+      orderBy: { field: UPDATED_AT, direction: DESC }) {
+      pageInfo { hasNextPage endCursor }
+      nodes { ...CairnPull }
+    }
+  }
+}
+]]
+
+local MERGEABLE = { MERGEABLE = "mergeable", CONFLICTING = "conflicting" }
+local STATES = { OPEN = "open", CLOSED = "closed", MERGED = "merged" }
+
+-- At most `limit` bytes, never splitting a UTF-8 character.
+local function text(value: any, limit: number): string?
+    if type(value) ~= "string" then
+        return nil
+    end
+    if #value <= limit then
+        return value
+    end
+    local cut = utf8.offset(value, 0, limit + 1) or (limit + 1)
+    return string.sub(value, 1, cut - 1)
+end
+
+local function sha(value: any): string?
+    return if type(value) == "string" and #value == 40 and string.match(value, "^%x+$") then string.lower(value) else nil
+end
+
+-- What a rule or an agent reads of a pull request.
+local function shape(node: any, repository: string): any
+    local state = STATES[node.state] or "closed"
+    local mergeable = MERGEABLE[node.mergeable] or "unknown"
+    local baseTip = if type(node.baseRef) == "table" and type(node.baseRef.target) == "table" then sha(node.baseRef.target.oid) else nil
+    return {
+        repository = repository,
+        number = node.number,
+        title = text(node.title, 500),
+        url = text(node.url, 2000),
+        state = state,
+        draft = node.isDraft == true,
+        authorLogin = if type(node.author) == "table" then text(node.author.login, 100) else nil,
+        base = text(node.baseRefName, 255),
+        head = text(node.headRefName, 255),
+        -- The base branch's current commit; the recorded one only once that branch is gone.
+        baseSha = baseTip or sha(node.baseRefOid),
+        headSha = sha(node.headRefOid),
+        headRepository = if type(node.headRepository) == "table" then github.repository(node.headRepository.nameWithOwner) else nil,
+        mergeable = mergeable,
+        conflicting = state == "open" and mergeable == "conflicting",
+        updatedAt = text(node.updatedAt, 40),
+    }
+end
+
+-- The seconds GitHub asks to wait, from its headers, or nil when it did not refuse.
+local function limited(response: any): number?
+    local headers = response.headers or {}
+    local retry = tonumber(headers["retry-after"])
+    local reset = tonumber(headers["x-ratelimit-reset"])
+    local exhausted = headers["x-ratelimit-remaining"] == "0"
+    if response.status == 429 or (response.status == 403 and (retry or exhausted)) then
+        return math.max(retry or (if reset then reset - os.time() else 60), 1)
+    end
+    return nil
+end
+
+-- One GraphQL read: its data, or a reply asking Cairn to read again later.
+local function read(query: string, variables: any, instance: string?): (any, any)
+    local response, code = github.request("POST", "/graphql", { query = query, variables = variables }, instance)
+    if not response then
+        if code and string.find(code, "invalid", 1, true) then
+            cairn.fail("GitHub returned more than Cairn reads at once.")
+        end
+        return nil, { retryAfter = UNAVAILABLE_RETRY, error = "GitHub is unavailable." }
+    end
+    local wait = limited(response)
+    if wait then
+        return nil, { retryAfter = wait, error = "GitHub's rate limit for this account is reached." }
+    end
+    if response.status >= 500 then
+        return nil, { retryAfter = UNAVAILABLE_RETRY, error = "GitHub is unavailable." }
+    end
+    local failure = github.problem(response, code)
+    if failure then
+        cairn.fail(failure)
+    end
+    local errors = response.json.errors
+    if type(errors) == "table" and #errors > 0 then
+        for _, problem in errors do
+            if type(problem) == "table" and problem.type == "RATE_LIMITED" then
+                return nil, { retryAfter = 60, error = "GitHub's rate limit for this account is reached." }
+            elseif type(problem) == "table" and problem.type == "NOT_FOUND" then
+                cairn.fail("GitHub could not find this repository or pull request, or this account can't read it.")
+            end
+        end
+        cairn.fail("GitHub returned an incomplete response.")
+    end
+    local repository = type(response.json.data) == "table" and response.json.data.repository
+    if type(repository) ~= "table" then
+        cairn.fail("GitHub could not find this repository, or this account can't read it.")
+    end
+    return repository, nil
+end
+
+local function target(input: any): (string, string, string)
+    local repository = github.repository(input.repository)
+    if not repository then
+        cairn.fail("Name the repository as owner/name.")
+    end
+    local owner, name = string.match(repository, "^([^/]+)/(.+)$")
+    return repository, owner, name
+end
+
+local function one(input: any, instance: string?): any
+    local repository, owner, name = target(input)
+    local found, retry = read(ONE, { owner = owner, name = name, number = input.number }, instance)
+    if retry then
+        return retry
+    end
+    if type(found.pullRequest) ~= "table" then
+        cairn.fail("GitHub could not find this pull request.")
+    end
+    return shape(found.pullRequest, github.repository(found.nameWithOwner) or repository)
+end
+
+local function open(input: any, instance: string?): any
+    local repository, owner, name = target(input)
+    local limit = math.clamp(math.floor(tonumber(input.limit) or DEFAULT_LIMIT), 1, MAX_LIMIT)
+    local list, after, more = {}, nil, true
+    while more and #list < limit do
+        local found, retry = read(OPEN, {
+            owner = owner, name = name, base = input.base, head = input.head,
+            first = math.min(PAGE, limit - #list), after = after,
+        }, instance)
+        if retry then
+            return retry
+        end
+        repository = github.repository(found.nameWithOwner) or repository
+        local page = if type(found.pullRequests) == "table" then found.pullRequests else {}
+        for _, node in page.nodes or {} do
+            if type(node) == "table" and #list < limit then
+                table.insert(list, shape(node, repository))
+            end
+        end
+        local info = if type(page.pageInfo) == "table" then page.pageInfo else {}
+        more = info.hasNextPage == true and type(info.endCursor) == "string"
+        after = info.endCursor
+    end
+    return { repository = repository, pullRequests = cairn.array(list), truncated = more }
+end
+
+return {
+    tool = function(event: any): any
+        local input = event.input or {}
+        local instance = github.first(event.instances)
+        if event.tool == "github_pull_request" then
+            return one(input, instance)
+        elseif event.tool == "github_open_pull_requests" then
+            return open(input, instance)
+        end
+        cairn.fail("GitHub has no tool named " .. tostring(event.tool) .. ".")
+        return nil
+    end,
+}

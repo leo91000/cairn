@@ -4,6 +4,7 @@ import type { PluginInstanceId } from './PluginInstanceId'
 import type { ProjectId } from './ProjectId'
 import type { RuleValue } from './RuleValue'
 import type { RuleValueScope } from './RuleValueScope'
+import type { StartAgentIfBound } from './StartAgentIfBound'
 
 /**
  * One effect. Each action does one thing; the tree chooses between alternatives.
@@ -24,6 +25,16 @@ export type RuleAction = {
    * and tested by `authorStartedConversation`.
    */
   author?: RuleValue | null
+  /**
+   * With a key already bound: `fail` (the default), or `steer`, which sends the
+   * prompt to that conversation in the same transaction instead.
+   */
+  ifBound?: StartAgentIfBound | null
+  /**
+   * With a key: the conversation of the key receives at most one start or
+   * message per deduplication key, whatever the rule or triggering that sends it.
+   */
+  deduplicationKey?: RuleValue | null
 } | { type: 'steerConversation', key: RuleValue, message: RuleValue } | { type: 'cancelConversation', key: RuleValue } | { type: 'answerQuestion', key: RuleValue, answer: RuleValue } | {
   type: 'storeValue'
   scope: RuleValueScope

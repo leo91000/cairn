@@ -267,6 +267,17 @@ pub enum RuleValueScope {
     Conversation,
 }
 
+/// What starting an agent does when its key is already bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub enum StartAgentIfBound {
+    /// Fail, so that the tree chooses to steer instead.
+    #[default]
+    Fail,
+    /// Send the prompt to the bound conversation, as `steerConversation` would.
+    Steer,
+}
+
 /// One effect. Each action does one thing; the tree chooses between alternatives.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
@@ -300,6 +311,17 @@ pub enum RuleAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional = nullable)]
         author: Option<RuleValue>,
+        /// With a key already bound: `fail` (the default), or `steer`, which sends the
+        /// prompt to that conversation in the same transaction instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Option<String>", pattern("^(fail|steer)$"))]
+        #[ts(optional = nullable)]
+        if_bound: Option<StartAgentIfBound>,
+        /// With a key: the conversation of the key receives at most one start or
+        /// message per deduplication key, whatever the rule or triggering that sends it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional = nullable)]
+        deduplication_key: Option<RuleValue>,
     },
     /// Send a message to the conversation bound to a key.
     SteerConversation { key: RuleValue, message: RuleValue },

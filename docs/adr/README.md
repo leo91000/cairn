@@ -97,6 +97,7 @@ for current behavior.
 | 0092 | [Instant native environment start](0092-instant-native-environment-start.md) |
 | 0093 | [Side questions use each engine's own side mechanism, qualified per release](0093-engine-side-questions.md) |
 | 0094 | [Les programmations sont des règles de hook déclenchées par l’Horloge](0094-programmations-as-clock-hook-rules.md) |
+| 0095 | [Démarrer ou orienter par clé, une fois par clé de déduplication](0095-start-or-steer-by-key-with-deduplication.md) |
 
 ## Renumbered collisions
 

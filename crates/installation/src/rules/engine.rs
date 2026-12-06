@@ -19,6 +19,7 @@ use crate::{
 };
 use cairn_contracts::{
     PluginContributionKind as Kind, RuleAction, RuleNode, RuleValue, RuleValueScope,
+    StartAgentIfBound,
 };
 
 mod admissions;

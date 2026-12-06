@@ -406,7 +406,11 @@ agent discards choices and names loaded under the previous resource source.
 Starting an agent can associate an optional external author using an event field
 or formula on both apps. The flow summary includes this author. Clearing an
 optional author or conversation key removes it; meaningful whitespace and numeric
-identifiers are kept. Agent/instance lists use the server filters, including rules
+identifiers are kept. With a conversation key, both editors also choose what
+happens when the key is already bound (fail, or send the message to that
+conversation) and an optional deduplication key; the flow summary names both, and
+clearing the key clears them ([ADR-0095](../../../docs/adr/0095-start-or-steer-by-key-with-deduplication.md)).
+Agent/instance lists use the server filters, including rules
 that direct conversations bound by their creator’s keys. Confirmed state changes
 invalidate earlier polling responses on both apps.
 Both editors draw the rule on a full canvas: a new rule starts from an empty

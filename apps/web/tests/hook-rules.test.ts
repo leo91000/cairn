@@ -6,6 +6,7 @@ import {
   authorVariable,
   comparisonExpects,
   comparisonListSchema,
+  describeAction,
   newStep,
   nodeAt,
   optionalRuleText,
@@ -272,4 +273,23 @@ it('preserves null equality operands when scalar fields or operators change', ()
 
 it('accepts a one-time Clock date at the end of year 9999', () => {
   expect(scheduledTimestamp('9999-12-31T09:00', 'UTC')).toBe(Date.parse('9999-12-31T09:00Z'))
+})
+
+describe('start-or-steer summaries', () => {
+  it('names steering and deduplication only with a key', () => {
+    const key = { type: 'template' as const, text: 'github:{{repository}}#{{number}}' }
+    const deduplicationKey = { type: 'template' as const, text: '{{steps.read.headSha}}:{{steps.read.baseSha}}' }
+    const start = { type: 'startAgent' as const, agentId: 'a', prompt: { type: 'literal' as const, value: 'Fix it' } }
+    const steering = describeAction({
+      ...start,
+      key,
+      ifBound: 'steer',
+      deduplicationKey,
+    }, null, () => 'Fixer')
+    expect(steering.title).toBe('Start Fixer or steer its conversation')
+    expect(steering.detail).toContain('once per')
+    const unkeyed = describeAction({ ...start, ifBound: 'steer', deduplicationKey }, null, () => 'Fixer')
+    expect(unkeyed.title).toBe('Start Fixer')
+    expect(unkeyed.detail).not.toContain('once per')
+  })
 })

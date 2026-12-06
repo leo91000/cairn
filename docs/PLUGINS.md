@@ -1017,6 +1017,8 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
   | `branch-created`, `tag-created` | `create` |
   | `branch-deleted`, `tag-deleted` | `delete` |
   | `pull-request-opened`, `pull-request-closed`, `pull-request-reopened` | `pull_request` |
+  | `pull-request-synchronized` | `pull_request`, action `synchronize` |
+  | `pull-request-base-changed` | `pull_request`, action `edited` with a new base branch |
   | `pull-request-reviewed`, `pull-request-review-comment` | `pull_request_review`, `pull_request_review_comment` |
   | `issue-opened`, `issue-closed`, `issue-reopened`, `issue-labeled` | `issues` |
   | `issue-commented` | `issue_comment` |
@@ -1029,6 +1031,66 @@ The bundled GitHub package (`plugins/github/`) is an ordinary package built on t
   GET `/repos`) and `person` (a login, searched and resolved through GitHub), so a
   hook can be restricted to repositories and `authorIn` can name people. Bodies are
   cut at 4000 bytes, on a character boundary.
+
+  Pull request payloads carry `headSha` and `baseSha` as GitHub sent them. GitHub
+  does not update a pull request's recorded base commit when only its target branch
+  moves; read the pull request for the current pair. Beacon keeps no description for
+  a branch update or retargeting, and forwards other edits only as CI hints.
+
+- **Pull request reads.** `github_pull_request` (`repository`, `number`) and
+  `github_open_pull_requests` (`repository`, optional `base`/`head` branch names and
+  `limit`, default 50, at most 100, read by pages of 50 and newest updated first, with
+  `truncated` when more exist) read through GitHub's GraphQL API with the instance's
+  token. Each pull request has `repository`, `number`, `title`, `url`, `state`
+  (`open`, `closed` or `merged`), `draft`, `authorLogin`, `base`, `head`, `baseSha`
+  (the base branch's current commit), `headSha`, `headRepository`, `mergeable`
+  (`mergeable`, `conflicting`, or `unknown` while GitHub compares) and `conflicting`,
+  true only for an open pull request GitHub reports in conflict. Their `repository`
+  input is a `repository` resource: a grant restricted to repositories refuses other
+  ones before GitHub is asked. A rate limit or an unavailable GitHub answers
+  `retryAfter`, which rules retry; a missing or unreadable repository or pull request
+  fails.
+
+### Resolving pull request conflicts
+
+GitHub reports no event when a pull request becomes conflicting. Rules detect it
+from the native events instead, without AI and without polling. The execution agent
+needs the hooks below and both reads, restricted to the repositories concerned; the
+repositories are watched and their webhooks send `pull_request` and `push`.
+
+- One rule per pull request hook (`pull-request-opened`, `pull-request-reopened`,
+  `pull-request-synchronized`, `pull-request-base-changed`) reads the pull request,
+  reads it once more after a short wait while it is `unknown`, and acts on a confirmed
+  conflict only.
+- A `pushed` rule lists the open pull requests whose `base` is the pushed `branch`, so
+  a push on the target branch finds them even if their own branch did not move. A
+  loop cannot wait: the rule lists again once after a wait when one of them is
+  `unknown`, then loops.
+- Both start or steer the same conversation, keyed by pull request, once per pair of
+  commits ([ADR-0095](adr/0095-start-or-steer-by-key-with-deduplication.md)). An
+  `authorIn` condition keeps the pull requests of chosen people.
+
+```json
+{
+  "type": "startAgent",
+  "agentId": "<agent>",
+  "prompt": { "type": "template", "text": "Resolve the merge conflict of {{pr.url}}: head {{pr.headSha}}, base {{pr.baseSha}}." },
+  "key": { "type": "template", "text": "github:{{pr.repository}}#{{pr.number}}" },
+  "author": { "type": "formula", "expression": "pr.authorLogin" },
+  "ifBound": "steer",
+  "deduplicationKey": { "type": "template", "text": "{{pr.headSha}}:{{pr.baseSha}}" }
+}
+```
+
+Here `pr` is the pull request read (`steps.read`), or the loop's item over
+`steps.list.pullRequests`. The complete rules, replayed with representative GitHub
+deliveries (`crates/beacon/tests/fixtures/github/pull-request-conflicts.json`), are
+in `crates/installation/tests/github_pr_conflicts.rs`. A merged, closed, mergeable or
+still unknown pull request starts nothing. A paused conversation, or one whose last
+turn failed, refuses the message and fails that triggering until a person resumes it.
+Cairn adds no periodic scan. Clock rules cannot bind keys, and no other entry point
+runs a plugin rule on demand: pull requests already in conflict are found by the
+next push to their target branch or event of their own.
 
 Plugin HTTP follows no redirects: a repository renamed or transferred on GitHub answers
 with a redirect, which the package reports as unavailable. Register the project again

@@ -1,6 +1,6 @@
 id = "github"
 name = "GitHub"
-version = "1.1.0"
+version = "1.2.0"
 description = "Agents clone, push and open pull requests as your account; import repositories and skills, wait for CI, and let rules react to repository activity."
 apiVersion = 2
 capabilities = [
@@ -158,6 +158,63 @@ maximum = 2147483647
 [conditions.inputSchema.properties.headSha]
 type = "string"
 pattern = "^[a-fA-F0-9]{40}$"
+
+[[tools]]
+name = "github_pull_request"
+description = "Reads one pull request by number: open, closed or merged; mergeable is mergeable, conflicting or unknown while GitHub computes it; conflicting is true only for an open pull request GitHub reports in conflict. headSha and baseSha are the current commits of its two branches. Answers retryAfter when GitHub asks to wait."
+resourceFields = [ { path = "/repository", resourceType = "repository" }, ]
+
+[tools.inputSchema]
+type = "object"
+required = [
+  "repository",
+  "number",
+]
+additionalProperties = false
+
+[tools.inputSchema.properties.repository]
+type = "string"
+minLength = 3
+maxLength = 201
+description = "owner/name."
+
+[tools.inputSchema.properties.number]
+type = "integer"
+minimum = 1
+maximum = 2147483647
+
+[[tools]]
+name = "github_open_pull_requests"
+description = "Lists open pull requests of a repository, most recently updated first, optionally only those merging into base or from head (branch names). Each has the fields of github_pull_request. Reads up to limit (default 50, at most 100); truncated says more exist. A pull request GitHub has not yet compared reads as unknown: read again a little later."
+resourceFields = [ { path = "/repository", resourceType = "repository" }, ]
+
+[tools.inputSchema]
+type = "object"
+required = [ "repository" ]
+additionalProperties = false
+
+[tools.inputSchema.properties.repository]
+type = "string"
+minLength = 3
+maxLength = 201
+description = "owner/name."
+
+[tools.inputSchema.properties.base]
+type = "string"
+minLength = 1
+maxLength = 255
+description = "Only pull requests merging into this branch."
+
+[tools.inputSchema.properties.head]
+type = "string"
+minLength = 1
+maxLength = 255
+description = "Only pull requests merging from this branch."
+
+[tools.inputSchema.properties.limit]
+type = "integer"
+minimum = 1
+maximum = 100
 
 [[resources]]
 name = "repository"
@@ -329,6 +386,8 @@ url = { type = "string", description = "A link to it." }
 authorLogin = { type = "string", description = "Who opened it, when GitHub includes it." }
 base = { type = "string", description = "The branch it merges into." }
 head = { type = "string", description = "The branch it merges from." }
+baseSha = { type = "string", description = "The commit of the branch it merges into, as GitHub sent it. Read the pull request for the current one." }
+headSha = { type = "string", description = "The commit of the branch it merges from." }
 draft = { type = "boolean", description = "Whether it is a draft." }
 body = { type = "string", description = "Its description, at most 4000 bytes." }
 
@@ -360,6 +419,8 @@ url = { type = "string", description = "A link to it." }
 authorLogin = { type = "string", description = "Who opened it, when GitHub includes it." }
 base = { type = "string", description = "The branch it merges into." }
 head = { type = "string", description = "The branch it merges from." }
+baseSha = { type = "string", description = "The commit of the branch it merges into, as GitHub sent it. Read the pull request for the current one." }
+headSha = { type = "string", description = "The commit of the branch it merges from." }
 draft = { type = "boolean", description = "Whether it is a draft." }
 body = { type = "string", description = "Its description, at most 4000 bytes." }
 merged = { type = "boolean", description = "Whether it was merged. Absent when GitHub could not say." }
@@ -392,8 +453,77 @@ url = { type = "string", description = "A link to it." }
 authorLogin = { type = "string", description = "Who opened it, when GitHub includes it." }
 base = { type = "string", description = "The branch it merges into." }
 head = { type = "string", description = "The branch it merges from." }
+baseSha = { type = "string", description = "The commit of the branch it merges into, as GitHub sent it. Read the pull request for the current one." }
+headSha = { type = "string", description = "The commit of the branch it merges from." }
 draft = { type = "boolean", description = "Whether it is a draft." }
 body = { type = "string", description = "Its description, at most 4000 bytes." }
+
+[[hooks]]
+name = "pull-request-synchronized"
+title = "A pull request's branch is updated"
+description = "Commits are pushed to, or force-pushed over, the branch a pull request of a watched repository merges from."
+resourceFields = [
+  { path = "/repository", resourceType = "repository" },
+  { path = "/actorLogin", resourceType = "person" },
+  { path = "/authorLogin", resourceType = "person" },
+]
+
+[hooks.payloadSchema]
+type = "object"
+required = [
+  "repository",
+  "actorLogin",
+  "number",
+]
+
+[hooks.payloadSchema.properties]
+repository = { type = "string", description = "owner/name." }
+actorLogin = { type = "string", description = "Who did it." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
+number = { type = "integer", description = "The pull request's number." }
+title = { type = "string", description = "Its title, when GitHub includes it." }
+url = { type = "string", description = "A link to it." }
+authorLogin = { type = "string", description = "Who opened it, when GitHub includes it." }
+base = { type = "string", description = "The branch it merges into." }
+head = { type = "string", description = "The branch it merges from." }
+baseSha = { type = "string", description = "The commit of the branch it merges into, as GitHub sent it. Read the pull request for the current one." }
+headSha = { type = "string", description = "The new commit of the branch it merges from." }
+before = { type = "string", description = "The previous commit of that branch." }
+draft = { type = "boolean", description = "Whether it is a draft." }
+
+[[hooks]]
+name = "pull-request-base-changed"
+title = "A pull request's target branch changes"
+description = "A pull request of a watched repository is edited to merge into another branch."
+resourceFields = [
+  { path = "/repository", resourceType = "repository" },
+  { path = "/actorLogin", resourceType = "person" },
+  { path = "/authorLogin", resourceType = "person" },
+]
+
+[hooks.payloadSchema]
+type = "object"
+required = [
+  "repository",
+  "actorLogin",
+  "number",
+]
+
+[hooks.payloadSchema.properties]
+repository = { type = "string", description = "owner/name." }
+actorLogin = { type = "string", description = "Who did it." }
+createdAt = { type = "string", description = "Event time from GitHub or the time Cairn received it (ISO 8601)." }
+number = { type = "integer", description = "The pull request's number." }
+title = { type = "string", description = "Its title, when GitHub includes it." }
+url = { type = "string", description = "A link to it." }
+authorLogin = { type = "string", description = "Who opened it, when GitHub includes it." }
+base = { type = "string", description = "The branch it now merges into." }
+head = { type = "string", description = "The branch it merges from." }
+baseSha = { type = "string", description = "The commit of the branch it now merges into." }
+headSha = { type = "string", description = "The commit of the branch it merges from." }
+previousBase = { type = "string", description = "The branch it merged into before." }
+previousBaseSha = { type = "string", description = "The commit of that branch, as GitHub sent it." }
+draft = { type = "boolean", description = "Whether it is a draft." }
 
 [[hooks]]
 name = "pull-request-reviewed"

@@ -71,7 +71,10 @@ most 20 authors per triggering.
 tool; its literal inputs are checked against the tool's input schema. `startAgent`
 starts an agent the creator may use with a prompt, in a project or not, optionally
 bound to a key and recording the external `author` it starts for; it fails when the
-key is already bound, and the tree chooses to steer instead. `steerConversation`,
+key is already bound, and the tree chooses to steer instead. With a key, `ifBound:
+"steer"` sends the prompt to the bound conversation instead, and `deduplicationKey`
+delivers each of its values to that conversation at most once
+([one conversation per key](#start-or-steer-once)). `steerConversation`,
 `cancelConversation` and `answerQuestion` reach a conversation only by its key (see
 [conversation keys](#conversation-keys)). `storeValue` remembers a value with the
 rule, or with the conversation of a key. `wait` waits from one second to seven days,
@@ -159,8 +162,10 @@ Actions:
   they are never ambiguous and never replayed. A refusal (a bound key, a lost access,
   a person's pause, the chain depth, native authority) is recorded as the failed
   action and ends the triggering; nothing it would have changed is kept. Their result
-  is `{conversationId, messageId, key}` for a start, `{conversationId, messageId}` for
-  a steer, `{conversationId, questionId, messageId}` for an answer,
+  is `{conversationId, messageId, key, started: true}` for a start, `{conversationId, messageId}` for
+  a steer, `{conversationId, messageId, key, started: false}` for a start that steered,
+`{conversationId, key, started: false, duplicate: true}` for a repeated deduplication
+key, `{conversationId, questionId, messageId}` for an answer,
   `{conversationId, runId?, cancelled}` for a cancellation and the value for
   `storeValue`.
 
@@ -248,6 +253,22 @@ open to later messages.
 `answerQuestion` answers the oldest pending question of the conversation's current
 run: a text answers every question of it, an object answers each question by its id
 with a text or `{selected, comment}`.
+
+### Start or steer once
+
+Two events for the same key can overlap: two rules, two hooks, or a batch of
+deliveries. A `conversationExists` condition is evaluated before the action's
+transaction, so both triggerings may decide to start. `startAgent` with
+`ifBound: "steer"` makes that choice inside its transaction: it starts the
+conversation of a free key, or queues its prompt in the bound one with every check of
+`steerConversation` (access to that conversation's agent, pause, failed turn, chain
+depth, native authority, conversation cap). Its `deduplicationKey`, for example
+`{{pr.headSha}}:{{pr.baseSha}}`, is text of 1 to 200 characters: the conversation of
+the key receives each value at most once, whichever rule or triggering sends it. A
+repeat succeeds without effect and does not count against the conversation cap. Cairn
+keeps the 100 newest values of each conversation and forgets them with the
+conversation or its keys. Both settings need a key; Clock rules have none
+([ADR-0095](adr/0095-start-or-steer-by-key-with-deduplication.md)).
 
 Values remembered on a conversation (`storeValue` with the conversation scope) are
 shared by every rule that reaches it, at most 64 KiB each and 256 KiB per conversation,
@@ -350,7 +371,7 @@ When no condition of the tree tests the author, and the rule starts an agent wit
 plugin rights, MCP connections, several projects, file writes or commands,
 delegation, native execution or installation access, the rule carries an
 `openToAnyone` warning naming the agent and its rights. A rule that steers or answers
-by key warns the same way about the agents of the conversations bound to its creator's
+by key, including `startAgent` with `ifBound: "steer"`, warns the same way about the agents of the conversations bound to its creator's
 keys. Saving is still allowed. Listing the rules of an agent (`agentId`) also lists
 the rules that steer or answer by key while their creator has a conversation of that
 agent bound to a key.

@@ -327,11 +327,20 @@ pub(super) fn conversation_input(
             prompt,
             key: bound,
             author,
+            if_bound,
+            deduplication_key,
             ..
         } => {
             let mut input = json!({ "prompt": text(prompt, "prompt")? });
             if let Some(bound) = bound {
                 input["key"] = key(bound)?.into();
+                if *if_bound == Some(StartAgentIfBound::Steer) {
+                    input["ifBound"] = "steer".into();
+                }
+                if let Some(deduplication) = deduplication_key {
+                    let value = evaluator.value(deduplication, items)?;
+                    input["deduplicationKey"] = conversations::deduplication_key(&value)?.into();
+                }
             }
             if let Some(author) = author {
                 let value = super::super::interpreter::lenient(author, evaluator, items)?;
@@ -1013,6 +1022,10 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                 let error = "The rule reached its hourly limit of triggerings.";
                 return Ok((refuse(db, &triggering, error)?, None));
             }
+            // A start its conversation already received sends nothing, so it does not
+            // use the conversation cap.
+            let duplicate = conversations::duplicate(db, &row, &effect, &input)?;
+            let meters = meters && duplicate.is_none();
             if meters && !conversations::count_conversation(db, &row, &version)? {
                 let error = "The rule reached its hourly limit of conversations.";
                 return Ok((refuse(db, &triggering, error)?, None));
@@ -1026,7 +1039,11 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                 executing: &executing,
             };
             db.0.execute_batch("SAVEPOINT rule_action")?;
-            match conversations::effect(db, &context, &effect, &input) {
+            let outcome = match duplicate {
+                Some(result) => Ok(result),
+                None => conversations::effect(db, &context, &effect, &input),
+            };
+            match outcome {
                 Ok(result) => {
                     db.0.execute_batch("RELEASE rule_action")?;
                     if meters {

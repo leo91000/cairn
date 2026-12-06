@@ -317,8 +317,10 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     })
     .await
     .expect("a backed-up repository must not hold up another repository on the same connection");
-    let hint = json!({"repository":{"full_name":"Octo/App"},"action":"synchronize","number":42})
-        .to_string();
+    // A branch update or retargeting is a rule event; other edits only hint CI.
+    let hint =
+        json!({"repository":{"full_name":"Octo/App"},"action":"ready_for_review","number":42})
+            .to_string();
     let hint_signature = format!(
         "sha256={}",
         hex::encode(hmac::sign(
