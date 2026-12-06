@@ -578,10 +578,9 @@ fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint
 /// A stopped run still offers a retry or session resume from its own work.
 pub(crate) fn has_saved_work_resume(db: &Db<'_>, run: &Value, state: &RunState) -> Result<bool> {
     let checkpoint = RunCheckpoint::load_in(db, &state.id)?;
-    if checkpoint
-        .as_ref()
-        .is_some_and(|saved| saved.antigravity_replay_refused_for(run))
-    {
+    if checkpoint.as_ref().is_some_and(|saved| {
+        saved.antigravity_replay_refused_for(run) || saved.native_resume_uncertain()
+    }) {
         return Ok(false);
     }
     let paths = resume_paths(run, state, checkpoint.as_ref());
@@ -635,6 +634,14 @@ pub(crate) fn requeue(
         ));
     }
     let checkpoint = RunCheckpoint::load_in(db, id)?;
+    if checkpoint
+        .as_ref()
+        .is_some_and(RunCheckpoint::native_resume_uncertain)
+    {
+        return Err(Error::conflict(
+            super::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+        ));
+    }
     if checkpoint
         .as_ref()
         .is_some_and(|saved| saved.antigravity_replay_refused_for(&run))
@@ -735,6 +742,8 @@ pub(crate) fn requeue(
         checkpoint.recovery_deadline_ms = None;
         checkpoint.output_interrupted = None;
         checkpoint.provider_failed = None;
+        checkpoint.native_resume = None;
+        checkpoint.native_recovery_turn = None;
         checkpoint.antigravity_manual_resume = if resumable
             && state.session_id.is_some()
             && crate::provider::Provider::of_run(&run).ok()

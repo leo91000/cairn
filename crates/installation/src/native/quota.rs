@@ -17,6 +17,10 @@ use std::{
 
 pub(super) mod migration;
 
+// A retained turn needs space for launch files and the provider's first local writes.
+pub(super) const RESUME_HEADROOM_BYTES: u64 = super::disk::MIB;
+pub(super) const RESUME_HEADROOM_INODES: u64 = 4;
+
 #[repr(C)]
 #[derive(Default)]
 struct Attributes {
@@ -44,12 +48,13 @@ struct Quota {
 }
 
 impl Quota {
-    fn exhausted(&self, allocation_unit: u64, now: u64) -> bool {
+    fn exhausted(&self, allocation_unit: u64, minimum_free_inodes: u64, now: u64) -> bool {
         let blocks_reached = |limit: u64| {
             let remaining = limit.saturating_mul(1024).saturating_sub(self.space);
             limit > 0 && (remaining == 0 || remaining < allocation_unit)
         };
-        let inodes_reached = |limit: u64| limit > 0 && self.inodes >= limit;
+        let inodes_reached =
+            |limit: u64| limit > 0 && limit.saturating_sub(self.inodes) < minimum_free_inodes;
         let expired = |deadline| deadline > 0 && deadline <= now;
         blocks_reached(self.block_hard)
             || inodes_reached(self.inode_hard)
@@ -726,12 +731,18 @@ pub(super) fn usage_with_inodes(root_path: &Path) -> Result<(u64, u64)> {
 pub(super) fn recovery_pressure(
     state: &Path,
     run: &str,
+    minimum_free_bytes: u64,
+    minimum_free_inodes: u64,
 ) -> Result<(super::disk_recovery::Pressure, Option<u64>)> {
     use super::disk_recovery::Pressure;
 
     // Stat the pool root, outside the project's quota-restricted view.
     let pool = super::workspace::filesystem(&super::workspace::data_root(state))?;
-    if pool.f_bavail == 0 || (pool.f_files > 0 && pool.f_favail == 0) {
+    let pool_free = pool.f_bavail.saturating_mul(pool.f_frsize);
+    if pool_free == 0
+        || pool_free < minimum_free_bytes
+        || (pool.f_files > 0 && pool.f_favail < minimum_free_inodes)
+    {
         return Ok((Pressure::PoolFull, None));
     }
 
@@ -753,8 +764,11 @@ pub(super) fn recovery_pressure(
         .unwrap_or(pool.f_frsize);
     Ok((
         Pressure::Available {
-            quota_reached: quota
-                .exhausted(allocation_unit, crate::config::now().max(0) as u64 / 1000),
+            quota_reached: quota.exhausted(
+                allocation_unit.max(minimum_free_bytes),
+                minimum_free_inodes,
+                crate::config::now().max(0) as u64 / 1000,
+            ),
         },
         (limit > 0).then_some(limit),
     ))
@@ -1126,17 +1140,20 @@ mod tests {
             inode_soft: 100,
             ..Default::default()
         };
-        assert!(!quota.exhausted(4096, 9));
-        assert!(quota.exhausted(4096, 10));
+        assert!(!quota.exhausted(4096, 1, 9));
+        assert!(quota.exhausted(4096, 1, 10));
         quota.space -= 32 << 10;
-        assert!(!quota.exhausted(4096, 10));
-        assert!(!quota.exhausted(32 << 10, 10));
-        assert!(quota.exhausted(64 << 10, 10));
+        assert!(!quota.exhausted(4096, 1, 10));
+        assert!(!quota.exhausted(32 << 10, 1, 10));
+        assert!(quota.exhausted(64 << 10, 1, 10));
         quota.space = 1 << 20;
         quota.inodes = 100;
-        assert!(!quota.exhausted(4096, 10));
+        assert!(!quota.exhausted(4096, 1, 10));
         quota.inode_time = 9;
-        assert!(quota.exhausted(4096, 10));
+        assert!(quota.exhausted(4096, 1, 10));
+        quota.inodes = 99;
+        assert!(!quota.exhausted(4096, 1, 10));
+        assert!(quota.exhausted(4096, RESUME_HEADROOM_INODES, 10));
     }
 
     use std::{fs::OpenOptions, io::Write};
@@ -1320,6 +1337,7 @@ mod tests {
             Allowance, JobStatus, Observation, Pressure, Recovery, failed_receipt,
         };
         use crate::background_jobs::DiskRecovery;
+        use std::io::{Seek, SeekFrom};
         use std::time::Instant;
 
         assert_eq!(
@@ -1467,7 +1485,7 @@ mod tests {
                 "{failure}"
             );
             let observe = || {
-                let (pressure, quota_bytes) = recovery_pressure(&state, run).unwrap();
+                let (pressure, quota_bytes) = recovery_pressure(&state, run, 0, 1).unwrap();
                 Observation {
                     pressure,
                     quota_bytes,
@@ -1484,6 +1502,35 @@ mod tests {
                     Some(4_194_304)
                 )
             ));
+            if cycle == 0 {
+                let full_len = file.metadata().unwrap().len();
+                file.set_len(full_len - (RESUME_HEADROOM_BYTES / 2))
+                    .unwrap();
+                assert!(matches!(
+                    observe().pressure,
+                    Pressure::Available {
+                        quota_reached: false
+                    }
+                ));
+                assert!(matches!(
+                    recovery_pressure(&state, run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
+                        .unwrap()
+                        .0,
+                    Pressure::Available {
+                        quota_reached: true
+                    }
+                ));
+                // Restore the allocation before checking disk-failure recovery.
+                file.seek(SeekFrom::End(0)).unwrap();
+                file.write_all(&vec![42; (RESUME_HEADROOM_BYTES / 2) as usize])
+                    .unwrap();
+                assert!(matches!(
+                    observe().pressure,
+                    Pressure::Available {
+                        quota_reached: true
+                    }
+                ));
+            }
             let mut denied = Recovery::default();
             denied.record(Some(("denied", &failed_receipt())));
             let at_limit = Allowance {
@@ -1526,6 +1573,14 @@ mod tests {
                     },
                     Some(8_388_608)
                 )
+            ));
+            assert!(matches!(
+                recovery_pressure(&state, run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
+                    .unwrap()
+                    .0,
+                Pressure::Available {
+                    quota_reached: false
+                }
             ));
             assert!(!recovery.observe(grown, granted).0);
             assert!(matches!(

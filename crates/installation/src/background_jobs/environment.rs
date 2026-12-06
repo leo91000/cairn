@@ -270,9 +270,17 @@ pub async fn serve(
                             }
                         }
                         Ok(Request::ResumeTurn { request_id, turn_id, plan }) => {
+                            let start_before_boot_ms = native_resume_cutoff(&plan);
+                            let expired = || start_before_boot_ms.is_some_and(|until| crate::nodes::boot_ms() >= until);
+                            let deadline_refusal = |request_id| Event::Refused {
+                                request_id,
+                                message: "The native continuation deadline elapsed before provider startup.".into(),
+                            };
                             if let Some(previous) = turns.get(&turn_id) {
                                 if previous == &plan { Event::Accepted { request_id } }
                                 else { Event::Refused { request_id, message: "This turn already has a different plan.".into() } }
+                            } else if expired() {
+                                deadline_refusal(request_id)
                             } else if turn.is_some() || immutable_policy(&plan) != policy || turns.len() >= 4096
                                 || (plan["chat"]["sandbox"] != initial["chat"]["sandbox"]
                                     && plan["chat"]["sandbox"] != "read-only"
@@ -284,15 +292,24 @@ pub async fn serve(
                                     Ok(command) => {
                                         if poisoned.is_cancelled() { return Err(Error::unavailable("Workload ownership is unknown; environment fencing is required.")); }
                                         let credentials = TurnCredentials::capture(&plan, &command)?;
+                                        if expired() {
+                                            wire::write(&mut write, &deadline_refusal(request_id)).await?;
+                                            continue;
+                                        }
                                         // Publish the boundary before spawning: the controller must
                                         // record the log cursor before any provider output arrives.
                                         wire::write(&mut write, &Event::TurnStarted { turn_id: turn_id.clone() }).await?;
+                                        if expired() {
+                                            wire::write(&mut write, &Event::TurnFinished { turn_id, code: 124 }).await?;
+                                            wire::write(&mut write, &deadline_refusal(request_id)).await?;
+                                            continue;
+                                        }
                                         turn_stop = TurnStop {
                                             cancel: lifetime.child_token(),
                                             graceful: CancellationToken::new(),
                                             unstarted_output: unstarted_turn_output(&plan),
                                         };
-                                        let helper = spawn_turn((command, credentials), &executable, deadline, turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
+                                        let helper = spawn_turn((command, credentials), &executable, (deadline, start_before_boot_ms), turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
                                         turn = Some((turn_id.clone(), helper));
                                         job_admission = plan["chat"]["planning"] != true && plan["chat"]["sandbox"] != "read-only";
                                         turns.insert(turn_id, plan);
@@ -360,16 +377,24 @@ fn immutable_policy(plan: &Value) -> Value {
     })
 }
 
+fn native_resume_cutoff(plan: &Value) -> Option<u64> {
+    if plan["backend"] != "native" {
+        return None;
+    }
+    plan["resumeBeforeBootMs"].as_u64()
+}
+
 fn spawn_turn(
     prepared: (Launch, TurnCredentials),
     executable: &std::path::Path,
-    deadline_boot_ms: u64,
+    deadlines: (u64, Option<u64>),
     turn_id: String,
     events: mpsc::Sender<Event>,
     stop: TurnStop,
     poisoned: CancellationToken,
 ) -> Result<tokio::task::JoinHandle<Result<()>>> {
     let (launch, credentials) = prepared;
+    let (deadline_boot_ms, start_before_boot_ms) = deadlines;
     let args = [vec![launch.program], launch.args].concat();
     let (parent, child_control) = std::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;
@@ -394,6 +419,7 @@ fn spawn_turn(
         command: String::new(),
         environment: launch.environment,
         program: Some(args),
+        start_before_boot_ms,
         deadline_boot_ms,
     };
     helper
@@ -615,7 +641,7 @@ mod credential_tests {
         let turn = spawn_turn(
             (launch, TurnCredentials(None)),
             &std::env::current_exe().unwrap(),
-            super::super::process::boot_ms().unwrap() + 5000,
+            (super::super::process::boot_ms().unwrap() + 5000, None),
             "provider-turn".into(),
             events,
             stop,

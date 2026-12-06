@@ -1038,6 +1038,123 @@ async fn foreground_recovery_activity_survives_the_provider_and_reports_the_resu
 }
 
 #[tokio::test]
+async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
+    use crate::background_jobs::{
+        channel::Channel,
+        controller::Control,
+        protocol::{RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE, Request as Operation},
+    };
+    use tokio::io::AsyncReadExt;
+
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let run = crate::config::id();
+    let turn = crate::config::id();
+    let (host, mut guest) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(host);
+    let control = Control::for_plan(json!({ "id": attempt, "runId": run }));
+    control.attach(channel, "generation".into()).await.unwrap();
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control);
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&attempt, &run, 32 << 30);
+    controller
+        .leases
+        .lock()
+        .await
+        .insert(attempt.clone(), crate::nodes::boot_ms() + 10_000);
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/runs/{attempt}/environment"))
+        .header("authorization", "Bearer synthetic-private-controller-token")
+        .body(Body::from(
+            serde_json::to_vec(&Operation::ResumeTurn {
+                request_id: format!("{RESUME_WITH_STORAGE_GATE}{turn}"),
+                turn_id: turn,
+                    plan: json!({ "id": attempt, "runId": run, "resumeBeforeBootMs": crate::nodes::boot_ms() + 10_000 }),
+            })
+            .unwrap(),
+        ))
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), route(controller.clone(), request))
+        .await
+        .expect("quota readback refusal must not wait for the guest")
+        .unwrap_err();
+    assert_eq!(error.code.as_deref(), Some(RESUME_PAUSED_BY_STORAGE));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), guest.read_u8())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn recovered_admission_refusal_survives_removal_of_the_live_controller() {
+    use crate::background_jobs::controller::{
+        NATIVE_RECOVERY_REFUSAL_FILE, record_native_recovery_refusal,
+    };
+    use crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED;
+
+    let (_root, controller) = fixture().await;
+    let (attempt, turn, other_turn) = (
+        crate::config::id(),
+        crate::config::id(),
+        crate::config::id(),
+    );
+    let message = "The retained native workspace still has insufficient project quota.";
+    record_native_recovery_refusal(
+        &controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE),
+        &attempt,
+        &turn,
+        message,
+    )
+    .await;
+    let request = |turn: &str, operation: &str| {
+        Request::builder()
+            .method("GET")
+            .uri(format!("/runs/{attempt}/turn/{turn}/{operation}"))
+            .header("authorization", "Bearer synthetic-private-controller-token")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let response = route(
+        controller.clone(),
+        request(&turn, "native-recovery-refusal"),
+    )
+    .await
+    .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let receipt: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        receipt,
+        json!({ "attemptId": attempt, "turnId": turn, "message": message })
+    );
+    let error = route(
+        controller.clone(),
+        request(&other_turn, "native-recovery-refusal"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, 404);
+    let error = route(controller, request(&turn, "start"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code.as_deref(),
+        Some(NATIVE_RECOVERY_ADMISSION_REFUSED)
+    );
+}
+
+#[tokio::test]
 async fn process_only_native_output_defers_disk_diagnosis_until_exit() {
     let (_root, controller) = fixture().await;
     let id = crate::config::id();

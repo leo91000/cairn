@@ -944,6 +944,96 @@ async fn an_unknown_paid_retry_cannot_switch_engines_while_waiting_for_an_accoun
 }
 
 #[tokio::test]
+async fn steering_waits_until_a_retained_native_provider_is_admitted() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(
+                &json!({
+                    "id": "run", "taskId": "chat", "status": "running",
+                    "chatExecution": { "messageId": "wake", "text": "Wake", "attachments": [] },
+                }),
+                None,
+            )?;
+            let mut checkpoint = json!({
+                "turnPending": true,
+                "prepared": { "backend": "native" },
+                "heldEnvironment": { "attempt": "runner", "generation": "generation", "expiresAt": now() + 60_000 },
+            });
+            db.save_checkpoint_boundary("run", &checkpoint)?;
+            assert!(steering_run(db, &run)?.is_none());
+            checkpoint["turnPending"] = false.into();
+            db.save_checkpoint_boundary("run", &checkpoint)?;
+            assert!(steering_run(db, &run)?.is_some());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_new_message_supersedes_an_uncertain_native_wakeup() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(
+                &json!({
+                    "id": "run", "taskId": "chat", "status": "failed",
+                    "sessionId": "same-session", "startedAt": 1, "finishedAt": 900,
+                    "chatExecution": { "messageId": "wake", "text": "Wake", "attachments": [] },
+                    "snapshot": { "agent": { "provider": "claude" } },
+                }),
+                None,
+            )?;
+            db.save_checkpoint_boundary(
+                "run",
+                &json!({
+                    "launched": true,
+                    "launchedTurn": "wake",
+                    "runnerId": "retained-environment",
+                    "nativeResume": { "state": "dispatched", "deadline": 1000 },
+                }),
+            )?;
+            let chat = json!({ "id": "chat", "runId": "run", "agentId": "agent", "paused": true });
+            db.save_conversation_boundary(&chat)?;
+
+            db.put_message(&json!({
+                "id": "wake", "chatId": "chat", "text": "Wake", "status": "sending", "createdAt": 20,
+            }))?;
+            db.put_message(&json!({
+                "id": "fresh", "chatId": "chat", "text": "New request", "status": "queued", "createdAt": 950,
+            }))?;
+            assert!(skips_replay(db, "chat", &run)?);
+            settle_turn(db, "chat", &run)?;
+            assert_eq!(find_message(db, "chat", "wake")?.unwrap().status, MessageStatus::Cancelled);
+            assert!(!turn_returned(db, "run")?);
+            assert!(db.kv(&returned_key("wake"))?.is_none());
+            pause_in(db, "chat", false)?;
+            let next = next_queued(db, "chat")?.unwrap();
+            assert_eq!(next["id"], "fresh");
+
+            let mut execution: ChatExecution =
+                serde_json::from_value(run["chatExecution"].clone())?;
+            assert!(continue_run(db, &chat, &run, &run, execution.clone()).is_err());
+            execution.message_id = "fresh".into();
+            continue_run(db, &chat, &run, &run, execution)?;
+
+            let checkpoint = RunCheckpoint::load_in(db, "run")?.unwrap();
+            assert!(checkpoint.native_resume.is_none());
+            assert_eq!(checkpoint.runner_id(), Some("retained-environment"));
+            let current = db.run("run")?.unwrap();
+            assert_eq!(current["chatExecution"]["messageId"], "fresh");
+            assert_eq!(current["sessionId"], "same-session");
+            assert_eq!(current["recoveryPending"], true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_new_message_can_start_when_antigravity_has_no_verified_session() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();

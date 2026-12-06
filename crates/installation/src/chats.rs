@@ -1188,7 +1188,9 @@ mod service;
 mod turns;
 
 use turns::*;
-pub(crate) use turns::{returned_key, select_agent, skips_replay, turn_held, turn_returned};
+pub(crate) use turns::{
+    returned_key, select_agent, settle_turn, skips_replay, turn_held, turn_returned,
+};
 
 pub(crate) fn create_as(
     db: &Db<'_>,

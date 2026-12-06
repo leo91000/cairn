@@ -1263,9 +1263,11 @@ fn detach_environment_in(
         || (run["snapshot"]["agent"]["provider"] == "antigravity"
             && run["retry"]["cause"]["startup"] == false
             && run["retry"]["nextAttemptAt"].is_number());
+    let native_uncertain = checkpoint.native_resume_uncertain();
     let resume = expiration.continue_turn
         && chat_ready
         && !replay_refused
+        && !native_uncertain
         && run["chatExecution"].is_object();
     let legacy_environment = environment["trigger"]
         .as_str()
@@ -1376,6 +1378,19 @@ fn detach_environment_in(
     }
     changes.boundary = Some(boundary);
     let settled = db.change_run(run_id, changes)?;
+    if native_uncertain {
+        // Retiring the environment cannot determine whether its provider received
+        // this turn. Settle with the original checkpoint still available.
+        if let Some(chat) = &chat
+            && let Some(ended) = db.run(run_id)?
+        {
+            crate::chats::settle_turn(db, &chat.id, &ended)?;
+        }
+        fresh.completed = None;
+        fresh.native_resume = checkpoint.native_resume;
+        fresh.launched = checkpoint.launched;
+        fresh.launched_turn.clone_from(&checkpoint.launched_turn);
+    }
     fresh.store_in(db, run_id)?;
     db.record_migrated_settlement(&settled)?;
 
@@ -2225,6 +2240,69 @@ mod tests {
                         );
                     }
                 }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn moving_an_uncertain_native_turn_preserves_only_fresh_input() {
+        use cairn_contracts::MessageStatus;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (run, chat, turn, fresh) = (id(), id(), id(), id());
+                db.add_run_fixture(
+                    &json!({
+                        "id": run, "taskId": chat, "trigger": "chat", "status": "failed",
+                        "sessionId": "saved-session", "startedAt": 1, "finishedAt": 900,
+                        "chatExecution": { "messageId": turn, "text": "Wake", "attachments": [] },
+                    }),
+                    None,
+                )?;
+                db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;
+                db.save_checkpoint_boundary(
+                    &run,
+                    &json!({
+                        "launched": true, "launchedTurn": turn, "runnerId": id(),
+                        "prepared": { "backend": "native", "isolated": true },
+                        "nativeResume": { "state": "dispatched", "deadline": 1000 },
+                    }),
+                )?;
+                for (id, status, created_at) in [(&turn, "sending", 20), (&fresh, "queued", 950)] {
+                    db.put_message(&json!({
+                    "id": id, "chatId": chat, "text": id, "status": status, "createdAt": created_at,
+                }))?;
+                }
+                request_in(
+                    db,
+                    &run,
+                    &Expiration {
+                        cause: Cause::NodeChange,
+                        destination: Some(id()),
+                        continue_turn: true,
+                        preserve_pins: false,
+                    },
+                    false,
+                )?;
+
+                let detached = db.run(&run)?.unwrap();
+                assert_eq!(detached["status"], "failed");
+                assert!(detached["sessionId"].is_null());
+                assert!(RunCheckpoint::native_resume_uncertain_in(db, &run)?);
+                let messages = db.conversation_messages(&chat)?;
+                assert_eq!(
+                    messages.iter().find(|msg| msg.id == turn).unwrap().status,
+                    MessageStatus::Cancelled
+                );
+                assert_eq!(
+                    messages.iter().find(|msg| msg.id == fresh).unwrap().status,
+                    MessageStatus::Queued
+                );
+                assert!(!crate::chats::turn_returned(db, &run)?);
                 Ok(())
             })
             .await

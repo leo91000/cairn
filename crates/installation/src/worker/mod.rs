@@ -281,9 +281,10 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 .filter(|_| current.cancel_requested_at.is_none() && saved.settled().is_none());
             let received_completion = received.is_some();
             let expired = !closing && now() >= held.expires_at;
+            let queued_turn =
+                current.status == RunStatus::Queued && saved.turn_pending == Some(true);
             let held_between_turns =
-                matches!(current.status, RunStatus::Waiting | RunStatus::Succeeded)
-                    || (current.status == RunStatus::Queued && saved.turn_pending == Some(true));
+                matches!(current.status, RunStatus::Waiting | RunStatus::Succeeded) || queued_turn;
             if let (Some(receipt), Some(run)) = (received, running_chat.as_ref()) {
                 let mut patch = crate::runs::RunChanges {
                     status: Some(RunStatus::Succeeded),
@@ -319,6 +320,17 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                 // Older checkpoints already published success without a turn
                 // receipt. Fencing the environment still cannot undo it.
                 saved.settled = Some(Some(checkpoint::Settled::from_state(&current)));
+            }
+            if can_harvest_at_fence
+                && !closing
+                && !expired
+                && current.cancel_requested_at.is_none()
+                && saved.native_resume.is_none()
+                && (awaiting_launch || queued_turn)
+            {
+                saved.native_resume = Some(checkpoint::NativeResume::Preparing {
+                    deadline: held.expires_at,
+                });
             }
             if expired
                 && saved.settled().is_none()
@@ -615,10 +627,12 @@ mod tests {
                 saved.runner_id = Some(Some("attempt".into()));
                 saved.completed = Some(false);
                 saved.turn_pending = Some(true);
+                saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+                let deadline = now() + 60_000;
                 saved.held_environment = Some(checkpoint::HeldEnvironment {
                     attempt: "attempt".into(),
                     generation: "generation".into(),
-                    expires_at: now() + 60_000,
+                    expires_at: deadline,
                 });
                 saved.store_in(db, "held")?;
                 restore_after_restart(db)?;
@@ -629,6 +643,11 @@ mod tests {
                 assert_eq!(saved.turn_pending, Some(true));
                 assert!(!saved.completed());
                 assert!(saved.held_environment.is_none());
+                assert_eq!(
+                    saved.native_resume,
+                    Some(checkpoint::NativeResume::Preparing { deadline })
+                );
+                assert!(saved.settled().is_none());
                 Ok(())
             })
             .await

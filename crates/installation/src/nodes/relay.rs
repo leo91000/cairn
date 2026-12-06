@@ -228,8 +228,13 @@ fn route(method: &str, path: &str) -> Result<()> {
             uuid(id)
                 && matches!(
                     (method, *operation),
-                    ("GET", "logs" | "administrative-pause" | "cleanup-status")
-                        | ("POST", "wait")
+                    (
+                        "GET",
+                        "logs"
+                            | "administrative-pause"
+                            | "cleanup-status"
+                            | crate::background_jobs::protocol::NATIVE_RESUME_CLOCK_PATH
+                    ) | ("POST", "wait")
                         | (
                             "POST",
                             "artifact"
@@ -238,9 +243,14 @@ fn route(method: &str, path: &str) -> Result<()> {
                         )
                 )
         }
-        ["runs", id, "turn", turn] | ["runs", id, "turn", turn, "start"] => {
-            method == "GET" && uuid(id) && uuid(turn)
-        }
+        ["runs", id, "turn", turn]
+        | [
+            "runs",
+            id,
+            "turn",
+            turn,
+            "start" | crate::background_jobs::protocol::NATIVE_RECOVERY_REFUSAL_PATH,
+        ] => method == "GET" && uuid(id) && uuid(turn),
         ["runs", id, "projects", project] => method == "POST" && uuid(id) && uuid(project),
         ["storage-policy"] | ["storage-policy", "probe"] => method == "POST",
         ["disks", id, operation] => {
@@ -343,6 +353,17 @@ async fn forward(
     let mut response =
         match tokio::time::timeout(controller_timeout(method, path, native), operation).await {
             Ok(Ok(response)) => response,
+            Ok(Err(error))
+                if native
+                    && error.code.as_deref()
+                        == Some(crate::background_jobs::protocol::RESUME_PAUSED_BY_STORAGE) =>
+            {
+                let reply = End {
+                    data: Some(STANDARD.encode(json!({ "code": error.code }).to_string())),
+                    ..End::with_status(id, error.status)
+                };
+                return master.send(&reply).await;
+            }
             Ok(Err(error)) if project_import => {
                 tracing::warn!(
                     status = error.status,

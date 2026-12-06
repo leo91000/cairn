@@ -423,14 +423,77 @@ impl Controller {
         let turn = plan["turnId"]
             .as_str()
             .ok_or_else(|| Error::bad("Missing provider turn identity."))?;
-        let initial = control
-            .request(EnvironmentRequest::ResumeTurn {
-                request_id: format!("start-{turn}"),
-                turn_id: turn.into(),
-                plan: plan.clone(),
-            })
-            .await?;
+        let start = EnvironmentRequest::ResumeTurn {
+            request_id: format!("start-{turn}"),
+            turn_id: turn.into(),
+            plan: plan.clone(),
+        };
+        let initial = if let Some(until) = plan["nativeRecoveryBeforeBootMs"].as_u64() {
+            use super::disk_recovery::Pressure;
+            use crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED;
+
+            let storage = self.attempt_storage(id).await;
+            let paused = || {
+                storage
+                    .as_ref()
+                    .is_some_and(|storage| storage.blocks_control())
+            };
+            let check = async {
+                let refused =
+                    |message| Error::coded(409, NATIVE_RECOVERY_ADMISSION_REFUSED, message);
+                let quota = self.resume_quota_sample(id).await;
+                let lease = self.active_lease_deadline(id).await;
+                let deadline = lease
+                    .map(|lease| lease.min(until))
+                    .filter(|until| *until > crate::nodes::boot_ms())
+                    .ok_or_else(|| refused("The original native continuation deadline elapsed."))?;
+                if stop.is_cancelled() {
+                    return Err(refused(
+                        "Execution stopped before the native continuation started.",
+                    ));
+                }
+                match quota.map(|sample| sample.pressure) {
+                    Some(Pressure::Available {
+                        quota_reached: false,
+                    }) => Ok(Some(deadline)),
+                    Some(Pressure::Available {
+                        quota_reached: true,
+                    }) => Err(refused(
+                        "The retained native workspace still has insufficient project quota.",
+                    )),
+                    _ => Err(refused(
+                        "Usable quota could not be verified on the recovered native workspace.",
+                    )),
+                }
+            };
+            // Storage pause still fails closed, including a pause that races the quota sample.
+            match control
+                .resume_with_storage_gate(start, &paused, check)
+                .await
+            {
+                Err(error)
+                    if error.code.as_deref()
+                        == Some(crate::background_jobs::protocol::RESUME_PAUSED_BY_STORAGE) =>
+                {
+                    return Err(Error::coded(
+                        409,
+                        NATIVE_RECOVERY_ADMISSION_REFUSED,
+                        "Native storage protection paused the recovered workspace before startup.",
+                    ));
+                }
+                response => response?,
+            }
+        } else {
+            control.request(start).await?
+        };
         if let EnvironmentEvent::Refused { message, .. } = initial {
+            if plan["nativeRecoveryBeforeBootMs"].is_u64() {
+                return Err(Error::coded(
+                    409,
+                    crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED,
+                    "The native environment refused the recovered turn before provider startup.",
+                ));
+            }
             return Err(Error::unavailable(message));
         }
         let mut command_output = super::disk_recovery::CommandOutput::default();
@@ -533,6 +596,8 @@ impl Controller {
         crate::runner::validate_plan(&Plan::new(checked), id, &guest_data)?;
         if plan.as_value()["backend"] != "native"
             || !plan.node_lease_required()
+            || (!plan.as_value()["nativeRecoveryBeforeBootMs"].is_null()
+                && plan.as_value()["environmentProtocol"] != 1)
             || plan.as_value().get("command").is_some()
         {
             return Err(Error::bad(
@@ -553,11 +618,16 @@ impl Controller {
     }
 
     async fn leased(&self, id: &str) -> bool {
+        self.active_lease_deadline(id).await.is_some()
+    }
+
+    async fn active_lease_deadline(&self, id: &str) -> Option<u64> {
         self.leases
             .lock()
             .await
             .get(id)
-            .is_some_and(|until| *until > crate::nodes::boot_ms())
+            .copied()
+            .filter(|until| *until > crate::nodes::boot_ms())
     }
 
     async fn persist_mode(&self, state: &Value) -> Result<()> {
@@ -1967,6 +2037,21 @@ impl Controller {
                     .environment(&id, &plan, uid, listener, control.clone(), stop.clone())
                     .await
                 {
+                    if error.code.as_deref()
+                        == Some(crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED)
+                        && let Some(turn) = plan["turnId"].as_str()
+                    {
+                        use crate::background_jobs::controller::{
+                            NATIVE_RECOVERY_REFUSAL_FILE, record_native_recovery_refusal,
+                        };
+                        record_native_recovery_refusal(
+                            &controller.file(&id, NATIVE_RECOVERY_REFUSAL_FILE),
+                            &id,
+                            turn,
+                            &error.message,
+                        )
+                        .await;
+                    }
                     control.fail_with(error).await;
                     stop.cancel();
                 }

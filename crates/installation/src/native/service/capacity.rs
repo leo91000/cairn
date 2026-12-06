@@ -1,5 +1,6 @@
 use super::super::capacity::Capacity;
 use super::super::disk_recovery::{Observation, Pressure};
+use super::super::quota::{RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES};
 use super::*;
 use crate::background_jobs::{Outcome, Receipt};
 use std::os::unix::fs::MetadataExt;
@@ -35,7 +36,41 @@ impl Controller {
         job.and_then(|(job, _)| capacity.disk_failure_job(id, job))
     }
 
-    async fn disk_recovery_sample(&self, run: &str) -> Option<Observation> {
+    pub(super) async fn verify_resume_quota(&self, id: &str, deadline: u64) -> Result<()> {
+        use crate::background_jobs::protocol::{
+            resume_paused_by_storage, resume_waiting_for_quota,
+        };
+        let sample = self.resume_quota_sample(id).await;
+        // The live supervisor already acts on high byte usage. Kernel quota
+        // pressure also covers workloads that have run out of project inodes.
+        self.capacity
+            .lock()
+            .await
+            .record_resume_quota(id, sample, deadline);
+        match sample.map(|sample| sample.pressure) {
+            Some(Pressure::Available {
+                quota_reached: false,
+            }) => Ok(()),
+            Some(Pressure::Available {
+                quota_reached: true,
+            }) => Err(resume_waiting_for_quota()),
+            _ => Err(resume_paused_by_storage()),
+        }
+    }
+
+    pub(super) async fn resume_quota_sample(&self, id: &str) -> Option<Observation> {
+        let run = self.capacity.lock().await.attempts.get(id)?.run.clone();
+        self.disk_recovery_sample(&run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
+            .await
+            .filter(|sample| sample.quota_bytes.is_some())
+    }
+
+    async fn disk_recovery_sample(
+        &self,
+        run: &str,
+        minimum_free_bytes: u64,
+        minimum_free_inodes: u64,
+    ) -> Option<Observation> {
         let permit = QUOTA_PROBES.try_acquire().ok()?;
         let (state, run) = (self.state.clone(), run.to_owned());
         let sampled_at = std::time::Instant::now();
@@ -46,7 +81,12 @@ impl Controller {
             if super::super::directory::work_pool_protected(&state)? {
                 return Ok((Pressure::PoolFull, None));
             }
-            super::super::quota::recovery_pressure(&state, &run)
+            super::super::quota::recovery_pressure(
+                &state,
+                &run,
+                minimum_free_bytes,
+                minimum_free_inodes,
+            )
         });
         let sample = tokio::time::timeout(Duration::from_millis(500), sample)
             .await
@@ -62,7 +102,7 @@ impl Controller {
 
     pub(super) async fn diagnose_disk_after_exit(&self, id: &str, run: &str) {
         if self.capacity.lock().await.disk_recovery_pending(id)
-            && let Some(sample) = self.disk_recovery_sample(run).await
+            && let Some(sample) = self.disk_recovery_sample(run, 0, 1).await
         {
             let diagnosis = self.capacity.lock().await.observe_disk_recovery(id, sample);
             if let Some(message) = diagnosis {
@@ -89,7 +129,7 @@ impl Controller {
             && self.capacity.lock().await.disk_recovery_pending(id);
         let pressure = if pending {
             Some(
-                self.disk_recovery_sample(run)
+                self.disk_recovery_sample(run, 0, 1)
                     .await
                     .unwrap_or_else(|| Observation {
                         pressure: Pressure::ProbeUnavailable,
@@ -906,6 +946,12 @@ impl Controller {
         };
 
         uuid(id)?;
+        let control = self.environments.lock().await.get(id).cloned();
+        if let Some(control) = &control {
+            // A retained request can still be refreshing files or proving quota.
+            // Close admission immediately, independently of storage writes.
+            control.seal_native_admission().await;
+        }
         // Publish cancellation before waiting for an admission that may itself
         // be waiting for storage. Its waiter observes this durable marker.
         let written = tokio::time::timeout(

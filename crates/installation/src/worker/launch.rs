@@ -1,7 +1,7 @@
 use super::{
     Admission,
     checkpoint::{
-        Checkpoint, PREPARED_BEFORE_PLACEMENT, RetainedCompletion, RunCheckpoint,
+        Checkpoint, NativeResume, PREPARED_BEFORE_PLACEMENT, RetainedCompletion, RunCheckpoint,
         antigravity_execution_id,
     },
     held::{
@@ -286,6 +286,8 @@ struct RunnerPlan<'a> {
     environment_protocol: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     turn_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_recovery_before_boot_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -1435,6 +1437,16 @@ impl Execution<'_> {
                         // Keep the accepted fresh-session turn queued while this
                         // owner stops its old environment and background work.
                         return Ok(HeldTurn::Close);
+                    }
+                    if workspace.prepared["backend"] == "native" {
+                        let owner = owner.clone();
+                        let revision = admission_revision.clone();
+                        let deadline = expires_at();
+                        self.checkpoint.decide(move |saved, db| {
+                            owner.authorize_current(db, Some(&revision))?;
+                            saved.native_resume = Some(NativeResume::Preparing { deadline });
+                            Ok(())
+                        }).await?;
                     }
                     match self.wait_for_account(&model).await {
                         Err(error) if error.code.as_deref() == Some(HELD_DEADLINE_CODE) => {

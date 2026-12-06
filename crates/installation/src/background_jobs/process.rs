@@ -26,6 +26,9 @@ pub struct Request {
     pub environment: crate::process::Environment,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<Vec<String>>,
+    /// Optional startup cutoff. Once started, the provider has the original lifetime.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_before_boot_ms: Option<u64>,
     /// Absolute CLOCK_BOOTTIME deadline shared by this environment and helper.
     pub deadline_boot_ms: u64,
 }
@@ -243,6 +246,35 @@ fn read_request(control: &mut UnixStream) -> io::Result<Request> {
     Ok(request)
 }
 
+fn require_start_before_exec(command: &mut Command, deadline_boot_ms: u64) {
+    use std::os::unix::process::CommandExt;
+
+    // Check in the forked child so a freeze while building the command or
+    // scheduling the fork cannot permit startup after the retained cutoff.
+    // clock_gettime is async-signal-safe and the callback does no allocation.
+    unsafe {
+        command.pre_exec(move || {
+            if boot_ms()? >= deadline_boot_ms {
+                return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+            }
+            Ok(())
+        });
+    }
+}
+
+fn stopped_startup(timed_out: bool) -> ProcessReceipt {
+    Receipt {
+        exit_code: None,
+        signal: None,
+        elapsed_ms: 0,
+        stopped: true,
+        timed_out,
+        log_tail: String::new(),
+        log_truncated: false,
+    }
+    .into()
+}
+
 fn supervise(
     control: &mut UnixStream,
     request: &Request,
@@ -250,17 +282,13 @@ fn supervise(
 ) -> io::Result<ProcessReceipt> {
     let start = Instant::now();
     let initial_time = boot_ms()?;
-    if initial_time >= request.deadline_boot_ms || cancelled(control)? {
-        return Ok(Receipt {
-            exit_code: None,
-            signal: None,
-            elapsed_ms: 0,
-            stopped: true,
-            timed_out: initial_time >= request.deadline_boot_ms,
-            log_tail: String::new(),
-            log_truncated: false,
-        }
-        .into());
+    let startup_deadline = request
+        .start_before_boot_ms
+        .map_or(request.deadline_boot_ms, |before| {
+            before.min(request.deadline_boot_ms)
+        });
+    if initial_time >= startup_deadline || cancelled(control)? {
+        return Ok(stopped_startup(initial_time >= startup_deadline));
     }
     let provider = request.program.is_some();
     let mut command = if let Some(program) = &request.program {
@@ -286,7 +314,18 @@ fn supervise(
             .iter()
             .filter(|(key, _)| !crate::process::storage_key(key)),
     );
-    let mut child = command.spawn()?;
+    if request.start_before_boot_ms.is_some() {
+        require_start_before_exec(&mut command, startup_deadline);
+    }
+    let mut child = match command.spawn() {
+        Err(error)
+            if request.start_before_boot_ms.is_some()
+                && error.raw_os_error() == Some(libc::ETIMEDOUT) =>
+        {
+            return Ok(stopped_startup(true));
+        }
+        result => result?,
+    };
     let root = child.id();
     let mut output = Vec::new();
     if !provider {
@@ -614,6 +653,7 @@ mod tests {
                 command: command.into(),
                 program: None,
                 environment,
+                start_before_boot_ms: None,
                 deadline_boot_ms: boot_ms().unwrap() + remaining_ms,
             },
         )
@@ -658,6 +698,33 @@ mod tests {
         assert!(result.timed_out);
         assert_eq!(result.exit_code, None);
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn expired_retained_start_cannot_use_the_remaining_environment_lifetime() {
+        let (_peer, mut control) = UnixStream::pair().unwrap();
+        control.set_nonblocking(true).unwrap();
+        let now = boot_ms().unwrap();
+        let request = Request {
+            command: String::new(),
+            program: Some(vec!["/bin/true".into()]),
+            environment: crate::process::Environment::new(),
+            start_before_boot_ms: Some(now),
+            deadline_boot_ms: now + 60_000,
+        };
+        let result = supervise(&mut control, &request, |_, _| unreachable!()).unwrap();
+        assert!(result.receipt.timed_out);
+        assert!(result.receipt.exit_code.is_none());
+    }
+
+    #[test]
+    fn retained_provider_deadline_is_enforced_at_exec() {
+        let mut command = Command::new("/bin/true");
+        require_start_before_exec(&mut command, boot_ms().unwrap());
+        assert_eq!(
+            command.spawn().unwrap_err().raw_os_error(),
+            Some(libc::ETIMEDOUT)
+        );
     }
 
     #[test]

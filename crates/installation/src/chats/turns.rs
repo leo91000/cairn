@@ -59,7 +59,7 @@ pub(super) fn steering_run(db: &Db<'_>, expected: &Value) -> Result<Option<Value
     let unchanged = current
         .as_ref()
         .is_some_and(|current| same_turn(expected, current));
-    if !unchanged || RunCheckpoint::held_deadline_elapsed_in(db, id, now())? {
+    if !unchanged || RunCheckpoint::held_steering_blocked_in(db, id, now())? {
         return Ok(None);
     }
     Ok(current)
@@ -165,7 +165,10 @@ pub(super) fn turn_end(db: &Db<'_>, run: &Value) -> Result<i64> {
 /// starts the next turn. A turn message held behind the pause is replayed first, as a
 /// recovery, so the agent that may have it is told to check what it already did.
 pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool> {
-    if turn_returned(db, text(run, "id"))? || RunCheckpoint::antigravity_replay_refused_in(db, run)?
+    let run_id = text(run, "id");
+    if turn_returned(db, run_id)?
+        || RunCheckpoint::antigravity_replay_refused_in(db, run)?
+        || RunCheckpoint::native_resume_uncertain_in(db, run_id)?
     {
         return Ok(true);
     }
@@ -221,6 +224,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let ended_at = turn_end(db, run)?;
     let mut unsent = Unsent::default();
     let replay_refused = RunCheckpoint::antigravity_replay_refused_in(db, run)?;
+    let native_uncertain = RunCheckpoint::native_resume_uncertain_in(db, text(run, "id"))?;
     let mut received = None;
     for message in db.conversation_messages(chat_id)? {
         let pending = matches!(
@@ -250,6 +254,12 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         } else {
             false
         };
+        if native_uncertain && uncertain {
+            // This input may have reached the provider. Keep it in the transcript,
+            // but neither return it as undelivered nor queue it ahead of new input.
+            unsent.cancelled.push(message);
+            continue;
+        }
         let author = if message.question_id.is_some() || (uncertain && !replay_refused) {
             None
         } else {
@@ -279,7 +289,7 @@ pub(super) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
 /// Returns a person's unsent messages to them instead of replaying them, and holds the rest
 /// behind a pause, queued again. The run is read again here: a manual resume since the
 /// tick read it keeps its message.
-pub(super) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<()> {
+pub(crate) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<()> {
     let Some(run) = db.run(text(ended, "id"))? else {
         return Ok(());
     };
@@ -458,6 +468,13 @@ pub(super) fn continue_run(
     if checkpoint.antigravity_replay_refused(Some(&execution.message_id)) {
         return Err(Error::conflict(crate::antigravity::FRESH_INPUT_MESSAGE));
     }
+    if checkpoint.native_resume_uncertain()
+        && run["chatExecution"]["messageId"].as_str() == Some(execution.message_id.as_str())
+    {
+        return Err(Error::conflict(
+            crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
+        ));
+    }
     let provider = Provider::of_run(snapshot)?;
     let expired = chat.environment_state == Some(EnvironmentState::Expired)
         || run["environmentState"] == "expired";
@@ -537,6 +554,8 @@ pub(super) fn continue_run(
     checkpoint.completed = Some(false);
     checkpoint.output_interrupted = None;
     checkpoint.provider_failed = None;
+    checkpoint.native_resume = None;
+    checkpoint.native_recovery_turn = None;
     checkpoint.antigravity_probe_retry = None;
     checkpoint.turn_pending = Some(true);
     checkpoint.recovery_deadline_ms = None;

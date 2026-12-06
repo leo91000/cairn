@@ -195,6 +195,13 @@ pub(super) async fn reconcile(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let saved = checkpoint.snapshot().await;
+    if let Some(refusal) = super::held::read_native_recovery_refusal(s, &saved).await
+        && checkpoint
+            .decide(move |current, _| Ok(current.record_native_recovery_refusal(&refusal)))
+            .await?
+    {
+        return Ok(());
+    }
     if !saved.managed()
         || saved.terminal_code.is_some()
         || saved.start_rejected == Some(true)
@@ -598,13 +605,16 @@ async fn record_failure_for_revision(
             if cancelled {
                 saved.fence_unobserved_antigravity_stop(turn);
             }
-            let replay_refused = saved.antigravity_replay_refused(turn);
+            let native_uncertain = saved.native_resume_uncertain();
+            let replay_refused = saved.antigravity_replay_refused(turn) || native_uncertain;
             let message = if cancelled && replay_refused {
                 "Run stopped. Send a new message to continue."
             } else if cancelled {
                 "Run stopped. You can resume this conversation."
             } else if expired && !saved.confirmed_disk_failure_before_expiry() {
                 "Run exceeded its time limit."
+            } else if native_uncertain {
+                super::checkpoint::NativeResume::UNCERTAIN_MESSAGE
             } else {
                 &summary
             };
@@ -646,6 +656,10 @@ fn can_recover_controller(
         || saved.has_controller_recovery_reservation();
     unavailable
         && saved.managed()
+        && saved
+            .native_resume
+            .and_then(super::checkpoint::NativeResume::failure)
+            .is_none()
         && !saved.completed()
         && !saved.provider_failed()
         && may_retry

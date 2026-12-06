@@ -356,11 +356,22 @@ impl Executor {
         if method == "POST"
             && let ["runs", attempt, "environment"] = parts.as_slice()
         {
-            let request: crate::background_jobs::protocol::Request = serde_json::from_slice(body)?;
-            if matches!(
-                request,
-                crate::background_jobs::protocol::Request::ResumeTurn { .. }
-            ) {
+            use crate::background_jobs::protocol::{
+                RESUME_WITH_STORAGE_GATE, Request, resume_paused_by_storage,
+            };
+            let request: Request = serde_json::from_slice(body)?;
+            if let Request::ResumeTurn { request_id, .. } = request {
+                let gated_resume = self.native && request_id.starts_with(RESUME_WITH_STORAGE_GATE);
+                let staging_error = |error: Error| {
+                    if gated_resume
+                        && error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL)
+                    {
+                        // This refusal precedes the local controller request.
+                        resume_paused_by_storage()
+                    } else {
+                        error
+                    }
+                };
                 let plan: Value = serde_json::from_slice(
                     &tokio::fs::read(plan_path(&self.data, attempt)).await?,
                 )?;
@@ -383,7 +394,8 @@ impl Executor {
                     json!({"kind":"runtime"}),
                     &home,
                 )
-                .await?;
+                .await
+                .map_err(staging_error)?;
                 let descriptor = fetch(
                     client,
                     master,
@@ -392,7 +404,8 @@ impl Executor {
                     "plan",
                     &json!({"credentialsOnly":true}),
                 )
-                .await?
+                .await
+                .map_err(staging_error)?
                 .json::<Value>()
                 .await
                 .map_err(Error::internal)?;

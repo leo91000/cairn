@@ -858,6 +858,12 @@ fn recovery_cannot_replay(
                 && saved.confirmed_provider_failure().is_none())
             || (saved.managed() && saved.completed() && saved.terminal_code() == Some(0))
             || saved.settled().is_some()
+            || (saved
+                .native_resume
+                .and_then(super::checkpoint::NativeResume::failure)
+                .is_some()
+                && saved.confirmed_provider_failure().is_none()
+                && !provider_retry_paid(saved, state))
             || controller_budget_exhausted(saved, state, run["nativeModeInterruption"].is_string())
     })
 }
@@ -923,6 +929,23 @@ async fn refresh_recovery_pause(
 async fn recover(s: &Service, run: &Value) -> Result<bool> {
     let run_id = text(run, "id");
     let mut checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
+    if let Some(saved) = &checkpoint
+        && let Some(refusal) = super::held::read_native_recovery_refusal(s, saved).await
+    {
+        let id = run_id.to_owned();
+        checkpoint = s
+            .store
+            .transaction(move |db| {
+                let Some(mut current) = RunCheckpoint::load_in(db, &id)? else {
+                    return Ok(None);
+                };
+                if current.record_native_recovery_refusal(&refusal) {
+                    current.store_in(db, &id)?;
+                }
+                Ok(Some(current))
+            })
+            .await?;
+    }
     let initial_state = s.store.run_state(run_id).await?;
     if initial_state.cancel_requested_at.is_none()
         && checkpoint
@@ -1369,6 +1392,9 @@ fn finish_recovery_in(
         .or_else(|| current.finished_at.filter(|_| expiring_native));
     let settlement_changes = |outcome: &Settled| {
         let mut patch = outcome.run_changes();
+        if checkpoint.is_some_and(RunCheckpoint::native_resume_uncertain) {
+            patch.resume_available = Some(false);
+        }
         if matches!(outcome.status, RunStatus::Failed | RunStatus::Interrupted)
             && let Some(mut retry) = current.retry.clone()
             && retry.next_attempt_at.take().is_some()
@@ -1431,7 +1457,8 @@ fn finish_recovery_in(
             if saved.fence_unobserved_antigravity_stop(turn) {
                 saved.store_in(db, id)?;
             }
-            requires_fresh_input = saved.antigravity_replay_refused(turn);
+            requires_fresh_input =
+                saved.antigravity_replay_refused(turn) || saved.native_resume_uncertain();
         }
         let completed_at = (current.status == RunStatus::Succeeded && current.recovery_pending)
             .then_some(current.finished_at)
@@ -1564,6 +1591,15 @@ fn finish_recovery_in(
             // A compaction completed during restart preserves the preceding reply.
             crate::chats::keep_reply_after_compaction(&record.boundary, &mut patch)?;
             db.change_run(id, patch)?;
+            return Ok(false);
+        }
+        if !provider_paid
+            && let Some(message) = checkpoint
+                .native_resume
+                .and_then(super::checkpoint::NativeResume::failure)
+        {
+            let settled = Settled::failure(RunStatus::Failed, message);
+            db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
         }
         if !provider_paid

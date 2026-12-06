@@ -109,6 +109,9 @@ pub(super) fn schedule_in(
     if current.managed() {
         current.provider_retry_reservation = current.runner_id().map(str::to_owned);
     }
+    // A confirmed provider outcome authorizes a new attempt on its own budget.
+    current.native_resume = None;
+    current.native_recovery_turn = None;
     db.change_run(id, patch)?;
     db.event(
         id,

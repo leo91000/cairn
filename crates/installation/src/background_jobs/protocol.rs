@@ -7,6 +7,11 @@ use super::{DiskRecovery, Outcome};
 pub(crate) const CONTROL_INTERRUPTED: &str = "environment_control_interrupted";
 pub(crate) const INVALID_CONTROL_FRAME: &str = "environment_invalid_control_frame";
 pub(crate) const RESUME_PAUSED_BY_STORAGE: &str = "environment_resume_paused_by_storage";
+pub(crate) const RESUME_WAITING_FOR_QUOTA: &str = "environment_resume_waiting_for_quota";
+pub(crate) const RESUME_DEADLINE_ELAPSED: &str = "environment_resume_deadline_elapsed";
+pub(crate) const NATIVE_RECOVERY_ADMISSION_REFUSED: &str = "native_recovery_admission_refused";
+pub(crate) const NATIVE_RECOVERY_REFUSAL_PATH: &str = "native-recovery-refusal";
+pub(crate) const NATIVE_RESUME_CLOCK_PATH: &str = "resume-clock";
 pub(crate) const RESUME_WITH_STORAGE_GATE: &str = "turn-storage-gate:";
 // The request ID already travels end to end on control protocol 1. Its
 // purpose prefix lets a new reader opt into settled receipts without changing
@@ -15,6 +20,14 @@ pub(crate) const JOB_STATUS_WITH_RECOVERY: &str = "job-status-with-recovery:";
 pub(crate) const ACTIVITY_WITH_DISK_RECOVERY: &str = "activity-with-disk-recovery:";
 pub(crate) const NATIVE_DISK_RECEIPTS_PATH: &str = "disk-receipts";
 pub(crate) const DISK_RECOVERY_WINDOW_MS: i64 = 30_000;
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct NativeRecoveryRefusal {
+    pub attempt_id: String,
+    pub turn_id: String,
+    pub message: String,
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -35,6 +48,14 @@ pub(crate) fn resume_paused_by_storage() -> crate::error::Error {
         502,
         RESUME_PAUSED_BY_STORAGE,
         "Native storage protection has paused this workspace.",
+    )
+}
+
+pub(crate) fn resume_waiting_for_quota() -> crate::error::Error {
+    crate::error::Error::coded(
+        502,
+        RESUME_WAITING_FOR_QUOTA,
+        "The native workspace needs usable disk quota before resuming.",
     )
 }
 
