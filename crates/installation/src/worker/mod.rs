@@ -204,11 +204,7 @@ impl Worker {
 fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
     db.restore_chat_summaries(None)?;
     crate::nodes::placement::release_unclaimed(db, None)?;
-    // Earlier versions removed an expired environment before the next message
-    // and moved environments between nodes. Neither survives an update.
-    crate::environment_expiration::finish_legacy_cleaning(db)?;
     crate::nodes::moves::abandon_legacy_moves(db)?;
-    crate::backend_migration::abandon_legacy_conversions(db)?;
     // A controller may still own jobs after manager loss. Invalidate their
     // outcome explicitly and enqueue existing fencing, never replay commands.
     let held = db.0.prepare("SELECT run_id,state FROM run_checkpoints WHERE json_type(state,'$.heldEnvironment')='object'")?
@@ -279,17 +275,6 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
                         .ok_or_else(|| Error::not_found("Run not found"))?;
                     saved.settled = Some(Some(checkpoint::Settled::from_state(&completed)));
                 }
-            } else if !expired
-                && current.cancel_requested_at.is_none()
-                && saved.settled().is_none()
-                && (held::completed_chat(db, &current)?
-                    || (closing
-                        && current.status == RunStatus::Succeeded
-                        && current.trigger == "chat"))
-            {
-                // Older checkpoints already published success without a turn
-                // receipt. Fencing the environment still cannot undo it.
-                saved.settled = Some(Some(checkpoint::Settled::from_state(&current)));
             }
             if expired
                 && saved.settled().is_none()
@@ -642,22 +627,8 @@ mod tests {
                     });
                     saved.store_in(db, id)?;
                 }
-                db.add_run_fixture(&json!({
-                    "id": "legacy", "taskId": "chat-legacy", "status": "succeeded", "trigger": "chat",
-                    "summary": "The delivered answer", "finishedAt": finished_at,
-                }), None)?;
-                db.save_conversation_boundary(&json!({"id": "chat-legacy", "runId": "legacy"}))?;
-                let mut legacy = checkpoint::RunCheckpoint::fresh(None);
-                legacy.runner_id = Some(Some("attempt".into()));
-                legacy.completed = Some(true);
-                legacy.held_environment = Some(checkpoint::HeldEnvironment {
-                    attempt: "attempt".into(),
-                    generation: "generation".into(),
-                    expires_at: finished_at + 60_000,
-                });
-                legacy.store_in(db, "legacy")?;
                 restore_after_restart(db)?;
-                for id in ["matched-expired", "matched-live", "legacy"] {
+                for id in ["matched-expired", "matched-live"] {
                     let saved = checkpoint::RunCheckpoint::load_in(db, id)?.unwrap();
                     let settled = saved.settled().unwrap();
                     assert_eq!(settled.status, RunStatus::Succeeded);

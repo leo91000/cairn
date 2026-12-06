@@ -86,14 +86,6 @@ export function workspaceRouter(base = '/') {
     routes: [
       { path: '/', component: () => import('./views/Fil.vue') },
       {
-        path: '/tasks',
-        redirect: to => ({
-          path: '/rules',
-          query: typeof to.query.task === 'string' ? { mission: to.query.task } : {},
-          hash: to.hash,
-        }),
-      },
-      {
         path: '/fil/runs/:id',
         redirect: to => ({
           name: 'run-detail',

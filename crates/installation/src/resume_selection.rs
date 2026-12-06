@@ -14,8 +14,6 @@ pub(crate) fn has_saved_opencode_auto(run: &Value) -> bool {
     matches!(text(run, "status"), "failed" | "interrupted" | "cancelled")
         && run["resumeAvailable"] == true
         && run["workspaceCleanedAt"].is_null()
-        && !run["backendMigration"].is_object()
-        && text(run, "trigger") == "chat"
         && text(&run["snapshot"]["agent"], "provider") == "opencode"
         && text(&run["snapshot"]["agent"], "model").starts_with(crate::opencode::AUTO)
 }
@@ -63,8 +61,6 @@ pub(crate) async fn validate(
     if !matches!(text(run, "status"), "failed" | "interrupted" | "cancelled")
         || run["resumeAvailable"] != true
         || !run["workspaceCleanedAt"].is_null()
-        || run["backendMigration"].is_object()
-        || text(run, "trigger") != "chat"
         || run["chatExecution"]["messageId"].as_str() != Some(expected_turn_id)
     {
         return Err(Error::conflict(

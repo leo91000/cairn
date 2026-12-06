@@ -19,7 +19,7 @@ abstract class ConversationRetentionCases {
     @Test
     fun expiredEnvironmentExplainsWhatSurvivesAndHowToResume() {
         compose.setContent {
-            MaterialTheme { EnvironmentExpirationNotice("expired", null) }
+            MaterialTheme { EnvironmentExpirationNotice(null) }
         }
         compose.onNodeWithText("Environnement de travail expiré").assertExists()
         compose
@@ -31,11 +31,13 @@ abstract class ConversationRetentionCases {
     }
 
     @Test
-    fun interruptedCleanupExplainsTheWaitAndRetry() {
+    fun interruptedCleanupStillExplainsHowToResume() {
         compose.setContent {
-            MaterialTheme { EnvironmentExpirationNotice("cleaning", "Node indisponible") }
+            MaterialTheme { EnvironmentExpirationNotice("Node indisponible") }
         }
-        compose.onNodeWithText("Attendez la fin du nettoyage", substring = true).assertExists()
+        compose
+            .onNodeWithText("Votre prochain message crée un nouvel environnement", substring = true)
+            .assertExists()
         compose.onNodeWithText("Le nettoyage réessaiera : Node indisponible").assertExists()
     }
 

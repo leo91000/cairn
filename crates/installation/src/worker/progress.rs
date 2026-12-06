@@ -49,17 +49,35 @@ pub enum Phase {
 
 impl Progress {
     pub fn bound_in(&self, db: &Db<'_>, run_id: &str) -> Result<bool> {
-        Ok(db.0.prepare_cached("SELECT 1 FROM runs r JOIN run_checkpoints k ON k.run_id=r.id
+        Ok(db
+            .0
+            .prepare_cached(
+                "SELECT 1 FROM runs r JOIN run_checkpoints k ON k.run_id=r.id
             WHERE r.id=? AND coalesce(json_extract(k.state,'$.turnPending'),0)!=1
-            AND coalesce(json_extract(r.boundary,'$.chatExecution.messageId'),json_extract(r.boundary,'$.missionTurnId')) IS ?
+            AND json_extract(r.boundary,'$.chatExecution.messageId') IS ?
             AND ((? IS NOT NULL AND json_extract(k.state,'$.runnerId') IS ?)
               OR (? IS NULL AND json_extract(k.state,'$.runnerId') IS NULL
                 AND json_extract(k.state,'$.process.pid') IS ?
                 AND json_extract(k.state,'$.process.start') IS ?
-                AND json_extract(k.state,'$.process.boot') IS ?))")?
-            .query_row(params![run_id, self.turn_id, self.runner_id, self.runner_id, self.runner_id,
-                self.process.as_ref().and_then(|p| i64::try_from(p.pid).ok()), self.process.as_ref().map(|p| &p.start), self.process.as_ref().map(|p| &p.boot)], |_| Ok(true))
-            .optional()?.unwrap_or(false))
+                AND json_extract(k.state,'$.process.boot') IS ?))",
+            )?
+            .query_row(
+                params![
+                    run_id,
+                    self.turn_id,
+                    self.runner_id,
+                    self.runner_id,
+                    self.runner_id,
+                    self.process
+                        .as_ref()
+                        .and_then(|p| i64::try_from(p.pid).ok()),
+                    self.process.as_ref().map(|p| &p.start),
+                    self.process.as_ref().map(|p| &p.boot)
+                ],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     pub fn store_in(&self, db: &Db<'_>, run_id: &str) -> Result<()> {
@@ -827,7 +845,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod compatibility_tests {
+mod collector_tests {
     use super::*;
 
     #[test]
@@ -836,10 +854,10 @@ mod compatibility_tests {
         drop(crate::store::Store::open(root.path()).unwrap());
         let database = root.path().join("manager.db");
         let connection = rusqlite::Connection::open(&database).unwrap();
-        connection.execute("INSERT INTO runs(id,task_id,status,created_at,recovery_pending,resume_available,resume_count,boundary) VALUES('progress-compat','progress-task','running',1,0,1,0,?)", [json!({"missionTurnId":"turn"}).to_string()]).unwrap();
+        connection.execute("INSERT INTO runs(id,task_id,status,created_at,recovery_pending,resume_available,resume_count,boundary) VALUES('collector-run','progress-task','running',1,0,1,0,?)", [json!({"chatExecution":{"messageId":"turn"}}).to_string()]).unwrap();
         connection
             .execute(
-                "INSERT INTO run_checkpoints(run_id,state) VALUES('progress-compat',?)",
+                "INSERT INTO run_checkpoints(run_id,state) VALUES('collector-run',?)",
                 [json!({"runnerId":"attempt","completed":false}).to_string()],
             )
             .unwrap();
@@ -848,7 +866,7 @@ mod compatibility_tests {
             .canonicalize()
             .unwrap();
         let script = format!(
-            "import {{DatabaseSync}} from 'node:sqlite';const m=await import({});const db=new DatabaseSync(process.argv[1],{{readOnly:true}});const row=m.decodeRunProgress(m.prepareRunProgress(db).get('progress-compat'));if(m.observeRunProgress(row,Number(process.argv[3])).status!==process.argv[2])process.exit(1);db.close();",
+            "import {{DatabaseSync}} from 'node:sqlite';const m=await import({});const db=new DatabaseSync(process.argv[1],{{readOnly:true}});const row=m.decodeRunProgress(m.prepareRunProgress(db).get('collector-run'));if(m.observeRunProgress(row,Number(process.argv[3])).status!==process.argv[2])process.exit(1);db.close();",
             serde_json::to_string(&helper.to_string_lossy()).unwrap()
         );
         let check_at = |expected: &str, at: i64| {
@@ -876,12 +894,12 @@ mod compatibility_tests {
         );
         progress.observe(&json!({"type":"turn.started"}), 2);
         progress
-            .store_in(&Db(&connection), "progress-compat")
+            .store_in(&Db(&connection), "collector-run")
             .unwrap();
         check("good");
         progress.observe(&json!({"type":"item.completed","item":{"id":"child","type":"subagent","status":"in_progress"}}),2);
         progress
-            .store_in(&Db(&connection), "progress-compat")
+            .store_in(&Db(&connection), "collector-run")
             .unwrap();
         check_at("expected", 2_000_003);
         progress.observe(
@@ -889,7 +907,7 @@ mod compatibility_tests {
             3,
         );
         progress
-            .store_in(&Db(&connection), "progress-compat")
+            .store_in(&Db(&connection), "collector-run")
             .unwrap();
         check_at("unknown", 2_000_003);
     }

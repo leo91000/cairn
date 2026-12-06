@@ -798,7 +798,6 @@ async fn both_backend_change_routes_require_file_loss_confirmation_and_expire_wi
             assert_eq!(expired["targetNodeId"], destination["id"]);
             assert_eq!(expired["executionBackend"], destination_backend);
             assert!(expired["sessionId"].is_null());
-            assert!(expired["backendMigration"].is_null());
             let checkpoint = f
                 .service
                 .store

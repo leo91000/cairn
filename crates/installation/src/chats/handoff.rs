@@ -74,11 +74,6 @@ fn last_chars(value: &str, count: usize) -> String {
 }
 
 fn first_user_request(db: &Db<'_>, run: &str) -> Result<String> {
-    if let Some(run) = db.run(run)?
-        && let Some(prompt) = run["sourceTaskPrompt"].as_str()
-    {
-        return Ok(prompt.chars().take(INITIAL_REQUEST_CHARS).collect());
-    }
     let first: Option<String> =
         db.0.query_row(
             "SELECT text FROM events WHERE run_id=? AND type='chat.user' ORDER BY id LIMIT 1",
@@ -151,17 +146,6 @@ pub(crate) fn handoff_context(db: &Db<'_>, run: &str) -> Result<String> {
                 first_user_request(db, run)?
             ),
         );
-    } else if db
-        .run(run)?
-        .is_some_and(|run| run["sourceTaskPrompt"].is_string())
-    {
-        parts.insert(
-            0,
-            format!(
-                "Original mission request:\n{}",
-                first_user_request(db, run)?
-            ),
-        );
     }
     Ok(parts.join("\n\n"))
 }
@@ -180,19 +164,13 @@ fn request_text(plan: &Value) -> String {
     let current = text(&plan["execution"], "text");
     let context = text(&plan["execution"], "context");
     let expiration = plan["environmentExpiredAt"].as_i64();
-    let retired_shared_checkout = expiration.is_none() && plan["retiredSharedCheckout"] == true;
     // Expirations recorded before causes existed were all due to inactivity.
     let reason = plan["environmentExpirationCause"]
         .as_str()
         .and_then(EnvironmentExpirationCause::parse)
         .unwrap_or(EnvironmentExpirationCause::Inactivity)
         .reason();
-    let workspace_notice = if retired_shared_checkout {
-        "Cairn opened a new isolated workspace. Edits made in the former shared project may still exist only there. Inspect this workspace and reconcile completed work before continuing.\n\n"
-    } else {
-        ""
-    };
-    let notice = expiration.map_or_else(|| workspace_notice.to_owned(), |at| format!(
+    let notice = expiration.map_or_else(String::new, |at| format!(
         "Cairn removed this conversation's previous working environment {reason} at Unix time {at} ms. Its files, unpushed changes, tools stored in the environment and native agent session were deleted. The conversation history, uploaded attachments and published artifacts were retained. Work since that expiration belongs to the new environment. Do not assume files or tool results from before that date still exist. Inspect the current workspace and external services before continuing. Actions already performed outside the environment (commits, messages, deployments and shared host changes) were not undone: verify them before repeating any action. Request missing inputs when necessary.\n\n"
     ));
     if context.is_empty() {
@@ -200,8 +178,6 @@ fn request_text(plan: &Value) -> String {
     }
     let environment = if expiration.is_some() {
         "The working environment was recreated after expiration; verify which files are currently available."
-    } else if retired_shared_checkout {
-        "The conversation history describes work from the former shared checkout."
     } else {
         "The workspace and completed changes are preserved."
     };
@@ -239,24 +215,6 @@ pub fn with_invoked_skills(message: &str, skills: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn migrated_shared_checkout_handoff_explains_the_new_workspace() {
-        let plan = serde_json::json!({
-            "retiredSharedCheckout": true,
-            "execution": {
-                "text": "Continue the review",
-                "context": "A configuration file was edited locally.",
-            },
-        });
-        let prompt = execution_text(&plan);
-        assert!(prompt.contains("Cairn opened a new isolated workspace"));
-        assert!(
-            prompt.contains("Edits made in the former shared project may still exist only there.")
-        );
-        assert!(!prompt.contains("The workspace and completed changes are preserved."));
-        assert!(prompt.ends_with("Current user message:\nContinue the review"));
-    }
 
     use serde_json::json;
 

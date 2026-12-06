@@ -1,5 +1,4 @@
 use super::*;
-use crate::run_fixture::DbRunFixture;
 use crate::store::Store;
 
 fn target(agent_id: Option<AgentId>) -> CodingAgentConfigurationInput {
@@ -460,98 +459,6 @@ async fn changing_engines_uses_native_defaults_without_a_historical_baseline() {
         .unwrap();
 }
 
-fn followup(db: &Db<'_>, agent: AgentId, previous: &Value) -> Result<Value> {
-    let profile = db.agent_snapshot(&agent.to_string())?.unwrap();
-    let mut next = json!({ "snapshot": { "agent": profile } });
-    crate::chats::select_agent(&mut next, Some(previous), &json!({}))?;
-    freeze_message(db, &mut next, Some(previous), &json!({}))?;
-    Ok(next)
-}
-
-#[tokio::test]
-async fn historical_chat_choices_change_only_when_the_resolved_selection_defaults_change() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store.transaction(|db| {
-        for customize_agent in [true, false] {
-            let id = agent(db, "codex")?;
-            let mut profile = db.agent(&id.to_string())?.unwrap();
-            profile.settings.model = "profile-model-a".into();
-            profile.settings.reasoning = "low".into();
-            db.save_agent(&profile)?;
-            let mut legacy = json!({ "id": crate::config::id(), "taskId": "legacy-task", "status": "failed", "snapshot": { "agent": profile } });
-            legacy["snapshot"]["agent"]["model"] = "conversation-model-b".into();
-            legacy["snapshot"]["agent"]["reasoning"] = "high".into();
-            let legacy = db.add_run_fixture(&legacy, None)?;
-            let native_target = target(customize_agent.then_some(id));
-            let current = view(db, native_target)?;
-            change(db, native_target, &current.document, vec![CodingAgentSettingChange { path: "/model_context_window".into(), value: "1000000".into() }])?;
-            let next = followup(db, id, &legacy)?;
-            assert_eq!(next["snapshot"]["agent"]["model"], "conversation-model-b");
-            assert_eq!(next["snapshot"]["agent"]["reasoning"], "high");
-            change(db, target(None), "model = 'global-model'\n", vec![])?;
-            assert_eq!(followup(db, id, &legacy)?["snapshot"]["agent"]["model"], "conversation-model-b");
-            let current = view(db, target(Some(id)))?;
-            change(db, target(Some(id)), &current.document, vec![CodingAgentSettingChange { path: "/model".into(), value: "\"agent-model-c\"".into() }])?;
-            assert_eq!(followup(db, id, &legacy)?["snapshot"]["agent"]["model"], "agent-model-c");
-            change(db, target(None), "", vec![])?;
-            let current = view(db, target(Some(id)))?;
-            change(db, target(Some(id)), &current.document, vec![CodingAgentSettingChange { path: "/model".into(), value: "null".into() }])?;
-            assert_eq!(followup(db, id, &legacy)?["snapshot"]["agent"]["model"], "");
-        }
-        Ok(())
-    }).await.unwrap();
-}
-
-#[tokio::test]
-async fn ordinary_profile_edits_update_historical_conversation_defaults() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            for field in ["model", "reasoning", "speed"] {
-                let id = agent(db, "codex")?;
-                let mut profile = db.agent(&id.to_string())?.unwrap();
-                profile.settings.model = "profile-model".into();
-                profile.settings.reasoning = "low".into();
-                profile.settings.speed = "priority".into();
-                db.save_agent(&profile)?;
-                let mut legacy = json!({ "snapshot": { "agent": profile } });
-                legacy["snapshot"]["agent"]["model"] = "conversation-model".into();
-                legacy["snapshot"]["agent"]["reasoning"] = "high".into();
-                legacy["snapshot"]["agent"]["speed"] = "standard".into();
-                match field {
-                    "model" => profile.settings.model = "changed-model".into(),
-                    "reasoning" => profile.settings.reasoning = "medium".into(),
-                    "speed" => profile.settings.speed = "".into(),
-                    _ => unreachable!(),
-                }
-                validate_profile(db, &profile)?;
-                crate::agent_grants::save_profile(
-                    db,
-                    profile.clone(),
-                    false,
-                    &[],
-                    &crate::conversation_writers::EntryWriter::Unknown,
-                )?;
-                let next = followup(db, id, &legacy)?;
-                let settings = serde_json::to_value(&profile.settings)?;
-                assert_eq!(
-                    text(&next["snapshot"]["agent"], field),
-                    text(&settings, field)
-                );
-                let continued = followup(db, id, &next)?;
-                assert_eq!(
-                    text(&continued["snapshot"]["agent"], field),
-                    text(&settings, field)
-                );
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 async fn ordinary_profile_resets_clear_secondary_native_overrides_and_removals() {
     let root = tempfile::tempdir().unwrap();
@@ -638,36 +545,6 @@ async fn ordinary_profile_resets_clear_secondary_native_overrides_and_removals()
         })
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn historical_transfer_keeps_its_selection_before_adopting_destination_preferences() {
-    let root = tempfile::tempdir().unwrap();
-    let store = Store::open(root.path()).unwrap();
-    store.transaction(|db| {
-        let source = agent(db, "codex")?;
-        let destination = agent(db, "codex")?;
-        for id in [source, destination] {
-            let mut profile = db.agent(&id.to_string())?.unwrap();
-            profile.settings.access.backend = "firecracker".into();
-            db.save_agent(&profile)?;
-        }
-        let profile = db.agent(&source.to_string())?.unwrap();
-        let mut legacy = json!({ "id": crate::config::id(), "taskId": "legacy-transfer", "status": "failed", "snapshot": { "agent": profile } });
-        legacy["snapshot"]["agent"]["model"] = "conversation-model".into();
-        legacy["snapshot"]["agent"]["reasoning"] = "high".into();
-        let legacy = db.add_run_fixture(&legacy, None)?;
-        change(db, target(Some(destination)), "model = 'destination-model'\n", vec![])?;
-        crate::agent_merge::merge(db, &MergeAgentsInput { source_id: source, target_id: destination, confirm: true }, &[])?;
-        let transferred = db.run(text(&legacy, "id"))?.unwrap();
-        let next = followup(db, destination, &transferred)?;
-        assert_eq!(next["snapshot"]["agent"]["model"], "conversation-model");
-        assert_eq!(next["snapshot"]["agent"]["reasoning"], "high");
-        let current = view(db, target(Some(destination)))?;
-        change(db, target(Some(destination)), &current.document, vec![CodingAgentSettingChange { path: "/model".into(), value: "\"changed-destination\"".into() }])?;
-        assert_eq!(followup(db, destination, &next)?["snapshot"]["agent"]["model"], "changed-destination");
-        Ok(())
-    }).await.unwrap();
 }
 
 #[test]
@@ -1270,7 +1147,7 @@ async fn native_configuration_storage_measurement() {
             .unwrap();
     }
     let write_us = writes.elapsed().as_micros() / 100;
-    let bytes = store.read(|db| Ok(db.0.query_row("SELECT sum(length(CAST(document AS BLOB))+length(CAST(presentation AS BLOB))+length(CAST(removed AS BLOB))+length(CAST(revision AS BLOB))+length(CAST(coalesce(legacy_baseline,'') AS BLOB))) FROM coding_agent_configurations", [], |row| row.get::<_, i64>(0))?)).await.unwrap();
+    let bytes = store.read(|db| Ok(db.0.query_row("SELECT sum(length(CAST(document AS BLOB))+length(CAST(presentation AS BLOB))+length(CAST(removed AS BLOB))+length(CAST(revision AS BLOB))) FROM coding_agent_configurations", [], |row| row.get::<_, i64>(0))?)).await.unwrap();
     drop(store);
     let cold = Instant::now();
     for _ in 0..25 {

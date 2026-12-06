@@ -75,7 +75,7 @@ pub struct RunCheckpoint {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launched: Option<bool>,
     /// The chat message (or wakeup) whose turn last launched a process, empty for a launch
-    /// without one, such as a mission's. A turn's own message the agent never received goes
+    /// without one. A turn's own message the agent never received goes
     /// back to its author (ADR-0091).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launched_turn: Option<String>,
@@ -122,9 +122,6 @@ pub struct RunCheckpoint {
     /// `null` means the run has no time limit; absent means its budget is spent.
     #[serde(default, with = "nullable", skip_serializing_if = "Option::is_none")]
     pub remaining_ms: Nullable<i64>,
-    /// This migrated mission wakeup keeps the previous turn's execution budget.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) migrated_mission_wakeup_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
     #[serde(default, with = "nullable", skip_serializing_if = "Option::is_none")]
@@ -186,10 +183,7 @@ pub struct RunCheckpoint {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_controller_turn: Option<String>,
     /// Per-turn failure proof from the controller. The environment may still live.
-    #[serde(
-        alias = "antigravityReceiptConfirmed",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) turn_failure_confirmed: Option<bool>,
     /// A classified turn.failed durably recorded for this exact managed attempt.
     #[serde(skip_serializing_if = "Option::is_none")]

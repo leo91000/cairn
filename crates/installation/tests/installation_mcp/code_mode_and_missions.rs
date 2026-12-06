@@ -598,7 +598,6 @@ async fn backend_migration_tools_match_and_recheck_management_grants() {
             )
             .await;
             assert_eq!(denied["result"]["isError"], true, "{denied}");
-            assert!(s.store.run(&run).await.unwrap()["backendMigration"].is_null());
         }
     }
     let read = common::relay_fixture::grant(&s, &["read"]).await;

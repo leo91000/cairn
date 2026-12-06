@@ -149,7 +149,7 @@ impl StorageEntity for MeasuredQuestion {
     }
 
     fn reference_schema(db: &Connection) {
-        db.execute_batch("DROP TABLE question_options; DROP TABLE question_fields; DROP TABLE question_import_metadata; DROP TABLE chat_questions; DROP TABLE kv;
+        db.execute_batch("DROP TABLE question_options; DROP TABLE question_fields; DROP TABLE chat_questions; DROP TABLE kv;
 CREATE TABLE kv(key TEXT PRIMARY KEY CHECK(key NOT LIKE 'run-checkpoint:%' AND key NOT LIKE 'chat-coding-agent:%' AND key NOT LIKE 'chat-coding-agent-request:%' AND key!='conversation-expiration'),data TEXT NOT NULL,expires INTEGER);").unwrap();
     }
 
@@ -676,23 +676,9 @@ async fn a8_private_answer_storage_layouts() {
                 .map(|f| {
                     (
                         format!("field-{f}"),
-                        if n % 4 == 0 && f < 2 {
-                            cairn_installation::chats::MessageAnswer::Legacy(if f == 0 {
-                                vec![
-                                    "Synthetic historical free text. ".repeat(8),
-                                    "Second choice".into(),
-                                    "Synthetic historical free text. ".repeat(8),
-                                ]
-                            } else {
-                                vec![]
-                            })
-                        } else {
-                            cairn_installation::chats::MessageAnswer::Current(
-                                cairn_contracts::QuestionAnswer {
-                                    selected: vec!["second".into(), "first".into()],
-                                    comment: "Synthetic private questionnaire answer. ".repeat(12),
-                                },
-                            )
+                        cairn_contracts::QuestionAnswer {
+                            selected: vec!["second".into(), "first".into()],
+                            comment: "Synthetic private questionnaire answer. ".repeat(12),
                         },
                     )
                 })

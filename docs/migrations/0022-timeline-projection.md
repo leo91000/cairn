@@ -1,8 +1,7 @@
 # Installation database 21 → 22
 
 This guide describes a historical migration in the schema-37 manager at
-`a0109b792fa43d2e076073f34901d57eae2e3615`. See the current
-[upgrade procedure](../PRODUCTION-CAIRN.md#data-preserving-upgrades) for schema 38.
+`a0109b792fa43d2e076073f34901d57eae2e3615`.
 
 `Store::open` upgrades version 21 before starting database actors or serving
 requests. Versions 11 to 20 first follow their existing migrations to version 21, including the runs projection, plugin hooks and progress migrations.

@@ -43,30 +43,8 @@ fn inactive_due(chat: &Conversation, cutoff: Option<i64>) -> bool {
             .is_some_and(|(cutoff, activity)| activity <= cutoff)
 }
 
-fn activity_for_retention(
-    db: &Db<'_>,
-    chat: &Conversation,
-    cutoff: Option<i64>,
-) -> Result<Option<i64>> {
-    let Some(cutoff) = cutoff.filter(|_| inactive_due(chat, cutoff)) else {
-        return Ok(None);
-    };
-    // Missions were outside conversation retention in v38. Preserve their
-    // activity timestamp and let retention start at the upgrade instead.
-    let retention_started_at: Option<i64> = db.0.query_row(
-        "SELECT MAX(json_extract(origin,'$.retentionStartedAt'))
-         FROM hook_rule_conversations WHERE chat_id=?1",
-        [&chat.id],
-        |row| row.get(0),
-    )?;
-    Ok(chat
-        .last_activity_at
-        .max(retention_started_at)
-        .filter(|at| *at <= cutoff))
-}
-
-fn expiration_due(db: &Db<'_>, chat: &Conversation, cutoff: Option<i64>) -> Result<bool> {
-    Ok(activity_for_retention(db, chat, cutoff)?.is_some())
+fn activity_for_retention(chat: &Conversation, cutoff: Option<i64>) -> Option<i64> {
+    chat.last_activity_at.filter(|_| inactive_due(chat, cutoff))
 }
 
 pub use cairn_contracts::ConversationLifecycle as Lifecycle;
@@ -520,7 +498,7 @@ pub(crate) fn pressure_victim(
         return Ok(None);
     };
     let cutoff = Some(sampled_at);
-    let Some(activity) = activity_for_retention(db, &chat, cutoff)? else {
+    let Some(activity) = activity_for_retention(&chat, cutoff) else {
         return Ok(None);
     };
     let Some(run) = db.run_state(run_id)? else {
@@ -551,7 +529,7 @@ fn expire_inactive(db: &Db<'_>, id: &str) -> Result<bool> {
         return Ok(false);
     };
     let cutoff = cutoff(&retention(db)?);
-    if !expiration_due(db, &chat, cutoff)? {
+    if !inactive_due(&chat, cutoff) {
         return Ok(false);
     }
     let run_id = chat.run_id.as_deref().unwrap_or("");
@@ -599,7 +577,7 @@ impl Service {
                     cutoff.is_some() && policy.native_start_reserve.unwrap_or_default() > 0;
                 let mut due = Vec::new();
                 for chat in db.conversations()? {
-                    if purge_due(&chat) || expiration_due(db, &chat, cutoff)? {
+                    if purge_due(&chat) || inactive_due(&chat, cutoff) {
                         due.push(chat);
                     }
                 }
@@ -1013,77 +991,5 @@ mod tests {
             })
             .await
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn pressure_ranks_a_migrated_mission_from_the_upgrade() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store.transaction(|db| {
-            let node = crate::config::id();
-            let upgrade = now();
-            let mut runs = Vec::new();
-            for days in [8, 2] {
-                let run = crate::config::id();
-                let chat = crate::config::id();
-                let activity = upgrade - days * DAY;
-                db.add_run_fixture(
-                    &json!({
-                        "id": run, "taskId": chat, "status": "succeeded",
-                        "createdAt": activity, "finishedAt": activity,
-                    }),
-                    None,
-                )?;
-                db.update_run_placement(
-                    &run,
-                    crate::nodes::run_placement::PlacementChanges {
-                        node_id: Some(Some(node.clone())),
-                        ..Default::default()
-                    },
-                )?;
-                db.save_conversation_boundary(&json!({
-                    "id": chat, "runId": run, "lastActivityAt": activity,
-                }))?;
-                if days == 8 {
-                    db.0.execute(
-                        "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,created_at)
-                         VALUES(?1,'fixture-owner',?2,?3,?4,?5)",
-                        rusqlite::params![chat, crate::config::MAIN_AGENT_ID, crate::config::id(),
-                            json!({ "retentionStartedAt": upgrade }).to_string(), activity],
-                    )?;
-                }
-                runs.push(run);
-            }
-            assert_eq!(pressure_victim(db, &runs[0], &node, upgrade - 1)?, None);
-            assert_eq!(pressure_victim(db, &runs[0], &node, upgrade)?, Some(upgrade));
-            assert_eq!(pressure_victim(db, &runs[1], &node, upgrade)?, Some(upgrade - 2 * DAY));
-            Ok(())
-        }).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn inactivity_for_a_migrated_mission_starts_at_the_upgrade() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store.transaction(|db| {
-            let chat = crate::config::id();
-            let upgrade = now();
-            let activity = upgrade - 8 * DAY;
-            db.save_conversation_boundary(&json!({ "id": chat, "lastActivityAt": activity }))?;
-            db.0.execute(
-                "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,created_at)
-                 VALUES(?1,'fixture-owner',?2,?3,?4,?5)",
-                rusqlite::params![chat, crate::config::MAIN_AGENT_ID, crate::config::id(),
-                    json!({ "retentionStartedAt": upgrade }).to_string(), activity],
-            )?;
-            assert!(!expire_inactive(db, &chat)?);
-            assert_eq!(db.conversation(&chat)?.unwrap().last_activity_at, Some(activity));
-            db.0.execute(
-                "UPDATE hook_rule_conversations SET origin=json_set(origin,'$.retentionStartedAt',?2) WHERE chat_id=?1",
-                rusqlite::params![chat, activity],
-            )?;
-            assert!(expire_inactive(db, &chat)?);
-            Ok(())
-        }).await.unwrap();
     }
 }

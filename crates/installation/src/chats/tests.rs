@@ -1321,8 +1321,8 @@ async fn continuation_consumes_chat_and_checkpoint_fresh_session_requests_once()
                     db.save_conversation_boundary(&chat)?;
                     db.save_question(&serde_json::from_value(json!({
                         "id": "old-session", "chatId":"chat", "runId":"run",
-                        "source":"codex", "status":"pending", "blocking":true,
-                        "fields":[{"id":"field","title":"Question from previous session"}],
+                        "source":"cairn", "status":"pending", "blocking":true,
+                        "fields":[{"id":"field","title":"Question awaiting an answer"}],
                     }))?)?;
                     let mut prepared = json!({ "isolated": isolated, "workspace": "preserved" });
                     if native {
@@ -1364,8 +1364,8 @@ async fn continuation_consumes_chat_and_checkpoint_fresh_session_requests_once()
                     assert_eq!(chat["sessionRestartRequested"], false);
                     let question =
                         serde_json::to_value(db.question("chat", "old-session")?.unwrap())?;
-                    assert_eq!(question["status"], "cancelled");
-                    assert_eq!(question["blocking"], false);
+                    assert_eq!(question["status"], "pending");
+                    assert_eq!(question["blocking"], true);
 
                     // A later ordinary continuation resumes the newly established session.
                     let _resumed = db.change_run(
@@ -1406,68 +1406,6 @@ async fn continuation_consumes_chat_and_checkpoint_fresh_session_requests_once()
                 .await
                 .unwrap();
         }
-    }
-}
-
-#[tokio::test]
-async fn codex_threads_of_missions_continued_in_chat_receive_the_interactive_rule() {
-    // Provider, thread the mission started, and whether each turn carries the rule.
-    for (provider, source, expected) in [
-        ("codex", Some("thread"), true),
-        ("codex", Some("earlier-thread"), false),
-        ("codex", None, false),
-        ("claude", Some("thread"), false),
-    ] {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store
-            .transaction(move |db| {
-                let mut run = json!({
-                    "id": "run",
-                    "taskId": "chat",
-                    "createdAt": 0,
-                    "status": "succeeded",
-                    "trigger": "chat",
-                    "sessionId": "thread",
-                    "snapshot": { "agent": { "provider": provider } },
-                });
-                if let Some(source) = source {
-                    run["sourceTaskPrompt"] = "Check the deployment.".into();
-                    run["sourceSessionId"] = source.into();
-                }
-                let run = db.add_run_fixture(&run, None)?;
-                db.save_checkpoint_boundary("run", &json!({ "completed": true }))?;
-                let chat = json!({ "id": "chat", "runId": "run" });
-                db.save_conversation_boundary(&chat)?;
-                // Compaction can drop earlier messages, so every turn repeats it.
-                for message in ["Now fix it", "Thanks"] {
-                    let execution = ChatExecution {
-                        message_id: message.into(),
-                        text: message.into(),
-                        attachments: Vec::new(),
-                        recovery: false,
-                        context: None,
-                        plan: false,
-                        after_plan: false,
-                        operation: None,
-                        previous: None,
-                    };
-                    continue_run(db, &chat, &run, &run, execution)?;
-                    let continued = db.run("run")?.unwrap();
-                    let turn = text(&continued["chatExecution"], "text");
-                    assert_eq!(
-                        turn.contains(crate::run_output::INTERACTIVE),
-                        expected,
-                        "{provider} {source:?}"
-                    );
-                    assert_eq!(turn.starts_with(CONTINUED_MISSION), expected);
-                    assert!(turn.ends_with(message));
-                    assert_eq!(continued["sessionId"], "thread");
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
     }
 }
 
@@ -1591,7 +1529,7 @@ async fn plan_requests_cannot_steer_a_working_turn_or_run_on_opencode() {
                     "running",
                     json!({ "messageId": "first", "plan": true }),
                 ),
-                ("legacy", "opencode", "succeeded", Value::Null),
+                ("opencode", "opencode", "succeeded", Value::Null),
             ] {
                 db.add_run_fixture(
                     &json!({
@@ -1607,7 +1545,7 @@ async fn plan_requests_cannot_steer_a_working_turn_or_run_on_opencode() {
             }
             let chat = |id: &str| json!({ "id": id, "runId": id, "agentId": claude });
             let (working, planning_chat, opencode) =
-                (chat("working"), chat("planning"), chat("legacy"));
+                (chat("working"), chat("planning"), chat("opencode"));
             let mut message = parse_message(
                 json!({ "id": id(), "text": "Plan instead", "mode": "steer", "plan": true }),
             )?;
@@ -1650,10 +1588,10 @@ async fn plan_requests_cannot_steer_a_working_turn_or_run_on_opencode() {
             message["provider"] = "".into();
             assert!(require_plan_support(db, &working, &message).is_err());
 
-            // Older clients omit the field: their messages are never plan turns.
-            let older = parse_message(json!({ "id": id(), "text": "Go" }))?;
-            assert_eq!(older["plan"], false);
-            require_plan_support(db, &opencode, &older)?;
+            // Omitting the plan request starts an ordinary turn.
+            let ordinary = parse_message(json!({ "id": id(), "text": "Go" }))?;
+            assert_eq!(ordinary["plan"], false);
+            require_plan_support(db, &opencode, &ordinary)?;
             Ok(())
         })
         .await

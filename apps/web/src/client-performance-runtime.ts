@@ -51,8 +51,6 @@ export function performanceScreen(records: readonly { path: string }[]): Perform
     return 'FIL'
   if (template.startsWith('/chats'))
     return 'CHAT'
-  if (template === '/tasks')
-    return 'MISSIONS'
   if (template.startsWith('/runs') || template.startsWith('/fil/runs'))
     return 'RUN'
   if (template.startsWith('/settings'))

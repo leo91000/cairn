@@ -129,7 +129,7 @@ data class Chat(
             )
         }
         environmentExpiredAt?.let { require(it in 0L..9007199254740991L) }
-        environmentState?.let { require(Regex("^(cleaning|expired)\$").containsMatchIn(it)) }
+        environmentState?.let { require(Regex("^expired\$").containsMatchIn(it)) }
         finishedAt?.let { require(it in 0L..9007199254740991L) }
         lastActivityAt?.let { require(it in 0L..9007199254740991L) }
         require(Regex("^(active|trash|purging)\$").containsMatchIn(lifecycle))

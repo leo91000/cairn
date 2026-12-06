@@ -612,10 +612,7 @@ pub(crate) async fn materialize(
         return Ok(None);
     };
     let seed: Seed = serde_json::from_value(value.clone()).map_err(|_| invalid())?;
-    if project["id"] != seed.project
-        || project["revision"] != seed.revision
-        || run["trigger"] != "chat"
-    {
+    if project["id"] != seed.project || project["revision"] != seed.revision {
         return Err(Error::conflict(
             "The selected project changed since this task was delegated.",
         ));

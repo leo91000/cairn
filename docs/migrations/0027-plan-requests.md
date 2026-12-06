@@ -1,8 +1,7 @@
 # Installation database 26 → 27
 
 This historical migration and its tests remain available at commit
-`8062c889e7c1107d8230823c39328ce94acf61aa`. See the current
-[upgrade procedure](../PRODUCTION-CAIRN.md#data-preserving-upgrades) for schema 38.
+`8062c889e7c1107d8230823c39328ce94acf61aa`.
 
 Plan turns ([ADR 0080](../adr/0080-plan-turns.md)) add a `plan` flag to queued and
 delivered messages, and to questions asked by a plan turn. The current main

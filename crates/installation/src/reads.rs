@@ -69,18 +69,6 @@ fn snooze_activity_at(chat: &Value) -> Option<i64> {
     activity_at(chat).max(chat["lastActivityAt"].as_i64())
 }
 
-/// Already-converted v38 chats keep their ordinary attention behavior even
-/// when an older conversation has no attested writer entries.
-fn was_ordinary_conversation(db: &Db<'_>, chat: &str) -> Result<bool> {
-    Ok(db
-        .0
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM hook_rule_conversations
-         WHERE chat_id=? AND json_extract(origin,'$.legacyRun.convertedBeforeUpgrade')=1)",
-        )?
-        .query_row([chat], |row| row.get(0))?)
-}
-
 /// Opening a synchronized conversation acknowledges a due reminder, including
 /// one for an idle conversation that has never run.
 pub(crate) fn detail_reminder(db: &Db<'_>, account: &str, chat: &mut Value) -> Result<()> {
@@ -160,11 +148,8 @@ impl Reads {
             let finished =
                 status == Some("succeeded") && chat["wakeup"].is_null() && chat["paused"] != true;
             let standalone = chat["requestedBy"].is_null();
-            let wants_attention = question
-                || blocked
-                || (standalone
-                    && (failed
-                        || (finished && (!quiet_rule || was_ordinary_conversation(db, &id)?))));
+            let wants_attention =
+                question || blocked || (standalone && (failed || (finished && !quiet_rule)));
 
             let activity_at = activity_at(chat);
             let matching_snooze = self.snoozes.get(&id).copied().filter(|snooze| {

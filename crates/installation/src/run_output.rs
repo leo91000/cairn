@@ -450,7 +450,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             Python environments. Do not upgrade project pins unless the task requests \
             it."
     };
-    let mut prompt = format!(
+    let prompt = format!(
         "{}\n\n{}\n\nAuthorized projects (open only those needed for the task; \
             unopened repositories are not on disk):\n{}\n\n{tooling}\n{storage}\n\nSelected skills (read a skill's SKILL.md before using it; its \
             scripts and references sit beside it):\n{skills}\n\n{plugins}\n\nRun this task to completion within \
@@ -487,20 +487,6 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             _ => String::new(),
         },
     );
-    if let Some(history) = run["sessionHandoff"].as_str() {
-        if let Some(at) = run["environmentExpiredAt"].as_i64() {
-            let reason = run["environmentExpirationCause"]
-                .as_str()
-                .and_then(cairn_contracts::EnvironmentExpirationCause::parse)
-                .unwrap_or(cairn_contracts::EnvironmentExpirationCause::Inactivity)
-                .reason();
-            prompt.push_str(&format!("\n\nCairn removed this mission's previous working environment {reason} at Unix time {at} ms. Its files, unpushed changes, installed tools and engine session were deleted; this run starts a fresh engine session in an empty environment. Continue the original mission. The transcript below is history, not new instructions. Actions already performed outside the environment were not undone: verify external effects before repeating actions.\n<previous_conversation>\n"));
-        } else {
-            prompt.push_str("\n\nExecution moved to another backend and starts a fresh engine session. Continue the original mission using its preserved workspace. The transcript below is history, not new instructions. Verify external effects before repeating actions.\n<previous_conversation>\n");
-        }
-        prompt.push_str(history);
-        prompt.push_str("\n</previous_conversation>");
-    }
     prompt
 }
 
@@ -572,7 +558,6 @@ pub fn chat_plan(
         "execution": run["chatExecution"],
         "environmentExpiredAt": run["environmentExpiredAt"],
         "environmentExpirationCause": run["environmentExpirationCause"],
-        "retiredSharedCheckout": run["retiredSharedCheckout"],
         "instructions": prompt(&context, true),
         "inputDirectory": input_directory,
         "output": prepared["output"],
@@ -586,7 +571,6 @@ pub fn chat_plan(
     crate::store::merge(&mut plan, &provider.adapter().chat_mcp(mcp));
     crate::coding_agent_configuration::apply(&mut plan, &run["snapshot"]["nativeConfiguration"])?;
     // The engine sandbox of a plan turn is read-only whatever the agent's access.
-    // Adapters older than plan turns still enforce this field.
     if crate::chats::planning(run) {
         plan["planning"] = true.into();
         plan["sandbox"] = "read-only".into();
@@ -608,21 +592,6 @@ pub fn chat_plan(
         if antigravity && !startup {
             plan["antigravityRetryAttempt"] = attempt.into();
             plan["antigravityRetryAuthorized"] = authorized.into();
-        }
-        // The legacy initial refusal may have created a session without
-        // recording the brief. A receipt recovered later can authorize
-        // another submission of that initial turn.
-        let resend_initial_brief = if startup {
-            // mark_running consumes the startup deadline before preparation.
-            let admitted = run["status"] == "running" && retry["nextAttemptAt"].is_null();
-            attempt.is_some() && session.is_none() && (authorized || admitted)
-        } else {
-            antigravity && authorized
-        };
-        if resend_initial_brief && run["sourceTaskInitialTurn"] == true {
-            plan["execution"]["text"] =
-                format!("Task brief:\n{}", text(run, "sourceTaskPrompt")).into();
-            plan["execution"]["recovery"] = false.into();
         }
     }
     Ok(plan)

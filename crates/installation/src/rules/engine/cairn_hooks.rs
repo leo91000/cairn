@@ -395,7 +395,6 @@ fn pending_questions(
     db: &Db<'_>,
     chat: &str,
     run: &str,
-    at: i64,
     until: Option<i64>,
     offset: usize,
     limit: usize,
@@ -403,11 +402,10 @@ fn pending_questions(
     Ok(db.0.prepare_cached(
         "SELECT q.id,o.event_cursor FROM hook_rule_question_order o JOIN chat_questions q ON q.id=o.question_id \
          WHERE q.chat_id=?1 AND q.run_id=?2 \
-         AND NOT EXISTS(SELECT 1 FROM question_import_metadata m WHERE m.question_id=q.id AND m.expires<=?3) \
          AND NOT EXISTS(SELECT 1 FROM hook_rule_reported_questions r WHERE r.question_id=q.id) \
-         AND (?4 IS NULL OR o.event_cursor<?4) \
-         ORDER BY o.event_cursor,q.id LIMIT ?6 OFFSET ?5",
-    )?.query_map(params![chat,run,at,until,offset as i64,limit as i64], |row|Ok((row.get(0)?,row.get(1)?)))?
+         AND (?3 IS NULL OR o.event_cursor<?3) \
+         ORDER BY o.event_cursor,q.id LIMIT ?5 OFFSET ?4",
+    )?.query_map(params![chat,run,until,offset as i64,limit as i64], |row|Ok((row.get(0)?,row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -441,7 +439,7 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
     let mut cursor = if same_run { bound.cursor } else { 0 };
     let mut emissions = Vec::new();
     let mut questions = Vec::new();
-    for (id, after_event) in pending_questions(db, chat, &run, at, None, 0, QUESTIONS_PER_PASS)? {
+    for (id, after_event) in pending_questions(db, chat, &run, None, 0, QUESTIONS_PER_PASS)? {
         if let Some(question) = db.question(chat, &id)? {
             questions.push(AskedQuestion {
                 definition: question,
@@ -482,7 +480,7 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
         // The page is ordered: a later page cannot precede this boundary
         // unless every element of this full page precedes it already.
         if included == QUESTIONS_PER_PASS
-            && !pending_questions(db, chat, &run, at, Some(id), included, 1)?.is_empty()
+            && !pending_questions(db, chat, &run, Some(id), included, 1)?.is_empty()
         {
             complete = false;
             break;
@@ -812,12 +810,10 @@ pub(super) async fn observe(s: &Service) -> Result<bool> {
                      OR EXISTS(SELECT 1 FROM events e WHERE e.run_id=c.run_id AND e.id>k.cursor) \
                      OR EXISTS(SELECT 1 FROM hook_rule_question_order o JOIN chat_questions q ON q.id=o.question_id \
                        WHERE q.chat_id=k.chat_id AND q.run_id=c.run_id \
-                       AND NOT EXISTS(SELECT 1 FROM question_import_metadata m \
-                         WHERE m.question_id=q.id AND m.expires<=?1) \
                        AND NOT EXISTS(SELECT 1 FROM hook_rule_reported_questions r WHERE r.question_id=q.id))) \
                      ORDER BY k.chat_id",
                 )?
-                .query_map([at], |row| row.get::<_, String>(0))?
+                .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut due = Vec::new();
             for chat in chats {

@@ -9,14 +9,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun EnvironmentExpirationNotice(state: String, error: String?) {
+internal fun EnvironmentExpirationNotice(error: String?) {
     Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
         Text("Environnement de travail expiré", style = MaterialTheme.typography.titleSmall)
         Text(
-            if (state == "cleaning")
-                "Suppression de l’ancien environnement. Attendez la fin du nettoyage avant d’envoyer un message."
-            else
-                "L’environnement de travail a expiré. Votre prochain message crée un nouvel environnement à partir de l’historique de la conversation.",
+            "L’environnement de travail a expiré. Votre prochain message crée un nouvel environnement à partir de l’historique de la conversation.",
             style = MaterialTheme.typography.bodyMedium,
         )
         Text(

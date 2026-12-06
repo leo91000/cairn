@@ -1,8 +1,7 @@
 # 0017 — Conversation attachment quota reservations
 
 This historical migration and its tests remain available at commit
-`a0109b792fa43d2e076073f34901d57eae2e3615`. See the current
-[upgrade procedure](../PRODUCTION-CAIRN.md#data-preserving-upgrades) for schema 38.
+`a0109b792fa43d2e076073f34901d57eae2e3615`.
 
 Version 16 upgrades to 17 automatically in `Store::open`, before the SQL actors
 start. The v16 fixture was produced by the real Store and Service at `b9cd3c2a`,

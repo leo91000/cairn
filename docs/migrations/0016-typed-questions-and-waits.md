@@ -1,8 +1,7 @@
 # Installation database 15 → 16
 
 This historical migration and its tests remain available at commit
-`a0109b792fa43d2e076073f34901d57eae2e3615`. See the current
-[upgrade procedure](../PRODUCTION-CAIRN.md#data-preserving-upgrades) for schema 38.
+`a0109b792fa43d2e076073f34901d57eae2e3615`.
 
 `Store::open` upgrades version 15 before starting database actors or serving
 requests. The upgrade uses one immediate SQLite transaction. As for other
@@ -61,29 +60,3 @@ commit identities, event envelopes, ordering and timestamps remain intact.
 Unknown condition kinds and explicitly invalid plugin identities still fail
 atomically. Synthetic regression fixtures cover the historical event shape,
 group results, run continuation snapshots, absence of reactivation and rollback.
-
-## Private Store-only rehearsal
-
-Build the test-only `browser_fixture` binary from the historical commit above
-(`cargo build --locked -p cairn-installation --example browser_fixture`) or use
-that commit's full-CI `browser-backend` artifact. That revision's
-`upgradeStoreCopy` runs before Config, Service, Vault, credential refresh and
-network setup. It opens a schema-15 copy and upgrades it to schema 37.
-
-Use only a private, consistent **offline copy** of the installation database,
-with the original backup retained unchanged. Never point this operation at the
-live directory, even when the installed manager is stopped. For example:
-
-```sh
-browser_fixture <<'JSON'
-{"operation":"upgradeStoreCopy","args":["/private/rehearsal-copy"]}
-JSON
-```
-
-No config or credentials are needed. The directory must already contain
-`manager.db`; a missing database fails without creating one. The command opens
-only the real Store, runs its ordinary migrations, and reports `versionBefore`,
-`versionAfter`, `quickCheck` and `foreignKeyCheck`. Its output contains no row
-contents or identities. Failure returns a fixed diagnostic, without printing
-the underlying private error. Check that the source backup remains unchanged
-and the copy reaches the expected version before attempting the real upgrade.

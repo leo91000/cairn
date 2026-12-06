@@ -334,40 +334,43 @@ pub(crate) async fn preview_live(
     refresh_authority(s, &chat).await?;
     authorize.recheck().await?;
     let (chat_id, origin) = (chat_id.to_owned(), origin());
-    s.store.read(move |db| {
-        authorize.authorize(db)?;
-        let (chat, run, agent, automatic) = chat_run(db, &chat_id)?;
-        let from = backend(&run["snapshot"]["agent"]);
-        let to = backend(&agent);
-        let mut nodes = Vec::new();
-        let mut reason = Value::Null;
-        if from != to {
-            match prospective(db, &run, &agent, &origin) {
-                Ok(proposed) => for node in db.nodes_boundary()? {
-                    if allowed(db, &proposed, &node)? {
-                        nodes.push(json!({ "id": node["id"], "name": node["name"] }));
+    s.store
+        .read(move |db| {
+            authorize.authorize(db)?;
+            let (chat, run, agent, automatic) = chat_run(db, &chat_id)?;
+            let from = backend(&run["snapshot"]["agent"]);
+            let to = backend(&agent);
+            let mut nodes = Vec::new();
+            let mut reason = Value::Null;
+            if from != to {
+                match prospective(db, &run, &agent, &origin) {
+                    Ok(proposed) => {
+                        for node in db.nodes_boundary()? {
+                            if allowed(db, &proposed, &node)? {
+                                nodes.push(json!({ "id": node["id"], "name": node["name"] }));
+                            }
+                        }
                     }
-                },
-                Err(error) => reason = error.message.into(),
+                    Err(error) => reason = error.message.into(),
+                }
             }
-        }
-        let expired = run["environmentState"] == "expired";
-        Ok(json!({
-            "chatId": chat["id"],
-            "mission": chat["mission"] == true,
-            "fromBackend": from,
-            "toBackend": to,
-            "required": !automatic && from != to,
-            "optional": automatic && from != to,
-            "environmentExpired": expired,
-            // Present while the environment exists: a change discards its working files.
-            "warning": if expired { Value::Null } else { WARNING.into() },
-            "nodes": nodes,
-            "reason": reason,
-            "pending": crate::environment_expiration::pending(db, text(&run, "id"))?,
-            "error": if run["backendMigrationError"].is_string() { run["backendMigrationError"].clone() } else { run["movementError"].clone() },
-        }))
-    }).await
+            let expired = run["environmentState"] == "expired";
+            Ok(json!({
+                "chatId": chat["id"],
+                "fromBackend": from,
+                "toBackend": to,
+                "required": !automatic && from != to,
+                "optional": automatic && from != to,
+                "environmentExpired": expired,
+                // Present while the environment exists: a change discards its working files.
+                "warning": if expired { Value::Null } else { WARNING.into() },
+                "nodes": nodes,
+                "reason": reason,
+                "pending": crate::environment_expiration::pending(db, text(&run, "id"))?,
+                "error": run["movementError"],
+            }))
+        })
+        .await
 }
 
 impl Service {
@@ -488,37 +491,6 @@ impl Service {
     }
 }
 
-/// Conversions of an earlier version cannot finish after an update: the original
-/// environment stays where it is, and the conversation leaves its migration pause.
-pub(crate) fn abandon_legacy_conversions(db: &Db<'_>) -> Result<()> {
-    let runs = db.json_rows(
-        "SELECT data FROM run_views AS runs WHERE json_type(boundary,'$.backendMigration')='object'",
-        [],
-    )?;
-    for run in runs {
-        let id = text(&run, "id");
-        let migration = &run["backendMigration"];
-        if let Some(reservation) = migration["reservationId"].as_str() {
-            nodes::placement::release_in(db, reservation)?;
-        }
-        db.update_run_boundary(
-            id,
-            &json!({
-                "backendMigration": null,
-                "resumeMissionAfterConversion": null,
-                "backendMigrationError": "This backend migration was stopped by an update. Changing backend now discards the working files; confirm a new migration to continue.",
-            }),
-        )?;
-        if let Some(mut chat) = crate::chats::chat_for_run(db, id)?
-            && migration["paused"].is_boolean()
-        {
-            chat["paused"] = migration["paused"].clone();
-            db.save_conversation_boundary(&chat)?;
-        }
-    }
-    Ok(())
-}
-
 /// Records the destination backend and authority of an existing environment, whose
 /// expiration follows in the same transaction.
 fn change_backend(
@@ -530,7 +502,7 @@ fn change_backend(
 ) -> Result<()> {
     let run_id = text(&chat, "runId").to_owned();
     let to = backend(&proposed["snapshot"]["agent"]);
-    let mut boundary = json!({ "backendMigrationError": null });
+    let mut boundary = json!({});
     policy::apply(&mut boundary, proposed);
     db.change_run(
         &run_id,

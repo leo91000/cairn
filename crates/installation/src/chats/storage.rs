@@ -98,37 +98,7 @@ pub struct Message {
     pub answers: Option<std::collections::BTreeMap<String, MessageAnswer>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum MessageAnswer {
-    // Historical lists mixed selections and free text. Keep their shape and
-    // order rather than guessing which entries were choices or comments.
-    Legacy(Vec<String>),
-    Current(#[serde(deserialize_with = "answer_object")] cairn_contracts::QuestionAnswer),
-}
-
-// Serde structs can also accept positional arrays. That would reinterpret a
-// malformed historical string list as a current answer and change its shape.
-fn answer_object<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<cairn_contracts::QuestionAnswer, D::Error> {
-    struct Answer;
-    impl<'de> serde::de::Visitor<'de> for Answer {
-        type Value = cairn_contracts::QuestionAnswer;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a question answer object")
-        }
-
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            map: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            Self::Value::deserialize(serde::de::value::MapAccessDeserializer::new(map))
-        }
-    }
-    deserializer.deserialize_map(Answer)
-}
+pub use cairn_contracts::QuestionAnswer as MessageAnswer;
 
 impl std::ops::Deref for Message {
     type Target = ChatMessage;
@@ -177,7 +147,7 @@ CREATE TABLE conversations(
     native_parent_access TEXT,
     native_provenance_unknown INTEGER CHECK(native_provenance_unknown IN (0,1)),
     native_plugin_grants TEXT CHECK(native_plugin_grants IS NULL OR json_valid(native_plugin_grants)) ,
-    environment_state TEXT CHECK(environment_state IN ('cleaning','expired')),
+    environment_state TEXT CHECK(environment_state ='expired'),
     environment_expired_at INTEGER CHECK(environment_expired_at BETWEEN 0 AND 9007199254740991),
     environment_error TEXT,
     environment_retry_after INTEGER CHECK(environment_retry_after BETWEEN 0 AND 9007199254740991),

@@ -1,8 +1,7 @@
 # Installation database 13 → 14
 
 This guide describes a historical migration in the schema-37 manager at
-`a0109b792fa43d2e076073f34901d57eae2e3615`. See the current
-[upgrade procedure](../PRODUCTION-CAIRN.md#data-preserving-upgrades) for schema 38.
+`a0109b792fa43d2e076073f34901d57eae2e3615`.
 
 `Store::open` upgrades version 13 before starting database actors or serving
 requests. Stop the old manager and retain a consistent backup of `manager.db`,
