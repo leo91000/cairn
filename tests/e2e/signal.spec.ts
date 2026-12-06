@@ -993,20 +993,20 @@ isolatedWorkspaceTest('a live Needs you update keeps the focused collapsed Recen
     runId: randomUUID(),
   }))
   const deliverUpdate = Promise.withResolvers<void>()
-  let initial = true
   await page.route('**/api/chats/stream?**', async (route) => {
-    const first = initial
-    initial = false
-    if (!first)
+    const after = new URL(route.request().url()).searchParams.get('after')
+      ?? route.request().headers()['last-event-id']
+    const sendUpdate = after === '1' || after === '2'
+    if (sendUpdate)
       await deliverUpdate.promise
     await route.fulfill({
       contentType: 'text/event-stream',
-      body: `id: ${first ? 1 : 2}\nevent: batch\ndata: ${JSON.stringify({
+      body: `id: ${sendUpdate ? 2 : 1}\nevent: batch\ndata: ${JSON.stringify({
         events: [],
         state: {
           run: null,
           chat: null,
-          chats: first ? [recent] : [...failed, recent],
+          chats: sendUpdate ? [...failed, recent] : [recent],
           artifacts: [],
         },
         reset: true,
@@ -1055,7 +1055,11 @@ isolatedWorkspaceTest('a scrolled-away Fil row menu returns keyboard focus insid
 
   const scrollport = page.locator('[data-fil-scroller]')
   const bounds = (await scrollport.boundingBox())!
-  await page.mouse.move(bounds.x + 14, bounds.y + bounds.height / 2)
+  const menuBounds = (await menu.boundingBox())!
+  const wheelY = menuBounds.y + menuBounds.height + 16 < bounds.y + bounds.height
+    ? bounds.y + bounds.height - 14
+    : bounds.y + 14
+  await page.mouse.move(bounds.x + 14, wheelY)
   await page.mouse.wheel(0, 500)
   await expect(menu).toBeHidden()
   await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
@@ -1096,20 +1100,20 @@ isolatedWorkspaceTest('a later live update still reveals a settled scrolled-away
     finishedAt: now + (index + 1) * 1000,
   }))
   const deliverUpdate = Promise.withResolvers<void>()
-  let initial = true
   await page.route('**/api/chats/stream?**', async (route) => {
-    const first = initial
-    initial = false
-    if (!first)
+    const after = new URL(route.request().url()).searchParams.get('after')
+      ?? route.request().headers()['last-event-id']
+    const sendUpdate = after === '1' || after === '2'
+    if (sendUpdate)
       await deliverUpdate.promise
     await route.fulfill({
       contentType: 'text/event-stream',
-      body: `id: ${first ? 1 : 2}\nevent: batch\ndata: ${JSON.stringify({
+      body: `id: ${sendUpdate ? 2 : 1}\nevent: batch\ndata: ${JSON.stringify({
         events: [],
         state: {
           run: null,
           chat: null,
-          chats: first ? recentChats : [...liveAttention, ...recentChats],
+          chats: sendUpdate ? [...liveAttention, ...recentChats] : recentChats,
           artifacts: [],
         },
         reset: true,
@@ -1128,7 +1132,11 @@ isolatedWorkspaceTest('a later live update still reveals a settled scrolled-away
 
     const scrollport = page.locator('[data-fil-scroller]')
     const bounds = (await scrollport.boundingBox())!
-    await page.mouse.move(bounds.x + 14, bounds.y + bounds.height / 2)
+    const menuBounds = (await menu.boundingBox())!
+    const wheelY = menuBounds.y + menuBounds.height + 16 < bounds.y + bounds.height
+      ? bounds.y + bounds.height - 14
+      : bounds.y + 14
+    await page.mouse.move(bounds.x + 14, wheelY)
     await page.mouse.wheel(0, 500)
     await expect(menu).toBeHidden()
     await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
@@ -1181,20 +1189,20 @@ isolatedWorkspaceTest('a live Needs you update moves the open Unread actions men
     runId: randomUUID(),
   }
   const deliverUpdate = Promise.withResolvers<void>()
-  let initial = true
   await page.route('**/api/chats/stream?**', async (route) => {
-    const first = initial
-    initial = false
-    if (!first)
+    const after = new URL(route.request().url()).searchParams.get('after')
+      ?? route.request().headers()['last-event-id']
+    const sendUpdate = after === '1' || after === '2'
+    if (sendUpdate)
       await deliverUpdate.promise
     await route.fulfill({
       contentType: 'text/event-stream',
-      body: `id: ${first ? 1 : 2}\nevent: batch\ndata: ${JSON.stringify({
+      body: `id: ${sendUpdate ? 2 : 1}\nevent: batch\ndata: ${JSON.stringify({
         events: [],
         state: {
           run: null,
           chat: null,
-          chats: first ? [unread] : [failed, unread],
+          chats: sendUpdate ? [failed, unread] : [unread],
           artifacts: [],
         },
         reset: true,
