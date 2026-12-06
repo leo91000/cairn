@@ -49,12 +49,12 @@ impl Controller {
             DISK_RECOVERY_WINDOW_MS, resume_deadline_elapsed, resume_paused_by_storage,
             resume_waiting_for_quota,
         };
-        let sampled = crate::nodes::boot_ms();
         let sample = if quota_required {
             self.resume_quota_sample(id).await
         } else {
             None
         };
+        let sampled = crate::nodes::boot_ms();
         let deadline = self.continuation_deadline(id, boot, cutoff).await;
         let Some(deadline) = deadline.filter(|until| *until > crate::nodes::boot_ms()) else {
             return Err(resume_deadline_elapsed());

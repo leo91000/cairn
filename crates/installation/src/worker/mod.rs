@@ -620,17 +620,19 @@ mod tests {
     async fn retirement_and_restart_keep_the_parked_native_wakeup_cutoff() {
         use crate::run_fixture::DbRunFixture;
 
-        for (restarting, paused, deferred) in [
-            (false, false, false),
-            (true, false, false),
-            (true, true, false),
-            (false, true, true),
+        for (restarting, paused, deferred, expired) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, false),
+            (false, true, true, false),
+            (true, false, true, true),
+            (true, true, true, true),
         ] {
             let root = tempfile::tempdir().unwrap();
             let store = Store::open(root.path()).unwrap();
             store
             .transaction(move |db| {
-                let deadline = now() + 60_000;
+                let deadline = now() + if expired { -1_000 } else { 60_000 };
                 db.add_run_fixture(
                     &json!({
                         "id": "run", "taskId": "chat", "status": "succeeded", "trigger": "chat",

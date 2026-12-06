@@ -786,10 +786,14 @@ pub(super) async fn publish_inbox(
     let Some(claim) = claim else {
         return crate::skills::atomic_write(&target, &bytes).await;
     };
-    let directory = directory.to_owned();
+    // Keep uncommitted content out of the directory exported to remote nodes.
+    let staging = directory
+        .parent()
+        .ok_or_else(|| Error::bad("The steering inbox needs a run directory."))?
+        .to_owned();
     let staged = tokio::task::spawn_blocking(move || -> Result<_> {
         use std::io::Write;
-        let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+        let mut file = tempfile::NamedTempFile::new_in(&staging)?;
         file.write_all(&bytes)?;
         file.as_file().sync_all()?;
         Ok(file)

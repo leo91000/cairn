@@ -393,19 +393,19 @@ impl RunCheckpoint {
         run_id: &str,
         attempt: &str,
         deadline: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.runner_id() != Some(attempt) {
-            return Ok(());
+            return Ok(false);
         }
         let Some(run) = db.run(run_id)? else {
-            return Ok(());
+            return Ok(false);
         };
         if run["status"] != cairn_contracts::RunStatus::Succeeded
             || !run["sessionId"].is_string()
             || !run["cancelRequestedAt"].is_null()
             || !self.native_execution(&run)
         {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(chat) = db.conversation_for_run(run_id)?
             && chat.lifecycle == cairn_contracts::ConversationLifecycle::Active
@@ -428,8 +428,9 @@ impl RunCheckpoint {
                 id: wake.id,
                 deadline,
             });
+            return Ok(deadline.is_none());
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn manual_antigravity_resume_pending(&self, message_id: &str) -> bool {

@@ -271,6 +271,14 @@ pub(super) fn settle_retirement(
             .or(Some(DEADLINE_MESSAGE)),
         Retirement::Interrupted(message) => Some(message),
     };
+    let parked_past_hold = if matches!(reason, Retirement::Deadline)
+        && observed_control_failure.is_none()
+        && let Some(attempt) = saved.runner_id().map(str::to_owned)
+    {
+        saved.remember_native_wake(db, id, &attempt, held_deadline)?
+    } else {
+        false
+    };
     let settled = if run.cancel_requested_at.is_some() {
         Settled::failure(RunStatus::Cancelled, "Background work was stopped.")
     } else if let Some(message) = interruption {
@@ -279,9 +287,11 @@ pub(super) fn settle_retirement(
         // applies when a separate error interrupted supervision.
         if matches!(reason, Retirement::Deadline)
             && observed_control_failure.is_none()
-            && completed_chat(db, &run)?
+            && (parked_past_hold || completed_chat(db, &run)?)
         {
-            db.event(id, &EventKind::Diagnostic, message, None)?;
+            if !parked_past_hold {
+                db.event(id, &EventKind::Diagnostic, message, None)?;
+            }
             Settled::from_state(&run)
         } else {
             crate::chats::continuation::cancel_for_run(db, id)?;
