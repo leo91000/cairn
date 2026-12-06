@@ -362,6 +362,16 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
                     let wait_returned = wait_returned.clone();
                     let delivery = delivery.clone();
                     async move {
+                        if let Some((attempt, turn)) = request
+                            .uri()
+                            .path()
+                            .strip_prefix("/runs/")
+                            .and_then(|path| path.split_once("/turn/"))
+                            && !turn.ends_with("/start")
+                        {
+                            wait_returned.store(true, Ordering::SeqCst);
+                            return fixture_turn_receipt(attempt, turn, 0, 2);
+                        }
                         if request.uri().path().ends_with("/wait") {
                             wait_returned.store(true, Ordering::SeqCst);
                             return Json(json!({ "StatusCode": 0 })).into_response();
@@ -388,16 +398,14 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
                                     json!({ "type": "turn.completed", "usage": {} })
                                 ));
                             }
-                            let frame = format!(
-                                "{}\n",
-                                json!({
-                                    "type": "output",
-                                    "stderr": false,
-                                    "data": STANDARD.encode(output),
-                                })
-                            );
+                            let frame = format!("{}\n", fixture_log_packet(output));
+                            let offset = request
+                                .uri()
+                                .query()
+                                .and_then(|query| query.strip_prefix("offset="));
+                            let stage = u8::from(offset == Some("1"));
                             let stream = futures_util::stream::unfold(
-                                (0, store, id, wait_returned, frame),
+                                (stage, store, id, wait_returned, frame),
                                 move |(stage, store, id, wait_returned, frame)| async move {
                                     if stage == 0 {
                                         let bytes = axum::body::Bytes::from(frame.clone());
@@ -440,7 +448,7 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
                                     None
                                 },
                             );
-                            return Body::from_stream(stream).into_response();
+                            return fixture_log_response(Body::from_stream(stream));
                         }
                         serve_controller(state, request).await
                     }
@@ -804,7 +812,12 @@ async fn managed_provider_retries_do_not_spend_controller_recoveries() {
                 };
                 let output = format!("{}\n{}\n", json!({ "type": "thread.started", "thread_id": "fixture-session" }),
                                      json!({ "type": "turn.failed", "error": error }));
-                return Body::from(format!("{}\n", json!({ "type": "output", "stderr": false, "data": STANDARD.encode(output) }))).into_response();
+                return fixture_log_response(Body::from(format!("{}\n", fixture_log_packet(output))));
+            }
+            if let Some((attempt, turn)) = path.strip_prefix("/runs/").and_then(|path| path.split_once("/turn/"))
+                && !turn.ends_with("/start")
+            {
+                return fixture_turn_receipt(attempt, turn, 1, 1);
             }
             if path.ends_with("/wait") {
                 return Json(json!({ "StatusCode": 1 })).into_response();
@@ -914,6 +927,12 @@ async fn confirmed_provider_failure_survives_later_output_truncation_and_restart
         });
         let app = Router::new().fallback(any(move |state: State<Arc<Controller>>, request: Request| async move {
         let path = request.uri().path().to_owned();
+        if let Some((attempt, turn)) = path.strip_prefix("/runs/").and_then(|path| path.split_once("/turn/"))
+            && !turn.ends_with("/start")
+            && state.attempt_index(attempt).await == 0
+        {
+            return fixture_turn_receipt(attempt, turn, terminal, 2);
+        }
         if path.ends_with("/logs") || path.ends_with("/wait") {
             let attempt = path.split('/').nth(2).unwrap();
             if state.attempt_index(attempt).await == 0 {
@@ -926,8 +945,8 @@ async fn confirmed_provider_failure_survives_later_output_truncation_and_restart
                 if terminal == 70 {
                     output.push_str(&format!("{}\n", json!({ "type": "runner.failed", "error": { "message": "Finalization failed: EIO/EROFS" } })));
                 }
-                let frame = json!({ "type": "output", "stderr": false, "data": STANDARD.encode(output) });
-                return Body::from(format!("{frame}\n{{\"type\":" )).into_response();
+                let frame = fixture_log_packet(output);
+                return fixture_log_response(Body::from(format!("{frame}\n{{\"type\":")));
             }
         }
         serve_controller(state, request).await
@@ -1064,7 +1083,7 @@ async fn native_failed_flush_after_provider_failure_never_replays_with_intact_lo
         if path.ends_with("/wait") { return Json(json!({ "StatusCode": 70, "FinalizationFailed": true })).into_response(); }
         if path.ends_with("/logs") {
             let output = format!("{}\n{}\n", json!({ "type": "thread.started", "thread_id": "fixture-session" }), json!({ "type": "turn.failed", "error": { "code": "server_overloaded", "message": "Provider busy" } }));
-            return Body::from(format!("{}\n", json!({ "type": "output", "stderr": false, "data": STANDARD.encode(output) }))).into_response();
+            return fixture_log_response(Body::from(format!("{}\n", fixture_log_packet(output))));
         }
         serve_controller(state, request).await
     })).with_state(controller.clone());
@@ -1245,6 +1264,16 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
                     let wait_returned = wait_returned.clone();
                     let delivery = delivery.clone();
                     async move {
+                        if let Some((attempt, turn)) = request
+                            .uri()
+                            .path()
+                            .strip_prefix("/runs/")
+                            .and_then(|path| path.split_once("/turn/"))
+                            && !turn.ends_with("/start")
+                        {
+                            wait_returned.store(true, Ordering::SeqCst);
+                            return fixture_turn_receipt(attempt, turn, 0, 2);
+                        }
                         if request.uri().path().ends_with("/wait") {
                             wait_returned.store(true, Ordering::SeqCst);
                             return Json(json!({ "StatusCode": 0 })).into_response();
@@ -1271,16 +1300,14 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
                                     json!({ "type": "turn.completed", "usage": {} })
                                 ));
                             }
-                            let frame = format!(
-                                "{}\n",
-                                json!({
-                                    "type": "output",
-                                    "stderr": false,
-                                    "data": STANDARD.encode(output),
-                                })
-                            );
+                            let frame = format!("{}\n", fixture_log_packet(output));
+                            let offset = request
+                                .uri()
+                                .query()
+                                .and_then(|query| query.strip_prefix("offset="));
+                            let stage = u8::from(offset == Some("1"));
                             let stream = futures_util::stream::unfold(
-                                (0, store, id, wait_returned, frame),
+                                (stage, store, id, wait_returned, frame),
                                 move |(stage, store, id, wait_returned, frame)| async move {
                                     if stage == 0 {
                                         let bytes = axum::body::Bytes::from(frame.clone());
@@ -1323,7 +1350,7 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
                                     None
                                 },
                             );
-                            return Body::from_stream(stream).into_response();
+                            return fixture_log_response(Body::from_stream(stream));
                         }
                         serve_controller(state, request).await
                     }
