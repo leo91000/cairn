@@ -306,8 +306,9 @@ périmètre de la demande initiale et des permissions courantes.
 - Les résultats indiquent `completed`, `timed_out`, `unavailable`, `superseded`
   ou `closed`. Une reprise
   apporte une observation et demande de vérifier l’état actuel avant d’agir.
-- Un nouveau message, un arrêt, une annulation, une suppression, un échec terminal
-  ou une reprise manuelle d’un run invalide son ancien réveil. La pause de file
+- Un nouveau message (ou un message en file passé en pilotage du tour), un arrêt,
+  une annulation, une suppression, un échec terminal ou une reprise manuelle d’un
+  run invalide son ancien réveil. La pause de file
   conserve la demande et son échéance.
 - L’inscription capture ses contrôles initiaux et la révision des messages dans
   une transaction courte, sans requête réseau. Elle revalide le grant après une
@@ -326,7 +327,8 @@ l’attente (run `succeeded`). Si ce tour reste `running` alors que le résultat
 l’échéance est arrivé, `waitResume` de la conversation l’indique :
 `waiting_for_turn` tant que le tour a progressé depuis moins de 10 minutes (60
 minutes après que le moteur a annoncé attendre ses propres tâches de fond), qu’un
-outil reste ouvert ou qu’un job géré du run tourne encore, puis `blocked`. Arrêter le
+outil reste ouvert, qu’un job géré du run tourne encore ou que le tour détient une
+entrée réclamée (seul Stop s’applique alors), puis `blocked`. Arrêter le
 tour arrêterait aussi ce job : la reprise n’est donc pas proposée tant qu’il tourne.
 Une pause de la conversation retient la reprise demandée (`stopping`) jusqu’à sa levée.
 Seuls les éléments d’activité de l’adaptateur, les marqueurs de tour, les nouvelles

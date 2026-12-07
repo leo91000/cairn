@@ -1172,6 +1172,13 @@ pub(crate) fn edit_as(
         crate::chat_plan_settings::require_enabled(db)?;
     }
     require_plan_support(db, &chat, &current)?;
+    // Steering joins the running turn: like a new message, it replaces the scheduled wait.
+    if steering_requested(db, &current)?
+        && let (Some(_), Some(run_id)) = (&chat.wakeup, chat.run_id.as_deref())
+        && !RunCheckpoint::expired_hold_owns_wait_in(db, run_id, now())?
+    {
+        continuation::cancel(db, chat_id)?;
+    }
     let saved = db.save_message(&current)?;
     // An edit counts as an entry of whoever edits.
     crate::conversation_writers::record_message(

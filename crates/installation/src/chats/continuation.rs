@@ -54,9 +54,11 @@ fn takeover(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<Option<Take
 /// Input the turn claimed, which the agent may have read.
 fn claimed_input(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
     Ok(db
-        .conversation_messages(&chat.id)?
-        .iter()
-        .any(|message| message.status == MessageStatus::Sending))
+        .0
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE chat_id=? AND status='sending')",
+        )?
+        .query_row([&chat.id], |row| row.get(0))?)
 }
 
 /// Whether an explicit resume of this run's wakeup is under way: the run ending
@@ -158,12 +160,19 @@ fn turn_activity(
     if let Some(at) = latest {
         activity.at = activity.at.max(at);
     }
+    // Recent progress settles it: the longer patience and open tools only matter later.
+    if activity.busy || time.saturating_sub(activity.at) < BLOCKED_AFTER_MS {
+        return Ok(activity);
+    }
 
     // Only the current turn's records: its start is the latest turn boundary.
-    let start: i64 = db.0.prepare_cached(
-        "SELECT COALESCE(MAX(id),0) FROM events WHERE run_id=? AND (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true'))",
-    )?
-    .query_row([run_id], |row| row.get(0))?;
+    let start: i64 =
+        db.0.prepare_cached(
+            "SELECT COALESCE(MAX(id),0) FROM events WHERE run_id=? \
+             AND (type IN ('turn.started','turn.completed','turn.failed') \
+             OR (type='status' AND json_type(payload,'$.attempt')='true'))",
+        )?
+        .query_row([run_id], |row| row.get(0))?;
 
     // The engine's latest word in this turn is that it waits for its own background tasks.
     let waiting: Option<Option<String>> =
@@ -189,7 +198,7 @@ fn turn_activity(
     // only when the turn would otherwise block. A subagent ends only with its own status,
     // as in the worker's progress record.
     let covered = progress.as_ref().is_some_and(|progress| progress.complete);
-    if !activity.busy && !covered && time.saturating_sub(activity.at) >= activity.patience {
+    if !covered && time.saturating_sub(activity.at) >= activity.patience {
         activity.busy = db
             .0
             .prepare_cached(&format!(
@@ -234,7 +243,7 @@ pub(crate) fn resume_state(
         return Ok(Some(ChatWaitResume {
             wakeup_id: wakeup.id.clone(),
             state: ChatWaitResumeState::Stopping,
-            idle_since: wakeup.created_at,
+            idle_since: turn_activity(db, run, wakeup, time)?.at,
             requested_at: Some(takeover.requested_at),
         }));
     }
@@ -258,13 +267,11 @@ pub(crate) fn resume_state(
         return Ok(None);
     }
     let activity = turn_activity(db, run, wakeup, time)?;
-    // Stopping the turn would also stop managed jobs that still run.
-    let running_job =
-        crate::worker::jobs::has_pending_job(db, crate::validation::text(run, "id"), None)?;
-    // A resume would end as an ordinary Stop while the turn holds claimed input.
+    // Stopping the turn would also stop managed jobs that still run, and a resume would end
+    // as an ordinary Stop while the turn holds claimed input.
     let blocked = !activity.busy
-        && !running_job
         && time.saturating_sub(activity.at) >= activity.patience
+        && !crate::worker::jobs::has_pending_job(db, crate::validation::text(run, "id"), None)?
         && !claimed_input(db, chat)?;
     Ok(Some(ChatWaitResume {
         wakeup_id: wakeup.id.clone(),
@@ -434,7 +441,12 @@ fn announce_blocked(db: &Db<'_>, chat_id: &str, time: i64) -> Result<()> {
         run_id,
         &cairn_contracts::EventKind::Status,
         "The turn that scheduled this wait shows no progress and blocks its resume",
-        Some(&json!({ "waitBlocked": { "wakeupId": resume.wakeup_id, "idleSince": resume.idle_since } })),
+        Some(&json!({
+            "waitBlocked": {
+                "wakeupId": resume.wakeup_id,
+                "idleSince": resume.idle_since,
+            },
+        })),
     )?;
     tracing::warn!(
         chat_id,

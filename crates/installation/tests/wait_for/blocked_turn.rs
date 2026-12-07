@@ -574,3 +574,30 @@ async fn a_new_silence_after_progress_is_announced_again() {
     f.tick().await;
     assert_eq!(f.blocked_announcements().await.len(), 2);
 }
+
+#[tokio::test]
+async fn steering_a_queued_follow_up_replaces_the_wait_like_a_new_message() {
+    let f = Fixture::new().await;
+    let follow_up = id();
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": follow_up, "text": "Afterwards, tidy up", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
+    f.finished_job().await;
+    f.age_wait().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+    // "Now" on the queued follow-up: new input to the running turn, which replaces the wait
+    // instead of leaving it held by input the silent turn may never acknowledge.
+    f.s.chat_edit(
+        &f.chat,
+        &follow_up,
+        Some(json!({ "text": "Afterwards, tidy up", "mode": "steer" })),
+    )
+    .await
+    .unwrap();
+    let steered = f.tick().await;
+    assert!(steered["wakeup"].is_null(), "{steered}");
+    assert!(steered["waitResume"].is_null());
+}

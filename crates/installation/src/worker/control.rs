@@ -501,7 +501,7 @@ pub(crate) fn resume_chat_wait_in(
         }
         Some(ChatWaitResumeState::WaitingForTurn) => {
             return Err(Error::conflict(
-                "The current turn is still active. Wait for it to end, or stop it.",
+                "The current turn is still active, runs a managed job or holds input it took. Wait for it to end, or stop it.",
             ));
         }
         None => {
