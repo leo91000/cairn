@@ -55,7 +55,7 @@ use routes::*;
 enum LogPurpose {
     Execution,
     Diagnostic,
-    CapacityNotice { needs_open_turn: bool },
+    CapacityNotice,
 }
 
 struct LogState {
@@ -581,8 +581,7 @@ impl Controller {
         if plan.as_value()["backend"] != "native"
             || !plan.node_lease_required()
             || (!plan.as_value()["nativeRecoveryBeforeBootMs"].is_null()
-                && (plan.as_value()["environmentProtocol"] != 1
-                    || uuid(text(plan.as_value(), "nativeRecoveryBootId")).is_err()))
+                && uuid(text(plan.as_value(), "nativeRecoveryBootId")).is_err())
             || plan.as_value().get("command").is_some()
         {
             return Err(Error::bad(
@@ -1319,20 +1318,18 @@ impl Controller {
         purpose: LogPurpose,
     ) -> Result<()> {
         let mut log = self.log_lock.clone().lock_owned().await;
-        if let LogPurpose::CapacityNotice { needs_open_turn } = purpose {
+        if purpose == LogPurpose::CapacityNotice {
             // These are independent controller events. Only splice one into
             // provider stdout between complete lines, before the turn seals.
             if log.partial_stdout.contains(id) {
                 return Ok(());
             }
-            if needs_open_turn {
-                let control = self.environments.lock().await.get(id).cloned();
-                let Some(control) = control else {
-                    return Ok(());
-                };
-                if !control.has_open_turn().await {
-                    return Ok(());
-                }
+            let control = self.environments.lock().await.get(id).cloned();
+            let Some(control) = control else {
+                return Ok(());
+            };
+            if !control.has_open_turn().await {
+                return Ok(());
             }
         }
         let mut file = tokio::fs::OpenOptions::new()
@@ -2068,14 +2065,9 @@ impl Controller {
             }
             auth_proxy
         };
-        let startup_pool = if plan["environmentProtocol"] == 1 {
-            let path = workspace::data_root(&self.state).join(".cairn-provider-capacity");
-            super::quota::prepare_startup_pool_view(&path)?;
-            plan["nativeStartupGuard"] = true.into();
-            Some(path)
-        } else {
-            None
-        };
+        let startup_pool = workspace::data_root(&self.state).join(".cairn-provider-capacity");
+        super::quota::prepare_startup_pool_view(&startup_pool)?;
+        plan["nativeStartupGuard"] = true.into();
         let plan_file = container.with_extension("plan.json");
         let encoded_plan = serde_json::to_vec(&plan)?;
         trace.phase(Phase::PoolAccounting);
@@ -2127,7 +2119,7 @@ impl Controller {
             docker_runtime: Some(runtime.as_path()),
             temporary: &temporary,
             auth: auth.as_deref(),
-            startup_pool: startup_pool.as_deref(),
+            startup_pool: &startup_pool,
         };
         let (listener, control, uid) = {
             if stop.is_cancelled() {

@@ -1144,9 +1144,7 @@ async fn capacity_advice_stays_out_of_partial_lines_and_sealed_turns() {
         .lock()
         .await
         .insert(attempt.clone(), control.clone());
-    let advice = LogPurpose::CapacityNotice {
-        needs_open_turn: true,
-    };
+    let advice = LogPurpose::CapacityNotice;
     let notice = b"{\"type\":\"runtime.disk_notice\"}\n";
 
     controller
@@ -3802,7 +3800,7 @@ async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
             { "source": stage.join("workspace"), "target": stage.join("workspace") },
             { "source": stage.join("home"), "target": "/home/node" }
         ],
-        "environmentProtocol": 1, "turnId": turn,
+        "turnId": turn,
         "nativeRecoveryBeforeBootMs": clock.boot_ms + 30_000,
         "nativeRecoveryBootId": clock.boot_id,
     });

@@ -248,10 +248,7 @@ impl Controller {
         let filesystem = mounted.as_ref().map_or(self.disk_budget(plan), |handle| {
             handle.filesystem.load(std::sync::atomic::Ordering::Acquire)
         });
-        // Process-only attempts can report the symptom, but cannot reuse a
-        // managed turn. Diagnose them after exit without requesting space.
-        let pending = plan["environmentProtocol"] == 1
-            && self.capacity.lock().await.disk_recovery_pending(id);
+        let pending = self.capacity.lock().await.disk_recovery_pending(id);
         let pressure = if pending {
             Some(self.disk_recovery_sample(run, 0, 1).await.map_or_else(
                 || Observation {
@@ -329,9 +326,7 @@ impl Controller {
                     id,
                     false,
                     format!("{event}\n").as_bytes(),
-                    LogPurpose::CapacityNotice {
-                        needs_open_turn: plan["environmentProtocol"] == 1,
-                    },
+                    LogPurpose::CapacityNotice,
                 )
                 .await
             {

@@ -275,10 +275,7 @@ struct RunnerPlan<'a> {
     full_native_seed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     archive_only: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    environment_protocol: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    turn_id: Option<&'a str>,
+    turn_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_recovery_before_boot_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

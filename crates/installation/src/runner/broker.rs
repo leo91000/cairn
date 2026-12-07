@@ -841,7 +841,6 @@ mod ownership_tests {
         let turn = crate::config::id();
         let mut plan = broker.load_plan(&id).await.unwrap().as_value().clone();
         plan["turnId"] = turn.clone().into();
-        plan["environmentProtocol"] = 1.into();
         plan["chat"]["provider"] = "antigravity".into();
         let plan_path = broker.data.join("runner-plans").join(format!("{id}.json"));
         atomic_write(&plan_path, &serde_json::to_vec(&plan).unwrap())

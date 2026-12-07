@@ -401,7 +401,7 @@ pub struct Launch<'a> {
     pub docker_runtime: Option<&'a Path>,
     pub temporary: &'a Path,
     pub auth: Option<&'a Path>,
-    pub startup_pool: Option<&'a Path>,
+    pub startup_pool: &'a Path,
 }
 
 pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
@@ -595,12 +595,10 @@ pub fn arguments(launch: &Launch<'_>) -> Result<Vec<String>> {
         "BindReadOnlyPaths={}:/run/cairn-environment",
         path_property(&launch.root.with_extension("e"))?
     ));
-    if let Some(pool) = launch.startup_pool {
-        property(format!(
-            "BindReadOnlyPaths={}:/run/cairn-pool-capacity",
-            path_property(pool)?
-        ));
-    }
+    property(format!(
+        "BindReadOnlyPaths={}:/run/cairn-pool-capacity",
+        path_property(launch.startup_pool)?
+    ));
     let original = crate::microvm::plan::Plan::new(launch.plan.clone());
     let empty = launch
         .data

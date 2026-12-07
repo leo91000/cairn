@@ -1226,7 +1226,6 @@ mod tests {
                 .await
                 .unwrap();
             let plan = Plan::new(json!({
-                "environmentProtocol": 1,
                 "chat": { "provider": provider },
                 "imports": [{ "source": home, "target": HOME }],
             }));

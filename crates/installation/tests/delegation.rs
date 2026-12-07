@@ -1381,11 +1381,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
     let attempt = id();
     let plans = f.s.config.data_dir.join("runner-plans");
     fs::create_dir_all(&plans).unwrap();
-    fs::write(
-        plans.join(format!("{attempt}.json")),
-        r#"{"environmentProtocol":1}"#,
-    )
-    .unwrap();
+    fs::write(plans.join(format!("{attempt}.json")), r#"{}"#).unwrap();
     f.s.store
         .save_checkpoint_boundary(
             &turn.run,
