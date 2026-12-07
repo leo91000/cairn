@@ -406,10 +406,9 @@ jobs:
         run: |
           # The resolved release answers model discovery, usage and authentication status,
           # runs a turn against a local Messages API and resumes it. Sessions created by the
-          # legacy release resume on it, and sessions move both ways with the served release,
-          # as after an update or a rollback.
-          # The oldest release this adapter runs: its minimum, if any, else the legacy release.
-          legacy=$(node --input-type=module -e "import { engines } from './scripts/release/cli-updates.mjs'; console.log(engines.claude.minimum ?? engines.claude.legacy)")
+          # oldest supported release resume on it, and sessions move both ways with the served
+          # release, as after an update or a rollback.
+          minimum=$(node --input-type=module -e "import { engines } from './scripts/release/cli-updates.mjs'; console.log(engines.claude.minimum)")
           served=$(node scripts/release/served-tools.mjs rollback-target claude "$SERVED_CLAUDE" "$CLAUDE_VERSION")
           # Command substitutions do not inherit errexit, so installation failures return explicitly.
           install() {
@@ -426,8 +425,8 @@ jobs:
           resolved=$(install "$CLAUDE_VERSION")
           CLAUDE_NATIVE_BIN="$resolved" native native_cli_lists_its_model_catalog_without_inference
           qualify "$resolved" "$resolved"
-          if test "$legacy" != "$CLAUDE_VERSION" && test "$legacy" != "$served"; then
-            oldest=$(install "$legacy")
+          if test "$minimum" != "$CLAUDE_VERSION" && test "$minimum" != "$served"; then
+            oldest=$(install "$minimum")
             qualify "$oldest" "$resolved"
           fi
           if test -n "$served"; then

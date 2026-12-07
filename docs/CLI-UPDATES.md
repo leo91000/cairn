@@ -28,7 +28,8 @@ a model becomes available to Cairn when it ships in a qualified stable release.
 Builds currently resolve `2.1.311`, the version shipped in Cairn v0.78.1.
 Anthropic's `2.1.323` puts the native tool archive above the installed
 supervisors' 1 GiB extraction limit. Return to `stable` after qualifying a
-bundle that fits the existing limits.
+bundle that fits the existing limits. The adapter supports Claude Code 2.1.280
+and later (its `minimum`); a channel release older than that fails resolution.
 
 OpenCode documents its npm package `opencode-ai` as the install path and
 publishes releases on the `latest` dist-tag. Only that dist-tag is read; the
@@ -43,8 +44,8 @@ manifest per platform,
 with the current `version`, the `url` of its tarball and the tarball's `sha512`.
 The tarball holds a single executable, `antigravity`, which the image installs as
 `/usr/local/bin/agy`. The URL contains a build identifier, so only the current
-release can be downloaded: there is no channel to pin, no `legacy` release and no
-rollback qualification. Resolution accepts only a plain `MAJOR.MINOR.PATCH`
+release can be downloaded: there is no channel to pin and no rollback
+qualification. Resolution accepts only a plain `MAJOR.MINOR.PATCH`
 release at or after `antigravity::MINIMUM` (1.5.14). The URL must be the official
 `linux-x64` archive of that release in Google's `antigravity-public` bucket, and
 the digest must be a SHA-512. Anything else fails the `resolve` job. The image is
@@ -96,7 +97,7 @@ production, the CLIs may still contact their vendors' public endpoints:
   (`EFFORTS` in `claude.rs`). An account refresh reads its `auth status` JSON. It
   executes a turn through the adapter against a local Messages API with a
   synthetic API key, and its session resumes with its history. Sessions created by
-  its `legacy` release resume on the resolved one.
+  the oldest supported release resume on the resolved one.
 - For both engines, sessions move both ways between the resolved release and the
   release production serves, as after an update or a rollback.
 - Antigravity: the job downloads the resolved archive, checks its SHA-512 and
@@ -122,14 +123,13 @@ production, the CLIs may still contact their vendors' public endpoints:
 The `resolve` job reads the served versions from the configuration of the
 installation image production reports at `CAIRN_BEACON_ORIGIN/install/release`
 (`scripts/release/served-tools.mjs`), and checks registry content against its digest.
-Images built before an engine was resolved record no version; they shipped its
-`legacy` release in `scripts/release/cli-updates.mjs` (Claude Code 2.1.280, OpenCode
-1.19.0). When production or the registry cannot be read, no version is guessed:
-the rollback checks are skipped with a warning, and the evidence records
-`served: null`. Such evidence is never reused, and a tag fails at once, before
-building. Before deploying, the release job reads the served release again and
-stops unless it still matches the versions its rollback checks used, or already
-runs this release's own engines, as when a deploy is retried. The served release
+When production or the registry cannot be read, or the served image does not record
+its Claude Code or OpenCode version, no version is guessed: the rollback checks are
+skipped with a warning, and the evidence records `served: null`. Such evidence is
+never reused, and a tag fails at once, before building. Before deploying, the
+release job reads the served release again and stops unless it still matches the
+versions its rollback checks used, or already runs this release's own engines, as
+when a deploy is retried. The served release
 runs through the candidate's adapter, while a real rollback runs its own image's
 adapter. When an adapter change needs a newer
 engine release, set that engine's `minimum`: an older served release is then
