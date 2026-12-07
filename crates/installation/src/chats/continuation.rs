@@ -51,16 +51,21 @@ fn takeover(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<Option<Take
     Ok(current.then_some(takeover))
 }
 
+/// Input the turn claimed, which the agent may have read.
+fn claimed_input(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
+    Ok(db
+        .conversation_messages(&chat.id)?
+        .iter()
+        .any(|message| message.status == MessageStatus::Sending))
+}
+
 /// Whether an explicit resume of this run's wakeup is under way: the run ending
 /// stopped is then the takeover, not a failure that cancels the wait. Input the stopped
 /// turn claimed keeps an ordinary Stop's handling instead: it is never replayed implicitly.
 pub(crate) fn takeover_pending(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
     Ok(chat.lifecycle == ConversationLifecycle::Active
         && takeover(db, chat, run)?.is_some()
-        && !db
-            .conversation_messages(&chat.id)?
-            .iter()
-            .any(|message| message.status == MessageStatus::Sending))
+        && !claimed_input(db, chat)?)
 }
 
 /// The turn that blocked an explicitly resumed wakeup has ended, and Cairn released it:
@@ -125,13 +130,13 @@ fn turn_activity(
         patience: BLOCKED_AFTER_MS,
     };
 
+    // An unreadable record is no evidence of progress either way.
     let progress: Option<String> =
         db.0.prepare_cached("SELECT state FROM run_progress WHERE run_id=?")?
             .query_row([run_id], |row| row.get(0))
             .optional()?;
     let progress = progress
-        .map(|state| serde_json::from_str::<Progress>(&state))
-        .transpose()?
+        .and_then(|state| serde_json::from_str::<Progress>(&state).ok())
         .filter(|progress| progress.turn_id == wakeup.message_id);
     if let Some(progress) = &progress {
         activity.at = activity
@@ -142,47 +147,52 @@ fn turn_activity(
             || (progress.complete && progress.phase == Phase::Tool);
     }
 
-    let latest =
+    let latest: Option<i64> =
         db.0.prepare_cached(
-            "SELECT created_at,type,payload FROM events WHERE run_id=? AND type IN \
+            "SELECT created_at FROM events WHERE run_id=? AND type IN \
              ('item.started','item.updated','item.completed','turn.started','turn.waiting',\
              'engine.retry','provider.limit') ORDER BY id DESC LIMIT 1",
         )?
-        .query_row([run_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })
+        .query_row([run_id], |row| row.get(0))
         .optional()?;
-    if let Some((at, kind, payload)) = latest {
+    if let Some(at) = latest {
         activity.at = activity.at.max(at);
-        // The engine's last word is that it waits for its own background tasks.
-        let background = kind == "turn.waiting"
-            && payload
-                .and_then(|payload| serde_json::from_str::<Value>(&payload).ok())
-                .is_some_and(|payload| {
-                    payload["tasks"]
-                        .as_array()
-                        .is_some_and(|tasks| !tasks.is_empty())
-                });
-        if background {
-            activity.patience = BACKGROUND_BLOCKED_AFTER_MS;
-        }
+    }
+
+    // Only the current turn's records: its start is the latest turn boundary.
+    let start: i64 = db.0.prepare_cached(
+        "SELECT COALESCE(MAX(id),0) FROM events WHERE run_id=? AND (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true'))",
+    )?
+    .query_row([run_id], |row| row.get(0))?;
+
+    // The engine's latest word in this turn is that it waits for its own background tasks.
+    let waiting: Option<Option<String>> =
+        db.0.prepare_cached(
+            "SELECT payload FROM events WHERE run_id=? AND id>? AND type='turn.waiting' \
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row(rusqlite::params![run_id, start], |row| row.get(0))
+        .optional()?;
+    let background = waiting
+        .flatten()
+        .and_then(|payload| serde_json::from_str::<Value>(&payload).ok())
+        .is_some_and(|payload| {
+            payload["tasks"]
+                .as_array()
+                .is_some_and(|tasks| !tasks.is_empty())
+        });
+    if background {
+        activity.patience = BACKGROUND_BLOCKED_AFTER_MS;
     }
 
     // Without complete progress coverage, read an open tool from the recorded items, but
-    // only when the turn would otherwise block.
+    // only when the turn would otherwise block. A subagent ends only with its own status,
+    // as in the worker's progress record.
     let covered = progress.as_ref().is_some_and(|progress| progress.complete);
     if !activity.busy && !covered && time.saturating_sub(activity.at) >= activity.patience {
-        // Only the current turn's records: its start is the latest turn boundary.
-        let start: i64 = db.0.prepare_cached(
-            "SELECT COALESCE(MAX(id),0) FROM events WHERE run_id=? AND (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true'))",
-        )?
-        .query_row([run_id], |row| row.get(0))?;
-        activity.busy =
-            db.0.prepare_cached(&format!(
+        activity.busy = db
+            .0
+            .prepare_cached(&format!(
                 "SELECT EXISTS(SELECT 1 FROM events s WHERE s.run_id=?1 AND s.id>?2 \
                  AND s.type='item.started' \
                  AND json_extract(s.payload,'$.item.type') IN {TOOL_ITEMS} \
@@ -191,8 +201,10 @@ fn turn_activity(
                  AND NOT EXISTS(SELECT 1 FROM events c WHERE c.run_id=s.run_id AND c.id>s.id \
                    AND c.type IN ('item.updated','item.completed') \
                    AND json_extract(c.payload,'$.item.id')=json_extract(s.payload,'$.item.id') \
-                   AND (c.type='item.completed' OR json_extract(c.payload,'$.item.status') \
-                     IN ('completed','failed','stopped','cancelled'))))"
+                   AND CASE WHEN json_extract(s.payload,'$.item.type')='subagent' \
+                     THEN json_extract(c.payload,'$.item.status') IN ('completed','failed','stopped') \
+                     ELSE c.type='item.completed' OR json_extract(c.payload,'$.item.status') \
+                       IN ('completed','failed','stopped','cancelled') END))"
             ))?
             .query_row(rusqlite::params![run_id, start], |row| row.get(0))?;
     }
@@ -249,8 +261,11 @@ pub(crate) fn resume_state(
     // Stopping the turn would also stop managed jobs that still run.
     let running_job =
         crate::worker::jobs::has_pending_job(db, crate::validation::text(run, "id"), None)?;
-    let blocked =
-        !activity.busy && !running_job && time.saturating_sub(activity.at) >= activity.patience;
+    // A resume would end as an ordinary Stop while the turn holds claimed input.
+    let blocked = !activity.busy
+        && !running_job
+        && time.saturating_sub(activity.at) >= activity.patience
+        && !claimed_input(db, chat)?;
     Ok(Some(ChatWaitResume {
         wakeup_id: wakeup.id.clone(),
         state: if blocked {

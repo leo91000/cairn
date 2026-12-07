@@ -101,11 +101,15 @@ impl Fixture {
 
     /// The worker's progress record of the current turn.
     async fn progress(&self, phase: &str, complete: bool) {
+        self.progress_by(phase, complete, IDLE_MS).await;
+    }
+
+    async fn progress_by(&self, phase: &str, complete: bool, age: i64) {
         let (run, turn) = (
             self.run.clone(),
             self.tick().await["wakeup"]["messageId"].clone(),
         );
-        let (old, phase) = (now() - IDLE_MS, phase.to_owned());
+        let (old, phase) = (now() - age, phase.to_owned());
         self.s
             .store
             .transaction(move |db| {
@@ -323,6 +327,39 @@ async fn progress_open_tools_and_unfinished_jobs_never_offer_a_takeover() {
     f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
 
+    // A background subagent's progress after the engine's announcement keeps that patience,
+    // and its completion frame without a final status does not close it.
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.progress("provider", false).await;
+    let subagent =
+        |status: &str| json!({ "item": { "id": "helper", "type": "subagent", "status": status } });
+    f.record(EventKind::ItemStarted, subagent("in_progress"))
+        .await;
+    f.record(
+        EventKind::TurnWaiting,
+        json!({ "tasks": [{ "id": "task", "description": "Helper" }] }),
+    )
+    .await;
+    f.record(EventKind::ItemCompleted, subagent("in_progress"))
+        .await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.age_wait_by(61 * 60_000).await;
+    f.age_events_by(61 * 60_000).await;
+    f.progress_by("provider", false, 61 * 60_000).await;
+    assert_eq!(
+        f.tick().await["waitResume"]["state"],
+        "waiting_for_turn",
+        "The background subagent is still open"
+    );
+    f.record(EventKind::ItemCompleted, subagent("completed"))
+        .await;
+    f.age_events_by(61 * 60_000).await;
+    f.progress_by("provider", false, 61 * 60_000).await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+
     // A wait that timed out while another managed job still runs: stopping the turn would
     // stop that job too, so no takeover is offered.
     let f = Fixture::new().await;
@@ -482,20 +519,36 @@ async fn input_the_stopped_turn_claimed_keeps_an_ordinary_stop() {
     f.finished_job().await;
     f.age_wait().await;
     let wakeup = f.tick().await["wakeup"]["id"].clone();
+    let claim = |status: &'static str| {
+        let (chat, message) = (f.chat.clone(), follow_up.clone());
+        let store = f.s.store.clone();
+        async move {
+            store
+                .transaction(move |db| {
+                    db.0.execute(
+                        "UPDATE chat_messages SET status=? WHERE chat_id=? AND id=?",
+                        [status, &chat, &message],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    };
+    // While the turn holds claimed input, a resume would only be an ordinary Stop: not offered.
+    claim("sending").await;
+    let holding = f.tick().await;
+    assert_eq!(
+        holding["waitResume"]["state"], "waiting_for_turn",
+        "{holding}"
+    );
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::CONFLICT);
+    claim("queued").await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
-    // Whatever claimed it, input the stopped turn may have read is never replayed implicitly:
-    // the wait gives way to the ordinary Stop handling, which holds it behind a pause.
-    let chat = f.chat.clone();
-    f.s.store
-        .transaction(move |db| {
-            db.0.execute(
-                "UPDATE chat_messages SET status='sending' WHERE chat_id=? AND id=?",
-                [chat, follow_up],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    // Input claimed while the turn stops is never replayed implicitly either: the wait
+    // gives way to the ordinary Stop handling, which holds it behind a pause.
+    claim("sending").await;
     f.tick().await;
     let stopped = f.tick().await;
     assert!(stopped["wakeup"].is_null(), "{stopped}");

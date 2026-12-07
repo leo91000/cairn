@@ -145,21 +145,20 @@ test('stopping a scheduled wait cancels its wakeup and pauses the conversation',
 
 test('a turn that never ends after its wait shows it blocks the resume and resumes on request', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Run the suite in the background, then report' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
-  const detail = await workspace.api(`/api/chats/${chat.id}`)
-  // The turn scheduled its wait 11 minutes ago, its deadline passed, and it never reported its end.
+  // A turn that scheduled its wait 11 minutes ago, whose deadline passed, and which never
+  // reported its end nor any progress since.
+  const run = workspace.service.chatRun(chat.id, 'Run the suite in the background, then report')
+  workspace.service.store.updateRun(run.id, { status: 'running', finishedAt: null })
   const wakeup = {
     id: randomUUID(),
-    messageId: detail.run.chatExecution.messageId,
+    messageId: null,
     seconds: 60,
     reason: 'Wait for the test suite',
     createdAt: Date.now() - 11 * 60_000,
     wakeAt: Date.now() - 10 * 60_000,
   }
   workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup })
-  workspace.service.store.event(detail.run.id, 'chat.sleep', wakeup.reason, wakeup)
-  workspace.service.store.updateRun(detail.run.id, { status: 'running', finishedAt: null })
+  workspace.service.store.event(run.id, 'chat.sleep', wakeup.reason, wakeup)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('blocked')
 
   await page.goto(workspacePath(`/chats/${chat.id}`))
@@ -174,12 +173,13 @@ test('a turn that never ends after its wait shows it blocks the resume and resum
   }
 
   await card.getByRole('button', { name: 'Stop it and resume', exact: true }).click()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.summary, { timeout: 30000 }).toContain('Cairn stopped it')
+  // The same run continues with the wait's result once the turn has stopped.
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.chatExecution?.messageId, { timeout: 30000 }).toBe(wakeup.id)
   const resumed = await workspace.api(`/api/chats/${chat.id}`)
   expect(resumed.paused).toBe(false)
   expect(resumed.wakeup).toBeNull()
-  expect(resumed.run.id).toBe(detail.run.id)
-  expect(resumed.run.sessionId).toBe(detail.run.sessionId)
+  expect(resumed.run.id).toBe(run.id)
+  expect(resumed.run.chatExecution.text).toContain('Cairn stopped it on an explicit request')
   await expect(card.getByRole('button', { name: 'Stop it and resume' })).toHaveCount(0)
 })
 

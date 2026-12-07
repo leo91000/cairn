@@ -171,8 +171,11 @@ impl Service {
                     self.publish_steering(&chat, run, side_open.contains(&chat.id))
                         .await?;
                 }
-                if chat.wakeup.is_some() {
-                    self.chat_announce_blocked_wait(&chat, run).await?;
+                // An announcement is advisory: it never holds up other conversations.
+                if chat.wakeup.is_some()
+                    && let Err(error) = self.chat_announce_blocked_wait(&chat, run).await
+                {
+                    tracing::warn!(chat_id = %chat.id, error = %error, "Blocked wait announcement unavailable");
                 }
                 continue;
             }
