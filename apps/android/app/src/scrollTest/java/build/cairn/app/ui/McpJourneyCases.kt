@@ -516,7 +516,6 @@ abstract class McpJourneyCases {
                             when {
                                 encoded.endsWith("/api/projects") -> """{"projects":[]}"""
                                 encoded.endsWith("/api/agents") -> """{"agents":[]}"""
-                                encoded.endsWith("/api/tasks") -> """{"tasks":[]}"""
                                 else -> "[]"
                             }
                         }

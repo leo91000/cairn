@@ -235,11 +235,6 @@ abstract class ResourceSaveCases {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -343,10 +338,9 @@ abstract class ResourceSaveCases {
                 waitFor { mutations.isNotEmpty() && !vm.state.value.busy }
                 assertFalse(closed.get())
                 if (!uncertainResponse) {
-                    val label = if (kind == "tasks") "Mission" else "Projet"
                     compose
                         .onNodeWithText(
-                            "$label enregistré${if (kind == "tasks") "e" else ""}, mais le rechargement a échoué. Réessayez."
+                            "Projet enregistré, mais le rechargement a échoué. Réessayez."
                         )
                         .assertIsDisplayed()
                 }
@@ -432,7 +426,7 @@ abstract class ResourceSaveCases {
                 assertEquals(expected, mutations.map { it.first })
                 assertEquals(
                     "Modifié",
-                    (if (resourceKind == "projects" || resourceKind == "tasks")
+                    (if (resourceKind == "projects")
                             mutations.last().second["settings"]!!.jsonObject
                         else mutations.last().second)["name"]!!
                         .jsonPrimitive

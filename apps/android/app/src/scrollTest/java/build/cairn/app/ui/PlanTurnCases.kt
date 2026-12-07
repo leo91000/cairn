@@ -856,7 +856,6 @@ abstract class PlanTurnCases {
                             "/api/installations/fixture/api/chats/$CHAT" ->
                                 wireJson.encodeToString(chat)
                             "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
-                            "/api/installations/fixture/api/tasks" -> """{"tasks":[]}"""
                             "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
                             "/api/installations/fixture/api/overview" -> "{}"
                             else ->

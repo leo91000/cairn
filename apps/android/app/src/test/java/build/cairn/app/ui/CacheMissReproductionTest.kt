@@ -198,7 +198,6 @@ class CacheMissReproductionTest {
                             }
                             val body =
                                 when (request.path?.substringBefore('?')) {
-                                    "/api/installations/fixture/api/tasks" -> """{"tasks":[]}"""
                                     "/api/installations" -> beaconInstallationsFixture()
                                     "/api/account/session" -> beaconAccountFixture("fixture")
                                     "/api/installations/fixture/api/projects" ->

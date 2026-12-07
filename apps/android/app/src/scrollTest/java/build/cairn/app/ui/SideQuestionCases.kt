@@ -107,7 +107,6 @@ abstract class SideQuestionCases {
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 path.endsWith("/api/projects") -> """{"projects":[]}"""
                                 path.endsWith("/api/agents") -> """{"agents":[]}"""
-                                path.endsWith("/api/tasks") -> """{"tasks":[]}"""
                                 path.endsWith("/api/mcps") -> """{"mcps":[]}"""
                                 else -> "[]"
                             }

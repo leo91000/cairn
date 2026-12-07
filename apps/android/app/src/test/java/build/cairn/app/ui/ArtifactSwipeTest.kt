@@ -361,11 +361,6 @@ class ArtifactSwipeTest {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )

@@ -71,11 +71,6 @@ class AccountsDeviceTest {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -155,7 +150,6 @@ class AccountsDeviceTest {
                                 "GET /api/installations/fixture/api/agents" -> """{"agents":[]}"""
                                 "GET /api/installations/fixture/api/projects" ->
                                     """{"projects":[]}"""
-                                "GET /api/installations/fixture/api/tasks" -> """{"tasks":[]}"""
                                 "GET /api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
                                 else -> "[]"
                             }

@@ -180,11 +180,6 @@ class FilUnreadJourneyTest {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -316,11 +311,6 @@ class FilUnreadJourneyTest {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -448,11 +438,6 @@ class FilUnreadJourneyTest {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -587,7 +572,6 @@ class FilUnreadJourneyTest {
                                             )
                                         path.endsWith("/api/projects") -> """{"projects":[]}"""
                                         path.endsWith("/api/agents") -> """{"agents":[]}"""
-                                        path.endsWith("/api/tasks") -> """{"tasks":[]}"""
                                         path.endsWith("/api/mcps") -> """{"mcps":[]}"""
                                         else -> "[]"
                                     }
@@ -701,7 +685,6 @@ class FilUnreadJourneyTest {
                                             )
                                         path.endsWith("/api/projects") -> """{"projects":[]}"""
                                         path.endsWith("/api/agents") -> """{"agents":[]}"""
-                                        path.endsWith("/api/tasks") -> """{"tasks":[]}"""
                                         path.endsWith("/api/mcps") -> """{"mcps":[]}"""
                                         else -> "[]"
                                     }

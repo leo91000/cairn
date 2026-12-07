@@ -121,7 +121,6 @@ class ScopeTransitionTest {
                         "models" -> "{}"
                         "projects" -> """{"projects":[]}"""
                         "agents" -> """{"agents":[]}"""
-                        "tasks" -> """{"tasks":[]}"""
                         "mcps" -> """{"mcps":[]}"""
                         else -> "[]"
                     }

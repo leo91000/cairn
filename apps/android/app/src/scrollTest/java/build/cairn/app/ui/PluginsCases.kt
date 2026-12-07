@@ -2260,10 +2260,6 @@ abstract class PluginsCases {
                                 request.requestUrl?.encodedPath?.endsWith("/api/agents") == true
                             )
                                 """{"agents":[]}"""
-                            else if (
-                                request.requestUrl?.encodedPath?.endsWith("/api/tasks") == true
-                            )
-                                """{"tasks":[]}"""
                             else if (request.requestUrl?.encodedPath?.endsWith("/api/mcps") == true)
                                 """{"mcps":[]}"""
                             else "[]"

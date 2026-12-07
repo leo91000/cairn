@@ -249,7 +249,6 @@ abstract class RulesCreationCases {
                                     beaconInstallationsFixture()
                                 url.encodedPath.endsWith("/api/projects") -> """{"projects":[]}"""
                                 url.encodedPath.endsWith("/api/agents") -> """{"agents":[]}"""
-                                url.encodedPath.endsWith("/api/tasks") -> """{"tasks":[]}"""
                                 url.encodedPath.endsWith("/api/mcps") -> """{"mcps":[]}"""
                                 else -> "[]"
                             }
@@ -333,7 +332,6 @@ abstract class RulesCreationCases {
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/api/projects") -> """{"projects":[]}"""
                                 path.endsWith("/api/agents") -> """{"agents":[]}"""
-                                path.endsWith("/api/tasks") -> """{"tasks":[]}"""
                                 path.endsWith("/api/mcps") -> """{"mcps":[]}"""
                                 else -> "[]"
                             }
@@ -785,7 +783,6 @@ abstract class RulesCreationCases {
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path.endsWith("/api/projects") -> """{"projects":[]}"""
                                 path.endsWith("/api/agents") -> """{"agents":[]}"""
-                                path.endsWith("/api/tasks") -> """{"tasks":[]}"""
                                 path.endsWith("/api/mcps") -> """{"mcps":[]}"""
                                 else -> "[]"
                             }

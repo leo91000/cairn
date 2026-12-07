@@ -131,11 +131,6 @@ class AttachmentViewsTest {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -342,12 +337,6 @@ class AttachmentViewsTest {
                                                     ?.endsWith("/api/agents") == true
                                             )
                                                 """{"agents":[]}"""
-                                            else if (
-                                                request.requestUrl
-                                                    ?.encodedPath
-                                                    ?.endsWith("/api/tasks") == true
-                                            )
-                                                """{"tasks":[]}"""
                                             else if (
                                                 request.requestUrl
                                                     ?.encodedPath

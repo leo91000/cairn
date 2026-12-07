@@ -238,7 +238,6 @@ abstract class ChatJourneyCases {
                                         """{"token":"fixture-link","publicUrl":"https://example.test/conversations/fixture-link","expiresAt":1893456000000}"""
                                     else """{"token":null,"publicUrl":null,"expiresAt":null}"""
                                 }
-                                "/api/installations/fixture/api/tasks" -> """{"tasks":[]}"""
                                 "/api/installations" -> beaconInstallationsFixture()
                                 "/api/account/session" -> beaconAccountFixture("csrf-fixture")
                                 "/api/installations/fixture/api/agents" ->
@@ -267,7 +266,6 @@ abstract class ChatJourneyCases {
                                         )
                                     )
                                 "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
-                                "/api/installations/fixture/api/tasks/activity",
                                 "/api/installations/fixture/api/skills" -> "[]"
                                 "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
                                 "/api/installations/fixture/api/overview" ->
