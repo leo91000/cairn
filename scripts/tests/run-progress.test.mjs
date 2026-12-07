@@ -141,7 +141,7 @@ it('accepts only future canonical waits for the current resumable owner and turn
   db.exec(chats.match(/CREATE TABLE conversations\([\s\S]*?\n\);/)[0])
   const waits = readFileSync(new URL('../../crates/installation/src/waits/sql.rs', import.meta.url), 'utf8')
   db.exec(waits.match(/CREATE TABLE durable_wakeups\([\s\S]*?\n\);/)[0])
-  db.exec('INSERT INTO conversations(id,slug,title,agent_id,run_id,paused,lifecycle,created_at,updated_at,revision,cancelled_by_deletion,persisted_at) VALUES(\'chat\',\'slug\',\'\',\'agent\',\'run\',0,\'active\',0,0,\'revision\',0,0)')
+  db.exec('INSERT INTO conversations(id,slug,title,agent_id,run_id,paused,lifecycle,created_at,updated_at,revision,cancelled_by_deletion,environment_expired,persisted_at) VALUES(\'chat\',\'slug\',\'\',\'agent\',\'run\',0,\'active\',0,0,\'revision\',0,0,0)')
   db.prepare('INSERT INTO durable_wakeups(chat_id,id,message_id,reason,seconds,created_at,wake_at) VALUES(\'chat\',\'wait\',\'turn\',\'\',60,?,?)').run(now, now + 60000)
   db.exec(chats.match(/CREATE UNIQUE INDEX conversations_run[^;]+;/)[0])
   db.exec(waits.match(/CREATE UNIQUE INDEX durable_wakeups_chat[^;]+;/)[0])

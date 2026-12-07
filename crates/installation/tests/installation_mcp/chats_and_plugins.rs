@@ -702,13 +702,13 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
     s.store.save_conversation_boundary(expired).await.unwrap();
     s.cleanup_conversations().await.unwrap();
     assert_eq!(
-        s.chat_detail(chat_id).await.unwrap()["environmentState"],
-        "expired"
+        s.chat_detail(chat_id).await.unwrap()["environmentExpired"],
+        true
     );
     let detail = call(&s, &configuration, "get_chat", json!({ "chatId": chat_id })).await;
-    assert_eq!(result(&detail)["chat"]["environmentState"], "expired");
+    assert_eq!(result(&detail)["chat"]["environmentExpired"], true);
     let detail = public_call(&s, &["read"], "get_chat", json!({ "chatId": chat_id })).await;
-    assert_eq!(result(&detail)["chat"]["environmentState"], "expired");
+    assert_eq!(result(&detail)["chat"]["environmentExpired"], true);
     for cause in ["inactivity", "node-change", "node-revocation"] {
         s.store
             .update_run_boundary_fixture(

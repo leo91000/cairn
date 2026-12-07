@@ -107,13 +107,13 @@
     },
     {
       "id": "00000000-0000-4000-8000-000000000001",
-      "environmentState": "expired",
+      "environmentExpired": true,
       "environmentExpiredAt": 1700000000000,
       "environmentError": "Cleanup will retry"
     },
     {
       "id": "00000000-0000-4000-8000-000000000001",
-      "environmentState": "expired",
+      "environmentExpired": true,
       "environmentExpiredAt": 1700000000000
     },
     {
@@ -159,7 +159,7 @@
     },
     {
       "id": "00000000-0000-4000-8000-000000000001",
-      "environmentState": "forgotten"
+      "environmentExpired": "expired"
     },
     {
       "id": "00000000-0000-4000-8000-000000000001",

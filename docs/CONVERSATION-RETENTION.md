@@ -70,8 +70,8 @@ The worker checks every 15 seconds and processes at most one eligible conversati
 per pass. It rechecks policy, activity and pending work atomically before claiming
 expiration, under the existing process, storage, preparation and worker locks.
 Once claimed, expiration is irreversible. The conversation immediately reports
-`environmentState: "expired"` and detaches its old environment in the writer
-transaction. Older `cleaning` environments are expired idempotently on startup.
+`environmentExpired: true` and detaches its old environment in the writer
+transaction.
 After the old execution stops (or its unreachable node's lease lapses), the
 manager moves its run files and local publication files into
 `retired-environments/<retirementId>/`. A writer transaction detaches the old
@@ -103,8 +103,7 @@ queue if it is still paused after a successful turn. The same conversation and r
 the old checkpoint, session and disk pointers are not reused. The fresh native
 session receives the bounded visible transcript, and uploaded attachments are
 copied back into its input directory. Every subsequent agent turn carries the
-expiration date and cause (inactivity, node change, node revocation or storage
-migration), and warns that older files and unpushed changes were removed.
+expiration date and cause (inactivity, node change or node revocation), and warns that older files and unpushed changes were removed.
 The agent must inspect current files and verify external effects before repeating
 actions; environment expiration does not undo commits, messages or deployments.
 Web and Android show the expiration in the conversation.
@@ -136,7 +135,7 @@ provenance grants still apply. No old disk is read, transferred or converted.
 authorization is unchanged. Public MCP and `cairn_installation` expose
 `get_conversation_retention` (`read`) and `set_conversation_retention` (`manage`),
 with revocable installation grants rechecked at the database boundary.
-`list_chats` / `get_chat` expose `environmentState`, `environmentExpiredAt`,
+`list_chats` / `get_chat` expose `environmentExpired`, `environmentExpiredAt`,
 `environmentExpirationCause` and `environmentError`; normal chat and artifact tools keep their authorization.
 
 Working disks have no remote copy. Expiration and conversation deletion remove no

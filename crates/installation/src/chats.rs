@@ -47,7 +47,7 @@ const MAX_UNDELIVERED: usize = 20;
 const TITLE_CHARS: usize = 90;
 const PRIVATE_ANSWER_TEXT: &str = "Answered a private question.";
 
-use cairn_contracts::{ChatExecution, ConversationEnvironmentState as EnvironmentState};
+use cairn_contracts::ChatExecution;
 
 /// The `chatExecution.operation` of a context compaction.
 pub(crate) const COMPACT: &str = "compact";
@@ -322,7 +322,7 @@ fn conversation_view_with_run(
         last_activity_at,
         unread: false,
         lifecycle_error: chat.lifecycle_error,
-        environment_state: chat.environment_state,
+        environment_expired: chat.environment_expired,
         environment_expired_at: chat.environment_expired_at,
         environment_expiration_cause: serde_json::from_value(run_field(
             "environmentExpirationCause",
@@ -394,7 +394,7 @@ fn compaction_blocker(
     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
         return Ok(Some("This conversation has been deleted.".into()));
     }
-    if chat.environment_state.is_some() {
+    if chat.environment_expired {
         return Ok(Some(
             "The working environment expired. Send a new message to start a fresh session.".into(),
         ));

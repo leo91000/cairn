@@ -1363,7 +1363,7 @@ abstract class NodePlacementCases {
                                 Run(
                                     id = "00000000-0000-4000-8000-000000000095",
                                     status = "succeeded",
-                                    environmentState = if (expired.value) "expired" else null,
+                                    environmentExpired = expired.value,
                                     nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
                                     resources =
                                         ExecutionResources(

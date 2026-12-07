@@ -222,10 +222,9 @@ pub struct Run {
     #[ts(type = "\"firecracker\" | \"native\" | null")]
     #[ts(optional = nullable)]
     pub execution_backend: Option<String>,
+    /// The working environment expired; the next turn starts a fresh one.
     #[serde(default)]
-    #[ts(optional = nullable)]
-    #[schemars(with = "Option<String>", pattern("^expired$"))]
-    pub environment_state: Option<crate::ConversationEnvironmentState>,
+    pub environment_expired: bool,
     #[serde(default)]
     #[ts(type = "number | null")]
     #[ts(optional = nullable)]

@@ -30,9 +30,9 @@ data class Chat(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val environmentExpirationCause: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val environmentExpiredAt: Long? = null,
+    val environmentExpired: Boolean = false,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val environmentState: String? = null,
+    val environmentExpiredAt: Long? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val error: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
@@ -116,7 +116,6 @@ data class Chat(
             require(Regex("^(inactivity|node-change|node-revocation)\$").containsMatchIn(it))
         }
         environmentExpiredAt?.let { require(it in 0L..9007199254740991L) }
-        environmentState?.let { require(Regex("^expired\$").containsMatchIn(it)) }
         finishedAt?.let { require(it in 0L..9007199254740991L) }
         lastActivityAt?.let { require(it in 0L..9007199254740991L) }
         require(Regex("^(active|deleted|purging)\$").containsMatchIn(lifecycle))

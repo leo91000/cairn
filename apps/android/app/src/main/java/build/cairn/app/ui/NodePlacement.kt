@@ -283,7 +283,7 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
             TextButton(
                 enabled = !busy && destination.isNotEmpty(),
                 onClick = {
-                    if (run.environmentState != "expired") confirmMove = true
+                    if (!run.environmentExpired) confirmMove = true
                     else
                         request(
                             {

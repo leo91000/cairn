@@ -42,7 +42,7 @@ fn summary(chat: &Value) -> Result<Value> {
         "requester",
         "contextUsage",
         "compaction",
-        "environmentState",
+        "environmentExpired",
         "environmentExpiredAt",
         "environmentExpirationCause",
         "environmentError",

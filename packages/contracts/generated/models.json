@@ -1444,6 +1444,11 @@
             "null"
           ]
         },
+        "environmentExpired": {
+          "default": false,
+          "description": "The working environment expired; history and published files remain, and the\nnext message starts a fresh environment.",
+          "type": "boolean"
+        },
         "environmentExpiredAt": {
           "default": null,
           "format": "int64",
@@ -1451,14 +1456,6 @@
           "minimum": 0,
           "type": [
             "integer",
-            "null"
-          ]
-        },
-        "environmentState": {
-          "default": null,
-          "pattern": "^expired$",
-          "type": [
-            "string",
             "null"
           ]
         },
@@ -13823,19 +13820,16 @@
             "null"
           ]
         },
+        "environmentExpired": {
+          "default": false,
+          "description": "The working environment expired; the next turn starts a fresh one.",
+          "type": "boolean"
+        },
         "environmentExpiredAt": {
           "default": null,
           "format": "int64",
           "type": [
             "integer",
-            "null"
-          ]
-        },
-        "environmentState": {
-          "default": null,
-          "pattern": "^expired$",
-          "type": [
-            "string",
             "null"
           ]
         },

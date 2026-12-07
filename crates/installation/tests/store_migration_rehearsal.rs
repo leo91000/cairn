@@ -68,6 +68,14 @@ const V42_REWRITES: &[(&str, &str)] = &[
         "SELECT group_concat(slug || ':' || lifecycle) FROM (SELECT slug,lifecycle FROM conversations ORDER BY slug)",
         "scheduled:active,trashed:deleted",
     ),
+    (
+        "SELECT group_concat(slug || ':' || environment_expired) FROM (SELECT slug,environment_expired FROM conversations ORDER BY slug)",
+        "scheduled:1,trashed:0",
+    ),
+    (
+        "SELECT group_concat(id || '=' || boundary, ' ') FROM (SELECT id,boundary FROM runs ORDER BY id)",
+        r#"mission-run={} run={"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","environmentExpired":true}"#,
+    ),
 ];
 
 #[test]
@@ -127,12 +135,12 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
             "300",
         ),
         (
-            "SELECT environment_state FROM conversations WHERE slug='scheduled'",
-            "expired",
+            "SELECT CAST(environment_expired AS TEXT) FROM conversations WHERE slug='scheduled'",
+            "1",
         ),
         (
             "SELECT boundary FROM runs WHERE id='run'",
-            r#"{"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity"}"#,
+            r#"{"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","environmentExpired":true}"#,
         ),
         (
             "SELECT snapshot FROM runs WHERE id='mission-run'",

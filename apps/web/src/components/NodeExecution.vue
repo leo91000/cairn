@@ -227,7 +227,7 @@ function move() {
     await moveConversationToNode(api, {
       runId: props.run.id,
       nodeId: destination.value,
-      discardWorkingFiles: props.run.environmentState !== 'expired',
+      discardWorkingFiles: !props.run.environmentExpired,
     })
     moving.value = false
     saved.value = 'Move requested.'
@@ -497,10 +497,10 @@ onUnmounted(() => {
           placeholder="Select a node"
           :disabled="busy"
         />
-        <p v-if="run.environmentState !== 'expired'" class="m-0! mt-2!">
+        <p v-if="!run.environmentExpired" class="m-0! mt-2!">
           This conversation's working files will be lost. Its history, attachments and artifacts are kept.
         </p>
-        <p v-if="run.environmentState === 'expired'">
+        <p v-if="run.environmentExpired">
           The previous environment expired. Choose the node for its first admission.
         </p>
         <p v-else>

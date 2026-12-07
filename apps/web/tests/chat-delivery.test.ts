@@ -37,6 +37,7 @@ function chat(messages: ChatMessage[], run: Partial<Run> | null = null, paused =
     lifecycle: 'active',
     personParticipated: false,
     unread: false,
+    environmentExpired: false,
 
     id: 'chat',
     title: 'Chat',

@@ -602,7 +602,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await move.getByRole('button', { name: 'Move now' }).click()
   await expect(move).toHaveCount(0)
   expiredChoice = true
-  workspace.service.store.updateRun(detail.run.id, { environmentState: 'expired', environmentExpiredAt: Date.now(), environmentExpirationCause: 'node-change' } as any)
+  workspace.service.store.updateRun(detail.run.id, { environmentExpired: true, environmentExpiredAt: Date.now(), environmentExpirationCause: 'node-change' } as any)
   await heartbeat()
   await panel.getByRole('button', { name: 'Move…' }).click()
   await expect(move).toContainText('The previous environment expired')
@@ -610,7 +610,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await page.screenshot({ path: 'test-results/expired-node-choice.png' })
   await move.getByRole('button', { name: 'Move now' }).click()
   await expect(move).toHaveCount(0)
-  workspace.service.store.updateRun(detail.run.id, { environmentState: null } as any)
+  workspace.service.store.updateRun(detail.run.id, { environmentExpired: false } as any)
   await page.unroute(movePath)
   await page.screenshot({ path: 'test-results/execution-phone.png' })
   await page.mouse.click(5, 5)

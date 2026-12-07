@@ -25,13 +25,17 @@ DROP TABLE temp.v42_kv;
 -- Conversations: deletion is immediate and irreversible (ADR-0096). A trashed
 -- conversation is deleted: the next cleanup pass purges it. Drop the restore
 -- deadline, the trash and restore times and the state a restore returned to.
+-- An expired environment was the only environment state: keep it as a flag.
+-- environment_expired_at cannot replace it, since it outlives the fresh
+-- environment that the next turn starts.
 CREATE TEMP TABLE v42_conversations AS
 SELECT id,slug,title,agent_id,live_agent_id,project_id,live_project_id,run_id,paused,
        CASE lifecycle WHEN 'trash' THEN 'deleted' ELSE lifecycle END AS lifecycle,
        created_at,updated_at,last_activity_at,revision,retry_after,lifecycle_error,
        cancelled_by_deletion,agent_name,project_name,native_principals,native_authority_nodes,
        native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,
-       environment_state,environment_expired_at,environment_error,environment_retry_after,persisted_at
+       environment_state IS 'expired' AS environment_expired,
+       environment_expired_at,environment_error,environment_retry_after,persisted_at
 FROM conversations;
 DROP TABLE conversations;
 CREATE TABLE conversations(
@@ -60,18 +64,25 @@ CREATE TABLE conversations(
     native_parent_access TEXT,
     native_provenance_unknown INTEGER CHECK(native_provenance_unknown IN (0,1)),
     native_plugin_grants TEXT CHECK(native_plugin_grants IS NULL OR json_valid(native_plugin_grants)) ,
-    environment_state TEXT CHECK(environment_state ='expired'),
+    environment_expired INTEGER NOT NULL CHECK(environment_expired IN (0,1)),
     environment_expired_at INTEGER CHECK(environment_expired_at BETWEEN 0 AND 9007199254740991),
     environment_error TEXT,
     environment_retry_after INTEGER CHECK(environment_retry_after BETWEEN 0 AND 9007199254740991),
     persisted_at INTEGER NOT NULL
 );
-INSERT INTO conversations(id,slug,title,agent_id,live_agent_id,project_id,live_project_id,run_id,paused,lifecycle,created_at,updated_at,last_activity_at,revision,retry_after,lifecycle_error,cancelled_by_deletion,agent_name,project_name,native_principals,native_authority_nodes,native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,environment_state,environment_expired_at,environment_error,environment_retry_after,persisted_at)
+INSERT INTO conversations(id,slug,title,agent_id,live_agent_id,project_id,live_project_id,run_id,paused,lifecycle,created_at,updated_at,last_activity_at,revision,retry_after,lifecycle_error,cancelled_by_deletion,agent_name,project_name,native_principals,native_authority_nodes,native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,environment_expired,environment_expired_at,environment_error,environment_retry_after,persisted_at)
 SELECT * FROM temp.v42_conversations;
 DROP TABLE temp.v42_conversations;
 CREATE UNIQUE INDEX conversations_run ON conversations(run_id) WHERE run_id IS NOT NULL;
 CREATE INDEX conversations_live_agent ON conversations(live_agent_id) WHERE live_agent_id IS NOT NULL;
 CREATE INDEX conversations_live_project ON conversations(live_project_id) WHERE live_project_id IS NOT NULL;
 CREATE INDEX conversations_updated ON conversations(persisted_at DESC,id);
+
+-- Runs: the expired environment flag replaces its one-value state in each
+-- boundary, including the null a fresh environment left behind.
+UPDATE runs SET boundary=json_set(json_remove(boundary,'$.environmentState'),'$.environmentExpired',json('true'))
+WHERE json_extract(boundary,'$.environmentState')='expired';
+UPDATE runs SET boundary=json_remove(boundary,'$.environmentState')
+WHERE json_type(boundary,'$.environmentState') IS NOT NULL;
 
 PRAGMA user_version=42;

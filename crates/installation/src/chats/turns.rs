@@ -185,7 +185,7 @@ pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
 pub(super) fn needs_attention(chat: &Conversation, run: Option<&Value>) -> bool {
     run.is_some_and(|run| run["status"] != RunStatus::Succeeded)
         && !chat.cancelled_by_deletion
-        && chat.environment_state != Some(EnvironmentState::Expired)
+        && !chat.environment_expired
 }
 
 /// What a turn that did not succeed never delivered: its own message and ordinary messages
@@ -537,8 +537,7 @@ pub(super) fn continue_run(
         ));
     }
     let provider = Provider::of_run(snapshot)?;
-    let expired = chat.environment_state == Some(EnvironmentState::Expired)
-        || run["environmentState"] == "expired";
+    let expired = chat.environment_expired || run["environmentExpired"] == true;
     let fresh_environment_without_session =
         run["environmentExpiredAt"].is_number() && !run["sessionId"].is_string();
     // A turn that handed the conversation over failed before its session existed: the
@@ -702,7 +701,7 @@ pub(super) fn continue_run(
             "chatExecution": serde_json::to_value(execution)?,
             "chatMessageDigest": null,
             "chatMessageChanged": null,
-            "environmentState": if expired { json!("expired") } else { run["environmentState"].clone() },
+            "environmentExpired": expired,
             // The next turn's adapter announces again whether it can answer side questions.
             "sideQuestions": null,
             "sideQuestionsCompacting": null,
@@ -863,7 +862,7 @@ pub(super) fn launch_turn(
         previous_turn.as_ref(),
     )?;
     chat.cancelled_by_deletion = false;
-    chat.environment_state = None;
+    chat.environment_expired = false;
     chat.wakeup = None;
     db.save_conversation(&chat)?;
     db.delete(&format!("chat-error:{}", chat.id))?;

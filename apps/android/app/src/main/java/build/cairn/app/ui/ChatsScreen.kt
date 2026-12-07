@@ -1508,7 +1508,7 @@ internal fun ChatPage(
                             .align(Alignment.CenterHorizontally)
                     ) {
                         // Labels align with the error banner above.
-                        if (chat?.environmentState != null) {
+                        if (chat != null && chat.environmentExpired) {
                             EnvironmentExpirationNotice(chat.environmentError)
                         }
                         // Cancelled messages that were not returned, such as after an uncertain

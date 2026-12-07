@@ -44,28 +44,6 @@ impl PartialEq<ConversationLifecycle> for serde_json::Value {
     }
 }
 
-/// Retirement of a working environment preserves conversation history and published files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum ConversationEnvironmentState {
-    Expired,
-}
-
-impl ConversationEnvironmentState {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Expired => "expired",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "expired" => Some(Self::Expired),
-            _ => None,
-        }
-    }
-}
-
 /// Why a conversation's working environment expired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "kebab-case")]
@@ -403,10 +381,10 @@ pub struct Chat {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub lifecycle_error: Option<String>,
+    /// The working environment expired; history and published files remain, and the
+    /// next message starts a fresh environment.
     #[serde(default)]
-    #[ts(optional = nullable)]
-    #[schemars(with = "Option<String>", pattern("^expired$"))]
-    pub environment_state: Option<ConversationEnvironmentState>,
+    pub environment_expired: bool,
     #[serde(default, deserialize_with = "nullable_wire")]
     #[ts(optional = nullable, type = "number | null")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]

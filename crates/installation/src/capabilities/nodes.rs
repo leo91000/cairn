@@ -228,7 +228,7 @@ impl NodeOperation {
                 let input: MoveToNodeInput = decode(input)?;
                 input.validate().map_err(Error::bad)?;
                 let run = s.store.run(&input.run_id.to_string()).await?;
-                if run["environmentState"] != "expired" {
+                if run["environmentExpired"] != true {
                     crate::environment_expiration::require_discard(
                         input.discard_working_files,
                         crate::environment_expiration::WARNING,

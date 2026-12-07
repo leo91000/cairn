@@ -2086,7 +2086,7 @@ function key(event: KeyboardEvent) {
           </ActivityFeed>
           <div v-if="!inactive" class="mx-auto w-full max-w-205 shrink-0 px-5 pb-1 pt-3 phone:px-0 phone:pt-2">
             <UiNotice
-              v-if="detail?.environmentState"
+              v-if="detail?.environmentExpired"
               role="status"
               class="mb-3"
               tone="info"

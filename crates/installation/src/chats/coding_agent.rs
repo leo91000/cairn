@@ -33,7 +33,7 @@ pub(crate) fn progress(
 
 pub(crate) fn provider_blocked(db: &Db<'_>, run: &Value) -> Result<bool> {
     // A turn whose message went back to its author is over: the next message picks the agent.
-    if run["environmentState"].is_string()
+    if run["environmentExpired"] == true
         || !run["workspaceCleanedAt"].is_null()
         || super::turn_returned(db, text(run, "id"))?
     {

@@ -516,7 +516,7 @@ mod tests {
         }).await.unwrap();
 
         service.cleanup_conversations().await.unwrap();
-        assert!(service.store.run(&victim).await.unwrap()["environmentState"].is_null());
+        assert!(service.store.run(&victim).await.unwrap()["environmentExpired"] != true);
 
         service
             .store
@@ -529,15 +529,15 @@ mod tests {
             .await
             .unwrap();
         service.cleanup_conversations().await.unwrap();
-        assert!(service.store.run(&victim).await.unwrap()["environmentState"].is_null());
+        assert!(service.store.run(&victim).await.unwrap()["environmentExpired"] != true);
         assert_eq!(
             service
                 .store
                 .conversation_boundary(&due)
                 .await
                 .unwrap()
-                .unwrap()["environmentState"],
-            "expired",
+                .unwrap()["environmentExpired"],
+            true,
         );
         let next_due = id();
         service
@@ -549,8 +549,8 @@ mod tests {
             .unwrap();
         service.cleanup_conversation_pass(true).await.unwrap();
         assert_eq!(
-            service.store.run(&victim).await.unwrap()["environmentState"],
-            "expired"
+            service.store.run(&victim).await.unwrap()["environmentExpired"],
+            true
         );
         assert!(
             service
@@ -558,11 +558,11 @@ mod tests {
                 .conversation_boundary(&next_due)
                 .await
                 .unwrap()
-                .unwrap()["environmentState"]
-                .is_null(),
+                .unwrap()["environmentExpired"]
+                != true,
             "a reserve claim and routine expiration share the pass limit",
         );
-        assert!(service.store.run(&busy).await.unwrap()["environmentState"].is_null());
+        assert!(service.store.run(&busy).await.unwrap()["environmentExpired"] != true);
         service
             .store
             .read(move |db| {

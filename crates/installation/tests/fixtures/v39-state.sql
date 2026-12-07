@@ -1,12 +1,12 @@
 -- A current answer alongside a retired answer, and a settled scheduled run.
 INSERT INTO runs(id,task_id,status,trigger,created_at,recovery_pending,resume_available,resume_count,boundary)
 VALUES ('run','00000000-0000-4000-8000-000000000001','succeeded','chat',100,0,0,0,
-        '{"sourceTaskId":"mission","sourceTaskPrompt":"Check the deployment","missionTurnId":"turn","retiredSharedCheckout":true,"backendMigration":null,"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"storage-migration","restoredAt":90}');
+        '{"sourceTaskId":"mission","sourceTaskPrompt":"Check the deployment","missionTurnId":"turn","retiredSharedCheckout":true,"backendMigration":null,"chatExecution":{"messageId":"turn"},"environmentState":"cleaning","environmentExpiredAt":130,"environmentExpirationCause":"storage-migration","restoredAt":90}');
 -- A run admitted by a mission schedule, paused while its node saved it.
 INSERT INTO runs(id,task_id,status,trigger,created_at,recovery_pending,resume_available,resume_count,snapshot,boundary,placement_node_state,dedupe)
 VALUES ('mission-run','mission','failed','chat',90,0,0,0,
         '{"task":{"id":"mission","name":"Mission","worktree":true},"agent":{"id":"agent","name":"Agent","provider":"codex"}}',
-        '{}','saving','mission:90');
+        '{"environmentState":null}','saving','mission:90');
 INSERT INTO run_checkpoints VALUES ('run','{"migratedMissionWakeupId":"wait","antigravityReceiptConfirmed":true,"moveRecoveryReservation":"attempt","freshSession":true,"remainingMs":100}');
 INSERT INTO records VALUES ('volume','node-volumes','{}',100),
                            ('backup','node-backups','{"runId":"run"}',100),

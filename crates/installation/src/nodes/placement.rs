@@ -744,7 +744,7 @@ impl Snapshot {
             )
         });
         let attempts = db.attempts()?;
-        let mut checkpoint = if run["environmentState"] == "expired" {
+        let mut checkpoint = if run["environmentExpired"] == true {
             json!({})
         } else {
             super::db_checkpoint(db, text(run, "id"))?
@@ -1060,7 +1060,7 @@ fn reserve_in(
     }
     let awaiting_environment = persisted
         .as_ref()
-        .is_some_and(|run| run["environmentState"] == "expired");
+        .is_some_and(|run| run["environmentExpired"] == true);
     let run = if let Some(current) = persisted_placement_request(run, persisted.as_ref()) {
         current
     } else if !awaiting_environment && policy(&run["snapshot"]["agent"])["backend"] != "auto" {
@@ -1921,8 +1921,8 @@ pub fn publish_admission(db: &Db<'_>, run: &str, attempt: &str, revision: &Value
             ..Default::default()
         },
     )?;
-    if current["environmentState"] == "expired" {
-        db.update_run_boundary(run, &json!({ "environmentState":null }))?;
+    if current["environmentExpired"] == true {
+        db.update_run_boundary(run, &json!({ "environmentExpired": false }))?;
     }
     Ok(())
 }
@@ -2299,7 +2299,7 @@ fn configure_in(db: &Db<'_>, run: &str, input: Option<Value>) -> Result<Value> {
                 ..Default::default()
             },
         )?;
-        if record["environmentState"] == "expired" {
+        if record["environmentExpired"] == true {
             db.update_run_boundary(
                 run,
                 &json!({ "environmentAdmissionRevision": crate::config::id() }),
@@ -2787,7 +2787,7 @@ mod tests {
         let placement = reserve(&service, &incoming, &id()).await.unwrap();
         assert_eq!(placement["nodeId"], fallback);
         assert_ne!(placement["nodeId"], primary);
-        assert!(service.store.run(&oldest).await.unwrap()["environmentState"].is_null());
+        assert!(service.store.run(&oldest).await.unwrap()["environmentExpired"] != true);
         service.shutdown.cancel();
     }
 
@@ -4152,14 +4152,12 @@ mod tests {
                 assert!(
                     db.conversation_for_run(&oldest)?
                         .unwrap()
-                        .environment_state
-                        .is_some()
+                        .environment_expired
                 );
                 assert!(
-                    db.conversation_for_run(&busy)?
+                    !db.conversation_for_run(&busy)?
                         .unwrap()
-                        .environment_state
-                        .is_none()
+                        .environment_expired
                 );
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,

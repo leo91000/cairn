@@ -5,8 +5,8 @@ use crate::{
     store::{Db, Store},
 };
 use cairn_contracts::{
-    ChatAttachment, ChatMessage, ConversationEnvironmentState, ConversationLifecycle,
-    ConversationRequester, MessageMode, MessageStatus,
+    ChatAttachment, ChatMessage, ConversationLifecycle, ConversationRequester, MessageMode,
+    MessageStatus,
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -65,7 +65,7 @@ pub struct Conversation {
     #[serde(default)]
     pub native_plugin_grants: Option<Vec<crate::plugins::connections::NativePluginGrant>>,
     #[serde(default)]
-    pub environment_state: Option<ConversationEnvironmentState>,
+    pub environment_expired: bool,
     #[serde(default)]
     pub environment_expired_at: Option<i64>,
     #[serde(default)]
@@ -129,7 +129,7 @@ CREATE TABLE conversations(
     native_parent_access TEXT,
     native_provenance_unknown INTEGER CHECK(native_provenance_unknown IN (0,1)),
     native_plugin_grants TEXT CHECK(native_plugin_grants IS NULL OR json_valid(native_plugin_grants)) ,
-    environment_state TEXT CHECK(environment_state ='expired'),
+    environment_expired INTEGER NOT NULL CHECK(environment_expired IN (0,1)),
     environment_expired_at INTEGER CHECK(environment_expired_at BETWEEN 0 AND 9007199254740991),
     environment_error TEXT,
     environment_retry_after INTEGER CHECK(environment_retry_after BETWEEN 0 AND 9007199254740991),
@@ -174,7 +174,7 @@ CREATE TABLE message_attachments(
 ) WITHOUT ROWID;
 ";
 
-const COLUMNS: &str = "id,slug,title,agent_id,project_id,run_id,paused,lifecycle,created_at,updated_at,last_activity_at,revision,retry_after,lifecycle_error,cancelled_by_deletion,agent_name,project_name,NULL,NULL,native_principals,native_authority_nodes,native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,environment_state,environment_expired_at,environment_error,environment_retry_after";
+const COLUMNS: &str = "id,slug,title,agent_id,project_id,run_id,paused,lifecycle,created_at,updated_at,last_activity_at,revision,retry_after,lifecycle_error,cancelled_by_deletion,agent_name,project_name,NULL,NULL,native_principals,native_authority_nodes,native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,environment_expired,environment_expired_at,environment_error,environment_retry_after";
 
 fn decode<T: serde::de::DeserializeOwned>(
     row: &rusqlite::Row<'_>,
@@ -221,9 +221,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
         native_parent_access: r.get(22)?,
         native_provenance_unknown: r.get(23)?,
         native_plugin_grants: decode(r, 24)?,
-        environment_state: r
-            .get::<_, Option<String>>(25)?
-            .map(|value| ConversationEnvironmentState::parse(&value).unwrap()),
+        environment_expired: r.get(25)?,
         environment_expired_at: r.get(26)?,
         environment_error: r.get(27)?,
         environment_retry_after: r.get(28)?,
@@ -443,7 +441,7 @@ impl Db<'_> {
             c.slug = self.new_conversation_slug()?;
         }
         c.revision = id();
-        self.0.prepare_cached("INSERT INTO conversations(id,slug,title,agent_id,project_id,run_id,paused,lifecycle,created_at,updated_at,last_activity_at,revision,retry_after,lifecycle_error,cancelled_by_deletion,agent_name,project_name,native_principals,native_authority_nodes,native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,environment_state,environment_expired_at,environment_error,environment_retry_after,persisted_at,live_agent_id,live_project_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT id FROM agents WHERE id=?),(SELECT id FROM projects WHERE id=?)) ON CONFLICT(id) DO UPDATE SET slug=excluded.slug,title=excluded.title,agent_id=excluded.agent_id,project_id=excluded.project_id,run_id=excluded.run_id,paused=excluded.paused,lifecycle=excluded.lifecycle,created_at=excluded.created_at,updated_at=excluded.updated_at,last_activity_at=excluded.last_activity_at,revision=excluded.revision,retry_after=excluded.retry_after,lifecycle_error=excluded.lifecycle_error,cancelled_by_deletion=excluded.cancelled_by_deletion,agent_name=excluded.agent_name,project_name=excluded.project_name,native_principals=excluded.native_principals,native_authority_nodes=excluded.native_authority_nodes,native_parent_run_id=excluded.native_parent_run_id,native_parent_access=excluded.native_parent_access,native_provenance_unknown=excluded.native_provenance_unknown,native_plugin_grants=excluded.native_plugin_grants,environment_state=excluded.environment_state,environment_expired_at=excluded.environment_expired_at,environment_error=excluded.environment_error,environment_retry_after=excluded.environment_retry_after,persisted_at=excluded.persisted_at,live_agent_id=excluded.live_agent_id,live_project_id=excluded.live_project_id")?.execute(params![
+        self.0.prepare_cached("INSERT INTO conversations(id,slug,title,agent_id,project_id,run_id,paused,lifecycle,created_at,updated_at,last_activity_at,revision,retry_after,lifecycle_error,cancelled_by_deletion,agent_name,project_name,native_principals,native_authority_nodes,native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,environment_expired,environment_expired_at,environment_error,environment_retry_after,persisted_at,live_agent_id,live_project_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT id FROM agents WHERE id=?),(SELECT id FROM projects WHERE id=?)) ON CONFLICT(id) DO UPDATE SET slug=excluded.slug,title=excluded.title,agent_id=excluded.agent_id,project_id=excluded.project_id,run_id=excluded.run_id,paused=excluded.paused,lifecycle=excluded.lifecycle,created_at=excluded.created_at,updated_at=excluded.updated_at,last_activity_at=excluded.last_activity_at,revision=excluded.revision,retry_after=excluded.retry_after,lifecycle_error=excluded.lifecycle_error,cancelled_by_deletion=excluded.cancelled_by_deletion,agent_name=excluded.agent_name,project_name=excluded.project_name,native_principals=excluded.native_principals,native_authority_nodes=excluded.native_authority_nodes,native_parent_run_id=excluded.native_parent_run_id,native_parent_access=excluded.native_parent_access,native_provenance_unknown=excluded.native_provenance_unknown,native_plugin_grants=excluded.native_plugin_grants,environment_expired=excluded.environment_expired,environment_expired_at=excluded.environment_expired_at,environment_error=excluded.environment_error,environment_retry_after=excluded.environment_retry_after,persisted_at=excluded.persisted_at,live_agent_id=excluded.live_agent_id,live_project_id=excluded.live_project_id")?.execute(params![
             c.id,
             c.slug,
             c.title,
@@ -467,7 +465,7 @@ impl Db<'_> {
             c.native_parent_access,
             c.native_provenance_unknown,
             c.native_plugin_grants.as_ref().map(serde_json::to_string).transpose()?,
-            c.environment_state.map(ConversationEnvironmentState::as_str),
+            c.environment_expired,
             c.environment_expired_at,
             c.environment_error,
             c.environment_retry_after,

@@ -615,7 +615,7 @@ pub(crate) fn requeue(
     crate::chats::require_workspace_not_cleaned(&run)?;
     let replay_refused = db.conversations_boundary()?.iter().any(|chat| {
         chat["runId"] == id
-            && (chat["cancelledByDeletion"] == true || chat["environmentState"].is_string())
+            && (chat["cancelledByDeletion"] == true || chat["environmentExpired"] == true)
     });
     if replay_refused {
         return Err(Error::conflict(

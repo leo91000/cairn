@@ -10,7 +10,7 @@ use crate::{
     store::Db,
     validation::text,
 };
-use cairn_contracts::{ConversationEnvironmentState as EnvironmentState, RunState};
+use cairn_contracts::RunState;
 use serde_json::{Value, json};
 
 pub type StorageLock = crate::file_lock::Guard;
@@ -38,7 +38,7 @@ fn cutoff(policy: &Retention) -> Option<i64> {
 /// Only work recorded by the current writer advances inactivity; reads do not count.
 fn inactive_due(chat: &Conversation, cutoff: Option<i64>) -> bool {
     chat.lifecycle == Lifecycle::Active
-        && chat.environment_state.is_none()
+        && !chat.environment_expired
         && cutoff
             .zip(chat.last_activity_at)
             .is_some_and(|(cutoff, activity)| activity <= cutoff)
@@ -444,7 +444,7 @@ fn expire_inactive(db: &Db<'_>, id: &str) -> Result<bool> {
         return Ok(false);
     }
     if run.is_none() {
-        chat.environment_state = Some(EnvironmentState::Expired);
+        chat.environment_expired = true;
         chat.environment_expired_at = Some(now());
         db.save_conversation(&chat)?;
         return Ok(true);

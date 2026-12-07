@@ -10,7 +10,6 @@ import type { ChatWakeup } from './ChatWakeup'
 import type { CodingAgentPreferences } from './CodingAgentPreferences'
 import type { CodingAgentSwitch } from './CodingAgentSwitch'
 import type { ContextUsage } from './ContextUsage'
-import type { ConversationEnvironmentState } from './ConversationEnvironmentState'
 import type { ConversationLifecycle } from './ConversationLifecycle'
 import type { ConversationRequester } from './ConversationRequester'
 import type { ConversationStatus } from './ConversationStatus'
@@ -47,7 +46,11 @@ export interface Chat {
   turnReturned?: boolean
   unread: boolean
   lifecycleError?: string | null
-  environmentState?: ConversationEnvironmentState | null
+  /**
+   * The working environment expired; history and published files remain, and the
+   * next message starts a fresh environment.
+   */
+  environmentExpired: boolean
   environmentExpiredAt?: number | null
   environmentExpirationCause?: EnvironmentExpirationCause | null
   environmentError?: string | null

@@ -54,6 +54,7 @@ function chat(id: string, values: Partial<ChatView> = {}): ChatView {
     lifecycle: 'active',
     personParticipated: false,
     unread: false,
+    environmentExpired: false,
 
     id,
     title: id,

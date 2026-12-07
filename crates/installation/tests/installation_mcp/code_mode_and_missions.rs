@@ -550,17 +550,10 @@ async fn backend_migration_tools_match_and_recheck_management_grants() {
     .await;
     for expired in [false, true] {
         let mut current = s.store.conversation_boundary(&chat).await.unwrap().unwrap();
-        current["environmentState"] = if expired {
-            json!("expired")
-        } else {
-            Value::Null
-        };
+        current["environmentExpired"] = expired.into();
         s.store.save_conversation_boundary(current).await.unwrap();
         s.store
-            .update_run_boundary_fixture(
-                &run,
-                json!({ "environmentState": if expired { json!("expired") } else { Value::Null } }),
-            )
+            .update_run_boundary_fixture(&run, json!({ "environmentExpired": expired }))
             .await
             .unwrap();
         if expired {

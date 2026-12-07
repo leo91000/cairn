@@ -310,7 +310,7 @@ impl Execution<'_> {
     /// so the expiry decision uses this authorized seed.
     async fn resolve_backend(&mut self, existing: bool) -> Result<Option<StagedWorkspace>> {
         let automatic = policy(&self.run["snapshot"]["agent"])["backend"] == "auto";
-        let fresh_environment = self.run["environmentState"] == "expired";
+        let fresh_environment = self.run["environmentExpired"] == true;
         if !automatic && !fresh_environment {
             return Ok(None);
         }
@@ -644,7 +644,7 @@ impl Execution<'_> {
         crate::delegation::authorize_async(s, self.run).await?;
         credentials.authorize(s).await?;
         authorization.recheck().await?;
-        if !execution::uses_vm(self.run, &s.config) && self.run["environmentState"] == "expired" {
+        if !execution::uses_vm(self.run, &s.config) && self.run["environmentExpired"] == true {
             let id = self.id.clone();
             let revision = self.admission_revision.clone();
             self.checkpoint
@@ -668,7 +668,7 @@ impl Execution<'_> {
                                 ..Default::default()
                             },
                         )?;
-                        db.update_run_boundary(&id, &json!({ "environmentState":null }))
+                        db.update_run_boundary(&id, &json!({ "environmentExpired": false }))
                     },
                 )
                 .await?;

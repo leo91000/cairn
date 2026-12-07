@@ -614,8 +614,8 @@ async fn empty_conversations_start_their_inactivity_clock_at_creation() {
         .unwrap();
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
-        app.get(&chat_path(&chat)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&chat)).await.1["environmentExpired"],
+        true
     );
 }
 
@@ -734,7 +734,7 @@ async fn expired_remote_conversation_continues_with_history_without_fencing_a_re
         .await
         .unwrap();
     app.service.cleanup_conversations().await.unwrap();
-    assert_eq!(app.get(&path).await.1["environmentState"], "expired");
+    assert_eq!(app.get(&path).await.1["environmentExpired"], true);
     assert_eq!(
         app.request(
             "POST",
@@ -747,7 +747,7 @@ async fn expired_remote_conversation_continues_with_history_without_fencing_a_re
     );
     app.tick().await;
     let detail = app.get(&path).await.1;
-    assert!(detail["environmentState"].is_null(), "{detail}");
+    assert!(detail["environmentExpired"] != true, "{detail}");
     assert_eq!(detail["run"]["id"], run);
     assert_eq!(detail["run"]["status"], "queued");
     assert_eq!(detail["run"]["isolated"], false);
@@ -794,7 +794,7 @@ async fn interrupted_environment_retirement_accepts_messages_and_retries_after_p
         .unwrap();
     app.service.cleanup_conversations().await.unwrap();
     let detail = app.get(&chat_path(&chat)).await.1;
-    assert_eq!(detail["environmentState"], "expired");
+    assert_eq!(detail["environmentExpired"], true);
     assert_eq!(detail["environmentExpirationCause"], "inactivity");
     assert!(detail["environmentError"].is_null());
     app.service.retire_environments().await.unwrap();
@@ -827,7 +827,7 @@ async fn interrupted_environment_retirement_accepts_messages_and_retries_after_p
         .unwrap();
     app.service.retire_environments().await.unwrap();
     let detail = app.get(&chat_path(&chat)).await.1;
-    assert_eq!(detail["environmentState"], "expired");
+    assert_eq!(detail["environmentExpired"], true);
     assert!(detail["environmentError"].is_null());
     assert!(
         app.service
@@ -893,8 +893,8 @@ async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_acc
     assert_eq!(app.get(&chat_path(&expired)).await.0, StatusCode::OK);
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
-        app.get(&chat_path(&expired)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&expired)).await.1["environmentExpired"],
+        true
     );
     assert_eq!(app.get(&chat_path(&recent)).await.0, StatusCode::OK);
     assert!(workspace.exists(), "physical cleanup is deferred");
@@ -1036,8 +1036,8 @@ async fn disabling_and_extending_retention_preserves_old_chats_but_manual_deleti
         .await;
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
-        app.get(&chat_path(&chat)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&chat)).await.1["environmentExpired"],
+        true
     );
 }
 
@@ -1134,7 +1134,7 @@ async fn retention_protects_pending_work_recent_completion_and_worker_finalizati
             "{protection}"
         );
         assert!(
-            app.get(&chat_path(&chat)).await.1["environmentState"].is_null(),
+            app.get(&chat_path(&chat)).await.1["environmentExpired"] != true,
             "{protection}"
         );
     }
@@ -1160,18 +1160,18 @@ async fn expiration_uses_recorded_activity_and_bounds_each_pass() {
             .await
             .unwrap()
             .iter()
-            .filter(|c| c["environmentState"] == "expired")
+            .filter(|c| c["environmentExpired"] == true)
             .count(),
         1
     );
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
-        app.get(&chat_path(&expired)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&expired)).await.1["environmentExpired"],
+        true
     );
     assert_eq!(
-        app.get(&chat_path(&second)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&second)).await.1["environmentExpired"],
+        true
     );
     assert_eq!(app.get(&chat_path(&recent)).await.0, StatusCode::OK);
 }

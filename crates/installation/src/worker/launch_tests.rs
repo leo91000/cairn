@@ -1781,7 +1781,7 @@ async fn a_stale_preparation_cannot_overwrite_a_new_backend_selection() {
     snapshot["agent"]["access"]["backend"] = "native".into();
     service.store.change_run(&id, crate::runs::RunChanges {
         snapshot: Some(serde_json::from_value(snapshot.clone()).unwrap()),
-        boundary: Some(json!({ "environmentState": "expired", "environmentAdmissionRevision": "new-selection" })),
+        boundary: Some(json!({ "environmentExpired": true, "environmentAdmissionRevision": "new-selection" })),
         ..Default::default()
     }).await.unwrap();
     let checkpoint = Checkpoint::new(
