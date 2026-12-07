@@ -1175,6 +1175,8 @@ pub(crate) fn edit_as(
     // Steering joins the running turn: like a new message, it replaces the scheduled wait.
     if steering_requested(db, &current)?
         && let (Some(_), Some(run_id)) = (&chat.wakeup, chat.run_id.as_deref())
+        && let Some(run) = db.run(run_id)?
+        && can_join_current_turn(db, &run)?
         && !RunCheckpoint::expired_hold_owns_wait_in(db, run_id, now())?
     {
         continuation::cancel(db, chat_id)?;

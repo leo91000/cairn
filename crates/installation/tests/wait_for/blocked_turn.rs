@@ -282,7 +282,7 @@ async fn a_turn_that_ends_normally_resumes_with_its_receipt_without_a_request() 
 }
 
 #[tokio::test]
-async fn progress_open_tools_and_unfinished_jobs_never_offer_a_takeover() {
+async fn recent_progress_restarts_the_delay() {
     // Substantive progress after the wait restarts the delay.
     let f = Fixture::new().await;
     f.finished_job().await;
@@ -296,14 +296,20 @@ async fn progress_open_tools_and_unfinished_jobs_never_offer_a_takeover() {
     assert_eq!(detail["waitResume"]["state"], "waiting_for_turn");
     let (status, _) = f.resume_wait(&detail["wakeup"]["id"]).await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
 
+#[tokio::test]
+async fn an_open_tool_keeps_the_turn_active() {
     // An open tool call is real activity, however long it lasts.
     let f = Fixture::new().await;
     f.finished_job().await;
     f.age_wait().await;
     f.progress("tool", true).await;
     assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+}
 
+#[tokio::test]
+async fn recorded_items_show_an_open_tool_without_complete_coverage() {
     // Without complete coverage, the recorded items still show the open tool.
     let f = Fixture::new().await;
     f.finished_job().await;
@@ -316,7 +322,10 @@ async fn progress_open_tools_and_unfinished_jobs_never_offer_a_takeover() {
     f.record(EventKind::ItemCompleted, tool("completed")).await;
     f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
 
+#[tokio::test]
+async fn announced_background_tasks_get_a_longer_bounded_delay() {
     // The engine says it waits for its own background tasks: a longer, still bounded delay.
     let f = Fixture::new().await;
     f.finished_job().await;
@@ -335,7 +344,10 @@ async fn progress_open_tools_and_unfinished_jobs_never_offer_a_takeover() {
         .await;
     f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
 
+#[tokio::test]
+async fn a_background_subagent_stays_open_until_its_final_status() {
     // A background subagent's progress after the engine's announcement keeps that patience,
     // and its completion frame without a final status does not close it.
     let f = Fixture::new().await;
@@ -368,7 +380,38 @@ async fn progress_open_tools_and_unfinished_jobs_never_offer_a_takeover() {
     f.age_events_by(61 * 60_000).await;
     f.progress_by("provider", false, 61 * 60_000).await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
 
+#[tokio::test]
+async fn a_replaced_provisional_subagent_row_is_closed() {
+    // A provisional subagent row ends when the engine replaces it with the final row.
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.progress("provider", false).await;
+    f.record(
+        EventKind::ItemStarted,
+        json!({ "item": { "id": "provisional", "type": "subagent", "status": "in_progress" } }),
+    )
+    .await;
+    f.record(
+        EventKind::ItemStarted,
+        json!({ "item": { "id": "final", "replaces_id": "provisional", "type": "subagent", "status": "in_progress" } }),
+    )
+    .await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.record(
+        EventKind::ItemCompleted,
+        json!({ "item": { "id": "final", "type": "subagent", "status": "completed" } }),
+    )
+    .await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
+async fn a_running_managed_job_is_never_stopped_by_a_takeover() {
     // A wait that timed out while another managed job still runs: stopping the turn would
     // stop that job too, so no takeover is offered.
     let f = Fixture::new().await;
@@ -389,7 +432,10 @@ async fn progress_open_tools_and_unfinished_jobs_never_offer_a_takeover() {
     assert_eq!(detail["waitResume"]["state"], "waiting_for_turn");
     let (status, _) = f.resume_wait(&detail["wakeup"]["id"]).await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
 
+#[tokio::test]
+async fn an_unfinished_job_is_not_a_ready_wait() {
     // A job still running is not a ready wait, whatever the turn does.
     let f = Fixture::new().await;
     let (run, job) = (f.run.clone(), id());

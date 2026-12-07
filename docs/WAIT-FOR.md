@@ -334,8 +334,9 @@ Une pause de la conversation retient la reprise demandée (`stopping`) jusqu’�
 Seuls les éléments d’activité de l’adaptateur, les marqueurs de tour, les nouvelles
 tentatives et limites signalées par le moteur et l’horloge de progrès du worker
 comptent ; un dernier message, les heartbeats et les journaux de statut ne prouvent
-ni la fin ni l’activité. Le passage à `blocked` est annoncé une fois par un événement
-de statut et une trace qui ne contiennent que les identifiants et les durées.
+ni la fin ni l’activité. Chaque passage à `blocked`, une fois par période sans
+progrès, est annoncé par un événement de statut et une trace qui ne contiennent que
+les identifiants et les durées.
 
 La reprise reste explicite : `resume_chat_wait` (web, Android, MCP public et
 `cairn_installation`, scope `run`) arrête ce tour avec le Stop ordinaire et son

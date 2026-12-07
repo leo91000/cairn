@@ -196,7 +196,7 @@ fn turn_activity(
 
     // Without complete progress coverage, read an open tool from the recorded items, but
     // only when the turn would otherwise block. A subagent ends only with its own status,
-    // as in the worker's progress record.
+    // as in the worker's progress record; a provisional row ends when another replaces it.
     let covered = progress.as_ref().is_some_and(|progress| progress.complete);
     if !covered && time.saturating_sub(activity.at) >= activity.patience {
         activity.busy = db
@@ -208,12 +208,14 @@ fn turn_activity(
                  AND coalesce(json_extract(s.payload,'$.item.status'),'in_progress') \
                    NOT IN ('completed','failed','stopped','cancelled') \
                  AND NOT EXISTS(SELECT 1 FROM events c WHERE c.run_id=s.run_id AND c.id>s.id \
-                   AND c.type IN ('item.updated','item.completed') \
+                   AND c.type IN ('item.started','item.updated','item.completed') \
+                   AND (json_extract(c.payload,'$.item.replaces_id')=json_extract(s.payload,'$.item.id') \
+                   OR (c.type!='item.started' \
                    AND json_extract(c.payload,'$.item.id')=json_extract(s.payload,'$.item.id') \
                    AND CASE WHEN json_extract(s.payload,'$.item.type')='subagent' \
                      THEN json_extract(c.payload,'$.item.status') IN ('completed','failed','stopped') \
                      ELSE c.type='item.completed' OR json_extract(c.payload,'$.item.status') \
-                       IN ('completed','failed','stopped','cancelled') END))"
+                       IN ('completed','failed','stopped','cancelled') END))))"
             ))?
             .query_row(rusqlite::params![run_id, start], |row| row.get(0))?;
     }
@@ -405,8 +407,24 @@ fn blocked_key(chat_id: &str) -> String {
 }
 
 /// One announcement per wakeup and silence: progress followed by a new silence is new.
-fn blocked_announcement(resume: &ChatWaitResume) -> String {
-    format!("{}:{}", resume.wakeup_id, resume.idle_since)
+/// `last_event` lets the tick skip re-evaluating a silence nothing has interrupted.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Announcement {
+    wakeup_id: String,
+    idle_since: i64,
+    last_event: i64,
+}
+
+fn last_event(db: &Db<'_>, run_id: &str) -> Result<i64> {
+    Ok(db
+        .0
+        .prepare_cached("SELECT COALESCE(MAX(id),0) FROM events WHERE run_id=?")?
+        .query_row([run_id], |row| row.get(0))?)
+}
+
+fn announced(db: &Db<'_>, chat_id: &str) -> Result<Option<Announcement>> {
+    db.kv_as::<Announcement>(&blocked_key(chat_id))
 }
 
 /// Records once per wakeup that its turn blocks it, so clients learn of a state that
@@ -421,20 +439,11 @@ fn announce_blocked(db: &Db<'_>, chat_id: &str, time: i64) -> Result<()> {
     else {
         return Ok(());
     };
-    let announcement = blocked_announcement(&resume);
-    if db
-        .kv(&blocked_key(chat_id))?
-        .as_ref()
-        .and_then(Value::as_str)
-        == Some(&announcement)
-    {
+    if announced(db, chat_id)?.is_some_and(|announced| {
+        announced.wakeup_id == resume.wakeup_id && announced.idle_since == resume.idle_since
+    }) {
         return Ok(());
     }
-    db.set(
-        &blocked_key(chat_id),
-        &announcement.into(),
-        Some(time.saturating_add(TAKEOVER_RETENTION_MS)),
-    )?;
     let run_id = crate::validation::text(&run, "id");
     let idle_ms = time.saturating_sub(resume.idle_since);
     db.event(
@@ -455,7 +464,15 @@ fn announce_blocked(db: &Db<'_>, chat_id: &str, time: i64) -> Result<()> {
         idle_ms,
         "A turn without progress blocks its ready scheduled wait"
     );
-    Ok(())
+    db.set_as(
+        &blocked_key(chat_id),
+        &Announcement {
+            wakeup_id: resume.wakeup_id,
+            idle_since: resume.idle_since,
+            last_event: last_event(db, run_id)?,
+        },
+        Some(time.saturating_add(TAKEOVER_RETENTION_MS)),
+    )
 }
 
 impl Service {
@@ -471,16 +488,23 @@ impl Service {
             .read({
                 let (chat, run) = (chat.clone(), run.clone());
                 move |db| {
-                    let state = resume_state(db, &chat, Some(&run), crate::config::now())?;
-                    if state
-                        .as_ref()
-                        .is_none_or(|state| state.state != ChatWaitResumeState::Blocked)
+                    let previous = announced(db, &chat.id)?;
+                    // Nothing happened in the run since this wakeup's silence was announced.
+                    if let (Some(previous), Some(wakeup)) = (&previous, &chat.wakeup)
+                        && previous.wakeup_id == wakeup.id
+                        && previous.last_event
+                            == last_event(db, crate::validation::text(&run, "id"))?
                     {
                         return Ok(false);
                     }
-                    let announced = db.kv(&blocked_key(&chat.id))?;
-                    Ok(announced.as_ref().and_then(Value::as_str)
-                        != state.as_ref().map(blocked_announcement).as_deref())
+                    let state = resume_state(db, &chat, Some(&run), crate::config::now())?;
+                    Ok(state.is_some_and(|state| {
+                        state.state == ChatWaitResumeState::Blocked
+                            && previous.is_none_or(|previous| {
+                                previous.wakeup_id != state.wakeup_id
+                                    || previous.idle_since != state.idle_since
+                            })
+                    }))
                 }
             })
             .await?;
