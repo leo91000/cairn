@@ -331,6 +331,8 @@ outil reste ouvert, qu’un job géré du run tourne encore ou que le tour déti
 entrée réclamée (seul Stop s’applique alors), puis `blocked`. Arrêter le
 tour arrêterait aussi ce job : la reprise n’est donc pas proposée tant qu’il tourne.
 Une pause de la conversation retient la reprise demandée (`stopping`) jusqu’à sa levée.
+Un tour que Cairn suspend lui-même (réservation exclusive, nœud en mise à jour ou
+attendu) n’est jamais déclaré `blocked`.
 Seuls les éléments d’activité de l’adaptateur, les marqueurs de tour, les nouvelles
 tentatives et limites signalées par le moteur et l’horloge de progrès du worker
 comptent ; un dernier message, les heartbeats et les journaux de statut ne prouvent

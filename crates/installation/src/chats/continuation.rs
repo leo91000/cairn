@@ -249,10 +249,14 @@ pub(crate) fn resume_state(
             requested_at: Some(takeover.requested_at),
         }));
     }
+    // A turn Cairn itself suspended (an exclusive reservation, or a node being updated or
+    // awaited) is not silent of its own doing: it never blocks the wait.
     if chat.paused
         || run["status"] != RunStatus::Running
         || !run["cancelRequestedAt"].is_null()
         || run["recoveryPending"] == true
+        || !run["suspendedByExclusive"].is_null()
+        || !run["nodeState"].is_null()
     {
         return Ok(None);
     }
