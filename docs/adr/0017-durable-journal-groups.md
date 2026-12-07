@@ -1,4 +1,4 @@
-> Statut : Mise à jour par [ADR-0083](0083-local-conversation-disks-without-s3.md) : la consolidation locale remplace la publication et ses reçus ; le regroupement des synchronisations du journal reste applicable.
+> Statut : Remplacée par l’[ADR-0088](0088-native-directories-and-direct-vm-images.md) : aucun environnement n’utilise plus de journal local. L’[ADR-0083](0083-local-conversation-disks-without-s3.md) avait remplacé la publication et ses reçus par une consolidation locale ; le regroupement des synchronisations du journal a été retiré avec le journal par [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`).
 
 # Partager les synchronisations du journal entre écritures en attente
 
