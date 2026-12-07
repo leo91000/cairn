@@ -58,7 +58,7 @@ const ENROLLMENT_TTL_MS: i64 = 600_000;
 pub(crate) const EXECUTION_RELAY_HEAD_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
 
-/// Includes the separate retirement-protocol probe and the native relay exchange.
+/// Covers the native relay exchange and its durable receipt beyond the head timeout.
 pub(crate) const NATIVE_DISK_DELETE_REQUEST_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(90);
 

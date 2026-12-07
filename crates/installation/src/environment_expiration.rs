@@ -2411,36 +2411,31 @@ async fn a_failed_background_fence_update_keeps_every_disk_queued_for_retry() {
     let first = crate::nodes::LOCAL_NODE_ID;
     let second = id();
     let fail = Arc::new(AtomicBool::new(true));
-    let node_routes = axum::Router::new()
-        .route(
-            "/health",
-            axum::routing::get(|| async { axum::Json(json!({ "diskRetirementProtocol": 2 })) }),
-        )
-        .route(
-            "/disks/{run}/delete",
-            axum::routing::post({
+    let node_routes = axum::Router::new().route(
+        "/disks/{run}/delete",
+        axum::routing::post({
+            let fail = fail.clone();
+            move |axum::Json(body): axum::Json<Value>| {
                 let fail = fail.clone();
-                move |axum::Json(body): axum::Json<Value>| {
-                    let fail = fail.clone();
-                    async move {
-                        if fail.load(Ordering::SeqCst) {
-                            (
-                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                                axum::Json(json!({})),
-                            )
-                        } else {
-                            (
-                                axum::http::StatusCode::OK,
-                                axum::Json(json!({
-                                    "deleted": true, "retirementId": body["retirementId"],
-                                    "poolStamp": { "bootId": "fixture", "bootMs": 1 },
-                                })),
-                            )
-                        }
+                async move {
+                    if fail.load(Ordering::SeqCst) {
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(json!({})),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({
+                                "deleted": true, "retirementId": body["retirementId"],
+                                "poolStamp": { "bootId": "fixture", "bootMs": 1 },
+                            })),
+                        )
                     }
                 }
-            }),
-        );
+            }
+        }),
+    );
     let app = node_routes
         .clone()
         .nest(&format!("/internal/execution/{second}"), node_routes);
