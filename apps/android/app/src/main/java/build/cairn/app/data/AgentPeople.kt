@@ -99,13 +99,10 @@ fun agentAccessSummary(allowed: Int): String =
 fun agentReviewAudience(
     owner: String,
     rows: List<AgentAccessRow>,
-    everyMemberHasAccess: Boolean = false,
 ): AgentReviewAudience {
     val accounts = buildList {
         add(owner.ifBlank { "Propriétaire de l’installation" })
-        rows
-            .filter { it.known && (everyMemberHasAccess || it.allowed) }
-            .forEach { add(it.email.ifBlank { "Membre" }) }
+        rows.filter { it.known && it.allowed }.forEach { add(it.email.ifBlank { "Membre" }) }
         if (rows.any { !it.known && it.allowed }) add("Ancien membre (accès jusqu’à vérification)")
     }
         .distinct()

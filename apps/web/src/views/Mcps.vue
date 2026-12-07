@@ -29,7 +29,6 @@ import {
   TriangleAlert,
 } from '../icons'
 import {
-  mcpActionRevision,
   oauthMessages,
   signIn,
   testConnection,
@@ -132,9 +131,9 @@ async function run(item: McpView, kind: 'test' | 'connect') {
   error.value = ''
   try {
     if (kind === 'connect')
-      await signIn(item.id, mcpActionRevision(item), stillOnPage)
+      await signIn(item.id, item.revision, stillOnPage)
     else
-      await testConnection(item.id, mcpActionRevision(item))
+      await testConnection(item.id, item.revision)
   }
   catch (e) {
     error.value = (e as Error).message

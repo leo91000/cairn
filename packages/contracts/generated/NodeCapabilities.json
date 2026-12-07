@@ -42,10 +42,6 @@
     },
     "os": {
       "type": "string"
-    },
-    "ublk": {
-      "default": false,
-      "type": "boolean"
     }
   },
   "required": [

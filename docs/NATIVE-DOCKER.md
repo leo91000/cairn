@@ -119,7 +119,7 @@ each new turn, after its current policy is checked. No daemon runs between turns
 ## Persistence and compatibility
 
 Images, BuildKit cache, named volumes and stopped container metadata reside in
-`/docker` on the conversation's journal-backed ext4 disk. Runtime sockets, PIDs,
+`/docker` on the conversation's quota-backed directory. Runtime sockets, PIDs,
 network namespaces and processes are ephemeral. They never travel in checkpoints.
 Local consolidation is crash consistent; completed turns fence all processes and
 flush/unmount before sealing. A crash can lose unflushed pages, including database
@@ -152,24 +152,6 @@ before confirming; history, attachments and published artifacts remain available
 `docker cairn-reset --confirm-delete-state` separately deletes conversation Docker
 state after confirmed shutdown while retaining ordinary workspace/home/output files.
 
-The native runtime records `storage: ublk-rootless-v2` before mounting or
-reconciling file owners. Older controllers require `storage: ublk` and refuse the
-new identity, including during restore on another node. Current tool bundles may
-advance without changing the disk platform or conversation identity. Unknown
-storage identities fail closed. This runtime format change does not itself alter
-the manager database schema.
-
-The current [production contract](PRODUCTION-CAIRN.md#data-preserving-upgrades)
-preserves supported installation data and requires matching manager, runner,
-node and guest versions. Version-11 manager databases upgrade to version 12;
-other manager or runtime storage formats need explicit compatibility checks.
-The inventory migration does not convert rootless Docker storage identities. Version 2 of the native storage marker also
-fences older controllers from translating raw rootful store ownership; `ublk` and
-`ublk-rootless-v1` disks upgrade without changing their journal or files. See
-[the ownership migration](migrations/0035-native-rootful-docker-ownership.md).
-Do not run an older
-controller against conversation state written with the rootless identity.
-
 Administrator mode retains its existing owner-reviewed host execution and sudo
 contract and uses the separate rootful daemon described above. Switching
 modes translates the engine owner and protected store identities, preserving
@@ -186,7 +168,7 @@ directory: Docker 29.9.0, RootlessKit 3.3.0, slirp4netns 1.3.6, Buildx 0.38.1 an
 Compose 5.6.1. Exact archive/executable SHA-256 pins are in `native-host.py`.
 The host needs Linux 5.12+, systemd 255+, cgroup v2, distribution `uidmap`,
 `iproute2`, `iptables`, `/dev/net/tun`, root-managed `/etc/subuid` and `/etc/subgid`,
-and the existing ublk/ext4 prerequisites. Mapping helpers must be root-owned, executable and not writable by workloads,
+and a project-quota filesystem. Mapping helpers must be root-owned, executable and not writable by workloads,
 with setuid or the exact effective global mapping capability. Unsupported prerequisites fail explicitly.
 The installer does not install/start a host Docker daemon or alter GPU drivers.
 
@@ -209,10 +191,10 @@ Primary references: [Docker rootless requirements](https://docs.docker.com/engin
 
 The `native-runtime` CI job uses a disposable Linux host and synthetic credentials.
 It executes the shipped native controller and entrypoint, the real
-systemd/ublk/ext4 stack and the managed Docker tools. Reference binaries
+systemd and project-quota storage stack and the managed Docker tools. Reference binaries
 use the PR base or main push's previous commit; manual runs and tags use the
 checked-out candidate's first parent, fetching shallow history when needed. They
-may be reused only for the same exact base, pinned Rust/profile (with the required ublk transport) and runner
+may be reused only for the same exact base, pinned Rust toolchain and build profile and runner
 image, with recorded binary checksums and original build run. Verified reference binaries
 are also uploaded before qualification, so another attempt of the same workflow
 run can reuse the exact image/profile artifact even if the Actions cache is lost.
@@ -251,18 +233,14 @@ sudo env CAIRN_NATIVE_DISPOSABLE_HOST=1 python3 scripts/tests/native_administrat
   target/debug/cairn --docker-tools /opt/cairn-native/docker-tools/v2
 ```
 
-The complete native runtime qualifier invokes this before its ext4/ublk cases and
+The complete native runtime qualification includes this network test and
 additionally checks concurrent administrator daemons, raw volume ownership across
 both mode changes, interrupted container metadata, normal turn completion and
-retained-store resume without implicit restarts. These network-local checks do
-not replace the disposable ublk qualification or measure production latency.
+retained-store resume without implicit restarts. These network-local checks measure local socket and container behavior.
 
 ### Filesystem holders during retirement
 
-Native close attempts ordinary unmount and checks the block attachment's device
-identity, including private mount copies that survive a successful host unmount.
-A holder report names the PID, short process name and cgroup. Automatic stopping
-is limited to the current attempt and canonical legacy Docker scopes; another
-attempt or an unknown holder retains ownership and requires diagnosis. A PID is
-pinned and revalidated before signalling. The node must never treat a timeout as
-proof that the filesystem or device was retired.
+Native cleanup pins the retained tree and attributes live mount namespaces to
+that exact subtree. Only positively identified Docker scopes can be stopped.
+Unknown consumers retain the environment's ownership until cleanup can prove
+they have exited.

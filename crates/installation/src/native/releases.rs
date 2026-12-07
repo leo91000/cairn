@@ -66,7 +66,7 @@ pub async fn metadata() -> Result<Value> {
         "binaryPath": "/internal/nodes/native-binary",
         "toolsPath": "/internal/nodes/native-tools", "toolsSha256": tools.0, "toolsSize": tools.1
     });
-    // Older supervisors ignore these fields and install no Antigravity CLI.
+    // Antigravity ships in the optional extra-tools bundle.
     if let Some((digest, size)) = extra {
         release["extraToolsPath"] = EXTRA_TOOLS_PATH.into();
         release["extraToolsSha256"] = digest.as_str().into();

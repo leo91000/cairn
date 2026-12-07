@@ -23,7 +23,7 @@ pub(crate) const MAX_LITERAL: usize = 16_384;
 pub(crate) const MAX_DEFINITION: usize = 120_000;
 pub(crate) const MAX_PROMPT_CHARS: usize = 50_000;
 // An escaped JSON character can occupy six bytes. Keep room for the action's
-// key and author while preserving the full size of a legacy mission brief.
+// key, author and full-length briefs.
 pub(crate) const MAX_START_AGENT_INPUT: usize = MAX_PROMPT_CHARS * 6 + 4096;
 const MAX_CLOCK_DEFINITION: usize = 320_000;
 pub(crate) const MAX_RULE_WRITE_BYTES: usize = 340_000;

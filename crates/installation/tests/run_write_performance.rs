@@ -58,7 +58,7 @@ async fn metadata_writes_by_frozen_snapshot_size() {
                 db.add_run_fixture(
                     &json!({
                         "id": "measured", "taskId": "measured", "status": "succeeded",
-                        "storage": { "mode": "on-demand", "dirtyBytes": 1000 },
+                        "storage": { "mode": "on-demand", "localBytes": 1000 },
                         "snapshot": { "agent": { "instructions": "x".repeat(kib * 1024) } },
                     }),
                     None,
@@ -91,7 +91,7 @@ async fn metadata_writes_by_frozen_snapshot_size() {
             store
                 .update_run_boundary(
                     "measured",
-                    json!({ "storage": { "mode": "on-demand", "dirtyBytes": 1000 } }),
+                    json!({ "storage": { "mode": "on-demand", "localBytes": 1000 } }),
                 )
                 .await
                 .unwrap();
@@ -131,11 +131,11 @@ async fn metadata_writes_by_frozen_snapshot_size() {
                     let result = store
                         .update_run_boundary(
                             "measured",
-                            json!({ "storage": { "mode": "on-demand", "dirtyBytes": value } }),
+                            json!({ "storage": { "mode": "on-demand", "localBytes": value } }),
                         )
                         .await
                         .unwrap();
-                    assert_eq!(result["storage"]["dirtyBytes"], value);
+                    assert_eq!(result["storage"]["localBytes"], value);
                     assert_eq!(
                         result["snapshot"]["agent"]["instructions"]
                             .as_str()

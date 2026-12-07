@@ -668,10 +668,7 @@ async fn handle_chat_control(
 ) -> Result<bool> {
     match text(event, "type") {
         // Only the authenticated workspace tool can create a questionnaire.
-        "chat.question" => {}
-        "chat.question.closed" => {
-            s.question_release(id, event["questionId"].as_str()).await?;
-        }
+        "chat.question" | "chat.question.closed" => {}
         "chat.delivered" => {
             if let Some(message) = event["messageId"].as_str() {
                 s.chat_acknowledge(id, message).await?;

@@ -477,8 +477,6 @@ pub enum HookRuleSource {
     Duplicate,
     /// A rule template from a plugin.
     Template,
-    /// Migrated from a legacy mission (ADR-0094).
-    Migration,
 }
 
 /// What the person viewing the rule may do with it.
@@ -525,7 +523,7 @@ pub struct HookRule {
     pub native_authority: bool,
     #[schemars(
         with = "String",
-        pattern("^(app|publicMcp|installationAgent|duplicate|template|migration)$")
+        pattern("^(app|publicMcp|installationAgent|duplicate|template)$")
     )]
     pub source: HookRuleSource,
     /// The conversation in which an agent wrote this version.
@@ -579,7 +577,7 @@ pub struct HookRuleVersion {
     pub saved_by_account_id: String,
     #[schemars(
         with = "String",
-        pattern("^(app|publicMcp|installationAgent|duplicate|template|migration)$")
+        pattern("^(app|publicMcp|installationAgent|duplicate|template)$")
     )]
     pub source: HookRuleSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import shlex
 import signal
-import stat
 import subprocess
 import sys
 import time
@@ -139,41 +138,10 @@ def gateway_arguments(master):
             '-e', f'CAIRN_NODE_GATEWAY_SOCKET={GATEWAY_SOCKETS}/gateway.sock']
 
 
-def block_device_arguments(state=None):
-    # Fresh direct-image nodes need no ublk driver or device permissions. Only
-    # historical kernel registrations require the compatibility transport.
-    if state is not None:
-        if Path('/proc/sys/kernel/io_uring_disabled').read_text().strip() != '0':
-            raise RuntimeError('Direct VM image IO requires io_uring on this node')
-        if not any((state / 'ublk-devices').glob('*.json')):
-            return []
-    # Package upgrades can remove the running kernel's module files while the
-    # driver is still loaded. Its live devices remain usable until reboot.
-    if not Path('/sys/module/ublk_drv').is_dir():
-        command(['modprobe', 'ublk_drv'], timeout=10)
-    control = Path('/dev/ublk-control').stat()
-    if not stat.S_ISCHR(control.st_mode):
-        raise RuntimeError('Missing ublk control device')
-
-    section = None
-    majors = {}
-    for line in Path('/proc/devices').read_text().splitlines():
-        if line in ('Character devices:', 'Block devices:'):
-            section = line
-            continue
-        fields = line.split()
-        if len(fields) == 2 and fields[0].isdigit():
-            majors[(section, fields[1])] = int(fields[0])
-    character = majors.get(('Character devices:', 'ublk-char'))
-    block = majors.get(('Block devices:', 'ublk')) or majors.get(('Block devices:', 'blkext'))
-    if character is None or block is None:
-        raise RuntimeError('Missing ublk device classes')
+def require_vm_io():
+    # Firecracker's Async block engine serves direct VM image files through io_uring.
     if Path('/proc/sys/kernel/io_uring_disabled').read_text().strip() != '0':
-        raise RuntimeError('ublk requires io_uring on this node')
-    # Dynamic ublk minors require their detected classes, never all host devices.
-    return ['--cap-add=SYS_RESOURCE', '--device=/dev/ublk-control',
-            f'--device-cgroup-rule=c {character}:* rwm',
-            f'--device-cgroup-rule=b {block}:* rwm']
+        raise RuntimeError('Direct VM image IO requires io_uring on this node')
 
 
 def vm_arguments(config):
@@ -196,13 +164,13 @@ def launch(image):
     config_path = ROOT / 'config.json'
     config = json.loads(config_path.read_text()) if config_path.exists() else {}
     vm_options = vm_arguments(config)
-    devices = block_device_arguments(ROOT / 'state')
+    require_vm_io()
     remove()
     command(['docker', 'run', '-d', '--name', NAME, '--init', '--user', '0:0', '--read-only',
              '--health-cmd', '/usr/local/bin/node -e ' + shlex.quote(HEALTH_CHECK),
              '--restart=unless-stopped', '--label', 'dev.cairn.node.owner=' + json.loads((ROOT / 'data/node/identity.json').read_text())['nodeId'], '--cap-drop=ALL', *['--cap-add=' + cap for cap in ('SYS_ADMIN', 'SYS_PTRACE', 'SYS_NICE', 'NET_ADMIN', 'SYS_CHROOT', 'SETUID', 'SETGID', 'MKNOD', 'CHOWN', 'FOWNER', 'KILL', 'DAC_OVERRIDE')],
              '--security-opt=apparmor:unconfined', '--security-opt=seccomp:unconfined',
-             '--device=/dev/kvm', '--device=/dev/net/tun', *devices, *vm_options, '--sysctl=net.ipv4.ip_forward=1',
+             '--device=/dev/kvm', '--device=/dev/net/tun', *vm_options, '--sysctl=net.ipv4.ip_forward=1',
              '--sysctl=net.ipv6.conf.all.disable_ipv6=1', '--tmpfs=/run', '--tmpfs=/tmp',
              '-v', f'{ROOT}/data:/data', '-v', f'{ROOT}/state:/runner-state',
              '-e', 'DATA_DIR=/data', '-e', 'RUNNER_STATE_DIR=/runner-state',

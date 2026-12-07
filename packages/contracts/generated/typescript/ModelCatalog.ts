@@ -10,7 +10,6 @@ export interface ModelCatalog {
   error: string
   /**
    * Whether runs of the coding agent can start without connecting or resuming an account.
-   * Absent from installations that predate it, where clients assume it can.
    */
-  connected?: boolean
+  connected: boolean
 }

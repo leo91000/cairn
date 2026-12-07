@@ -689,12 +689,8 @@ where
             {
                 relay_cursor_output(logs, &mut offset, stdout, stderr, &mut progress).await
             }
-            // Old controllers cannot resume safely: use the legacy reader once.
-            Ok(logs) if offset == 0 => return relay_output(logs, stdout, stderr).await,
             Ok(_) => {
-                return Err(Error::unavailable(
-                    "Execution output cursor support changed.",
-                ));
+                return Err(Error::unavailable("Invalid execution output protocol."));
             }
             Err(error) => Err(error),
         };
@@ -770,10 +766,8 @@ pub(crate) struct ControllerResult {
     pub native_cleanup: Option<String>,
 }
 
-pub(crate) fn cleanup_result(value: &Value, attempt: &str) -> Option<ControllerResult> {
-    if value["StatusCode"] != super::CONTROLLER_FAILED
-        || value["FinalizationFailed"] != true
-        || value["PhysicalFinalized"] == true
+pub(crate) fn native_cleanup_failure(value: &Value, attempt: &str) -> Option<ControllerResult> {
+    if value["PhysicalFinalized"] == true
         || value["NativeCleanup"]["attemptId"] != attempt
         || value["NativeCleanup"]["workloadFenced"] != true
     {
@@ -826,14 +820,6 @@ pub(crate) async fn observe_cleanup_retirement(
     token: &str,
 ) -> Result<ControllerResult> {
     wait_result(http, url, token, NATIVE_CLEANUP_RETIREMENT_QUERY, None).await
-}
-
-pub(crate) async fn read_cleanup_retirement(
-    http: &reqwest::Client,
-    url: &str,
-    token: &str,
-) -> Result<Value> {
-    wait_value(http, url, token, NATIVE_CLEANUP_RETIREMENT_QUERY, None).await
 }
 
 /// Plain, attempt-scoped flush failure. A structured Native receipt must be
@@ -912,29 +898,30 @@ async fn decode_wait_response(response: reqwest::Response) -> Result<Value> {
 }
 
 fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
+    if let Some(mut cleanup) = native_cleanup_failure(value, attempt) {
+        if value["NativeCleanup"]["retired"] == true {
+            cleanup.finalization_failed = false;
+            cleanup.physical_finalized = true;
+            cleanup.native_cleanup = Some("Native disk cleanup completed. The attempt's exit status is unknown, and automatic replay was stopped.".into());
+        }
+        return Ok(cleanup);
+    }
     let code = value["StatusCode"]
         .as_i64()
         .filter(|n| (0..=255).contains(n))
         .map(|n| n as i32)
         .ok_or_else(|| Error::bad("Invalid execution exit status."))?;
-    let cleanup = cleanup_result(value, attempt);
-    let retired = cleanup.is_some() && value["NativeCleanup"]["retired"] == true;
     let finalization_failed =
-        value["FinalizationFailed"] == true && code == super::CONTROLLER_FAILED && !retired;
+        value["FinalizationFailed"] == true && code == super::CONTROLLER_FAILED;
     let physical_finalized =
-        retired || (value["PhysicalFinalized"] == true && value["FinalizationFailed"] != true);
-    let terminal_reason = if code == super::CONTROLLER_FAILED && physical_finalized && !retired {
+        value["PhysicalFinalized"] == true && value["FinalizationFailed"] != true;
+    let terminal_reason = if code == super::CONTROLLER_FAILED && physical_finalized {
         serde_json::from_value(value["TerminalReason"].clone()).ok()
     } else {
         None
     };
-    let native_cleanup = if retired {
-        Some("Native disk cleanup completed. The attempt's exit status is unknown, and automatic replay was stopped.".into())
-    } else {
-        cleanup.and_then(|result| result.native_cleanup)
-    };
     Ok(ControllerResult {
-        native_cleanup,
+        native_cleanup: None,
         code,
         finalization_failed,
         physical_finalized,
@@ -1012,50 +999,6 @@ async fn relay_cursor_output(
                 progress.received();
             }
             _ => return Err(Error::bad("Invalid execution output packet.")),
-        }
-    }
-}
-
-/// Writes attempt output to this process's stdout and stderr.
-async fn relay_output(
-    logs: reqwest::Response,
-    stdout: &mut (impl tokio::io::AsyncWrite + Unpin),
-    stderr: &mut (impl tokio::io::AsyncWrite + Unpin),
-) -> Result<()> {
-    let stream = logs
-        .bytes_stream()
-        .map(|r| r.map_err(std::io::Error::other));
-    let mut reader = BufReader::new(tokio_util::io::StreamReader::new(stream));
-    loop {
-        let event = tokio::time::timeout(Duration::from_secs(10), wire::read(&mut reader))
-            .await
-            .map_err(|_| Error::unavailable("Execution output stopped making transport progress."))?
-            .map_err(|error| {
-                if error.status == 500 {
-                    Error::unavailable("Execution output connection was interrupted.")
-                } else {
-                    error
-                }
-            })?;
-        let Some(event) = event else {
-            stdout.flush().await?;
-            stderr.flush().await?;
-            return Ok(());
-        };
-        let Event::Output {
-            stderr: to_stderr,
-            data,
-        } = wire::decode(event, "Invalid execution output.")?
-        else {
-            continue;
-        };
-        let bytes = STANDARD
-            .decode(data)
-            .map_err(|_| Error::bad("Invalid execution output."))?;
-        if to_stderr {
-            stderr.write_all(&bytes).await?;
-        } else {
-            stdout.write_all(&bytes).await?;
         }
     }
 }
@@ -1430,18 +1373,18 @@ mod physical_result_tests {
     fn cleanup_evidence_is_attempt_bound_and_never_physical_finalization() {
         let attempt = crate::config::id();
         let mut value = json!({"StatusCode":70,"FinalizationFailed":true,"NativeCleanup":{"attemptId":attempt,"workloadFenced":true,"message":"disk held by valkey pid 42"}});
-        let result = cleanup_result(&value, &attempt).unwrap();
+        let result = native_cleanup_failure(&value, &attempt).unwrap();
         assert!(!result.physical_finalized);
         assert_eq!(
             result.native_cleanup.as_deref(),
             Some("disk held by valkey pid 42")
         );
-        assert!(cleanup_result(&value, &crate::config::id()).is_none());
+        assert!(native_cleanup_failure(&value, &crate::config::id()).is_none());
         value["PhysicalFinalized"] = true.into();
-        assert!(cleanup_result(&value, &attempt).is_none());
+        assert!(native_cleanup_failure(&value, &attempt).is_none());
         value["PhysicalFinalized"] = false.into();
         value["NativeCleanup"]["workloadFenced"] = false.into();
-        assert!(cleanup_result(&value, &attempt).is_none());
+        assert!(native_cleanup_failure(&value, &attempt).is_none());
     }
 
     #[tokio::test]

@@ -45,8 +45,7 @@ pub(crate) async fn record_unregistered_turn(
     plan: &serde_json::Value,
     expected: Option<&str>,
 ) {
-    if plan["environmentProtocol"] == 1
-        && plan["chat"]["provider"] == "antigravity"
+    if plan["chat"]["provider"] == "antigravity"
         && let Some(turn) = plan["turnId"]
             .as_str()
             .filter(|turn| crate::validation::uuid(turn).is_ok())

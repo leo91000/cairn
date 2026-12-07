@@ -290,57 +290,16 @@ class NativeHostTests(unittest.TestCase):
                     enrollment.assert_not_called()
                     prepare.assert_not_called()
 
-    def test_native_storage_loads_only_its_missing_driver_and_checks_control(self):
+    def test_native_storage_checks_tools_without_loading_a_block_driver(self):
         with patch.object(host, 'require_data_pool'), patch.object(host, 'require_storage_kernel'), \
-                patch.object(host, 'legacy_storage_present', return_value=True):
-            with patch.object(host.shutil, 'which', return_value='/synthetic/tool'), \
-                    patch.object(host.Path, 'is_dir', return_value=False), \
-                    patch.object(host.Path, 'stat', return_value=Mock(st_mode=host.stat.S_IFCHR)), \
-                    patch.object(host.subprocess, 'run') as run:
-                host.require_storage()
-                self.assertEqual(['modprobe', 'ublk_drv'], run.call_args.args[0])
-
-    def test_loaded_storage_driver_does_not_need_its_module_file_again(self):
-        with patch.object(host, 'require_data_pool'), patch.object(host, 'require_storage_kernel'), \
-                patch.object(host, 'legacy_storage_present', return_value=True):
-            with patch.object(host.shutil, 'which', return_value='/synthetic/tool'), \
-                    patch.object(host.Path, 'is_dir', return_value=True), \
-                    patch.object(host.Path, 'stat', return_value=Mock(st_mode=host.stat.S_IFCHR)), \
-                    patch.object(host.subprocess, 'run') as run:
-                host.require_storage()
-                run.assert_not_called()
-
-    def test_missing_storage_tooling_or_wrong_control_device_fail_closed(self):
-        with patch.object(host, 'require_data_pool'), patch.object(host, 'require_storage_kernel'), \
-                patch.object(host, 'legacy_storage_present', return_value=True):
-            with patch.object(host.shutil, 'which', side_effect=lambda name: '/synthetic/rsync' if name == 'rsync' else None), self.assertRaisesRegex(ValueError, 'e2fsprogs'):
-                host.require_storage()
-            with patch.object(host.shutil, 'which', return_value='/synthetic/tool'), \
-                    patch.object(host.Path, 'is_dir', return_value=True), \
-                    patch.object(host.Path, 'stat', return_value=Mock(st_mode=host.stat.S_IFREG)), \
-                    self.assertRaisesRegex(ValueError, 'character device'):
-                host.require_storage()
-
-    def test_interrupted_resize_sources_require_the_legacy_driver_after_reboot(self):
-        for base in ('disks', 'environments'):
-            with self.subTest(base=base), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                journal = root / 'state' / base / 'fixture-environment' / 'resize-source/journal-v2.sqlite'
-                journal.parent.mkdir(parents=True)
-                journal.write_bytes(b'fixture metadata presence')
-                with patch.object(host, 'ROOT', root):
-                    self.assertTrue(host.legacy_storage_present())
-                journal.unlink()
-                with patch.object(host, 'ROOT', root):
-                    self.assertFalse(host.legacy_storage_present())
-
-    def test_fresh_directory_storage_never_loads_a_block_driver(self):
-        with patch.object(host, 'require_data_pool'), patch.object(host, 'require_storage_kernel'), \
-                patch.object(host, 'legacy_storage_present', return_value=False), \
                 patch.object(host.shutil, 'which', return_value='/synthetic/tool'), \
                 patch.object(host.subprocess, 'run') as run:
             host.require_storage()
             run.assert_not_called()
+        with patch.object(host, 'require_data_pool'), patch.object(host, 'require_storage_kernel'), \
+                patch.object(host.shutil, 'which', side_effect=lambda name: '/synthetic/rsync' if name == 'rsync' else None), \
+                self.assertRaisesRegex(ValueError, 'e2fsprogs'):
+            host.require_storage()
 
     def test_quota_preflight_requires_a_separate_protected_ext4_pool(self):
         from types import SimpleNamespace

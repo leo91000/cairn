@@ -54,9 +54,10 @@ class AccountsDeviceTest {
                                     )
                                     """{"kind":"completed","done":true}"""
                                 }
-                                "GET /api/installations/fixture/api/overview",
+                                "GET /api/installations/fixture/api/overview" -> "{}"
                                 "GET /api/installations/fixture/api/codex/models",
-                                "GET /api/installations/fixture/api/claude/models" -> "{}"
+                                "GET /api/installations/fixture/api/claude/models" ->
+                                    """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -147,9 +148,10 @@ class AccountsDeviceTest {
                                     checked.set(true)
                                     """{"kind":"refreshed","overview":$before}"""
                                 }
-                                "GET /api/installations/fixture/api/overview",
+                                "GET /api/installations/fixture/api/overview" -> "{}"
                                 "GET /api/installations/fixture/api/codex/models",
-                                "GET /api/installations/fixture/api/claude/models" -> "{}"
+                                "GET /api/installations/fixture/api/claude/models" ->
+                                    """{"connected":true,"models":[]}"""
                                 "GET /api/installations/fixture/api/agents" -> """{"agents":[]}"""
                                 "GET /api/installations/fixture/api/projects" ->
                                     """{"projects":[]}"""

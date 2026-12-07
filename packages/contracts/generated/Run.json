@@ -1839,7 +1839,7 @@
     },
     "environmentExpirationCause": {
       "default": null,
-      "pattern": "^(inactivity|node-change|node-revocation|storage-migration)$",
+      "pattern": "^(inactivity|node-change|node-revocation)$",
       "type": [
         "string",
         "null"
@@ -1889,13 +1889,6 @@
     "isolated": {
       "default": false,
       "type": "boolean"
-    },
-    "movementError": {
-      "default": null,
-      "type": [
-        "string",
-        "null"
-      ]
     },
     "nativeCleanupPending": {
       "description": "A completed chat can still be stopped while its native attempt closes.",
@@ -2191,8 +2184,7 @@
     "nodeState",
     "pinnedNodeId",
     "preferredNodeId",
-    "restoredAt",
-    "movementError"
+    "restoredAt"
   ],
   "title": "Run",
   "type": "object"

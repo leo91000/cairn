@@ -3,4 +3,4 @@
 /**
  * Why a conversation's working environment expired.
  */
-export type EnvironmentExpirationCause = 'inactivity' | 'node-change' | 'node-revocation' | 'storage-migration'
+export type EnvironmentExpirationCause = 'inactivity' | 'node-change' | 'node-revocation'

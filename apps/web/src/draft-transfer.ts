@@ -46,7 +46,8 @@ function draftEntries(drafts: unknown, installationId: string, accountId: string
   const draftKeys = new Set(entries.map(([key]) => key.endsWith(':plan') ? key.slice(0, -5) : key))
   if (draftKeys.size > 1000 || entries.length > 2000 || entries.some(([key, value]) => !key.startsWith(prefix) || typeof value !== 'string' || value.length > 1000000 || (key.endsWith(':plan') && value !== 'true' && value !== 'false')))
     throw new Error('Invalid draft transfer')
-  return entries as [string, string][]
+  return (entries as [string, string][]).filter(([key]) =>
+    key.endsWith(':plan') || Object.hasOwn(drafts, `${key}:plan`))
 }
 
 function draftTimestamps(value: unknown, fields: [string, string][]) {
@@ -159,9 +160,11 @@ export async function transferInstallationDrafts(
   const legacy = new Map<string, string>()
   for (let i = 0; i < sessionStorage.length; i++) {
     const key = sessionStorage.key(i)
-    if (key?.startsWith(prefix))
+    if (!key || (!key.endsWith(':plan') && sessionStorage.getItem(`${key}:plan`) === null))
+      continue
+    if (key.startsWith(prefix))
       drafts[key] = sessionStorage.getItem(key) || ''
-    else if (includeLegacy && key?.startsWith(legacyPrefix))
+    else if (includeLegacy && key.startsWith(legacyPrefix))
       legacy.set(key, sessionStorage.getItem(key) || '')
   }
 

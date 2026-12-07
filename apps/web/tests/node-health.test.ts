@@ -27,7 +27,6 @@ function node(overrides: Partial<ExecutionNode> = {}): ExecutionNode {
     systemTags: [],
     capabilities: {
       backend: 'firecracker',
-      ublk: false,
 
       nativeModeProtocol: 1,
       diskTotalMiB: 0,
@@ -99,12 +98,10 @@ describe('node health', () => {
         ...node().capabilities,
         backend: 'native',
         kvm: false,
-        ublk: true,
       },
       nativeEnabled: true,
       nativeAccounts: ['person'],
     })
-    expect(nodeHealth({ ...native, capabilities: { ...native.capabilities, nativeModeProtocol: 0 }, nativeModeStatus: 'pending' })).toMatchObject({ state: 'attention', detail: 'Update the supervisor to confirm privileges' })
     expect(nodeHealth({ ...native, nativeModeProposal: { mode: 'administrator' } as ExecutionNode['nativeModeProposal'] })).toMatchObject({ state: 'attention', detail: 'An agent requested Native administrator' })
     expect(nodeHealth({ ...native, nativeModeStatus: 'pending', executionReady: false })).toMatchObject({ state: 'updating', detail: 'Privilege change in progress' })
     expect(nodeHealth({ ...native, nativeModeStatus: 'failed', executionReady: false })).toMatchObject({ state: 'attention', detail: 'The privilege change failed' })
@@ -191,12 +188,10 @@ describe('node health', () => {
         ...node().capabilities,
         backend: 'native',
         kvm: false,
-        ublk: true,
       },
     })
     expect(nodeHealth(native)).toMatchObject({ state: 'setup', detail: 'Enable native execution and choose trusted people' })
     expect(nodeHealth({ ...native, nativeEnabled: true, nativeAccounts: ['person'] }).state).toBe('ready')
-    expect(nodeHealth({ ...native, capabilities: { ...native.capabilities, ublk: false } })).toMatchObject({ state: 'attention', detail: 'ublk is unavailable' })
   })
 
   it('names administrator nodes from the confirmed mode, or the request until confirmation', () => {
@@ -249,7 +244,6 @@ describe('node health', () => {
         ...node().capabilities,
         backend: 'native',
         kvm: false,
-        ublk: true,
         nativeModeProtocol: 1,
       },
       nativeEnabled: true,
@@ -283,7 +277,6 @@ describe('node health', () => {
         ...node().capabilities,
         backend: 'native',
         kvm: false,
-        ublk: true,
         nativeModeProtocol: 1,
       },
       nativeEnabled: false,

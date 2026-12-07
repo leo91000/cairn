@@ -545,30 +545,13 @@ async fn component_version_mismatches_are_explicitly_rejected() {
             owner.stored("nodes", node_id).await.unwrap()["executionReady"],
             true
         );
-        let (run_id, reservation, attempt) = (id(), id(), id());
+        let (run_id, attempt) = (id(), id());
         let mut run = run_record(&run_id, RunStatus::Queued);
         run["taskId"] = run_id.clone().into();
         run["snapshot"] = json!({ "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } });
         run["isolated"] = true.into();
         run["resources"] = limits(1, 512, 1024);
-        run["placementTransition"] = true.into();
         owner.add_run_fixture(&run).await;
-        placement::reserve(&owner.service, &run, &reservation)
-            .await
-            .unwrap();
-        run["placementTransition"] = false.into();
-        run["moveReservation"] = reservation.clone().into();
-        owner
-            .service
-            .store
-            .update_run_boundary_fixture(
-                &run_id,
-                json!({
-                    "placementTransition": false, "moveReservation": reservation,
-                }),
-            )
-            .await
-            .unwrap();
         let (status, error) = owner
             .call("POST", HEARTBEAT, request, identity["token"].as_str())
             .await;
@@ -581,13 +564,8 @@ async fn component_version_mismatches_are_explicitly_rejected() {
         let error = placement::reserve(&owner.service, &run, &attempt)
             .await
             .unwrap_err();
-        assert!(error.message.contains("not ready"), "{error:?}");
-        assert_eq!(
-            owner.stored("node-attempts", &reservation).await.unwrap()["released"],
-            false
-        );
+        assert!(placement::is_no_capacity(&error), "{error:?}");
         assert!(owner.stored("node-attempts", &attempt).await.is_none());
-        assert_eq!(owner.run(&run_id).await["moveReservation"], reservation);
         assert_eq!(
             owner
                 .call("POST", HEARTBEAT, valid.clone(), identity["token"].as_str())
@@ -1139,7 +1117,6 @@ async fn a_node_keeps_the_execution_backend_it_enrolled_with() {
     let vm = capabilities(true, 8, 16384, 65536);
     let mut native = capabilities(false, 8, 16384, 65536);
     native["backend"] = "native".into();
-    native["ublk"] = true.into();
 
     let identity = owner.enroll("Workstation", &vm).await;
     let token = identity["token"].as_str().unwrap();
@@ -1639,7 +1616,12 @@ async fn node_preparations_isolate_conversations_and_coalesce_duplicate_attempts
     }));
     let (manager_url, manager) = common::serve_locally(app).await;
     let controller = Router::new()
-        .route("/health", axum::routing::get(async || Json(json!({}))))
+        .route(
+            "/health",
+            axum::routing::get(async || {
+                Json(json!({ "runtimeId": "development", "nodeProtocol": 2 }))
+            }),
+        )
         .route(
             "/runs/{id}/lease",
             axum::routing::post(async || Json(json!({}))),
@@ -1754,7 +1736,12 @@ async fn prepared_node_disks_preserve_the_local_owner() {
     // The controller consumes the prepared plan through its existing start
     // contract; this fixture returns the disk configuration it would mount.
     let controller = Router::new()
-        .route("/health", axum::routing::get(async || Json(json!({}))))
+        .route(
+            "/health",
+            axum::routing::get(async || {
+                Json(json!({ "runtimeId": "development", "nodeProtocol": 2 }))
+            }),
+        )
         .route(
             "/runs/{id}/lease",
             axum::routing::post(async || Json(json!({}))),
@@ -2284,11 +2271,7 @@ async fn explicit_resource_requests_are_rejected_before_moving() {
         .await
         .unwrap_err();
     assert_eq!(error.status, 400);
-    assert!(
-        error
-            .message
-            .contains("resource requests are no longer supported")
-    );
+    assert!(error.message.contains("resource overrides"));
 }
 
 #[tokio::test]
@@ -2831,8 +2814,6 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
     let runner = Router::new().fallback(|| async {
         Json(json!({
             "mode": "on-demand",
-            "dirtyBytes": 114688,
-            "dirtySince": 1,
             "localBytes": 114688,
             "activeLocalBytes": 114688,
         }))
@@ -2842,7 +2823,7 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
     let run = id();
     let mut record = run_record(&run, RunStatus::Succeeded);
     record["nodeId"] = LOCAL_NODE_ID.into();
-    record["storage"] = json!({ "mode": "on-demand", "dirtyBytes": 0 });
+    record["storage"] = json!({ "mode": "on-demand", "localBytes": 0 });
     record["backup"] =
         json!({ "status": "ready", "requestedRevision": 1, "acknowledgedRevision": 1 });
     owner.add_run_fixture(&record).await;
@@ -2853,7 +2834,7 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
     common::eventually(
         Duration::from_secs(8),
         Duration::from_millis(50),
-        async || (owner.run(&run).await["storage"]["dirtyBytes"] == 114688).then_some(()),
+        async || (owner.run(&run).await["storage"]["localBytes"] == 114688).then_some(()),
     )
     .await;
     assert_eq!(owner.run(&run).await["status"], RunStatus::Succeeded);
@@ -2862,14 +2843,12 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
 }
 
 #[tokio::test]
-async fn completed_run_storage_refresh_clears_stale_dirty_counts() {
+async fn completed_run_storage_refresh_replaces_stale_local_usage() {
     use cairn_installation::nodes::storage;
 
     let runner = Router::new().fallback(|| async {
         Json(json!({
             "mode": "on-demand",
-            "dirtyBytes": 0,
-            "dirtySince": null,
             "localBytes": 4096,
             "activeLocalBytes": 4096,
         }))
@@ -2880,7 +2859,7 @@ async fn completed_run_storage_refresh_clears_stale_dirty_counts() {
     let volume = format!("{run}:{LOCAL_NODE_ID}");
     let mut record = run_record(&run, RunStatus::Succeeded);
     record["nodeId"] = LOCAL_NODE_ID.into();
-    record["storage"] = json!({ "mode": "on-demand", "dirtyBytes": 1_048_576, "dirtySince": 1 });
+    record["storage"] = json!({ "mode": "on-demand", "localBytes": 1_048_576 });
     owner.add_run_fixture(&record).await;
     owner
         .put(
@@ -2892,8 +2871,7 @@ async fn completed_run_storage_refresh_clears_stale_dirty_counts() {
     storage::refresh(&owner.service, &record).await.unwrap();
     let current = owner.run(&run).await;
     assert_eq!(current["status"], RunStatus::Succeeded);
-    assert_eq!(current["storage"]["dirtyBytes"], 0);
-    assert!(current["storage"]["dirtySince"].is_null());
+    assert_eq!(current["storage"]["localBytes"], 4096);
     let volume = owner.stored("node-volumes", &volume).await.unwrap();
     assert_eq!(volume["diskMiB"], 1);
 
@@ -2903,12 +2881,12 @@ async fn completed_run_storage_refresh_clears_stale_dirty_counts() {
         .store
         .update_run_boundary_fixture(
             &run,
-            json!({ "nodeId": id(), "storage": { "dirtyBytes": 42 } }),
+            json!({ "nodeId": id(), "storage": { "localBytes": 42 } }),
         )
         .await
         .unwrap();
     storage::refresh(&owner.service, &record).await.unwrap();
-    assert_eq!(owner.run(&run).await["storage"]["dirtyBytes"], 42);
+    assert_eq!(owner.run(&run).await["storage"]["localBytes"], 42);
     server.abort();
 }
 
@@ -3179,14 +3157,15 @@ async fn node_agent_grants_are_edited_from_the_node_without_narrowing_all_node_a
     assert_eq!(granted().await, vec![everywhere.clone()]);
     let path = format!("/api/nodes/{node}/agents");
     let (status, body) = owner
-        .send("PUT", &path, json!({ "agentIds": [explicit] }))
+        .send("PUT", &path, json!({ "agentIds": [explicit], "add": true }))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let mut expected = vec![explicit.clone(), everywhere.clone()];
     expected.sort();
     assert_eq!(granted().await, expected);
-    owner.send("PUT", &path, json!({ "agentIds": [] })).await;
-    assert_eq!(granted().await, vec![everywhere.clone()]);
+    let (status, _) = owner.send("PUT", &path, json!({ "agentIds": [] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(granted().await, expected);
     let agent = owner.stored("agents", &everywhere).await.unwrap();
     assert!(agent["access"]["nodes"].is_null());
 }
@@ -3265,9 +3244,6 @@ async fn stale_node_disks_are_reported_and_freed_on_request() {
     let runner = Router::new().fallback(move |request: Request<Body>| {
         let recorded = recorded.clone();
         async move {
-            if request.uri().path() == "/health" {
-                return Json(json!({ "diskRetirementProtocol":2 }));
-            }
             recorded
                 .lock()
                 .unwrap()
@@ -3312,14 +3288,13 @@ async fn stale_node_disks_are_reported_and_freed_on_request() {
                     "nodeId": LOCAL_NODE_ID,
                     "materialized": true,
                     "diskMiB": total,
-                    "activeDiskMiB": 1024,
                 }),
             )
             .await;
     }
     let stale_disks =
         async || find_by_id(&owner.get("/api/nodes").await.1, LOCAL_NODE_ID)["staleDisks"].clone();
-    assert_eq!(stale_disks().await, json!({ "count": 2, "diskMiB": 3072 }));
+    assert_eq!(stale_disks().await, json!({ "count": 1, "diskMiB": 1024 }));
     let (status, freed) = owner
         .send(
             "POST",
@@ -3328,14 +3303,14 @@ async fn stale_node_disks_are_reported_and_freed_on_request() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{freed}");
-    assert_eq!(freed, json!({ "freedMiB": 3072, "failed": 0 }));
+    assert_eq!(freed, json!({ "freedMiB": 1024, "failed": 0 }));
     let calls = calls.lock().unwrap().clone();
     assert!(
         calls.contains(&format!("/disks/{moved}/delete")),
         "{calls:?}"
     );
     assert!(
-        calls.contains(&format!("/disks/{current}/prune")),
+        !calls.contains(&format!("/disks/{current}/delete")),
         "{calls:?}"
     );
     assert_eq!(stale_disks().await, json!({ "count": 0, "diskMiB": 0 }));
@@ -3637,6 +3612,5 @@ async fn private_move_inherits_tags_for_omitted_or_null_and_clears_for_an_empty_
         let changed = owner.run(&run_id).await;
         assert_eq!(changed["requiredTags"], expected);
         assert_eq!(changed["environmentExpirationCause"], "node-change");
-        assert!(changed["moveRequest"].is_null());
     }
 }

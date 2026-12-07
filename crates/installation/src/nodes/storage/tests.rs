@@ -40,26 +40,24 @@ async fn peer(app: Router) -> (String, tokio::task::AbortHandle) {
 }
 
 #[test]
-fn missing_native_journal_marks_last_good_metrics_stale_without_zeroing_them() {
+fn missing_native_directory_marks_last_good_metrics_stale_without_zeroing_them() {
     let previous = json!({
         "mode": "native",
-        "dirtyBytes": 4096,
         "localBytes": 8192,
         "activeLocalBytes": 1024,
     });
     let response = json!({
         "mode": "native",
         "availability": "unavailable",
-        "reason": crate::native::MISSING_NATIVE_JOURNAL_CODE
+        "reason": crate::native::MISSING_NATIVE_DIRECTORY_CODE
     });
 
-    let recorded = storage_with_missing_native_journal(&previous, &response, 123);
+    let recorded = storage_with_missing_native_directory(&previous, &response, 123);
 
-    assert_eq!(recorded["dirtyBytes"], 4096);
     assert_eq!(recorded["localBytes"], 8192);
     assert_eq!(recorded["activeLocalBytes"], 1024);
     assert_eq!(recorded["availability"], "unavailable");
-    assert_eq!(recorded["availabilityReason"], "missing_native_journal");
+    assert_eq!(recorded["availabilityReason"], "missing_native_directory");
     assert_eq!(recorded["metricsAvailability"], "stale");
     assert_eq!(recorded["availabilityObservedAt"], 123);
 }
@@ -87,12 +85,11 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
                     json!({
                         "mode": "native",
                         "availability": "unavailable",
-                        "reason": "missing_native_journal"
+                        "reason": "missing_native_directory"
                     })
                 } else {
                     json!({
                         "mode": "native",
-                        "dirtyBytes": 0,
                         "localBytes": 16384,
                         "activeLocalBytes": 2048
                     })
@@ -128,9 +125,8 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
                     "storage": {
                         "mode": "native",
                         "availability": "unavailable",
-                        "availabilityReason": "missing_native_journal",
+                        "availabilityReason": "missing_native_directory",
                         "metricsAvailability": "stale",
-                        "dirtyBytes": 4096,
                         "localBytes": 8192
                     }
                 }),
@@ -151,18 +147,16 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
     let missing = s.store.run(&run_id).await.unwrap();
     refresh(&s, &missing).await.unwrap();
     let recorded = s.store.run(&run_id).await.unwrap();
-    assert_eq!(recorded["storage"]["dirtyBytes"], 4096);
     assert_eq!(recorded["storage"]["localBytes"], 8192);
     assert_eq!(recorded["storage"]["metricsAvailability"], "stale");
     assert_eq!(
         recorded["storage"]["availabilityReason"],
-        "missing_native_journal"
+        "missing_native_directory"
     );
 
     missing_journal.store(false, Ordering::Relaxed);
     refresh(&s, &recorded).await.unwrap();
     let recovered = s.store.run(&run_id).await.unwrap();
-    assert_eq!(recovered["storage"]["dirtyBytes"], 0);
     assert_eq!(recovered["storage"]["localBytes"], 16384);
     assert!(recovered["storage"].get("availability").is_none());
     assert!(recovered["storage"].get("metricsAvailability").is_none());
@@ -237,9 +231,8 @@ async fn concurrent_native_storage_refreshes_preserve_observation_order() {
                     "storage": {
                         "mode": "native",
                         "availability": "unavailable",
-                        "availabilityReason": "missing_native_journal",
+                        "availabilityReason": "missing_native_directory",
                         "metricsAvailability": "stale",
-                        "dirtyBytes": 4096,
                         "localBytes": 8192
                     }
                 }),
@@ -257,11 +250,10 @@ async fn concurrent_native_storage_refreshes_preserve_observation_order() {
         json!({
             "mode": "native",
             "availability": "unavailable",
-            "reason": "missing_native_journal"
+            "reason": "missing_native_directory"
         }),
         json!({
             "mode": "native",
-            "dirtyBytes": 0,
             "localBytes": 16384,
             "activeLocalBytes": 2048
         }),
@@ -277,14 +269,13 @@ async fn concurrent_native_storage_refreshes_preserve_observation_order() {
         &run,
         json!({
             "mode": "native",
-            "dirtyBytes": 0,
             "localBytes": 32768,
             "activeLocalBytes": 4096
         }),
         json!({
             "mode": "native",
             "availability": "unavailable",
-            "reason": "missing_native_journal"
+            "reason": "missing_native_directory"
         }),
     )
     .await;

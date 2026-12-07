@@ -15,7 +15,6 @@ export const progressProjection = `json_object(
 
 export const runProgressSql = `SELECT r.id,r.status,r.finished_at AS finishedAt,r.recovery_pending AS recoveryPending,
   json_extract(r.boundary,'$.chatExecution.messageId') AS activeMessageId,
-  json_extract(r.boundary,'$.missionTurnId') AS missionTurnId,
   json_extract(k.state,'$.runnerId') AS attemptId,
   json_extract(k.state,'$.process') AS process,
   json_extract(k.state,'$.turnPending') AS turnPending,
@@ -49,10 +48,7 @@ function sameProcess(a, b) {
 }
 
 export function prepareRunProgress(db) {
-  const supported = db.prepare('SELECT 1 FROM sqlite_schema WHERE type=\'table\' AND name=\'run_progress\'').get()
-  // Do not backfill from unbound historical events. Old writers have no signal.
-  const sql = supported ? runProgressSql : runProgressSql.replace(progressProjection, 'NULL').replace('LEFT JOIN run_progress p ON p.run_id=r.id', '')
-  return db.prepare(sql)
+  return db.prepare(runProgressSql)
 }
 
 export function decodeRunProgress(row) {
@@ -61,7 +57,7 @@ export function decodeRunProgress(row) {
 }
 
 export function progressOccurrence(run) {
-  return JSON.stringify([run.attemptId || run.process || null, run.activeMessageId || run.missionTurnId || null])
+  return JSON.stringify([run.attemptId || run.process || null, run.activeMessageId || null])
 }
 
 // Values are good / bad / unknown / expected. Only good is recovery evidence.
@@ -85,9 +81,9 @@ export function observeRunProgress(run, now, quietMs = 20 * 60000) {
     return { ...unknown, phase: 'pending' }
 
   const terminal = ['succeeded', 'failed', 'interrupted', 'cancelled'].includes(run.status)
-  const turn = run.activeMessageId || run.missionTurnId
+  const turn = run.activeMessageId
   // This durable controller failure is attempt-bound independently of progress
-  // coverage, including executions already running when the writer upgraded.
+  // coverage.
   const failedFlush = identity(run.attemptId) && run.finalizationFailureAttempt === run.attemptId
   if (failedFlush)
     return { status: 'bad', phase: 'failed_flush' }

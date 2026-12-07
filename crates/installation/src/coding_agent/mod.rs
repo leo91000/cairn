@@ -35,7 +35,7 @@ pub(crate) async fn read_model_catalog(
     if availability_only {
         s.accounts.initialize(s).await?;
         return Ok(serde_json::to_value(cairn_contracts::ModelCatalog {
-            connected: Some(connection_available(s, provider).await?),
+            connected: connection_available(s, provider).await?,
             ..cairn_contracts::ModelCatalog::default()
         })?);
     }
@@ -98,9 +98,6 @@ pub trait ExecutionAdapter: Send + Sync {
     fn chat_mcp(&self, mcp: &Value) -> Value;
 
     fn mcp_configuration(&self, configuration: &mcp::Configuration) -> Result<Value>;
-
-    /// Whether access-only credential files need reimporting on a retained disk.
-    fn refresh_state_on_resume(&self) -> bool;
 
     async fn prepare_isolated_home(
         &self,

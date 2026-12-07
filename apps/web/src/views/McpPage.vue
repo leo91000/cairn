@@ -63,7 +63,6 @@ import {
 } from '../icons'
 import {
   captureMcpScope,
-  mcpActionRevision,
   mcpCallbackUrl,
   oauthMessages,
   signIn,
@@ -525,10 +524,10 @@ async function act(kind: 'test' | 'connect' | 'cancel') {
   error.value = ''
   try {
     if (kind === 'test') {
-      await testConnection(saved.id, mcpActionRevision(saved))
+      await testConnection(saved.id, saved.revision)
     }
     else if (kind === 'connect') {
-      await signIn(saved.id, mcpActionRevision(saved), stillOnPage)
+      await signIn(saved.id, saved.revision, stillOnPage)
     }
     else {
       await cancelMcpConnection(api, { id: saved.id })
@@ -709,8 +708,6 @@ const accountState = computed(() => {
     return saved.signedIn === true ? 'The provider asks to sign in again.' : 'Sign in is required.'
   if (saved.signedIn === false)
     return 'Not signed in yet.'
-  if (saved.signedIn == null)
-    return 'Test to check the connection.'
   return saved.state === 'error' ? 'Signed in, but the last check failed.' : 'Signed in. Test to check the connection.'
 })
 </script>

@@ -229,8 +229,6 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
       const apply = (large: TimelineEntry[], events = batch.events) => {
         if (signal?.aborted || disposed || current !== generation)
           return
-        // Only the history revision counts: an installation without compact streams sends none,
-        // and a tab of an older bundle follows the trash revision under the previous key.
         const revision = batch.state?.historyRevision
         if (revision) {
           const revisionKey = state.installationId ? `conversation-history-revision:${state.installationId}` : 'conversation-history-revision'

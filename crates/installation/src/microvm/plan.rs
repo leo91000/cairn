@@ -13,15 +13,10 @@ pub const ENTRYPOINT: &str = "/run/cairn-entrypoint/cairn";
 /// Controller-compatible lifetime for a retained environment.
 pub(crate) const MAX_ENVIRONMENT_MS: i64 = 13 * 3_600_000;
 
-pub(crate) fn execution_deadline(deadline: Option<i64>, retained: bool, now: i64) -> Option<i64> {
-    if !retained {
-        return deadline;
-    }
-    Some(
-        deadline
-            .unwrap_or(i64::MAX)
-            .min(now.saturating_add(MAX_ENVIRONMENT_MS)),
-    )
+pub(crate) fn execution_deadline(deadline: Option<i64>, now: i64) -> i64 {
+    deadline
+        .unwrap_or(i64::MAX)
+        .min(now.saturating_add(MAX_ENVIRONMENT_MS))
 }
 
 /// Typed view of the plan document. The document itself is forwarded unchanged
@@ -152,7 +147,7 @@ impl Plan {
             .map(|args| args.iter().filter_map(Value::as_str).collect())
     }
 
-    /// The plan without its storage grant, which only the host may use.
+    /// The plan without host-only storage settings.
     pub fn for_guest(&self) -> Value {
         let mut plan = self.0.clone();
         if let Some(plan) = plan.as_object_mut() {
@@ -160,7 +155,7 @@ impl Plan {
             if self.command().is_none() {
                 plan.insert(
                     "command".into(),
-                    serde_json::json!([ENTRYPOINT, "runner-entry"]),
+                    serde_json::json!([ENTRYPOINT, "environment-entry"]),
                 );
             }
         }
@@ -181,7 +176,7 @@ mod tests {
         assert_eq!(chat.chat_provider().unwrap(), Some(Provider::Claude));
         for chat in [json!({}), json!(null), json!({ "provider": "unknown" })] {
             let malformed =
-                Plan::new(json!({ "command": [ENTRYPOINT, "runner-entry"], "chat": chat }));
+                Plan::new(json!({ "command": [ENTRYPOINT, "environment-entry"], "chat": chat }));
             assert!(malformed.chat_provider().is_err());
         }
         assert!(Plan::new(json!({})).chat_provider().is_err());
@@ -217,7 +212,7 @@ mod tests {
     fn retained_guests_use_current_runner_code_without_exposing_storage_or_overwriting_commands() {
         let plan = Plan::new(json!({ "id": "attempt", "storage": { "grant": "private" } }));
         let guest = plan.for_guest();
-        assert_eq!(guest["command"], json!([ENTRYPOINT, "runner-entry"]));
+        assert_eq!(guest["command"], json!([ENTRYPOINT, "environment-entry"]));
         assert!(guest.get("storage").is_none());
         assert!(plan.as_value().get("command").is_none());
         let custom = Plan::new(json!({ "command": ["/usr/local/bin/node", "probe.mjs"] }));

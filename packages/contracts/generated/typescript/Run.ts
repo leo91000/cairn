@@ -49,7 +49,6 @@ export interface Run {
   pinnedNodeId?: string | null
   preferredNodeId?: string | null
   restoredAt?: number | null
-  movementError?: string | null
   id: string
   taskId: string
   projectId: string | null

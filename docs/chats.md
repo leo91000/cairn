@@ -139,8 +139,7 @@ is paused. Selected option IDs and labels remain separate from the comment in
 the message the agent receives. Submitted answers are immutable; corrections use
 a new chat message. Repeated creation and submission requests are idempotent.
 
-Native question tools are disabled or rejected. Pre-change pending questionnaires
-are retired at startup without rewriting historical messages. Questions and their
+Native question tools are disabled or rejected. Questions and their
 notification outbox entries are committed together. See the [questionnaire
 contract and examples](USER-QUESTIONS.md) and [ADR-0074](adr/0074-common-agent-question-tool.md).
 

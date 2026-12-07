@@ -46,7 +46,6 @@ pub mod mcp_server;
 pub mod mcps;
 pub mod memberships;
 pub mod microvm;
-pub(crate) mod migrations;
 pub mod models;
 pub mod native;
 pub mod network;

@@ -7,7 +7,7 @@ use crate::{
     error::{Error, Result},
     execution::Backend,
     microvm::host,
-    validation::{text, uuid},
+    validation::uuid,
 };
 use axum::{
     Json,
@@ -79,9 +79,7 @@ pub(super) async fn handler(State(broker): State<Broker>, request: Request) -> R
         ["node-budget"] => node_budget(&broker, request).await,
         ["storage-policy"] => storage_policy(&broker, request).await,
         ["storage-policy", "probe"] => storage_policy_probe(request).await,
-        ["disks", run, operation @ "storage-status"] => {
-            disk_storage(&broker, request, run, operation).await
-        }
+        ["disks", run, "storage-status"] => disk_storage(&broker, request, run).await,
         ["disks", run, action] => {
             let (run, action) = ((*run).to_owned(), (*action).to_owned());
             // A disconnected manager must not release deletion ownership while
@@ -109,8 +107,6 @@ async fn health(broker: &Broker) -> Result<Response> {
         "backend": Backend::Firecracker,
         "runtimeId": runtime_id,
         "nodeProtocol": NODE_PROTOCOL,
-        "environmentProtocol": 1,
-        "diskRetirementProtocol": crate::storage::retirement::PROTOCOL,
         "sharedResources": broker.pool.budget().await.is_some(),
         "exclusiveReservations": true,
         "dataRoot": broker.data,
@@ -182,12 +178,7 @@ async fn storage_policy(broker: &Broker, request: Request) -> Result<Response> {
     json_response(json!({ "ready": true }))
 }
 
-async fn disk_storage(
-    broker: &Broker,
-    request: Request,
-    run: &str,
-    _operation: &str,
-) -> Result<Response> {
+async fn disk_storage(broker: &Broker, request: Request, run: &str) -> Result<Response> {
     uuid(run)?;
     require_post(&request)?;
     let directory = crate::storage::environment::directory(&broker.state, run)?;
@@ -214,43 +205,27 @@ async fn disk_storage(
         }
         return Ok(Json(status).into_response());
     }
-    if !crate::storage::runtime::exists(&directory) {
-        return Err(Error::conflict("Conversation has no local journal."));
-    }
-    let volume = crate::storage::runtime::load_for_inspection(&directory).await?;
-    Ok(Json(volume.inspect().await?).into_response())
+    Err(Error::conflict("Conversation has no local image."))
 }
 
-/// `prune` drops stale disk copies; `delete` erases a conversation's disk and attempt data.
+/// Erases a conversation's disk and attempt data.
 async fn disk_action(
     broker: &Broker,
     request: Request,
     run: &str,
     action: &str,
 ) -> Result<Response> {
-    if request.method() != "POST" || !["delete", "prune"].contains(&action) {
+    if request.method() != "POST" || action != "delete" {
         return Err(Error::method_not_allowed("Invalid workspace operation."));
     }
     uuid(run)?;
     let bytes = body(request, 4096, "Invalid workspace request.").await?;
     let value: Value = serde_json::from_slice(&bytes)?;
-    let retirement = if action == "delete" {
-        crate::storage::retirement::Retirement::begin(&broker.state, run, &value).await?
-    } else {
-        None
-    };
+    let retirement =
+        crate::storage::retirement::Retirement::begin(&broker.state, run, &value).await?;
     if let Some(retirement) = &retirement
         && retirement.completed().await?
     {
-        let active = broker.active.lock().await;
-        if retirement
-            .attempts()
-            .iter()
-            .any(|id| active.contains_key(id))
-        {
-            return Err(Error::conflict("A retired attempt is still active."));
-        }
-        erase_attempt_content(broker, run, false, retirement.attempts(), true).await?;
         return json_response(json!({ "deleted": true, "retirementId": retirement.id() }));
     }
     if retirement.is_some() {
@@ -266,24 +241,12 @@ async fn disk_action(
         crate::storage::environment::lock(&broker.state, run, "The workspace is still in use.")
             .await?;
     let directory = &lease.directory;
-    let _replacement = crate::storage::runtime::replacement(directory).await?;
-    if action == "prune" {
-        let retired_grants = prune_stale_disks(directory).await?;
-        return json_response(json!({ "pruned": true, "retiredGrants": retired_grants }));
-    }
     match tokio::fs::remove_file(directory.join("data.ext4")).await {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    erase_attempt_content(
-        broker,
-        run,
-        retirement.is_none(),
-        retirement.as_ref().map_or(&[], |value| value.attempts()),
-        false,
-    )
-    .await?;
+    erase_attempt_content(broker, run, retirement.is_none()).await?;
     // Preserve the lock inode: an overlapping boot must contend on it.
     let mut leftovers = tokio::fs::read_dir(&directory).await?;
     while let Some(entry) = leftovers.next_entry().await? {
@@ -299,25 +262,6 @@ async fn disk_action(
         "deleted": true,
         "retirementId": retirement.as_ref().map(crate::storage::retirement::Retirement::id),
     }))
-}
-
-/// Removes older copies set aside when a recovery point replaced this disk and
-/// returns the digests of their storage grants.
-async fn prune_stale_disks(directory: &Path) -> Result<Vec<String>> {
-    let mut retired_grants = Vec::new();
-    let mut entries = tokio::fs::read_dir(directory).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if !entry.file_name().to_string_lossy().starts_with("stale-") {
-            continue;
-        }
-        let is_dir = entry.file_type().await?.is_dir();
-        if is_dir && entry.path().join("journal-v2.sqlite").exists() {
-            let context = crate::storage::LazyDisk::context(&entry.path())?;
-            retired_grants.push(crate::auth::digest(text(&context, "grant")));
-        }
-        remove_entry(&entry.path(), is_dir).await?;
-    }
-    Ok(retired_grants)
 }
 
 async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Result<Response> {

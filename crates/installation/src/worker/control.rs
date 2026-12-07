@@ -422,7 +422,7 @@ pub(crate) fn stop_chat_in(
     if let Some(run_id) = chat["runId"].as_str() {
         crate::chats::coding_agent::cancel_in(db, run_id)?;
         crate::environment_expiration::cancel_continuation_in(db, run_id)?;
-        crate::chats::continuation::stop_for_run(db, run_id)?;
+        crate::chats::continuation::cancel_for_run(db, run_id)?;
         let run = required(db.run_state(run_id)?, "Run not found")?;
         if can_cancel(db, &run, executing.contains(run_id))? {
             request_cancel(db, run_id, executing.contains(run_id))?;
@@ -446,7 +446,7 @@ pub(crate) fn native_cleanup_pending_in(
     db: &Db<'_>,
     run: &cairn_contracts::RunState,
 ) -> Result<bool> {
-    if run.trigger != "chat" || run.status != RunStatus::Succeeded || !run.recovery_pending {
+    if run.status != RunStatus::Succeeded || !run.recovery_pending {
         return Ok(false);
     }
     RunCheckpoint::finishing_native_turn_in(db, &run.id, true)
@@ -468,7 +468,7 @@ fn request_cancel(db: &Db<'_>, id: &str, is_active: bool) -> Result<()> {
     crate::environment_expiration::cancel_continuation_in(db, id)?;
     crate::chats::coding_agent::cancel_in(db, id)?;
     let run = required(db.run_state(id)?, "Run not found")?;
-    let waiting = crate::chats::continuation::stop_for_run(db, id)?;
+    let waiting = crate::chats::continuation::cancel_for_run(db, id)?;
     if !can_cancel(db, &run, is_active)? {
         if waiting || crate::environment_expiration::pending(db, id)? {
             pause_conversation(db, id)?;
@@ -603,17 +603,11 @@ pub(crate) fn requeue(
     let state = record.state.clone();
     let run = record.wire()?;
     let turn_mismatch = if selection.is_some() {
-        expected_turn_id.is_none_or(|expected| {
-            text(&run, "trigger") != "chat"
-                || run["chatExecution"]["messageId"].as_str() != Some(expected)
-        })
+        expected_turn_id
+            .is_none_or(|expected| run["chatExecution"]["messageId"].as_str() != Some(expected))
     } else {
-        expected_turn_id.is_some_and(|expected| {
-            run["chatExecution"]["messageId"]
-                .as_str()
-                .or_else(|| run["missionTurnId"].as_str())
-                != Some(expected)
-        })
+        expected_turn_id
+            .is_some_and(|expected| run["chatExecution"]["messageId"].as_str() != Some(expected))
     };
     if turn_mismatch {
         return Err(Error::conflict(
@@ -660,8 +654,7 @@ pub(crate) fn requeue(
             "This run has no saved conversation available to resume.",
         ));
     }
-    let pending_switch =
-        state.trigger == "chat" && crate::chats::coding_agent::pending_for_run(db, id)?;
+    let pending_switch = crate::chats::coding_agent::pending_for_run(db, id)?;
     if pending_switch && selection.is_none() {
         return Err(Error::conflict(
             "Wait for the provider switch to finish before resuming without a model selection.",
@@ -853,31 +846,8 @@ fn antigravity_retry_input(
     {
         return Err(changed());
     }
-    if let Some(digest) = run["chatMessageDigest"].as_str() {
-        if crate::conversation_writers::entry_digest(&message)? != digest {
-            return Err(changed());
-        }
-        return Ok((message, execution));
-    }
-    // Older turns did not record a digest. Check their frozen execution inputs
-    // and refuse known edits after the original launch.
-    let agent = &run["snapshot"]["agent"];
-    let choices = [
-        ("provider", message.provider.as_str()),
-        ("model", message.model.as_str()),
-        ("reasoning", message.reasoning.as_str()),
-        ("speed", message.speed.as_str()),
-    ];
-    let same_input = message.question_id.is_none()
-        && message.plan == execution.plan
-        && message.attachments == execution.attachments
-        && crate::chats::with_invoked_skills(&message.text, &run["snapshot"]["skills"])
-            == execution.text
-        && choices
-            .iter()
-            .all(|(field, value)| value.is_empty() || text(agent, field) == *value);
-    if !same_input || crate::conversation_writers::message_written_after(db, &message, launched_at)?
-    {
+    let digest = run["chatMessageDigest"].as_str().ok_or_else(changed)?;
+    if crate::conversation_writers::entry_digest(&message)? != digest {
         return Err(changed());
     }
     Ok((message, execution))
@@ -885,25 +855,11 @@ fn antigravity_retry_input(
 
 /// Workspaces the run created; direct workspaces belong to the user.
 fn managed_workspaces(run: &Value) -> Vec<Value> {
-    let workspaces = run["workspaces"]
-        .as_array()
-        .cloned()
-        .unwrap_or_else(|| legacy_worktree(run).into_iter().collect());
+    let workspaces = run["workspaces"].as_array().cloned().unwrap_or_default();
     workspaces
         .into_iter()
         .filter(|workspace| workspace["kind"] != "direct")
         .collect()
-}
-
-pub(crate) fn legacy_worktree(run: &Value) -> Option<Value> {
-    if !run["workspace"].is_string() || !run["snapshot"]["project"].is_object() {
-        return None;
-    }
-    Some(json!({
-        "projectId": run["snapshot"]["project"]["id"],
-        "path": run["workspace"],
-        "kind": "worktree",
-    }))
 }
 
 async fn ensure_clean(workspace: &Value, root: &PathBuf, env: &Environment) -> Result<()> {
@@ -1548,18 +1504,19 @@ mod tests {
                         db.put_message(&json!({
                             "id": "queued-message",
                             "chatId": "chat",
-                            "text": text,
+                            "text": original,
                             "mode": mode,
                             "status": status,
                             "createdAt": 0,
                         }))?;
-                        if changed_after_launch {
-                            crate::conversation_writers::record_message(
-                                db,
-                                "chat",
-                                "queued-message",
-                                &crate::conversation_writers::EntryWriter::Agent,
-                            )?;
+                        let message = db.conversation_message("chat", "queued-message")?.unwrap();
+                        let digest = crate::conversation_writers::entry_digest(&message)?;
+                        db.update_run_boundary(
+                            "run",
+                            &json!({ "chatMessageDigest": digest, "chatMessageChanged": changed_after_launch }),
+                        )?;
+                        if text != original {
+                            db.put_message(&json!({ "id": "queued-message", "chatId": "chat", "text": text }))?;
                         }
                     }
                     let mut progress = super::super::progress::Progress::launched(

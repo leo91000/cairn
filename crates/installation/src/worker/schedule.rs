@@ -98,7 +98,7 @@ impl Worker {
         Ok(())
     }
 
-    /// Hourly pruning of expired keys and old audit/event history.
+    /// Hourly pruning of expired keys and old audit entries.
     async fn maintain(&self, s: &Service) -> Result<()> {
         if now() - self.maintenance.load(Ordering::Relaxed) <= MAINTENANCE_INTERVAL_MS {
             return Ok(());
@@ -108,10 +108,6 @@ impl Worker {
                 db.0.execute("DELETE FROM kv WHERE expires IS NOT NULL AND expires<=?", [now()])?;
                 db.0.execute("DELETE FROM audit WHERE created_at<?", [now() - 90 * DAY_MS])?;
                 db.0.execute("DELETE FROM exclusive_reservations WHERE state IN ('released','failed','expired') AND created_at<?", [now() - 30 * DAY_MS])?;
-                db.0.execute("DELETE FROM events WHERE created_at<? AND run_id IN (SELECT id FROM runs WHERE status NOT IN ('queued','running','waiting') AND trigger!='chat')", [now() - 30 * DAY_MS])?;
-                // Timeline cards read their source event; a card whose source expired goes with it.
-                db.0.execute("DELETE FROM timeline_entries WHERE run_id IN (SELECT id FROM runs WHERE status NOT IN ('queued','running','waiting') AND trigger!='chat') AND NOT EXISTS(SELECT 1 FROM events e WHERE e.id=timeline_entries.source)", [])?;
-                db.0.execute("DELETE FROM timeline_state WHERE run_id IN (SELECT id FROM runs WHERE status NOT IN ('queued','running','waiting') AND trigger!='chat') AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run_id=timeline_state.run_id)", [])?;
                 Ok(())
             })
             .await?;
@@ -979,9 +975,7 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
     let parked = matches!(
         initial_state.status,
         RunStatus::Waiting | RunStatus::Succeeded
-    ) || (initial_state.trigger != "chat"
-        && run["wakeup"].is_object()
-        && checkpoint.as_ref().is_some_and(RunCheckpoint::completed));
+    );
     // A newly queued turn has not spent any of its active execution budget yet.
     let new_turn = checkpoint
         .as_ref()
@@ -1213,10 +1207,7 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
         return Ok(false);
     }
     let state = s.store.run_state(run_id).await?;
-    let parked = state.status == RunStatus::Waiting
-        || (state.trigger != "chat"
-            && run["wakeup"].is_object()
-            && checkpoint.as_ref().is_some_and(RunCheckpoint::completed));
+    let parked = state.status == RunStatus::Waiting;
     // A parked turn only needs fencing/release, including a completed turn
     // requeued because its first fencing attempt failed. Placement and possible
     // disk relocation belong to admission after its wakeup.

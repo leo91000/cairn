@@ -478,7 +478,7 @@ impl Input {
             } else if skill_batch
                 || path == "/api/skills/stage"
                 || path.ends_with("/avatar/upload")
-                || matches!(path, "/mcp" | "/api/mcp" | "/mcp-installation")
+                || matches!(path, "/api/mcp" | "/mcp-installation")
             {
                 // Batch skill moves and base64 avatar uploads use the existing bounded transport limit.
                 cairn_protocol::MAX_BODY

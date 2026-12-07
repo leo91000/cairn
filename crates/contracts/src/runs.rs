@@ -242,7 +242,7 @@ pub struct Run {
     #[ts(optional = nullable)]
     #[schemars(
         with = "Option<String>",
-        pattern("^(inactivity|node-change|node-revocation|storage-migration)$")
+        pattern("^(inactivity|node-change|node-revocation)$")
     )]
     pub environment_expiration_cause: Option<crate::EnvironmentExpirationCause>,
     #[serde(default)]
@@ -261,9 +261,6 @@ pub struct Run {
     #[ts(type = "number | null")]
     #[ts(optional = nullable)]
     pub restored_at: Option<i64>,
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub movement_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

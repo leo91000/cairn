@@ -386,7 +386,7 @@ abstract class SkillWorkbenchCases {
                     path == "$api/plugins" -> json(wireJson.encodeToString(catalog))
                     path == "$api/overview" -> json(installationOverviewFixture())
                     path == "$api/usable-agents" -> json("""{"agentIds":[]}""")
-                    path.endsWith("/models") -> json("""{"models":[]}""")
+                    path.endsWith("/models") -> json("""{"connected":true,"models":[]}""")
                     else ->
                         json(
                             if (request.requestUrl?.encodedPath?.endsWith("/api/projects") == true)

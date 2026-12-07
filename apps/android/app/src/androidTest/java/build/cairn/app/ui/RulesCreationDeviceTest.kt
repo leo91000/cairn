@@ -89,9 +89,7 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                             }
                             path.endsWith("/hook-rule-triggerings/$id") -> reply(triggering(id))
                             path.endsWith("/hook-rules/$id/versions") ->
-                                reply(
-                                    """{"versions":[{"version":1,"source":"migration","savedAt":1}]}"""
-                                )
+                                reply("""{"versions":[{"version":1,"source":"app","savedAt":1}]}""")
                             path.endsWith("/hook-rules/$id") && requestBody.get() != null ->
                                 reply(saved(requestBody.get()))
                             path.endsWith("/hook-rules") && request.method == "POST" -> {
@@ -205,7 +203,7 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                 compose.onNodeWithText("Versions").performScrollTo().performClick()
                 compose.waitUntil(10000) {
                     compose
-                        .onAllNodesWithText("Enregistrée depuis une mission migrée")
+                        .onAllNodesWithText("Enregistrée depuis les applications")
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }

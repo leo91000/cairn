@@ -522,13 +522,42 @@ impl Controller {
     }
 }
 
+fn fixture_log_packet(output: impl AsRef<[u8]>) -> Value {
+    json!({
+        "type": "log",
+        "offset": 1,
+        "event": { "type": "output", "stderr": false, "data": STANDARD.encode(output) },
+    })
+}
+
+fn fixture_log_response(body: Body) -> Response {
+    (
+        [("content-type", "application/vnd.cairn.log-cursor+ndjson")],
+        body,
+    )
+        .into_response()
+}
+
+fn fixture_turn_receipt(attempt: &str, turn: &str, code: i32, log_end: u64) -> Response {
+    Json(
+        cairn_installation::background_jobs::controller::TurnReceipt {
+            attempt_id: attempt.into(),
+            generation: "fixture-generation".into(),
+            turn_id: turn.into(),
+            code,
+            log_start: 0,
+            log_end,
+        },
+    )
+    .into_response()
+}
+
 async fn serve_controller(State(state): State<Arc<Controller>>, request: Request) -> Response {
     let path = request.uri().path();
     if path == "/health" {
         return Json(json!({
             "status": "ok",
             "nodeProtocol": 2,
-            "diskRetirementProtocol": 2,
             "dataRoot": state.data,
             "sharedResources": true,
             "budget": { "slots": state.slots, "limits": { "cpu": 7, "memoryMiB": 15872, "diskMiB": 104857 } },
@@ -568,6 +597,52 @@ async fn serve_controller(State(state): State<Arc<Controller>>, request: Request
         return StatusCode::NOT_FOUND.into_response();
     }
     let attempt = path.split('/').nth(2).unwrap();
+    if let Some((_, turn)) = path.split_once("/turn/") {
+        let (turn, starting) = turn
+            .strip_suffix("/start")
+            .map_or((turn, false), |id| (id, true));
+        let plans = state.plans.lock().await;
+        let Some((index, _)) = plans
+            .iter()
+            .enumerate()
+            .find(|(_, plan)| plan["id"] == attempt && plan["turnId"] == turn)
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        drop(plans);
+        if starting {
+            return Json(json!({ "offset": 0 })).into_response();
+        }
+        if state.hold.load(std::sync::atomic::Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            return StatusCode::ACCEPTED.into_response();
+        }
+        return fixture_turn_receipt(
+            attempt,
+            turn,
+            if index < state.failures { 143 } else { 0 },
+            1,
+        );
+    }
+    if path.ends_with("/environment") {
+        use cairn_installation::background_jobs::protocol::{Event, Request as Operation};
+
+        let bytes = axum::body::to_bytes(request.into_body(), 262_144)
+            .await
+            .unwrap();
+        let operation: Operation = serde_json::from_slice(&bytes).unwrap();
+        let event = match operation {
+            Operation::Activity { request_id } => Event::Activity {
+                request_id,
+                jobs: false,
+                containers: false,
+                disk: None,
+            },
+            Operation::Close { request_id } => Event::Accepted { request_id },
+            _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        };
+        return Json(event).into_response();
+    }
     if (path.ends_with("/logs") || path.ends_with("/wait"))
         && !state
             .plans
@@ -612,23 +687,36 @@ async fn serve_controller(State(state): State<Arc<Controller>>, request: Request
         if state.attempt_index(attempt).await >= state.failures {
             output.push_str("{\"type\":\"item.completed\",\"item\":{\"id\":\"reply\",\"type\":\"agent_message\",\"text\":\"resumed VM\"}}\n{\"type\":\"turn.completed\",\"usage\":{}}\n");
         }
-        let frame = json!({ "type": "output", "stderr": false, "data": STANDARD.encode(output) });
-        // The runner bounds reconciliation after EOF; held attempts must stay live.
+        let frame = fixture_log_packet(output);
+        let offset = request
+            .uri()
+            .query()
+            .and_then(|query| {
+                query
+                    .split('&')
+                    .find_map(|field| field.strip_prefix("offset="))
+            })
+            .map_or(0, |offset| offset.parse::<u64>().unwrap());
+        // A held attempt must leave the cursor stream open until it closes.
         let stream = futures_util::stream::unfold(
-            (Some(format!("{frame}\n")), state),
-            |(frame, state)| async move {
-                let bytes = if let Some(frame) = frame {
-                    axum::body::Bytes::from(frame)
+            ((offset == 0).then_some(frame), state, false),
+            |(frame, state, ended)| async move {
+                if ended {
+                    return None;
+                }
+                let (packet, ended) = if let Some(frame) = frame {
+                    (frame, false)
                 } else if state.hold.load(std::sync::atomic::Ordering::Relaxed) {
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                    axum::body::Bytes::from_static(b"{\"type\":\"heartbeat\"}\n")
+                    (json!({ "type": "heartbeat" }), false)
                 } else {
-                    return None;
+                    (json!({ "type": "end", "offset": 1 }), true)
                 };
-                Some((Ok::<_, std::io::Error>(bytes), (None, state)))
+                let bytes = axum::body::Bytes::from(format!("{packet}\n"));
+                Some((Ok::<_, std::io::Error>(bytes), (None, state, ended)))
             },
         );
-        return Body::from_stream(stream).into_response();
+        return fixture_log_response(Body::from_stream(stream));
     }
     if path.ends_with("/wait") {
         while state.hold.load(std::sync::atomic::Ordering::Relaxed) {
@@ -972,7 +1060,7 @@ async fn serve_workspace_probe(
     request: Request,
 ) -> Response {
     let path = request.uri().path().to_owned();
-    if path.starts_with("/runs/") && path.ends_with("/wait") {
+    if path.starts_with("/runs/") && path.contains("/turn/") && !path.ends_with("/start") {
         let attempt = path.split('/').nth(2).unwrap();
         let plan = state
             .controller
@@ -980,8 +1068,10 @@ async fn serve_workspace_probe(
             .join("runner-plans")
             .join(format!("{attempt}.json"));
         let plan: Value = serde_json::from_slice(&tokio::fs::read(plan).await.unwrap()).unwrap();
-        let call = state.call(&plan).await;
-        state.calls.lock().await.push(call);
+        let mut calls = state.calls.lock().await;
+        if calls.is_empty() {
+            calls.push(state.call(&plan).await);
+        }
     }
     serve_controller(State(state.controller.clone()), request).await
 }

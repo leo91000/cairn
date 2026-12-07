@@ -539,16 +539,6 @@ impl Execution<'_> {
         };
         self.reservation = Some((runner.clone(), placement.clone()));
         timing.next("materialize");
-        if !self.run["environmentExpiredAt"].is_null() {
-            crate::conversation_deletion::require_retirement_protocol(
-                s,
-                text(&placement, "nodeId"),
-            )
-            .await
-            .map_err(|error| {
-                Error::unavailable(format!("{} {}", placement::NO_CAPACITY, error.message))
-            })?;
-        }
         workspace.authorization.recheck().await?;
         let node_id = placement["nodeId"].as_str().map(str::to_owned);
         let runtime_id = placement["runtimeId"].clone();
@@ -611,7 +601,6 @@ impl Execution<'_> {
             node_id: Some(serde_json::from_value(placement["nodeId"].clone())?),
             resources: Some(serde_json::from_value(placement["resources"].clone())?),
             node_state: Some(None),
-            movement_error: Some(None),
             ..Default::default()
         };
         s.store
@@ -627,6 +616,9 @@ impl Execution<'_> {
         let runner_token = execution::secret(&s.config.data_dir, "runner-secret").await?;
         workspace.env.insert("RUNNER_URL".into(), runner_url);
         workspace.env.insert("RUNNER_TOKEN".into(), runner_token);
+        workspace
+            .env
+            .insert("CAIRN_PROVIDER_TURN".into(), self.turn.clone());
         let plan: Value = serde_json::from_slice(
             &tokio::fs::read(
                 s.config
@@ -636,13 +628,6 @@ impl Execution<'_> {
             )
             .await?,
         )?;
-        if plan["environmentProtocol"] == 1 {
-            workspace
-                .env
-                .insert("CAIRN_PROVIDER_TURN".into(), self.turn.clone());
-        } else {
-            workspace.env.remove("CAIRN_PROVIDER_TURN");
-        }
         let observer_key = crate::runner::NATIVE_START_OBSERVE_UNTIL_ENV;
         workspace.env.remove(observer_key);
         if plan["nativeRecoveryBeforeBootMs"].is_u64()
@@ -743,9 +728,6 @@ impl Execution<'_> {
                 .checkpoint
                 .read(|saved| saved.workspace_initialized == Some(true))
                 .await;
-        let supports_environment = super::super::held::supported(s, self.run).await?;
-        // Existing fixtures and older controllers keep the single-turn path.
-        // New controllers explicitly advertise their environment protocol.
         // The original hold has been retired. Its replacement keeps the old
         // admission deadline while verifying quota.
         let mut native_recovery_before_boot_ms = None;
@@ -757,11 +739,6 @@ impl Execution<'_> {
                 .read(|saved| saved.native_resume.and_then(NativeResume::preparing_until))
                 .await
         {
-            if !supports_environment {
-                return Err(Error::unavailable(
-                    "Could not verify native continuation support on the selected node.",
-                ));
-            }
             let until = self
                 .checkpoint
                 .deadline()
@@ -793,11 +770,10 @@ impl Execution<'_> {
             project_root: &prepared["projectRoot"],
             prompt,
             imports,
-            expires: crate::microvm::plan::execution_deadline(
+            expires: Some(crate::microvm::plan::execution_deadline(
                 self.checkpoint.deadline(),
-                supports_environment,
                 now(),
-            ),
+            )),
             sandbox: policy(&self.run["snapshot"]["agent"])["sandbox"].clone(),
             mcp_env: &workspace.mcp["env"],
             resources: &placement["resources"],
@@ -815,8 +791,8 @@ impl Execution<'_> {
                 .then_some(true),
             full_native_seed: (placement["fullNativeSeed"] == true).then_some(true),
             archive_only: (placement["archiveOnly"] == true).then_some(true),
-            environment_protocol: supports_environment.then_some(1),
-            turn_id: supports_environment.then_some(self.turn.as_str()),
+            environment_protocol: Some(1),
+            turn_id: Some(self.turn.as_str()),
             native_recovery_before_boot_ms,
             native_recovery_boot_id,
             native_resume_quota_required,

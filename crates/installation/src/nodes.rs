@@ -90,7 +90,7 @@ pub(crate) const PROJECT_OPEN_HEAD_TIMEOUT: std::time::Duration =
 pub(crate) const PROJECT_OPEN_RELAY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(270);
 
-/// Local journal storage; the persisted wire tag predates local consolidation.
+/// Local VM image storage.
 pub(crate) const ON_DEMAND: &str = "on-demand";
 
 /// Whether this request is the bounded import used by `open_project`.
@@ -266,14 +266,9 @@ pub(crate) fn is_active_attempt(attempt: &attempts::Attempt) -> bool {
 /// A disk kept on a node that no conversation needs there any more.
 struct StaleDisk {
     volume: Value,
-    /// The whole disk is stale, not only older copies set aside beside it.
-    whole: bool,
     mi_b: u64,
 }
 
-/// Disk kept on nodes that no conversation needs there any more: the whole disk of a
-/// conversation now running elsewhere (it may hold changes newer than the recovery
-/// point used to resume it), or older copies set aside beside a current disk.
 fn stale_disks(
     db: &Db<'_>,
     volumes: &[Value],
@@ -286,11 +281,9 @@ fn stale_disks(
         .filter(|attempt| is_active_attempt(attempt))
         .map(|attempt| (attempt.run_id.as_str(), attempt.node_id.as_str()))
         .collect();
-    // Inventory needs only move flags and checkpoint ownership. Frozen prompts,
-    // summaries and prepared checkpoints can be hundreds of KiB per volume.
+    // Read checkpoint ownership without loading the complete run document.
     let mut state = db.0.prepare_cached(
-        "SELECT r.placement_move_request IS NOT NULL OR r.placement_move_reservation IS NOT NULL,
-             CASE WHEN json_type(c.state,'$.nodeId')='text'
+        "SELECT CASE WHEN json_type(c.state,'$.nodeId')='text'
                   THEN json_extract(c.state,'$.nodeId') END
          FROM runs r LEFT JOIN run_checkpoints c ON c.run_id=r.id WHERE r.id=?",
     )?;
@@ -301,30 +294,16 @@ fn stale_disks(
         if active.contains(&(run, node)) {
             continue;
         }
-        let record: Option<(bool, Option<String>)> = state
-            .query_row([run], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        if record.as_ref().is_some_and(|(moving, _)| *moving) {
-            continue;
-        }
+        let record: Option<Option<String>> = state.query_row([run], |row| row.get(0)).optional()?;
         let total = volume["diskMiB"].as_u64().unwrap_or(0);
         let elsewhere = record
             .as_ref()
-            .and_then(|(_, current)| current.as_deref())
+            .and_then(Option::as_deref)
             .is_some_and(|current| current != node);
         if record.is_none() || elsewhere {
             stale.push(StaleDisk {
                 volume: volume.clone(),
-                whole: true,
                 mi_b: total,
-            });
-        } else if let Some(active) = volume["activeDiskMiB"].as_u64()
-            && total > active
-        {
-            stale.push(StaleDisk {
-                volume: volume.clone(),
-                whole: false,
-                mi_b: total - active,
             });
         }
     }
@@ -916,7 +895,7 @@ async fn delete_stale_disks(s: &Service, node: &str) -> Result<Value> {
         .await?;
     for disk in stale {
         let run = text(&disk.volume, "runId");
-        match crate::conversation_deletion::discard_stale_disk(s, run, node, disk.whole).await {
+        match crate::conversation_deletion::discard_stale_disk(s, run, node).await {
             Ok(()) => freed += disk.mi_b,
             Err(_) => failed += 1,
         }
@@ -938,12 +917,14 @@ struct Grants {
     confirm_native_administration: bool,
     /// Only grants the listed agents and never revokes, for example after adding a
     /// machine while an agent page grants it at the same time.
-    #[serde(default)]
     add: bool,
 }
 
 async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
     let request: Grants = decode(body)?;
+    if !request.add {
+        return Err(Error::bad("Node agent grants must use add: true."));
+    }
     for agent in &request.agent_ids {
         crate::validation::uuid(agent)?;
     }
@@ -959,23 +940,21 @@ async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
             }
             for profile in db.agents()? {
                 let agent = serde_json::to_value(&profile)?;
-                let granted = request
+                if !request
                     .agent_ids
                     .iter()
-                    .any(|id| *id == profile.id.to_string());
-                if request.add && !granted {
+                    .any(|id| *id == profile.id.to_string())
+                {
                     continue;
                 }
-                if granted
-                    && !crate::native::policy::supports(
-                        &agent,
-                        if record.capabilities.backend == NodeBackend::Native {
-                            "native"
-                        } else {
-                            "firecracker"
-                        },
-                    )
-                {
+                if !crate::native::policy::supports(
+                    &agent,
+                    if record.capabilities.backend == NodeBackend::Native {
+                        "native"
+                    } else {
+                        "firecracker"
+                    },
+                ) {
                     return Err(Error::bad(
                         "Choose agents configured for this node's execution backend.",
                     ));
@@ -986,9 +965,7 @@ async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
                     .is_some_and(|r| r.mode == cairn_contracts::NativeMode::Administrator)
                 {
                     let mut reviewed = record.native_reviewed_agents.clone();
-                    if !granted {
-                        reviewed.retain(|id| id != text(&agent, "id"));
-                    } else if owner_review
+                    if owner_review
                         && request.confirm_native_administration
                         && !reviewed.iter().any(|id| id == text(&agent, "id"))
                     {
@@ -1004,10 +981,8 @@ async fn grant_agents(s: &Service, node: &str, body: Value) -> Result<Value> {
                     }
                     record.native_reviewed_agents = reviewed;
                 }
-                set_node_grant(db, profile, &node, granted)?;
+                set_node_grant(db, profile, &node, true)?;
             }
-            // Revoking placement can also release exclusive reservations on
-            // this record. Persist only our admission field onto that new copy.
             let mut current = db.node(&node)?.unwrap();
             if current.native_reviewed_agents != record.native_reviewed_agents {
                 current.native_reviewed_agents = record.native_reviewed_agents;
@@ -1335,7 +1310,6 @@ struct HeartbeatReply {
     storage_policy: crate::storage::policy::Configuration,
     #[serde(skip_serializing_if = "Value::is_null")]
     disk_growth: Value,
-    native_capacity_report: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     allowance_release_epoch: Option<String>,
     heartbeat_interval_ms: i64,
@@ -1446,30 +1420,12 @@ fn record_heartbeat(
     }
     node.execution_ready = execution_ready(&serde_json::to_value(&node)?, body, expected);
     let mut disk_boundary = serde_json::to_value(&node)?;
-    let report = disk_capacity::heartbeat_report(body);
-    if node.capabilities.backend == NodeBackend::Native {
-        disk_capacity::observe_initial_report_support(
-            db,
-            &node_id,
-            body["nativeCapacityReport"] == true,
-        )?;
-    }
-    let disk_growth = if disk_capacity::requires_extended_report(db, &disk_boundary, body, &report)?
-    {
-        disk_boundary["diskCapacity"] = Value::Null;
-        // An upgrade invalidates the controller's runtime-specific marker.
-        // Give it the negotiation response without granting from old capacity.
-        disk_capacity::request_extended_report(db, &node_id)?
-    } else {
-        disk_capacity::report(db, &mut disk_boundary, &report)?
-    };
+    let disk_growth = disk_capacity::report(db, &mut disk_boundary, &body["diskGrowth"])?;
     node.disk_growth_protocol = decode(disk_boundary["diskGrowthProtocol"].clone())?;
     node.disk_capacity = decode(disk_boundary["diskCapacity"].clone())?;
     db.save_node(&node)?;
     let leases = renew_leases(db, &node_id, expected.lease_ms, authority)?;
-    let allowance_release_epoch = if node.capabilities.backend == NodeBackend::Native
-        && body["nativeCapacityReport"] == true
-    {
+    let allowance_release_epoch = if node.capabilities.backend == NodeBackend::Native {
         disk_capacity::allowance_release_epoch(db, &node_id)?
     } else {
         None
@@ -1480,7 +1436,6 @@ fn record_heartbeat(
             .ok_or_else(|| Error::not_found("Node missing."))?,
         native_mode: node.native_mode_request.clone().unwrap_or_default(),
         disk_growth,
-        native_capacity_report: node.capabilities.backend == NodeBackend::Native,
         allowance_release_epoch,
         node_id,
         accepting: node.accepting,

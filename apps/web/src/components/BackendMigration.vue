@@ -16,7 +16,6 @@ interface Migration {
   pending: boolean
   environmentExpired?: boolean
   reason?: string | null
-  error?: string | null
 }
 
 const props = defineProps<{ runId: string }>()
@@ -52,7 +51,7 @@ async function load() {
     error.value = ''
   }
   catch (e) {
-    // Older installations and non-owner views do not expose migration controls.
+    // Non-owner views do not expose migration controls.
     if (state.value)
       error.value = e instanceof Error ? e.message : 'Unable to read migration progress'
   }
@@ -142,8 +141,8 @@ async function migrate() {
         Authorize a destination node on the agent's page before migrating.
       </p>
     </template>
-    <p v-if="error || state?.error" role="alert" class="text-coral">
-      {{ error || state?.error }}
+    <p v-if="error" role="alert" class="text-coral">
+      {{ error }}
     </p>
     <Modal v-if="confirm" title="Migrate this conversation?" @close="confirm = false">
       <div class="p-6 grid gap-4">

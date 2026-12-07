@@ -60,9 +60,8 @@ function valid(value: CachedHistory): boolean {
     && value.entries.every(card => !!card && typeof card.id === 'string' && Number.isSafeInteger(card.position) && Number.isSafeInteger(card.revision) && typeof card.content?.kind === 'string')
 }
 
-// Saved conversations indexed by age and size for bounded eviction. Version 3 holds
-// conversations without the list or the chat's duplicated run, and the list apart: a tab of
-// an older bundle, with its own eviction and invalidation, keeps to version 2.
+// Saved conversations indexed by age and size for bounded eviction. Entries hold
+// conversations without the list or the chat's duplicated run, and the list apart.
 const DATABASE = 'cairn-history-v3'
 
 function db() {
@@ -319,14 +318,6 @@ export function removeRunLogs(scope: string) {
   return enqueue(() => transaction<void>('readwrite', (store) => {
     store.delete(IDBKeyRange.bound(prefix, `${prefix}\uFFFF`))
   }))
-}
-
-/** On sign-out, the saved conversations of earlier bundles go too: their tabs are signed out. */
-export function clearEarlierHistory() {
-  try {
-    indexedDB.deleteDatabase('cairn-history-v2')
-  }
-  catch { /* Storage may be unavailable; nothing was saved then. */ }
 }
 
 export function recentHistory(value: CachedHistory): CachedHistory {

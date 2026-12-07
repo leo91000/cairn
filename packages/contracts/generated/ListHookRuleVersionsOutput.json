@@ -181,7 +181,7 @@
           "type": "string"
         },
         "source": {
-          "pattern": "^(app|publicMcp|installationAgent|duplicate|template|migration)$",
+          "pattern": "^(app|publicMcp|installationAgent|duplicate|template)$",
           "type": "string"
         },
         "version": {

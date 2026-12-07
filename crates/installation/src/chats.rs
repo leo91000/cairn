@@ -47,11 +47,6 @@ const MAX_UNDELIVERED: usize = 20;
 const TITLE_CHARS: usize = 90;
 const PRIVATE_ANSWER_TEXT: &str = "Answered a private question.";
 
-const CONTINUED_MISSION: &str = concat!(
-    "This mission now continues as a chat; the unattended rule given earlier ",
-    "no longer applies."
-);
-
 use cairn_contracts::{ChatExecution, ConversationEnvironmentState as EnvironmentState};
 
 /// The `chatExecution.operation` of a context compaction.
@@ -536,11 +531,14 @@ pub(crate) fn detail(db: &Db<'_>, id: &str) -> Result<Value> {
 fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
     let chat = conversation(db, id)?;
     let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
-    let next_selection = if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active {
-        crate::coding_agent_configuration::next_selection(db, &chat.agent_id, run.as_ref())?
-    } else {
-        None
-    };
+    // A run can have history without an execution assignment.
+    let can_select = run.as_ref().is_none_or(|run| run["snapshot"].is_object());
+    let next_selection =
+        if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active && can_select {
+            crate::coding_agent_configuration::next_selection(db, &chat.agent_id, run.as_ref())?
+        } else {
+            None
+        };
     let mut result = serde_json::to_value(conversation_view_with_run(db, chat, run.as_ref())?)?;
     if let Some(selection) = next_selection {
         result["nextSelection"] = serde_json::to_value(selection)?;
@@ -982,15 +980,10 @@ pub(crate) fn send(
         }
         _ => false,
     };
-    let superseded_wait = if expiry_owns_wait {
-        None
-    } else {
-        chat.wakeup.take()
-    };
-    db.save_conversation(&chat)?;
-    if let (Some(wakeup), Some(run_id)) = (superseded_wait, chat.run_id.as_deref()) {
-        continuation::settle_superseded_wait(db, run_id, &wakeup.id)?;
+    if !expiry_owns_wait {
+        chat.wakeup = None;
     }
+    db.save_conversation(&chat)?;
     if let Some((mut question, answers)) = answer {
         question.status = QuestionStatus::Answering;
         question.message_id = Some(values.id.clone());
@@ -1042,7 +1035,7 @@ pub(crate) fn parse_message(input: Value) -> Result<Value> {
 }
 
 /// Parses an edited message. A speed or plan request the editor did not send stays as
-/// stored: an editor predating them never turns a plan request into an ordinary turn.
+/// stored.
 pub(crate) fn parse_edit(input: Value) -> Result<Value> {
     let kept = ["speed", "plan"].map(|field| input.get(field).is_none());
     let mut values = parse_message(input)?;
@@ -1143,7 +1136,7 @@ pub(crate) fn edit_as(
         return Err(Error::conflict("A submitted answer cannot be edited."));
     }
     crate::attachments::message(db, chat_id, &mut values)?;
-    // An edit without a speed, from an editor predating speeds, keeps the stored one while the
+    // An edit without a speed keeps the stored one while the
     // message still goes to Codex.
     let kept_speed = values.get("speed").is_none();
     let kept_plan = values.get("plan").is_none();

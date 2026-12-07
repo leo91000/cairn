@@ -690,7 +690,7 @@ async fn measure_prepared_native_bases() {
         super::workspace::own_tree(&extracted, bases.identity.0, bases.identity.1)
             .await
             .unwrap();
-        super::block::sync(&extracted).await.unwrap();
+        super::directory::sync(&extracted).await.unwrap();
         let zip_sample =
             json!({ "wallMs": begin.elapsed().as_secs_f64() * 1000.0, "cpuMs": cpu_ms() - cpu });
         let baseline_io = file_io(&extracted, &random);
@@ -767,7 +767,7 @@ async fn measure_prepared_native_bases() {
             .unwrap();
         mounted.close().await.unwrap();
         drop(mounted);
-        super::directory::action(&state, &run, true).await.unwrap();
+        super::directory::delete(&state, &run).await.unwrap();
         super::quota::retire(&baseline_control).await.unwrap();
     }
     println!(
@@ -1028,7 +1028,7 @@ async fn kernel_prepared_base_admission_and_recovery() {
             .unwrap(),
             b"initial project"
         );
-        super::directory::action(&state, &run, true).await.unwrap();
+        super::directory::delete(&state, &run).await.unwrap();
         assert!(!workload.exists());
     }
     assert_eq!(std::fs::metadata(source.join("pin")).unwrap().nlink(), 1);
@@ -1198,7 +1198,7 @@ async fn trimming_uses_recorded_sizes_and_unpublishes_before_removing_contents()
 }
 
 #[tokio::test]
-async fn startup_cleanup_removes_orphans_and_unpinned_legacy_entries() {
+async fn startup_cleanup_removes_orphans_and_unsealed_entries() {
     let (_root, bases, archive, policy) = fixture().await;
     let archives = vec![archive];
     bases
@@ -1249,28 +1249,6 @@ async fn startup_cleanup_removes_orphans_and_unpinned_legacy_entries() {
     tokio::fs::write(controls.join(key(2)).join("pin"), b"")
         .await
         .unwrap();
-    // Legacy entries: inline contents, or an older ready format.
-    let mut legacy = record.clone();
-    legacy["inputs"]["format"] = 2.into();
-    for index in [3, 4, 5] {
-        let control = controls.join(key(index));
-        private_dir(&control.join("contents/workspaces"))
-            .await
-            .unwrap();
-        tokio::fs::write(control.join("pin"), b"").await.unwrap();
-        legacy["key"] = key(index).into();
-        tokio::fs::write(
-            control.join("ready.json"),
-            serde_json::to_vec(&legacy).unwrap(),
-        )
-        .await
-        .unwrap();
-    }
-    std::fs::remove_dir_all(controls.join(key(4)).join("contents")).unwrap();
-    // An environment's durable intent still pins this legacy entry.
-    let intent = bases.state.join("legacy-intent.pin");
-    std::fs::hard_link(controls.join(key(5)).join("pin"), &intent).unwrap();
-
     recover_cache(&bases.state).await.unwrap();
 
     let mut remaining = std::fs::read_dir(&pool)
@@ -1284,18 +1262,6 @@ async fn startup_cleanup_removes_orphans_and_unpinned_legacy_entries() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect::<Vec<_>>();
     records.sort();
-    let mut expected = vec![ready.key.clone(), key(5)];
-    expected.sort();
-    assert_eq!(records, expected);
-    assert!(controls.join(key(5)).join("contents").is_dir());
-    assert!(bases.lookup(&archives, 128).await.unwrap().is_some());
-
-    // Once released, the legacy entry is an ordinary trim candidate.
-    std::fs::remove_file(intent).unwrap();
-    bases
-        .trim(u64::MAX, u64::MAX, Some(&ready.key))
-        .await
-        .unwrap();
-    assert!(!controls.join(key(5)).exists());
+    assert_eq!(records, vec![ready.key.clone()]);
     assert!(bases.lookup(&archives, 128).await.unwrap().is_some());
 }

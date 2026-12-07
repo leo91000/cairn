@@ -264,7 +264,7 @@ pub(super) fn never_received(db: &Db<'_>, run: &Value) -> Result<bool> {
     let Some(checkpoint) = RunCheckpoint::load_in(db, text(run, "id"))? else {
         return Ok(run["startedAt"].is_null());
     };
-    // A launch without a chat message, such as a mission's, records an empty turn.
+    // A launch without a chat message records an empty turn.
     let turn = run["chatExecution"]["messageId"]
         .as_str()
         .unwrap_or_default();
@@ -489,7 +489,7 @@ pub(crate) fn select_agent(
     Ok(())
 }
 
-/// Snapshots without a speed, including every earlier one, run at Standard.
+/// Snapshots without a speed run at Standard.
 pub(super) fn set_speed(agent: &mut Value, speed: &str) {
     if !speed.is_empty() {
         agent["speed"] = speed.into();
@@ -540,9 +540,6 @@ pub(super) fn continue_run(
     let provider = Provider::of_run(snapshot)?;
     let expired = chat.environment_state == Some(EnvironmentState::Expired)
         || run["environmentState"] == "expired";
-    let retired_shared_checkout = !expired
-        && run["retiredSharedCheckout"] == true
-        && (checkpoint.prepared().is_none() || run["sessionId"].is_null());
     let fresh_environment_without_session =
         run["environmentExpiredAt"].is_number() && !run["sessionId"].is_string();
     // A turn that handed the conversation over failed before its session existed: the
@@ -559,7 +556,6 @@ pub(super) fn continue_run(
                     && checkpoint.antigravity_replay_refused(Some(previous))
             });
     let restart_requested = expired
-        || retired_shared_checkout
         || fresh_environment_without_session
         || unfinished_handoff
         || new_input_without_antigravity_session
@@ -567,14 +563,9 @@ pub(super) fn continue_run(
         || checkpoint.fresh_session == Some(true);
     let keeps_session = provider == Provider::of_run(run)? && !restart_requested;
     if !keeps_session {
-        if !expired
-            && !retired_shared_checkout
-            && (run["sessionId"].is_string() || new_input_without_antigravity_session)
-        {
+        if !expired && (run["sessionId"].is_string() || new_input_without_antigravity_session) {
             checkpoint.workspace_initialized = Some(true);
         }
-        // The next provider cannot resolve requests from the session being replaced.
-        questions::release(db, run_id, None)?;
         checkpoint.fresh_session = Some(false);
         execution.context = Some(handoff_context(db, run_id)?);
         checkpoint.launched = Some(false);
@@ -596,8 +587,6 @@ pub(super) fn continue_run(
         )?;
         let status = if expired {
             "Starting a fresh environment using the preserved conversation history".to_owned()
-        } else if retired_shared_checkout {
-            "Starting a new isolated workspace using the conversation history".to_owned()
         } else {
             format!(
                 "Continuing with {} · conversation context and workspace preserved",
@@ -605,14 +594,6 @@ pub(super) fn continue_run(
             )
         };
         db.event(run_id, &EventKind::Status, &status, None)?;
-    } else if provider == Provider::Codex && resumes_mission_thread(run) {
-        // Keep the interactive rule explicit across native versions; compaction
-        // can drop earlier user messages.
-        execution.text = format!(
-            "{CONTINUED_MISSION} {}\n\n{}",
-            crate::run_output::INTERACTIVE,
-            execution.text
-        );
     }
     // A due wake can adopt this run without passing through next_queued.
     // Close its possibly published steering before replacing its checkpoint.
@@ -700,13 +681,8 @@ pub(super) fn continue_run(
             "The previous environment will be stopped before continuing; background completion is unknown.",
         )?;
     }
-    let migrated_wakeup_id = checkpoint.migrated_mission_wakeup_id.take();
-    let resumes_migrated_wait = wakeup_id.is_some()
-        && (wakeup_id == migrated_wakeup_id.as_deref()
-            || db.unsettled_migrated_occurrence(&chat.id, run_id)?);
     if checkpoint.held_environment.is_none()
         && (checkpoint.native_resume.is_none() || fresh_wake_budget)
-        && !resumes_migrated_wait
     {
         checkpoint.remaining_ms = Some(crate::run_limits::budget_ms(agent));
     }
@@ -715,12 +691,8 @@ pub(super) fn continue_run(
     checkpoint.retired_environment_deadline = None;
     checkpoint.retained_completion = None;
     checkpoint.store_in(db, run_id)?;
-    if wakeup_id.is_none()
-        && let Some(wakeup) = &chat.wakeup
-    {
-        // New input ends the parked occurrence before reusing its run.
+    if wakeup_id.is_none() && chat.wakeup.is_some() {
         db.save_wakeup(&chat.id, None)?;
-        super::continuation::settle_superseded_wait(db, run_id, &wakeup.id)?;
     }
     let compaction = execution.operation.as_deref() == Some(COMPACT);
     let mut patch = crate::runs::RunChanges {
@@ -733,8 +705,6 @@ pub(super) fn continue_run(
         recovery_pending: Some(checkpoint.held_environment.is_none()),
         boundary: Some(json!({
             "chatExecution": serde_json::to_value(execution)?,
-            "sourceTaskInitialTurn": null,
-            "retiredSharedCheckout": retired_shared_checkout.then_some(true),
             "chatMessageDigest": null,
             "chatMessageChanged": null,
             "environmentState": if expired { json!("expired") } else { run["environmentState"].clone() },
@@ -752,11 +722,6 @@ pub(super) fn continue_run(
     }
     db.change_run(run_id, patch)?;
     Ok(())
-}
-
-/// A mission continued in chat that still resumes the thread its mission started.
-pub(super) fn resumes_mission_thread(run: &Value) -> bool {
-    run["sessionId"].is_string() && run["sessionId"] == run["sourceSessionId"]
 }
 
 /// Starts the agent turn for `message` unless the chat or message changed meanwhile.

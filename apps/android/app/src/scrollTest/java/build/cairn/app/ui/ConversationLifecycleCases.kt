@@ -176,7 +176,7 @@ abstract class ConversationLifecycleCases {
                                     )
                                 path == "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
-                                path.endsWith("/models") -> """{"models":[]}"""
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl

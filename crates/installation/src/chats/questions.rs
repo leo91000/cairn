@@ -89,29 +89,13 @@ fn receive(db: &Db<'_>, mut question: Question) -> Result<()> {
     notifications::enqueue(db, &question)
 }
 
-pub(super) fn release(db: &Db<'_>, run_id: &str, id: Option<&str>) -> Result<()> {
-    release_matching(db, run_id, id, false)
-}
-
 /// Closes every open question of the run, including Cairn's own.
 pub(crate) fn close_open(db: &Db<'_>, run_id: &str) -> Result<()> {
-    release_matching(db, run_id, None, true)
-}
-
-fn release_matching(
-    db: &Db<'_>,
-    run_id: &str,
-    id: Option<&str>,
-    include_common: bool,
-) -> Result<()> {
     let Some(chat) = chat_for_run(db, run_id)? else {
         return Ok(());
     };
     for mut question in questions(db, text(&chat, "id"))? {
-        if question.run_id != run_id
-            || !id.is_none_or(|id| question.id == id)
-            || (!include_common && question.source == "cairn")
-        {
+        if question.run_id != run_id {
             continue;
         }
         let pending = question.status == QuestionStatus::Pending;
@@ -204,14 +188,6 @@ pub async fn ask(s: &Service, bearer: &str, input: Value) -> Result<Value> {
         .await?;
     s.worker.notify();
     Ok(result)
-}
-
-/// Retire pre-Cairn questionnaires without rewriting historical user messages.
-pub(crate) async fn retire_native(s: &Service) -> Result<()> {
-    s.store.transaction(|db| {
-        db.0.execute("UPDATE chat_questions SET status=CASE WHEN status='pending' THEN 'cancelled' ELSE status END,blocking=0 WHERE source!='cairn' AND (status='pending' OR blocking=1) AND NOT EXISTS(SELECT 1 FROM question_import_metadata m WHERE m.question_id=chat_questions.id AND m.expires<=?1)", [crate::config::now()])?;
-        Ok(())
-    }).await
 }
 
 pub fn list_tool() -> Value {
@@ -415,14 +391,7 @@ impl Service {
     pub async fn question_complete(&self, run_id: &str) -> Result<()> {
         let run_id = run_id.to_owned();
         self.store
-            .transaction(move |db| release_matching(db, &run_id, None, true))
-            .await
-    }
-
-    pub async fn question_release(&self, run_id: &str, id: Option<&str>) -> Result<()> {
-        let (run_id, id) = (run_id.to_owned(), id.map(str::to_owned));
-        self.store
-            .transaction(move |db| release(db, &run_id, id.as_deref()))
+            .transaction(move |db| close_open(db, &run_id))
             .await
     }
 

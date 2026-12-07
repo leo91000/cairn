@@ -59,8 +59,7 @@ data class LiveState(
     val chat: Chat? = null,
     val chats: List<Chat>? = null,
     val artifacts: List<Deliverable> = emptyList(),
-    val cacheRevision: String? = null,
-    /** Compact streams only: the saved-history revision, which trashing leaves unchanged. */
+    /** The saved-history revision, which trashing leaves unchanged. */
     val historyRevision: String? = null,
 )
 
@@ -68,7 +67,7 @@ data class LiveState(
 fun LiveState.withChatRun(): LiveState =
     if (chat == null || chat.run != null || run == null) this else copy(chat = chat.copy(run = run))
 
-/** List changes on a compact stream (`compact=1`), applied to the list it sent first. */
+/** Changes applied to the conversation list sent when the stream opens. */
 @Serializable
 data class ChatChanges(
     /** New conversations and conversations whose summary changed, in full. */

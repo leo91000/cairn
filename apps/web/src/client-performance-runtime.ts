@@ -51,13 +51,11 @@ export function performanceScreen(records: readonly { path: string }[]): Perform
     return 'FIL'
   if (template.startsWith('/chats'))
     return 'CHAT'
-  if (template === '/tasks')
-    return 'MISSIONS'
-  if (template.startsWith('/runs') || template.startsWith('/fil/runs'))
+  if (template.startsWith('/runs'))
     return 'RUN'
   if (template.startsWith('/settings'))
     return 'SETTINGS'
-  if (['/atelier', '/agents', '/projects', '/skills', '/nodes', '/plugins', '/connections', '/mcps'].some(path => template === path || template.startsWith(`${path}/`)))
+  if (['/agents', '/projects', '/skills', '/nodes', '/plugins', '/connections', '/mcps'].some(path => template === path || template.startsWith(`${path}/`)))
     return 'ATELIER'
   return 'OTHER'
 }

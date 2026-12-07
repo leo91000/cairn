@@ -115,7 +115,8 @@ class WorkspaceJourneyTest {
                                     if (launched)
                                         "[{\"id\":\"run\",\"taskId\":\"00000000-0000-4000-8000-000000000099\",\"status\":\"running\"}]"
                                     else "[]"
-                                "/api/installations/fixture/api/codex/models" -> "{\"models\":[]}"
+                                "/api/installations/fixture/api/codex/models" ->
+                                    """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/chats/stream" ->
                                     return MockResponse()
                                         .setHeader("Content-Type", "text/event-stream")

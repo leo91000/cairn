@@ -45,8 +45,6 @@ data class Run(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val isolated: Boolean = false,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val movementError: String? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val nativeCleanupPending: Boolean? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val nativeMode: NativeModeRequest? = null,
@@ -116,10 +114,7 @@ data class Run(
             require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
         }
         environmentExpirationCause?.let {
-            require(
-                Regex("^(inactivity|node-change|node-revocation|storage-migration)\$")
-                    .containsMatchIn(it)
-            )
+            require(Regex("^(inactivity|node-change|node-revocation)\$").containsMatchIn(it))
         }
         environmentState?.let { require(Regex("^(cleaning|expired)\$").containsMatchIn(it)) }
         provider?.let {

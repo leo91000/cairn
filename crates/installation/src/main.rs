@@ -121,18 +121,6 @@ where
         return ExitCode::FAILURE;
     }
 
-    // VM disks use direct files. Legacy journal export is ordinary file IO;
-    // only native legacy block serving needs IO_FLUSHER/CAP_SYS_RESOURCE.
-    let native_storage_process = args.first().is_some_and(|arg| {
-        arg == "native-controller"
-            || (arg == "node-daemon" && cairn_installation::native::enabled())
-    });
-    if native_storage_process
-        && let Err(error) = cairn_installation::native::prepare_storage_process()
-    {
-        eprintln!("Could not initialize native storage: {error}");
-        return ExitCode::FAILURE;
-    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -316,7 +304,6 @@ where
             )
             .await?;
         }
-        "runner-entry" => return runner_entry(stop).await,
         "environment-entry" => return environment_entry(stop).await,
         "serve" => serve(stop, router).await?,
         _ => {
@@ -341,18 +328,6 @@ async fn chat_command(binary: Option<&String>, stop: CancellationToken) -> Resul
         provider.adapter().set_binary(&mut config, binary.clone());
     }
     chat(&config, plan, stop).await
-}
-
-async fn runner_entry(stop: CancellationToken) -> Result<i32> {
-    let plan: Value = serde_json::from_slice(&tokio::fs::read("/run/cairn-plan.json").await?)?;
-    let launch = provider_launch(&plan, false).await?;
-    let command = cairn_installation::process::command(
-        &launch.program,
-        &launch.args,
-        &launch.environment,
-        Some(&launch.cwd),
-    );
-    agent_command(command, launch.prompt, stop).await
 }
 
 async fn environment_entry(stop: CancellationToken) -> Result<i32> {
@@ -420,9 +395,8 @@ async fn provider_launch(
     let attempt_id = cairn_installation::performance::identity(text(plan, "id"));
     let home = Path::new("/home/node");
     let inherited = std::env::vars().collect();
-    let resumes_firecracker_session = plan["backend"] == "firecracker"
-        && plan["environmentProtocol"] == 1
-        && !text(&plan["chat"], "sessionId").is_empty();
+    let resumes_firecracker_session =
+        plan["backend"] == "firecracker" && !text(&plan["chat"], "sessionId").is_empty();
     let mut env = if resumes_firecracker_session {
         cairn_installation::toolkit::environment_for_resume(home, inherited, environment_ready)
             .await?
@@ -736,44 +710,6 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
     drop(tx);
     output.await.map_err(Error::internal)??;
     Ok(i32::from(result.is_err()))
-}
-
-fn signal_group(pid: u32, signal: libc::c_int) {
-    unsafe {
-        libc::kill(-(pid as i32), signal);
-    }
-}
-
-async fn agent_command(
-    mut command: tokio::process::Command,
-    prompt: String,
-    stop: CancellationToken,
-) -> Result<i32> {
-    command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .process_group(0);
-    let mut child = command.spawn()?;
-    let pid = child.id().unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    tokio::spawn(async move {
-        // The agent may exit before reading its whole prompt.
-        let _ = stdin.write_all(prompt.as_bytes()).await;
-    });
-    let code = tokio::select! {
-        result = child.wait() => result?.code().unwrap_or(1),
-        () = stop.cancelled() => {
-            signal_group(pid, libc::SIGTERM);
-            if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
-                signal_group(pid, libc::SIGKILL);
-                let _ = child.wait().await;
-            }
-            143
-        }
-    };
-    signal_group(pid, libc::SIGKILL);
-    Ok(code)
 }
 
 #[cfg(test)]

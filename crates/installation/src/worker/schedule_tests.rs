@@ -58,51 +58,6 @@ fn a_replacement_attempt_can_observe_while_the_old_attempt_is_in_flight() {
     assert_eq!(observers.in_flight.len(), 2);
 }
 
-#[tokio::test]
-async fn maintenance_removes_checkpoints_after_run_history_expires() {
-    let (_root, service, _chat, run, _workspace) = fixture().await;
-    service
-        .store
-        .event(
-            &run,
-            &cairn_contracts::EventKind::TurnFailed,
-            "expired secret",
-            Some(json!({"error":{"message":"expired secret"}})),
-        )
-        .await
-        .unwrap();
-    let id = run.clone();
-    service
-        .store
-        .write(move |db| {
-            db.0.execute(
-                "UPDATE runs SET status='failed', trigger='manual' WHERE id=?",
-                [&id],
-            )?;
-            db.0.execute("UPDATE events SET created_at=1 WHERE run_id=?", [&id])?;
-            Ok(())
-        })
-        .await
-        .unwrap();
-    crate::worker::Worker::default()
-        .maintain(&service)
-        .await
-        .unwrap();
-    service
-        .store
-        .read(move |db| {
-            let remaining: i64 = db.0.query_row(
-                "SELECT count(*) FROM timeline_state WHERE run_id=?",
-                [&run],
-                |row| row.get(0),
-            )?;
-            assert_eq!(remaining, 0);
-            Ok(())
-        })
-        .await
-        .unwrap();
-}
-
 async fn fixture() -> (
     tempfile::TempDir,
     Arc<Service>,
@@ -316,133 +271,6 @@ async fn the_next_chat_turn_waits_for_old_native_cleanup_after_the_deadline() {
     assert_eq!(ready.status, RunStatus::Queued);
     assert!(!ready.recovery_pending);
     assert_eq!(ready.session_id.as_deref(), Some("saved-session"));
-    server.abort();
-}
-
-#[tokio::test]
-async fn a_chat_can_continue_after_a_legacy_native_cleanup_failure() {
-    use axum::{Json, Router, routing::get};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-    let attempt = crate::config::id();
-    let reusable = Arc::new(AtomicBool::new(false));
-    let stops = Arc::new(AtomicUsize::new(0));
-    let receipt = json!({
-        "StatusCode": crate::runner::CONTROLLER_FAILED,
-        "FinalizationFailed": true,
-        "NativeCleanup": {
-            "attemptId": attempt,
-            "workloadFenced": true,
-            "message": "Native cleanup pending.",
-            "cleanupStatusProtocol": crate::runner::NATIVE_CLEANUP_STATUS_PROTOCOL,
-        },
-    });
-    let app = Router::new()
-        .route(
-            "/runs/{attempt}",
-            axum::routing::delete({
-                let stops = stops.clone();
-                move || async move {
-                    stops.fetch_add(1, Ordering::Relaxed);
-                    Json(receipt)
-                }
-            }),
-        )
-        .route(
-            "/runs/{attempt}/cleanup-status",
-            get({
-                let reusable = reusable.clone();
-                let attempt = attempt.clone();
-                move || async move {
-                    Json(json!({
-                        "attemptId": attempt, "flushed": false,
-                        "reusable": reusable.load(Ordering::Acquire),
-                    }))
-                }
-            }),
-        );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-
-    let (_root, service, chat, run, workspace) =
-        fixture_with_runner(format!("http://{address}")).await;
-    tokio::fs::create_dir_all(&service.config.home)
-        .await
-        .unwrap();
-    service
-        .store
-        .transaction({
-            let id = run.clone();
-            let workspace = workspace.to_string_lossy().into_owned();
-            move |db| {
-                let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
-                crate::run_fixture::change_run_fixture(
-                    db,
-                    &id,
-                    &json!({
-                        "status": RunStatus::Failed, "trigger": "chat",
-                        "sessionId": "saved-session", "workspace": workspace,
-                        "resumeAvailable": true, "finishedAt": 42,
-                        "snapshot": { "agent": agent },
-                        "chatExecution": { "messageId": "completed-message" },
-                    }),
-                )?;
-                RunCheckpoint::from_value(json!({
-                    "runnerId": attempt, "launched": true, "launchedTurn": "completed-message",
-                    "prepared": { "backend": "native", "isolated": true },
-                    "finalizationFailureAttempt": attempt, "terminalCode": 70,
-                    "lastError": "Native cleanup: Native cleanup pending.",
-                }))?
-                .store_in(db, &id)
-            }
-        })
-        .await
-        .unwrap();
-    service
-        .chat_send(
-            &chat,
-            json!({ "id": crate::config::id(), "text": "Next turn" }),
-        )
-        .await
-        .unwrap();
-    for _ in 0..2 {
-        service.chat_tick(&HashSet::new()).await.unwrap();
-    }
-    let queued = service.store.run(&run).await.unwrap();
-    assert_eq!(RunStatus::of(&queued), Some(RunStatus::Queued));
-    assert!(!recover(&service, &queued).await.unwrap());
-
-    let waiting = service.store.run(&run).await.unwrap();
-    assert_eq!(RunStatus::of(&waiting), Some(RunStatus::Queued));
-    assert_eq!(waiting["recoveryPending"], true);
-    assert_eq!(waiting["sessionId"], "saved-session");
-    assert_eq!(waiting["workspace"], workspace.to_string_lossy().as_ref());
-    let saved = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        saved
-            .pending_native_cleanup()
-            .unwrap()
-            .awaiting_retirement()
-    );
-    crate::recovery::observe_pending_native_cleanup(&service, &run, saved.clone())
-        .await
-        .unwrap();
-    assert!(recover(&service, &waiting).await.is_err());
-
-    reusable.store(true, Ordering::Release);
-    crate::recovery::observe_pending_native_cleanup(&service, &run, saved)
-        .await
-        .unwrap();
-    assert!(recover(&service, &waiting).await.unwrap());
-    let ready = service.store.run(&run).await.unwrap();
-    assert_eq!(ready["recoveryPending"], false);
-    assert_eq!(ready["sessionId"], "saved-session");
-    assert_eq!(ready["workspace"], workspace.to_string_lossy().as_ref());
-    assert_eq!(stops.load(Ordering::Relaxed), 1);
     server.abort();
 }
 
@@ -2439,7 +2267,7 @@ async fn capacity_wait_before_reservation_does_not_recover_a_local_runner() {
 }
 
 #[tokio::test]
-async fn recovery_fences_completed_failed_turn_before_pending_move() {
+async fn recovery_fences_completed_failed_turn() {
     use axum::{Router, routing::any};
     let app = Router::new().fallback(any(|| async { axum::http::StatusCode::NO_CONTENT }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2447,13 +2275,7 @@ async fn recovery_fences_completed_failed_turn_before_pending_move() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let (_root, service, _chat, run, _workspace) =
         fixture_with_runner(format!("http://{address}")).await;
-    for (terminal_code, idle, cancelled) in [
-        (70, false, false),
-        (70, true, false),
-        (0, false, false),
-        (70, true, true),
-        (0, true, true),
-    ] {
+    for (terminal_code, cancelled) in [(70, false), (0, false), (70, true), (0, true)] {
         let saved = RunCheckpoint::from_value(json!({
             "prepared": { "backend": "native", "isolated": true },
             "runnerId": "old-attempt", "completed": true, "terminalCode": terminal_code,
@@ -2468,17 +2290,6 @@ async fn recovery_fences_completed_failed_turn_before_pending_move() {
                 crate::runs::RunChanges {
                     status: Some(RunStatus::Queued),
                     cancel_requested_at: Some(cancelled.then(now)),
-                    placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
-                        move_request: Some(Some(
-                            serde_json::from_value(json!({
-                                "nodeId": "destination", "reservation": "pending-destination",
-                                "idle": idle, "automatic": false,
-                                "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
-                            }))
-                            .unwrap(),
-                        )),
-                        ..Default::default()
-                    })),
                     ..Default::default()
                 },
             )
@@ -2733,11 +2544,11 @@ async fn recovered_interruption_respects_controller_recovery_ceiling() {
                                 ..Default::default()
                             },
                         )?;
-                        seed_migrated_recovery_wait(db, &chat, &id)?;
+                        seed_recovery_wait(db, &chat)?;
                         if cancel {
                             // A real Stop clears the chat-owned wait before the
                             // controller settles the requested cancellation.
-                            crate::chats::continuation::stop_for_run(db, &id)?;
+                            crate::chats::continuation::cancel_for_run(db, &id)?;
                         }
                         let saved = RunCheckpoint::from_value(json!({
                             "prepared": { "backend": "native", "isolated": true },
@@ -2770,7 +2581,7 @@ async fn recovered_interruption_respects_controller_recovery_ceiling() {
                                 Some("Run exceeded its time limit.")
                             );
                         }
-                        assert_eq!(db.wakeup(true, &chat)?.is_some(), may_launch);
+                        assert_eq!(db.wakeup(true, &chat)?.is_some(), !cancel);
                         Ok(())
                     })
                     .await
@@ -2853,7 +2664,6 @@ async fn provider_retry_authorization_is_bound_to_attempt_and_confirmed_cause() 
                         cancel_requested_at: Some(cancelled.then(now)),
                         placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
                             native_mode_interruption: Some(None),
-                            move_request: Some(None),
                             ..Default::default()
                         })),
                         ..Default::default()
@@ -2900,57 +2710,6 @@ async fn provider_retry_authorization_is_bound_to_attempt_and_confirmed_cause() 
 }
 
 #[tokio::test]
-async fn legacy_move_metadata_cannot_bypass_the_controller_recovery_ceiling() {
-    let (_root, service, _chat, run, _workspace) = fixture().await;
-    for (movement, same_attempt) in [(true, true), (false, true), (true, false)] {
-        let id = run.clone();
-        service
-            .store
-            .transaction(move |db| {
-                db.change_run(
-                    &id,
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Queued),
-                        cancel_requested_at: Some(None),
-                        placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
-                            move_request: Some(movement.then(|| {
-                                serde_json::from_value(json!({
-                                    "nodeId": "destination",
-                                    "reservation": "pending-destination",
-                                    "resources": {
-                                        "cpu": 1,
-                                        "memoryMiB": 128,
-                                        "diskMiB": 128
-                                    },
-                                }))
-                                .unwrap()
-                            })),
-                            ..Default::default()
-                        })),
-                        ..Default::default()
-                    },
-                )?;
-                let saved = RunCheckpoint::from_value(json!({
-                    "prepared": { "backend": "firecracker", "isolated": true },
-                    "runnerId": if same_attempt { "attempt" } else { "replacement" },
-                    "completed": false, "terminalCode": 75, "remainingMs": null,
-                    "controllerRecoveries": 4, "controllerRecoveryReservation": "attempt",
-                }))?;
-                saved.store_in(db, &id)?;
-                // Node changes expire their environment. A legacy move flag
-                // cannot fund another retry of an exhausted old controller.
-                assert!(!finish_recovery(db, &id, Some(&saved))?);
-                let durable = RunCheckpoint::load_in(db, &id)?.unwrap();
-                assert_eq!(durable.controller_recoveries(), 4);
-                Ok(())
-            })
-            .await
-            .unwrap();
-    }
-    service.shutdown.cancel();
-}
-
-#[tokio::test]
 async fn transferred_move_authorization_is_attempt_scoped_and_consumed() {
     let (_root, service, _chat, run, _workspace) = fixture().await;
     for (replace, consume, cancelled, expired) in [
@@ -2969,10 +2728,6 @@ async fn transferred_move_authorization_is_attempt_scoped_and_consumed() {
                     crate::runs::RunChanges {
                         status: Some(RunStatus::Queued),
                         cancel_requested_at: Some(cancelled.then(now)),
-                        placement: Some(Box::new(crate::nodes::run_placement::PlacementChanges {
-                            move_request: Some(None),
-                            ..Default::default()
-                        })),
                         ..Default::default()
                     },
                 )?;
@@ -3683,21 +3438,7 @@ async fn recovery_may_spend_a_reservation_already_charged_to_the_attempt() {
     service.shutdown.cancel();
 }
 
-fn seed_migrated_recovery_wait(db: &Db<'_>, chat: &str, run: &str) -> Result<()> {
-    db.change_run(
-        run,
-        crate::runs::RunChanges {
-            task_id: Some(chat.to_owned()),
-            trigger: Some("chat".into()),
-            ..Default::default()
-        },
-    )?;
-    db.0.execute(
-        "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,run_id,created_at)
-         VALUES(?1,'fixture-owner',?2,?3,'{\"legacyRun\":{\"status\":null}}',?4,1)
-         ON CONFLICT(chat_id) DO UPDATE SET origin=excluded.origin",
-        rusqlite::params![chat, crate::config::MAIN_AGENT_ID, crate::config::id(), run],
-    )?;
+fn seed_recovery_wait(db: &Db<'_>, chat: &str) -> Result<()> {
     let wakeup = serde_json::from_value(json!({
         "id": "wake",
         "messageId": null,
@@ -3706,133 +3447,9 @@ fn seed_migrated_recovery_wait(db: &Db<'_>, chat: &str, run: &str) -> Result<()>
         "createdAt": now(),
         "wakeAt": now() + 3_600_000,
     }))?;
+
     db.save_wakeup(chat, Some(&wakeup))?;
-    assert_eq!(db.wakeup(false, run)?.unwrap().id, "wake");
     Ok(())
-}
-
-#[tokio::test]
-async fn stopping_a_running_migrated_mission_waits_for_worker_settlement() {
-    let (_root, service, chat, run, _workspace) = fixture().await;
-    service
-        .store
-        .transaction(move |db| {
-            db.change_run(
-                &run,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Running),
-                    ..Default::default()
-                },
-            )?;
-            seed_migrated_recovery_wait(db, &chat, &run)?;
-
-            let executing = std::collections::HashSet::from([run.clone()]);
-            crate::worker::control::stop_chat_in(db, &chat, &executing)?;
-            assert!(db.wakeup(true, &chat)?.is_none());
-            let active = db.run_state(&run)?.unwrap();
-            assert_eq!(active.status, RunStatus::Running);
-            assert!(active.cancel_requested_at.is_some());
-            assert!(db.unsettled_migrated_occurrence(&chat, &run)?);
-
-            let settled_at = now();
-            db.change_run(
-                &run,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Cancelled),
-                    finished_at: Some(Some(settled_at)),
-                    ..Default::default()
-                },
-            )?;
-            let settled: (String, i64) = db.0.query_row(
-                "SELECT json_extract(origin,'$.legacyRun.status'),
-                    json_extract(origin,'$.legacyRun.finishedAt')
-             FROM hook_rule_conversations WHERE chat_id=?",
-                [&chat],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            assert_eq!(settled, ("cancelled".into(), settled_at));
-            Ok(())
-        })
-        .await
-        .unwrap();
-    service.shutdown.cancel();
-}
-
-#[tokio::test]
-async fn stopping_a_migrated_wait_during_vm_recovery_preserves_the_stop_intent() {
-    let (_root, service, chat, run, _workspace) = fixture().await;
-    service
-        .store
-        .transaction(move |db| {
-            db.change_run(
-                &run,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Succeeded),
-                    finished_at: Some(Some(now())),
-                    recovery_pending: Some(true),
-                    ..Default::default()
-                },
-            )?;
-            seed_migrated_recovery_wait(db, &chat, &run)?;
-            let saved = RunCheckpoint::from_value(json!({
-                "prepared": { "backend": "firecracker", "isolated": true },
-                "runnerId": "old-attempt",
-                "completed": true,
-                "settled": { "status": "succeeded", "finishedAt": now() },
-            }))?;
-            saved.store_in(db, &run)?;
-
-            crate::worker::control::stop_chat_in(db, &chat, &std::collections::HashSet::new())?;
-            assert!(db.wakeup(true, &chat)?.is_none());
-            assert!(db.run_state(&run)?.unwrap().cancel_requested_at.is_some());
-            assert!(db.unsettled_migrated_occurrence(&chat, &run)?);
-
-            assert!(!finish_recovery(db, &run, Some(&saved))?);
-            let state = db.run_state(&run)?.unwrap();
-            assert_eq!(state.status, RunStatus::Cancelled);
-            let status: String = db.0.query_row(
-                "SELECT json_extract(origin,'$.legacyRun.status')
-             FROM hook_rule_conversations WHERE chat_id=?",
-                [&chat],
-                |row| row.get(0),
-            )?;
-            assert_eq!(status, "cancelled");
-            Ok(())
-        })
-        .await
-        .unwrap();
-    service.shutdown.cancel();
-}
-
-#[tokio::test]
-async fn failed_finalization_clears_a_migrated_conversation_wakeup() {
-    let (_root, service, chat, run, _workspace) = fixture().await;
-    service
-        .store
-        .transaction(move |db| {
-            db.change_run(
-                &run,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Queued),
-                    ..Default::default()
-                },
-            )?;
-            seed_migrated_recovery_wait(db, &chat, &run)?;
-            let saved = RunCheckpoint::from_value(json!({
-                "prepared": { "backend": "native", "isolated": true },
-                "completed": true,
-                "terminalCode": 70,
-                "remainingMs": null,
-            }))?;
-            assert!(!finish_recovery(db, &run, Some(&saved))?);
-            let record = db.run_record(&run)?.unwrap();
-            assert_eq!(record.state.status, RunStatus::Failed);
-            assert!(record.wakeup.is_none());
-            Ok(())
-        })
-        .await
-        .unwrap();
-    service.shutdown.cancel();
 }
 
 #[tokio::test]
@@ -4274,7 +3891,7 @@ async fn conversation_wait_releases_attempt_on_restart_even_when_cancelled() {
                 "/runs/{attempt}",
                 axum::routing::delete(move || async move {
                     observed.fetch_add(1, Ordering::Relaxed);
-                    axum::http::StatusCode::NOT_FOUND
+                    axum::http::StatusCode::NO_CONTENT
                 }),
             )
             .route(

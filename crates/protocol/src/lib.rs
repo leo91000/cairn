@@ -91,15 +91,9 @@ pub struct NotificationEvent {
     pub chat_id: String,
     #[serde(flatten)]
     pub kind: NotificationKind,
-    /// Legacy recipient restriction used by alerts. Alerts retain their existing
-    /// audience when this is absent.
+    /// An alert restricted to these accounts. Ordinary alerts may omit this restriction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub members: Option<Vec<String>>,
-    /// Membership-bound question audience captured when the question enters the
-    /// outbox. Beacon intersects this snapshot with current membership before delivery.
-    /// Missing evidence (including events persisted by older installations) fails closed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub question_recipients: Option<Vec<NotificationMember>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -122,6 +116,8 @@ pub struct NotificationRecipients {
 pub enum NotificationKind {
     Question {
         question_id: String,
+        /// Membership-bound audience captured at enqueue, checked again before delivery.
+        question_recipients: Vec<NotificationMember>,
     },
     Alert {
         alert_id: String,
@@ -223,7 +219,7 @@ pub enum Frame {
     Notification(NotificationEvent),
     NotificationAck {
         id: String,
-        // Wire name retained: true means the event can leave the installation outbox,
+        // True means the event can leave the installation outbox,
         // including invalid events and installations whose access has been revoked.
         delivered: bool,
     },

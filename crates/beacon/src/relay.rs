@@ -1050,13 +1050,12 @@ pub(super) async fn refresh_task_authors(service: &Service, installation: &str) 
 }
 
 /// Ask the current installation immediately before a member's question push is admitted.
-/// Older installations lack this maintenance endpoint; absent evidence grants nothing.
 pub(super) async fn notification_recipients(
     service: &Service,
     installation: &str,
     chat: &str,
     question: &str,
-) -> Result<Option<cairn_protocol::NotificationRecipients>, ApiError> {
+) -> Result<cairn_protocol::NotificationRecipients, ApiError> {
     let tunnel = service
         .relay
         .connections
@@ -1087,15 +1086,6 @@ pub(super) async fn notification_recipients(
             "Notification recipients unavailable",
         )
     })??;
-    if matches!(
-        response.status(),
-        StatusCode::NOT_FOUND
-            | StatusCode::METHOD_NOT_ALLOWED
-            | StatusCode::FORBIDDEN
-            | StatusCode::NOT_IMPLEMENTED
-    ) {
-        return Ok(None);
-    }
     if !response.status().is_success() {
         return Err(ApiError::Http(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1110,7 +1100,7 @@ pub(super) async fn notification_recipients(
                 "Notification recipients unavailable",
             )
         })?;
-    decode_notification_recipients(&body).map(Some)
+    decode_notification_recipients(&body)
 }
 
 fn decode_notification_recipients(

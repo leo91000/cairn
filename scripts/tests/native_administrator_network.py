@@ -1,7 +1,7 @@
 """Real Docker network/cgroup qualification, on an explicitly disposable host.
 
-No ublk is used here. The fixture has private mount/network namespaces and
-bounded owned systemd units; native-runtime separately qualifies ext4/ublk.
+The fixture has private mount/network namespaces and bounded owned systemd
+units; native-runtime separately qualifies project-quota storage.
 """
 
 import argparse

@@ -561,7 +561,7 @@ abstract class ChatSwipeCases {
                                     )
                                 "/api/installations/fixture/api/codex/models",
                                 "/api/installations/fixture/api/claude/models" ->
-                                    """{"models":[]}"""
+                                    """{"connected":true,"models":[]}"""
                                 "/api/installations/fixture/api/overview" ->
                                     installationOverviewFixture()
                                 else ->

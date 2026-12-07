@@ -1339,7 +1339,7 @@
         },
         "environmentExpirationCause": {
           "default": null,
-          "pattern": "^(inactivity|node-change|node-revocation|storage-migration)$",
+          "pattern": "^(inactivity|node-change|node-revocation)$",
           "type": [
             "string",
             "null"
@@ -1389,13 +1389,6 @@
         "isolated": {
           "default": false,
           "type": "boolean"
-        },
-        "movementError": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
         },
         "nativeCleanupPending": {
           "description": "A completed chat can still be stopped while its native attempt closes.",
@@ -1819,6 +1812,21 @@
         "kind"
       ],
       "type": "object"
+    },
+    "SideQuestionUnavailable": {
+      "description": "Why the conversation's reply cannot take a side question now, for clients that word\nit themselves.",
+      "enum": [
+        "between-replies",
+        "opencode",
+        "unknown-agent",
+        "stopping",
+        "compacting",
+        "claude-release",
+        "codex-release",
+        "not-offered"
+      ],
+      "type": "string",
+      "x-kotlin-type": "SideQuestionUnavailable"
     },
     "TimeCondition": {
       "oneOf": [
@@ -2558,7 +2566,7 @@
     },
     "environmentExpirationCause": {
       "default": null,
-      "pattern": "^(inactivity|node-change|node-revocation|storage-migration)$",
+      "pattern": "^(inactivity|node-change|node-revocation)$",
       "type": [
         "string",
         "null"
@@ -2576,7 +2584,7 @@
     },
     "environmentState": {
       "default": null,
-      "pattern": "^(cleaning|expired)$",
+      "pattern": "^expired$",
       "type": [
         "string",
         "null"
@@ -2808,12 +2816,16 @@
       ]
     },
     "sideQuestionUnavailable": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/SideQuestionUnavailable"
+        },
+        {
+          "type": "null"
+        }
+      ],
       "default": null,
-      "description": "The case `side_question_reason` explains, for clients that word it themselves.",
-      "type": [
-        "string",
-        "null"
-      ]
+      "description": "The case `side_question_reason` explains, for clients that word it themselves."
     },
     "sideQuestions": {
       "default": [],

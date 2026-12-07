@@ -93,7 +93,7 @@ data class Chat(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val sideQuestionReason: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val sideQuestionUnavailable: String? = null,
+    val sideQuestionUnavailable: SideQuestionUnavailable? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val sideQuestions: List<ChatSideQuestion> = listOf(),
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
@@ -123,13 +123,10 @@ data class Chat(
         }
         require(createdAt in 0L..9007199254740991L)
         environmentExpirationCause?.let {
-            require(
-                Regex("^(inactivity|node-change|node-revocation|storage-migration)\$")
-                    .containsMatchIn(it)
-            )
+            require(Regex("^(inactivity|node-change|node-revocation)\$").containsMatchIn(it))
         }
         environmentExpiredAt?.let { require(it in 0L..9007199254740991L) }
-        environmentState?.let { require(Regex("^(cleaning|expired)\$").containsMatchIn(it)) }
+        environmentState?.let { require(Regex("^expired\$").containsMatchIn(it)) }
         finishedAt?.let { require(it in 0L..9007199254740991L) }
         lastActivityAt?.let { require(it in 0L..9007199254740991L) }
         require(Regex("^(active|trash|purging)\$").containsMatchIn(lifecycle))

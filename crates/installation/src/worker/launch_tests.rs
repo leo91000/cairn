@@ -1623,7 +1623,7 @@ async fn unmanaged_account_selection_completes_without_a_lease() {
 #[tokio::test]
 async fn expiration_retires_materialized_admission_rejected_before_checkpoint_publication() {
     use crate::{agent_fixture::StoreAgentFixture, node_fixture::StoreNodeFixture};
-    use axum::{Json, Router, http::StatusCode, response::IntoResponse};
+    use axum::{Router, http::StatusCode, response::IntoResponse};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let root = tempfile::tempdir().unwrap();
     let (original, mut run) = preparation_fixture(root.path()).await;
@@ -1634,11 +1634,9 @@ async fn expiration_retires_materialized_admission_rejected_before_checkpoint_pu
     let router = Router::new().fallback(move |request: axum::extract::Request| {
         let calls = calls.clone();
         async move {
-            if request.uri().path() == "/health" {
-                return Json(json!({ "diskRetirementProtocol":2 })).into_response();
-            }
             if request.method() == axum::http::Method::DELETE {
                 calls.fetch_add(1, Ordering::SeqCst);
+                return StatusCode::NO_CONTENT.into_response();
             }
             StatusCode::NOT_FOUND.into_response()
         }

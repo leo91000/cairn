@@ -57,10 +57,6 @@ impl ExecutionAdapter for Codex {
         Ok(())
     }
 
-    fn refresh_state_on_resume(&self) -> bool {
-        false
-    }
-
     async fn prepare_isolated_home(
         &self,
         config: &Config,

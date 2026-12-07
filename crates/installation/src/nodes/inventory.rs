@@ -20,7 +20,6 @@ CREATE TABLE nodes(
     cap_arch TEXT NOT NULL,
     backend TEXT NOT NULL CHECK(backend IN ('firecracker','native')),
     kvm INTEGER NOT NULL CHECK(kvm IN (0,1)),
-    ublk INTEGER NOT NULL CHECK(ublk IN (0,1)),
     native_mode_protocol INTEGER NOT NULL,
     capacity_cpu INTEGER NOT NULL CHECK(capacity_cpu BETWEEN 0 AND 1099511627776),
     capacity_memory_mi_b INTEGER NOT NULL CHECK(capacity_memory_mi_b BETWEEN 0 AND 1099511627776),
@@ -51,17 +50,13 @@ CREATE TABLE nodes(
     last_seen INTEGER CHECK(last_seen IS NULL OR last_seen BETWEEN 0 AND 9007199254740991),
     created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),
     storage_generation INTEGER NOT NULL DEFAULT 0 CHECK(storage_generation BETWEEN 0 AND 9007199254740991),
-    storage_cache_mi_b INTEGER NOT NULL,
     storage_memory_cache_mi_b INTEGER NOT NULL,
     storage_reserve_mi_b INTEGER NOT NULL,
     storage_reserve_percent INTEGER NOT NULL,
-    storage_backup_seconds INTEGER NOT NULL,
-    storage_max_dirty_seconds INTEGER NOT NULL,
     disk_growth_protocol INTEGER ,
     retained_runs TEXT CHECK(retained_runs IS NULL OR json_valid(retained_runs)),
     disk_capacity TEXT CHECK(disk_capacity IS NULL OR json_valid(disk_capacity)),
-    updated_at INTEGER NOT NULL,
-    vm_disks INTEGER NOT NULL DEFAULT 0 CHECK(vm_disks IN (0,1))
+    updated_at INTEGER NOT NULL
 );
 CREATE INDEX nodes_inventory ON nodes(updated_at DESC,id);
 CREATE TABLE node_tags(
@@ -86,7 +81,7 @@ CREATE TABLE node_reviewed_agents(
 
 ";
 
-const COLUMNS: &str = "id,name,revision,local,accepting,revoked,cap_os,cap_arch,backend,kvm,ublk,native_mode_protocol,capacity_cpu,capacity_memory_mi_b,capacity_disk_mi_b,capacity_disk_total_mi_b,limit_cpu,limit_memory_mi_b,limit_disk_mi_b,slots,runtime_slots,native_enabled,native_mode_request,native_mode_observed,native_mode_proposal,native_mode_status,exclusive_reservations,usage,budget_error,pressure,execution_ready,maintenance,maintenance_error,maintenance_generation,maintenance_started_at,image_digest,update_error,runtime_id,last_seen,created_at,storage_cache_mi_b,storage_memory_cache_mi_b,storage_reserve_mi_b,storage_reserve_percent,storage_backup_seconds,storage_max_dirty_seconds,disk_growth_protocol,retained_runs,disk_capacity,updated_at,vm_disks";
+const COLUMNS: &str = "id,name,revision,local,accepting,revoked,cap_os,cap_arch,backend,kvm,native_mode_protocol,capacity_cpu,capacity_memory_mi_b,capacity_disk_mi_b,capacity_disk_total_mi_b,limit_cpu,limit_memory_mi_b,limit_disk_mi_b,slots,runtime_slots,native_enabled,native_mode_request,native_mode_observed,native_mode_proposal,native_mode_status,exclusive_reservations,usage,budget_error,pressure,execution_ready,maintenance,maintenance_error,maintenance_generation,maintenance_started_at,image_digest,update_error,runtime_id,last_seen,created_at,storage_memory_cache_mi_b,storage_reserve_mi_b,storage_reserve_percent,disk_growth_protocol,retained_runs,disk_capacity,updated_at";
 
 fn optional_json<T: serde::de::DeserializeOwned>(
     row: &rusqlite::Row<'_>,
@@ -118,31 +113,31 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionNode> {
         local: row.get(3)?,
         accepting: row.get(4)?,
         revoked: row.get(5)?,
-        slots: row.get(19)?,
-        runtime_slots: row.get(20)?,
-        native_enabled: row.get(21)?,
-        native_mode_request: optional_json(row, 22)?,
-        native_mode_observed: optional_json(row, 23)?,
-        native_mode_proposal: optional_json(row, 24)?,
-        native_mode_status: row.get(25)?,
-        exclusive_reservations: row.get(26)?,
+        slots: row.get(18)?,
+        runtime_slots: row.get(19)?,
+        native_enabled: row.get(20)?,
+        native_mode_request: optional_json(row, 21)?,
+        native_mode_observed: optional_json(row, 22)?,
+        native_mode_proposal: optional_json(row, 23)?,
+        native_mode_status: row.get(24)?,
+        exclusive_reservations: row.get(25)?,
         exclusive_reservation: None,
-        usage: optional_json(row, 27)?,
-        budget_error: row.get(28)?,
-        pressure: row.get(29)?,
-        execution_ready: row.get(30)?,
-        maintenance: row.get(31)?,
-        maintenance_error: row.get(32)?,
-        maintenance_generation: row.get(33)?,
-        maintenance_started_at: row.get(34)?,
-        image_digest: row.get(35)?,
-        update_error: row.get(36)?,
-        runtime_id: row.get(37)?,
-        last_seen: row.get(38)?,
-        created_at: row.get(39)?,
-        disk_growth_protocol: row.get(46)?,
-        retained_runs: optional_json(row, 47)?,
-        disk_capacity: optional_json(row, 48)?,
+        usage: optional_json(row, 26)?,
+        budget_error: row.get(27)?,
+        pressure: row.get(28)?,
+        execution_ready: row.get(29)?,
+        maintenance: row.get(30)?,
+        maintenance_error: row.get(31)?,
+        maintenance_generation: row.get(32)?,
+        maintenance_started_at: row.get(33)?,
+        image_digest: row.get(34)?,
+        update_error: row.get(35)?,
+        runtime_id: row.get(36)?,
+        last_seen: row.get(37)?,
+        created_at: row.get(38)?,
+        disk_growth_protocol: row.get(42)?,
+        retained_runs: optional_json(row, 43)?,
+        disk_capacity: optional_json(row, 44)?,
         capabilities: NodeCapabilities {
             os: row.get(6)?,
             arch: row.get(7)?,
@@ -157,23 +152,21 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionNode> {
                 })?
             },
             kvm: row.get(9)?,
-            ublk: row.get(10)?,
-            vm_disks: row.get(50)?,
-            native_mode_protocol: row.get(11)?,
-            cpu: row.get(12)?,
-            memory_mi_b: row.get::<_, i64>(13)? as u64,
-            disk_mi_b: row.get::<_, i64>(14)? as u64,
-            disk_total_mi_b: row.get::<_, i64>(15)? as u64,
+            native_mode_protocol: row.get(10)?,
+            cpu: row.get(11)?,
+            memory_mi_b: row.get::<_, i64>(12)? as u64,
+            disk_mi_b: row.get::<_, i64>(13)? as u64,
+            disk_total_mi_b: row.get::<_, i64>(14)? as u64,
         },
         limits: NodeResources {
-            cpu: row.get(16)?,
-            memory_mi_b: row.get::<_, i64>(17)? as u64,
-            disk_mi_b: row.get::<_, i64>(18)? as u64,
+            cpu: row.get(15)?,
+            memory_mi_b: row.get::<_, i64>(16)? as u64,
+            disk_mi_b: row.get::<_, i64>(17)? as u64,
         },
         storage: NodeStoragePolicy {
-            memory_cache_mi_b: row.get::<_, i64>(41)? as u64,
-            reserve_mi_b: row.get::<_, i64>(42)? as u64,
-            reserve_percent: row.get::<_, i64>(43)? as u64,
+            memory_cache_mi_b: row.get::<_, i64>(39)? as u64,
+            reserve_mi_b: row.get::<_, i64>(40)? as u64,
+            reserve_percent: row.get::<_, i64>(41)? as u64,
         },
         tags: vec![],
         system_tags: vec![],
@@ -356,7 +349,7 @@ impl Db<'_> {
     fn write_node(&self, node: &ExecutionNode) -> Result<ExecutionNode> {
         node.limits.validate().map_err(Error::bad)?;
         node.storage.validate().map_err(Error::bad)?;
-        self.0.prepare_cached("INSERT INTO nodes(id,name,revision,local,accepting,revoked,cap_os,cap_arch,backend,kvm,ublk,native_mode_protocol,capacity_cpu,capacity_memory_mi_b,capacity_disk_mi_b,capacity_disk_total_mi_b,limit_cpu,limit_memory_mi_b,limit_disk_mi_b,slots,runtime_slots,native_enabled,native_mode_request,native_mode_observed,native_mode_proposal,native_mode_status,exclusive_reservations,usage,budget_error,pressure,execution_ready,maintenance,maintenance_error,maintenance_generation,maintenance_started_at,image_digest,update_error,runtime_id,last_seen,created_at,storage_cache_mi_b,storage_memory_cache_mi_b,storage_reserve_mi_b,storage_reserve_percent,storage_backup_seconds,storage_max_dirty_seconds,disk_growth_protocol,retained_runs,disk_capacity,updated_at,vm_disks) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,?51) ON CONFLICT(id) DO UPDATE SET name=excluded.name,revision=excluded.revision,local=excluded.local,accepting=excluded.accepting,revoked=excluded.revoked,cap_os=excluded.cap_os,cap_arch=excluded.cap_arch,backend=excluded.backend,kvm=excluded.kvm,ublk=excluded.ublk,native_mode_protocol=excluded.native_mode_protocol,capacity_cpu=excluded.capacity_cpu,capacity_memory_mi_b=excluded.capacity_memory_mi_b,capacity_disk_mi_b=excluded.capacity_disk_mi_b,capacity_disk_total_mi_b=excluded.capacity_disk_total_mi_b,limit_cpu=excluded.limit_cpu,limit_memory_mi_b=excluded.limit_memory_mi_b,limit_disk_mi_b=excluded.limit_disk_mi_b,slots=excluded.slots,runtime_slots=excluded.runtime_slots,native_enabled=excluded.native_enabled,native_mode_request=excluded.native_mode_request,native_mode_observed=excluded.native_mode_observed,native_mode_proposal=excluded.native_mode_proposal,native_mode_status=excluded.native_mode_status,exclusive_reservations=excluded.exclusive_reservations,usage=excluded.usage,budget_error=excluded.budget_error,pressure=excluded.pressure,execution_ready=excluded.execution_ready,maintenance=excluded.maintenance,maintenance_error=excluded.maintenance_error,maintenance_generation=excluded.maintenance_generation,maintenance_started_at=excluded.maintenance_started_at,image_digest=excluded.image_digest,update_error=excluded.update_error,runtime_id=excluded.runtime_id,last_seen=excluded.last_seen,created_at=excluded.created_at,storage_generation=nodes.storage_generation+CASE WHEN nodes.storage_memory_cache_mi_b!=excluded.storage_memory_cache_mi_b OR nodes.storage_reserve_mi_b!=excluded.storage_reserve_mi_b OR nodes.storage_reserve_percent!=excluded.storage_reserve_percent THEN 1 ELSE 0 END,storage_memory_cache_mi_b=excluded.storage_memory_cache_mi_b,storage_reserve_mi_b=excluded.storage_reserve_mi_b,storage_reserve_percent=excluded.storage_reserve_percent,disk_growth_protocol=excluded.disk_growth_protocol,retained_runs=excluded.retained_runs,disk_capacity=excluded.disk_capacity,updated_at=excluded.updated_at,vm_disks=excluded.vm_disks")?.execute(params![
+        self.0.prepare_cached("INSERT INTO nodes(id,name,revision,local,accepting,revoked,cap_os,cap_arch,backend,kvm,native_mode_protocol,capacity_cpu,capacity_memory_mi_b,capacity_disk_mi_b,capacity_disk_total_mi_b,limit_cpu,limit_memory_mi_b,limit_disk_mi_b,slots,runtime_slots,native_enabled,native_mode_request,native_mode_observed,native_mode_proposal,native_mode_status,exclusive_reservations,usage,budget_error,pressure,execution_ready,maintenance,maintenance_error,maintenance_generation,maintenance_started_at,image_digest,update_error,runtime_id,last_seen,created_at,storage_memory_cache_mi_b,storage_reserve_mi_b,storage_reserve_percent,disk_growth_protocol,retained_runs,disk_capacity,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46) ON CONFLICT(id) DO UPDATE SET name=excluded.name,revision=excluded.revision,local=excluded.local,accepting=excluded.accepting,revoked=excluded.revoked,cap_os=excluded.cap_os,cap_arch=excluded.cap_arch,backend=excluded.backend,kvm=excluded.kvm,native_mode_protocol=excluded.native_mode_protocol,capacity_cpu=excluded.capacity_cpu,capacity_memory_mi_b=excluded.capacity_memory_mi_b,capacity_disk_mi_b=excluded.capacity_disk_mi_b,capacity_disk_total_mi_b=excluded.capacity_disk_total_mi_b,limit_cpu=excluded.limit_cpu,limit_memory_mi_b=excluded.limit_memory_mi_b,limit_disk_mi_b=excluded.limit_disk_mi_b,slots=excluded.slots,runtime_slots=excluded.runtime_slots,native_enabled=excluded.native_enabled,native_mode_request=excluded.native_mode_request,native_mode_observed=excluded.native_mode_observed,native_mode_proposal=excluded.native_mode_proposal,native_mode_status=excluded.native_mode_status,exclusive_reservations=excluded.exclusive_reservations,usage=excluded.usage,budget_error=excluded.budget_error,pressure=excluded.pressure,execution_ready=excluded.execution_ready,maintenance=excluded.maintenance,maintenance_error=excluded.maintenance_error,maintenance_generation=excluded.maintenance_generation,maintenance_started_at=excluded.maintenance_started_at,image_digest=excluded.image_digest,update_error=excluded.update_error,runtime_id=excluded.runtime_id,last_seen=excluded.last_seen,created_at=excluded.created_at,storage_generation=nodes.storage_generation+CASE WHEN nodes.storage_memory_cache_mi_b!=excluded.storage_memory_cache_mi_b OR nodes.storage_reserve_mi_b!=excluded.storage_reserve_mi_b OR nodes.storage_reserve_percent!=excluded.storage_reserve_percent THEN 1 ELSE 0 END,storage_memory_cache_mi_b=excluded.storage_memory_cache_mi_b,storage_reserve_mi_b=excluded.storage_reserve_mi_b,storage_reserve_percent=excluded.storage_reserve_percent,disk_growth_protocol=excluded.disk_growth_protocol,retained_runs=excluded.retained_runs,disk_capacity=excluded.disk_capacity,updated_at=excluded.updated_at")?.execute(params![
             node.id.to_string(),
             node.name,
             node.revision,
@@ -367,7 +360,6 @@ impl Db<'_> {
             node.capabilities.arch,
             serde_json::to_value(node.capabilities.backend)?.as_str().unwrap(),
             node.capabilities.kvm,
-            node.capabilities.ublk,
             node.capabilities.native_mode_protocol,
             node.capabilities.cpu,
             node.capabilities.memory_mi_b as i64,
@@ -397,19 +389,13 @@ impl Db<'_> {
             node.runtime_id,
             node.last_seen,
             node.created_at,
-            // Keep the legacy SQL columns for existing databases; runtime policy
-            // neither reads nor updates their publication settings.
-            102400_i64,
             node.storage.memory_cache_mi_b as i64,
             node.storage.reserve_mi_b as i64,
             node.storage.reserve_percent as i64,
-            60_i64,
-            300_i64,
             node.disk_growth_protocol,
             node.retained_runs.as_ref().map(serde_json::to_string).transpose()?,
             node.disk_capacity.as_ref().map(serde_json::to_string).transpose()?,
             now(),
-            node.capabilities.vm_disks,
         ])?;
         self.write_node_relations(node)?;
         Ok(node.clone())

@@ -42,27 +42,22 @@ impl PartialEq<ConversationLifecycle> for serde_json::Value {
     }
 }
 
-/// Retirement of a working environment leaves its conversation and files retained.
-/// `cleaning` is only reported by installations that still remove the old environment
-/// before accepting the next message.
+/// Retirement of a working environment preserves conversation history and published files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "lowercase")]
 pub enum ConversationEnvironmentState {
-    Cleaning,
     Expired,
 }
 
 impl ConversationEnvironmentState {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Cleaning => "cleaning",
             Self::Expired => "expired",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
-            "cleaning" => Some(Self::Cleaning),
             "expired" => Some(Self::Expired),
             _ => None,
         }
@@ -76,7 +71,6 @@ pub enum EnvironmentExpirationCause {
     Inactivity,
     NodeChange,
     NodeRevocation,
-    StorageMigration,
 }
 
 impl EnvironmentExpirationCause {
@@ -85,7 +79,6 @@ impl EnvironmentExpirationCause {
             Self::Inactivity => "inactivity",
             Self::NodeChange => "node-change",
             Self::NodeRevocation => "node-revocation",
-            Self::StorageMigration => "storage-migration",
         }
     }
 
@@ -94,7 +87,6 @@ impl EnvironmentExpirationCause {
             "inactivity" => Some(Self::Inactivity),
             "node-change" => Some(Self::NodeChange),
             "node-revocation" => Some(Self::NodeRevocation),
-            "storage-migration" => Some(Self::StorageMigration),
             _ => None,
         }
     }
@@ -105,7 +97,6 @@ impl EnvironmentExpirationCause {
             Self::Inactivity => "after inactivity",
             Self::NodeChange => "when the conversation changed node",
             Self::NodeRevocation => "when its node was revoked",
-            Self::StorageMigration => "during the storage migration",
         }
     }
 }
@@ -431,7 +422,7 @@ pub struct Chat {
     pub lifecycle_error: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
-    #[schemars(with = "Option<String>", pattern("^(cleaning|expired)$"))]
+    #[schemars(with = "Option<String>", pattern("^expired$"))]
     pub environment_state: Option<ConversationEnvironmentState>,
     #[serde(default, deserialize_with = "nullable_wire")]
     #[ts(optional = nullable, type = "number | null")]
@@ -441,7 +432,7 @@ pub struct Chat {
     #[ts(optional = nullable)]
     #[schemars(
         with = "Option<String>",
-        pattern("^(inactivity|node-change|node-revocation|storage-migration)$")
+        pattern("^(inactivity|node-change|node-revocation)$")
     )]
     pub environment_expiration_cause: Option<EnvironmentExpirationCause>,
     #[serde(default)]
@@ -522,8 +513,6 @@ pub struct Chat {
     /// The case `side_question_reason` explains, for clients that word it themselves.
     #[serde(default)]
     #[ts(optional = nullable)]
-    // An open string, so older clients keep decoding when a code is added.
-    #[schemars(with = "Option<String>")]
     pub side_question_unavailable: Option<SideQuestionUnavailable>,
     #[serde(default)]
     pub agent_name: String,

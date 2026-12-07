@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS hook_rule_versions(
  version INTEGER NOT NULL CHECK(version>=1),
  definition TEXT NOT NULL CHECK(json_valid(definition) AND json_type(definition)='object' AND length(CAST(definition AS BLOB))<=524288),
  saved_by TEXT NOT NULL CHECK(length(saved_by) BETWEEN 1 AND 100),
- source TEXT NOT NULL CHECK(source IN ('app','publicMcp','installationAgent','duplicate','template','migration')),
+ source TEXT NOT NULL CHECK(source IN ('app','publicMcp','installationAgent','duplicate','template')),
  conversation_id TEXT CHECK(conversation_id IS NULL OR length(conversation_id) BETWEEN 1 AND 100),
  native_grant TEXT NOT NULL CHECK(json_valid(native_grant) AND json_type(native_grant)='object'),
  saved_at INTEGER NOT NULL CHECK(saved_at BETWEEN 0 AND 9007199254740991),
@@ -46,8 +46,7 @@ CREATE TABLE IF NOT EXISTS hook_rule_schedules(
  rule_id TEXT PRIMARY KEY NOT NULL REFERENCES hook_rules(id) ON DELETE CASCADE,
  next_run INTEGER CHECK(next_run BETWEEN 0 AND 9007199254740991),
  last_scheduled_for INTEGER CHECK(last_scheduled_for BETWEEN 0 AND 9007199254740991),
- fired_at INTEGER CHECK(fired_at BETWEEN 0 AND 9007199254740991),
- legacy_chain_depth INTEGER NOT NULL DEFAULT 0 CHECK(legacy_chain_depth BETWEEN 0 AND 8)
+ fired_at INTEGER CHECK(fired_at BETWEEN 0 AND 9007199254740991)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS hook_rule_schedules_due ON hook_rule_schedules(next_run) WHERE next_run IS NOT NULL;
 ";
@@ -58,7 +57,6 @@ pub(crate) struct ScheduleRow {
     pub next_run: Option<i64>,
     pub last_scheduled_for: Option<i64>,
     pub fired_at: Option<i64>,
-    pub legacy_chain_depth: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -137,7 +135,6 @@ fn source_key(source: HookRuleSource) -> &'static str {
         HookRuleSource::InstallationAgent => "installationAgent",
         HookRuleSource::Duplicate => "duplicate",
         HookRuleSource::Template => "template",
-        HookRuleSource::Migration => "migration",
     }
 }
 
@@ -224,14 +221,6 @@ impl Db<'_> {
             .prepare_cached("DELETE FROM hook_rules WHERE id=?")?
             .execute([id])?;
 
-        // Dropping the alias with the rule avoids sending an old mission link
-        // to an unrelated rule that later reuses this client-supplied UUID.
-        self.0
-            .prepare_cached("DELETE FROM kv WHERE key GLOB ? AND data=?")?
-            .execute(params![
-                crate::migrations::migrated_rule_key("*"),
-                serde_json::to_string(id)?
-            ])?;
         Ok(())
     }
 
@@ -319,7 +308,7 @@ impl Db<'_> {
         Ok(self
             .0
             .prepare_cached(
-                "SELECT rule_id,next_run,last_scheduled_for,fired_at,legacy_chain_depth FROM hook_rule_schedules WHERE rule_id=?",
+                "SELECT rule_id,next_run,last_scheduled_for,fired_at FROM hook_rule_schedules WHERE rule_id=?",
             )?
             .query_row([rule_id], |row| {
                 Ok(ScheduleRow {
@@ -327,7 +316,6 @@ impl Db<'_> {
                     next_run: row.get(1)?,
                     last_scheduled_for: row.get(2)?,
                     fired_at: row.get(3)?,
-                    legacy_chain_depth: row.get(4)?,
                 })
             })
             .optional()?)
@@ -336,15 +324,14 @@ impl Db<'_> {
     pub(crate) fn save_hook_rule_schedule(&self, row: &ScheduleRow) -> Result<()> {
         self.0
             .prepare_cached(
-                "INSERT INTO hook_rule_schedules(rule_id,next_run,last_scheduled_for,fired_at,legacy_chain_depth) VALUES(?1,?2,?3,?4,?5)
-                 ON CONFLICT(rule_id) DO UPDATE SET next_run=excluded.next_run,last_scheduled_for=excluded.last_scheduled_for,fired_at=excluded.fired_at,legacy_chain_depth=excluded.legacy_chain_depth",
+                "INSERT INTO hook_rule_schedules(rule_id,next_run,last_scheduled_for,fired_at) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(rule_id) DO UPDATE SET next_run=excluded.next_run,last_scheduled_for=excluded.last_scheduled_for,fired_at=excluded.fired_at",
             )?
             .execute(params![
                 row.rule_id,
                 row.next_run,
                 row.last_scheduled_for,
                 row.fired_at,
-                row.legacy_chain_depth,
             ])?;
         Ok(())
     }

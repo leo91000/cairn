@@ -351,8 +351,7 @@ pub(super) async fn accept(
             "Invitation not found or expired",
         ));
     }
-    // A lock wait must not backdate a new membership to the transaction's start:
-    // installations use this evidence to retain only pre-upgrade memberships.
+    // Record when the membership was created, including time waiting on locks.
     query("INSERT INTO installation_members (installation_id, account_id, joined_at) VALUES ($1, $2, clock_timestamp()) ON CONFLICT DO NOTHING")
         .bind(&installation).bind(&account).execute(&mut *transaction).await?;
     super::audit::record(

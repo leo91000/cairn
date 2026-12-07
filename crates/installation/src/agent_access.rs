@@ -35,9 +35,6 @@ CREATE TABLE agent_account_access(
 CREATE INDEX agent_account_access_account ON agent_account_access(account_id);
 ";
 
-/// Existing agents awaiting their one-time first authoritative membership snapshot.
-const ROLLOUT: &str = "agent-access-rollout";
-
 pub(crate) const DENIED: &str =
     "You don't have access to this agent. Ask the installation owner to give you access.";
 
@@ -182,7 +179,6 @@ enum Admission {
 }
 
 /// Keep a missing entry distinct from routes that do not direct an agent: pending
-/// rollout evidence can still turn a denial into a membership-bound grant.
 fn require(allowed: bool, member: bool) -> Admission {
     match (allowed, member) {
         (false, _) => Admission::Denied,
@@ -312,8 +308,8 @@ pub(crate) async fn authorize_upload(
     .await
 }
 
-/// Reconcile before trusting a member's entry, or denying one while rollout evidence is
-/// pending. Cached checks cannot distinguish a re-invitation of the same account.
+/// Reconcile before trusting a member's entry. Cached checks cannot distinguish
+/// a re-invitation of the same account.
 async fn authorize<F>(s: &Service, identity: InstallationIdentity, check: F) -> Result<()>
 where
     F: Fn(&Db<'_>, &InstallationIdentity) -> Result<Admission> + Send + Sync + 'static,
@@ -325,16 +321,12 @@ where
     let check = Arc::new(check);
     let run = || {
         let (identity, check) = (identity.clone(), check.clone());
-        s.store.read(move |db| {
-            let admission = check(db, &identity)?;
-            let pending_rollout = admission == Admission::Denied && db.kv(ROLLOUT)?.is_some();
-            Ok((admission, pending_rollout))
-        })
+        s.store.read(move |db| check(db, &identity))
     };
     match run().await? {
-        (Admission::Unrestricted, _) => return Ok(()),
-        (Admission::Denied, false) => return Err(Error::forbidden(DENIED)),
-        (Admission::Granted, _) | (Admission::Denied, true) => {}
+        Admission::Unrestricted => return Ok(()),
+        Admission::Denied => return Err(Error::forbidden(DENIED)),
+        Admission::Granted => {}
     }
 
     // A failed check fails closed: these requests direct an agent.
@@ -344,7 +336,7 @@ where
             "Your access to this agent could not be confirmed right now. Try again in a moment.",
         ));
     }
-    match run().await?.0 {
+    match run().await? {
         Admission::Denied => Err(Error::forbidden(DENIED)),
         Admission::Unrestricted | Admission::Granted => Ok(()),
     }
@@ -428,13 +420,9 @@ fn gate(
 }
 
 /// Called with every membership observation: drops entries of memberships that ended
-/// (including a removal followed by a new invitation), then completes the rollout.
+/// (including a removal followed by a new invitation).
 pub(crate) fn reconcile(db: &Db<'_>, policy: Option<&TaskAuthorPolicy>) -> Result<()> {
     let Some(policy) = policy else {
-        // Only an installation without a relay identity observes no policy. The rollout
-        // waits for a real observation: right after a claim it has no member yet and is
-        // consumed harmlessly, while a claimed installation never loses it. Unreadable
-        // identities fail instead.
         return Ok(());
     };
     let entries =
@@ -464,40 +452,6 @@ pub(crate) fn reconcile(db: &Db<'_>, policy: Option<&TaskAuthorPolicy>) -> Resul
         }
     }
 
-    if let Some(rollout) = db.kv(ROLLOUT)? {
-        for agent in rollout["agentIds"].as_array().into_iter().flatten() {
-            let Some(agent) = agent.as_str() else {
-                continue;
-            };
-            if db.agent(agent)?.is_none() {
-                continue;
-            }
-            for member in &policy.members {
-                let excluded = rollout["excluded"].as_array().is_some_and(|entries| {
-                    entries.iter().any(|entry| {
-                        entry["agentId"] == agent && entry["accountId"] == member.account_id
-                    })
-                });
-                if excluded {
-                    continue;
-                }
-                db.0.execute(
-                    "INSERT OR IGNORE INTO agent_account_access VALUES(?1,?2,?3,?4)",
-                    params![
-                        agent,
-                        member.account_id,
-                        member.access_id,
-                        crate::config::now()
-                    ],
-                )?;
-            }
-        }
-        // The first successful authoritative snapshot defines the one-time rollout.
-        // Members who joined or were re-invited during an offline upgrade gap are
-        // included if present in this snapshot; later memberships receive no access.
-        db.delete(ROLLOUT)?;
-        db.audit("agent.account_access_rollout", &json!({}))?;
-    }
     Ok(())
 }
 
@@ -614,17 +568,6 @@ impl Service {
             .transaction(move |db| {
                 let id = agent.to_string();
                 required(db.agent(&id)?, "Agent not found")?;
-                if let Some(mut rollout) = db.kv(ROLLOUT)? {
-                    // An explicit owner decision wins over automatic access, even before
-                    // the first authoritative membership snapshot.
-                    let mut excluded = rollout["excluded"].as_array().cloned().unwrap_or_default();
-                    let entry = json!({ "agentId": id, "accountId": account });
-                    if !excluded.contains(&entry) {
-                        excluded.push(entry);
-                        rollout["excluded"] = json!(excluded);
-                        db.set(ROLLOUT, &rollout, None)?;
-                    }
-                }
                 let removed = db.0.execute(
                     "DELETE FROM agent_account_access WHERE agent_id=?1 AND account_id=?2",
                     params![id, account],

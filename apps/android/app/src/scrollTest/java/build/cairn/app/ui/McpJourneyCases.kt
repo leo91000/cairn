@@ -79,6 +79,7 @@ abstract class McpJourneyCases {
         )
     private val docs =
         Mcp(
+            signedIn = false,
             id = "00000000-0000-4000-8000-00000000b002",
             name = "Docs internes",
             url = "https://docs.example.com/mcp",
@@ -93,6 +94,7 @@ abstract class McpJourneyCases {
         )
     private val notes =
         Mcp(
+            signedIn = false,
             id = "00000000-0000-4000-8000-00000000b003",
             name = "Notes",
             transport = "stdio",
@@ -106,6 +108,7 @@ abstract class McpJourneyCases {
         )
     private val files =
         Mcp(
+            signedIn = false,
             id = "00000000-0000-4000-8000-00000000b004",
             name = "Fichiers",
             url = "https://files.example.com/mcp",
@@ -126,6 +129,7 @@ abstract class McpJourneyCases {
         )
     private val archive =
         Mcp(
+            signedIn = false,
             id = "00000000-0000-4000-8000-00000000b005",
             name = "Archives",
             url = "https://archive.example.com/mcp",
@@ -200,9 +204,6 @@ abstract class McpJourneyCases {
         @Volatile var rejectPathOverride = false
         @Volatile var loseFirstRejectedCreate = false
         var holdTest: java.util.concurrent.CountDownLatch? = null
-        @Volatile var legacyCreate = false
-        var holdLegacyRejection: java.util.concurrent.CountDownLatch? = null
-        var missingRevisionTest = false
         var revisionTestConflict = false
         val createdByRequest = java.util.concurrent.ConcurrentHashMap<String, Mcp>()
         /** After a creation, listing connections fails until a test clears it. */
@@ -311,17 +312,6 @@ abstract class McpJourneyCases {
                                     .setResponseCode(400)
                                     .setBody("""{"error":"PATH ne peut pas être remplacé."}""")
                             }
-                            if (fixture.legacyCreate && input.creationId != null) {
-                                fixture.holdLegacyRejection?.await(
-                                    30,
-                                    java.util.concurrent.TimeUnit.SECONDS,
-                                )
-                                return MockResponse()
-                                    .setResponseCode(400)
-                                    .setBody(
-                                        """{"error":"unknown field `creationId`, expected `name`"}"""
-                                    )
-                            }
                             val previous = input.creationId?.let(fixture.createdByRequest::get)
                             if (previous != null)
                                 return MockResponse()
@@ -405,20 +395,14 @@ abstract class McpJourneyCases {
                                     return MockResponse()
                                         .setResponseCode(409)
                                         .setBody("""{"error":"Ce MCP a changé avant le test."}""")
-                                action == "test-at-revision" && fixture.missingRevisionTest ->
-                                    return MockResponse()
-                                        .setResponseCode(404)
-                                        .setBody("""{"error":"Not found"}""")
-                                action == "test" || action == "test-at-revision" -> {
-                                    if (action == "test-at-revision") {
-                                        val input =
-                                            wireJson.decodeFromString(
-                                                TestMcpAtRevisionInput.serializer(),
-                                                body,
-                                            )
-                                        if (input.revision != current.revision)
-                                            return MockResponse().setResponseCode(409)
-                                    }
+                                action == "test-at-revision" -> {
+                                    val input =
+                                        wireJson.decodeFromString(
+                                            TestMcpAtRevisionInput.serializer(),
+                                            body,
+                                        )
+                                    if (input.revision != current.revision)
+                                        return MockResponse().setResponseCode(409)
                                     fixture.holdTest?.await(
                                         30,
                                         java.util.concurrent.TimeUnit.SECONDS,
@@ -449,7 +433,7 @@ abstract class McpJourneyCases {
                                     fixture.mcps[index] =
                                         current.copy(
                                             state = "connected",
-                                            signedIn = current.signedIn?.let { true },
+                                            signedIn = true,
                                         )
                                     fixture.holdNextListAfterCallback()
                                     wireJson.encodeToString(McpConnectionStatus(false, "connected"))
@@ -461,7 +445,7 @@ abstract class McpJourneyCases {
                                             envKeys = emptyList(),
                                             hasToken = false,
                                             hasClientSecret = false,
-                                            signedIn = current.signedIn?.let { false },
+                                            signedIn = false,
                                             state = "untested",
                                             revision = current.revision + 1,
                                         )
@@ -524,8 +508,9 @@ abstract class McpJourneyCases {
                                 else -> "{}"
                             }
                         }
-                        path == "/api/installations/fixture/api/overview" ||
-                            path == "/api/installations/fixture/api/codex/models" -> "{}"
+                        path == "/api/installations/fixture/api/overview" -> "{}"
+                        path == "/api/installations/fixture/api/codex/models" ->
+                            """{"connected":true,"models":[]}"""
                         else -> {
                             val encoded = request.requestUrl?.encodedPath.orEmpty()
                             when {
@@ -778,7 +763,10 @@ abstract class McpJourneyCases {
                         hasAnyAncestor(hasTestTag("mcp-00000000-0000-4000-8000-00000000b003"))
                 )
                 .performClick()
-            waitForWrite(fixture, "POST /mcps/00000000-0000-4000-8000-00000000b003/test")
+            waitForWrite(
+                fixture,
+                "POST /mcps/00000000-0000-4000-8000-00000000b003/test-at-revision",
+            )
             // Tested, it joins the ready connections.
             compose.waitUntil(15000) {
                 compose
@@ -809,7 +797,7 @@ abstract class McpJourneyCases {
             val other = "00000000-0000-4000-8000-00000000b009"
             compose.runOnUiThread {
                 val browser = captureBrowser()
-                model.perform { beginSignIn(browser, other) }
+                model.perform { beginSignIn(browser, other, revision = 0) }
             }
             compose.waitUntil(15000) {
                 model.state.value.error == "Terminez la connexion OAuth en cours."
@@ -939,7 +927,7 @@ abstract class McpJourneyCases {
             try {
                 waitForTag("mcp-${notes.id}")
                 compose.onNodeWithText("Tester").performClick()
-                waitForWrite(fixture, "POST /mcps/${notes.id}/test")
+                waitForWrite(fixture, "POST /mcps/${notes.id}/test-at-revision")
                 fixture.frozenList = emptyList()
                 compose.runOnUiThread { model.viewModelScope.launch { model.refreshMcps() } }
                 waitForText("Connectez vos outils")
@@ -1054,7 +1042,7 @@ abstract class McpJourneyCases {
                 waitForText("Cette connexion n’est plus disponible.")
                 compose.onNodeWithTag("mcp-${linear.id}").assertDoesNotExist()
                 compose.onNodeWithText("Tester").performClick()
-                waitForWrite(fixture, "POST /mcps/${notes.id}/test")
+                waitForWrite(fixture, "POST /mcps/${notes.id}/test-at-revision")
             } finally {
                 held.release.countDown()
             }
@@ -1411,45 +1399,6 @@ abstract class McpJourneyCases {
     }
 
     @Test
-    fun upgradingAnInstallationDoesNotRepeatAnUncertainLegacyCreation() {
-        val rejection = java.util.concurrent.CountDownLatch(1)
-        journey(
-            "mcps",
-            mcps = listOf(files),
-            prepare = {
-                legacyCreate = true
-                failReplyAfterCreate = true
-                holdLegacyRejection = rejection
-            },
-        ) { fixture, _ ->
-            try {
-                waitForTag("mcp-${files.id}")
-                compose.onNodeWithText("Ajouter").performClick()
-                waitForTag("mcp-paste")
-                compose.onNodeWithTag("mcp-paste").performTextInput("printf legacy-fixture")
-                compose.onNodeWithText("Ajouter et tester").performClick()
-                waitForWrite(fixture, "POST /mcps")
-                rotate()
-                rejection.countDown()
-                waitForText("Réponse de création perdue.")
-                fixture.legacyCreate = false
-                compose.onNodeWithText("Ajouter et tester").performClick()
-                waitForText(
-                    "La demande précédente a peut-être enregistré ce MCP.",
-                    substring = true,
-                )
-                val attempts = fixture.bodies("POST /mcps")
-                assertEquals(2, attempts.size)
-                assertNotNull(attempts.first()["creationId"])
-                assertNull(attempts[1]["creationId"])
-                assertEquals(2, fixture.mcps.size)
-            } finally {
-                rejection.countDown()
-            }
-        }
-    }
-
-    @Test
     fun aLateProbeCanRequireCredentialsBeforeAddingAnUnsentImportRow() {
         val url = "https://late-token-import.example.test/mcp"
         val releaseProbe = java.util.concurrent.CountDownLatch(1)
@@ -1627,59 +1576,6 @@ abstract class McpJourneyCases {
             release.countDown()
         }
     }
-
-    @Test
-    fun anOlderInstallationAllowsExplicitRecoveryAfterCheckingTheList() =
-        journey(
-            "mcps",
-            mcps = listOf(files),
-            prepare = {
-                legacyCreate = true
-                failCreate += "Legacy recovery"
-            },
-        ) { fixture, _ ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
-            waitForTag("mcp-paste")
-            compose.onNodeWithTag("mcp-paste").performTextInput("printf legacy-recovery")
-            compose.onNodeWithText("Nom").performTextReplacement("Legacy recovery")
-            compose.onNodeWithText("Ajouter et tester").performClick()
-            waitForText("Le serveur ne répond pas.")
-            compose.onNodeWithText("Annuler").performClick()
-            compose.onNodeWithText("Ajouter").performClick()
-            compose.waitUntil(15000) {
-                compose
-                    .onAllNodes(hasText("Réessayer après vérification de la liste") and isEnabled())
-                    .fetchSemanticsNodes()
-                    .isNotEmpty()
-            }
-            compose.onNodeWithText("Réessayer après vérification de la liste").performClick()
-            waitForTag("mcp-page")
-            assertEquals(2, fixture.bodies("POST /mcps").count { it["creationId"] == null })
-            assertEquals(1, fixture.mcps.count { it.name == "Legacy recovery" })
-        }
-
-    @Test
-    fun aBatchMissingTheGuardedTestOffersManualTesting() =
-        journey("mcps", mcps = listOf(files), prepare = { missingRevisionTest = true }) { fixture, _
-            ->
-            waitForTag("mcp-${files.id}")
-            compose.onNodeWithText("Ajouter").performClick()
-            waitForTag("mcp-paste")
-            compose
-                .onNodeWithTag("mcp-paste")
-                .performTextInput(
-                    """{"mcpServers":{"manual":{"command":"printf","args":["manual-fixture"]}}}"""
-                )
-            compose.onNodeWithText("Ajouter le MCP").performClick()
-            waitForModel {
-                model.state.value.notice?.contains(
-                    "Utilisez Tester pour vérifier leur connexion."
-                ) == true
-            }
-            assertEquals(1, fixture.writes.count { it.first.endsWith("/test-at-revision") })
-            assertFalse(fixture.writes.any { it.first.endsWith("/test") })
-        }
 
     @Test
     fun refusedOAuthClientOpensTheRegisteredClientSettings() =
@@ -2151,7 +2047,9 @@ abstract class McpJourneyCases {
             assertFalse(created.containsKey("token"))
             assertFalse(
                 fixture.writes.any {
-                    it.first.startsWith("POST /mcps/00000000-0000-4000-8000-0000000c0001/test")
+                    it.first.startsWith(
+                        "POST /mcps/00000000-0000-4000-8000-0000000c0001/test-at-revision"
+                    )
                 }
             )
             waitForTag("mcp-page")
@@ -2671,6 +2569,7 @@ abstract class McpJourneyCases {
     fun removingCredentialsWhileEditingKeepsTheEditsSavable() {
         val tool =
             Mcp(
+                signedIn = false,
                 id = "00000000-0000-4000-8000-00000000b006",
                 checkedAt = null,
                 name = "Mon outil",
@@ -3659,6 +3558,7 @@ abstract class McpJourneyCases {
     fun typedSecretsSurviveARotationButNotTheProcess() {
         val tool =
             Mcp(
+                signedIn = false,
                 id = "00000000-0000-4000-8000-00000000b006",
                 checkedAt = null,
                 name = "Mon outil",
@@ -4073,6 +3973,7 @@ abstract class McpJourneyCases {
     fun editingACommandPreservesMultilineAndBlankArgumentsAndSecrets() {
         val tool =
             Mcp(
+                signedIn = false,
                 id = "00000000-0000-4000-8000-00000000b006",
                 checkedAt = null,
                 name = "Mon outil",
@@ -4108,7 +4009,9 @@ abstract class McpJourneyCases {
                 !model.state.value.busy &&
                     compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
             }
-            assertFalse(fixture.writes.any { it.first.startsWith("POST /mcps/${tool.id}/test") })
+            assertFalse(
+                fixture.writes.any { it.first.startsWith("POST /mcps/${tool.id}/test-at-revision") }
+            )
 
             // Switching it to a URL says the saved variables go.
             compose.onNodeWithText("URL distante").performScrollTo().performClick()
@@ -4225,7 +4128,9 @@ abstract class McpJourneyCases {
                     compose.onAllNodesWithTag("mcp-save-bar").fetchSemanticsNodes().isEmpty()
             }
             assertFalse(
-                fixture.writes.any { it.first.startsWith("POST /mcps/${oauthConnected.id}/test") }
+                fixture.writes.any {
+                    it.first.startsWith("POST /mcps/${oauthConnected.id}/test-at-revision")
+                }
             )
         }
     }

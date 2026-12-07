@@ -127,7 +127,6 @@ export async function storageSmoke({
   await status()
   docker('exec', name, 'test', '-f', `/runner-state/disks/${runId}/data.ext4`)
   docker('exec', name, 'test', '!', '-e', `/runner-state/disks/${runId}/lazy`)
-  docker('exec', name, 'test', '!', '-e', '/dev/ublk-control')
   await finish(first)
 
   const exhausted = await start(false)

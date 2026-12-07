@@ -339,12 +339,10 @@ receives the beacon account and role through its existing trusted identity.
 Members can read agents, projects and skills, and create conversations and work
 with the agents the owner lets them use: each agent page has an owner-only **Who can
 use it** section on web and Android ([ADR-0075](adr/0075-plugin-hooks-rules-and-scoped-grants.md)).
-A new agent is the owner's alone. At rollout, the first successful authoritative
-membership snapshot determines which members retain access to existing agents. If a
-Beacon outage delays that snapshot, members present when it succeeds are included,
-even if they joined or were re-invited during the gap. Memberships added after the
-snapshot and all later re-invitations receive no automatic access. An unavailable or
-missing policy leaves rollout pending; see [migration 0030](migrations/0030-agent-account-access.md).
+A new agent is the owner's alone, and new memberships and re-invitations receive no
+automatic access. Each access entry belongs to one membership: when an authoritative
+membership snapshot no longer lists that membership, the entry ends. An unavailable
+or missing policy leaves existing entries unchanged.
 
 Starting,
 continuing (sending or editing a queued message, attaching files, resuming a paused

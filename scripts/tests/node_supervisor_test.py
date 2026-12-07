@@ -7,12 +7,10 @@ from pathlib import Path
 import queue
 import signal
 import shlex
-import stat
 import subprocess
 import sys
 import tempfile
 import threading
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -58,7 +56,7 @@ class Supervisor(unittest.TestCase):
             (root / 'data/node').mkdir(parents=True)
             (root / 'data/node/identity.json').write_text(json.dumps({'nodeId': 'fixture-node'}))
             (root / 'config.json').write_text(json.dumps(config))
-            with patch.object(host, 'ROOT', root), patch.object(host, 'remove'), patch.object(host, 'block_device_arguments', return_value=[]), patch.object(host, 'command') as command:
+            with patch.object(host, 'ROOT', root), patch.object(host, 'remove'), patch.object(host, 'require_vm_io'), patch.object(host, 'command') as command:
                 host.launch(NEW)
             launch = command.call_args_list[0].args[0]
             self.assertIn('CAIRN_READY_VM_POOL_SIZE=4', launch)
@@ -81,65 +79,26 @@ class Supervisor(unittest.TestCase):
                         host.launch(NEW)
                 remove.assert_not_called()
 
-    def test_fresh_direct_image_node_does_not_probe_or_require_ublk(self):
+    def test_vm_io_preflight_requires_io_uring(self):
         spec = importlib.util.spec_from_file_location('node_supervisor', SOURCE)
         host = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(host)
-        with tempfile.TemporaryDirectory() as temporary, patch.object(host, 'command') as command, patch.object(Path, 'read_text', return_value='0'):
-            self.assertEqual(host.block_device_arguments(Path(temporary)), [])
-            command.assert_not_called()
-
-    def test_ublk_permissions_use_detected_majors_without_privileged_mode(self):
-        spec = importlib.util.spec_from_file_location('node_supervisor', SOURCE)
-        host = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(host)
-        devices = 'Character devices:\n 507 ublk-char\n\nBlock devices:\n 260 blkext\n'
-        control = SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(10, 261))
-
-        def read(path):
-            return '0' if path.name == 'io_uring_disabled' else devices
-
-        with patch.object(host, 'command') as command, patch.object(Path, 'is_dir', return_value=False), patch.object(Path, 'stat', return_value=control), patch.object(Path, 'read_text', read):
-            arguments = host.block_device_arguments()
-        self.assertEqual(command.call_args.args[0], ['modprobe', 'ublk_drv'])
-        self.assertEqual(arguments, ['--cap-add=SYS_RESOURCE', '--device=/dev/ublk-control', '--device-cgroup-rule=c 507:* rwm', '--device-cgroup-rule=b 260:* rwm'])
-        with patch.object(host, 'command'), patch.object(Path, 'stat', return_value=control), patch.object(Path, 'read_text', lambda path: '0' if path.name == 'io_uring_disabled' else devices):
-            self.assertEqual(host.block_device_arguments(), arguments)
-
-        with patch.object(host, 'command'), patch.object(Path, 'stat', return_value=control), patch.object(Path, 'read_text', lambda path: '2' if path.name == 'io_uring_disabled' else devices):
-            with self.assertRaisesRegex(RuntimeError, 'requires io_uring'):
-                host.block_device_arguments()
-        with patch.object(host, 'command'), patch.object(Path, 'stat', return_value=control), patch.object(Path, 'read_text', return_value=''):
-            with self.assertRaisesRegex(RuntimeError, 'Missing ublk device classes'):
-                host.block_device_arguments()
-
-    def test_loaded_ublk_does_not_require_the_running_kernels_module_files(self):
-        spec = importlib.util.spec_from_file_location('node_supervisor', SOURCE)
-        host = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(host)
-        control = SimpleNamespace(st_mode=stat.S_IFCHR, st_rdev=os.makedev(10, 261))
-        devices = 'Character devices:\n 507 ublk-char\n\nBlock devices:\n 260 blkext\n'
-
-        def read(path):
-            return '0' if path.name == 'io_uring_disabled' else devices
-
-        with patch.object(host, 'command', side_effect=RuntimeError('Running kernel modules were upgraded')) as command, patch.object(Path, 'is_dir', return_value=True), patch.object(Path, 'stat', return_value=control), patch.object(Path, 'read_text', read):
-            arguments = host.block_device_arguments()
-
+        with patch.object(host, 'command') as command, patch.object(Path, 'read_text', return_value='0'):
+            host.require_vm_io()
         command.assert_not_called()
-        self.assertIn('--device=/dev/ublk-control', arguments)
-        self.assertIn('--device-cgroup-rule=c 507:* rwm', arguments)
-        self.assertIn('--device-cgroup-rule=b 260:* rwm', arguments)
+        with patch.object(Path, 'read_text', return_value='2'):
+            with self.assertRaisesRegex(RuntimeError, 'requires io_uring'):
+                host.require_vm_io()
 
-    def test_ublk_preflight_does_not_remove_a_running_node(self):
+    def test_vm_io_preflight_does_not_remove_a_running_node(self):
         spec = importlib.util.spec_from_file_location('node_supervisor', SOURCE)
         host = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(host)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / 'config.json').write_text(json.dumps({'blockTransport': 'ublk'}))
-            with patch.object(host, 'ROOT', root), patch.object(host, 'remove') as remove, patch.object(host, 'block_device_arguments', side_effect=RuntimeError('Kernel lacks ublk')):
-                with self.assertRaisesRegex(RuntimeError, 'Kernel lacks ublk'):
+            (root / 'config.json').write_text(json.dumps({}))
+            with patch.object(host, 'ROOT', root), patch.object(host, 'remove') as remove, patch.object(host, 'require_vm_io', side_effect=RuntimeError('Kernel disables io_uring')):
+                with self.assertRaisesRegex(RuntimeError, 'Kernel disables io_uring'):
                     host.launch(NEW)
             remove.assert_not_called()
 

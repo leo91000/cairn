@@ -3,11 +3,10 @@ pub(crate) mod bases;
 #[cfg(test)]
 mod bases_tests;
 mod bases_warmer;
-pub(crate) mod block;
 mod bootstrap;
 mod capacity;
 mod cleanup;
-mod directory;
+pub(crate) mod directory;
 pub(crate) mod disk;
 pub(crate) mod disk_recovery;
 pub mod docker;
@@ -40,7 +39,7 @@ pub(crate) use service::tests::{
 };
 pub use watchdog::serve as watchdog;
 
-pub(crate) const MISSING_NATIVE_JOURNAL_CODE: &str = "missing_native_journal";
+pub(crate) const MISSING_NATIVE_DIRECTORY_CODE: &str = "missing_native_directory";
 
 pub fn enabled() -> bool {
     std::env::var("CAIRN_NODE_BACKEND").is_ok_and(|value| value == "native")
@@ -127,61 +126,6 @@ pub(crate) fn controller_client(path: &std::path::Path) -> crate::error::Result<
         .unix_socket(path.to_owned())
         .build()
         .map_err(crate::error::Error::internal)
-}
-
-/// Run before runtime threads start. systemd must resolve stable host paths;
-/// only the ublk backend gets a private mount namespace before its device exists.
-/// Every journal/control worker must inherit writeback progress.
-pub fn prepare_storage_process() -> std::io::Result<()> {
-    {
-        use std::os::unix::fs::MetadataExt;
-
-        if std::fs::metadata("/proc/self/ns/mnt")?.ino()
-            != std::fs::metadata("/proc/1/ns/mnt")?.ino()
-        {
-            return Err(std::io::Error::other(
-                "Native controller must share the system manager's mount namespace.",
-            ));
-        }
-        let state = state_dir();
-        let legacy = legacy_storage_present(&state)?;
-        if legacy {
-            crate::storage::ublk::prepare_io_threads()
-        } else {
-            Ok(())
-        }
-    }
-}
-
-fn legacy_storage_present(state: &std::path::Path) -> std::io::Result<bool> {
-    for root in ["disks", "environments", "ublk-devices"] {
-        let entries = match std::fs::read_dir(state.join(root)) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = entry?;
-            if root == "ublk-devices"
-                && entry
-                    .path()
-                    .extension()
-                    .is_some_and(|extension| extension == "json")
-            {
-                return Ok(true);
-            }
-            if entry.file_type()?.is_dir() {
-                for journal in ["lazy/journal-v2.sqlite", "resize-source/journal-v2.sqlite"] {
-                    match std::fs::symlink_metadata(entry.path().join(journal)) {
-                        Ok(_) => return Ok(true),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
-        }
-    }
-    Ok(false)
 }
 
 pub(crate) fn data_path(state: &std::path::Path) -> std::path::PathBuf {

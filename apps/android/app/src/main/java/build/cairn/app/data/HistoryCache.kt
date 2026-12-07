@@ -262,7 +262,6 @@ class HistoryCache(
         withContext(Dispatchers.IO) {
             val prefix = runLogPrefix(origin, session)
             lock.withLock {
-                dropUnnamedRunLogs()
                 val keys =
                     memory.keys.filter { it.startsWith(prefix) } +
                         synchronized(pendingLock) {
@@ -275,35 +274,6 @@ class HistoryCache(
                 }
             }
         }
-
-    /**
-     * Run logs saved before they were named apart can only be told by reading them: this happens
-     * once, at the first removal, and a marker records it.
-     */
-    private fun dropUnnamedRunLogs() {
-        val marker = File(root, RUN_LOGS_NAMED)
-        if (marker.exists()) return
-        root
-            .listFiles()
-            .orEmpty()
-            .filter { it.isFile && !it.name.startsWith("run-") && !it.name.startsWith(".") }
-            .filter { file ->
-                runCatching {
-                        val value =
-                            memory[file.name]?.value
-                                ?: wireJson.decodeFromString<CachedHistory>(
-                                    String(unseal(file.name, file.readBytes()), Charsets.UTF_8)
-                                )
-                        value.state.chat == null && value.state.run != null
-                    }
-                    .getOrDefault(false)
-            }
-            .forEach { removeLocked(it.name) }
-        runCatching {
-            root.mkdirs()
-            marker.createNewFile()
-        }
-    }
 
     suspend fun clear() =
         withContext(Dispatchers.IO) {
@@ -319,11 +289,6 @@ class HistoryCache(
                 diskWriteOrder.clear()
                 dirty.clear()
                 root.listFiles()?.forEach { it.delete() }
-                // Nothing saved before run logs were named apart remains.
-                runCatching {
-                    root.mkdirs()
-                    File(root, RUN_LOGS_NAMED).createNewFile()
-                }
             }
         }
 
@@ -423,8 +388,6 @@ class HistoryCache(
         private const val MAX_COUNT = 60
 
         /** Marks a cache whose run logs are all named apart. */
-        private const val RUN_LOGS_NAMED = ".run-logs-named"
-
         fun encrypted(context: Context): HistoryCache {
             fun key(): SecretKey {
                 val alias = "cairn.history.v1"

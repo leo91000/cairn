@@ -346,7 +346,7 @@ it('executes the actual reference verification after the pair builder created it
     headSha: '06829d1b5f3d7accb9791c09d49522e7e2d2ab25',
     image: 'fixture-image',
     rust: '1.97.1',
-    features: 'default (ublk required)',
+    features: 'default',
     profile: 'development, debug=0, incremental=0',
     sha256: checksums,
   }
@@ -371,7 +371,7 @@ it('keeps actual archive argv at HEAD normally and uses the exact candidate only
   writeFileSync(path.join(bin, 'git'), '#!/usr/bin/env node\nrequire(\'node:fs\').writeFileSync(process.env.CI_TEST_GIT_ARGS,JSON.stringify(process.argv.slice(2)))\n', { mode: 0o755 })
   writeFileSync(path.join(bin, 'tar'), '#!/bin/sh\ncat >/dev/null\n', { mode: 0o755 })
   const workflow = parse(readFileSync(new URL('../../.github/workflows/ci.yaml', import.meta.url), 'utf8'))
-  const step = workflow.jobs['native-runtime'].steps.find(value => value.name === 'Qualify local disks, ublk, systemd ownership and crash recovery')
+  const step = workflow.jobs['native-runtime'].steps.find(value => value.name === 'Qualify local disks, systemd ownership and crash recovery')
   const code = step.run.split('\n').find(line => line.startsWith('git archive '))
   for (const selected of ['', '358461be03f947ff168950d0a85999e5ad5f9274']) {
     const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', code], {
@@ -410,7 +410,7 @@ it('verifies the pinned candidate qualifier before local preparation tests', (t)
       headSha: revisions[role],
       image: 'fixture-image',
       rust: '1.97.1',
-      features: 'default (ublk required)',
+      features: 'default',
       profile: 'development, debug=0, incremental=0',
       sha256: checksums,
     }))

@@ -379,7 +379,7 @@ internal fun waitStatus(wakeup: ChatWakeup, now: Long = System.currentTimeMillis
         else -> "Reprise dans ${timeLeft(wakeup.wakeAt - now)}"
     }
 
-/** Historical marker for events that predate the explicit immediate boolean. */
+/** Marker for an immediate wake-up. */
 
 /** A plugin's words for a result, when it gave a title. */
 private fun resultDisplay(observation: JsonObject): WaitOutcome? {

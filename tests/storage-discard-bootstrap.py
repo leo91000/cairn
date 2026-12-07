@@ -173,7 +173,7 @@ def main():
             "controlBytes": (root / "control.squashfs").stat().st_size,
             "retainedImageUnchanged": True,
             "trials": results,
-            "limits": "Disposable file-backed Async disks; no ublk/LazyDisk/S3. Boot timings are single local observations, not a production latency forecast.",
+            "limits": "Disposable file-backed Async disks on a local host. Boot timings are single local observations, not a production latency forecast.",
             "seccompEnabled": not args.no_seccomp,
         }
         args.output.write_text(json.dumps(report, indent=2) + "\n")

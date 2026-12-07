@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn native_mode_confirmation_covers_incoming_moves_and_reservations() {
+async fn native_mode_confirmation_covers_targets_and_reservations() {
     let f = Fixture::new().await;
     let node_id = text(&f.node, "id");
     let mut node = f.node.clone();
@@ -9,11 +9,11 @@ async fn native_mode_confirmation_covers_incoming_moves_and_reservations() {
     f.service.store.put_node_fixture(node).await.unwrap();
     let source = id();
     let mut incoming = Vec::new();
-    for selection in ["move", "reservation", "later"] {
+    for selection in ["target", "reservation", "later"] {
         let mut run = f.run();
         run["nodeId"] = source.clone().into();
-        if selection == "move" {
-            run["moveRequest"] = json!({ "nodeId": node_id, "reservation": id() });
+        if selection == "target" {
+            run["targetNodeId"] = node_id.into();
         }
         common::add_run(&f.service.store, &run).await;
         if selection == "reservation" {
@@ -42,7 +42,7 @@ async fn native_mode_confirmation_covers_incoming_moves_and_reservations() {
         .update_run_boundary_fixture(
             text(&incoming[2], "id"),
             json!({
-                "moveRequest": { "nodeId": node_id, "reservation": id() },
+                "targetNodeId": node_id,
             }),
         )
         .await
@@ -141,7 +141,6 @@ async fn native_mode_transition_and_unavailability_keep_the_environment_on_its_s
             .await
             .unwrap();
         assert!(!moves::node_ready(&f.service, &run).await.unwrap());
-        assert!(f.service.store.run(&run_id).await.unwrap()["moveRequest"].is_null());
         assert!(f.service.store.attempts_fixture().await.unwrap().is_empty());
         assert_eq!(
             f.service
@@ -168,7 +167,6 @@ async fn native_mode_transition_and_unavailability_keep_the_environment_on_its_s
     f.service.store.put_node_fixture(node).await.unwrap();
     assert!(!moves::node_ready(&f.service, &run).await.unwrap());
     let waiting = f.service.store.run(&run_id).await.unwrap();
-    assert!(waiting["moveRequest"].is_null());
     assert_eq!(waiting["nodeState"], "waiting-for-node");
     assert!(f.service.store.attempts_fixture().await.unwrap().is_empty());
     assert_eq!(
@@ -671,7 +669,6 @@ async fn installation_can_direct_its_own_native_run_without_widening_authority_o
         cairn_contracts::NodeMoveOperationState::Failed
     );
     assert_eq!(denied.error_status, Some(403), "{denied:?}");
-    assert!(f.service.store.run(text(&run, "id")).await.unwrap()["moveRequest"].is_null());
     let moved = delegated_call(
         &f,
         &configuration,
@@ -698,7 +695,6 @@ async fn installation_can_direct_its_own_native_run_without_widening_authority_o
     let current = f.service.store.run(text(&run, "id")).await.unwrap();
     assert!(current["nativeParentRunId"].is_null());
     assert_eq!(current["nativeAuthorityNodes"], json!([f.node["id"]]));
-    assert!(current["moveRequest"].is_null());
     assert_eq!(current["targetNodeId"], f.node["id"]);
     assert_eq!(current["status"], "queued");
     let node = f.node.clone();
@@ -798,7 +794,6 @@ async fn both_backend_change_routes_require_file_loss_confirmation_and_expire_wi
             assert_eq!(expired["targetNodeId"], destination["id"]);
             assert_eq!(expired["executionBackend"], destination_backend);
             assert!(expired["sessionId"].is_null());
-            assert!(expired["backendMigration"].is_null());
             let checkpoint = f
                 .service
                 .store

@@ -30,9 +30,6 @@ CREATE TABLE IF NOT EXISTS hook_rule_conversations(
  UNIQUE(creator_account_id,key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS hook_rule_conversations_rule ON hook_rule_conversations(rule_id);
-CREATE INDEX IF NOT EXISTS hook_rule_migrated_history
- ON hook_rule_conversations(rule_id,created_at DESC,chat_id DESC)
- WHERE json_type(origin,'$.legacyRun')='object';
 CREATE TABLE IF NOT EXISTS hook_rule_conversation_values(
  chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
  name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 40),
@@ -367,8 +364,7 @@ pub(crate) fn origin_rule_for_chat(
 }
 
 /// Every chat turn in a chain freezes its active cause at launch, independently
-/// of queued input and asynchronous hook observation. This also replaces a
-/// converted mission's cause, without changing independent mission runs.
+/// of queued input and asynchronous hook observation.
 pub(crate) fn begin_chat_turn(
     db: &Db<'_>,
     chat: &str,
@@ -1025,7 +1021,7 @@ fn cancel(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
         if let Some(run) = chat.run_id.as_deref() {
             crate::chats::coding_agent::cancel_in(db, run)?;
             crate::environment_expiration::cancel_continuation_in(db, run)?;
-            crate::chats::continuation::stop_for_run(db, run)?;
+            crate::chats::continuation::cancel_for_run(db, run)?;
         }
         return Ok(json!({ "conversationId": chat.id, "cancelled": false }));
     };

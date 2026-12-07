@@ -202,22 +202,12 @@ class NodesTest {
                 capabilities =
                     ready.capabilities.copy(
                         backend = NATIVE_BACKEND,
-                        ublk = true,
                         nativeModeProtocol = 1,
                     )
             )
         assertEquals(NodeHealthState.SETUP, nodeHealth(native).state)
         val enabled = native.copy(nativeEnabled = true, nativeAccounts = listOf("person"))
-        assertEquals(
-            "Mettez à jour le superviseur pour confirmer les privilèges",
-            nodeHealth(
-                    enabled.copy(
-                        capabilities = enabled.capabilities.copy(nativeModeProtocol = 0),
-                        nativeModeStatus = "pending",
-                    )
-                )
-                .detail,
-        )
+
         assertEquals(
             "Un agent demande Natif administrateur",
             nodeHealth(
@@ -306,7 +296,6 @@ class NodesTest {
                 capabilities =
                     waiting.capabilities.copy(
                         backend = NATIVE_BACKEND,
-                        ublk = true,
                         nativeModeProtocol = 1,
                     ),
                 nativeEnabled = true,
@@ -382,10 +371,10 @@ class NodesTest {
         val decoded =
             wireJson.decodeFromString<ExecutionNode>(
                 nodeWireFixture(
-                    """{"id":"67096815-500d-5d8e-94fc-396f75f5aedf","name":"Desktop","status":"online","diskAccounting":{"capturedAt":10,"localBytes":4096,"unusedGrantedBytes":8192,"hostFreeBytes":16384,"hostReserveBytes":1024,"poolReserveBytes":512,"unconsolidatedBytes":1024}}"""
+                    """{"id":"67096815-500d-5d8e-94fc-396f75f5aedf","name":"Desktop","status":"online","diskAccounting":{"capturedAt":10,"localBytes":4096,"unusedGrantedBytes":8192,"hostFreeBytes":16384}}"""
                 )
             )
-        assertEquals(1024L, decoded.diskAccounting?.unconsolidatedBytes)
+        assertEquals(16384L, decoded.diskAccounting?.hostFreeBytes)
         assertNull(node.diskAccounting)
     }
 
@@ -407,21 +396,14 @@ class NodesTest {
                 .startsWith("Aucun contact depuis 10 min")
         )
 
-        // Native nodes need ublk rather than KVM, and run under their own service.
+        // Native nodes use their own service.
         val native =
             node.copy(
                 nativeEnabled = true,
                 nativeAccounts = listOf("p"),
-                capabilities =
-                    node.capabilities.copy(backend = NATIVE_BACKEND, kvm = false, ublk = true),
+                capabilities = node.capabilities.copy(backend = NATIVE_BACKEND, kvm = false),
             )
         assertEquals(emptyList<String>(), nodeDiagnostics(native))
-        assertEquals(
-            listOf(
-                "ublk indisponible : cette node a besoin d’un runtime natif à jour et du module noyau ublk_drv (/dev/ublk-control) pour monter les disques de conversation locaux."
-            ),
-            nodeDiagnostics(native.copy(capabilities = native.capabilities.copy(ublk = false))),
-        )
         assertTrue(
             nodeDiagnostics(native.copy(status = "offline"), 600_000)
                 .first()

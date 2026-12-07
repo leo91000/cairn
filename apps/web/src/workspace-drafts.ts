@@ -186,9 +186,13 @@ function readSessionDraft(key: string): WorkspaceDraft {
         }
     const inherited = parseInheritedWorkingDrafts(parsed.inherited)
     const rev = validDraftRev(parsed.rev) ? parsed.rev : undefined
+    const text = sessionStorage.getItem(key)
+    const plan = sessionStorage.getItem(`${key}:plan`)
+    if (text !== null && plan === null)
+      return { text: null, plan: null }
     return {
-      text: sessionStorage.getItem(key),
-      plan: sessionStorage.getItem(`${key}:plan`),
+      text,
+      plan,
       updatedAt: parsed.updatedAt,
       sent: parsed.sent,
       snapshots: parsed.snapshots,

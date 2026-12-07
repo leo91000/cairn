@@ -1,5 +1,5 @@
 const workspaceTimeout = /workspace.*timed out/i
-const storageFailure = /space|disk|sqlite|I\/O|ublk/i
+const storageFailure = /space|disk|sqlite|I\/O/i
 const timeoutFailure = /timeout|timed out/i
 const authorizationFailure = /\b(?:unauthori[sz]ed|forbidden|authentication|401|403)\b/i
 const accountLimit = /\b(?:insufficient_quota|(?:quota|usage[ _-]limit|rate[ _-]limit)[ _-](?:exceeded|exhausted|reached)|(?:reached|exceeded|exhausted)(?: your| the)? (?:quota|usage limit|rate limit))\b/i

@@ -752,7 +752,7 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
     if (conversationText !== undefined || (saved.text === null && incomingText))
-      persistDraft(draftKey, draft.value, saved.plan)
+      persistDraft(draftKey, draft.value, String(planning.value))
   }
   finally {
     draftEdited = false
@@ -2131,7 +2131,7 @@ function key(event: KeyboardEvent) {
               title="Working environment expired"
             >
               <p>
-                {{ detail.environmentState === 'cleaning' ? 'Removing the previous working environment. Please wait before sending another message.' : 'The working environment expired. Your next message starts a fresh environment using the conversation history.' }}
+                The working environment expired. Your next message starts a fresh environment using the conversation history.
                 History, uploaded attachments, published files and shared links are retained. Unpushed changes and other working files are no longer available.
               </p>
               <p v-if="detail.environmentError">

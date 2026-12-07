@@ -110,6 +110,8 @@ abstract class UnifiedHeaderCases {
                             "/api/installations" -> installations
                             "/api/account/session" ->
                                 """{"authenticated":true,"csrf":"fixture","account":{"id":"fixture-account","email":"owner@example.test"},"installations":$installations}"""
+                            "/api/installations/shared/api/usable-agents" -> """{"agentIds":[]}"""
+                            "/api/installations/shared/api/agents",
                             "/api/installations/fixture/api/agents" ->
                                 wireJson.encodeToString(
                                     build.cairn.contracts.ListAgentsOutput(
@@ -135,6 +137,7 @@ abstract class UnifiedHeaderCases {
                                         )
                                     )
                                 )
+                            "/api/installations/shared/api/projects",
                             "/api/installations/fixture/api/projects" ->
                                 wireJson.encodeToString(
                                     build.cairn.contracts.ListProjectsOutput(
@@ -143,6 +146,7 @@ abstract class UnifiedHeaderCases {
                                         )
                                     )
                                 )
+                            "/api/installations/shared/api/skills",
                             "/api/installations/fixture/api/tasks/activity",
                             "/api/installations/fixture/api/skills" -> "[]"
                             "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""

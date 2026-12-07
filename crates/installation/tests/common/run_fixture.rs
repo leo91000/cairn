@@ -68,14 +68,6 @@ pub fn complete_placement_fixture(value: &mut Value) {
         merge(&mut defaults, resources);
         *resources = defaults;
     }
-    if let Some(request) = value
-        .get_mut("moveRequest")
-        .filter(|value| value.is_object())
-    {
-        let mut defaults = serde_json::json!({"reservation":cairn_installation::config::id(),"nodeId":cairn_installation::nodes::LOCAL_NODE_ID,"resources":{"cpu":2,"memoryMiB":4096,"diskMiB":32768}});
-        merge(&mut defaults, request);
-        *request = defaults;
-    }
 }
 
 /// Insert a controlled conversation run and its conversation together.

@@ -531,10 +531,6 @@
         },
         "os": {
           "type": "string"
-        },
-        "ublk": {
-          "default": false,
-          "type": "boolean"
         }
       },
       "required": [
@@ -559,22 +555,7 @@
           "minimum": 0,
           "type": "integer"
         },
-        "hostReserveBytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
         "localBytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "poolReserveBytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "unconsolidatedBytes": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -589,10 +570,7 @@
         "capturedAt",
         "localBytes",
         "unusedGrantedBytes",
-        "hostFreeBytes",
-        "hostReserveBytes",
-        "poolReserveBytes",
-        "unconsolidatedBytes"
+        "hostFreeBytes"
       ],
       "type": "object"
     },

@@ -330,15 +330,6 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             ("install_hook_rule_template", input.body.clone())
         }
         ("POST", ["hook-rules"]) => ("create_hook_rule", input.body.clone()),
-        ("GET", ["hook-rules", "migrated", mission]) => {
-            let identity = input
-                .identity
-                .as_ref()
-                .ok_or_else(|| Error::unauthorized("A verified identity is required."))?;
-            let actor = crate::rules::Actor::from_identity(identity);
-            let rule = crate::rules::get_migrated(s, mission, actor).await?;
-            return Ok(Some(serde_json::to_value(rule)?));
-        }
         ("GET", ["hook-rules", id]) => ("get_hook_rule", json!({ "ruleId": id })),
         ("GET", ["hook-rules", id, "versions"]) => {
             ("list_hook_rule_versions", json!({ "ruleId": id }))
@@ -360,15 +351,6 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         ("POST", ["hook-rules", id, "duplicate"]) => ("duplicate_hook_rule", same("ruleId", id)?),
         ("DELETE", ["hook-rules", id]) => ("delete_hook_rule", json!({ "ruleId": id })),
         _ => return Ok(None),
-    };
-    // Preserve the existing filter normalization for older rule routes.
-    // The Clock endpoints pass the supplied body through the same decoder as MCP.
-    let body = match body {
-        Value::Object(mut fields) if !matches!(name, "preview_schedule" | "run_hook_rule") => {
-            fields.retain(|_, value| !value.is_null());
-            Value::Object(fields)
-        }
-        body => body,
     };
     let identity = input
         .identity

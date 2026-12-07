@@ -35,9 +35,6 @@ struct Scope {
     /// A conversation's stream also carries the list, so a browser tab reading a
     /// conversation keeps a single stream within its account's stream capacity.
     with_list: bool,
-    /// The client applies list changes and reads the chat's run from `run` (`compact=1`):
-    /// the list is sent once per connection, then only the conversations that changed.
-    compact: bool,
 }
 
 impl Scope {
@@ -47,7 +44,6 @@ impl Scope {
             id: id.to_owned(),
             account: account.to_owned(),
             with_list: false,
-            compact: false,
         }
     }
 
@@ -216,10 +212,8 @@ struct State {
     run: Value,
     chat: Value,
     artifacts: Vec<Value>,
-    cache_revision: Value,
-    /// Compact streams only: the revision of saved history, which trashing leaves unchanged.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    history_revision: Option<Value>,
+    /// The revision of saved history, which trashing leaves unchanged.
+    history_revision: Value,
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_chats"
@@ -468,15 +462,7 @@ fn read_page(
     } else {
         Value::Null
     };
-    let mut run = scoped_run(db, scope, &chat)?;
-    // Older single-project runs store their worktree in the workspace field.
-    if !scope.chat
-        && run["snapshot"]["task"]["worktree"] == true
-        && !run["workspaces"].is_array()
-        && let Some(worktree) = crate::worker::control::legacy_worktree(&run)
-    {
-        run["workspaces"] = Value::Array(vec![worktree]);
-    }
+    let run = scoped_run(db, scope, &chat)?;
     let run_id = text(&run, "id");
     let (first, max) = event_bounds(db, run_id)?;
     // Events are append-only and IDs are AUTOINCREMENT. The retained first
@@ -541,11 +527,9 @@ fn read_page(
             && crate::validation::encoded_size(&entries)?
                 + crate::validation::encoded_size(&events)?
                 > PAGE_BYTES);
-    // A compact stream reads the chat's run from `run`, which is the same value.
+    // The stream carries the conversation's run in its own field.
     let mut chat = chat;
-    if scope.compact
-        && let Some(chat) = chat.as_object_mut()
-    {
+    if let Some(chat) = chat.as_object_mut() {
         chat.remove("run");
     }
     let pending_work =
@@ -565,17 +549,9 @@ fn read_page(
         artifacts: artifacts(db, run_id)?,
         run,
         chat,
-        cache_revision: db
-            .kv("conversation-cache-revision")?
+        history_revision: db
+            .kv("conversation-history-revision")?
             .unwrap_or_else(|| "initial".into()),
-        // Compact clients forget deleted conversations from list changes and follow this
-        // revision instead, in its own field: a client never mistakes one for the other. It
-        // stays "initial" until a change that invalidates saved history itself writes it.
-        history_revision: scope
-            .compact
-            .then(|| db.kv("conversation-history-revision"))
-            .transpose()?
-            .map(|revision| revision.unwrap_or_else(|| "initial".into())),
         chats,
     };
     Ok(Page {
@@ -651,7 +627,6 @@ pub async fn http(s: Arc<Service>, kind: &str, id: &str, input: Input) -> Result
     }
     let scope = Scope {
         with_list: input.query.get("list").is_some_and(|v| v == "1"),
-        compact: input.query.get("compact").is_some_and(|v| v == "1"),
         ..Scope::new(kind, id, account)
     };
     // Subscribe before reading: commits during replay remain observable.
@@ -773,9 +748,6 @@ impl Subscription {
     /// A compact stream compares its state without the list: the connection's first
     /// list is sent whole, later ones only as the conversations that changed.
     fn take_list(&mut self, state: &mut State) -> (Option<Arc<Vec<Value>>>, Option<ChatChanges>) {
-        if !self.scope.compact {
-            return (None, None);
-        }
         let Some(chats) = state.chats.take() else {
             return (None, None);
         };

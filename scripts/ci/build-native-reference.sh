@@ -17,7 +17,7 @@ checksums = {name: hashlib.sha256((Path('reference-native') / name).read_bytes()
 Path('reference-native/revision.json').write_text(json.dumps(dict(
     headSha=os.environ['REFERENCE_SHA'],
     profile='development, debug=0, incremental=0',
-    features='default (ublk required)',
+    features='default',
     rust='1.97.1',
     image=os.environ['ImageVersion'],
     buildRun=os.environ['GITHUB_RUN_ID'],

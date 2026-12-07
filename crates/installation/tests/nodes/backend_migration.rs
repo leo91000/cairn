@@ -782,7 +782,6 @@ async fn unavailable_or_unauthorized_nodes_keep_their_environment_waiting() {
     );
     let waiting = change.owner.run(&change.run).await;
     assert_eq!(waiting["nodeState"], "waiting-for-node");
-    assert!(waiting["moveRequest"].is_null());
 
     change
         .owner
@@ -811,7 +810,6 @@ async fn unavailable_or_unauthorized_nodes_keep_their_environment_waiting() {
         .unwrap_err();
     assert!(placement::is_no_capacity(&error), "{error:?}");
     let current = change.owner.run(&change.run).await;
-    assert!(current["moveRequest"].is_null());
     assert!(current["environmentState"].is_null());
     assert!(
         change
@@ -1368,7 +1366,6 @@ async fn stale_disk_cleanup_reuses_retirement_and_refuses_a_current_environment(
         &change.owner.service,
         &change.run,
         &change.source,
-        true,
     )
     .await
     .unwrap_err();
@@ -1386,7 +1383,6 @@ async fn stale_disk_cleanup_reuses_retirement_and_refuses_a_current_environment(
             &change.owner.service,
             &change.run,
             &change.source,
-            true,
         )
         .await
         .is_err()
@@ -1444,7 +1440,7 @@ async fn failed_manager_erasure_allows_destination_admission_and_preserves_its_n
         .owner
         .service
         .store
-        .update_run_boundary(&change.run, json!({ "storage":{ "dirtyBytes":4096 } }))
+        .update_run_boundary(&change.run, json!({ "storage":{ "localBytes":4096 } }))
         .await
         .unwrap();
     change.owner.service.retire_environments().await.unwrap();

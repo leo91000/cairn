@@ -55,7 +55,7 @@ jobs:
         env:
           CAIRN_NATIVE_DISPOSABLE_HOST: '1'
         run: node scripts/ci/qualify-native-quota.mjs
-      - name: Check direct image persistence, legacy refusal and capacity promises
+      - name: Check direct image persistence and capacity promises
         run: |
           pnpm test:backend --workspace --lib storage::image::
           pnpm test:backend --workspace --lib storage::reservation::

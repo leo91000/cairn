@@ -171,9 +171,7 @@ private fun CairnApi.frames(
                     "$path?after=$cursor" +
                         (history?.let { "&history=${segment(it)}" } ?: "") +
                         (if (windowed) "&window=1" else "") +
-                        (if (windowed && recent) "&recent=1" else "") +
-                        // The list once, then only the conversations that changed.
-                        "&compact=1"
+                        (if (windowed && recent) "&recent=1" else "")
                 )
                 .header("Accept", "text/event-stream")
                 .get()

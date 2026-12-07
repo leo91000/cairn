@@ -8,7 +8,6 @@ async fn card_question_counts_preserve_visibility_without_reading_definitions() 
         for chat in ["chat", "other", "empty"] {
             db.save_conversation_boundary(&json!({ "id": chat }))?;
         }
-        let time = crate::config::now();
         for (index, status) in ["pending", "pending", "pending", "pending", "answering", "answered", "cancelled", "pending"].into_iter().enumerate() {
             let question = serde_json::from_value(json!({
                 "id": format!("question-{index}"), "chatId": "chat", "runId": "run",
@@ -16,16 +15,6 @@ async fn card_question_counts_preserve_visibility_without_reading_definitions() 
                 "fields": [{ "id": "field", "title": "Retained definition", "mode": "single", "secret": false, "options": [] }],
             }))?;
             db.save_question(&question)?;
-            if index == 0 {
-                continue;
-            }
-            let expires = match index {
-                1 => Some(time - 1),
-                2 => Some(time + 86_400_000),
-                3 => Some(time),
-                _ => None,
-            };
-            db.0.execute("INSERT INTO question_import_metadata(question_id,expires,metadata) VALUES(?,?,'{}')", rusqlite::params![format!("question-{index}"), expires])?;
         }
         let other = serde_json::from_value(json!({
             "id": "other-question", "chatId": "other", "runId": "run",
@@ -46,7 +35,7 @@ async fn card_question_counts_preserve_visibility_without_reading_definitions() 
         .iter()
         .filter(|q| q.status == QuestionStatus::Pending)
         .count();
-    assert_eq!(reference, 3);
+    assert_eq!(reference, 5);
     assert_eq!(expected.pending_questions as usize, reference);
     assert_eq!(db.pending_question_summary("other").unwrap().0, 1);
     assert_eq!(db.pending_question_summary("empty").unwrap().0, 0);
@@ -343,7 +332,7 @@ CREATE VIEW chat_messages AS SELECT rowid AS rowid,id,chat_id,revision,
 }
 
 #[tokio::test]
-async fn answers_preserve_shapes_order_and_saved_privacy() {
+async fn answers_preserve_choice_order_and_saved_privacy() {
     use serde_json::json;
 
     const MESSAGE_IDS: [&str; 2] = [
@@ -355,16 +344,10 @@ async fn answers_preserve_shapes_order_and_saved_privacy() {
         let store = crate::store::Store::open(root.path()).unwrap();
         let chat = "00000000-0000-4000-8000-0000000000c1".to_owned();
         let run = "00000000-0000-4000-8000-0000000000r1".to_owned();
-        let field = "secret_field".to_owned();
-        let private_text = "Private historical free text. ".repeat(500);
-        let mut items = vec![private_text.clone(), "Second choice".into(), private_text];
-        items.extend((0..33).map(|index| format!("Historical item {index}")));
         let answers = json!({
-            (field): items,
-            "empty": [],
-            "current": {"selected": ["second", "first"], "comment": "Private current comment"},
+            "secret_field": { "selected": ["second", "first"], "comment": "Private current comment" },
         });
-        let delivery = "Private historical delivery text";
+        let delivery = "Private delivery text";
         let question: cairn_contracts::ChatQuestion = serde_json::from_value(json!({
             "id": "00000000-0000-4000-8000-0000000000q1",
             "chatId": chat,
@@ -461,7 +444,7 @@ async fn answers_preserve_shapes_order_and_saved_privacy() {
                             assert!(message.get("answers").is_none());
                         }
                         if private {
-                            assert!(!detail.to_string().contains("Private historical"));
+                            assert!(!detail.to_string().contains(delivery));
                             assert!(!detail.to_string().contains("Private current comment"));
                         }
                     };

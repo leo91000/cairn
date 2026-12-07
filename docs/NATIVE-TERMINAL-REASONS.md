@@ -44,7 +44,7 @@ exhausted journal, checks the exact guard error, follows the completion-error
 path, and carries the result through authenticated `/wait` parsing. Worker tests
 cover event/checkpoint persistence, same-run and same-attempt binding, duplicate
 observation, provider and earlier-error precedence, completion, cancellation,
-flush failure, legacy results, VM results and stale attempts. Metadata tests cover
+flush failure, VM results and stale attempts. Metadata tests cover
 the private directory/file modes, malformed and oversized records, symlinks,
 forged child output, metadata-write failure, and idempotent reading after opening
 another controller handle.

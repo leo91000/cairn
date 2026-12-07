@@ -99,20 +99,17 @@ const relevant = computed(() => (!!props.run.nodeId && props.run.nodeId !== LOCA
   || nodes.value.some(candidate => !candidate.local)
   || !!error.value
   || (props.run.status === 'running' && !!props.run.suspendedByExclusive)
-  || !!(props.run.nodeState || props.run.movementError || props.run.restoredAt || props.run.capacityWaitUntil))
+  || !!(props.run.nodeState || props.run.restoredAt || props.run.capacityWaitUntil))
 watch(relevant, value => emit('relevance', value), { immediate: true })
 const destinations = computed(() => nodes.value.filter(candidate => candidate.id !== props.run.nodeId))
 const destinationOptions = computed(() => destinations.value.map(node => ({ value: node.id, label: `${node.name} · ${node.capabilities.backend === 'native' ? 'Native' : 'Firecracker VM'}` })))
 const canMove = computed(() => !busy.value && !!destination.value && destination.value !== props.run.nodeId)
 const changed = computed(() => mode.value !== savedPlacement.value.mode || (mode.value !== 'automatic' && selection.value !== savedPlacement.value.selection))
-const dirtyBytes = computed(() => props.run.storage?.dirtyBytes || 0)
 const localBytes = computed(() => props.run.storage?.localBytes)
 // The chip carries one state: the most serious thing going on, so a failure never hides behind a routine save.
 const status = computed((): { tone: 'bad' | 'warn' | 'busy' | 'ok' | 'idle', label: string } => {
   const run = props.run
   const waiting = run.storage?.waitingFor
-  if (run.movementError)
-    return { tone: 'bad', label: 'Move failed' }
   if (waiting)
     return { tone: waiting === 'integrity' ? 'bad' : 'warn', label: storageShort[waiting] || waiting }
   // The attention chip names the node's own cause: the header already names a suspension.
@@ -122,15 +119,13 @@ const status = computed((): { tone: 'bad' | 'warn' | 'busy' | 'ok' | 'idle', lab
     return { tone: 'busy', label: labels[run.nodeState] || run.nodeState }
   if (run.capacityWaitUntil)
     return { tone: 'warn', label: 'Waiting for capacity' }
-  if (dirtyBytes.value)
-    return { tone: 'warn', label: `${formatBytes(dirtyBytes.value)} awaiting consolidation` }
   return { tone: 'idle', label: 'Local disk' }
 })
-// Failures, waits and moves interrupt the work; saving, unsaved bytes and sync age are routine.
+// Failures, waits and node changes interrupt the work; local disk usage is routine.
 // An exclusive suspension is the conversation's own status, which the header already names.
 const attention = computed(() => {
   const run = props.run
-  return relevant.value && !!(run.movementError || run.storage?.waitingFor || run.capacityWaitUntil || run.nodeState)
+  return relevant.value && !!(run.storage?.waitingFor || run.capacityWaitUntil || run.nodeState)
 })
 // A chip whose panel is open stays until it closes, so focus can return to it.
 // The first placement answered, or failed: either way the node's state is known for now.
@@ -432,18 +427,8 @@ onUnmounted(() => {
             </h3>
             <span v-if="status.label" :class="status.tone === 'bad' ? 'text-coral' : status.tone === 'warn' ? 'text-warning' : status.tone === 'busy' ? 'text-accent' : ''">{{ status.label }}</span>
           </div>
-          <template v-if="localBytes !== undefined">
-            <div class="mt-2 flex h-1.5 overflow-hidden rounded-full bg-inset" aria-hidden="true">
-              <span class="bg-accent" :style="{ width: `${localBytes ? 100 * Math.max(0, localBytes - dirtyBytes) / localBytes : 0}%` }" />
-              <span class="bg-warning" :style="{ width: `${localBytes ? 100 * Math.min(dirtyBytes, localBytes) / localBytes : 0}%` }" />
-            </div>
-            <p class="m-0! mt-1.5! flex flex-wrap gap-x-3">
-              <span>{{ formatBytes(localBytes) }} on this node</span>
-              <span v-if="dirtyBytes">{{ formatBytes(dirtyBytes) }} awaiting consolidation</span>
-            </p>
-          </template>
-          <p v-if="dirtyBytes" class="m-0! mt-1.5!">
-            The journal is durable on this node and consolidates locally in the background. There is no remote disk copy.
+          <p v-if="localBytes !== undefined" class="m-0! mt-1.5!">
+            {{ formatBytes(localBytes) }} on this node
           </p>
           <p v-if="run.storage?.waitingFor" class="m-0! mt-1.5!" :class="run.storage.waitingFor === 'integrity' ? 'text-coral' : 'text-warning'">
             {{ storageLabels[run.storage.waitingFor] || run.storage.waitingFor }}.
@@ -465,9 +450,6 @@ onUnmounted(() => {
           </p>
           <p v-if="run.restoredAt" class="m-0! mt-1.5!">
             Resumed from a recovery point of {{ new Date(run.restoredAt).toLocaleString() }}. More recent messages remain visible; restored files can be older.
-          </p>
-          <p v-if="run.movementError" class="m-0! mt-2! flex items-start gap-2 rounded-lg bg-coral-soft px-2.5 py-2 text-coral">
-            <Icon :name="TriangleAlert" :size="13" class="mt-0.5 shrink-0" /><span>{{ run.movementError }}</span>
           </p>
         </section>
 

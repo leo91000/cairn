@@ -326,10 +326,6 @@ pub(crate) fn reason(unavailable: SideQuestionUnavailable) -> &'static str {
         SideQuestionUnavailable::BetweenReplies => {
             "Side questions are answered while the agent works on a reply. Send a message instead."
         }
-        // Only earlier servers report it, for any Codex release.
-        SideQuestionUnavailable::Codex => {
-            "Codex cannot answer side questions in Cairn: its side conversations can still use tools. Ask in the conversation instead."
-        }
         SideQuestionUnavailable::CodexRelease => {
             "This Codex release cannot answer side questions in Cairn: they need a stable release, 0.172.0 or later. Ask in the conversation instead."
         }

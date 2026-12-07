@@ -267,65 +267,6 @@ pub(crate) struct Observation {
     pub requests: Vec<GrowthRequest>,
 }
 
-// Protocol 1 originally rejected unknown fields inside diskGrowth. Keep
-// native accounting in an outer extension so an older manager can keep
-// making admission decisions after this controller has negotiated once.
-const NATIVE_REPORT_FIELDS: &[&str] = &[
-    "stamp",
-    "independentStorageGeneration",
-    "allowanceReleaseAck",
-    "observedFreeBytes",
-    "retainedQuota",
-    "reclaimable",
-    "measuringReclaimable",
-    "canMeasureReclaimable",
-    "reflinkPool",
-    "reflinkPoolVerified",
-    "exclusivePoolUsage",
-    "retainedInventoryBusy",
-    "preparationBytes",
-    "stagingAttempts",
-    "controlStagingAttempts",
-    "poolStagingBytes",
-    "otherPreparationBytes",
-    "preparedWorkAttempts",
-    "staging",
-    "reactiveGrowthAttempts",
-];
-
-pub(crate) fn split_report(report: Observation) -> Result<(Value, Value)> {
-    let mut growth = serde_json::to_value(report)?;
-    let fields = growth.as_object_mut().unwrap();
-    let details: serde_json::Map<_, _> = NATIVE_REPORT_FIELDS
-        .iter()
-        .filter_map(|key| fields.remove(*key).map(|value| ((*key).to_owned(), value)))
-        .collect();
-    let details = if details.is_empty() {
-        Value::Null
-    } else {
-        Value::Object(details)
-    };
-    Ok((growth, details))
-}
-
-pub(super) fn heartbeat_report(body: &Value) -> Value {
-    let mut growth = body["diskGrowth"].clone();
-    if let (Some(fields), Some(details)) = (
-        growth.as_object_mut(),
-        body["nativeDiskCapacity"].as_object(),
-    ) {
-        for key in NATIVE_REPORT_FIELDS {
-            if let Some(value) = details.get(*key) {
-                fields.insert((*key).to_owned(), value.clone());
-            }
-        }
-        if let Some(ack) = body.get("allowanceReleaseAck") {
-            fields.insert("allowanceReleaseAck".into(), ack.clone());
-        }
-    }
-    growth
-}
-
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct GrowthRequest {
@@ -335,7 +276,6 @@ pub(crate) struct GrowthRequest {
 
 const PRESSURE_SAMPLES: &str = "native-capacity-samples";
 const ALLOWANCE_RELEASES: &str = "native-capacity-allowance-releases";
-const INITIAL_CAPACITY_REPORTS: &str = "native-capacity-negotiations";
 const RETIREMENT_BASELINES: &str = "native-capacity-retirement-baselines";
 const PRESSURE_MEASUREMENTS: &str = "native-capacity-measurements";
 const HEADROOM_MEASUREMENTS: &str = "native-headroom-measurements";
@@ -582,7 +522,6 @@ fn pending_stages(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Model {
-    Legacy,
     Exclusive(PreparationCharges),
     Partitioned {
         preparations: PreparationCharges,
@@ -603,13 +542,8 @@ pub(super) enum Model {
 }
 
 impl Model {
-    pub(super) fn negotiated(self) -> bool {
-        self != Self::Legacy
-    }
-
     fn preparations(self) -> PreparationCharges {
         match self {
-            Self::Legacy => PreparationCharges::default(),
             Self::Exclusive(bytes)
             | Self::VerifiedPressure {
                 preparations: bytes,
@@ -639,7 +573,6 @@ impl Model {
             preparations
         };
         match self {
-            Self::Legacy => Self::Legacy,
             Self::Exclusive(preparations) => Self::Exclusive(charge(preparations)),
             Self::Partitioned {
                 preparations,
@@ -962,33 +895,6 @@ fn model(
     }
 }
 
-/// A reconnect first uses the legacy-sized heartbeat. While it negotiates
-/// extension delivery, a previously measured node must not lose its live
-/// preparation charges or grow an allowance using legacy accounting.
-pub(super) fn requires_extended_report(
-    db: &Db<'_>,
-    node: &Value,
-    heartbeat: &Value,
-    report: &Value,
-) -> Result<bool> {
-    if report["stamp"].is_object() || !crate::native::policy::node_native(node) {
-        return Ok(false);
-    }
-    let id = text(node, "id");
-    if heartbeat["nativeCapacityReport"] == true
-        && db
-            .get(PRESSURE_SAMPLES, &format!("{PRESSURE_SAMPLES}:{id}"))?
-            .is_some()
-    {
-        return Ok(true);
-    }
-    Ok(db.0.query_row(
-        "SELECT EXISTS (SELECT 1 FROM records JOIN attempts ON attempts.id=json_extract(records.data,'$.attemptId')
-         WHERE records.kind=? AND json_extract(records.data,'$.nodeId')=? AND attempts.released=0)",
-        [STAGE_RESERVATIONS, id], |row| row.get(0),
-    )?)
-}
-
 fn measurement_key(node: &str) -> String {
     format!("{PRESSURE_MEASUREMENTS}:{node}")
 }
@@ -1013,7 +919,7 @@ pub(super) fn request_headroom_measurement(db: &Db<'_>, node: &str, runs: &[Stri
     Ok(())
 }
 
-pub(super) fn request_extended_report(db: &Db<'_>, node: &str) -> Result<Value> {
+pub(super) fn growth_reply_without_grants(db: &Db<'_>, node: &str) -> Result<Value> {
     disk_growth_reply(db, node, crate::task_storage::limit_mib(db)?, &[])
 }
 
@@ -1122,49 +1028,6 @@ pub(super) fn wait_for_measurement(
     Ok(wait_until > at)
 }
 
-/// A controller advertising the extended report still needs its first
-/// protocol-1 reply to activate the newer accounting mode.
-pub(super) fn observe_initial_report_support(
-    db: &Db<'_>,
-    node: &str,
-    supported: bool,
-) -> Result<()> {
-    let id = format!("{INITIAL_CAPACITY_REPORTS}:{node}");
-    if !supported {
-        return db.remove(INITIAL_CAPACITY_REPORTS, &id);
-    }
-    if db
-        .get(PRESSURE_SAMPLES, &format!("{PRESSURE_SAMPLES}:{node}"))?
-        .is_none()
-        && db.get(INITIAL_CAPACITY_REPORTS, &id)?.is_none()
-    {
-        db.put(INITIAL_CAPACITY_REPORTS, &json!({ "id": id }))?;
-    }
-    Ok(())
-}
-
-/// An extension-capable node can briefly omit the extended report.
-pub(super) fn wait_for_fresh_report(db: &Db<'_>, node: &str) -> Result<bool> {
-    let saved = db.get(PRESSURE_SAMPLES, &format!("{PRESSURE_SAMPLES}:{node}"))?;
-    let (kind, mut last_sample) = if let Some(saved) = saved {
-        (PRESSURE_SAMPLES, saved)
-    } else if let Some(negotiation) = db.get(
-        INITIAL_CAPACITY_REPORTS,
-        &format!("{INITIAL_CAPACITY_REPORTS}:{node}"),
-    )? {
-        (INITIAL_CAPACITY_REPORTS, negotiation)
-    } else {
-        return Ok(false);
-    };
-    let at = now();
-    if let Some(until) = last_sample["waitForReportUntil"].as_i64() {
-        return Ok(until > at);
-    }
-    last_sample["waitForReportUntil"] = (at + 2 * super::HEARTBEAT_INTERVAL_MS).into();
-    db.put(kind, &last_sample)?;
-    Ok(true)
-}
-
 fn allowance_release_key(node: &str) -> String {
     format!("{ALLOWANCE_RELEASES}:{node}")
 }
@@ -1254,93 +1117,74 @@ pub(super) fn save_observation(
     db: &Db<'_>,
     node: &mut Value,
     sample: &mut Observation,
+    stamp: &PoolStamp,
 ) -> Result<()> {
     let node_id = text(node, "id");
     let id = format!("{PRESSURE_SAMPLES}:{node_id}");
-    if let Some(stamp) = sample.stamp.take() {
-        let previous = db.get(PRESSURE_SAMPLES, &id)?.unwrap_or_default();
-        // Old measurements can scope the next scan but cannot justify expiry.
-        // Keep only estimates absent from the current set of fresh proofs.
-        let mut measurement_estimates = previous["measurementEstimates"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        if let Some(previous_proofs) = previous["reclaimable"].as_object() {
-            measurement_estimates.extend(previous_proofs.clone());
-        }
-        if !sample.retained_inventory_busy {
-            measurement_estimates.retain(|run, _| {
-                sample.retained_bytes.contains_key(run) && !sample.reclaimable.contains_key(run)
-            });
-        }
-        let observed_allowance_release = sample
-            .allowance_release_ack
-            .take()
-            .and_then(|ack| (stamp.after(&ack.seen_at) == Some(true)).then_some(ack.epoch));
-        let current_allowance_release = allowance_release_epoch(db, node_id)?;
-        let staging_policy_is_current = sample
-            .staging
-            .map_or(Ok(true), |staging| staging.uses_current_policy(db, node_id))?;
-        if staging_policy_is_current
-            && sample.independent_storage_generation.is_some()
-            && observed_allowance_release == current_allowance_release
-        {
-            crate::environment_expiration::observe_pressure_release(
-                db,
-                node_id,
-                Some(&stamp),
-                sample.captured_at,
-            )?;
-        }
-        let retained_busy_since = sample
-            .retained_inventory_busy
-            .then(|| previous["retainedBusySince"].as_i64().unwrap_or_else(now));
-        let negotiation_key = format!("{INITIAL_CAPACITY_REPORTS}:{node_id}");
-        let initial = db
-            .get(INITIAL_CAPACITY_REPORTS, &negotiation_key)?
-            .unwrap_or_default();
-        db.remove(INITIAL_CAPACITY_REPORTS, &negotiation_key)?;
-        let deadline = previous["waitForReportUntil"]
-            .as_i64()
-            .or_else(|| initial["waitForReportUntil"].as_i64());
-        let wait_for_report_until = deadline.filter(|_| !staging_policy_is_current);
-        db.put(
-            PRESSURE_SAMPLES,
-            &json!({
-                "id": id,
-                "capturedAt": sample.captured_at,
-                "stamp": stamp,
-                "independentStorageGeneration": sample.independent_storage_generation.take(),
-                "observedFreeBytes": sample.observed_free_bytes.take(),
-                "retainedQuota": std::mem::take(&mut sample.retained_quota),
-                "reclaimable": std::mem::take(&mut sample.reclaimable),
-                "measurementEstimates": measurement_estimates,
-                "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
-                "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
-                "reflinkPool": std::mem::take(&mut sample.reflink_pool),
-                "reflinkPoolVerified": std::mem::take(&mut sample.reflink_pool_verified),
-                "exclusivePoolUsage": sample.exclusive_pool_usage.take(),
-                "retainedBusySince": retained_busy_since,
-                "waitForReportUntil": wait_for_report_until,
-                "observedAllowanceRelease": observed_allowance_release,
-                "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
-                "stagingAttempts": std::mem::take(&mut sample.staging_attempts),
-                "controlStagingAttempts": std::mem::take(&mut sample.control_staging_attempts),
-                "poolStagingBytes": std::mem::take(&mut sample.pool_staging_bytes),
-                "otherPreparationBytes": std::mem::take(&mut sample.other_preparation_bytes),
-                "preparedWorkAttempts": std::mem::take(&mut sample.prepared_work_attempts),
-                "staging": sample.staging.take(),
-            }),
-        )?;
-    } else {
+    let previous = db.get(PRESSURE_SAMPLES, &id)?.unwrap_or_default();
+    // Old measurements can scope the next scan but cannot justify expiry.
+    // Keep only estimates absent from the current set of fresh proofs.
+    let mut measurement_estimates = previous["measurementEstimates"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(previous_proofs) = previous["reclaimable"].as_object() {
+        measurement_estimates.extend(previous_proofs.clone());
+    }
+    if !sample.retained_inventory_busy {
+        measurement_estimates.retain(|run, _| {
+            sample.retained_bytes.contains_key(run) && !sample.reclaimable.contains_key(run)
+        });
+    }
+    let observed_allowance_release = sample
+        .allowance_release_ack
+        .take()
+        .and_then(|ack| (stamp.after(&ack.seen_at) == Some(true)).then_some(ack.epoch));
+    let current_allowance_release = allowance_release_epoch(db, node_id)?;
+    let staging_policy_is_current = sample
+        .staging
+        .map_or(Ok(true), |staging| staging.uses_current_policy(db, node_id))?;
+    if staging_policy_is_current
+        && sample.independent_storage_generation.is_some()
+        && observed_allowance_release == current_allowance_release
+    {
         crate::environment_expiration::observe_pressure_release(
             db,
             node_id,
-            None,
+            Some(stamp),
             sample.captured_at,
         )?;
-        db.remove(PRESSURE_SAMPLES, &id)?;
     }
+    let retained_busy_since = sample
+        .retained_inventory_busy
+        .then(|| previous["retainedBusySince"].as_i64().unwrap_or_else(now));
+    db.put(
+        PRESSURE_SAMPLES,
+        &json!({
+            "id": id,
+            "capturedAt": sample.captured_at,
+            "stamp": stamp,
+            "independentStorageGeneration": sample.independent_storage_generation.take(),
+            "observedFreeBytes": sample.observed_free_bytes.take(),
+            "retainedQuota": std::mem::take(&mut sample.retained_quota),
+            "reclaimable": std::mem::take(&mut sample.reclaimable),
+            "measurementEstimates": measurement_estimates,
+            "measuringReclaimable": std::mem::take(&mut sample.measuring_reclaimable),
+            "canMeasureReclaimable": std::mem::take(&mut sample.can_measure_reclaimable),
+            "reflinkPool": std::mem::take(&mut sample.reflink_pool),
+            "reflinkPoolVerified": std::mem::take(&mut sample.reflink_pool_verified),
+            "exclusivePoolUsage": sample.exclusive_pool_usage.take(),
+            "retainedBusySince": retained_busy_since,
+            "observedAllowanceRelease": observed_allowance_release,
+            "preparationBytes": std::mem::take(&mut sample.preparation_bytes),
+            "stagingAttempts": std::mem::take(&mut sample.staging_attempts),
+            "controlStagingAttempts": std::mem::take(&mut sample.control_staging_attempts),
+            "poolStagingBytes": std::mem::take(&mut sample.pool_staging_bytes),
+            "otherPreparationBytes": std::mem::take(&mut sample.other_preparation_bytes),
+            "preparedWorkAttempts": std::mem::take(&mut sample.prepared_work_attempts),
+            "staging": sample.staging.take(),
+        }),
+    )?;
     sample.reclaimable.clear();
     sample.observed_free_bytes = None;
     sample.retained_quota.clear();
@@ -1378,11 +1222,7 @@ pub(crate) fn invalidate_retirement_baseline(db: &Db<'_>, node: &str) -> Result<
 
 pub(crate) fn forget_retirement_baseline(db: &Db<'_>, node: &str) -> Result<()> {
     invalidate_retirement_baseline(db, node)?;
-    db.remove(ALLOWANCE_RELEASES, &allowance_release_key(node))?;
-    db.remove(
-        INITIAL_CAPACITY_REPORTS,
-        &format!("{INITIAL_CAPACITY_REPORTS}:{node}"),
-    )
+    db.remove(ALLOWANCE_RELEASES, &allowance_release_key(node))
 }
 
 fn usable_for_admission(
@@ -1475,7 +1315,9 @@ pub(super) fn admission_capacity<'a>(
     } else {
         None
     };
-    if !native || usable_for_admission(db, id, current.as_ref(), details.as_ref())? {
+    if !native
+        || details.is_some() && usable_for_admission(db, id, current.as_ref(), details.as_ref())?
+    {
         if let (Some(saved), Some(sample), Some(pressure)) = (&saved, &current, &details)
             && saved["before"]["capturedAt"] == sample.captured_at
             && serde_json::from_value::<PoolStamp>(saved["before"]["stamp"].clone())
@@ -1574,27 +1416,7 @@ impl Observation {
     }
 }
 
-pub(super) fn legacy_pool_reserve(limit: u64) -> u64 {
-    (limit / 20).clamp(MIB, 10 * 1024 * MIB)
-}
-
-fn reserves(node: &Value, limit: u64, active_only: bool) -> (u64, u64) {
-    if active_only {
-        return (0, 0);
-    }
-    let host = crate::storage::policy::for_node(&node["storage"])
-        .unwrap_or_default()
-        .reserve(
-            node["capabilities"]["diskTotalMiB"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_mul(MIB),
-        );
-    (legacy_pool_reserve(limit), host)
-}
-
-/// Current physical capacity and separately reported unconsolidated append history.
-/// These are overlapping measurements, not pieces of an additive pie chart.
+/// Current physical capacity and outstanding disk allowances.
 pub(super) fn accounting(
     db: &Db<'_>,
     node: &Value,
@@ -1603,29 +1425,15 @@ pub(super) fn accounting(
     let Some(sample) = observation(node) else {
         return Ok(Value::Null);
     };
-    // Do not reconstruct the full run document (including its frozen snapshot)
-    // to sum one storage field. Keep JSON text so u64 values retain their precision.
-    let dirty_bytes = db.json_rows(
-        "SELECT coalesce(boundary -> '$.storage.dirtyBytes','null') FROM runs
-         WHERE placement_node_id=?
-         AND json_extract(boundary,'$.storage.mode') IN ('on-demand','native')",
-        [text(node, "id")],
-    )?;
-    let unconsolidated = dirty_bytes.iter().fold(0u64, |total, bytes| {
-        total.saturating_add(bytes.as_u64().unwrap_or(0))
-    });
-    let model = pressure_sample(db, node, &sample)?
-        .as_ref()
-        .map_or(Model::Legacy, |pressure| pressure.model(node, attempts));
-    let (pool_reserve, host_reserve) = reserves(node, limit_bytes(node), model.negotiated());
+    let Some(pressure) = pressure_sample(db, node, &sample)? else {
+        return Ok(Value::Null);
+    };
+    let model = pressure.model(node, attempts);
     Ok(json!({
         "capturedAt": sample.captured_at,
         "localBytes": sample.used_bytes,
         "unusedGrantedBytes": unused(attempts, node, &sample).0,
-        "hostFreeBytes": sample.free_bytes.saturating_sub(model.preparations().pool.saturating_add(model.preparations().pending_pool)),
-        "hostReserveBytes": host_reserve,
-        "poolReserveBytes": pool_reserve,
-        "unconsolidatedBytes": unconsolidated
+        "hostFreeBytes": sample.free_bytes.saturating_sub(model.preparations().pool.saturating_add(model.preparations().pending_pool))
     }))
 }
 
@@ -1680,7 +1488,6 @@ fn shortfall(
     model: Model,
 ) -> u64 {
     let limit = limit_bytes(node);
-    let (pool_reserve, host_reserve) = reserves(node, limit, model.negotiated());
     let active = || {
         attempts
             .iter()
@@ -1708,10 +1515,6 @@ fn shortfall(
             .max(incoming.saturating_sub(observed_free_bytes.unwrap_or(sample.free_bytes)));
     }
     let (used, physical) = match model {
-        Model::Legacy => (
-            sample.used_bytes,
-            unused(attempts, node, sample).0.saturating_add(additional),
-        ),
         // A quota counter and the aggregate pool usage are independent reads.
         // If a workload frees and reallocates between reads, subtracting its
         // sampled ownership can also subtract unrelated retained data.
@@ -1735,13 +1538,8 @@ fn shortfall(
     used.saturating_add(physical)
         .saturating_add(preparations.other)
         .saturating_add(preparations.pending_other)
-        .saturating_add(pool_reserve)
         .saturating_sub(limit)
-        .max(
-            physical
-                .saturating_add(host_reserve)
-                .saturating_sub(free_bytes),
-        )
+        .max(physical.saturating_sub(free_bytes))
 }
 
 /// A stopped conversation can reuse its exclusively owned, currently measured
@@ -1801,11 +1599,17 @@ pub(super) fn admission_bytes(
 /// Called only inside the authenticated heartbeat transaction. A durable grant
 /// survives a lost reply and is released through the ordinary fenced attempt.
 pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Value> {
-    let Ok(mut sample) = serde_json::from_value::<Observation>(body.clone()) else {
-        // Negotiation is sticky: an incomplete heartbeat must never downgrade
-        // durable reservations to the conservative physical-only admission policy.
-        node["diskCapacity"] = Value::Null;
+    if !crate::native::policy::node_native(node) {
         return Ok(Value::Null);
+    }
+    node["diskGrowthProtocol"] = 1.into();
+    let Ok(mut sample) = serde_json::from_value::<Observation>(body.clone()) else {
+        node["diskCapacity"] = Value::Null;
+        return growth_reply_without_grants(db, text(node, "id"));
+    };
+    let Some(stamp) = sample.stamp.take() else {
+        node["diskCapacity"] = Value::Null;
+        return growth_reply_without_grants(db, text(node, "id"));
     };
     let age = now().saturating_sub(sample.captured_at);
     let staging = sample.staging_attempts.values().fold(
@@ -1866,7 +1670,6 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         || sample.requests.len() > 4096
         || sample.used_bytes > (1 << 60)
         || sample.free_bytes > (1 << 60)
-        || !crate::native::policy::node_native(node)
     {
         return Ok(Value::Null);
     }
@@ -1880,31 +1683,20 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
     let requests = std::mem::take(&mut sample.requests);
     let reactive = std::mem::take(&mut sample.reactive_growth_attempts);
     let measurement = measurement_key(text(node, "id"));
-    if sample.stamp.is_none()
-        || !(sample.measuring_reclaimable
-            || sample.can_measure_reclaimable
-            || sample.retained_inventory_busy)
-            && !has_live_measurement_waiter(db, &measurement)?
+    if !(sample.measuring_reclaimable
+        || sample.can_measure_reclaimable
+        || sample.retained_inventory_busy)
+        && !has_live_measurement_waiter(db, &measurement)?
     {
         db.remove(PRESSURE_MEASUREMENTS, &measurement)?;
     }
     let mut attempts = db.attempts()?;
     let task_limit_mib = crate::task_storage::limit_mib(db)?;
-    node["diskGrowthProtocol"] = 1.into();
-    save_observation(db, node, &mut sample)?;
+    save_observation(db, node, &mut sample, &stamp)?;
     let admission = if requests.is_empty() {
         None
     } else {
         admission_capacity(db, node)?
-    };
-    let model = admission
-        .as_ref()
-        .and_then(|capacity| capacity.pressure.as_ref())
-        .map_or(Model::Legacy, |pressure| pressure.model(node, &attempts));
-    let waiting = if admission.is_some() && !model.negotiated() {
-        super::placement::waiting_disk_bytes(db, node, &attempts)?
-    } else {
-        0
     };
     let mut grants = Vec::new();
     for request in requests {
@@ -1959,12 +1751,14 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
         } else if request.current_mi_b == current
             && next.is_some()
             && admission.as_ref().is_some_and(|capacity| {
-                fits(
-                    &capacity.node,
-                    &attempts,
-                    (increment_mib * MIB).saturating_add(waiting),
-                    model,
-                )
+                capacity.pressure.as_ref().is_some_and(|pressure| {
+                    fits(
+                        &capacity.node,
+                        &attempts,
+                        increment_mib * MIB,
+                        pressure.model(node, &attempts),
+                    )
+                })
             })
         {
             let next = next.unwrap();
@@ -1982,8 +1776,6 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
                 "granted"
             } else if current >= task_limit_mib {
                 "task-limit"
-            } else if waiting > 0 {
-                "waiting-conversation"
             } else {
                 "shared-capacity"
             },
@@ -1999,9 +1791,6 @@ fn disk_growth_reply(
     grants: &[Value],
 ) -> Result<Value> {
     let requested = db.get(PRESSURE_MEASUREMENTS, &measurement_key(node))?;
-    let legacy_scan = requested
-        .as_ref()
-        .is_some_and(|record| !record["requests"].is_object());
     let at = now();
     let mut requests = Vec::new();
     if let Some(record) = requested.as_ref() {
@@ -2026,7 +1815,7 @@ fn disk_growth_reply(
         .filter(|run| seen.insert(*run))
         .take(4096)
         .collect();
-    let headroom = if runs.is_empty() && !legacy_scan {
+    let headroom = if runs.is_empty() {
         db.get(
             HEADROOM_MEASUREMENTS,
             &format!("{HEADROOM_MEASUREMENTS}:{node}"),
@@ -2045,8 +1834,7 @@ fn disk_growth_reply(
     }
     Ok(json!({
         "protocol": 1,
-        "nativePoolActiveAllowancesOnly": true,
-        "measureReclaimable": legacy_scan || !runs.is_empty(),
+        "measureReclaimable": !runs.is_empty(),
         "reclaimableMeasurementRuns": runs,
         "maxTaskDiskMiB": task_limit_mib,
         "grants": grants,
@@ -2089,7 +1877,7 @@ mod tests {
                 )?;
                 request_headroom_measurement(db, node, &["background".into()])?;
                 assert_eq!(
-                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
                     json!(["background"])
                 );
                 assert!(wait_for_measurement(
@@ -2101,12 +1889,12 @@ mod tests {
                     1
                 )?);
                 assert_eq!(
-                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
                     json!(["admission"])
                 );
                 db.remove(PRESSURE_MEASUREMENTS, &measurement_key(node))?;
                 assert_eq!(
-                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
                     json!(["background"])
                 );
                 Ok(())
@@ -2147,7 +1935,7 @@ mod tests {
                 record["requests"]["first"]["refreshedAt"] = (now() - MEASUREMENT_WAIT_MS).into();
                 db.put(PRESSURE_MEASUREMENTS, &record)?;
                 assert_eq!(
-                    request_extended_report(db, node)?["measureReclaimable"],
+                    growth_reply_without_grants(db, node)?["measureReclaimable"],
                     false
                 );
                 let mut controller = json!({"id": node, "capabilities": {"backend": "native"}});
@@ -2182,7 +1970,7 @@ mod tests {
                     &["shared", "own"],
                     2
                 )?);
-                let reply = request_extended_report(db, node)?;
+                let reply = growth_reply_without_grants(db, node)?;
                 assert_eq!(
                     reply["reclaimableMeasurementRuns"],
                     json!(["oldest", "shared", "own"])
@@ -2197,7 +1985,7 @@ mod tests {
                     &["resume"],
                     1
                 )?);
-                let reply = request_extended_report(db, node)?;
+                let reply = growth_reply_without_grants(db, node)?;
                 let requested = reply["reclaimableMeasurementRuns"].as_array().unwrap();
                 assert_eq!(requested.len(), 4);
                 assert!(requested.contains(&json!("resume")));
@@ -2217,17 +2005,17 @@ mod tests {
                     1
                 )?);
                 assert_eq!(
-                    request_extended_report(db, other)?["reclaimableMeasurementRuns"],
+                    growth_reply_without_grants(db, other)?["reclaimableMeasurementRuns"],
                     json!(["other"])
                 );
                 assert_eq!(
-                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
                     reply["reclaimableMeasurementRuns"]
                 );
 
                 // An account wait withdraws fresh hints immediately and leaves the admission deadline intact.
                 pause_reclamation_measurement_for_account(db, "first")?;
-                let reply = request_extended_report(db, node)?;
+                let reply = growth_reply_without_grants(db, node)?;
                 assert!(
                     !reply["reclaimableMeasurementRuns"]
                         .as_array()
@@ -2243,7 +2031,7 @@ mod tests {
                     2
                 )?);
                 assert!(
-                    request_extended_report(db, node)?["reclaimableMeasurementRuns"]
+                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"]
                         .as_array()
                         .unwrap()
                         .contains(&json!("oldest"))
@@ -2257,7 +2045,7 @@ mod tests {
                         ..Default::default()
                     },
                 )?;
-                let reply = request_extended_report(db, node)?;
+                let reply = growth_reply_without_grants(db, node)?;
                 assert_eq!(
                     reply["reclaimableMeasurementRuns"],
                     json!(["oldest", "shared"])
@@ -2271,7 +2059,7 @@ mod tests {
                             ..Default::default()
                         },
                     )?;
-                    let reply = request_extended_report(db, node)?;
+                    let reply = growth_reply_without_grants(db, node)?;
                     let targets = reply["reclaimableMeasurementRuns"].as_array().unwrap();
                     assert!(!targets.contains(&json!("oldest")));
                     assert!(!targets.contains(&json!("own")));
@@ -2293,37 +2081,10 @@ mod tests {
                     1
                 )?);
                 assert_eq!(
-                    request_extended_report(db, node)?["reclaimableMeasurementRuns"],
+                    growth_reply_without_grants(db, node)?["reclaimableMeasurementRuns"],
                     json!(["different"])
                 );
 
-                let legacy = measurement_key("legacy");
-                db.put(
-                    PRESSURE_MEASUREMENTS,
-                    &json!({ "id": legacy, "waitUntil": 0 }),
-                )?;
-                assert_eq!(
-                    request_extended_report(db, "legacy")?["measureReclaimable"],
-                    true
-                );
-                assert!(wait_for_measurement(
-                    db,
-                    "legacy",
-                    "upgrade",
-                    false,
-                    &["different"],
-                    1
-                )?);
-                assert_eq!(
-                    request_extended_report(db, "legacy")?["reclaimableMeasurementRuns"],
-                    json!(["different"])
-                );
-                assert!(
-                    db.run("upgrade")?.unwrap()[MEASUREMENT_ADMISSION]["waitUntil"]
-                        .as_i64()
-                        .unwrap()
-                        > now()
-                );
                 Ok(())
             })
             .await
@@ -2352,7 +2113,7 @@ mod tests {
                     1
                 )?);
                 assert_eq!(
-                    request_extended_report(db, "first")?["reclaimableMeasurementRuns"],
+                    growth_reply_without_grants(db, "first")?["reclaimableMeasurementRuns"],
                     json!(["old"])
                 );
                 let mut previous = db.run("run")?.unwrap()[MEASUREMENT_ADMISSION].clone();
@@ -2382,7 +2143,7 @@ mod tests {
                 )?;
                 assert_eq!(resumed["chatExecution"]["messageId"], "saved-turn");
                 assert_eq!(
-                    request_extended_report(db, "first")?["reclaimableMeasurementRuns"],
+                    growth_reply_without_grants(db, "first")?["reclaimableMeasurementRuns"],
                     json!([])
                 );
                 assert!(wait_for_measurement(
@@ -2394,11 +2155,11 @@ mod tests {
                     1
                 )?);
                 assert_eq!(
-                    request_extended_report(db, "second")?["reclaimableMeasurementRuns"],
+                    growth_reply_without_grants(db, "second")?["reclaimableMeasurementRuns"],
                     json!(["new"])
                 );
                 assert_eq!(
-                    request_extended_report(db, "first")?["reclaimableMeasurementRuns"],
+                    growth_reply_without_grants(db, "first")?["reclaimableMeasurementRuns"],
                     json!([])
                 );
                 Ok(())
@@ -2574,93 +2335,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn startup_quarantines_partial_legacy_batches_and_their_saved_baselines() {
-        use crate::{environment_expiration as expiration, node_fixture::DbNodeFixture};
-
-        let root = tempfile::tempdir().unwrap();
-        let config = crate::common::config(root.path());
-        let store = crate::store::Store::open(&config.data_dir).unwrap();
-        let nodes = [crate::config::id(), crate::config::id()];
-        store.transaction({
-            let nodes = nodes.clone();
-            move |db| {
-                for (node_id, old_fence) in nodes.into_iter().zip([false, true]) {
-                    let mut node = json!({
-                        "id": node_id,
-                        "capabilities": { "backend": "native" },
-                        "limits": { "diskMiB": 128 * 1024 },
-                    });
-                    report(db, &mut node, &legacy_batch_report(2))?;
-                    db.put_node_fixture(&node)?;
-                    let before = retirement_baseline(db, &node_id)?.unwrap();
-                    let attempts = (0..=crate::storage::retirement::MAX_ATTEMPTS)
-                        .map(|_| json!({ "id": crate::config::id(), "nodeId": node_id }))
-                        .collect::<Vec<_>>();
-                    db.put("environment-retirements", &json!({
-                        "id": format!("retirement-{node_id}"), "runId": "retired-run", "expiredAt": now(),
-                        "nodes": [node_id], "diskAttempts": attempts, "fenced": true, "local": true,
-                        "isolated": true, "workspaces": [], "projects": [],
-                    }))?;
-                    if old_fence {
-                        db.put("native-capacity-disk-deletions", &json!({
-                            "id": format!("native-capacity-disk-deletions:{node_id}:retired-run:retirement-{node_id}"),
-                            "nodeId": node_id, "before": before,
-                        }))?;
-                    }
-                    assert!(admission_capacity(db, &node)?.is_some());
-                }
-                Ok(())
-            }
-        }).await.unwrap();
-        drop(store);
-
-        let service = crate::service::Service::new(config).await.unwrap();
-        service
-            .store
-            .transaction(move |db| {
-                for node_id in nodes {
-                    let mut node = db.node_boundary(&node_id)?.unwrap();
-                    assert!(
-                        admission_capacity(db, &node)?.is_none(),
-                        "A partial legacy batch was credited at startup"
-                    );
-                    report(db, &mut node, &legacy_batch_report(3))?;
-                    assert!(admission_capacity(db, &node)?.is_none());
-                    let stamp = PoolStamp {
-                        boot_id: "fixture".into(),
-                        boot_ms: 4,
-                    };
-                    expiration::finish_disk_deletion(
-                        db,
-                        "retired-run",
-                        &node_id,
-                        Some(&format!("retirement-{node_id}")),
-                        Some(&stamp),
-                    )?;
-                    report(db, &mut node, &legacy_batch_report(4))?;
-                    assert!(
-                        admission_capacity(db, &node)?.is_none(),
-                        "The release reused telemetry from a partial batch"
-                    );
-                    report(db, &mut node, &legacy_batch_report(5))?;
-                    assert!(admission_capacity(db, &node)?.is_some());
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
-        service.shutdown.cancel();
-    }
-
-    fn legacy_batch_report(boot_ms: u64) -> Value {
-        json!({
-            "protocol": 1, "capturedAt": now(), "usedBytes": 48 * 1024 * MIB,
-            "freeBytes": 80 * 1024 * MIB, "ownedBytes": {}, "requests": [],
-            "stamp": { "bootId": "fixture", "bootMs": boot_ms }, "independentStorageGeneration": "",
-        })
-    }
-
-    #[tokio::test]
     async fn releasing_an_active_grant_fences_the_pre_delete_budget() {
         use crate::{
             attempt_fixture::DbAttemptFixture, environment_expiration as expiration,
@@ -2737,9 +2411,6 @@ mod tests {
                 }
                 expiration::finish_purge_release(db, "old", &id, Some(&stamp(2)))?;
                 note_reservation_release(db, &id)?;
-                if !previously_reported {
-                    assert!(!requires_extended_report(db, &node, &json!({"nativeCapacityReport":true}), &Value::Null)?);
-                }
                 let epoch = allowance_release_epoch(db, &id)?.unwrap();
                 let current = AllowanceReleaseAck { epoch: epoch.clone(), seen_at: stamp(4) };
                 let old = AllowanceReleaseAck { epoch: crate::config::id(), seen_at: stamp(4) };
@@ -2756,62 +2427,6 @@ mod tests {
             }
             Ok(())
         }).await.unwrap();
-    }
-
-    #[test]
-    fn a_negotiated_controller_keeps_protocol_one_disk_growth_compatible() {
-        let stamp = PoolStamp {
-            boot_id: "boot".into(),
-            boot_ms: 42,
-        };
-        let report = Observation {
-            protocol: 1,
-            free_bytes: 1000,
-            observed_free_bytes: Some(1500),
-            stamp: Some(stamp.clone()),
-            reflink_pool: true,
-            reflink_pool_verified: true,
-            reactive_growth_attempts: HashSet::from(["attempt".into()]),
-            ..Default::default()
-        };
-        let (growth, details) = split_report(report).unwrap();
-        let mut fields = growth
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        fields.sort_unstable();
-        assert_eq!(
-            fields,
-            [
-                "capturedAt",
-                "freeBytes",
-                "ownedBytes",
-                "protocol",
-                "requests",
-                "retainedBytes",
-                "usedBytes"
-            ]
-        );
-        assert_eq!(details["reactiveGrowthAttempts"], json!(["attempt"]));
-        let epoch = crate::config::id();
-        let ack = AllowanceReleaseAck {
-            epoch: epoch.clone(),
-            seen_at: stamp.clone(),
-        };
-        let legacy = heartbeat_report(&json!({ "diskGrowth": growth, "allowanceReleaseAck": ack }));
-        assert!(legacy.get("allowanceReleaseAck").is_none());
-        assert!(legacy.get("reactiveGrowthAttempts").is_none());
-        assert!(legacy.get("reflinkPoolVerified").is_none());
-        let merged = heartbeat_report(&json!({
-            "diskGrowth": growth, "nativeDiskCapacity": details, "allowanceReleaseAck": ack,
-        }));
-        assert_eq!(merged["reactiveGrowthAttempts"], json!(["attempt"]));
-        let current: Observation = serde_json::from_value(merged).unwrap();
-        assert_eq!(current.stamp, Some(stamp));
-        assert_eq!(current.allowance_release_ack.unwrap().epoch, epoch);
-        assert!(current.reflink_pool_verified);
     }
 
     fn node() -> Value {
@@ -3210,14 +2825,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn missing_report_cannot_downgrade_previously_negotiated_admission() {
+    async fn missing_report_withholds_native_admission() {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
                 let mut node = node();
+                node["capabilities"]["backend"] = "native".into();
                 node["diskGrowthProtocol"] = 1.into();
-                assert!(report(db, &mut node, &Value::Null)?.is_null());
+                let reply = report(db, &mut node, &Value::Null)?;
+                assert_eq!(reply["grants"], json!([]));
+                assert!(admission_capacity(db, &node)?.is_none());
                 assert_eq!(node["diskGrowthProtocol"], 1);
                 assert!(!fits(
                     &node,

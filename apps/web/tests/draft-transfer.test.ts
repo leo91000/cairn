@@ -30,7 +30,7 @@ function mailbox(id = transferId, accountId = 'account-id', expiresAt = Date.now
     accountId,
     origin,
     expiresAt,
-    drafts: { [draftKey]: 'An original draft' },
+    drafts: { [draftKey]: 'An original draft', [`${draftKey}:plan`]: 'false' },
   }))
   return key
 }
@@ -178,6 +178,7 @@ it.each(['', 'A newer draft'])('preserves a newer target draft, including an exp
   const transfer = await import('../src/draft-transfer')
   const key = mailbox()
   sessionStorage.setItem(draftKey, value)
+  sessionStorage.setItem(`${draftKey}:plan`, 'false')
   transfer.prepareDraftTransfer()
   transfer.restoreInstallationDrafts('installation-id', 'account-id')
   expect(sessionStorage.getItem(draftKey)).toBe(value)
@@ -263,19 +264,18 @@ it.each([false, true])('can reload a quota-limited import after freeing space (l
   expect(localStorage.getItem(key)).toBeNull()
 })
 
-it.each([null, 'false'])('keeps a newer ordinary draft with its own Plan choice %j', async (plan) => {
+it('keeps a newer ordinary draft with its own Plan choice', async () => {
   const transfer = await import('../src/draft-transfer')
   const key = mailbox()
   const batch = JSON.parse(localStorage.getItem(key)!)
   batch.drafts[`${draftKey}:plan`] = 'true'
   localStorage.setItem(key, JSON.stringify(batch))
   sessionStorage.setItem(draftKey, 'A newer ordinary draft')
-  if (plan !== null)
-    sessionStorage.setItem(`${draftKey}:plan`, plan)
+  sessionStorage.setItem(`${draftKey}:plan`, 'false')
   transfer.prepareDraftTransfer()
   transfer.restoreInstallationDrafts('installation-id', 'account-id')
   expect(sessionStorage.getItem(draftKey)).toBe('A newer ordinary draft')
-  expect(sessionStorage.getItem(`${draftKey}:plan`)).toBe(plan)
+  expect(sessionStorage.getItem(`${draftKey}:plan`)).toBe('false')
 })
 
 it.each(['saved', 'rejected', 'signed-out'])('transfers unprefixed central drafts only with the current account and cleans up after acknowledgment: %s', async (outcome) => {
@@ -302,6 +302,7 @@ it.each(['saved', 'rejected', 'signed-out'])('transfers unprefixed central draft
   sessionStorage.setItem(`${legacy}chat-id:plan`, 'true')
   sessionStorage.setItem(otherInstallation, 'Unrelated installation draft')
   sessionStorage.setItem(draftKey, 'Existing scoped text')
+  sessionStorage.setItem(`${draftKey}:plan`, 'false')
   sessionStorage.setItem(draftKey.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'), '250')
   if (outcome === 'signed-out')
     localStorage.setItem('cairn-draft-generation:account-id', '123')
@@ -325,6 +326,7 @@ it.each(['saved', 'rejected', 'signed-out'])('transfers unprefixed central draft
   expect(target).toBe(child)
   expect(message.drafts).toEqual({
     [draftKey]: 'Existing scoped text',
+    [`${draftKey}:plan`]: 'false',
     [scopedNewDraft]: 'Legacy new-chat text',
     [`${scopedNewDraft}:plan`]: 'true',
   })

@@ -2250,8 +2250,9 @@ abstract class PluginsCases {
                             """{"view":[{"type":"facts","items":[{"label":"Channel","value":"#support"},{"label":"Server","value":"Acme"}]}]}"""
                         "/api/installations/fixture/api/plugins/onepassword/connections/00000000-0000-4000-8000-000000000101/view" ->
                             """{"view":[{"type":"section","title":"Vaults","children":[{"type":"actions","children":[{"type":"button","label":"Show vaults","action":"vaults"}]}]}]}"""
-                        "/api/installations/fixture/api/overview",
-                        "/api/installations/fixture/api/codex/models" -> "{}"
+                        "/api/installations/fixture/api/overview" -> "{}"
+                        "/api/installations/fixture/api/codex/models" ->
+                            """{"connected":true,"models":[]}"""
                         else ->
                             if (request.requestUrl?.encodedPath?.endsWith("/api/projects") == true)
                                 """{"projects":[]}"""

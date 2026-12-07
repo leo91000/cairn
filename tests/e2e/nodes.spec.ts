@@ -89,7 +89,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     tags: [],
     capabilities: {
       backend: 'firecracker',
-      ublk: false,
 
       nativeModeProtocol: 0,
       diskTotalMiB: 0,
@@ -111,9 +110,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     localBytes: 80 * 1024 ** 3,
     unusedGrantedBytes: 12 * 1024 ** 3,
     hostFreeBytes: 90 * 1024 ** 3,
-    hostReserveBytes: 20 * 1024 ** 3,
-    poolReserveBytes: 5 * 1024 ** 3,
-    unconsolidatedBytes: 8 * 1024 ** 3,
   }
   node.exclusiveReservation = {
     id: 'reservation',
@@ -161,7 +157,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
   const details = panel.getByRole('region', { name: 'Disk capacity details' })
   await expect(figure(details, 'Stored locally')).toHaveText('80 GiB')
   await expect(details).not.toContainText('Reclaimable, at least')
-  await expect(figure(details, 'Awaiting consolidation')).toHaveText('8 GiB')
   await expect(details).toContainText('Disks remain on this node')
   await page.setViewportSize({ width: 390, height: 844 })
   await expect(details).toBeVisible()
@@ -360,7 +355,7 @@ test('registers, configures and revokes a node through the owner interface', asy
   await expect(node.getByRole('button', { name: 'Configure' })).toHaveCount(0)
 })
 
-test('conversation placement distinguishes a preference from a strict pin and shows local disk consolidation', async ({ page, workspace }) => {
+test('conversation placement distinguishes a preference from a strict pin and shows local disk usage', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -454,13 +449,13 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   workspace.service.store.updateRun(detail.run.id, {
     status: 'running',
     executionBackend: 'native',
-    storage: { mode: 'native', localBytes: 191392768, dirtyBytes: 0 },
+    storage: { mode: 'native', localBytes: 191392768 },
   } as any)
   await heartbeat()
   await details.click()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
-  // A running native ublk conversation synchronizes like a VM: its last sync stays visible.
-  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', localBytes: 191392768, dirtyBytes: 0 } } as any)
+  // A running native conversation synchronizes like a VM: its last sync stays visible.
+  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', localBytes: 191392768 } } as any)
   await heartbeat()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   await expect(chip).toHaveCount(0)
@@ -500,32 +495,27 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     storage: {
       mode: 'on-demand',
       localBytes: 191392768,
-      dirtyBytes: 183890000,
-      dirtySince: Date.now() - 60000,
     },
   } as any)
   await heartbeat()
   await details.click()
-  await expect(nodeAction).toHaveAccessibleDescription(/awaiting consolidation/, { timeout: 15000 })
+  await expect(nodeAction).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 15000 })
   await nodeAction.click()
   await expect(panel).toContainText('182.5 MiB on this node')
-  await expect(panel).toContainText('175.4 MiB awaiting consolidation')
   workspace.service.store.updateRun(detail.run.id, {
     storage: {
       mode: 'on-demand',
       localBytes: 191392768,
-      dirtyBytes: 183890000,
-      dirtySince: Date.now() - 600000,
       waitingFor: 'disk-space',
     },
   } as any)
   await heartbeat()
-  // Pending journal consolidation is visible in the header.
+  // A full disk is visible in the header.
   await expect(chip).toHaveText('Disk full', { timeout: 15000 })
   await expect(chip).toHaveAccessibleName('Execution node: Disk full')
   // The chip appears already filled, so the header's mounted live region announces it.
   await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('Disk full')
-  await expect(panel).toContainText('The journal is durable on this node')
+  await expect(panel).toContainText('Paused until disk space is available.')
   await page.screenshot({ path: 'test-results/execution-desktop.png' })
   await page.keyboard.press('Escape')
   await expect(details).toBeFocused()
@@ -550,12 +540,11 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     storage: {
       mode: 'on-demand',
       localBytes: 191392768,
-      dirtyBytes: 183890000,
       waitingFor: null,
     },
   } as any)
   await heartbeat()
-  await expect(chip).toHaveAccessibleName('Execution node: 175.4 MiB awaiting consolidation', { timeout: 15000 })
+  await expect(chip).toHaveAccessibleName('Execution node: Local disk', { timeout: 15000 })
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
   await expect(chip).toHaveCount(0)
@@ -739,12 +728,14 @@ test('finishing the first step keeps an agent allowed while it was open', async 
   await expect(night).toBeDisabled()
   await expect(grant.locator('label').filter({ hasText: 'Night shift' })).toContainText('Already allowed on this machine')
 
-  const finishing = page.waitForRequest(request => request.method() === 'PUT' && new URL(request.url()).pathname.endsWith(`/nodes/${nodeId}/agents`))
+  const finishing = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith(`/nodes/${nodeId}/agents`))
   await grant.getByRole('checkbox', { name: 'Main agent', exact: true }).check()
   await grant.getByRole('button', { name: 'Finish', exact: true }).click()
+  const granted = await finishing
+  expect(granted.ok()).toBe(true)
   await expect(grant).toHaveCount(0)
   // Finishing only adds the chosen agents: it never replaces the machine's list.
-  expect((await finishing).postDataJSON()).toEqual({ agentIds: [MAIN_AGENT_ID], add: true })
+  expect(granted.request().postDataJSON()).toEqual({ agentIds: [MAIN_AGENT_ID], add: true })
   const saved = (await workspace.api('/api/nodes')).find((node: { id: string }) => node.id === nodeId)
   expect(saved.agents.map((item: { id: string }) => item.id).sort()).toEqual([MAIN_AGENT_ID, nightShift.id].sort())
 })
@@ -813,7 +804,9 @@ test('native enrollment requires explicit people and native agent grants', async
   expect(callers.length).toBeGreaterThan(0)
   await dialog.getByLabel(callers[0].email, { exact: true }).check()
   await dialog.getByLabel('Enable native execution').check()
+  const saving = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith(`/nodes/${desktop}`))
   await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+  expect((await saving).ok()).toBe(true)
   await expect(dialog).toHaveCount(0)
   const configured = (await workspace.api('/api/nodes')).find((value: { id: string }) => value.id === desktop)
   expect(configured).toMatchObject({ nativeEnabled: true, nativeAccounts: [callers[0].id], slots: 6 })
@@ -823,17 +816,16 @@ test('native enrollment requires explicit people and native agent grants', async
   const main = grant.getByRole('checkbox', { name: /^Main agent/ })
   await expect(main).toBeDisabled()
   await expect(grant.locator('label').filter({ hasText: 'Main agent' })).toContainText('Runs in a Firecracker VM: set it to native execution on its page first')
-  const finishing = page.waitForRequest(request => request.method() === 'PUT' && new URL(request.url()).pathname.endsWith(`/nodes/${desktop}/agents`))
+  const finishing = page.waitForResponse(response => response.request().method() === 'PUT' && new URL(response.url()).pathname.endsWith(`/nodes/${desktop}/agents`))
   await grant.getByRole('checkbox', { name: /^Native worker/ }).check()
   await grant.getByRole('button', { name: 'Finish', exact: true }).click()
+  const granted = await finishing
+  expect(granted.ok()).toBe(true)
   await expect(grant).toHaveCount(0)
-  expect((await finishing).postDataJSON()).toEqual({ agentIds: [agent.id], add: true })
-  await expect(nodeRow(page, 'Native desktop')).toContainText('ublk is unavailable')
+  expect(granted.request().postDataJSON()).toEqual({ agentIds: [agent.id], add: true })
   const node = await openNode(page, 'Native desktop')
   await expect(node).toContainText('Native process')
-  await expect(node.getByRole('list', { name: 'Why Native desktop cannot take new work' })).toContainText('ublk is unavailable')
-  await expect(figure(node, 'Platform')).toContainText('ublk unavailable')
-  // Native ublk disks honor the node storage policy like VM disks.
+  // Native directories honor the node storage policy.
   await showSection(node, 'Storage')
   await expect(node.getByRole('button', { name: 'Edit storage settings', exact: true })).toBeVisible()
   await showSection(node, 'Settings')
@@ -1051,7 +1043,6 @@ test('previews node administrator powers and keeps failed transitions visibly bl
       os: 'linux',
       arch: 'x86_64',
       backend: 'native',
-      ublk: true,
       nativeModeProtocol: 1,
       kvm: false,
       cpu: 4,
@@ -1166,7 +1157,6 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
       os: 'linux',
       arch: 'x86_64',
       backend: 'native',
-      ublk: true,
       nativeModeProtocol: 1,
       kvm: false,
       cpu: 4,

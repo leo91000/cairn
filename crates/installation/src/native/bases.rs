@@ -27,7 +27,6 @@ use tokio_util::sync::CancellationToken;
 const CLONE_RESERVE: u64 = 16 * disk::MIB;
 const MAX_BASE_BYTES: u64 = 64 * 1024 * disk::MIB;
 const FORMAT: u8 = 3;
-const INLINE_FORMAT: u8 = 2;
 
 /// Root-only directory on the data pool. Nothing below it is ever bound into
 /// a workload: environments receive private clones under their own run.
@@ -98,10 +97,8 @@ pub(crate) struct Ready {
     reflink_bytes: Option<u64>,
     /// Physical allocation of the contents, measured once at publication.
     /// Cache budgets and trimming use it instead of walking the tree.
-    #[serde(default)]
     pub allocated_bytes: u64,
     /// Binds this record to the published contents directory on the pool.
-    #[serde(default)]
     contents_inode: u64,
     inputs: Inputs,
 }
@@ -339,48 +336,7 @@ impl Bases {
         Ok(Some(ready))
     }
 
-    /// Format 2 stored extracted contents beside the control record. Only an
-    /// existing durable initialization may read that layout after an upgrade.
-    async fn pinned_inline_base(
-        &self,
-        archives: &[Archive],
-        disk_mib: u64,
-        pending: &InitializingBase,
-    ) -> Result<Option<Ready>> {
-        let mut inputs = Inputs::new(archives, disk_mib, self.identity)?;
-        inputs.format = INLINE_FORMAT;
-        if inputs.key()? != pending.key {
-            return Ok(None);
-        }
-        let root = self.root().join(&pending.key);
-        let mut ready: Ready =
-            serde_json::from_slice(&tokio::fs::read(root.join("ready.json")).await?)?;
-        if ready.key != pending.key || ready.inputs != inputs {
-            return Err(Error::conflict("Pinned inline native base inputs changed."));
-        }
-        let source = root.join("contents");
-        let measured = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
-            if !std::fs::symlink_metadata(&source)?.is_dir() {
-                return Err(std::io::Error::other(
-                    "Pinned inline base is not a directory.",
-                ));
-            }
-            verify_cached_base(&root, &source)?;
-            clone_footprint(&source)
-        })
-        .await
-        .map_err(Error::internal)??;
-        ready.metadata_bytes = measured.saturating_add(CLONE_RESERVE);
-        if ready.metadata_bytes > MAX_BASE_BYTES {
-            return Err(Error::conflict(
-                "Pinned inline native base exceeds the cache limit.",
-            ));
-        }
-        Ok(Some(ready))
-    }
-
-    /// Recorded allocation of one cache entry. Legacy or unsealed entries have
-    /// no trusted record and are measured; they are removed at startup or trim.
+    /// Use the recorded allocation for sealed entries and measure incomplete builds.
     fn entry_bytes(&self, name: &str, control: &Path) -> Result<(u64, u64)> {
         let recorded = std::fs::read(control.join("ready.json"))
             .ok()
@@ -470,20 +426,10 @@ impl Bases {
         }
         candidates.sort();
         let mut freed = 0u64;
-        for (_, name, path, bytes, reclaimable) in candidates {
+        for (_, name, _, bytes, reclaimable) in candidates {
             if freed >= needed && total <= maximum {
                 break;
             }
-            let journal_lock = path.join("lazy/journal.lock");
-            let _reader = if journal_lock.exists() {
-                match crate::file_lock::exclusive(&journal_lock, "Native base is being read.") {
-                    Ok(owner) => Some(owner),
-                    Err(error) if error.status == 409 => continue,
-                    Err(error) => return Err(error),
-                }
-            } else {
-                None
-            };
             self.remove_entry(&name).await?;
             total = total.saturating_sub(bytes);
             // Reflinked clones may still share these extents; callers sample
@@ -727,7 +673,7 @@ impl Bases {
         atomic_write(&contents.join(".cairn-seed-complete"), b"native-base-v1").await?;
         workspace::own_tree_with_stop(contents, inputs.uid, inputs.gid, stop).await?;
         admission.lock().map_err(Error::internal)?.admit(0)?;
-        super::block::sync_opened(writeback).await?;
+        super::directory::sync_opened(writeback).await?;
 
         Ok(())
     }
@@ -752,7 +698,8 @@ impl Bases {
         let pending = initializing_base(&directory)?;
         if directory.join("directory.json").exists() {
             if let Some(pending) = pending {
-                let lease = environment::lock(&self.state, run, super::block::DISK_BUSY).await?;
+                let lease =
+                    environment::lock(&self.state, run, super::directory::DISK_BUSY).await?;
                 let record: Value = serde_json::from_slice(
                     &tokio::fs::read(lease.directory.join("directory.json")).await?,
                 )?;
@@ -777,11 +724,7 @@ impl Bases {
             }
             return Ok(false);
         }
-        if storage::runtime::exists(&directory)
-            || directory.join("resize-source").exists()
-            || root.join("initialized").exists()
-            || root.join("data").exists()
-        {
+        if root.join("initialized").exists() || root.join("data").exists() {
             if pending.is_some() {
                 return Err(Error::conflict(
                     "Prepared native initialization conflicts with retained storage.",
@@ -805,34 +748,22 @@ impl Bases {
         let size = plan["resources"]["diskMiB"]
             .as_u64()
             .ok_or_else(|| Error::bad("Missing native disk size."))?;
-        let inline = if let Some(pending) = &pending {
-            self.pinned_inline_base(&archives, size, pending).await?
-        } else {
-            None
-        };
-        let is_inline = inline.is_some();
-        let ready = if is_inline {
-            inline
-        } else {
-            self.lookup(&archives, size).await?
-        };
-        let Some(ready) = ready else {
+        let Some(ready) = self.lookup(&archives, size).await? else {
             if plan.get("nativeProjectBase").is_some() || pending.is_some() {
                 return Err(Error::conflict("Pinned native base is unavailable."));
             }
             return Ok(false);
         };
-        if !is_inline
-            && plan
-                .get("nativeProjectBase")
-                .is_some_and(|key| key != &ready.key)
+        if plan
+            .get("nativeProjectBase")
+            .is_some_and(|key| key != &ready.key)
         {
             return Err(Error::conflict("Pinned native base changed."));
         }
         if stop.is_cancelled() {
             return Err(Error::unavailable("Native base clone stopped."));
         }
-        let lease = environment::lock(&self.state, run, super::block::DISK_BUSY).await?;
+        let lease = environment::lock(&self.state, run, super::directory::DISK_BUSY).await?;
         private_dir(&root).await?;
         let workload = workspace::workload(&self.state, run)?;
         let pending = if let Some(pending) = pending {
@@ -890,13 +821,8 @@ impl Bases {
         super::quota::prepare(&self.state, &workload, size * disk::MIB).await?;
         let data = workload.join("data");
         let staging = workload.join("base.partial");
-        let source = if is_inline {
-            self.root().join(&ready.key).join("contents")
-        } else {
-            self.contents(&ready.key)
-        };
-        // Both monitored copy and verification check capacity before starting.
-        let reflink = !is_inline && self.reflink_enabled().await?;
+        let source = self.contents(&ready.key);
+        let reflink = self.reflink_enabled().await?;
         let capacity = super::directory::CopyCapacity::new(
             &self.state,
             &workload,
@@ -1167,7 +1093,7 @@ async fn remove_tree(path: &Path) -> Result<()> {
 /// Startup calls this after `recover_pins`, before admitting any plan, so a
 /// pin's link count reflects only durable environment intents. No connector
 /// can pin a base it has not looked up from this controller, and the warmer is
-/// not running yet. Pinned legacy entries remain for a later trim.
+/// not running yet.
 pub(crate) async fn recover_cache(state: &Path) -> Result<()> {
     let bases = Bases {
         data: PathBuf::new(),
@@ -1198,8 +1124,6 @@ pub(crate) async fn recover_cache(state: &Path) -> Result<()> {
             records.insert(name);
             continue;
         }
-        // Legacy records carry inline contents or an older format; current
-        // records need contents bound to their pool directory.
         let ready = tokio::fs::read(control.join("ready.json"))
             .await
             .ok()
@@ -1207,22 +1131,23 @@ pub(crate) async fn recover_cache(state: &Path) -> Result<()> {
         let contents = tokio::fs::symlink_metadata(bases.contents(&name))
             .await
             .ok();
-        let current = valid_key(&name)
-            && !control.join("contents").exists()
-            && ready.is_some_and(|ready| {
-                ready.inputs.format == FORMAT
-                    && ready.key == name
-                    && contents.as_ref().is_some_and(|contents| {
-                        contents.is_dir()
-                            && !contents.file_type().is_symlink()
-                            && contents.ino() == ready.contents_inode
-                    })
-            });
-        if current {
-            records.insert(name);
-        } else {
-            bases.remove_entry(&name).await?;
+        if let Some(ready) = ready {
+            if ready.inputs.format != FORMAT {
+                continue;
+            }
+            if valid_key(&name)
+                && ready.key == name
+                && contents.as_ref().is_some_and(|contents| {
+                    contents.is_dir()
+                        && !contents.file_type().is_symlink()
+                        && contents.ino() == ready.contents_inode
+                })
+            {
+                records.insert(name);
+                continue;
+            }
         }
+        bases.remove_entry(&name).await?;
     }
 
     let mut entries = match tokio::fs::read_dir(bases.pool()).await {
@@ -1442,68 +1367,6 @@ mod payload_size_tests {
         );
         assert!(super::super::quota::usage(&workload).unwrap() >= 64 * disk::MIB);
         super::super::quota::retire(&control).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn durable_format_two_intent_opens_its_inline_base_after_upgrade() {
-        let fixture = tempfile::tempdir().unwrap();
-        let bases = Bases {
-            data: fixture.path().join("data"),
-            state: fixture.path().join("state"),
-            identity: (1000, 1000),
-            build_entered: None,
-        };
-        let archive = Archive {
-            project_id: crate::config::id(),
-            revision: "a".repeat(40),
-            origin_hash: None,
-            key: "b".repeat(64),
-            hash: "c".repeat(64),
-            bytes: 1,
-            logical_bytes: 1,
-        };
-        let archives = [archive];
-        let mut inputs = Inputs::new(&archives, 128, bases.identity).unwrap();
-        inputs.format = INLINE_FORMAT;
-        let key = inputs.key().unwrap();
-        let record = bases.root().join(&key);
-        let contents = record.join("contents");
-        private_dir(&contents).await.unwrap();
-        std::fs::write(contents.join("payload"), b"old verified template").unwrap();
-        std::fs::write(
-            record.join("contents.digest"),
-            base_signature(&contents).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            record.join("ready.json"),
-            serde_json::to_vec(
-                &json!({ "key": key, "metadataBytes": CLONE_RESERVE, "inputs": inputs }),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let run = crate::config::id();
-        let attempt = crate::config::id();
-        let environment = environment::directory(&bases.state, &run).unwrap();
-        private_dir(&environment).await.unwrap();
-        std::fs::write(record.join("pin"), b"").unwrap();
-        std::fs::hard_link(
-            record.join("pin"),
-            environment.join(format!("{INITIALIZING_BASE}{key}.{attempt}.pin")),
-        )
-        .unwrap();
-
-        recover_cache(&bases.state).await.unwrap();
-        assert!(bases.lookup(&archives, 128).await.unwrap().is_none());
-        let intent = initializing_base(&environment).unwrap().unwrap();
-        let recovered = bases
-            .pinned_inline_base(&archives, 128, &intent)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(recovered.key, key);
-        assert!(recovered.metadata_bytes > CLONE_RESERVE);
     }
 
     #[tokio::test]

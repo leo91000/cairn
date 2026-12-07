@@ -202,12 +202,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         ("DELETE", ["runs", id]) => {
             let turn = crate::background_jobs::controller::stop_turn_query(request.uri().query())?;
             controller.stop_attempt_turn(id, turn).await?;
-            let mut result = controller.stopped_result(id).await;
-            if crate::runner::client_cleanup_result(&result, id).is_some() {
-                result["NativeCleanup"]["cleanupStatusProtocol"] =
-                    crate::runner::NATIVE_CLEANUP_STATUS_PROTOCOL.into();
-            }
-            result
+            controller.stopped_result(id).await
         }
         ("GET", ["runs", id, "cleanup-status"]) => controller.cleanup_status(id).await?,
         ("POST", ["runs", id, "wait"]) => {
@@ -311,40 +306,27 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
         }
         ("POST", ["disks", run, "storage-status"]) => {
             uuid(run)?;
-            let mut status = block::status(&controller.state, run).await?;
+            let mut status = directory::status(&controller.state, run).await?;
             if let Some(mounted) = controller.mounted.lock().await.get(*run) {
                 status["paused"] = mounted.volume.paused().into();
                 status["waitingFor"] = mounted.volume.cpu_pause_reason()?.into();
             }
             status
         }
-        ("POST", ["disks", run, action @ ("delete" | "prune")]) => {
+        ("POST", ["disks", run, "delete"]) => {
             uuid(run)?;
-            let operation = if *action == "delete" {
-                "native_storage_delete"
-            } else {
-                "native_storage_prune"
-            };
-            let _retirement = (*action == "delete")
-                .then(|| PendingDiskRetirement::begin(&controller.disk_retirements));
-            let _disk = disk::observed_lock(&controller.state, operation, run).await?;
-            let _staging = if *action == "delete" {
-                Some(disk::lock_staging(&controller.state, run).await?)
-            } else {
-                None
-            };
+            let _retirement = PendingDiskRetirement::begin(&controller.disk_retirements);
+            let _disk =
+                disk::observed_lock(&controller.state, "native_storage_delete", run).await?;
+            let _staging = disk::lock_staging(&controller.state, run).await?;
             super::super::cleanup::check(&controller.state, run)?;
             let value = input(request, 4096).await?;
-            let retirement = if *action == "delete" {
+            let retirement =
                 crate::storage::retirement::Retirement::begin(&controller.state, run, &value)
-                    .await?
-            } else {
-                None
-            };
+                    .await?;
             if let Some(retirement) = &retirement
                 && retirement.completed().await?
             {
-                erase_native_attempts(&controller, run, retirement.attempts(), true).await?;
                 return Ok(Json(json!({
                     "deleted": true,
                     "retirementId": retirement.id(),
@@ -358,69 +340,47 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 &root.join("owner.lock"),
                 "Native workspace is active.",
             )?;
-            let retired_grants = block::action(&controller.state, run, *action == "delete").await?;
-            let mut entries = tokio::fs::read_dir(&root).await?;
-            while let Some(entry) = entries.next_entry().await? {
-                if entry.file_name().to_string_lossy().starts_with("stale-")
-                    && entry.file_type().await?.is_dir()
-                {
-                    tokio::fs::remove_dir_all(entry.path()).await?;
+            directory::delete(&controller.state, run).await?;
+            for entry in [
+                "data",
+                "workload",
+                "docker-runtime",
+                "initialized",
+                "resources.json",
+                "attempt",
+                "runtime.json",
+                "block-initialized",
+                "file-owner.json",
+                "block-seeding",
+                "directory.json",
+                "base.partial",
+                "view.json",
+            ] {
+                let path = root.join(entry);
+                match tokio::fs::symlink_metadata(&path).await {
+                    Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(path).await?,
+                    Ok(_) => tokio::fs::remove_file(path).await?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
                 }
             }
-            if *action == "delete" {
-                for entry in [
-                    "data",
-                    "workload",
-                    "docker-runtime",
-                    "initialized",
-                    "resources.json",
-                    "attempt",
-                    "runtime.json",
-                    "block-initialized",
-                    "file-owner.json",
-                    "block-seeding",
-                    "block-restore.pending.json",
-                    "tmp",
-                    "directory.json",
-                    "directory-conversion",
-                    "directory-conversion-verified",
-                    "base.partial",
-                    "view.json",
-                ] {
-                    let path = root.join(entry);
-                    match tokio::fs::symlink_metadata(&path).await {
-                        Ok(meta) if meta.is_dir() => tokio::fs::remove_dir_all(path).await?,
-                        Ok(_) => tokio::fs::remove_file(path).await?,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            }
-            if *action == "delete" {
-                controller.bootstrap.forget(run);
-                let staging = controller.data.join("runs");
-                let stage = staging.join(run);
-                if tokio::fs::try_exists(&stage).await?
-                    && !tokio::fs::try_exists(
-                        stage.join(crate::conversation_deletion::retired::MANAGER_NAMESPACE),
-                    )
-                    .await?
-                {
-                    tokio::fs::remove_dir_all(&stage).await?;
-                }
-                // A previous delete may have removed the entry before its
-                // directory sync failed. A successful retry must sync it too.
-                if tokio::fs::try_exists(&staging).await? {
-                    tokio::fs::File::open(&staging).await?.sync_all().await?;
-                }
-                erase_native_attempts(
-                    &controller,
-                    run,
-                    retirement.as_ref().map_or(&[], |value| value.attempts()),
-                    false,
+            controller.bootstrap.forget(run);
+            let staging = controller.data.join("runs");
+            let stage = staging.join(run);
+            if tokio::fs::try_exists(&stage).await?
+                && !tokio::fs::try_exists(
+                    stage.join(crate::conversation_deletion::retired::MANAGER_NAMESPACE),
                 )
-                .await?;
+                .await?
+            {
+                tokio::fs::remove_dir_all(&stage).await?;
             }
+            // A previous delete may have removed the entry before its
+            // directory sync failed. A successful retry must sync it too.
+            if tokio::fs::try_exists(&staging).await? {
+                tokio::fs::File::open(&staging).await?.sync_all().await?;
+            }
+            erase_native_attempts(&controller, run).await?;
             for directory in [
                 controller.state.join("roots"),
                 controller.data.join("runner-plans"),
@@ -431,16 +391,14 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             }
             if let Some(retirement) = &retirement {
                 retirement.commit(&root).await?;
-            } else if *action == "delete" {
+            } else {
                 // A permanent purge also returns a physical-capacity receipt.
                 tokio::fs::File::open(&root).await?.sync_all().await?;
             }
             json!({
-                "deleted": *action == "delete",
-                "pruned": *action == "prune",
-                "retiredGrants": retired_grants,
+                "deleted": true,
                 "retirementId": retirement.as_ref().map(crate::storage::retirement::Retirement::id),
-                "poolStamp": (*action == "delete").then(crate::nodes::disk_capacity::PoolStamp::capture).flatten(),
+                "poolStamp": crate::nodes::disk_capacity::PoolStamp::capture(),
             })
         }
         ("POST", ["runs", id, "artifact"]) => {

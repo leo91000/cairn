@@ -45,7 +45,6 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
     var error by remember(run.id) { mutableStateOf<String?>(null) }
     var saved by remember(run.id) { mutableStateOf<String?>(null) }
     var privilegeError by remember(run.id) { mutableStateOf(false) }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     var placementRevision by remember(run.id) { mutableIntStateOf(0) }
     LaunchedEffect(run.id, placementRevision) {
         try {
@@ -78,20 +77,12 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
             delay(3000)
         }
     }
-    // Recovery ages are shown to the minute, so a slow clock is enough.
-    LaunchedEffect(run.id) {
-        while (true) {
-            delay(30_000)
-            now = System.currentTimeMillis()
-        }
-    }
     // With only the master runner there is nothing to choose, so stay out of the way unless
     // something happens.
     val relevant =
         (run.nodeId != null && run.nodeId != LOCAL_NODE_ID) ||
             placement.nodes.any { !it.local } ||
             run.nodeState != null ||
-            run.movementError != null ||
             run.restoredAt != null ||
             run.capacityWaitUntil != null ||
             run.storage?.mode == "on-demand" ||
@@ -117,17 +108,14 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
             }
         }
     }
-    val dirty = run.storage?.dirtyBytes ?: 0L
-    val failed = run.movementError != null || run.storage?.waitingFor == "integrity"
-    val pending = dirty > 0 || run.storage?.waitingFor != null
+    val failed = run.storage?.waitingFor == "integrity"
+    val pending = run.storage?.waitingFor != null
     val sync =
         when {
-            run.movementError != null -> "Déplacement en échec"
             run.storage?.waitingFor != null -> storageState(run.storage.waitingFor)
             exclusive != null -> "Suspendue pour une réservation exclusive"
             run.nodeState != null -> nodeStates[run.nodeState] ?: run.nodeState
             run.capacityWaitUntil != null -> "En attente de capacité"
-            dirty > 0 -> "${formatBytes(dirty)} à consolider"
             else -> "Disque local"
         }
     val tone =
@@ -206,32 +194,11 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
                 Text("Stockage local", style = MaterialTheme.typography.titleSmall)
                 Text(sync, color = tone)
                 run.storage?.localBytes?.let { local ->
-                    LinearProgressIndicator(
-                        progress = {
-                            if (local > 0)
-                                ((local - dirty).coerceAtLeast(0).toFloat() / local).coerceIn(
-                                    0f,
-                                    1f,
-                                )
-                            else 0f
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        trackColor =
-                            if (dirty > 0) tone else MaterialTheme.colorScheme.surfaceVariant,
-                    )
                     Text(
-                        "${formatBytes(local)} sur cette node · ${formatBytes(dirty)} à consolider",
+                        "${formatBytes(local)} sur cette node",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                if (dirty > 0)
-                    Text(
-                        "Le journal est durable sur cette node et se consolide localement en arrière-plan" +
-                            (run.storage?.dirtySince?.let { " (${relativeAge(it, now)})" } ?: "") +
-                            ". Aucune copie distante du disque.",
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                run.movementError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 run.restoredAt?.let {
                     Text(
                         "Reprise depuis un point du ${date(it)} ; le chat plus récent reste visible."

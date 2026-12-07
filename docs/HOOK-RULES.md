@@ -204,8 +204,7 @@ a plugin's payload cannot supply or lower it. A tool call that makes the service
 a plugin event again is not a chain Cairn can follow: the hourly caps bound it.
 
 An agent's **Run now** carries the depth of its current turn into the Clock
-triggering. Automatic turns of migrated missions preserve the saved chain depth.
-A person who saves the migrated rule establishes a new origin for future turns.
+triggering.
 Manual context compaction leaves the chain and the turn's reported outcome intact.
 
 ### Clock

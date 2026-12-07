@@ -65,19 +65,17 @@ affected code and the full qualification workflows for specialist coverage:
   the `node-checks` and `native-runtime` qualifications in that workflow, plus
   [storage measurements](../JOURNAL-RECOVERY.md#qualification) when applicable.
   The native candidate fixture starts the installed `node-daemon` entry point
-  against an offline loopback master and observes its heartbeat; the immutable
-  reference keeps its original controller entry point. This exercises pre-runtime
-  legacy IO initialization during conversion without a production connection.
+  against an offline loopback master and observes its heartbeat. The immutable
+  reference keeps its original controller entry point.
 - Firecracker changes require `scripts/ci/test-firecracker-discard.sh` where
   relevant. Container/release changes require the corresponding image smoke
-  tests. Use disposable infrastructure with the required KVM/ublk capabilities.
+  tests. Use disposable infrastructure with the required KVM capabilities.
 
 If the local host cannot execute a required qualification, run the appropriate
 GitHub workflow manually on the branch and wait for its result.
 For a full validation-only run, `native-reference=<full SHA>` explicitly selects
 the immutable native comparison. Without it a manual run compares its first
-parent, which may already use the candidate's storage format. Legacy-conversion
-qualification must name a known journal-format reference; record both exact SHAs.
+parent. Record both exact SHAs.
 The reference selector validates a nonzero full SHA and archives that revision's
 fixture, without modifying its lifecycle assertions. A manual run can
 provide test evidence for the PR; it cannot supply reusable release provenance.
@@ -323,7 +321,7 @@ The eight native memory/garbage preparation tests run after the candidate
 qualifier has been produced and verified. Their explicit
 `CAIRN_TEST_NATIVE_QUALIFIER` points to that candidate's existing binary; the
 diagnostic route reuses the pinned pair build, and the normal route reuses its
-downloaded candidate. Host/venv/ublk preparation and Rust/libclang setup still
+downloaded candidate. Host/venv preparation and Rust/libclang setup still
 precede compilation. Diagnostic preparation tests share the job's existing
 clock and evidence reserve.
 

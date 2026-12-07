@@ -82,7 +82,6 @@ abstract class NodePlacementCases {
                 capabilities =
                     NodeCapabilities(
                         backend = NATIVE_BACKEND,
-                        ublk = true,
                         os = "",
                         arch = "",
                         cpu = 1,
@@ -614,17 +613,10 @@ abstract class NodePlacementCases {
                 grant["agentIds"]!!.jsonArray.map { it.jsonPrimitive.content },
             )
             assertEquals(JsonPrimitive(true), grant["add"])
-            // The ublk storage policy applies to native disks; technical details name ublk.
+            // The storage policy applies to native directories.
             compose.onNodeWithText("Voir les détails de Desk").performScrollTo().performClick()
             compose.onNodeWithText("Stockage").performScrollTo().assertExists()
             compose.onNodeWithText("Détails techniques").performScrollTo().performClick()
-            compose.onNodeWithText("disque · ublk indisponible", substring = true).assertExists()
-            compose
-                .onNodeWithText(
-                    "ublk indisponible : cette node a besoin d’un runtime natif à jour",
-                    substring = true,
-                )
-                .assertExists()
             compose.onNodeWithText("Révoquer").performScrollTo().performClick()
             compose.onNodeWithText("grep ^/var/lib/cairn-native/", substring = true).assertExists()
             compose.onNodeWithText("Copier la commande").performScrollTo().assertIsDisplayed()
@@ -782,7 +774,7 @@ abstract class NodePlacementCases {
                                         )
                                     )
                                 path == "/api/installations/fixture/api/overview" -> "{}"
-                                path.endsWith("/models") -> "{}"
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 path.endsWith("/agents") ->
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(emptyList())
@@ -924,7 +916,7 @@ abstract class NodePlacementCases {
                                             )
                                         )
                                     )
-                                path.endsWith("/models") -> """{"models":[]}"""
+                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else ->
                                     if (
                                         request.requestUrl
@@ -1175,8 +1167,6 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Suspendue (exclusivité)").assertExists()
-            compose.runOnIdle { run.value = run.value.copy(movementError = "Transfert impossible") }
-            compose.onNodeWithText("Déplacement en échec").assertExists()
             compose.onNodeWithText("Node : Runner du master").performClick()
             compose.onNodeWithText("Compilation Android").assertExists()
             compose.onNodeWithText("Réservation jusqu’au", substring = true).assertExists()
@@ -1185,7 +1175,6 @@ abstract class NodePlacementCases {
                     "La reprise est automatique après la libération, dès que la node est disponible."
                 )
                 .assertExists()
-            compose.onNodeWithText("Transfert impossible").assertExists()
             capture("exclusive-suspended-run")
             compose.onNodeWithContentDescription("Fermer Node d’exécution").performClick()
             compose.runOnIdle { run.value = run.value.copy(status = "failed") }
@@ -1205,7 +1194,7 @@ abstract class NodePlacementCases {
                         val body =
                             when (request.path!!.substringBefore('?')) {
                                 "/api/installations/fixture/api/nodes/placement/beac7d45-75ca-544c-a4f6-a61c1e5787f2" ->
-                                    """{"nodes":[{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"Bureau GPU","status":"online","capabilities":{"backend":"native","ublk":true},"nativeModeStatus":"${privilegeStatus.get()}","nativeModeObserved":{"mode":"${if (privilegeStatus.get() == "applied") "administrator" else "protected"}"}}]}"""
+                                    """{"nodes":[{"id":"aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503","name":"Bureau GPU","status":"online","capabilities":{"backend":"native"},"nativeModeStatus":"${privilegeStatus.get()}","nativeModeObserved":{"mode":"${if (privilegeStatus.get() == "applied") "administrator" else "protected"}"}}]}"""
                                 "/api/installations" -> beaconInstallationsFixture()
                                 "/api/account/session" -> beaconAccountFixture("fixture")
                                 "/api/installations/fixture/api/overview" ->
@@ -1247,7 +1236,7 @@ abstract class NodePlacementCases {
                         status = "running",
                         nodeId = "aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503",
                         executionBackend = "native",
-                        storage = RunStorage(mode = "native", dirtyBytes = 0),
+                        storage = RunStorage(mode = "native"),
                         taskId = "",
                     )
                 )
@@ -1264,16 +1253,11 @@ abstract class NodePlacementCases {
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Disque local").fetchSemanticsNodes().isNotEmpty()
             }
-            // Native ublk disks synchronize while running, like VM disks.
+            // Native directories synchronize while running, like VM disks.
             compose.runOnIdle {
-                run.value = run.value.copy(storage = RunStorage(mode = "on-demand", dirtyBytes = 0))
+                run.value = run.value.copy(storage = RunStorage(mode = "on-demand"))
             }
             compose.onNodeWithText("Disque local").assertExists()
-            compose.runOnIdle {
-                run.value =
-                    run.value.copy(storage = RunStorage(mode = "on-demand", dirtyBytes = 4096))
-            }
-            compose.onNodeWithText("4 Kio à consolider").assertExists()
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Node : Bureau GPU").fetchSemanticsNodes().isNotEmpty()
             }
@@ -1325,7 +1309,7 @@ abstract class NodePlacementCases {
         )
 
     @Test
-    fun ownerCanPreferOrPinAnAuthorizedNodeAndSeeSynchronizationAge() {
+    fun ownerCanPreferOrPinAnAuthorizedNode() {
         val expired = mutableStateOf(false)
         MockWebServer().use { server ->
             val saved = CopyOnWriteArrayList<JsonObject>()
@@ -1429,8 +1413,6 @@ abstract class NodePlacementCases {
                                         RunStorage(
                                             mode = "on-demand",
                                             localBytes = 191392768,
-                                            dirtyBytes = 183890000,
-                                            dirtySince = System.currentTimeMillis() - 60000,
                                         ),
                                     taskId = "",
                                 ),
@@ -1446,9 +1428,7 @@ abstract class NodePlacementCases {
             }
             compose.onNodeWithText("Node : Mon serveur").performClick()
             compose.onNodeWithText("Fichiers chargés à la demande").assertExists()
-            compose
-                .onNodeWithText("182,5 Mio sur cette node · 175,4 Mio à consolider")
-                .assertExists()
+            compose.onNodeWithText("182,5 Mio sur cette node").assertExists()
             capture("execution-sheet")
             compose.onNodeWithText("Enregistrer").performScrollTo().assertIsNotEnabled()
             compose.onNodeWithText("Préférer").performClick()
@@ -1483,9 +1463,6 @@ abstract class NodePlacementCases {
                 saved[1]["selection"]?.jsonObject?.get("pinnedNodeId")?.jsonPrimitive?.content,
             )
             assertEquals(JsonNull, saved[1]["selection"]?.jsonObject?.get("preferredNodeId"))
-            compose
-                .onNodeWithText("Le journal est durable sur cette node", substring = true)
-                .assertExists()
             compose.onNodeWithText("Préférence enregistrée", substring = true).assertExists()
             // Changing node discards files; it does not require a published recovery point.
             compose.onNodeWithText("Déplacer…").performScrollTo().performClick()

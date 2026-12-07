@@ -8,18 +8,12 @@ import kotlinx.serialization.Serializable
 data class NodeDiskAccounting(
     val capturedAt: Long,
     val hostFreeBytes: Long,
-    val hostReserveBytes: Long,
     val localBytes: Long,
-    val poolReserveBytes: Long,
-    val unconsolidatedBytes: Long,
     val unusedGrantedBytes: Long,
 ) {
     init {
         require(hostFreeBytes >= 0L)
-        require(hostReserveBytes >= 0L)
         require(localBytes >= 0L)
-        require(poolReserveBytes >= 0L)
-        require(unconsolidatedBytes >= 0L)
         require(unusedGrantedBytes >= 0L)
     }
 }

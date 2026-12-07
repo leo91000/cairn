@@ -50,8 +50,7 @@ CREATE TABLE IF NOT EXISTS conversation_entry_writers(
  digest TEXT NOT NULL CHECK(length(digest)=64),
  writer TEXT NOT NULL CHECK(writer IN ('person','rule','agent','unknown')),
  account_id TEXT,
- rule_id TEXT,
- written_at INTEGER NOT NULL CHECK(written_at BETWEEN 0 AND 9007199254740991)
+ rule_id TEXT
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS conversation_entry_writers_chat ON conversation_entry_writers(chat_id);
 CREATE TABLE IF NOT EXISTS conversation_turn_entries(
@@ -340,16 +339,6 @@ pub(crate) fn record_message_before_change(db: &Db<'_>, message: &Message) -> Re
     Ok(())
 }
 
-/// Delivery state changes do not update the time of the last content entry.
-pub(crate) fn message_written_after(db: &Db<'_>, message: &Message, at: i64) -> Result<bool> {
-    Ok(db
-        .0
-        .prepare_cached(
-            "SELECT 1 FROM conversation_entry_writers WHERE chat_id=? AND message_id=? AND written_at>?",
-        )?
-        .exists(params![message.chat_id, message.id, at])?)
-}
-
 /// Attests who wrote a message as it is now stored: sent, edited or answered.
 pub(crate) fn record_message(
     db: &Db<'_>,
@@ -362,8 +351,8 @@ pub(crate) fn record_message(
         "Message not found",
     )?;
     let (kind, account, rule) = writer.columns();
-    db.0.prepare_cached("INSERT INTO conversation_entry_writers VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET chat_id=excluded.chat_id,digest=excluded.digest,writer=excluded.writer,account_id=excluded.account_id,rule_id=excluded.rule_id,written_at=excluded.written_at")?
-        .execute(params![message, conversation, entry_digest(&stored)?, kind, account, rule, now()])?;
+    db.0.prepare_cached("INSERT INTO conversation_entry_writers VALUES(?,?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET chat_id=excluded.chat_id,digest=excluded.digest,writer=excluded.writer,account_id=excluded.account_id,rule_id=excluded.rule_id")?
+        .execute(params![message, conversation, entry_digest(&stored)?, kind, account, rule])?;
     record_entry(db, conversation, writer)
 }
 
