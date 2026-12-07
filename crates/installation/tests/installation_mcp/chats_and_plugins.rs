@@ -257,7 +257,7 @@ async fn both_mcp_endpoints_list_current_chat_account_waits() {
     let s = service(&root).await;
     let main = enabled_main(&s).await;
     let (target, configuration) = active_run(&s, &main).await;
-    let chat_id = text(&target, "taskId");
+    let chat_id = text(&target, "chatId");
     for required in [None, Some(cairn_contracts::AgentProvider::Codex)] {
         s.store
             .change_run(
@@ -653,7 +653,7 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
     let main = enabled_main(&s).await;
     let (_, configuration) = active_run(&s, &main).await;
     let (target, _) = active_run(&s, &main).await;
-    let chat_id = text(&target, "taskId");
+    let chat_id = text(&target, "chatId");
     let artifact_id = uuid::Uuid::new_v4().to_string();
     let data = (0..220_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
     let digest = {
@@ -878,7 +878,7 @@ async fn chat_questions_redact_private_answers_and_content_chunks_detect_changes
     let main = enabled_main(&s).await;
     let (_, configuration) = active_run(&s, &main).await;
     let (target, _) = active_run(&s, &main).await;
-    let chat_id = text(&target, "taskId").to_owned();
+    let chat_id = text(&target, "chatId").to_owned();
     let question_id = "a".repeat(64);
     s.question_receive(
         target["id"].as_str().unwrap(),
@@ -1024,7 +1024,7 @@ async fn deleted_conversations_reject_timeline_content_on_both_mcp_surfaces() {
         )
         .await
         .unwrap();
-    let chat_id = text(&target, "taskId").to_owned();
+    let chat_id = text(&target, "chatId").to_owned();
 
     let timeline = call(
         &s,

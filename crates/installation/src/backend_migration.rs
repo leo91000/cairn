@@ -564,7 +564,7 @@ mod tests {
             .transaction(|db| {
                 let run = id();
                 db.add_run_fixture(&json!({
-                    "id": run, "taskId": run, "status": "succeeded",
+                    "id": run, "chatId": run, "status": "succeeded",
                     "recoveryPending": true
                 }))?;
                 let attempt = id();
@@ -618,7 +618,7 @@ mod tests {
             db.save_agent(&serde_json::from_value(parent_agent.clone())?)?;
             let parent_run = json!({
                 "id": parent,
-                "taskId": "fixture",
+                "chatId": "fixture",
                 "status": RunStatus::Running,
                 "createdAt": now(),
                 "snapshot": { "agent": parent_agent },

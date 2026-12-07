@@ -115,7 +115,7 @@ abstract class PlanTurnCases {
                     id = CHAT,
                     title = "Plan avec pièce refusée",
                     agentId = MAIN_AGENT_ID,
-                    run = Run(id = "run", taskId = CHAT, status = "succeeded"),
+                    run = Run(id = "run", chatId = CHAT, status = "succeeded"),
                 )
             val proposal =
                 RunEvent(
@@ -191,15 +191,15 @@ abstract class PlanTurnCases {
                     run =
                         Run(
                             id = "run",
-                            taskId = CHAT,
+                            chatId = CHAT,
                             status = "succeeded",
                             snapshot =
                                 Snapshot(
-                                    task =
-                                        build.cairn.contracts.RunTaskSnapshot(
+                                    chat =
+                                        build.cairn.contracts.RunChatSnapshot(
                                             agentId = MAIN_AGENT_ID,
                                             id = "00000000-0000-4000-8000-000000000000",
-                                            name = "Composeur",
+                                            title = "Composeur",
                                             prompt = "",
                                         ),
                                     agent = newAgent().copy(provider = "claude"),
@@ -373,15 +373,15 @@ abstract class PlanTurnCases {
                     run =
                         Run(
                             id = "run",
-                            taskId = CHAT,
+                            chatId = CHAT,
                             status = "succeeded",
                             snapshot =
                                 Snapshot(
-                                    task =
-                                        build.cairn.contracts.RunTaskSnapshot(
+                                    chat =
+                                        build.cairn.contracts.RunChatSnapshot(
                                             agentId = MAIN_AGENT_ID,
                                             id = "00000000-0000-4000-8000-000000000000",
-                                            name = "Intention Plan",
+                                            title = "Intention Plan",
                                             prompt = "",
                                         ),
                                     agent = newAgent().copy(provider = "opencode"),
@@ -501,7 +501,7 @@ abstract class PlanTurnCases {
                     id = CHAT,
                     title = "Reprise du plan",
                     agentId = MAIN_AGENT_ID,
-                    run = Run(id = "run", taskId = CHAT, status = "succeeded"),
+                    run = Run(id = "run", chatId = CHAT, status = "succeeded"),
                 )
             fun proposal(id: Long) =
                 RunEvent(
@@ -587,7 +587,7 @@ abstract class PlanTurnCases {
                     title = "Révision du plan",
                     agentId = MAIN_AGENT_ID,
                     paused = status == "queued",
-                    run = Run(id = "run", taskId = CHAT, status = runStatus),
+                    run = Run(id = "run", chatId = CHAT, status = runStatus),
                     messages =
                         if (status == null) emptyList()
                         else

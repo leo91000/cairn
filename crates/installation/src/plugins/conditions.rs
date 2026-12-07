@@ -914,7 +914,7 @@ mod tests {
                 db.save_plugin_instance(&instance)?;
                 db.save_agent(&profile)?;
                 let captured_run = json!({
-                    "id": "run", "taskId": "task", "status": "succeeded", "createdAt": now(),
+                    "id": "run", "chatId": "task", "status": "succeeded", "createdAt": now(),
                     "snapshot": { "agent": source }, "chatExecution": { "messageId": "message" },
                 });
                 db.add_run_fixture(&captured_run)?;
@@ -998,7 +998,7 @@ mod tests {
                 db.save_agent(&profile)?;
                 let run = json!({
                     "id": "run",
-                    "taskId": "task",
+                    "chatId": "task",
                     "status": "succeeded",
                     "createdAt": now(),
                     "snapshot": { "agent": { "id": agent } },

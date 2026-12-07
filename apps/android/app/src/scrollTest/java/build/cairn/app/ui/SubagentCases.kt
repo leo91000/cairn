@@ -118,7 +118,7 @@ abstract class SubagentCases {
                             id = "run",
                             status = "running",
                             startedAt = now - 90_000,
-                            taskId = "",
+                            chatId = "",
                         ),
                 )
             var serial = 0L

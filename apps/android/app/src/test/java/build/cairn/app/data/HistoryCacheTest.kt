@@ -39,7 +39,7 @@ class HistoryCacheTest {
     @Test
     fun `run logs of the session go while conversations, the list and other sessions stay`() =
         runBlocking {
-            val run = Run(id = "r", status = "succeeded", taskId = "")
+            val run = Run(id = "r", status = "succeeded", chatId = "")
             val cache = cache()
             val conversation = cache.key("origin", "session", "/chats/c/stream")
             val list = cache.key("origin", "session", "/chats/stream")
@@ -79,7 +79,7 @@ class HistoryCacheTest {
 
     @Test
     fun `a saved conversation stores its chat run once and reads it back`() = runBlocking {
-        val run = Run(id = "r", status = "succeeded", taskId = "")
+        val run = Run(id = "r", status = "succeeded", chatId = "")
         val saved = record().copy(state = LiveState(run = run, chat = Chat(id = "c", run = run)))
         cache().save("run", saved, true)
         val file = directory.root.listFiles()!!.single { it.name == "run" }

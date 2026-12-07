@@ -215,7 +215,7 @@ async fn project_deletion_keeps_current_reference_rules_and_historical_snapshots
     );
     let run = json!({
         "id": cairn_installation::config::id(),
-        "taskId": "snapshot",
+        "chatId": "snapshot",
         "status": "running",
         "createdAt": 0,
         "snapshot": { "projects": [project] },

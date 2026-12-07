@@ -280,7 +280,7 @@ mod tests {
         for value in corpus["allocations"].as_array().unwrap() {
             let resources: ExecutionResources = serde_json::from_value(value.clone()).unwrap();
             let run: Run = serde_json::from_value(serde_json::json!({
-                "id": "allocation-run", "taskId": "mission", "status": "running",
+                "id": "allocation-run", "chatId": "mission", "status": "running",
                 "resources": value,
             }))
             .unwrap();

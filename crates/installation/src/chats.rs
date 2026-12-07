@@ -22,7 +22,7 @@ use crate::{
     error::{Error, Result, required},
     provider::Provider,
     run_status::RunStatus,
-    service::{Service, task_projects},
+    service::{Service, chat_projects},
     store::Db,
     validation::text,
 };
@@ -787,7 +787,7 @@ fn require_sendable(
         "This agent is no longer available.",
     )?;
     crate::nodes::require_node(&agent)?;
-    task_projects(&agent, &serde_json::to_value(chat)?, &db.projects()?)?;
+    chat_projects(&agent, &serde_json::to_value(chat)?, &db.projects()?)?;
     if let Some(run) = db.run(chat.run_id.as_deref().unwrap_or(""))? {
         require_workspace_not_cleaned(&run)?;
     }
@@ -1220,7 +1220,7 @@ pub(crate) fn create_as_writer(
         "lastActivityAt": created_at,
     });
     crate::native::policy::authorize_chat(db, &mut chat, origin)?;
-    task_projects(&agent, &chat, &db.projects()?)?;
+    chat_projects(&agent, &chat, &db.projects()?)?;
     let chat: Conversation = serde_json::from_value(chat)?;
     let saved = db.save_conversation(&chat)?;
     crate::conversation_writers::record_creation(db, &saved, writer)?;

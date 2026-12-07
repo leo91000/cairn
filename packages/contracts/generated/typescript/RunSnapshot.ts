@@ -2,12 +2,12 @@
 import type { Agent } from './Agent'
 import type { NativeConfigurationSnapshot } from './NativeConfigurationSnapshot'
 import type { Project } from './Project'
+import type { RunChatSnapshot } from './RunChatSnapshot'
 import type { RunSkill } from './RunSkill'
-import type { RunTaskSnapshot } from './RunTaskSnapshot'
 
 export interface RunSnapshot {
   nativeConfiguration?: NativeConfigurationSnapshot | null
-  task: RunTaskSnapshot
+  chat: RunChatSnapshot
   agent: Agent
   project: Project | null
   projects: Array<Project>

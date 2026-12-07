@@ -55,8 +55,8 @@ class WorkspaceJourneyTest {
         MockWebServer().use { server ->
             val mutations = CopyOnWriteArrayList<Pair<String, String>>()
             val obsoleteRequests = CopyOnWriteArrayList<String>()
-            val task =
-                """{"id":"00000000-0000-4000-8000-000000000099","name":"Conversation","prompt":"Vérifier les changements","agentId":"$MAIN_AGENT_ID"}"""
+            val chatSnapshot =
+                """{"id":"00000000-0000-4000-8000-000000000099","title":"Conversation","prompt":"Vérifier les changements","agentId":"$MAIN_AGENT_ID"}"""
             server.dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
@@ -190,10 +190,10 @@ class WorkspaceJourneyTest {
                                                                     status = "running",
                                                                     snapshot =
                                                                         Snapshot(
-                                                                            task =
+                                                                            chat =
                                                                                 wireJson
                                                                                     .decodeFromString(
-                                                                                        task
+                                                                                        chatSnapshot
                                                                                     ),
                                                                             agent =
                                                                                 Agent(
@@ -225,7 +225,7 @@ class WorkspaceJourneyTest {
                                                                                         "Reviewer",
                                                                                 ),
                                                                         ),
-                                                                    taskId = "",
+                                                                    chatId = "",
                                                                 )
                                                         ),
                                                         false,
@@ -245,7 +245,7 @@ class WorkspaceJourneyTest {
                                 "/api/installations/fixture/api/overview" ->
                                     """{"runsByStatus":{},"agents":1,"projects":1,"hookRules":0,"concurrency":1}"""
                                 "/api/installations/fixture/api/runs/run" ->
-                                    """{"id":"run","taskId":"00000000-0000-4000-8000-000000000099","status":"running","snapshot":{"task":$task,"agent":${wireJson.encodeToString(newAgent().copy(name = "Reviewer"))},"project":null,"projects":[{"id":"46d045dd-9bce-51e3-8a99-65aa9384efc9","name":"Cairn","path":"/fixtures/cairn","origin":"","revision":"fixture","createdAt":0}]}}"""
+                                    """{"id":"run","chatId":"00000000-0000-4000-8000-000000000099","status":"running","snapshot":{"chat":$chatSnapshot,"agent":${wireJson.encodeToString(newAgent().copy(name = "Reviewer"))},"project":null,"projects":[{"id":"46d045dd-9bce-51e3-8a99-65aa9384efc9","name":"Cairn","path":"/fixtures/cairn","origin":"","revision":"fixture","createdAt":0}]}}"""
                                 "/api/installations/fixture/api/runs/run/events" ->
                                     """[{"id":1,"createdAt":1789315200000,"type":"run.started","text":"Le worker démarre la mission"}]"""
                                 else -> {

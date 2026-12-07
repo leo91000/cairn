@@ -107,7 +107,7 @@ async fn shutdown_drains_an_antigravity_refusal_before_retiring_the_relay() {
         });
     let (root, service) = service_with_runner("unused", url).await;
     let id = crate::config::id();
-    let row = json!({ "id": id, "taskId": id, "status": "running" });
+    let row = json!({ "id": id, "chatId": id, "status": "running" });
     service
         .store
         .transaction(move |db| db.add_run_fixture(&row).map(|_| ()))
@@ -191,7 +191,7 @@ async fn rpc_flood_on_service(
     report_probe: Option<Arc<output::Probe>>,
 ) {
     let id = crate::config::id();
-    let row = json!({ "id": id, "taskId": id, "status": "running" });
+    let row = json!({ "id": id, "chatId": id, "status": "running" });
     service
         .store
         .transaction(move |db| db.add_run_fixture(&row).map(|_| ()))
@@ -559,7 +559,7 @@ async fn actual_attempt_cleanup_precedes_same_account_refresh_and_real_account_s
     previous.enabled = false;
     s.store.save_coding_account(&previous).await.unwrap();
     let id = old.run_id.clone();
-    let row = json!({ "id": id, "taskId": id, "status": "running" });
+    let row = json!({ "id": id, "chatId": id, "status": "running" });
     s.store
         .transaction(move |db| db.add_run_fixture(&row).map(|_| ()))
         .await

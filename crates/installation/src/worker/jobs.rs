@@ -708,7 +708,7 @@ mod tests {
         let job = "77d595dc-97b7-4c13-923d-e163baf49ea8";
         store
             .transaction(move |db| {
-                db.add_run_fixture(&json!({"id":"run","taskId":"task","status":"running"}))?;
+                db.add_run_fixture(&json!({"id":"run","chatId":"task","status":"running"}))?;
                 db.0.execute(
                     "INSERT INTO background_jobs VALUES('request','run','attempt',?,'hash',NULL)",
                     [job],
@@ -779,7 +779,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(|db| {
-            db.add_run_fixture(&json!({ "id":"run", "taskId":"task", "status":"running" }))?;
+            db.add_run_fixture(&json!({ "id":"run", "chatId":"task", "status":"running" }))?;
             db.0.execute("INSERT INTO background_jobs VALUES('request','run','attempt','77d595dc-97b7-4c13-923d-e163baf49ea8','hash',?)",[serde_json::to_string(&Outcome::Finished { disk_error: None, disk_recovery: None, receipt: crate::background_jobs::Receipt { exit_code:Some(0),signal:None,elapsed_ms:1,stopped:false,timed_out:false,log_tail:"done".into(),log_truncated:false } })?])?;
             let run = json!({"id":"run"});
             assert!(access(db,&json!({"id":"another"}),"77d595dc-97b7-4c13-923d-e163baf49ea8").is_err());

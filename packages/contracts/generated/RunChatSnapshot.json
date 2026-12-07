@@ -9,10 +9,6 @@
     "id": {
       "type": "string"
     },
-    "name": {
-      "default": "",
-      "type": "string"
-    },
     "projectId": {
       "default": null,
       "type": [
@@ -23,15 +19,19 @@
     "prompt": {
       "default": "",
       "type": "string"
+    },
+    "title": {
+      "default": "",
+      "type": "string"
     }
   },
   "required": [
     "id",
-    "name",
+    "title",
     "prompt",
     "agentId",
     "projectId"
   ],
-  "title": "RunTaskSnapshot",
+  "title": "RunChatSnapshot",
   "type": "object"
 }

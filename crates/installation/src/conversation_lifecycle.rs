@@ -589,7 +589,7 @@ mod tests {
             let run = crate::config::id();
             let chat = crate::config::id();
             db.add_run_fixture(
-                &json!({"id": run, "taskId": chat, "createdAt": 0, "status": "succeeded"}),
+                &json!({"id": run, "chatId": chat, "createdAt": 0, "status": "succeeded"}),
             )?;
             db.save_conversation_boundary(&json!({
                 "id": chat, "runId": run, "lifecycle": "deleted",
@@ -660,7 +660,7 @@ mod tests {
                 let sampled = now();
                 let activity = sampled - DAY;
                 db.add_run_fixture(&json!({
-                    "id": run, "taskId": chat, "status": "failed",
+                    "id": run, "chatId": chat, "status": "failed",
                     "resumeAvailable": true, "sessionId": "saved-session",
                     "createdAt": activity, "finishedAt": activity,
                 }))?;

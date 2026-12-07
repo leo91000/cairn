@@ -3,9 +3,9 @@
 /**
  * Frozen conversation prompt and identity metadata captured in a run snapshot.
  */
-export interface RunTaskSnapshot {
+export interface RunChatSnapshot {
   id: string
-  name: string
+  title: string
   prompt: string
   agentId: string
   projectId: string | null

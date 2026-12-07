@@ -12,6 +12,7 @@ data class RunState(
     val accountWaitReason: String? = null,
     val cancelRequestedAt: Long?,
     val capacityWaitUntil: Long?,
+    val chatId: String,
     val createdAt: Long = 0,
     val error: String? = null,
     val finishedAt: Long?,
@@ -26,7 +27,6 @@ data class RunState(
     val startedAt: Long?,
     val status: String,
     val summary: String = "",
-    val taskId: String,
     val workspace: String? = null,
     val workspaceCleanedAt: Long?,
 ) {

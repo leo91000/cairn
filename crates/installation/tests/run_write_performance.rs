@@ -56,7 +56,7 @@ async fn metadata_writes_by_frozen_snapshot_size() {
         store
             .transaction(move |db| {
                 db.add_run_fixture(&json!({
-                    "id": "measured", "taskId": "measured", "status": "succeeded",
+                    "id": "measured", "chatId": "measured", "status": "succeeded",
                     "storage": { "mode": "on-demand", "localBytes": 1000 },
                     "snapshot": { "agent": { "instructions": "x".repeat(kib * 1024) } },
                 }))?;
@@ -184,9 +184,9 @@ async fn wire_reads_by_frozen_snapshot_size() {
             .transaction(move |db| {
                 db.add_run_fixture(
                     &json!({
-                        "id": "measured", "taskId": "measured", "status": "succeeded",
+                        "id": "measured", "chatId": "measured", "status": "succeeded",
                         "snapshot": {
-                            "task": { "name": "Measured task" },
+                            "chat": { "title": "Measured task" },
                             "agent": { "name": "Measured agent", "provider": "codex", "instructions": "x".repeat(kib * 1024) },
                         },
                     }),
@@ -214,7 +214,7 @@ async fn wire_reads_by_frozen_snapshot_size() {
                 );
             } else {
                 assert!(expected[0].get("snapshot").is_none());
-                assert_eq!(expected[0]["taskName"], "Measured task");
+                assert_eq!(expected[0]["chatTitle"], "Measured task");
             }
             let encoded_bytes = serde_json::to_vec(&expected).unwrap().len();
             for cold in [false, true] {

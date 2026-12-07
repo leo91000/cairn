@@ -687,9 +687,11 @@ pub(crate) fn requeue(
     if db
         .active_run_states()?
         .iter()
-        .any(|a| a.task_id == state.task_id)
+        .any(|a| a.chat_id == state.chat_id)
     {
-        return Err(Error::conflict("This task already has an active run."));
+        return Err(Error::conflict(
+            "This conversation already has an active run.",
+        ));
     }
     // A manual resume may arrive before chat_tick observes the terminal turn.
     // Its scheduled continuation must not survive into the resumed execution.
@@ -1353,7 +1355,7 @@ mod tests {
                     let chat = format!("chat-{turn}");
                     db.add_run_fixture(
                         &json!({
-                            "id": run, "taskId": chat, "status": "failed",
+                            "id": run, "chatId": chat, "status": "failed",
                             "sessionId": "saved-session", "resumeAvailable": true,
                             "chatExecution": { "messageId": turn, "text": "Review work", "attachments": [] },
                             "snapshot": { "agent": { "provider": "antigravity" } },
@@ -1383,7 +1385,7 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({
-                        "id": "run", "taskId": "chat", "status": "failed",
+                        "id": "run", "chatId": "chat", "status": "failed",
                         "sessionId": "saved-session", "resumeAvailable": true,
                         "chatExecution": { "messageId": "turn", "text": "Review work", "attachments": [] },
                         "snapshot": { "agent": { "provider": "antigravity" } },
@@ -1468,7 +1470,7 @@ mod tests {
                     db.add_run_fixture(
                         &json!({
                             "id": "run",
-                            "taskId": "chat",
+                            "chatId": "chat",
                             "status": "failed",
                             "error": final_error,
                             "createdAt": 0,
@@ -1633,7 +1635,7 @@ mod tests {
             .transaction(|db| {
                 let run = json!({
                     "id": "run",
-                    "taskId": "chat",
+                    "chatId": "chat",
                     "status": "failed",
                     "createdAt": 0,
                     "chatExecution": { "messageId": "message" },
@@ -1712,7 +1714,7 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(&json!({
                     "id": "chat-run",
-                    "taskId": "chat-task",
+                    "chatId": "chat-task",
                     "status": "failed",
                     "createdAt": 0,
                     "resumeAvailable": true,
@@ -2506,7 +2508,7 @@ mod tests {
         store
             .transaction(|db| {
                 db.add_run_fixture(&json!({
-                    "id": "run", "taskId": "chat", "status": "cancelled",
+                    "id": "run", "chatId": "chat", "status": "cancelled",
                     "workspace": "/saved/workspace", "workspaceCleanedAt": 10,
                     "chatExecution": { "messageId": "held-turn" },
                 }))?;
@@ -2528,7 +2530,7 @@ mod tests {
             store
                 .transaction(move |db| {
                     db.add_run_fixture(&json!({
-                    "id": "run", "taskId": "chat", "status": "cancelled", "createdAt": 0,
+                    "id": "run", "chatId": "chat", "status": "cancelled", "createdAt": 0,
                     "resumeAvailable": true, "chatExecution": { "messageId": "previous-turn" },
                 }))?;
                     db.save_checkpoint_boundary("run", &json!({
@@ -2557,7 +2559,7 @@ mod tests {
         store
             .transaction(|db| {
                 db.add_run_fixture(&json!({
-                    "id": "run", "taskId": "chat", "status": "running",
+                    "id": "run", "chatId": "chat", "status": "running",
                     "sessionId": "saved-session", "resumeAvailable": true,
                     "chatExecution": { "messageId": "message" },
                 }))?;
@@ -2596,7 +2598,7 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(&json!({
                     "id": "run",
-                    "taskId": "chat",
+                    "chatId": "chat",
                     "status": "running",
                     "createdAt": 0,
                 }))?;
@@ -2613,7 +2615,7 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(&json!({
                     "id": "waiting",
-                    "taskId": "waiting-chat",
+                    "chatId": "waiting-chat",
                     "status": "succeeded",
                     "createdAt": 0,
                 }))?;
@@ -2641,7 +2643,7 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(&json!({"id":"held", "taskId":"task", "status":"succeeded"}))?;
+                db.add_run_fixture(&json!({"id":"held", "chatId":"task", "status":"succeeded"}))?;
                 let mut saved = RunCheckpoint::fresh(None);
                 saved.runner_id = Some(Some("attempt".into()));
                 saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
@@ -2665,7 +2667,7 @@ mod tests {
         store
             .transaction(|db| {
                 db.add_run_fixture(&json!({
-                    "id": "mission", "taskId": "task", "status": "waiting", "createdAt": 0,
+                    "id": "mission", "chatId": "task", "status": "waiting", "createdAt": 0,
                     "wakeup": { "id": "wake" },
                 }))?;
                 request_cancel(db, "mission", true)?;

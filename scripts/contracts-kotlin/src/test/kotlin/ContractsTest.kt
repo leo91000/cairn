@@ -60,7 +60,7 @@ class ContractsTest {
                 json.decodeFromJsonElement<Run>(
                     buildJsonObject {
                         put("id", "allocation-run")
-                        put("taskId", "mission")
+                        put("chatId", "conversation")
                         put("status", "running")
                         put("resources", value)
                     }

@@ -718,7 +718,7 @@ async fn clock_cron_rule_catches_up_once_guards_overlap_and_runs_now() {
             db.add_run_fixture(
                 &json!({
                     "id": run_id,
-                    "taskId": first_chat_db,
+                    "chatId": first_chat_db,
                     "status": "succeeded",
                     "createdAt": now(),
                     "finishedAt": now(),

@@ -78,7 +78,7 @@ class LiveTest {
                             Run(
                                 id = "r1",
                                 status = "running",
-                                taskId = "",
+                                chatId = "",
                             )
                     )
                 fun response(id: Long) =
@@ -165,7 +165,7 @@ class LiveTest {
                             Run(
                                 id = "r1",
                                 status = "running",
-                                taskId = "",
+                                chatId = "",
                             )
                     )
                 fun item(id: Long, body: JsonObjectBuilder.() -> Unit) =
@@ -253,7 +253,7 @@ class LiveTest {
                             Run(
                                 id = "r1",
                                 status = "running",
-                                taskId = "",
+                                chatId = "",
                             )
                     )
                 server.enqueue(
@@ -310,7 +310,7 @@ class LiveTest {
                             Run(
                                 id = "r1",
                                 status = "succeeded",
-                                taskId = "",
+                                chatId = "",
                             )
                     )
                 // The installation answers `recent=1` with its recent window as a history reset.
@@ -387,7 +387,7 @@ class LiveTest {
                                         Run(
                                             id = "r1",
                                             status = "running",
-                                            taskId = "",
+                                            chatId = "",
                                         )
                                 ),
                                 false,
@@ -536,7 +536,7 @@ class LiveTest {
                                             Run(
                                                 id = "r1",
                                                 status = "succeeded",
-                                                taskId = "",
+                                                chatId = "",
                                             )
                                     ),
                                     false,
@@ -559,7 +559,7 @@ class LiveTest {
                                 Run(
                                     id = "r1",
                                     status = "running",
-                                    taskId = "",
+                                    chatId = "",
                                 )
                         ),
                         listOf(message(1, "saved")),
@@ -583,7 +583,7 @@ class LiveTest {
     fun `compact streams keep their list and apply only the conversations that changed`() =
         runBlocking {
             fun chat(id: String, title: String = id) = Chat(id = id, title = title)
-            val run = Run(id = "r1", status = "succeeded", taskId = "")
+            val run = Run(id = "r1", status = "succeeded", chatId = "")
             val first =
                 LiveBatch(
                     emptyList(),
@@ -658,7 +658,7 @@ class LiveTest {
 
     @Test
     fun `a compact state keeps the previous list and restores the chat run`() {
-        val run = Run(id = "r1", status = "succeeded", taskId = "")
+        val run = Run(id = "r1", status = "succeeded", chatId = "")
         val first =
             nextLiveState(
                 null,
@@ -687,7 +687,7 @@ class LiveTest {
                                 Run(
                                     id = "r1",
                                     status = "running",
-                                    taskId = "",
+                                    chatId = "",
                                 )
                         ),
                         false,
@@ -701,7 +701,7 @@ class LiveTest {
                                 Run(
                                     id = "r2",
                                     status = "running",
-                                    taskId = "",
+                                    chatId = "",
                                 )
                         ),
                         true,
@@ -758,7 +758,7 @@ class LiveTest {
                                             Run(
                                                 id = "r1",
                                                 status = "running",
-                                                taskId = "",
+                                                chatId = "",
                                             )
                                     ),
                                     false,

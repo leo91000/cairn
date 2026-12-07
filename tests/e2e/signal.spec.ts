@@ -66,7 +66,7 @@ test('Run history fits beside the sidebar at narrow desktop widths', async ({ pa
     await page.goto(workspacePath('/runs'))
     await authenticateWorkspace(page)
 
-    const details = page.getByRole('link', { name: `View ${run.taskName}`, exact: true })
+    const details = page.getByRole('link', { name: `View ${run.chatTitle}`, exact: true })
       .and(page.locator(`a[href="${workspacePath(`/runs/${run.id}`)}"]`))
     await expect(details).toBeVisible()
     const row = page.getByRole('row').filter({ has: details })
@@ -527,7 +527,7 @@ test.describe('hover previews', () => {
   test('ArrowUp in Run history keeps the focused task link clear of a hovered Fil preview', async ({ page, workspace }) => {
     await seedUnreadPreviews(page, workspace, index => index === 1, { width: 1100, height: 844 })
     const [run] = await workspace.api('/api/runs')
-    const runs = Array.from({ length: 30 }, (_, index) => ({ ...run, id: randomUUID(), taskName: `History task ${index}` }))
+    const runs = Array.from({ length: 30 }, (_, index) => ({ ...run, id: randomUUID(), chatTitle: `History task ${index}` }))
     await page.route('**/api/runs?**', route => route.fulfill({ json: runs }))
     await sidebar(page).getByRole('link', { name: 'Runs', exact: true }).click()
 

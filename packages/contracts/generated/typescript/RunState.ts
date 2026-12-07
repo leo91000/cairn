@@ -10,7 +10,10 @@ import type { RunStatus } from './RunStatus'
  */
 export interface RunState {
   id: string
-  taskId: string
+  /**
+   * The conversation this run is a turn of.
+   */
+  chatId: string
   projectId: string | null
   status: RunStatus
   createdAt: number

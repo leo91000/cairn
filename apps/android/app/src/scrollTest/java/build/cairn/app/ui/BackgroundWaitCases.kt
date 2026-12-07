@@ -1338,11 +1338,11 @@ abstract class BackgroundWaitCases {
                                                     "priority"
                                                 else "",
                                         ),
-                                    task =
-                                        build.cairn.contracts.RunTaskSnapshot(
+                                    chat =
+                                        build.cairn.contracts.RunChatSnapshot(
                                             agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                             id = "00000000-0000-4000-8000-000000000003",
-                                            name = "Fixture",
+                                            title = "Fixture",
                                             prompt = "Fixture",
                                         ),
                                 ),
@@ -1355,7 +1355,7 @@ abstract class BackgroundWaitCases {
                                     else -> null
                                 },
                             error = if (quota && status == "failed") SPEND_LIMIT else null,
-                            taskId = "",
+                            chatId = "",
                         ),
                     wakeup =
                         if (sleeping || conditional)

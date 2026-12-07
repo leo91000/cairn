@@ -238,10 +238,10 @@ async fn run_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result
             let limit = input.number("limit", 40, 1, 100)?;
             let offset = input.number("offset", 0, 0, i64::MAX)?;
             let status = input.query.get("status").cloned();
-            let task = input.query.get("taskId").cloned();
+            let chat = input.query.get("chatId").cloned();
             s.store
                 .read(move |db| {
-                    let runs = db.runs(status.as_deref(), task.as_deref(), limit, offset, false)?;
+                    let runs = db.runs(status.as_deref(), chat.as_deref(), limit, offset, false)?;
                     Ok(runs.into())
                 })
                 .await?

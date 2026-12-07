@@ -120,7 +120,7 @@ CREATE INDEX events_messages ON events(run_id,json_extract(payload,'$.item.id'),
 DROP TABLE run_checkpoints; DROP TABLE kv; CREATE TABLE kv(key TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER);").unwrap();
                 }
                 let state: RunState =
-                    serde_json::from_value(json!({"id":RUN,"taskId":"task","status":"running"}))
+                    serde_json::from_value(json!({"id":RUN,"chatId":"task","status":"running"}))
                         .unwrap();
                 Db(&db).admit_run(&state, None, &json!({})).unwrap();
                 let tx = db.unchecked_transaction().unwrap();
@@ -236,7 +236,7 @@ async fn compressed_history_budget_measurement() {
             let path = root.path().join("manager.db");
             let db = connection(&path);
             let run: RunState =
-                serde_json::from_value(json!({"id":RUN,"taskId":"task","status":"running"}))
+                serde_json::from_value(json!({"id":RUN,"chatId":"task","status":"running"}))
                     .unwrap();
             Db(&db).admit_run(&run, None, &json!({})).unwrap();
             let tx = db.unchecked_transaction().unwrap();

@@ -602,7 +602,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             Summarize actual changes, validation, external links and remaining blockers \
             at the end.",
         text(&run["snapshot"]["agent"], "instructions"),
-        text(&run["snapshot"]["task"], "prompt"),
+        text(&run["snapshot"]["chat"], "prompt"),
         if projects.is_empty() {
             "No projects assigned; use the task workspace."
         } else {
@@ -666,7 +666,7 @@ pub fn chat_plan(
     session: Option<&str>,
 ) -> crate::error::Result<Value> {
     let mut context = run.clone();
-    context["snapshot"]["task"]["prompt"] = "".into();
+    context["snapshot"]["chat"]["prompt"] = "".into();
     if prepared["isolated"] == true {
         context["isolated"] = true.into();
         context["snapshot"]["skills"] = prepared["skills"].clone();
@@ -766,7 +766,7 @@ fn skill_index(skills: &Value) -> String {
 pub(crate) fn native_chat_privileges(chat: &mut Value, run: &Value, mode: &Value) {
     let mut context = run.clone();
     context["nativeMode"] = mode.clone();
-    context["snapshot"]["task"]["prompt"] = "".into();
+    context["snapshot"]["chat"]["prompt"] = "".into();
     let notice = native_privileges(mode);
     chat["instructions"] = format!("{notice}\n\n{}", prompt(&context, true)).into();
     chat["execution"]["text"] = format!("{notice}\n\n{}", text(&chat["execution"], "text")).into();
@@ -790,7 +790,7 @@ mod tests {
             let run = serde_json::json!({
                 "id": "chat", "isolated": true,
                 "nativeMode": { "mode": "administrator" },
-                "snapshot": { "agent": { "provider": provider, "access": { "backend": "native" } }, "task": {} },
+                "snapshot": { "agent": { "provider": provider, "access": { "backend": "native" } }, "chat": {} },
             });
             for mode in ["protected", "administrator"] {
                 let mut chat = serde_json::json!({ "instructions": "stale mode instructions", "execution": { "text": "continue the task", "recovery": true } });
@@ -888,7 +888,7 @@ mod tests {
                 "pluginInstructions": "Mail: never print credentials.",
                 "snapshot": {
                     "agent": { "provider": provider, "instructions": "Agent rules." },
-                    "task": { "prompt": "Check the deployment." },
+                    "chat": { "prompt": "Check the deployment." },
                     "skills": [{ "name": "review", "description": "Review a change.", "path": host }],
                 },
             });
@@ -922,7 +922,7 @@ mod tests {
                 "pluginInstructions": "Mail: never print credentials.",
                 "snapshot": {
                     "agent": { "provider": provider, "access": { "backend": "native" } },
-                    "task": { "prompt": "Check the deployment." },
+                    "chat": { "prompt": "Check the deployment." },
                 },
             });
             let mode = json!({ "mode": "protected" });

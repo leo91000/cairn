@@ -197,7 +197,7 @@ const note = computed(() => {
           @click="emit('close')"
         >
           <AgentAvatar :name="runs.find(run => run.id === id)?.agentName || 'Agent'" :size="24" working />
-          <span class="min-w-0 flex-1 truncate">{{ runs.find(run => run.id === id)?.taskName || 'Run' }}</span>
+          <span class="min-w-0 flex-1 truncate">{{ runs.find(run => run.id === id)?.chatTitle || 'Run' }}</span>
           <span class="shrink-0 text-2xs text-muted">{{ runs.find(run => run.id === id)?.agentName }}</span>
         </RouterLink>
       </section>

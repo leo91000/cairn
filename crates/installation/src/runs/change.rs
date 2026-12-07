@@ -8,7 +8,7 @@ use serde_json::Value;
 pub struct RunChanges {
     pub placement: Option<Box<crate::nodes::run_placement::PlacementChanges>>,
     pub snapshot: Option<cairn_contracts::RunSnapshot>,
-    pub task_id: Option<String>,
+    pub chat_id: Option<String>,
     pub project_id: Option<Option<String>>,
     pub status: Option<RunStatus>,
     pub created_at: Option<i64>,
@@ -39,8 +39,8 @@ impl RunChanges {
         self,
         state: &mut RunState,
     ) -> (Option<cairn_contracts::RunSnapshot>, Option<Value>) {
-        if let Some(value) = self.task_id {
-            state.task_id = value;
+        if let Some(value) = self.chat_id {
+            state.chat_id = value;
         }
         if let Some(value) = self.project_id {
             state.project_id = value;

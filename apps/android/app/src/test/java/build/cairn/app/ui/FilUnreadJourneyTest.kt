@@ -408,7 +408,7 @@ class FilUnreadJourneyTest {
                             val run =
                                 Run(
                                     id = "done-run",
-                                    taskId = "a2b21257-b699-5665-82a6-6ee68c85fe62",
+                                    chatId = "a2b21257-b699-5665-82a6-6ee68c85fe62",
                                     status = "succeeded",
                                     finishedAt = chats.first().finishedAt,
                                 )

@@ -62,8 +62,8 @@ class NativeUiTest {
                     Run(
                         id = "run-1",
                         status = "failed",
-                        taskName = "Revue du projet",
-                        taskId = "",
+                        chatTitle = "Revue du projet",
+                        chatId = "",
                     )
                 ) {
                     opened = it

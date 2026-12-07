@@ -19,14 +19,14 @@ pub fn complete_snapshot_fixture(input: &Value) -> Value {
         "exclusiveNodes": [], "plugins": [],
     }))
     .unwrap();
-    let task: cairn_contracts::RunTaskSnapshot = serde_json::from_value(serde_json::json!({
-        "id": "00000000-0000-4000-8000-000000000003", "name": "Fixture", "prompt": "Fixture",
+    let chat: cairn_contracts::RunChatSnapshot = serde_json::from_value(serde_json::json!({
+        "id": "00000000-0000-4000-8000-000000000003", "title": "Fixture", "prompt": "Fixture",
         "agentId": cairn_installation::config::MAIN_AGENT_ID,
     }))
     .unwrap();
     let snapshot = cairn_contracts::RunSnapshot {
         native_configuration: None,
-        task,
+        chat,
         agent,
         project: None,
         projects: vec![],
@@ -72,7 +72,7 @@ pub fn complete_placement_fixture(value: &mut Value) {
 
 /// Insert a controlled conversation run and its conversation together.
 pub async fn add_conversation_run_fixture(store: &Store, record: &mut Value) {
-    let chat_id = record["taskId"].as_str().unwrap().to_owned();
+    let chat_id = record["chatId"].as_str().unwrap().to_owned();
     if record.get("nativeProvenanceUnknown").is_none() {
         record["nativeProvenanceUnknown"] = true.into();
     }
@@ -83,7 +83,7 @@ pub async fn add_conversation_run_fixture(store: &Store, record: &mut Value) {
             let agent = &record["snapshot"]["agent"];
             db.save_conversation_boundary(&serde_json::json!({
                 "id": chat_id,
-                "title": record["snapshot"]["task"]["name"].as_str().unwrap_or("Fixture"),
+                "title": record["snapshot"]["chat"]["title"].as_str().unwrap_or("Fixture"),
                 "runId": record["id"],
                 "agentId": agent["id"],
                 "projectId": record["projectId"].as_str().filter(|project| !project.is_empty()),
@@ -175,7 +175,7 @@ pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value>
     db.change_run(
         id,
         RunChanges {
-            task_id: Some(state.task_id),
+            chat_id: Some(state.chat_id),
             project_id: Some(state.project_id),
             status: Some(state.status),
             created_at: Some(state.created_at),

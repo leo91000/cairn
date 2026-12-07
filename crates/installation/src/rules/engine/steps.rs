@@ -1374,7 +1374,7 @@ mod tests {
             let triggering = db.insert_rule_triggering(&rule, 1, "clock:1", "{}", now())?.unwrap();
             let (earlier_run, earlier_chat) = (id(), id());
             db.add_run_fixture(&json!({
-                "id": earlier_run, "taskId": earlier_chat,                 "status": "succeeded", "createdAt": 1, "finishedAt": 2,
+                "id": earlier_run, "chatId": earlier_chat,                 "status": "succeeded", "createdAt": 1, "finishedAt": 2,
             }))?;
             db.save_conversation_boundary(&json!({ "id": earlier_chat, "runId": earlier_run }))?;
             db.0.execute(

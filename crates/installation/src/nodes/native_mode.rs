@@ -282,7 +282,7 @@ fn snapshot(db: &Db<'_>, node: &ExecutionNode, mode: Mode) -> Result<ReviewSnaps
         {
             conversations.push(serde_json::from_value::<ReviewConversation>(json!({
                 "id": run["id"], "agentId": super::run_agent(&run),
-                "name": run["snapshot"]["task"]["name"], "status": run["status"],
+                "name": run["snapshot"]["chat"]["title"], "status": run["status"],
                 "nativePrincipals": run["nativePrincipals"],
                 "nodeId": run["nodeId"], "checkpointNodeId": checkpoint["nodeId"],
                 "pinnedNodeId": run["pinnedNodeId"], "preferredNodeId": run["preferredNodeId"],
@@ -453,7 +453,7 @@ mod tests {
         let agent =
             json!({ "id": agent_id, "access": { "backend": "native", "nodes": [node_id] } });
         let run = json!({
-            "id": run_id, "taskId": id(), "createdAt": now(), "status": "running", "snapshot": { "agent": agent },
+            "id": run_id, "chatId": id(), "createdAt": now(), "status": "running", "snapshot": { "agent": agent },
             "nativePrincipals": [person], "nativeAuthorityNodes": [node_id], "nativeProvenanceUnknown": false,
         });
         store.put_node_fixture(node.clone()).await.unwrap();

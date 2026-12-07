@@ -88,7 +88,7 @@ createApp({
     timeline: history.value,
     active: false,
     agent: 'Cairn',
-    task: 'Questionnaire',
+    chatTitle: 'Questionnaire',
     more: false,
     loading: false,
     trimmed: 0,

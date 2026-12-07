@@ -97,7 +97,7 @@ pub async fn enqueue(s: &Service, run_id: &str) -> Result<()> {
             let Some(run) = db.run(&run_id)? else {
                 return Ok(());
             };
-            let chat_id = text(&run, "taskId");
+            let chat_id = text(&run, "chatId");
             let current = db
                 .conversation_boundary(chat_id)?
                 .is_some_and(|chat| chat["runId"] == run_id);
@@ -549,7 +549,7 @@ mod tests {
                 });
                 let run = json!({
                     "id": "run",
-                    "taskId": "chat",
+                    "chatId": "chat",
                     "status": "succeeded",
                     "createdAt": 1,
                 });
@@ -719,7 +719,7 @@ mod tests {
             }
             let foreground = json!({
                 "id": "foreground",
-                "taskId": "other",
+                "chatId": "other",
                 "status": "queued",
                 "createdAt": 2,
                 "snapshot": { "agent": { "provider": "codex" } },

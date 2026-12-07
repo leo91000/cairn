@@ -2131,7 +2131,7 @@ mod tests {
         store
             .transaction(|db| {
                 db.add_run_fixture(
-                    &json!({ "id": "deadline-fixture", "taskId": "deadline", "status": "running" }),
+                    &json!({ "id": "deadline-fixture", "chatId": "deadline", "status": "running" }),
                 )?;
                 Ok(())
             })
@@ -2197,7 +2197,7 @@ mod tests {
         store
             .transaction(|db| {
                 db.add_run_fixture(
-                    &json!({ "id": "budget-fixture", "taskId": "budget", "status": "running" }),
+                    &json!({ "id": "budget-fixture", "chatId": "budget", "status": "running" }),
                 )?;
                 Ok(())
             })
@@ -2242,7 +2242,7 @@ mod tests {
         store
             .transaction(|db| {
                 db.add_run_fixture(
-                    &json!({ "id": "paid-binding", "taskId": "task", "status": "running" }),
+                    &json!({ "id": "paid-binding", "chatId": "task", "status": "running" }),
                 )?;
                 Ok(())
             })
@@ -2298,7 +2298,7 @@ mod tests {
         store
             .transaction(|db| {
                 db.add_run_fixture(
-                    &json!({ "id": "replacement", "taskId": "task", "status": "running" }),
+                    &json!({ "id": "replacement", "chatId": "task", "status": "running" }),
                 )?;
                 Ok(())
             })
@@ -2330,7 +2330,7 @@ mod tests {
         store
             .transaction(|db| {
                 db.add_run_fixture(
-                    &json!({ "id": "pause-decision", "taskId": "pause", "status": "running" }),
+                    &json!({ "id": "pause-decision", "chatId": "pause", "status": "running" }),
                 )?;
                 Ok(())
             })
@@ -2366,7 +2366,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
         store.transaction(|db| {
-            db.add_run_fixture(&json!({ "id": "ownership", "taskId": "task", "status": "queued", "recoveryPending": true, "nodeId": "node-a" }))?;
+            db.add_run_fixture(&json!({ "id": "ownership", "chatId": "task", "status": "queued", "recoveryPending": true, "nodeId": "node-a" }))?;
             Ok(())
         }).await.unwrap();
         let saved = RunCheckpoint::from_value(json!({
@@ -2463,7 +2463,7 @@ mod tests {
         let store = Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(&json!({ "id": "run", "taskId": "task", "status": "queued" }))?;
+                db.add_run_fixture(&json!({ "id": "run", "chatId": "task", "status": "queued" }))?;
                 Ok(())
             })
             .await

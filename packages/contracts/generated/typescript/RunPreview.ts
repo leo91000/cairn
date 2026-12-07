@@ -3,7 +3,7 @@ import type { RunStatus } from './RunStatus'
 
 export interface RunPreview {
   id: string
-  taskId: string
+  chatId: string
   projectId: string | null
   status: RunStatus
   createdAt: number

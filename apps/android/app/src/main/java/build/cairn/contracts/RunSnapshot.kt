@@ -9,6 +9,7 @@ data class RunSnapshot(
     val agent: Agent,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val availableProjects: List<Project> = listOf(),
+    val chat: RunChatSnapshot,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val delegation: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
@@ -19,7 +20,6 @@ data class RunSnapshot(
     val projects: List<Project> = listOf(),
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val skills: List<RunSkill> = listOf(),
-    val task: RunTaskSnapshot,
 ) {
     init {}
 }

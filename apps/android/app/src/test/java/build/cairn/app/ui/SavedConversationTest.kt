@@ -11,7 +11,7 @@ class SavedConversationTest {
             id = "run",
             status = "succeeded",
             finishedAt = 20,
-            taskId = "",
+            chatId = "",
         )
     private val chat = Chat(id = "chat", runId = "run", updatedAt = 10, status = "succeeded")
 

@@ -332,7 +332,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
   const outcomeRun = workspace.service.store.addRun({
     ...workspace.service.store.run(run.id),
     id: randomUUID(),
-    taskId: randomUUID(),
+    chatId: randomUUID(),
     trigger: 'layout-command-outcomes',
   })
   const sheet = page.getByTestId('agent-step-sheet')

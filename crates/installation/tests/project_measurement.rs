@@ -950,7 +950,7 @@ CREATE UNIQUE INDEX runs_active_task ON runs(task_id) WHERE status IN ('queued',
                 .execute(params![self.0["status"].as_str(), current.to_string(), id])
                 .unwrap();
         } else {
-            db.0.prepare_cached("INSERT INTO runs(id,task_id,project_id,status,created_at,data,dedupe) VALUES(?,?,?,?,?,?,NULL)").unwrap().execute(params![id,self.0["taskId"].as_str(),self.0["projectId"].as_str().unwrap_or_default(),self.0["status"].as_str(),self.0["createdAt"].as_i64(),self.0.to_string()]).unwrap();
+            db.0.prepare_cached("INSERT INTO runs(id,task_id,project_id,status,created_at,data,dedupe) VALUES(?,?,?,?,?,?,NULL)").unwrap().execute(params![id,self.0["chatId"].as_str(),self.0["projectId"].as_str().unwrap_or_default(),self.0["status"].as_str(),self.0["createdAt"].as_i64(),self.0.to_string()]).unwrap();
             // The original add_run returned the caller's full document clone.
             std::hint::black_box(self.0.clone());
         }
@@ -970,7 +970,7 @@ async fn run_storage_layouts() {
     let corpus: Vec<_> = (0..1000).map(|n| {
         let id = uuid::Uuid::from_u128((4_u128 << 76) | (2_u128 << 62) | n).to_string();
         let state: cairn_contracts::RunState = serde_json::from_value(json!({
-            "id": id, "taskId": id, "status": if n % 3 == 0 { "failed" } else { "succeeded" },
+            "id": id, "chatId": id, "status": if n % 3 == 0 { "failed" } else { "succeeded" },
             "projectId": "00000000-0000-4000-8000-000000000005", "trigger": "manual",
             "createdAt": 1700000000000_i64 + n as i64, "startedAt": 1700000000001_i64 + n as i64,
             "finishedAt": 1700000000100_i64 + n as i64, "sessionId": format!("session-{n}"),

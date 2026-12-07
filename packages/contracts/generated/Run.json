@@ -916,6 +916,41 @@
       ],
       "type": "object"
     },
+    "RunChatSnapshot": {
+      "description": "Frozen conversation prompt and identity metadata captured in a run snapshot.",
+      "properties": {
+        "agentId": {
+          "default": "",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "projectId": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "default": "",
+          "type": "string"
+        },
+        "title": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "prompt",
+        "agentId",
+        "projectId"
+      ],
+      "type": "object"
+    },
     "RunRequester": {
       "additionalProperties": false,
       "properties": {
@@ -978,6 +1013,9 @@
           },
           "type": "array"
         },
+        "chat": {
+          "$ref": "#/definitions/RunChatSnapshot"
+        },
         "delegation": {
           "default": null,
           "type": [
@@ -1018,54 +1056,16 @@
             "$ref": "#/definitions/RunSkill"
           },
           "type": "array"
-        },
-        "task": {
-          "$ref": "#/definitions/RunTaskSnapshot"
         }
       },
       "required": [
-        "task",
+        "chat",
         "agent",
         "project",
         "projects",
         "availableProjects",
         "skills",
         "delegation"
-      ],
-      "type": "object"
-    },
-    "RunTaskSnapshot": {
-      "description": "Frozen conversation prompt and identity metadata captured in a run snapshot.",
-      "properties": {
-        "agentId": {
-          "default": "",
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "name": {
-          "default": "",
-          "type": "string"
-        },
-        "projectId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "prompt": {
-          "default": "",
-          "type": "string"
-        }
-      },
-      "required": [
-        "id",
-        "name",
-        "prompt",
-        "agentId",
-        "projectId"
       ],
       "type": "object"
     },
@@ -1816,6 +1816,14 @@
       ],
       "default": null
     },
+    "chatId": {
+      "description": "The conversation this run is a turn of.",
+      "type": "string"
+    },
+    "chatTitle": {
+      "default": "",
+      "type": "string"
+    },
     "contextUsage": {
       "anyOf": [
         {
@@ -2060,13 +2068,6 @@
       ],
       "default": null
     },
-    "taskId": {
-      "type": "string"
-    },
-    "taskName": {
-      "default": "",
-      "type": "string"
-    },
     "unread": {
       "default": false,
       "type": "boolean"
@@ -2116,7 +2117,7 @@
   },
   "required": [
     "id",
-    "taskId",
+    "chatId",
     "projectId",
     "status",
     "createdAt",
@@ -2141,7 +2142,7 @@
     "snapshot",
     "isolated",
     "workspaces",
-    "taskName",
+    "chatTitle",
     "agentName",
     "provider",
     "unread",

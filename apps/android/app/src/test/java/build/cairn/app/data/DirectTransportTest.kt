@@ -1309,7 +1309,7 @@ class DirectTransportTest {
                     fun sse(cursor: Long, events: List<RunEvent>) =
                         "event: batch\nid: $cursor\ndata: ${wireJson.encodeToString(LiveBatch(events, LiveState(run = Run(id = "r1",
 status = "running",
-taskId = "",)), false, false, history = "h1", entries = listOf(build.cairn.contracts.TimelineChange.A(waitCard)),))}\n\n"
+chatId = "",)), false, false, history = "h1", entries = listOf(build.cairn.contracts.TimelineChange.A(waitCard)),))}\n\n"
                     val first =
                         RunEvent(
                             id = 7,

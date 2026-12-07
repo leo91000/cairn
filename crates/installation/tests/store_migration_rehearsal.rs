@@ -76,6 +76,14 @@ const V42_REWRITES: &[(&str, &str)] = &[
         "SELECT group_concat(id || '=' || boundary, ' ') FROM (SELECT id,boundary FROM runs ORDER BY id)",
         r#"mission-run={} run={"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","environmentExpired":true}"#,
     ),
+    (
+        "SELECT group_concat(id || ':' || chat_id || ':' || chat_title, ' ') FROM (SELECT * FROM runs ORDER BY id)",
+        "mission-run:mission:Mission run:00000000-0000-4000-8000-000000000001:",
+    ),
+    (
+        "SELECT json_object('chatId',data ->> '$.chatId','chatTitle',summary_data ->> '$.chatTitle','title',data ->> '$.snapshot.chat.title') FROM run_views WHERE id='mission-run'",
+        r#"{"chatId":"mission","chatTitle":"Mission","title":"Mission"}"#,
+    ),
 ];
 
 #[test]
@@ -144,10 +152,10 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         ),
         (
             "SELECT snapshot FROM runs WHERE id='mission-run'",
-            r#"{"task":{"id":"mission","name":"Mission"},"agent":{"id":"agent","name":"Agent","provider":"codex"}}"#,
+            r#"{"agent":{"id":"agent","name":"Agent","provider":"codex"},"chat":{"id":"mission","title":"Mission"}}"#,
         ),
         (
-            "SELECT task_name || '/' || agent_name || '/' || provider FROM runs WHERE id='mission-run'",
+            "SELECT chat_title || '/' || agent_name || '/' || provider FROM runs WHERE id='mission-run'",
             "Mission/Agent/codex",
         ),
         (

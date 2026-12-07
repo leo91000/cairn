@@ -181,7 +181,7 @@ async fn prepare_execution_with(
     let microvm = uses_vm(run, config);
     let is_isolated = microvm || isolated(&run["snapshot"]["agent"]);
     if let Some(seed) = run.get("delegatedProject")
-        && (!microvm || seed["project"] != run["snapshot"]["task"]["projectId"])
+        && (!microvm || seed["project"] != run["snapshot"]["chat"]["projectId"])
     {
         return Err(Error::conflict(
             "A delegated project snapshot requires its selected project in a managed Linux workspace.",
@@ -198,7 +198,7 @@ async fn prepare_execution_with(
     // A VM starts with its task project; others are opened on demand.
     let projects = run_projects(run)
         .into_iter()
-        .filter(|project| !microvm || project["id"] == run["snapshot"]["task"]["projectId"])
+        .filter(|project| !microvm || project["id"] == run["snapshot"]["chat"]["projectId"])
         .collect::<Vec<_>>();
     let single = projects.len() == 1;
     let read_only = read_only_workspaces(run);

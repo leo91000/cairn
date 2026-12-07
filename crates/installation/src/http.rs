@@ -788,11 +788,11 @@ async fn run_pages(s: &Service, input: &Input) -> Result<Option<Response>> {
         let limit = input.number("limit", 40, 1, 100)?;
         let offset = input.number("offset", 0, 0, i64::MAX)?;
         let status = input.query.get("status").cloned();
-        let task = input.query.get("taskId").cloned();
+        let chat = input.query.get("chatId").cloned();
         let bytes = s
             .store
             .read(move |db| {
-                let page = db.run_page(status.as_deref(), task.as_deref(), limit, offset)?;
+                let page = db.run_page(status.as_deref(), chat.as_deref(), limit, offset)?;
                 Ok(serde_json::to_vec(&page)?)
             })
             .await?;

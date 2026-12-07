@@ -118,7 +118,7 @@ async fn fixture_with_urls(
         move |db| {
             let run = json!({
                 "id": run_id,
-                "taskId": run_id,
+                "chatId": run_id,
                 "status": RunStatus::Queued,
                 "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } },
             });
@@ -360,7 +360,7 @@ async fn stop_and_run_cancellation_settle_a_deferred_reply_without_returning_lat
                 let other_attempt = crate::config::id();
                 db.add_run_fixture(
                     &json!({
-                        "id": other_for_fixture, "taskId": other_for_fixture,
+                        "id": other_for_fixture, "chatId": other_for_fixture,
                         "status": "succeeded", "accountId": account_for_fixture,
                         "createdAt": 0, "finishedAt": 42, "recoveryPending": true,
                     }),
@@ -3460,7 +3460,7 @@ async fn confirmed_native_startup_retry_keeps_quota_gate_and_cutoff() {
     store.transaction(|db| {
         let run = db.add_run_fixture(
             &json!({
-                "id": "run", "taskId": "chat", "status": "running",
+                "id": "run", "chatId": "chat", "status": "running",
                 "sessionId": "saved-session",
             }),
         )?;
@@ -3865,7 +3865,7 @@ async fn conversation_wait_releases_attempt_on_restart_even_when_cancelled() {
             .change_run(
                 &run_id,
                 crate::runs::RunChanges {
-                    task_id: Some(chat_id.clone()),
+                    chat_id: Some(chat_id.clone()),
                     status: Some(if queued {
                         RunStatus::Queued
                     } else {
@@ -4010,7 +4010,7 @@ async fn recovered_antigravity_stop_requires_matching_admission_evidence() {
         store
             .transaction(move |db| {
                 db.add_run_fixture(&json!({
-                    "id": "run", "taskId": "chat", "status": "queued",
+                    "id": "run", "chatId": "chat", "status": "queued",
                     "recoveryPending": true, "sessionId": "saved", "resumeAvailable": true,
                     "cancelRequestedAt": 10,
                     "chatExecution": { "messageId": "message" },
@@ -4069,7 +4069,7 @@ async fn completed_conversation_recovery_preserves_outcome_and_respects_cancella
     store
         .transaction(|db| {
             let record = json!({
-                "id": "run", "taskId": "chat", "status": "queued", "createdAt": 0,
+                "id": "run", "chatId": "chat", "status": "queued", "createdAt": 0,
                 "recoveryPending": true, "sessionId": "saved", "resumeAvailable": false,
                 "outcome": { "status": "completed" },
             });
@@ -4120,7 +4120,7 @@ async fn compaction_completed_before_restart_keeps_the_last_reply_and_outcome() 
             let outcome = json!({ "status": "completed", "messageId": "first" });
             let record = json!({
                 "id": "chat-run",
-                "taskId": "chat",
+                "chatId": "chat",
                 "status": "queued",
                 "createdAt": 0,
                 "recoveryPending": true,

@@ -25,7 +25,7 @@ export interface Run {
    */
   nativeCleanupPending?: boolean
   workspaces: Array<RunWorkspace>
-  taskName: string
+  chatTitle: string
   agentName: string
   provider?: AgentProvider | null
   unread: boolean
@@ -51,7 +51,10 @@ export interface Run {
   pinnedNodeId?: string | null
   preferredNodeId?: string | null
   id: string
-  taskId: string
+  /**
+   * The conversation this run is a turn of.
+   */
+  chatId: string
   projectId: string | null
   status: RunStatus
   createdAt: number

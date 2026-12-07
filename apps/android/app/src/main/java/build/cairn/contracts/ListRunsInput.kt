@@ -6,12 +6,13 @@ import kotlinx.serialization.Serializable
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class ListRunsInput(
+    val chatId: String? = null,
     val limit: Int = 20,
     val offset: Long = 0,
     val status: String? = null,
-    val taskId: String? = null,
 ) {
     init {
+        chatId?.let { java.util.UUID.fromString(it) }
         require(limit in 1..100)
         require(offset in 0L..9007199254740991L)
         status?.let {
@@ -20,6 +21,5 @@ data class ListRunsInput(
                     .containsMatchIn(it)
             )
         }
-        taskId?.let { java.util.UUID.fromString(it) }
     }
 }

@@ -20,7 +20,7 @@ async fn pending_question(s: &Arc<Service>) -> (String, String) {
     common::add_run(
         &s.store,
         &json!({
-            "id": run, "taskId": chat["id"], "status": "running", "createdAt": now(),
+            "id": run, "chatId": chat["id"], "status": "running", "createdAt": now(),
         }),
     )
     .await;

@@ -531,7 +531,7 @@ async fn backend_migration_tools_match_and_recheck_management_grants() {
         &s.store,
         &json!({
             "id": run,
-            "taskId": "fixture",
+            "chatId": "fixture",
             "status": "succeeded",
             "createdAt": 0,
             "snapshot": { "agent": previous },
@@ -639,7 +639,7 @@ async fn scheduled_conversation_wakeups_are_visible_and_cancellable_through_both
     ] {
         let (run, _) = active_run(&s, &main).await;
         let run_id = text(&run, "id");
-        let chat_id = text(&run, "taskId");
+        let chat_id = text(&run, "chatId");
         let message = cairn_installation::config::id();
         s.store
             .update_run_boundary(
@@ -828,7 +828,7 @@ async fn chat_compaction_matches_public_mcp_and_installation_tools() {
             .save_checkpoint_boundary(run_id, json!({ "launched": true, "completed": true }))
             .await
             .unwrap();
-        let chat_id = text(&target, "taskId").to_owned();
+        let chat_id = text(&target, "chatId").to_owned();
         let invoke = |name, args| {
             let s = s.clone();
             let configuration = configuration.clone();
@@ -956,7 +956,7 @@ async fn resume_run_is_one_capability_on_http_public_and_installation() {
         };
         assert_eq!(output, json!({ "runId": id }));
         let after = s.store.run(id).await.unwrap();
-        for field in ["id", "taskId", "workspace", "sessionId", "snapshot"] {
+        for field in ["id", "chatId", "workspace", "sessionId", "snapshot"] {
             assert_eq!(after[field], before[field], "{surface}: {field}");
         }
         assert_eq!(after["status"], "queued");

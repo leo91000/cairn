@@ -51,7 +51,7 @@ test('chat groups visible calls despite diagnostics, updates and global event ID
   const run = workspace.service.store.addRun({
     ...original,
     id: randomUUID(),
-    taskId: randomUUID(),
+    chatId: randomUUID(),
     trigger: 'grouping-fixture',
   })
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -95,7 +95,7 @@ test('agent diagnostics preserve embedded JSON as terminal text', async ({ page,
   const run = workspace.service.store.addRun({
     ...original,
     id: randomUUID(),
-    taskId: randomUUID(),
+    chatId: randomUUID(),
     trigger: 'diagnostic-fixture',
   })
   const diagnostic = '2026-10-22T12:08:49Z WARN native: request failed: {"error":{"message":"disk full"}}\npartial result: {"error":\n'
@@ -747,7 +747,7 @@ test('recent history loads older pages without moving the reader and survives a 
   const run = workspace.service.store.addRun({
     ...original,
     id: randomUUID(),
-    taskId: randomUUID(),
+    chatId: randomUUID(),
     trigger: 'history-fixture',
   })
 

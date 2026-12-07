@@ -212,7 +212,7 @@ abstract class ChatJourneyCases {
                                     Run(
                                         id = "run",
                                         status = "running",
-                                        taskId = "",
+                                        chatId = "",
                                     ),
                                 questions = if (answered) emptyList() else listOf(question),
                                 messages =

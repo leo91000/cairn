@@ -70,7 +70,7 @@ abstract class QueueStripCases {
                         Run(
                             id = "run",
                             status = "running",
-                            taskId = "",
+                            chatId = "",
                         ),
                     messages = messages,
                     updatedAt = System.currentTimeMillis(),

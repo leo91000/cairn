@@ -70,7 +70,7 @@ class ContextCompactionJourneyTest {
                     status = "succeeded",
                     provider = "claude",
                     runId = "run",
-                    run = Run(id = "run", taskId = chatId, status = "succeeded"),
+                    run = Run(id = "run", chatId = chatId, status = "succeeded"),
                     contextUsage =
                         ContextUsage(
                             contextTokens = 150_000,

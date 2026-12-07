@@ -2019,7 +2019,7 @@ async fn typed_history_get_keeps_native_history_readable_to_members_after_agent_
         .change_run_fixture(
             &fixture.run,
             json!({
-                "snapshot": {"task": {"agentId": missing_agent}, "agent": {"id": missing_agent, "access": {"backend": "native"}}},
+                "snapshot": {"chat": {"agentId": missing_agent}, "agent": {"id": missing_agent, "access": {"backend": "native"}}},
             }),
         )
         .await
@@ -2259,7 +2259,7 @@ async fn member_can_hydrate_native_proposals_without_execution_authority_or_reta
                 &f.run,
                 json!({
                     "snapshot": {
-                        "task": { "agentId": agent_id },
+                        "chat": { "agentId": agent_id },
                         "agent": { "id": agent_id, "access": { "backend": "native" } }
                     }
                 }),

@@ -432,7 +432,7 @@ impl Fixture {
     fn run(&self) -> Value {
         json!({
             "id": id(),
-            "taskId": id(),
+            "chatId": id(),
             "projectId": "",
             "status": "queued",
             "createdAt": now(),

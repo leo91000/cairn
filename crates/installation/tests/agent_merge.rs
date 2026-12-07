@@ -107,7 +107,7 @@ async fn merge_transfers_deleted_chats_and_run_identities() {
     assert_eq!(transferred_chat["lifecycle"], "deleted");
     let transferred = s.store.run(run["id"].as_str().unwrap()).await.unwrap();
     original_snapshot["agent"]["id"] = MAIN_AGENT_ID.into();
-    original_snapshot["task"]["agentId"] = MAIN_AGENT_ID.into();
+    original_snapshot["chat"]["agentId"] = MAIN_AGENT_ID.into();
     assert_eq!(transferred["snapshot"], original_snapshot);
     assert_eq!(transferred["snapshot"]["agent"]["provider"], "claude");
     assert!(

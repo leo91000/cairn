@@ -669,7 +669,7 @@ impl Db<'_> {
     pub fn runs(
         &self,
         status: Option<&str>,
-        task: Option<&str>,
+        chat: Option<&str>,
         limit: i64,
         offset: i64,
         full: bool,
@@ -679,11 +679,11 @@ impl Db<'_> {
                 self.0,
                 rusqlite::TransactionBehavior::Deferred,
             )?;
-            let result = Db(&tx).runs(status, task, limit, offset, full)?;
+            let result = Db(&tx).runs(status, chat, limit, offset, full)?;
             tx.commit()?;
             return Ok(result);
         }
-        let (query, values) = Self::run_query(status, task, limit, offset, full);
+        let (query, values) = Self::run_query(status, chat, limit, offset, full);
         let mut rows = self.json_rows(&query, rusqlite::params_from_iter(values))?;
         self.hydrate_run_wakeups(&mut rows)?;
         Ok(rows)
@@ -692,7 +692,7 @@ impl Db<'_> {
     pub fn run_page(
         &self,
         status: Option<&str>,
-        task: Option<&str>,
+        chat: Option<&str>,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Box<serde_json::value::RawValue>>> {
@@ -701,11 +701,11 @@ impl Db<'_> {
                 self.0,
                 rusqlite::TransactionBehavior::Deferred,
             )?;
-            let result = Db(&tx).run_page(status, task, limit, offset)?;
+            let result = Db(&tx).run_page(status, chat, limit, offset)?;
             tx.commit()?;
             return Ok(result);
         }
-        let (query, values) = Self::run_query(status, task, limit, offset, false);
+        let (query, values) = Self::run_query(status, chat, limit, offset, false);
         let query = query.replacen("SELECT ", "SELECT runs.id,", 1);
         let mut wakeups = self.wakeups(false, None)?;
         let mut statement = self.0.prepare_cached(&query)?;
@@ -728,7 +728,7 @@ impl Db<'_> {
 
     fn run_query(
         status: Option<&str>,
-        task: Option<&str>,
+        chat: Option<&str>,
         limit: i64,
         offset: i64,
         full: bool,
@@ -744,9 +744,9 @@ impl Db<'_> {
             filters.push("status=?");
             values.push(status.to_owned().into());
         }
-        if let Some(task) = task {
-            filters.push("task_id=?");
-            values.push(task.to_owned().into());
+        if let Some(chat) = chat {
+            filters.push("chat_id=?");
+            values.push(chat.to_owned().into());
         }
         values.push(limit.into());
         values.push(offset.into());
@@ -1357,16 +1357,16 @@ mod schema_tests {
         let db = Db(&connection);
         for (id, created_at) in [("run-a", 1), ("run-b", 2), ("run-c", 3)] {
             let state = serde_json::from_value(json!({
-                "id": id, "taskId": "task", "status": "succeeded", "createdAt": created_at,
+                "id": id, "chatId": "chat", "status": "succeeded", "createdAt": created_at,
             }))
             .unwrap();
             db.admit_run(&state, None, &json!({})).unwrap();
         }
         for full in [false, true] {
-            for (status, task) in [
+            for (status, chat) in [
                 (None, None),
                 (Some("succeeded"), None),
-                (None, Some("task")),
+                (None, Some("chat")),
             ] {
                 for (limit, offset, expected) in [
                     (10, 0, "run-c,run-b,run-a"),
@@ -1376,7 +1376,7 @@ mod schema_tests {
                     (i64::MAX, 2, "run-a"),
                     (2, -1, "run-c,run-b"),
                 ] {
-                    let (query, values) = Db::run_query(status, task, limit, offset, full);
+                    let (query, values) = Db::run_query(status, chat, limit, offset, full);
                     let mut statement = connection.prepare_cached(&query).unwrap();
                     let ids = statement
                         .query_map(rusqlite::params_from_iter(values), |row| {

@@ -172,7 +172,7 @@ async fn lightweight_cards_match_full_execution_metadata() {
                     let id = format!("{status}-{provider}-{fresh}");
                     // Side-question availability reads the stop request and the announcement.
                     let state = serde_json::from_value(json!({
-                        "id": id, "taskId": id, "status": status, "sessionId": "saved",
+                        "id": id, "chatId": id, "status": status, "sessionId": "saved",
                         "finishedAt": 123, "accountWaitReason": "fixture wait", "accountRequired": "codex",
                         "cancelRequestedAt": if fresh { Value::Null } else { json!(7) },
                     }))?;
@@ -218,7 +218,7 @@ async fn lightweight_cards_match_full_execution_metadata() {
         ] {
             let id = format!("side-{stopping}-{compacting}-{closed}");
             let state = serde_json::from_value(json!({
-                "id": id, "taskId": id, "status": "running",
+                "id": id, "chatId": id, "status": "running",
                 "cancelRequestedAt": if stopping { json!(7) } else { Value::Null },
             }))?;
             db.admit_run(&state, None, &json!({
@@ -262,7 +262,7 @@ async fn lightweight_runs_keep_the_plan_boundary_of_the_turn() {
                 ),
             ] {
                 let state =
-                    serde_json::from_value(json!({ "id": id, "taskId": id, "status": "running" }))?;
+                    serde_json::from_value(json!({ "id": id, "chatId": id, "status": "running" }))?;
                 db.admit_run(&state, None, &json!({ "chatExecution": execution }))?;
                 let full = db.run(id)?.unwrap();
                 let light = db.conversation_run(id)?.unwrap();
@@ -372,7 +372,7 @@ async fn answers_preserve_choice_order_and_saved_privacy() {
             .transaction(move |db| {
                 let state: cairn_contracts::RunState = serde_json::from_value(json!({
                     "id": run_seed,
-                    "taskId": chat_seed,
+                    "chatId": chat_seed,
                     "status": "running",
                     "createdAt": 1,
                 }))?;

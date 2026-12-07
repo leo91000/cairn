@@ -219,7 +219,7 @@ fun RunScreen(
                                 leadingIcon = { Icon(CairnIcons.Chat, null) },
                                 onClick = {
                                     menu = false
-                                    openChat(current.taskId)
+                                    openChat(current.chatId)
                                 },
                             )
                         }
@@ -444,7 +444,7 @@ fun RunScreen(
                             Text("Compte : $it", style = MaterialTheme.typography.bodySmall)
                         }
                         Heading("Instructions d’origine")
-                        Markdown(current.snapshot?.task?.prompt.orEmpty())
+                        Markdown(current.snapshot?.chat?.prompt.orEmpty())
                         Panel {
                             Text("Espace de travail", style = MaterialTheme.typography.titleMedium)
                             current.workspaces.forEach { workspace ->

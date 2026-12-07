@@ -38,7 +38,7 @@ fn attempt(n: u128) -> Attempt {
 
 fn prepare_runs(db: &Db<'_>) {
     for n in 0..1000 {
-        let state:RunState=serde_json::from_value(json!({"id":identity(n),"taskId":identity(n+20000),"status":"succeeded","createdAt":1700000000000_i64})).unwrap();
+        let state:RunState=serde_json::from_value(json!({"id":identity(n),"chatId":identity(n+20000),"status":"succeeded","createdAt":1700000000000_i64})).unwrap();
         db.admit_run(&state, None, &json!({})).unwrap();
     }
 }
@@ -255,7 +255,7 @@ impl StorageEntity for PlacementRun {
                 .execute(params![self.boundary().to_string(), self.id()])
                 .unwrap();
         } else {
-            db.0.prepare_cached("INSERT INTO runs(id,task_id,status,created_at,finished_at,summary,recovery_pending,resume_available,resume_count,boundary) VALUES(?,?,'succeeded',1700000000000,1700000010000,'',0,0,0,?)").unwrap().execute(params![self.id(),self.0["taskId"].as_str().unwrap(),self.boundary().to_string()]).unwrap();
+            db.0.prepare_cached("INSERT INTO runs(id,task_id,status,created_at,finished_at,summary,recovery_pending,resume_available,resume_count,boundary) VALUES(?,?,'succeeded',1700000000000,1700000010000,'',0,0,0,?)").unwrap().execute(params![self.id(),self.0["chatId"].as_str().unwrap(),self.boundary().to_string()]).unwrap();
         }
     }
 
@@ -272,7 +272,7 @@ async fn run_placement_reference_reads_its_released_layout() {
     PlacementRun::reference_schema(&db);
     let state: RunState = serde_json::from_value(json!({
         "id":identity(1),
-        "taskId":identity(20001),
+        "chatId":identity(20001),
         "status":"succeeded",
         "createdAt":1700000000000_i64,
         "finishedAt":1700000010000_i64
@@ -290,7 +290,7 @@ async fn run_placement_reference_reads_its_released_layout() {
 #[ignore = "local measurement; run alone with --ignored --nocapture --test-threads=1"]
 async fn run_placement_storage_layouts() {
     let corpus=(0..1000).map(|n|{
-        let state:RunState=serde_json::from_value(json!({"id":identity(n),"taskId":identity(n+20000),"status":"succeeded","createdAt":1700000000000_i64,"finishedAt":1700000010000_i64})).unwrap();
+        let state:RunState=serde_json::from_value(json!({"id":identity(n),"chatId":identity(n+20000),"status":"succeeded","createdAt":1700000000000_i64,"finishedAt":1700000010000_i64})).unwrap();
         let resources=NodeResources{cpu:8,memory_mi_b:16384,disk_mi_b:32768};
         let placement=cairn_installation::nodes::run_placement::RunPlacement {
             node_id:Some(cairn_installation::nodes::LOCAL_NODE_ID.into()),node_state:None,pinned_node_id:(n%2==0).then(||cairn_installation::nodes::LOCAL_NODE_ID.into()),preferred_node_id:(n%2!=0).then(||cairn_installation::nodes::LOCAL_NODE_ID.into()),target_node_id:None,required_tags:Some(vec!["build".into(),format!("site-{}",n%4)]),resources:Some(resources),native_mode:Some(NativeModeRequest::default()),native_mode_interruption:None,execution_backend:Some("firecracker".into()),suspended_by_exclusive:None,

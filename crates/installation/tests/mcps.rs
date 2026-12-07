@@ -227,7 +227,7 @@ async fn run_and_chat_tools_report_the_same_current_wakeup() {
     let token = common::relay_fixture::grant(&s, &["read"]).await;
     let run = manual_run(&s, "Waiting", "Wait for a check").await;
     let run_id = run["id"].as_str().unwrap();
-    let chat_id = run["taskId"].as_str().unwrap().to_owned();
+    let chat_id = run["chatId"].as_str().unwrap().to_owned();
     let wakeup = json!({
         "id": "current-wait",
         "messageId": run["chatExecution"]["messageId"],
@@ -259,7 +259,7 @@ async fn run_and_chat_tools_report_the_same_current_wakeup() {
         result(&get_run)["run"]["run"]["wakeup"]["condition"],
         wakeup["condition"]
     );
-    let list_runs = mcp.call("list_runs", json!({ "taskId": chat_id })).await;
+    let list_runs = mcp.call("list_runs", json!({ "chatId": chat_id })).await;
     assert_eq!(result(&list_runs)[0]["wakeup"]["id"], wakeup["id"]);
     let get_chat = mcp.call("get_chat", json!({ "chatId": chat_id })).await;
     assert_eq!(result(&get_chat)["chat"]["wakeup"]["id"], wakeup["id"]);

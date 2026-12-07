@@ -616,7 +616,7 @@ fn main() {
     export::<InstallHookRuleTemplateOutput>(root, &mut generator, Contract::Serialize);
     export::<SchedulePreviewInput>(root, &mut generator, Contract::Deserialize);
     export::<SchedulePreviewOutput>(root, &mut generator, Contract::Serialize);
-    export::<RunTaskSnapshot>(root, &mut generator, Contract::Serialize);
+    export::<RunChatSnapshot>(root, &mut generator, Contract::Serialize);
     fs::write(root.join("rule-clients.json"), serde_json::to_string_pretty(&serde_json::json!([
         { "name": "listHookRules", "input": "ListHookRulesInput", "output": "ListHookRulesOutput", "method": "GET", "path": "/hook-rules", "query": ["agentId", "instanceId"], "optionalQuery": ["agentId", "instanceId"] },
         { "name": "getHookRuleCatalog", "input": "GetHookRuleCatalogInput", "output": "HookRuleCatalog", "method": "GET", "path": "/hook-rules/catalog", "query": ["agentId"], "optionalQuery": ["agentId"] },
@@ -1224,7 +1224,7 @@ fn main() {
                 | "RunSkill"
                 | "RunWorkspace"
                 | "RunRequester"
-                | "RunTaskSnapshot"
+                | "RunChatSnapshot"
                 | "Retry"
                 | "Cause"
         ) {

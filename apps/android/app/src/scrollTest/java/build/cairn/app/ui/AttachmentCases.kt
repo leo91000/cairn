@@ -88,15 +88,15 @@ abstract class AttachmentCases {
                     snapshot =
                         Snapshot(
                             agent = agent,
-                            task =
-                                build.cairn.contracts.RunTaskSnapshot(
+                            chat =
+                                build.cairn.contracts.RunChatSnapshot(
                                     agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                     id = "00000000-0000-4000-8000-000000000003",
-                                    name = "Fixture",
+                                    title = "Fixture",
                                     prompt = "Fixture",
                                 ),
                         ),
-                    taskId = "",
+                    chatId = "",
                 )
             val chat =
                 Chat(

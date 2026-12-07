@@ -1939,7 +1939,7 @@ mod tests {
                 ] {
                     let (run, chat, turn) = (id(), id(), id());
                     db.add_run_fixture(&json!({
-                        "id": run, "taskId": chat, "status": "running",
+                        "id": run, "chatId": chat, "status": "running",
                         "executionBackend": backend,
                         "sessionId": "saved-session", "startedAt": 1,
                         "chatExecution": { "messageId": turn, "text": "Wake", "attachments": [] },
@@ -1986,7 +1986,7 @@ mod tests {
                     let run_status = if completed { "succeeded" } else { "failed" };
                     let (run, chat, turn, fresh, pending_rule) = (id(), id(), id(), id(), id());
                     db.add_run_fixture(&json!({
-                        "id": run, "taskId": chat, "status": run_status,
+                        "id": run, "chatId": chat, "status": run_status,
                         "sessionId": "saved-session", "startedAt": 1, "finishedAt": 900,
                         "chatExecution": { "messageId": turn, "text": "Wake", "attachments": [] },
                     }))?;
@@ -2080,7 +2080,7 @@ mod tests {
             store.transaction(move |db| {
                 let (run, attempt) = (id(), id());
                 db.add_run_fixture(&json!({
-                    "id": run, "taskId": run,                     "status": if published { RunStatus::Failed } else { RunStatus::Succeeded },
+                    "id": run, "chatId": run,                     "status": if published { RunStatus::Failed } else { RunStatus::Succeeded },
                     "summary": "Provider result", "finishedAt": 42, "isolated": true,
                     "recoveryPending": !published, "cancelRequestedAt": explicit_stop.then_some(43),
                     "error": published.then_some("Native cleanup is still pending"),
@@ -2136,7 +2136,7 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(|db| {
             let (run,chat,newest) = (id(),id(),id());
-            db.add_run_fixture(&json!({ "id":run, "taskId":chat, "status":"succeeded", "createdAt":0, "environmentExpired":true, "environmentRetirementId":newest }))?;
+            db.add_run_fixture(&json!({ "id":run, "chatId":chat, "status":"succeeded", "createdAt":0, "environmentExpired":true, "environmentRetirementId":newest }))?;
             db.save_conversation_boundary(&json!({ "id":chat,"runId":run,"environmentExpired":true,"environmentExpiredAt":42,"environmentError":"new cleanup failure" }))?;
             let old = Retirement { id:id(),run_id:run.clone(),expired_at:42,..Retirement::default() };
             save_progress(db,old.clone(),Some("old cleanup failure".into()),false)?;
@@ -2171,7 +2171,7 @@ mod tests {
         let (initial_lease, initial_checkpoint) = (lease.clone(), saved.clone());
         store.transaction(move |db| {
             let run = &initial_lease.run_id;
-            db.add_run_fixture(&json!({ "id": run, "taskId": "chat", "status": "running", "sessionId": "saved-session" }))?;
+            db.add_run_fixture(&json!({ "id": run, "chatId": "chat", "status": "running", "sessionId": "saved-session" }))?;
             db.save_conversation_boundary(&json!({ "id": "chat", "runId": run }))?;
             db.save_coding_account(&account)?;
             db.reserve_account_lease(&initial_lease)?;
@@ -2253,7 +2253,7 @@ mod tests {
         };
         let (owner, checkpoint) = (run.clone(), saved.clone());
         store.transaction(move |db| {
-            db.add_run_fixture(&json!({ "id": owner, "taskId": "chat", "status": "running", "createdAt": 0, "sessionId": "old-session" }))?;
+            db.add_run_fixture(&json!({ "id": owner, "chatId": "chat", "status": "running", "createdAt": 0, "sessionId": "old-session" }))?;
             db.save_conversation_boundary(&json!({ "id": "chat", "runId": owner }))?;
             checkpoint.store_in(db, &owner)?;
             request_in(db, &owner, &Expiration::new(Cause::NodeChange), true)

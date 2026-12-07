@@ -226,16 +226,16 @@ test('owner shares an installation and member works without management controls'
     const requestingRunId = randomUUID()
     seed!.store.addRun({
       id: requestingRunId,
-      taskId: requesting.id,
+      chatId: requesting.id,
       status: 'succeeded',
       createdAt: runCreatedAt,
       startedAt: runCreatedAt - 1000,
       finishedAt: runCreatedAt,
       snapshot: {
         agent: { id: agents[0].id },
-        task: {
+        chat: {
           id: requesting.id,
-          name: 'Conversation demandeuse',
+          title: 'Conversation demandeuse',
           prompt: 'Lancer une vérification déléguée.',
           agentId: agents[0].id,
         },
@@ -260,7 +260,7 @@ test('owner shares an installation and member works without management controls'
     ]
     seed!.store.addRun({
       id: cleanupRunId,
-      taskId: delegated.id,
+      chatId: delegated.id,
       status: 'failed',
       createdAt: runCreatedAt,
       startedAt: runCreatedAt - 1000,
@@ -269,9 +269,9 @@ test('owner shares an installation and member works without management controls'
       workspaces: worktrees,
       snapshot: {
         agent: { id: privateAgent.id },
-        task: {
+        chat: {
           id: delegated.id,
-          name: 'Private delegated work',
+          title: 'Private delegated work',
           prompt: 'Review the private workspace.',
           agentId: privateAgent.id,
         },

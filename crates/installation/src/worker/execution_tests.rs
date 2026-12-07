@@ -30,7 +30,7 @@ async fn committed_stop_survives_interrupted_output_settlement() {
         .store
         .transaction(move |db| {
             db.add_run_fixture(&json!({
-                "id": owner, "taskId": owner, "status": "running",
+                "id": owner, "chatId": owner, "status": "running",
                 "cancelRequestedAt": 10, "resumeAvailable": true,
                 "chatExecution": { "messageId": "message" },
             }))?;
@@ -114,7 +114,7 @@ async fn live_fencing_returns_confirmed_no_start_to_bounded_capacity_wait() {
         .store
         .transaction(move |db| {
             db.add_run_fixture(&json!({
-                "id": fixture_id, "taskId": fixture_id, "status": "queued",
+                "id": fixture_id, "chatId": fixture_id, "status": "queued",
                 "sessionId": "previous-session", "recoveryPending": true,
                 "error": "Provider delivery is uncertain.",
             }))?;
@@ -196,7 +196,7 @@ async fn delete_cleanup_evidence_survives_live_checkpoint_persistence() {
     service
         .store
         .transaction(move |db| {
-            db.add_run_fixture(&json!({ "id": fixture_id, "taskId": fixture_id,
+            db.add_run_fixture(&json!({ "id": fixture_id, "chatId": fixture_id,
             "status": "running", "isolated": true }))?;
             Ok(())
         })
@@ -364,7 +364,7 @@ async fn request_during_native_delete(stop: bool, response: NativeDeleteResponse
         .store
         .transaction(move |db| {
             db.add_run_fixture(&json!({
-                "id": fixture, "taskId": fixture, "status": "succeeded",
+                "id": fixture, "chatId": fixture, "status": "succeeded",
                 "isolated": true, "recoveryPending": true, "finishedAt": 42,
             }))?;
             let saved = RunCheckpoint::from_value(json!({
@@ -527,7 +527,7 @@ async fn restarted_recovery_hands_off_before_waiting_on_the_account() {
         .store
         .transaction(move |db| {
             db.add_run_fixture(&json!({
-                "id": fixture_id, "taskId": fixture_id, "status": "succeeded",
+                "id": fixture_id, "chatId": fixture_id, "status": "succeeded",
                 "isolated": true, "recoveryPending": true, "finishedAt": 42, "accountId": account,
             }))?;
             RunCheckpoint::from_value(json!({
@@ -601,7 +601,7 @@ async fn a_live_native_handoff_settles_while_credential_release_is_blocked() {
                 let attempt = crate::config::id();
                 let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
                 db.add_run_fixture(&json!({
-                    "id": fixture, "taskId": fixture, "status": "succeeded",
+                    "id": fixture, "chatId": fixture, "status": "succeeded",
                     "isolated": true, "recoveryPending": true, "finishedAt": 42,
                     "snapshot": { "agent": agent }, "sessionId": "saved-session",
                 }))?;
@@ -816,7 +816,7 @@ async fn late_native_flush_preserves_settled_success_when_quarantine_clears() {
             .transaction(move |db| {
                 db.add_run_fixture(
                     &json!({
-                        "id": fixture_id, "taskId": fixture_id,                         "status": "succeeded", "summary": "Completed reply", "isolated": true,
+                        "id": fixture_id, "chatId": fixture_id,                         "status": "succeeded", "summary": "Completed reply", "isolated": true,
                         "recoveryPending": true, "finishedAt": 42
                     }),
                 )?;
@@ -925,7 +925,7 @@ async fn late_native_flush_preserves_settled_success_when_quarantine_clears() {
             let fixture = unrelated.clone();
             service.store.transaction(move |db| {
                 db.add_run_fixture(&json!({
-                    "id": fixture, "taskId": fixture, "status": "succeeded", "recoveryPending": true,
+                    "id": fixture, "chatId": fixture, "status": "succeeded", "recoveryPending": true,
                 }))?;
                 Ok(())
             }).await.unwrap();
@@ -1012,7 +1012,7 @@ async fn live_shutdown_defers_cleanup_observation_even_after_fencing() {
         .store
         .transaction(move |db| {
             db.add_run_fixture(
-                &json!({ "id": owner, "taskId": owner, "status": "running", "isolated": true }),
+                &json!({ "id": owner, "chatId": owner, "status": "running", "isolated": true }),
             )?;
             let mut saved = RunCheckpoint::from_value(json!({
                 "runnerId": "old", "prepared": { "backend": "native", "isolated": true },
@@ -1082,7 +1082,7 @@ async fn a_superseded_preparation_error_retries_the_current_choice_unless_stoppe
         let id = crate::config::id();
         let owner = id.clone();
         service.store.transaction(move |db| {
-            db.add_run_fixture(&json!({ "id": owner, "taskId": owner, "status": "running", "createdAt": now(), "environmentExpired": true, "environmentAdmissionRevision": "new-selection" }))?;
+            db.add_run_fixture(&json!({ "id": owner, "chatId": owner, "status": "running", "createdAt": now(), "environmentExpired": true, "environmentAdmissionRevision": "new-selection" }))?;
             Ok(())
         }).await.unwrap();
         let checkpoint = Checkpoint::new(
@@ -1140,7 +1140,7 @@ async fn provider_failure_with_lost_terminal_result_never_replays() {
         let id = crate::config::id();
         let record = json!({
             "id": id,
-            "taskId": id,
+            "chatId": id,
             "status": "running",
             "sessionId": "session",
             "snapshot": {"agent": {"id": crate::config::MAIN_AGENT_ID, "provider": "codex"}},
@@ -1230,7 +1230,7 @@ async fn failure_settlement_rechecks_deadline_after_waiting_for_store() {
     .await
     .unwrap();
     let id = crate::config::id();
-    let run = json!({ "id": id, "taskId": id, "status": "running" });
+    let run = json!({ "id": id, "chatId": id, "status": "running" });
     service
         .store
         .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
@@ -1305,7 +1305,7 @@ async fn generic_failure_settlement_rechecks_cancel_and_deadline_in_transaction(
     for can_recover in [false, true] {
         for cancelled in [false, true] {
             let id = crate::config::id();
-            let run = json!({ "id": id, "taskId": id, "status": "running", "sessionId": if can_recover { Some("session") } else { None } });
+            let run = json!({ "id": id, "chatId": id, "status": "running", "sessionId": if can_recover { Some("session") } else { None } });
             service
                 .store
                 .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
@@ -1416,7 +1416,7 @@ async fn transport_failure_schedules_only_confirmed_provider_ending_for_current_
     .unwrap();
     for same in [true, false] {
         let id = crate::config::id();
-        let run = json!({ "id": id, "taskId": id, "status": "running", "sessionId": "session" });
+        let run = json!({ "id": id, "chatId": id, "status": "running", "sessionId": "session" });
         service
             .store
             .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
@@ -1480,7 +1480,7 @@ async fn reclamation_measurement_rechecks_before_the_capacity_refusal_backoff() 
         (Error::unavailable(NO_CAPACITY), 30_000),
     ] {
         let id = crate::config::id();
-        let run = json!({ "id": id, "taskId": id, "status": "running" });
+        let run = json!({ "id": id, "chatId": id, "status": "running" });
         service
             .store
             .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
@@ -1548,7 +1548,7 @@ async fn capacity_refunds_only_paid_rejected_current_attempt() {
         (3, true, true, false, false, false),
     ] {
         let id = crate::config::id();
-        let run = json!({ "id": id, "taskId": id, "status": "running" });
+        let run = json!({ "id": id, "chatId": id, "status": "running" });
         service
             .store
             .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
@@ -1646,7 +1646,7 @@ async fn provider_capacity_refund_requires_same_attempt_and_retry_cause() {
         (true, true, true, false, true),
     ] {
         let id = crate::config::id();
-        let run = json!({ "id": id, "taskId": id, "status": "running" });
+        let run = json!({ "id": id, "chatId": id, "status": "running" });
         service
             .store
             .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
@@ -1757,7 +1757,7 @@ async fn failure_settlement_rechecks_deadline_after_waiting_for_store_reconcilia
     .await
     .unwrap();
     let id = crate::config::id();
-    let run = json!({ "id": id, "taskId": id, "status": "running" });
+    let run = json!({ "id": id, "chatId": id, "status": "running" });
     service
         .store
         .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
@@ -1806,7 +1806,7 @@ async fn failure_settlement_rechecks_deadline_after_waiting_for_store_reconcilia
     assert_eq!(state.error.as_deref(), Some("Run exceeded its time limit."));
 
     let resumed_id = crate::config::id();
-    let run = json!({ "id": resumed_id, "taskId": resumed_id, "status": "running" });
+    let run = json!({ "id": resumed_id, "chatId": resumed_id, "status": "running" });
     service
         .store
         .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
@@ -1847,7 +1847,7 @@ async fn failure_settlement_rechecks_deadline_after_waiting_for_store_reconcilia
     // waits, finish_recovery must retain its newly paid reservation.
     for existing_reservation in [false, true] {
         let retry_id = crate::config::id();
-        let run = json!({ "id": retry_id, "taskId": retry_id, "status": "running" });
+        let run = json!({ "id": retry_id, "chatId": retry_id, "status": "running" });
         service
             .store
             .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
@@ -1943,7 +1943,7 @@ async fn generic_failure_settlement_rechecks_cancel_and_deadline_in_transaction_
     for can_recover in [false, true] {
         for cancelled in [false, true] {
             let id = crate::config::id();
-            let run = json!({ "id": id, "taskId": id, "status": "running", "sessionId": if can_recover { Some("session") } else { None } });
+            let run = json!({ "id": id, "chatId": id, "status": "running", "sessionId": if can_recover { Some("session") } else { None } });
             service
                 .store
                 .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
@@ -2060,7 +2060,7 @@ async fn remote_preparation_failures_stop_after_three_recoveries() {
             move |db| {
                 let record = json!({
                     "id": run,
-                    "taskId": run,
+                    "chatId": run,
                     "status": "running",
                     "sessionId": "saved-session",
                 });
@@ -2157,7 +2157,7 @@ async fn native_mode_recovery_is_paid_and_admitted_after_fencing() {
         (3, false, true),
     ] {
         let id = crate::config::id();
-        let run = json!({ "id": id, "taskId": id, "status": "running", "createdAt": now(),
+        let run = json!({ "id": id, "chatId": id, "status": "running", "createdAt": now(),
             "nativeModeInterruption": crate::config::id(),
             "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } } });
         service
@@ -2248,7 +2248,7 @@ async fn native_mode_recovery_retries_pre_session_interruptions_but_not_revocati
     .unwrap();
     let run = crate::config::id();
     let record = json!({
-        "id": run, "taskId": crate::config::id(), "status": "running", "createdAt": now(),
+        "id": run, "chatId": crate::config::id(), "status": "running", "createdAt": now(),
         "nativeModeInterruption": crate::config::id(),
     });
     service
@@ -2340,7 +2340,7 @@ async fn completed_turns_never_request_remote_publication() {
                 move |db| {
                     let record = json!({
                         "id": run,
-                        "taskId": run,
+                        "chatId": run,
                         "status": status,
                         "isolated": true,
                         "storage": { "mode": "on-demand" },

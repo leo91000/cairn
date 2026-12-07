@@ -68,10 +68,10 @@ class NativeParityPreviewTest {
     private fun preview(wide: Boolean, compact: Boolean = false, largeText: Boolean = false) {
         MockWebServer().use { server ->
             val now = System.currentTimeMillis()
-            val task =
-                build.cairn.contracts.RunTaskSnapshot(
+            val chatSnapshot =
+                build.cairn.contracts.RunChatSnapshot(
                     id = "85aac3c3-27f5-5b76-a34d-d59120d410eb",
-                    name = "Revue hebdomadaire du projet",
+                    title = "Revue hebdomadaire du projet",
                     prompt = "Vérifier les changements et préparer le compte rendu.",
                     agentId = MAIN_AGENT_ID,
                 )
@@ -106,10 +106,10 @@ class NativeParityPreviewTest {
             val run =
                 Run(
                     id = "run",
-                    taskId = task.id,
+                    chatId = chatSnapshot.id,
                     status = "succeeded",
-                    taskName = task.name,
-                    snapshot = Snapshot(task = task, agent = agent, project = project),
+                    chatTitle = chatSnapshot.title,
+                    snapshot = Snapshot(chat = chatSnapshot, agent = agent, project = project),
                     outcome = outcome,
                 )
             val chat =

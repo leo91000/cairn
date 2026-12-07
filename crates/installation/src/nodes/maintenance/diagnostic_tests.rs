@@ -633,7 +633,7 @@ async fn add_attempt(
         .transaction(move |db| {
             db.add_run_fixture(&json!({
                 "id": run_id,
-                "taskId": id(),
+                "chatId": id(),
                 "createdAt": 0,
                 "status": "running",
                 "nodeId": node_id,
