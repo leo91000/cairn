@@ -1079,7 +1079,7 @@ def pool_tool(*args):
     if result.returncode != 0:
         detail = (result.stderr.strip().splitlines() or ['no diagnostic'])[-1]
         if 'cairn --help' in result.stderr:
-            detail = 'the installed native release predates pool migration; update the node first'
+            detail = 'the installed native release has no native-pool-migrate command; update the node first'
         raise MigrationError(f'native-pool-migrate {args[0]} failed: {detail}')
     return json.loads(result.stdout)
 
