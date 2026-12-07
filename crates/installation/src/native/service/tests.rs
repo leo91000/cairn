@@ -685,9 +685,7 @@ async fn reaped_disk_failure_remains_available_when_the_guest_does_not_answer() 
     use crate::background_jobs::{
         DiskRecovery, Outcome,
         controller::Control,
-        protocol::{
-            Event, JOB_STATUS_WITH_RECOVERY, NATIVE_DISK_RECEIPTS_PATH, Request as Operation,
-        },
+        protocol::{Event, NATIVE_DISK_RECEIPTS_PATH, Request as Operation},
     };
 
     let (_root, controller) = fixture().await;
@@ -709,7 +707,7 @@ async fn reaped_disk_failure_remains_available_when_the_guest_does_not_answer() 
         .observe_disk_failure(&attempt, Some((&job, &receipt)))
         .await;
 
-    let status = async |path: &str, prefix: &str| {
+    let status = async |path: &str| {
         let response = tokio::time::timeout(
             Duration::from_secs(1),
             handler(
@@ -720,7 +718,7 @@ async fn reaped_disk_failure_remains_available_when_the_guest_does_not_answer() 
                     .header("authorization", "Bearer synthetic-private-controller-token")
                     .body(Body::from(
                         serde_json::to_vec(&Operation::JobStatus {
-                            request_id: format!("{prefix}status"),
+                            request_id: "status".into(),
                             job_id: job.clone(),
                         })
                         .unwrap(),
@@ -738,18 +736,16 @@ async fn reaped_disk_failure_remains_available_when_the_guest_does_not_answer() 
     };
 
     assert!(matches!(
-        status("environment", JOB_STATUS_WITH_RECOVERY).await,
+        status("environment").await,
         Event::JobStatus {
             outcome: Outcome::Finished {
                 disk_recovery: Some(DiskRecovery::Pending),
+                receipt: exit,
                 ..
             },
             ..
-        }
+        } if exit.exit_code == receipt.exit_code
     ));
-    assert!(matches!(status("environment", "").await,
-        Event::JobStatus { outcome: Outcome::Finished { disk_recovery: None, receipt: exit, .. }, .. }
-            if exit.exit_code == receipt.exit_code));
     controller.environments.lock().await.remove(&attempt);
 
     {
@@ -765,7 +761,7 @@ async fn reaped_disk_failure_remains_available_when_the_guest_does_not_answer() 
     }
     controller.capacity.lock().await.retire_attempt(&attempt);
     assert!(matches!(
-        status(NATIVE_DISK_RECEIPTS_PATH, "").await,
+        status(NATIVE_DISK_RECEIPTS_PATH).await,
         Event::JobStatus {
             outcome: Outcome::Finished {
                 disk_recovery: Some(DiskRecovery::PoolFull),
@@ -781,7 +777,7 @@ async fn foreground_recovery_activity_survives_the_provider_and_reports_the_resu
     use super::super::disk_recovery::{Observation, Pressure};
     use crate::background_jobs::{
         DiskRecovery,
-        protocol::{ACTIVITY_WITH_DISK_RECOVERY, Event, Request as Operation},
+        protocol::{Event, Request as Operation},
     };
 
     let (_root, controller) = fixture().await;
@@ -793,7 +789,7 @@ async fn foreground_recovery_activity_survives_the_provider_and_reports_the_resu
         .register(&attempt, &crate::config::id(), 32 << 30);
     controller.observe_disk_failure(&attempt, None).await;
 
-    let activity = async |prefix: &str| {
+    let activity = async || {
         let response = handler(
             State(controller.clone()),
             Request::builder()
@@ -802,7 +798,7 @@ async fn foreground_recovery_activity_survives_the_provider_and_reports_the_resu
                 .header("authorization", "Bearer synthetic-private-controller-token")
                 .body(Body::from(
                     serde_json::to_vec(&Operation::Activity {
-                        request_id: format!("{prefix}activity"),
+                        request_id: "activity".into(),
                     })
                     .unwrap(),
                 ))
@@ -815,12 +811,8 @@ async fn foreground_recovery_activity_survives_the_provider_and_reports_the_resu
         Ok::<_, Error>(serde_json::from_slice::<Event>(&bytes).unwrap())
     };
 
-    assert!(
-        activity("").await.is_err(),
-        "legacy activity still requires the live guest"
-    );
     assert!(matches!(
-        activity(ACTIVITY_WITH_DISK_RECOVERY).await.unwrap(),
+        activity().await.unwrap(),
         Event::Activity { disk: Some(disk), .. } if disk.pending
     ));
     controller.capacity.lock().await.observe_disk_recovery(
@@ -833,7 +825,7 @@ async fn foreground_recovery_activity_survives_the_provider_and_reports_the_resu
     );
     controller.capacity.lock().await.retire_attempt(&attempt);
     assert!(matches!(
-        activity(ACTIVITY_WITH_DISK_RECOVERY).await.unwrap(),
+        activity().await.unwrap(),
         Event::Activity { disk: Some(disk), .. }
             if !disk.pending && disk.results[0].recovery == DiskRecovery::PoolFull
     ));
@@ -877,8 +869,7 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
         channel::Channel,
         controller::Control,
         protocol::{
-            Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE,
-            Request as Operation,
+            Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, Request as Operation,
         },
     };
     use crate::microvm::wire;
@@ -917,7 +908,7 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
             .header("authorization", "Bearer synthetic-private-controller-token")
             .body(Body::from(
                 serde_json::to_vec(&Operation::ResumeTurn {
-                    request_id: format!("{RESUME_WITH_STORAGE_GATE}{turn}"),
+                    request_id: turn.to_owned(),
                     turn_id: turn.to_owned(),
                     plan: json!({
                         "id": attempt, "runId": run, "resumeBootId": sampled_boot,
@@ -1007,7 +998,7 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
                 wire::write(
                     &mut peer,
                     &Event::TurnRefused {
-                        request_id: format!("{RESUME_WITH_STORAGE_GATE}{turn}"),
+                        request_id: turn.clone(),
                         turn_id: turn.clone(),
                         message: "The cutoff elapsed inside the environment.".into(),
                     },

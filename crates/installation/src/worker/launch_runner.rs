@@ -29,8 +29,7 @@ impl Execution<'_> {
         use tokio::time::Instant;
 
         use crate::background_jobs::protocol::{
-            Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE,
-            Request,
+            Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, Request,
         };
         let antigravity = self.provider == Provider::Antigravity;
         if antigravity && self.cancel.is_cancelled() {
@@ -145,7 +144,7 @@ impl Execution<'_> {
                     continuation["resumeBootId"] = sample.boot_id.clone().into();
                 }
                 let request = Request::ResumeTurn {
-                    request_id: format!("{RESUME_WITH_STORAGE_GATE}{wire_turn}"),
+                    request_id: wire_turn.clone(),
                     turn_id: wire_turn.clone(),
                     plan: continuation,
                 };

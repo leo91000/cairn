@@ -281,10 +281,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                                     .is_some_and(|until| until > node_boot_ms
                                         && until < node_boot_ms + 65_000)
                             );
-                            assert_eq!(
-                                request_id,
-                                format!("turn-storage-gate:{}", plan["turnId"].as_str().unwrap())
-                            );
+                            assert_eq!(request_id, plan["turnId"].as_str().unwrap());
                             if stop_during_native {
                                 requested.cancel();
                                 return std::future::pending::<Response>().await;
