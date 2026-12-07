@@ -16,26 +16,34 @@ async fn conversation_list_by_saved_execution_size() {
         let root = tempfile::tempdir().unwrap();
         common::managed_codex_home(&root.path().join("home"));
         let service = Service::new(common::config(root.path())).await.unwrap();
-        service.store.transaction(move |db| {
-            let instructions = "x".repeat(kib * 1024);
-            for index in 0..100 {
-                let chat = format!("chat-{index}");
-                let run = format!("run-{index}");
-                db.add_run_fixture(&json!({
-                    "id": run, "taskId": chat, "status": "succeeded",
-                    "sessionId": "fixture-session",
-                    "finishedAt": 1, "summary": "## Completed\n\nFixture **answer**.",
-                    "snapshot": { "agent": { "instructions": instructions } },
-                }))?;
-                db.save_conversation_boundary(&json!({
-                    "id": chat, "agentId": MAIN_AGENT_ID, "runId": run,
-                }))?;
-                db.0.execute("INSERT INTO run_checkpoints(run_id,state) VALUES(?,?)", rusqlite::params![
-                    run, json!({ "prepared": { "instructions": instructions }, "freshSession": false }).to_string(),
-                ])?;
-            }
-            Ok(())
-        }).await.unwrap();
+        service
+            .store
+            .transaction(move |db| {
+                let instructions = "x".repeat(kib * 1024);
+                for index in 0..100 {
+                    let chat = format!("chat-{index}");
+                    let run = format!("run-{index}");
+                    db.add_run_fixture(&json!({
+                        "id": run, "taskId": chat, "status": "succeeded",
+                        "sessionId": "fixture-session",
+                        "finishedAt": 1, "summary": "## Completed\n\nFixture **answer**.",
+                        "snapshot": { "agent": { "instructions": instructions } },
+                    }))?;
+                    db.save_conversation_boundary(&json!({
+                        "id": chat, "agentId": MAIN_AGENT_ID, "runId": run,
+                    }))?;
+                    db.0.execute(
+                        "INSERT INTO run_checkpoints(run_id,state) VALUES(?,?)",
+                        rusqlite::params![
+                            run,
+                            json!({ "prepared": { "instructions": instructions } }).to_string(),
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
         let mut samples = Vec::new();
         let mut bytes = 0;
         for _ in 0..6 {

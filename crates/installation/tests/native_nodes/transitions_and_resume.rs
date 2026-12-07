@@ -943,7 +943,6 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
         }
         let chat = f.service.conversation_boundary(&cid).await.unwrap();
         assert_eq!(chat["wakeup"], wake);
-        assert_ne!(chat["sessionRestartRequested"], true);
         f.service.chat_tick(&HashSet::new()).await.unwrap();
         let continued = f.service.store.run(&rid).await.unwrap();
         assert_eq!(

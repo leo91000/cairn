@@ -170,7 +170,6 @@ async fn conversation_storage_layouts() {
         "lifecycle": if n % 5 == 0 { "trash" } else { "active" },
         "trashedAt": if n % 5 == 0 { Some(1700000000100_i64) } else { None },
         "purgeAt": if n % 5 == 0 { Some(1700000000100_i64) } else { None },
-        "sessionRestartRequested": false,
         "cancelledByDeletion": false,
         "nativePrincipals": ["owner-account"],
         "nativeAuthorityNodes": [],
