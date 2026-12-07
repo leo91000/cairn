@@ -646,8 +646,8 @@ account authorization, 64 KiB request cap, six uploads/minute/account, 256 windo
 and 14-day retention. Android retains schema 1, device/heap metadata and native
 frame metrics; web uses closed schema 2, frontend source-build identity, browser
 family, API outcome/pending counts, JSON/Markdown timings and event-loop/Long Task
-observations where supported. These browser measurements do not represent GPU
-frames. Web opt-out is shared across Beacon subdomains; Android remains a phone
+observations where supported. Both report the run log and run details as the run
+screen. These browser measurements do not represent GPU frames. Web opt-out is shared across Beacon subdomains; Android remains a phone
 preference. See ADR-0043. Coverage: model/monitor/uploader/build identity unit tests,
 Beacon telemetry integration tests, browser account/settings diagnostics journeys;
 existing Android diagnostics tests cover its unchanged native implementation.

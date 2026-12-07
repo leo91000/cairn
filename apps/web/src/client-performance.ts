@@ -1,4 +1,4 @@
-export const performanceScreens = ['STARTUP', 'FIL', 'CHAT', 'MISSIONS', 'RUN', 'ATELIER', 'SETTINGS', 'OTHER'] as const
+export const performanceScreens = ['STARTUP', 'FIL', 'CHAT', 'RUN', 'ATELIER', 'SETTINGS', 'OTHER'] as const
 export const performanceOperations = ['API_READ', 'API_WRITE', 'JSON_DECODE', 'CACHE_READ', 'CACHE_SAVE', 'HISTORY_MERGE', 'TIMELINE', 'MARKDOWN', 'LIVE_REDUCE', 'LIVE_CATCHUP'] as const
 export type PerformanceScreen = typeof performanceScreens[number]
 export type PerformanceOperation = typeof performanceOperations[number]

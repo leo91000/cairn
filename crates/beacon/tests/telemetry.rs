@@ -45,7 +45,7 @@ fn web_report() -> Value {
             "foregroundMs": 8000,
             "operations": [{ "operation": "API_READ", "screen": "CHAT", "count": 2, "startedOnMainThread": 2, "meanMs": 100.0, "maxMs": 180.0, "p95UpperBoundMs": 180.0 }],
             "apiFailures": [{ "operation": "API_READ", "screen": "CHAT", "errors": 1, "cancelled": 0 }],
-            "inFlight": [{ "operation": "API_WRITE", "screen": "MISSIONS", "count": 1, "maxElapsedMs": 2000.0 }],
+            "inFlight": [{ "operation": "API_WRITE", "screen": "RUN", "count": 1, "maxElapsedMs": 2000.0 }],
             "omittedInFlight": 0,
             "eventLoop": [{ "screen": "CHAT", "reason": "API", "count": 2, "late": 1, "meanDelayMs": 50.0, "maxDelayMs": 80.0, "p95UpperBoundDelayMs": 80.0 }],
             "longTaskSupported": true,
