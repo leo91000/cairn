@@ -1,5 +1,4 @@
 //! Direct conversation disk storage.
-mod assignment;
 pub mod environment;
 pub mod image;
 pub mod policy;

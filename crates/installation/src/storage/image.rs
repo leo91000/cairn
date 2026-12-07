@@ -220,7 +220,7 @@ pub async fn unassigned(directory: &Path) -> Result<bool> {
 
 pub async fn authorize(owner: &super::environment::OwnerLease, context: &Value) -> Result<()> {
     let mut record = read_record(&owner.directory).await?;
-    let requested = super::assignment::owner(context)?;
+    let requested = assigned_owner(context)?;
     let expected = if owner
         .directory
         .parent()
@@ -243,7 +243,7 @@ pub async fn authorize(owner: &super::environment::OwnerLease, context: &Value) 
         ));
     }
     if record.context["unassigned"] != true {
-        let current = super::assignment::owner(&record.context)?;
+        let current = assigned_owner(&record.context)?;
         if current != requested {
             return Err(Error::conflict(
                 "Local image belongs to another environment.",
@@ -304,7 +304,7 @@ pub(crate) async fn prepare_locked(
         return Err(Error::unavailable("Local image preparation stopped."));
     }
     let image = directory.join("data.ext4");
-    super::assignment::owner(context)?;
+    assigned_owner(context)?;
     let preparation = Preparation::new(directory, context, stop);
     let mut record = if exists(directory) {
         read_record(directory).await?
@@ -317,8 +317,7 @@ pub(crate) async fn prepare_locked(
                 if record.format != FORMAT
                     || record.size == 0
                     || record.size > size
-                    || super::assignment::owner(&record.context)?
-                        != super::assignment::owner(context)?
+                    || assigned_owner(&record.context)? != assigned_owner(context)?
                 {
                     return Err(Error::conflict(
                         "Local image initialization intent does not match this environment.",
@@ -447,8 +446,21 @@ async fn regular_image_present(path: &Path) -> Result<bool> {
     }
 }
 
+/// The owner an image is assigned to, or none for an unassigned image.
+fn assigned_owner(context: &Value) -> Result<Option<&str>> {
+    if context["unassigned"] == true {
+        return Ok(None);
+    }
+
+    context["owner"]
+        .as_str()
+        .filter(|owner| !owner.is_empty())
+        .map(Some)
+        .ok_or_else(|| Error::bad("Missing local image owner."))
+}
+
 fn compatible_owner(current: &Value, requested: &Value) -> Result<()> {
-    if super::assignment::owner(current)? != super::assignment::owner(requested)? {
+    if assigned_owner(current)? != assigned_owner(requested)? {
         return Err(Error::conflict(
             "The retained image belongs to another conversation; no filesystem changes were made.",
         ));
@@ -489,7 +501,7 @@ fn require_fresh(directory: &Path, initializing: bool) -> Result<()> {
 
 async fn read_record(directory: &Path) -> Result<Record> {
     let record: Record = serde_json::from_slice(&tokio::fs::read(directory.join(RECORD)).await?)?;
-    super::assignment::owner(&record.context)?;
+    assigned_owner(&record.context)?;
     if record.format != FORMAT || record.size == 0 {
         return Err(Error::conflict("Unsupported local image format."));
     }
