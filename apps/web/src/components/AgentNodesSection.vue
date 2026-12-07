@@ -13,7 +13,6 @@ import {
   nodeState,
   runProblem,
   runsOn,
-  supportsExclusive,
   unknownNode,
   withAllNodes,
   withBackend,
@@ -191,11 +190,7 @@ function setExclusive(node: string, on: boolean) {
 }
 
 function exclusiveBlocked(node: ExecutionNode) {
-  if (!runsOn(access.value, node.id))
-    return 'Requires permission to run'
-  if (!supportsExclusive(node))
-    return 'Unavailable on this runtime'
-  return ''
+  return runsOn(access.value, node.id) ? '' : 'Requires permission to run'
 }
 </script>
 

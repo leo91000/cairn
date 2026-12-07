@@ -23,8 +23,6 @@ use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use tokio::io::AsyncReadExt;
 
-/// Protocol version of the controller API spoken with the manager.
-const NODE_PROTOCOL: u32 = 2;
 /// Longest node lease a single renewal may grant.
 const MAX_LEASE_MS: u64 = 300_000;
 
@@ -106,9 +104,11 @@ async fn health(broker: &Broker) -> Result<Response> {
         "status": if pool.quarantined { "quarantined" } else { "ok" },
         "backend": Backend::Firecracker,
         "runtimeId": runtime_id,
-        "nodeProtocol": NODE_PROTOCOL,
+        // A host supervisor installed before this release requires this in the
+        // health of the image it starts; only then does it replace itself with
+        // that image's deploy/nodes/host.py, which no longer reads it.
+        "nodeProtocol": 2,
         "sharedResources": broker.pool.budget().await.is_some(),
-        "exclusiveReservations": true,
         "dataRoot": broker.data,
         "activeRuns": active_runs,
         "capabilities": capabilities,

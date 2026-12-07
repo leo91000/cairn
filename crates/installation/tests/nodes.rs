@@ -114,7 +114,6 @@ impl Owner {
     ) -> (StatusCode, Value) {
         if path == HEARTBEAT {
             let fields = body.as_object_mut().unwrap();
-            fields.entry("nodeProtocol").or_insert(json!(2));
             fields.entry("runtimeId").or_insert(json!("development"));
         }
         let mut request = self
@@ -313,7 +312,6 @@ fn enrollment(invitation: &Value, name: &str, capabilities: &Value) -> Value {
     json!({
         "code": invitation["code"],
         "name": name,
-        "protocol": 1,
         "capabilities": capabilities,
         "runtimeId": "development",
     })
@@ -524,17 +522,15 @@ async fn component_version_mismatches_are_explicitly_rejected() {
     node["slots"] = 2.into();
     node["accepting"] = true.into();
     let valid = json!({
-        "runtimeId": "development", "nodeProtocol": 2, "executionReady": true,
+        "runtimeId": "development", "executionReady": true,
         "sharedResources": true, "dataRoot": owner.service.config.data_dir,
         "budget": { "slots": 2, "limits": node["limits"] },
     });
     owner.put_node_fixture(node).await;
     owner.grant_nodes(MAIN_AGENT_ID, json!([node_id])).await;
     for request in [
-        json!({ "runtimeId": "other-version", "nodeProtocol": 2 }),
-        json!({ "runtimeId": "development", "nodeProtocol": 3 }),
-        json!({ "runtimeId": "development", "nodeProtocol": null, "executionReady": false }),
-        json!({ "runtimeId": "other-version", "nodeProtocol": 2, "capabilities": { "backend": "firecracker" } }),
+        json!({ "runtimeId": "other-version" }),
+        json!({ "runtimeId": "other-version", "capabilities": { "backend": "firecracker" } }),
     ] {
         assert_eq!(
             owner
@@ -686,7 +682,7 @@ async fn direct_node_channel_accepts_private_proxy_hosts_and_keeps_credentials_r
             let mut request = client
                 .post(format!("{base}{HEARTBEAT}"))
                 .header("host", host)
-                .json(&json!({ "runtimeId": "development", "nodeProtocol": 2 }));
+                .json(&json!({ "runtimeId": "development" }));
             if let Some(credential) = credential {
                 request = request.bearer_auth(credential);
             }
@@ -1617,9 +1613,7 @@ async fn node_preparations_isolate_conversations_and_coalesce_duplicate_attempts
     let controller = Router::new()
         .route(
             "/health",
-            axum::routing::get(async || {
-                Json(json!({ "runtimeId": "development", "nodeProtocol": 2 }))
-            }),
+            axum::routing::get(async || Json(json!({ "runtimeId": "development" }))),
         )
         .route(
             "/runs/{id}/lease",
@@ -1737,9 +1731,7 @@ async fn prepared_node_disks_preserve_the_local_owner() {
     let controller = Router::new()
         .route(
             "/health",
-            axum::routing::get(async || {
-                Json(json!({ "runtimeId": "development", "nodeProtocol": 2 }))
-            }),
+            axum::routing::get(async || Json(json!({ "runtimeId": "development" }))),
         )
         .route(
             "/runs/{id}/lease",
@@ -3337,7 +3329,7 @@ async fn node_configuration_conflicts_are_atomic_and_heartbeats_keep_the_configu
         }
     );
     let observation = json!({
-        "nodeProtocol":2, "runtimeId":"development", "capabilities":saved.capabilities,
+        "runtimeId":"development", "capabilities":saved.capabilities,
         "pool":{"capacity":4,"retained_runs":[]}, "usage":{"memoryMiB":128,"diskMiB":128},
     });
     let (status, response) = owner
@@ -3369,7 +3361,7 @@ async fn incompatible_local_health_keeps_the_configuration_committed_while_its_w
             let health_seen = health_seen.clone();
             async move {
                 health_seen.notify_one();
-                Json(json!({ "runtimeId": "incompatible-controller", "nodeProtocol": 2 }))
+                Json(json!({ "runtimeId": "incompatible-controller" }))
             }
         }),
     );
@@ -3445,7 +3437,6 @@ async fn saved_storage_policy_is_retried_after_the_controller_fails_to_confirm_i
                     Json(json!({
                         "status": "ok",
                         "runtimeId": "development",
-                        "nodeProtocol": 2,
                         "capabilities": capabilities,
                         "sharedResources": true,
                         "budget": { "slots": 4, "limits": limits(4, 8192, 32768) },

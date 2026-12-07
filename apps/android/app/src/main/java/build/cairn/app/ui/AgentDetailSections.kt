@@ -609,28 +609,20 @@ internal fun NodesSection(
                     change { it.withNodeRun(node.id, on) }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                val supported = node.exclusiveReservations
                 SwitchRow(
                     "Réserver en exclusivité",
-                    when {
-                        !supported -> "Indisponible sur ce runtime"
-                        !runs -> "Nécessite le droit d’exécuter"
-                        else -> "Suspend les autres conversations"
-                    },
+                    if (runs) "Suspend les autres conversations"
+                    else "Nécessite le droit d’exécuter",
                     exclusive,
-                    enabled = editable && runs && supported,
+                    enabled = editable && runs,
                     power = true,
                     description = "Réserver ${node.name} en exclusivité",
                 ) { on ->
                     change { it.withExclusive(node.id, on) }
                 }
-                if (exclusive && (!runs || !supported))
+                if (exclusive && !runs)
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Note(
-                            if (!runs) "Inactif : ne peut pas s’exécuter ici."
-                            else "Inactif tant que le runtime n’est pas mis à jour.",
-                            Modifier.weight(1f),
-                        )
+                        Note("Inactif : ne peut pas s’exécuter ici.", Modifier.weight(1f))
                         TextButton(onClick = { change { it.withExclusive(node.id, false) } }) {
                             Text("Retirer")
                         }

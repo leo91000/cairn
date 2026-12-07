@@ -224,7 +224,6 @@ impl Controller {
         let fresh = age.is_some_and(|age| age <= MAX_SAMPLE_AGE);
         value["status"] = if fresh { "ok" } else { "degraded" }.into();
         value["backend"] = "native".into();
-        value["nodeProtocol"] = 2.into();
         value["runtimeId"] = crate::nodes::component_runtime().into();
         value["dataRoot"] = json!(self.data);
         if let Ok(active) = self.active.try_lock() {
@@ -341,7 +340,6 @@ impl Controller {
             "nativeMode": self.mode.lock().await.clone(),
             "pool": { "capacity": budget["slots"] },
             "sharedResources": true,
-            "exclusiveReservations": true,
             "budget": budget,
             "usage": usage,
             "pressure": staging.is_some_and(|capacity| {
@@ -883,7 +881,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value["status"], "degraded");
-        assert_eq!(value["nodeProtocol"], 2);
         assert_eq!(value["runtimeId"], crate::nodes::component_runtime());
         assert_eq!(value["activeRuns"], 0);
     }
@@ -895,7 +892,7 @@ mod tests {
         let value = tokio::time::timeout(Duration::from_secs(1), controller.health())
             .await
             .unwrap();
-        assert_eq!(value["nodeProtocol"], 2);
+        assert_eq!(value["runtimeId"], crate::nodes::component_runtime());
         assert_eq!(value["status"], "degraded");
         assert!(value["activeRuns"].is_null());
     }
@@ -975,6 +972,6 @@ mod tests {
         let value = controller.health().await;
         assert_eq!(value["status"], "degraded");
         assert_eq!(value["pool"]["capacity"], 3);
-        assert_eq!(value["nodeProtocol"], 2);
+        assert_eq!(value["runtimeId"], crate::nodes::component_runtime());
     }
 }

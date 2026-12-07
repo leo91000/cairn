@@ -68,7 +68,6 @@ struct NodeSummary<'a> {
     limits: &'a Value,
     current: bool,
     exclusive_allowed: bool,
-    exclusive_reservations: bool,
     exclusive_in_use: bool,
     exclusive_until: &'a Value,
 }
@@ -106,7 +105,6 @@ pub async fn list(s: &Service, run: &Value) -> Result<Value> {
                 exclusive_allowed: node["exclusiveAgents"].as_array().is_some_and(|agents| {
                     agents.iter().any(|agent| agent == super::run_agent(run))
                 }),
-                exclusive_reservations: node["exclusiveReservations"] == true,
                 exclusive_in_use: node["exclusiveReservation"].is_object(),
                 exclusive_until: &node["exclusiveReservation"]["expiresAt"],
             })

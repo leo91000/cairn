@@ -243,4 +243,14 @@ CREATE VIEW run_views AS SELECT runs.*,
 ,'$.chatTitle',chat_title,'$.agentName',agent_name,'$.provider',provider) AS summary_data
 FROM runs;
 
+-- Nodes: every node supports exclusive reservations, and runtime equality
+-- alone matches a node to this manager, so disk observations carry no
+-- protocol version. Drop it from the saved observations too, including the
+-- one kept with a retirement baseline: they are read with no unknown field.
+ALTER TABLE nodes DROP COLUMN exclusive_reservations;
+UPDATE nodes SET disk_capacity=json_remove(disk_capacity,'$.protocol')
+WHERE json_type(disk_capacity,'$.protocol') IS NOT NULL;
+UPDATE records SET data=json_remove(data,'$.diskCapacity.protocol')
+WHERE kind='native-capacity-retirement-baselines' AND json_type(data,'$.diskCapacity.protocol') IS NOT NULL;
+
 PRAGMA user_version=42;

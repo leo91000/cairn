@@ -214,7 +214,6 @@ pub(crate) struct ExclusivePoolUsage {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Observation {
-    pub protocol: u8,
     pub captured_at: i64,
     pub used_bytes: u64,
     pub free_bytes: u64,
@@ -1404,10 +1403,9 @@ pub(super) fn admission_capacity<'a>(
 
 impl Observation {
     pub(super) fn is_current(&self) -> bool {
-        self.protocol == 1
-            && now()
-                .checked_sub(self.captured_at)
-                .is_some_and(|age| (0..=30_000).contains(&age))
+        now()
+            .checked_sub(self.captured_at)
+            .is_some_and(|age| (0..=30_000).contains(&age))
     }
 }
 
@@ -1614,8 +1612,7 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             total
         },
     );
-    if sample.protocol != 1
-        || !(0..=30_000).contains(&age)
+    if !(0..=30_000).contains(&age)
         || sample
             .observed_free_bytes
             .is_some_and(|bytes| bytes < sample.free_bytes)
@@ -1827,7 +1824,6 @@ fn disk_growth_reply(
         runs.extend(hint.iter().filter_map(Value::as_str).take(4096));
     }
     Ok(json!({
-        "protocol": 1,
         "measureReclaimable": !runs.is_empty(),
         "reclaimableMeasurementRuns": runs,
         "maxTaskDiskMiB": task_limit_mib,
@@ -1933,7 +1929,7 @@ mod tests {
                 );
                 let mut controller = json!({"id": node, "capabilities": {"backend": "native"}});
                 let mut sample = json!({
-                    "protocol": 1, "capturedAt": now(), "usedBytes": 64, "freeBytes": 16,
+                    "capturedAt": now(), "usedBytes": 64, "freeBytes": 16,
                     "ownedBytes": {}, "requests": [], "stamp": {"bootId": "fixture", "bootMs": 1},
                     "retainedBytes": {"oldest": 32, "shared": 32},
                     "reclaimable": {
@@ -2166,7 +2162,7 @@ mod tests {
             .transaction(|db| {
                 let mut node = json!({"id":"node","capabilities":{"backend":"native"}});
                 let mut sample = json!({
-                    "protocol":1,"capturedAt":now(),"usedBytes":10,"freeBytes":20,
+                    "capturedAt":now(),"usedBytes":10,"freeBytes":20,
                     "ownedBytes":{},"requests":[],"stamp":{"bootId":"fixture","bootMs":1},
                     "reclaimable":{"retained":{"bytes":8,"attemptId":"finished"}},
                 });
@@ -2220,7 +2216,7 @@ mod tests {
                     bytes:10*gib, inodes:1024, work_inodes:2048, shares_pool,
                 })?;
                 let mut body = json!({
-                    "protocol":1, "capturedAt":now(), "usedBytes":120*gib, "freeBytes":80*gib,
+                    "capturedAt":now(), "usedBytes":120*gib, "freeBytes":80*gib,
                     "ownedBytes":{}, "requests":[], "stamp":{"bootId":"boot","bootMs":4},
                     "poolStagingBytes": if shares_pool { 15*gib } else { 0 },
                     "otherPreparationBytes": if shares_pool { 0 } else { 15*gib },
@@ -2277,7 +2273,7 @@ mod tests {
             let stamp = |boot_ms| PoolStamp { boot_id: "node".into(), boot_ms };
             let report_free = |node: &mut Value, boot_ms, free_gib, copying_gib| {
                 report(db, node, &json!({
-                    "protocol":1, "capturedAt":now(), "usedBytes":(128 - free_gib) * gib,
+                    "capturedAt":now(), "usedBytes":(128 - free_gib) * gib,
                     "freeBytes":free_gib * gib, "ownedBytes":{}, "requests":[],
                     "stamp":stamp(boot_ms), "poolStagingBytes":copying_gib * gib,
                     "independentStorageGeneration":"",
@@ -2315,7 +2311,7 @@ mod tests {
             report_free(&mut node, 7, 34, 0)?;
             expiration::begin_disk_deletion(db, "masked", &id, None)?;
             report(db, &mut node, &json!({
-                "protocol":1,"capturedAt":now(),"usedBytes":88*gib,"freeBytes":40*gib,
+                "capturedAt":now(),"usedBytes":88*gib,"freeBytes":40*gib,
                 "ownedBytes":{},"requests":[],"stamp":stamp(8),
                 "independentStorageGeneration":crate::config::id(),
             }))?;
@@ -2347,7 +2343,7 @@ mod tests {
             let stamp = |boot_ms| PoolStamp { boot_id: "node".into(), boot_ms };
             let report_free = |node: &mut Value, boot_ms, free, release_ack: Option<&AllowanceReleaseAck>| {
                 report(db, node, &json!({
-                    "protocol":1,"capturedAt":now(),"usedBytes":(128 - free) * gib,"freeBytes":free * gib,
+                    "capturedAt":now(),"usedBytes":(128 - free) * gib,"freeBytes":free * gib,
                     "ownedBytes":{},"requests":[],"stamp":stamp(boot_ms),"independentStorageGeneration":"",
                     "allowanceReleaseAck":release_ack,
                 }))?;
@@ -2382,48 +2378,83 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(directory.path()).unwrap();
-        store.transaction(|db| {
-            let at = now() - 5000;
-            let stamp = |boot_ms| PoolStamp { boot_id: "node".into(), boot_ms };
-            for previously_reported in [false, true] {
-                let id = crate::config::id();
-                let mut node = json!({"id":id, "capabilities":{"backend":"native"}});
-                db.put_node_fixture(&node)?;
-                let report_sample = |node: &mut Value, boot_ms, ack: Option<AllowanceReleaseAck>| {
-                    report(db, node, &json!({
-                        "protocol":1, "capturedAt":at + 2000, "usedBytes":1, "freeBytes":2,
-                        "ownedBytes":{}, "requests":[], "stamp":stamp(boot_ms),
-                        "independentStorageGeneration":"", "allowanceReleaseAck":ack,
-                    }))
+        store
+            .transaction(|db| {
+                let at = now() - 5000;
+                let stamp = |boot_ms| PoolStamp {
+                    boot_id: "node".into(),
+                    boot_ms,
                 };
-                if previously_reported {
-                    report_sample(&mut node, 1, None)?;
+                for previously_reported in [false, true] {
+                    let id = crate::config::id();
+                    let mut node = json!({"id":id, "capabilities":{"backend":"native"}});
+                    db.put_node_fixture(&node)?;
+                    let report_sample =
+                        |node: &mut Value, boot_ms, ack: Option<AllowanceReleaseAck>| {
+                            report(
+                                db,
+                                node,
+                                &json!({
+                                    "capturedAt":at + 2000, "usedBytes":1, "freeBytes":2,
+                                    "ownedBytes":{}, "requests":[], "stamp":stamp(boot_ms),
+                                    "independentStorageGeneration":"", "allowanceReleaseAck":ack,
+                                }),
+                            )
+                        };
+                    if previously_reported {
+                        report_sample(&mut node, 1, None)?;
+                    }
+                    expiration::finish_purge_release(db, "old", &id, Some(&stamp(2)))?;
+                    note_reservation_release(db, &id)?;
+                    let epoch = allowance_release_epoch(db, &id)?.unwrap();
+                    let current = AllowanceReleaseAck {
+                        epoch: epoch.clone(),
+                        seen_at: stamp(4),
+                    };
+                    let old = AllowanceReleaseAck {
+                        epoch: crate::config::id(),
+                        seen_at: stamp(4),
+                    };
+                    let other_boot = AllowanceReleaseAck {
+                        epoch,
+                        seen_at: PoolStamp {
+                            boot_id: "old-boot".into(),
+                            boot_ms: 4,
+                        },
+                    };
+                    for (boot_ms, ack) in [
+                        (3, None),
+                        (4, Some(current.clone())),
+                        (5, Some(old)),
+                        (6, Some(other_boot)),
+                    ] {
+                        report_sample(&mut node, boot_ms, ack)?;
+                        assert!(!expiration::usable_capacity_sample(
+                            db,
+                            &id,
+                            Some(&stamp(boot_ms)),
+                            at + 2000
+                        )?);
+                    }
+                    report_sample(&mut node, 7, Some(current))?;
+                    assert!(expiration::usable_capacity_sample(
+                        db,
+                        &id,
+                        Some(&stamp(7)),
+                        at + 2000
+                    )?);
                 }
-                expiration::finish_purge_release(db, "old", &id, Some(&stamp(2)))?;
-                note_reservation_release(db, &id)?;
-                let epoch = allowance_release_epoch(db, &id)?.unwrap();
-                let current = AllowanceReleaseAck { epoch: epoch.clone(), seen_at: stamp(4) };
-                let old = AllowanceReleaseAck { epoch: crate::config::id(), seen_at: stamp(4) };
-                let other_boot = AllowanceReleaseAck {
-                    epoch,
-                    seen_at: PoolStamp { boot_id: "old-boot".into(), boot_ms: 4 },
-                };
-                for (boot_ms, ack) in [(3, None), (4, Some(current.clone())), (5, Some(old)), (6, Some(other_boot))] {
-                    report_sample(&mut node, boot_ms, ack)?;
-                    assert!(!expiration::usable_capacity_sample(db, &id, Some(&stamp(boot_ms)), at + 2000)?);
-                }
-                report_sample(&mut node, 7, Some(current))?;
-                assert!(expiration::usable_capacity_sample(db, &id, Some(&stamp(7)), at + 2000)?);
-            }
-            Ok(())
-        }).await.unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     fn node() -> Value {
         json!({
             "id": "node", "limits": { "diskMiB": 102400 },
             "capabilities": { "diskTotalMiB": 102400 },
-            "diskCapacity": { "protocol": 1, "capturedAt": now(), "usedBytes": 20 * 1024 * MIB,
+            "diskCapacity": { "capturedAt": now(), "usedBytes": 20 * 1024 * MIB,
                 "freeBytes": 80 * 1024 * MIB, "ownedBytes": { "one": 10 * 1024 * MIB }, "requests": [] },
         })
     }

@@ -371,7 +371,7 @@ mod tests {
             }
 
             let report = |free, footprint| json!({
-                "protocol": 1, "capturedAt": at, "usedBytes": 100 * gib,
+                "capturedAt": at, "usedBytes": 100 * gib,
                 "freeBytes": free * gib, "observedFreeBytes": free * gib,
                 "ownedBytes": {}, "retainedBytes": { (&victim): 20 * gib, (&busy): 40 * gib },
                 "stamp": { "bootId": "fixture", "bootMs": 10 },

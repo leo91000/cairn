@@ -2597,7 +2597,7 @@ mod tests {
                 "executionReady": true, "runtimeId": super::super::component_runtime(),
                 "capabilities": {"backend": "native"},
             "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 16384},
-                "diskCapacity": {"protocol": 1, "capturedAt": captured, "freeBytes": 1,
+                "diskCapacity": {"capturedAt": captured, "freeBytes": 1,
                     "usedBytes": 0, "ownedBytes": {}, "requests": []},
             })
         };
@@ -2733,7 +2733,7 @@ mod tests {
                     "limits":{"cpu":2,"memoryMiB":4096,"diskMiB":180*1024}, "slots":4,
                 });
                 let mut sample = json!({
-                    "protocol":1,"capturedAt":at,"usedBytes":64*gib,"freeBytes":free,
+                    "capturedAt":at,"usedBytes":64*gib,"freeBytes":free,
                     "observedFreeBytes":free,"ownedBytes":{},"requests":[],"stamp":{"bootId":"test","bootMs":10},
                     "independentStorageGeneration":"",
                     "staging":{"storagePolicyGeneration":0,"headroomBytes":64*gib,
@@ -2884,7 +2884,7 @@ mod tests {
             let stamp = |ms| json!({"bootId":"controller","bootMs":ms});
             let publish = |node: &mut Value, ms, free_mib: u64| {
                 report(db, node, &json!({
-                    "protocol":1,"capturedAt":at,"usedBytes":(128*1024-free_mib)*MIB,
+                    "capturedAt":at,"usedBytes":(128*1024-free_mib)*MIB,
                     "freeBytes":free_mib*MIB,"ownedBytes":{},"requests":[],"stamp":stamp(ms),
                     "independentStorageGeneration":"",
                 }))?;
@@ -2976,7 +2976,7 @@ mod tests {
                         "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 180 * 1024},
                         "slots": 4,
                         "diskCapacity": {
-                            "protocol": 1, "capturedAt": stamp, "usedBytes": (102400 - free) * MIB,
+                            "capturedAt": stamp, "usedBytes": (102400 - free) * MIB,
                             "freeBytes": free * MIB, "ownedBytes": {}, "retainedBytes": retained,
                             "requests": [],
                         },

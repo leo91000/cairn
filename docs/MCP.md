@@ -561,9 +561,9 @@ Automatic capacity relocation and recovery on another node are removed: existing
 environments wait for their current node or a confirmed change. See
 [environment expiration](CONVERSATION-RETENTION.md) and ADR-0083 (local conversation disks).
 
-Native nodes can report `exclusiveReservations: true` after a runtime update.
-Both public management MCP and `cairn_installation` expose the same native node
-capability and agent `exclusiveNodes` grants. Only the owner can add those grants;
+Every node, VM or native, supports exclusive reservations. Both public
+management MCP and `cairn_installation` expose the same agent `exclusiveNodes`
+grants. Only the owner can add those grants;
 installation agents retain the existing refusal for sensitive permission expansion.
 Run-scoped workspace tools (`acquire_exclusive`, `exclusive_status`,
 `renew_exclusive`, `release_exclusive`) now support matching native executions too.

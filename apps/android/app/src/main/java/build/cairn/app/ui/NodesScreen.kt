@@ -991,11 +991,6 @@ internal fun NodeEditor(
                     }
                 }
             }
-        if (!node.exclusiveReservations)
-            Text(
-                "Mettez à jour le runtime de cette machine pour activer les réservations exclusives.",
-                style = MaterialTheme.typography.bodySmall,
-            )
         Toggle("Accepter de nouveaux travaux", accepting, { if (!state.busy) accepting = it })
     }
 }

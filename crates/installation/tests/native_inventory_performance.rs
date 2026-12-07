@@ -53,7 +53,7 @@ async fn seed_retained_environments(service: &Service, kib: usize, count: u32) {
                     "id": NODE, "name": "Retained native node", "lastSeen": now(),
                     "capabilities": { "backend": "native" }, "executionReady": true,
                     "diskCapacity": {
-                        "protocol": 1, "capturedAt": now(), "usedBytes": u64::from(count) * 1_048_576,
+                        "capturedAt": now(), "usedBytes": u64::from(count) * 1_048_576,
                         "freeBytes": 1_000_000_000, "ownedBytes": {}, "retainedBytes": retained, "requests": [],
                     },
                 }),

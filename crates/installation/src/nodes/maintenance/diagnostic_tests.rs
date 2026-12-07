@@ -300,7 +300,6 @@ async fn actual_drain_reports(
             if request.uri().path().ends_with("/health") {
                 return axum::Json(json!({
                     "status": "ok",
-                    "nodeProtocol": 2,
                 }))
                 .into_response();
             }

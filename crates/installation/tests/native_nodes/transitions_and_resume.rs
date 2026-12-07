@@ -542,7 +542,7 @@ async fn enrolled_native_backend_refreshes_authority_when_health_telemetry_is_mi
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Body::from(
-            json!({"runtimeId":"development","nodeProtocol":2,"executionReady":false}).to_string(),
+            json!({"runtimeId":"development","executionReady":false}).to_string(),
         ))
         .unwrap();
     let response = common::send(&f.router, request).await;
@@ -577,7 +577,7 @@ async fn enrolled_native_backend_refreshes_authority_when_health_telemetry_is_mi
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Body::from(
-            json!({"runtimeId":"development","nodeProtocol":2,"executionReady":false}).to_string(),
+            json!({"runtimeId":"development","executionReady":false}).to_string(),
         ))
         .unwrap();
     let reply = read_json(common::send(&f.router, request).await).await;

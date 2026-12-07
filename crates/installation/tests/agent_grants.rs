@@ -755,7 +755,7 @@ async fn native_agents_and_automatic_agents_can_hold_native_exclusive_grants() {
         .store
         .put_node_fixture(json!({
             "id": desk, "name": "desk", "revoked": false,
-            "capabilities": { "backend": "native" }, "exclusiveReservations": true,
+            "capabilities": { "backend": "native" },
         }))
         .await
         .unwrap();

@@ -91,8 +91,7 @@ conversations before resuming them. An all-node grant does not replace that
 migration. Native execution still requires the node owner's opt-in, trust
 in every originating person, and fresh membership and delegation evidence.
 
-Native runtimes supporting exclusive reservations report `exclusiveReservations: true`.
-The owner grants “Reserve exclusively” on the agent's node access page, on web or
+Every node supports exclusive reservations. The owner grants “Reserve exclusively” on the agent's node access page, on web or
 Android. An authorized run uses `acquire_exclusive`, `exclusive_status`,
 `renew_exclusive` and `release_exclusive` through its workspace tools. The same
 agent profiles and node capabilities are exposed through public Cairn MCP and

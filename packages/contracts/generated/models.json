@@ -4473,10 +4473,6 @@
           ],
           "default": null
         },
-        "exclusiveReservations": {
-          "default": false,
-          "type": "boolean"
-        },
         "executionReady": {
           "default": false,
           "type": "boolean"
@@ -8623,12 +8619,6 @@
           },
           "type": "object"
         },
-        "protocol": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
         "requests": {
           "items": {
             "$ref": "#/definitions/NodeGrowthRequest"
@@ -8650,7 +8640,6 @@
         }
       },
       "required": [
-        "protocol",
         "capturedAt",
         "usedBytes",
         "freeBytes",

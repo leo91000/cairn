@@ -101,7 +101,7 @@ async fn inventory_by_saved_execution_size() {
             db.put_node_fixture(&json!({
                 "id": NODE, "name": "Benchmark node", "capabilities": { "backend": "native" },
                 "executionReady": true, "diskCapacity": {
-                    "protocol": 1, "capturedAt": now(), "usedBytes": 0,
+                    "capturedAt": now(), "usedBytes": 0,
                     "freeBytes": 1_000_000_000, "ownedBytes": {}, "retainedBytes": {}, "requests": [],
                 },
             }))?;

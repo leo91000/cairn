@@ -116,9 +116,9 @@ class Supervisor(unittest.TestCase):
             probe = command.call_args_list[1].args[0][3:]
             self.assertIn('--health-cmd', launch)
             self.assertEqual(shlex.split(launch[launch.index('--health-cmd') + 1]), probe)
-            health = {'status': 'ok', 'nodeProtocol': 2, 'pool': {'capacity': 4, 'ready': 0, 'occupied': 0}}
+            health = {'status': 'ok', 'pool': {'capacity': 4, 'ready': 0, 'occupied': 0}}
             shim = 'globalThis.fetch=async()=>({ok:true,json:async()=>JSON.parse(process.argv[1])});'
-            for value, expected in [(health, 0), ({**health, 'nodeProtocol': 1}, 1), ({**health, 'status': 'error'}, 1), ({**health, 'pool': {'capacity': 0}}, 1)]:
+            for value, expected in [(health, 0), ({**health, 'status': 'error'}, 1), ({**health, 'pool': {'capacity': 0}}, 1)]:
                 result = subprocess.run(['node', '-e', shim + probe[-1], json.dumps(value)], capture_output=True)
                 self.assertEqual(result.returncode, expected, result.stderr.decode())
 

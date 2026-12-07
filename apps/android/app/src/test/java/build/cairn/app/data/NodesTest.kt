@@ -411,7 +411,6 @@ class NodesTest {
                 )
             )
         assertTrue(oldNode.exclusiveAgents.isEmpty())
-        assertFalse(oldNode.exclusiveReservations)
         assertNull(oldNode.exclusiveReservation)
 
         // Omitted, the server keeps the grants saved on each agent.

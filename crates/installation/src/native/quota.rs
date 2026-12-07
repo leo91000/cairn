@@ -1630,7 +1630,7 @@ mod tests {
             let at_limit = Allowance {
                 bytes: 4_194_304,
                 max: 4_194_304,
-                negotiated: true,
+                configured: true,
                 deferred_grant: false,
                 ordinary_request: false,
                 process_exited: false,

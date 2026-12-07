@@ -157,8 +157,8 @@ class FixtureDiskReservationsTest(unittest.TestCase):
         reservations.grow(api, 'run', 'attempt', 384)
         reservations.grow(api, 'run', 'attempt', 256)
         self.assertEqual(api.call_args_list, [
-            call('/disk-growth', dict(protocol=1, grants=[dict(attemptId='attempt', allowanceMiB=384, reason='granted')])),
-            call('/disk-growth', dict(protocol=1, grants=[dict(attemptId='attempt', allowanceMiB=256, reason='granted')])),
+            call('/disk-growth', dict(grants=[dict(attemptId='attempt', allowanceMiB=384, reason='granted')])),
+            call('/disk-growth', dict(grants=[dict(attemptId='attempt', allowanceMiB=256, reason='granted')])),
         ])
         # The same fixture ledger survives controller restarts, as it does in main.
         for _ in range(3):

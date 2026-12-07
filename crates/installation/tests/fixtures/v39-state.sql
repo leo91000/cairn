@@ -11,7 +11,17 @@ INSERT INTO run_checkpoints VALUES ('run','{"migratedMissionWakeupId":"wait","an
 INSERT INTO records VALUES ('volume','node-volumes','{}',100),
                            ('backup','node-backups','{"runId":"run"}',100),
                            ('grant','node-disk-grants','{"runId":"run"}',100),
-                           ('retirement','environment-retirements','{"id":"retirement","runId":"run","nodes":[],"diskAttempts":[{"id":"attempt","nodeId":"node"}]}',100);
+                           ('retirement','environment-retirements','{"id":"retirement","runId":"run","nodes":[],"diskAttempts":[{"id":"attempt","nodeId":"node"}]}',100),
+                           ('baseline','native-capacity-retirement-baselines','{"id":"baseline","diskCapacity":{"protocol":1,"capturedAt":100}}',100);
+-- A native node whose saved disk observation names its protocol version.
+INSERT INTO nodes(id,name,revision,local,accepting,revoked,cap_os,cap_arch,backend,kvm,ublk,native_mode_protocol,
+                  capacity_cpu,capacity_memory_mi_b,capacity_disk_mi_b,capacity_disk_total_mi_b,limit_cpu,limit_memory_mi_b,
+                  limit_disk_mi_b,native_enabled,exclusive_reservations,execution_ready,runtime_id,created_at,
+                  storage_cache_mi_b,storage_memory_cache_mi_b,storage_reserve_mi_b,storage_reserve_percent,
+                  storage_backup_seconds,storage_max_dirty_seconds,disk_capacity,updated_at)
+VALUES ('00000000-0000-4000-8000-000000000002','Desk','revision',0,1,0,'linux','x86_64','native',0,0,1,
+        8,16384,65536,65536,8,16384,65536,1,1,1,'runtime',100,0,0,10240,5,0,0,
+        '{"protocol":1,"capturedAt":100,"usedBytes":1,"freeBytes":2,"ownedBytes":{},"retainedBytes":{},"requests":[]}',100);
 INSERT INTO placements(id,run_id,node_id,role,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at)
 VALUES ('execution','run','00000000-0000-4000-8000-000000000002','execution',1,128,128,'runtime',100),
        ('destination','run','00000000-0000-4000-8000-000000000002','destination',1,128,128,'runtime',100);

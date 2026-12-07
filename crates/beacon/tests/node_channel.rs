@@ -134,7 +134,6 @@ async fn exercise(relay: &RelayedInstallation, gateway: &Gateway) -> String {
         .json(&json!({
             "code": invitation["code"],
             "name": "Office",
-            "protocol": 1,
             "runtimeId": "development",
             "capabilities": {
                 "os": "linux",
@@ -160,7 +159,7 @@ async fn exercise(relay: &RelayedInstallation, gateway: &Gateway) -> String {
         let heartbeat = client
             .post(format!("{}/internal/nodes/heartbeat", gateway.origin))
             .bearer_auth(&token)
-            .json(&json!({"runtimeId": "development", "nodeProtocol": 2}))
+            .json(&json!({"runtimeId": "development"}))
             .send()
             .await
             .unwrap();
@@ -168,7 +167,7 @@ async fn exercise(relay: &RelayedInstallation, gateway: &Gateway) -> String {
     }
     let unauthenticated = client
         .post(format!("{}/internal/nodes/heartbeat", gateway.origin))
-        .json(&json!({"runtimeId": "development", "nodeProtocol": 2}))
+        .json(&json!({"runtimeId": "development"}))
         .send()
         .await
         .unwrap();
@@ -270,7 +269,7 @@ async fn a_node_without_a_manager_address_connects_directly_after_beacon_introdu
             let _ = client
                 .post(format!("{}/internal/nodes/heartbeat", gateway.origin))
                 .timeout(Duration::from_secs(5))
-                .json(&json!({"runtimeId": "development", "nodeProtocol": 2}))
+                .json(&json!({"runtimeId": "development"}))
                 .send()
                 .await;
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -305,7 +304,7 @@ async fn without_a_direct_connection_beacon_carries_tls_to_the_pinned_manager() 
     let refused = client()
         .post(format!("{}/internal/nodes/heartbeat", impostor.origin))
         .bearer_auth(&token)
-        .json(&json!({"runtimeId": "development", "nodeProtocol": 2}))
+        .json(&json!({"runtimeId": "development"}))
         .send()
         .await
         .unwrap();
@@ -328,7 +327,7 @@ async fn without_a_direct_connection_beacon_carries_tls_to_the_pinned_manager() 
             let response = client
                 .post(format!("{}/internal/nodes/heartbeat", gateway.origin))
                 .bearer_auth(&token)
-                .json(&json!({"runtimeId": "development", "nodeProtocol": 2}))
+                .json(&json!({"runtimeId": "development"}))
                 .send()
                 .await;
             if let Ok(response) = response
@@ -521,7 +520,7 @@ async fn concurrent_direct_channels_keep_their_responses_when_streams_are_reused
             let _ = client
                 .post(format!("{}/internal/nodes/heartbeat", gateway.origin))
                 .timeout(Duration::from_secs(5))
-                .json(&json!({"runtimeId": "development", "nodeProtocol": 2}))
+                .json(&json!({"runtimeId": "development"}))
                 .send()
                 .await;
             tokio::time::sleep(Duration::from_millis(200)).await;

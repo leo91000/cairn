@@ -1736,7 +1736,7 @@ mod tests {
                     "id": node, "capabilities": {"backend": "native"},
                 });
                 let observation = json!({
-                    "protocol": 1, "capturedAt": at, "usedBytes": 10, "freeBytes": 20,
+                    "capturedAt": at, "usedBytes": 10, "freeBytes": 20,
                     "ownedBytes": {}, "retainedBytes": {}, "requests": [], "stamp": stamp(1),
                     "independentStorageGeneration": "",
                 });

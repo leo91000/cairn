@@ -197,11 +197,6 @@ pub async fn acquire(s: &Service, bearer: &str, input: &Value) -> Result<Value> 
             let node = db
                 .node_boundary(node_id)?
                 .ok_or_else(|| Error::not_found("Node missing."))?;
-            if node["exclusiveReservations"] != true {
-                return Err(Error::conflict(
-                    "Update this node to a runtime supporting exclusive reservations.",
-                ));
-            }
             if input.minimum_available_memory_mi_b
                 > node["limits"]["memoryMiB"].as_u64().unwrap_or(0)
             {
@@ -650,8 +645,7 @@ pub async fn maintain(s: Arc<Service>) {
                     db.nodes_boundary()?
                         .iter()
                         .filter(|node| {
-                            node["exclusiveReservations"] == true
-                                && node["revoked"] != true
+                            node["revoked"] != true
                                 && (node["id"] == super::LOCAL_NODE_ID
                                     || super::seen_within(node, 30_000))
                         })

@@ -53,7 +53,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     nativeModeObserved: null,
     nativeModeProposal: null,
     nativeModeStatus: null,
-    exclusiveReservations: false,
     exclusiveReservation: null,
     exclusiveAgents: [],
     usage: null,
@@ -217,7 +216,6 @@ test('registers, configures and revokes a node through the owner interface', asy
     data: {
       code,
       name: 'Browser Linux',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
@@ -365,7 +363,6 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     data: {
       code: invitation.code,
       name: 'Recovery server',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
@@ -386,7 +383,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     // real commit notification instead of relying on an empty scheduler pass.
     const reply = await page.request.post(`${workspace.installationUrl}/internal/nodes/heartbeat`, {
       headers: { authorization: `Bearer ${node.token}` },
-      data: { runtimeId: 'development', nodeProtocol: 2 },
+      data: { runtimeId: 'development' },
     })
     expect(reply.ok()).toBe(true)
   }
@@ -396,7 +393,6 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     data: {
       code: destinationInvitation.code,
       name: 'Destination server',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
@@ -699,7 +695,6 @@ test('finishing the first step keeps an agent allowed while it was open', async 
     data: {
       code,
       name: 'Shared Linux',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
@@ -762,7 +757,6 @@ test('native enrollment requires explicit people and native agent grants', async
     data: {
       code: laptopInvitation.code,
       name: 'Native laptop',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: nativeCapabilities,
     },
@@ -786,7 +780,6 @@ test('native enrollment requires explicit people and native agent grants', async
     data: {
       code,
       name: 'Native desktop',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: nativeCapabilities,
     },
@@ -803,8 +796,6 @@ test('native enrollment requires explicit people and native agent grants', async
   await expect(dialog.getByLabel('Enable native execution')).not.toBeChecked()
   await expect(dialog.getByRole('group', { name: 'Trusted people', exact: true })).toBeVisible()
   await expect(dialog).toContainText('All slots share these budgets.')
-  // Older native runtimes need an update before the exclusive grant can be used.
-  await expect(dialog).toContainText('needs an update before exclusive reservations')
   const callers = await workspace.api('/api/nodes/native-callers')
   expect(callers.length).toBeGreaterThan(0)
   await dialog.getByLabel(callers[0].email, { exact: true }).check()
@@ -873,7 +864,6 @@ test('switching a machine to native enrolls it again and retires the previous no
       data: {
         code,
         name: 'Workstation',
-        protocol: 1,
         runtimeId: 'development',
         capabilities,
       },

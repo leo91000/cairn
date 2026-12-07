@@ -62,7 +62,15 @@ fn fresh_schema() -> Vec<(String, String, String)> {
 const V42_REWRITES: &[(&str, &str)] = &[
     (
         "SELECT group_concat(kind) FROM (SELECT kind FROM records ORDER BY kind)",
-        "environment-retirements,node-volumes",
+        "environment-retirements,native-capacity-retirement-baselines,node-volumes",
+    ),
+    (
+        "SELECT disk_capacity FROM nodes",
+        r#"{"capturedAt":100,"usedBytes":1,"freeBytes":2,"ownedBytes":{},"retainedBytes":{},"requests":[]}"#,
+    ),
+    (
+        "SELECT data FROM records WHERE kind='native-capacity-retirement-baselines'",
+        r#"{"id":"baseline","diskCapacity":{"capturedAt":100}}"#,
     ),
     (
         "SELECT group_concat(slug || ':' || lifecycle) FROM (SELECT slug,lifecycle FROM conversations ORDER BY slug)",
@@ -234,7 +242,7 @@ fn every_supported_version_upgrades_to_the_fresh_schema() {
                 r#"{"remainingMs":100}"#,
             ),
             ("SELECT group_concat(id) FROM placements", "execution"),
-            ("SELECT CAST(count(*) AS TEXT) FROM records", "2"),
+            ("SELECT CAST(count(*) AS TEXT) FROM records", "3"),
             (
                 "SELECT CAST(json_type(data,'$.diskAttempts') IS NULL AS TEXT) FROM records WHERE kind='environment-retirements'",
                 "1",

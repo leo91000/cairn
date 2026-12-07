@@ -13,7 +13,7 @@ async fn an_empty_negotiation_reply_replaces_a_previous_runtime_marker() {
     assert!(!disk::active_allowances_only(&controller.state));
     controller
         .apply_growth(&json!({
-            "protocol": 1, "grants": [],
+            "grants": [],
         }))
         .await
         .unwrap();
@@ -94,15 +94,9 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     let active = crate::config::id();
     let run = crate::config::id();
     let reply = json!({
-        "protocol": 1,
         "grants": [{ "attemptId": active, "allowanceMiB": 768, "reason": "granted" }],
     });
-    controller
-        .apply_growth(&json!({
-            "protocol": 1,
-        }))
-        .await
-        .unwrap();
+    controller.apply_growth(&json!({})).await.unwrap();
     {
         let mut capacity = controller.capacity.lock().await;
         capacity.register(&active, &run, 384 * disk::MIB);

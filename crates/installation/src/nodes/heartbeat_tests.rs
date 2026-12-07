@@ -125,7 +125,7 @@ async fn native_lease_uses_the_proof_captured_before_refresh_published() {
 
             let key = "node-token:fixture";
             db.set(key, &json!(node_id), None)?;
-            let body = json!({ "runtimeId": component_runtime(), "nodeProtocol": 2 });
+            let body = json!({ "runtimeId": component_runtime() });
             let expected = Expectations {
                 data_root: String::new(),
                 image: None,

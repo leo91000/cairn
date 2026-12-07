@@ -290,8 +290,6 @@ pub struct ExecutionNode {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub native_mode_status: Option<String>,
-    #[serde(default)]
-    pub exclusive_reservations: bool,
     // A10 owns the reservation state and its writer. This view has no authority.
     #[serde(default)]
     pub exclusive_reservation: Option<crate::ExclusiveReservation>,
@@ -363,7 +361,6 @@ impl ExecutionNode {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeDiskObservation {
-    pub protocol: u8,
     #[ts(type = "number")]
     pub captured_at: i64,
     #[ts(type = "number")]

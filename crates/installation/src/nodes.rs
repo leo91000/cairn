@@ -1197,16 +1197,12 @@ pub async fn internal(State(app): State<App>, request: Request) -> Result<Json<V
 struct Enrollment {
     code: String,
     name: String,
-    protocol: u32,
     capabilities: Capabilities,
     runtime_id: String,
 }
 
 async fn enroll(s: &Service, body: Value) -> Result<Value> {
     let request: Enrollment = decode(body)?;
-    if request.protocol != 1 {
-        return Err(Error::conflict("Unsupported node protocol."));
-    }
     if request.runtime_id != component_runtime() {
         return Err(Error::conflict(
             "Node version mismatch; deploy manager and nodes at the same version.",
@@ -1269,7 +1265,7 @@ pub(crate) fn component_runtime() -> String {
 }
 
 fn matches_component_version(observation: &Value) -> bool {
-    observation["runtimeId"] == component_runtime() && observation["nodeProtocol"] == 2
+    observation["runtimeId"] == component_runtime()
 }
 
 /// What the master expects from a node before it may execute conversations.
@@ -1382,7 +1378,6 @@ fn record_heartbeat(
     node.usage = decode(body["usage"].clone())?;
     node.pressure = decode(body["pressure"].clone())?;
     node.budget_error = decode(body["budgetError"].clone())?;
-    node.exclusive_reservations = body["exclusiveReservations"] == true;
     if let Some(capabilities) = capabilities {
         let capabilities: Capabilities = decode(capabilities)?;
         if capabilities.backend != node.capabilities.backend {
@@ -1454,7 +1449,6 @@ fn execution_ready(node: &Value, body: &Value, expected: &Expectations) -> bool 
             && body["nativeMode"].is_object()
             && body["executionReady"] == true
             && body["backend"] == "native"
-            && body["nodeProtocol"] == 2
             && body["dataRoot"]
                 .as_str()
                 .is_some_and(|path| std::path::Path::new(path).is_absolute())
@@ -1563,7 +1557,7 @@ pub async fn refresh_local(s: &Service) -> Result<()> {
         .json::<Value>()
         .await
         .map_err(Error::internal)?;
-    if health["runtimeId"] != component_runtime() || health["nodeProtocol"] != 2 {
+    if health["runtimeId"] != component_runtime() {
         s.store
             .transaction(|db| {
                 if let Some(mut node) = db.node(LOCAL_NODE_ID)? {
@@ -1634,7 +1628,6 @@ pub async fn refresh_local(s: &Service) -> Result<()> {
                 && health["sharedResources"] == true
                 && health["budget"] == json!({ "slots": record.slots(), "limits": record.limits });
             record.budget_error = decode(budget_error)?;
-            record.exclusive_reservations = health["exclusiveReservations"] == true;
             record.last_seen = Some(now());
             record.runtime_slots = decode(health["pool"]["capacity"].clone())?;
             record.retained_runs = decode(health["pool"]["retained_runs"].clone())?;

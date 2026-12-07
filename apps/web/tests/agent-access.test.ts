@@ -9,7 +9,6 @@ import {
   backendOf,
   changes,
   draftOf,
-  effectiveExclusive,
   errorSection,
   grantableConnection,
   grantablePackages,
@@ -73,7 +72,6 @@ const gpu = {
   revoked: false,
   status: 'online',
   accepting: true,
-  exclusiveReservations: true,
   tags: [],
   capabilities: {
     backend: 'firecracker',
@@ -486,32 +484,6 @@ it('lists the accounts and hook rules affected by widened agent rights', () => {
     section: 'people',
     text: 'These new rights apply to: Installation owner, member@example.com. Hook rules that can use this agent: none configured.',
   })
-})
-
-it('treats an exclusive reservation on a runtime without support as inactive', () => {
-  const old = {
-    ...gpu,
-    id: 'old',
-    name: 'old-box',
-    exclusiveReservations: false,
-  } as ExecutionNode
-  const nodes = [gpu, old]
-  const draft = newAgentDraft()
-  draft.access.nodes = ['gpu', 'old']
-  draft.exclusiveNodes = ['gpu', 'old']
-  expect(effectiveExclusive(draft, nodes)).toEqual(['gpu'])
-  expect(issues(draft, { ...context, nodes }, false).map(issue => issue.text)).toEqual([
-    'The exclusive reservation on old-box is inactive: its runtime must be updated for exclusive reservations.',
-  ])
-  draft.exclusiveNodes = ['old']
-  expect(effectiveExclusive(draft, nodes)).toEqual([])
-  const agent = {
-    id: 'a',
-    name: 'Agent',
-    access: draft.access,
-    exclusiveNodes: ['old'],
-  } as unknown as Agent
-  expect(accessSummary(agent, { ...context, nodes })).toBe('No projects · 2 nodes')
 })
 
 it('raises no plugin issue while the plugin catalogue is not loaded', () => {

@@ -189,7 +189,7 @@ class FixtureDiskReservations:
         return allowance
 
     def grow(self, api, run, attempt, allowance_mib):
-        api('/disk-growth', dict(protocol=1, grants=[dict(attemptId=attempt, allowanceMiB=allowance_mib, reason='granted')]))
+        api('/disk-growth', dict(grants=[dict(attemptId=attempt, allowanceMiB=allowance_mib, reason='granted')]))
         self.reserve(run, allowance_mib)
 
 
@@ -998,9 +998,6 @@ fi
 
 
         def qualify_exclusive(owner, peer, peer_run):
-            # Older reference runtimes deliberately skip the new capability.
-            if not api('/health', method='GET').get('exclusiveReservations'):
-                return
             descendant = managed(peer_run) / 'descendant'
             epoch = api('/exclusive', method='GET')['highestEpoch'] + 1
             reservation = dict(id=str(uuid.uuid4()), epoch=epoch, ownerAttemptId=owner,
@@ -1302,12 +1299,12 @@ fi
             # Raise the live project hard limit without replacing the retained
             # directory, process or namespace.
             growth_health = api('/health', method='GET')
-            assert growth_health.get('diskGrowth', {}).get('protocol') == 1, 'Qualification host lacks live quota growth.'
+            assert isinstance(growth_health.get('diskGrowth'), dict), 'Qualification host lacks live quota growth.'
             unit = 'cairn-native-' + resumed + '.service'
             workload_pid = command('systemctl', 'show', unit, '--property=MainPID', '--value').stdout.strip()
             allowance = state / 'disks' / run / 'directory-limit'
             before_capacity = int(allowance.read_text())
-            api('/disk-growth', dict(protocol=1, grants=[]))
+            api('/disk-growth', dict(grants=[]))
             used = api('/disks/' + run + '/storage-status')['localBytes']
             pressure_file = state / 'native-data' / run / 'tmp/growth-pressure'
             with pressure_file.open('wb') as stream:

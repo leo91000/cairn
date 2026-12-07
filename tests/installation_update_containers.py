@@ -117,7 +117,7 @@ class Ready(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(json.dumps({'status': 'ok', 'backend': 'firecracker', 'runtimeId': runtime, 'nodeProtocol': 2}).encode())
+        self.wfile.write(json.dumps({'status': 'ok', 'backend': 'firecracker', 'runtimeId': runtime}).encode())
     def log_message(self, *_):
         pass
 http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Ready).serve_forever()

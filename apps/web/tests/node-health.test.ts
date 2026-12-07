@@ -41,7 +41,6 @@ function node(overrides: Partial<ExecutionNode> = {}): ExecutionNode {
     nativeEnabled: false,
     nativeAccounts: [],
     nativeReviewedAgents: [],
-    exclusiveReservations: true,
     exclusiveReservation: null,
     exclusiveAgents: [],
     executionReady: true,
