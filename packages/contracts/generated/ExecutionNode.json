@@ -180,7 +180,6 @@
           "type": "string"
         },
         "backend": {
-          "default": "firecracker",
           "pattern": "^(firecracker|native)$",
           "type": "string"
         },
@@ -195,7 +194,6 @@
           "type": "integer"
         },
         "diskTotalMiB": {
-          "default": 0,
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -215,10 +213,12 @@
       "required": [
         "os",
         "arch",
+        "backend",
         "kvm",
         "cpu",
         "memoryMiB",
-        "diskMiB"
+        "diskMiB",
+        "diskTotalMiB"
       ],
       "type": "object"
     },

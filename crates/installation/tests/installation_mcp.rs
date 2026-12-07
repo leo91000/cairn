@@ -182,6 +182,7 @@ async fn enroll_management_node(app: &axum::Router, invitation: &Value) -> Value
             "arch": "x86_64",
             "backend": backend,
             "kvm": backend == "firecracker",
+            "diskTotalMiB": 65536,
             "cpu": 8,
             "memoryMiB": 16384,
             "diskMiB": 65536,

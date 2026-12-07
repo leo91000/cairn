@@ -7,12 +7,10 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class NodeCapabilities(
     val arch: String,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val backend: String = "firecracker",
+    val backend: String,
     val cpu: Long,
     val diskMiB: Long,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val diskTotalMiB: Long = 0,
+    val diskTotalMiB: Long,
     val kvm: Boolean,
     val memoryMiB: Long,
     val os: String,

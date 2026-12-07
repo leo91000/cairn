@@ -222,6 +222,7 @@ test('registers, configures and revokes a node through the owner interface', asy
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
@@ -369,10 +370,12 @@ test('conversation placement distinguishes a preference from a strict pin and sh
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
       },
     },
   })
@@ -398,10 +401,12 @@ test('conversation placement distinguishes a preference from a strict pin and sh
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
       },
     },
   })
@@ -699,10 +704,12 @@ test('finishing the first step keeps an agent allowed while it was open', async 
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
       },
     },
   })
@@ -746,6 +753,7 @@ test('native enrollment requires explicit people and native agent grants', async
     cpu: 8,
     memoryMiB: 16384,
     diskMiB: 65536,
+    diskTotalMiB: 65536,
     kvm: false,
   }
   // A native agent already runs on another native machine.
@@ -877,9 +885,11 @@ test('switching a machine to native enrolls it again and retires the previous no
   const machine = {
     os: 'linux',
     arch: 'x86_64',
+    backend: 'firecracker',
     cpu: 8,
     memoryMiB: 16384,
     diskMiB: 65536,
+    diskTotalMiB: 65536,
   }
   const vm = await enroll((await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Workstation' })).code, { ...machine, kvm: true })
   const main = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === MAIN_AGENT_ID)
@@ -1044,6 +1054,7 @@ test('previews node administrator powers and keeps failed transitions visibly bl
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
     nativeModeObserved: { mode: 'protected', generation: null, status: 'applied' },
@@ -1156,6 +1167,7 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     nativeModeObserved: { mode: 'protected', generation: null, status: 'applied' },
     nativeModeProposal: { previewId: 'proposal', mode: 'administrator', status: 'pending' },
@@ -1169,6 +1181,7 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     staleDisks: { count: 1, diskMiB: 1024 },
   })
@@ -1237,6 +1250,7 @@ test('a silent built-in runner needs attention, and rows open and return focus f
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
   }
   // Server time comes from the online machine: the device clock does not matter.
@@ -1312,6 +1326,7 @@ test('slow listings still show the machines, and an older answer never replaces 
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     lastSeen: Date.now(),
   }
@@ -1368,6 +1383,7 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     lastSeen: Date.now(),
   }

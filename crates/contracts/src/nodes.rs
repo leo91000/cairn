@@ -78,7 +78,6 @@ impl NodeResources {
 pub struct NodeCapabilities {
     pub os: String,
     pub arch: String,
-    #[serde(default)]
     #[schemars(with = "String", pattern("^(firecracker|native)$"))]
     pub backend: NodeBackend,
     pub kvm: bool,
@@ -87,7 +86,6 @@ pub struct NodeCapabilities {
     pub memory_mi_b: u64,
     #[ts(type = "number")]
     pub disk_mi_b: u64,
-    #[serde(default)]
     #[ts(type = "number")]
     pub disk_total_mi_b: u64,
 }

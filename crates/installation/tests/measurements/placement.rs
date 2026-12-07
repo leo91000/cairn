@@ -95,7 +95,7 @@ impl StorageEntity for Reservation {
 
     fn prepare(db: &Db<'_>) {
         prepare_runs(db);
-        let node:cairn_contracts::ExecutionNode=serde_json::from_value(json!({"id":cairn_installation::nodes::LOCAL_NODE_ID,"name":"Measurement node","revision":"reference","local":true,"createdAt":1700000000000_i64,"capabilities":{"os":"linux","arch":"x86_64","kvm":true,"cpu":16,"memoryMiB":65536,"diskMiB":262144},"limits":{"cpu":8,"memoryMiB":32768,"diskMiB":131072},"storage":cairn_contracts::NodeStoragePolicy::default(),"staleDisks":cairn_contracts::StaleDisks::default()})).unwrap();
+        let node:cairn_contracts::ExecutionNode=serde_json::from_value(json!({"id":cairn_installation::nodes::LOCAL_NODE_ID,"name":"Measurement node","revision":"reference","local":true,"createdAt":1700000000000_i64,"capabilities":{"os":"linux","arch":"x86_64","backend":"firecracker","kvm":true,"cpu":16,"memoryMiB":65536,"diskMiB":262144,"diskTotalMiB":262144},"limits":{"cpu":8,"memoryMiB":32768,"diskMiB":131072},"storage":cairn_contracts::NodeStoragePolicy::default(),"staleDisks":cairn_contracts::StaleDisks::default()})).unwrap();
         db.save_node(&node).unwrap();
         for n in 0..1000 {
             db.save_attempt(&attempt(n)).unwrap();

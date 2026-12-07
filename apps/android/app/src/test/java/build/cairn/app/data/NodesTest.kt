@@ -25,6 +25,8 @@ class NodesTest {
                     os = "linux",
                     arch = "x86_64",
                     kvm = true,
+                    backend = "firecracker",
+                    diskTotalMiB = 65536,
                 ),
             agents =
                 listOf(

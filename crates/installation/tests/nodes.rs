@@ -300,11 +300,13 @@ fn capabilities(kvm: bool, cpu: u32, memory: u32, disk: u32) -> Value {
     json!({
         "os": "linux",
         "arch": "x86_64",
+        "backend": "firecracker",
         "kvm": kvm,
         "cpu": cpu,
         "memoryMiB": memory,
         "diskMiB": disk,
     })
+        "diskTotalMiB": disk,
 }
 
 fn enrollment(invitation: &Value, name: &str, capabilities: &Value) -> Value {

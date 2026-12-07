@@ -233,6 +233,8 @@ fun agentNodeChoices(nodes: List<ExecutionNode>, backend: String? = null): List<
                         cpu = 1,
                         memoryMiB = 128,
                         diskMiB = 128,
+                        backend = "firecracker",
+                        diskTotalMiB = 128,
                     ),
                 limits = NodeResources(cpu = 1, memoryMiB = 128, diskMiB = 128),
                 storage = NodeStoragePolicy(),

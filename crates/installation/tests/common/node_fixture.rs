@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 pub fn node(mut value: Value) -> Result<ExecutionNode> {
     let mut complete = json!({
         "id": id(), "name":"Fixture node", "revision": id(), "createdAt":now(),
-        "capabilities":{"os":"linux","arch":"x86_64","backend":"firecracker","kvm":true,"cpu":8,"memoryMiB":16384,"diskMiB":102400},
+        "capabilities":{"os":"linux","arch":"x86_64","backend":"firecracker","kvm":true,"cpu":8,"memoryMiB":16384,"diskMiB":102400,"diskTotalMiB":102400},
         "storage":cairn_contracts::NodeStoragePolicy::default(), "staleDisks":cairn_contracts::StaleDisks::default(),
         "limits":{"cpu":4,"memoryMiB":8192,"diskMiB":81920}
     });
