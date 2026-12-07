@@ -3,7 +3,10 @@ use super::{atomic_write, quota, workspace};
 use crate::{
     error::{Error, Result},
     skills::private_dir,
-    storage::{self, environment},
+    storage::{
+        self, environment,
+        status::{DiskStatus, StorageMode},
+    },
     validation::text,
 };
 use serde::{Deserialize, Serialize};
@@ -930,25 +933,19 @@ fn copy_group_remaining(leader: u32) -> std::io::Result<usize> {
     Ok(remaining)
 }
 
-pub async fn status(state: &Path, run: &str) -> Result<Value> {
+pub async fn status(state: &Path, run: &str) -> Result<DiskStatus> {
     if !exists(state, run).await? {
-        return Ok(json!({
-            "mode": "native",
-            "availability": "unavailable",
-            "reason": super::MISSING_NATIVE_DIRECTORY_CODE,
-        }));
+        return Ok(DiskStatus::missing_native_directory());
     }
     let root = workspace::directory(state, run)?;
     let workload = workspace::workload(state, run)?;
     if root.join("block-initialized").exists() && require_retained_tree(&workload).is_err() {
-        return Ok(
-            json!({ "mode": "native", "storage": STORAGE, "availability": "unavailable", "reason": super::MISSING_NATIVE_DIRECTORY_CODE }),
-        );
+        return Ok(DiskStatus::missing_native_directory());
     }
-    let used = quota::usage(&workload)?;
-    Ok(
-        json!({ "mode": "native", "storage": STORAGE, "availability": "available", "localBytes": used, "activeLocalBytes": used, "paused": false }),
-    )
+    Ok(DiskStatus::available(
+        StorageMode::Native,
+        quota::usage(&workload)?,
+    ))
 }
 
 pub async fn recover_completed(state: &Path, run: &str, attempt: &str) -> Result<()> {
@@ -1684,7 +1681,7 @@ mod tests {
             .unwrap();
         drop(owner);
         let status = status(state.path(), &run).await.unwrap();
-        assert_eq!(status["availability"], "unavailable");
+        assert_eq!(status, DiskStatus::missing_native_directory());
         assert!(!workspace::workload(state.path(), &run).unwrap().exists());
     }
 

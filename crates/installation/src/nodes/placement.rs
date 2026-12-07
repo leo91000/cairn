@@ -7,7 +7,7 @@ use crate::{
     error::{Error, Result},
     run_status::RunStatus,
     service::{Service, allowed, policy},
-    storage::policy::Policy,
+    storage::{policy::Policy, status::StorageMode},
     store::Db,
     validation::text,
 };
@@ -64,7 +64,7 @@ fn native_default_disk_mib(limit: u64) -> u64 {
 }
 
 fn disk_total(volume: &Value, requested: u64) -> u64 {
-    if volume.is_null() || volume["storageMode"] == super::ON_DEMAND {
+    if volume.is_null() || volume["storageMode"] == StorageMode::VmImage.as_str() {
         return volume["diskMiB"]
             .as_u64()
             .unwrap_or(IMAGE_HEADROOM_MIB)
@@ -1783,7 +1783,8 @@ fn admit(
         }),
     };
     if volume["materialized"] != true {
-        volume["storageMode"] = super::ON_DEMAND.into();
+        let native = crate::native::policy::node_native(&best.node);
+        volume["storageMode"] = StorageMode::of_backend(native).as_str().into();
     }
     let previous = volume["diskMiB"].as_u64().unwrap_or(0);
     let disk = disk_total(&volume, best.resources.disk_mi_b);

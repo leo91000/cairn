@@ -287,10 +287,10 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             uuid(run)?;
             let mut status = directory::status(&controller.state, run).await?;
             if let Some(mounted) = controller.mounted.lock().await.get(*run) {
-                status["paused"] = mounted.volume.paused().into();
-                status["waitingFor"] = mounted.volume.cpu_pause_reason()?.into();
+                status =
+                    status.suspended(mounted.volume.paused(), mounted.volume.cpu_pause_reason()?);
             }
-            status
+            serde_json::to_value(status)?
         }
         ("POST", ["disks", run, "delete"]) => {
             uuid(run)?;

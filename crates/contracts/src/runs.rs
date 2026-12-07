@@ -214,6 +214,9 @@ pub struct Run {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub suspended_by_exclusive: Option<crate::ExclusiveReservation>,
+    /// The node's report on the run's local disk. Its `mode` is `vm-image` (a
+    /// Firecracker VM's local ext4 image) or `native` (a native node's
+    /// retained directory).
     #[serde(default)]
     #[schemars(with = "Option<std::collections::BTreeMap<String, serde_json::Value>>", extend("x-kotlin-type" = "RunStorage"))]
     #[ts(optional = nullable)]

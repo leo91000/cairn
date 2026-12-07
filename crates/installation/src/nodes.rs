@@ -89,9 +89,6 @@ pub(crate) const PROJECT_OPEN_HEAD_TIMEOUT: std::time::Duration =
 pub(crate) const PROJECT_OPEN_RELAY_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(270);
 
-/// Local VM image storage.
-pub(crate) const ON_DEMAND: &str = "on-demand";
-
 /// Whether this request is the bounded import used by `open_project`.
 pub(crate) fn is_project_import_request(method: &str, path: &str) -> bool {
     if method != "POST" {

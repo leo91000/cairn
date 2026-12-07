@@ -184,15 +184,10 @@ async fn disk_storage(broker: &Broker, request: Request, run: &str) -> Result<Re
             .map(|(id, _)| id.clone());
         if let Some(attempt) = attempt {
             let cpu = crate::microvm::suspension::inspect(&broker.state, &attempt).await?;
-            status["paused"] = cpu.paused.into();
-            status["waitingFor"] = if cpu
+            let storage = cpu
                 .reasons
-                .contains(&crate::microvm::suspension::Reason::Storage)
-            {
-                "disk-space".into()
-            } else {
-                Value::Null
-            };
+                .contains(&crate::microvm::suspension::Reason::Storage);
+            status = status.suspended(cpu.paused, storage.then_some("disk-space"));
         }
         return Ok(Json(status).into_response());
     }

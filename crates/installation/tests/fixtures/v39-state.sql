@@ -1,14 +1,16 @@
 -- A current answer alongside a retired answer, and a settled scheduled run.
 INSERT INTO runs(id,task_id,status,trigger,created_at,recovery_pending,resume_available,resume_count,boundary)
 VALUES ('run','00000000-0000-4000-8000-000000000001','succeeded','chat',100,0,0,0,
-        '{"sourceTaskId":"mission","sourceTaskPrompt":"Check the deployment","missionTurnId":"turn","retiredSharedCheckout":true,"backendMigration":null,"chatExecution":{"messageId":"turn"},"environmentState":"cleaning","environmentExpiredAt":130,"environmentExpirationCause":"storage-migration","restoredAt":90}');
+        '{"sourceTaskId":"mission","sourceTaskPrompt":"Check the deployment","missionTurnId":"turn","retiredSharedCheckout":true,"backendMigration":null,"chatExecution":{"messageId":"turn"},"environmentState":"cleaning","environmentExpiredAt":130,"environmentExpirationCause":"storage-migration","restoredAt":90,"storage":{"mode":"on-demand","localBytes":4096}}');
 -- A run admitted by a mission schedule, paused while its node saved it.
-INSERT INTO runs(id,task_id,status,trigger,created_at,recovery_pending,resume_available,resume_count,snapshot,boundary,placement_node_state,dedupe)
+-- It ran on a native node, which never reported the storage its launch named.
+INSERT INTO runs(id,task_id,status,trigger,created_at,recovery_pending,resume_available,resume_count,snapshot,boundary,placement_node_id,placement_node_state,dedupe)
 VALUES ('mission-run','mission','failed','chat',90,0,0,0,
         '{"task":{"id":"mission","name":"Mission","worktree":true},"agent":{"id":"agent","name":"Agent","provider":"codex"}}',
-        '{"environmentState":null}','saving','mission:90');
+        '{"environmentState":null,"storage":{"mode":"on-demand"}}','00000000-0000-4000-8000-000000000004','saving','mission:90');
 INSERT INTO run_checkpoints VALUES ('run','{"migratedMissionWakeupId":"wait","antigravityReceiptConfirmed":true,"moveRecoveryReservation":"attempt","freshSession":true,"remainingMs":100}');
-INSERT INTO records VALUES ('volume','node-volumes','{}',100),
+INSERT INTO records VALUES ('volume','node-volumes','{"nodeId":"00000000-0000-4000-8000-000000000002","storageMode":"on-demand"}',100),
+                           ('native-volume','node-volumes','{"nodeId":"00000000-0000-4000-8000-000000000004","storageMode":"on-demand"}',100),
                            ('backup','node-backups','{"runId":"run"}',100),
                            ('grant','node-disk-grants','{"runId":"run"}',100),
                            ('retirement','environment-retirements','{"id":"retirement","runId":"run","nodes":[],"diskAttempts":[{"id":"attempt","nodeId":"node"}]}',100),
@@ -19,7 +21,7 @@ INSERT INTO nodes(id,name,revision,local,accepting,revoked,cap_os,cap_arch,backe
                   limit_disk_mi_b,native_enabled,exclusive_reservations,execution_ready,runtime_id,created_at,
                   storage_cache_mi_b,storage_memory_cache_mi_b,storage_reserve_mi_b,storage_reserve_percent,
                   storage_backup_seconds,storage_max_dirty_seconds,disk_capacity,updated_at)
-VALUES ('00000000-0000-4000-8000-000000000002','Desk','revision',0,1,0,'linux','x86_64','native',0,0,1,
+VALUES ('00000000-0000-4000-8000-000000000004','Desk','revision',0,1,0,'linux','x86_64','native',0,0,1,
         8,16384,65536,65536,8,16384,65536,1,1,1,'runtime',100,0,0,10240,5,0,0,
         '{"protocol":1,"capturedAt":100,"usedBytes":1,"freeBytes":2,"ownedBytes":{},"retainedBytes":{},"requests":[]}',100);
 INSERT INTO placements(id,run_id,node_id,role,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at)

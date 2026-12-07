@@ -748,8 +748,11 @@ difference between web and Android is introduced.
 ## Local disk status (ADR-0083)
 
 Web and Android show local disk usage and integrity and disk-space warnings.
-HTTP, public MCP and `cairn_installation` expose the same local run storage
-payload and disk reserve controls.
+The run's storage mode is `vm-image` for a Firecracker conversation, shown as
+“Local VM disk image” / « Image disque locale de la VM », and `native` for a
+native one, shown as “checkpoints between turns” / « Sauvegarde entre les
+tours ». HTTP, public MCP and `cairn_installation` expose the same local run
+storage payload and disk reserve controls.
 
 ## Skill suggestion frequency (2026-10-27)
 

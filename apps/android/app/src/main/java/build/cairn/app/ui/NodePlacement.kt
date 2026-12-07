@@ -80,7 +80,7 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
             placement.nodes.any { !it.local } ||
             run.nodeState != null ||
             run.capacityWaitUntil != null ||
-            run.storage?.mode == "on-demand" ||
+            run.storage?.mode == "vm-image" ||
             exclusive != null ||
             error != null
     if (!relevant) return
@@ -159,13 +159,9 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
                         "Sauvegarde entre les tours",
                         style = MaterialTheme.typography.bodySmall,
                     )
-                // As on the web, a native run without a recorded mode uses a journal disk.
-                if (
-                    run.storage?.mode == "on-demand" ||
-                        (run.executionBackend == "native" && run.storage?.mode != "native")
-                )
+                if (run.executionBackend != "native" && run.storage?.mode == "vm-image")
                     Text(
-                        "Fichiers chargés à la demande",
+                        "Image disque locale de la VM",
                         style = MaterialTheme.typography.bodySmall,
                     )
             }

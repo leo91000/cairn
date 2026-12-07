@@ -380,7 +380,7 @@ console.log('probe.done');
               if (data.includes('probe.pause') && mode === 'cancel') {
                 const vm = JSON.parse(docker('exec', name, 'cat', `/runner-state/${id}.vm.json`)).vmId
                 const before = await (await api(`/disks/${runId}/storage-status`, 'POST', {})).json()
-                assert.equal(before.mode, 'on-demand')
+                assert.equal(before.mode, 'vm-image')
                 await writeFile(path.join(source, 'chat-input/messages.json'), '[{"text":"capture-update"}]')
                 await until(() => {
                   const records = docker('exec', name, 'cat', `/runner-state/${id}.log`).split('\n').filter(Boolean).map(line => JSON.parse(line))

@@ -2343,7 +2343,7 @@ async fn completed_turns_never_request_remote_publication() {
                         "chatId": run,
                         "status": status,
                         "isolated": true,
-                        "storage": { "mode": "on-demand" },
+                        "storage": { "mode": "vm-image" },
                     });
                     db.add_run_fixture(&record)?;
                     Ok(())

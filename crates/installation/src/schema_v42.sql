@@ -253,4 +253,18 @@ WHERE json_type(disk_capacity,'$.protocol') IS NOT NULL;
 UPDATE records SET data=json_remove(data,'$.diskCapacity.protocol')
 WHERE kind='native-capacity-retirement-baselines' AND json_type(data,'$.diskCapacity.protocol') IS NOT NULL;
 
+-- Storage: a VM's image is a local disk; nothing loads on demand any more.
+-- Name that storage mode after the image. A launch or placement also wrote
+-- the old mode for a native run or volume until its node first reported it:
+-- those take the native mode of their node.
+UPDATE runs SET boundary=json_set(boundary,'$.storage.mode',
+  CASE WHEN placement_execution_backend='native'
+         OR (SELECT backend FROM nodes WHERE id=coalesce(runs.placement_node_id,'00000000-0000-4000-8000-000000000002'))='native'
+       THEN 'native' ELSE 'vm-image' END)
+WHERE json_extract(boundary,'$.storage.mode')='on-demand';
+UPDATE records SET data=json_set(data,'$.storageMode',
+  CASE WHEN (SELECT backend FROM nodes WHERE id=json_extract(records.data,'$.nodeId'))='native'
+       THEN 'native' ELSE 'vm-image' END)
+WHERE kind='node-volumes' AND json_extract(data,'$.storageMode')='on-demand';
+
 PRAGMA user_version=42;

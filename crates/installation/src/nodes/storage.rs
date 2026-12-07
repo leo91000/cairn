@@ -2,6 +2,7 @@
 use crate::{
     error::{Error, Result},
     service::Service,
+    storage::status::{Availability, DiskStatus, StorageMode},
     store::Db,
     validation::text,
 };
@@ -29,13 +30,12 @@ async fn controller(s: &Service, run: &str, operation: &str, value: &Value) -> R
     response.json().await.map_err(Error::internal)
 }
 
-fn record_volume(db: &Db<'_>, run: &str, node: &str, status: &Value) -> Result<()> {
+fn record_volume(db: &Db<'_>, run: &str, node: &str, status: &DiskStatus) -> Result<()> {
     let Some(mut volume) = db.get("node-volumes", &format!("{run}:{node}"))? else {
         return Ok(());
     };
-    let mi_b = |key: &str| status[key].as_u64().unwrap_or(0).div_ceil(1_048_576);
-    volume["storageMode"] = status["mode"].clone();
-    volume["diskMiB"] = mi_b("localBytes").into();
+    volume["storageMode"] = status.mode.as_str().into();
+    volume["diskMiB"] = status.local_bytes().unwrap_or(0).div_ceil(1_048_576).into();
     db.put("node-volumes", &volume)?;
     Ok(())
 }
@@ -50,10 +50,7 @@ pub async fn monitor(s: Arc<Service>) {
             continue;
         };
         futures_util::stream::iter(runs.iter().filter(|run| {
-            matches!(
-                run["storage"]["mode"].as_str(),
-                Some("on-demand" | "native")
-            )
+            serde_json::from_value::<StorageMode>(run["storage"]["mode"].clone()).is_ok()
         }))
         .for_each_concurrent(4, |run| async {
             // One slow/offline conversation must not serialize every receipt.
@@ -108,45 +105,17 @@ pub(super) async fn refresh_with_status(
 ) -> Result<()> {
     let id = text(run, "id");
     let _refresh = s.node_storage_operation.storage_refresh(id).await;
-    let status = status.await?;
+    let status: DiskStatus = serde_json::from_value(status.await?)
+        .map_err(|_| Error::unavailable("Node reported an unsupported storage status."))?;
     let observed_at = crate::config::now();
-    if status["mode"] == "native" {
-        if status["availability"] == "unavailable" {
-            if status["reason"] != crate::native::MISSING_NATIVE_DIRECTORY_CODE {
-                return Err(Error::unavailable(
-                    "Node reported an unsupported native storage availability reason.",
-                ));
-            }
-            let (id, node, status) = (
-                id.to_owned(),
-                super::owner_node(run).to_owned(),
-                status.clone(),
-            );
-            return s
-                .store
-                .transaction(move |db| {
-                    record_missing_native_directory(db, &id, &node, &status, observed_at)
-                })
-                .await;
-        }
-        let (id, node, status) = (
-            id.to_owned(),
-            super::owner_node(run).to_owned(),
-            status.clone(),
-        );
-        return s
-            .store
-            .transaction(move |db| record_status(db, &id, &node, &status))
-            .await;
-    }
-    if status["mode"] != super::ON_DEMAND {
-        return Ok(());
-    }
-
-    let id = id.to_owned();
-    let node = super::owner_node(run).to_owned();
+    let (id, node) = (id.to_owned(), super::owner_node(run).to_owned());
     s.store
-        .transaction(move |db| record_status(db, &id, &node, &status))
+        .transaction(move |db| match &status.availability {
+            Availability::Available { .. } => record_status(db, &id, &node, &status),
+            Availability::Unavailable { .. } => {
+                record_missing_native_directory(db, &id, &node, &status, observed_at)
+            }
+        })
         .await
 }
 
@@ -155,7 +124,7 @@ fn record_missing_native_directory(
     db: &Db<'_>,
     id: &str,
     node: &str,
-    status: &Value,
+    status: &DiskStatus,
     observed_at: i64,
 ) -> Result<()> {
     let Some(current) = db.run(id)? else {
@@ -172,19 +141,22 @@ fn record_missing_native_directory(
 
 fn storage_with_missing_native_directory(
     current: &Value,
-    status: &Value,
+    status: &DiskStatus,
     observed_at: i64,
 ) -> Value {
+    let Availability::Unavailable { reason } = status.availability else {
+        return current.clone();
+    };
     let mut storage = current.as_object().cloned().unwrap_or_default();
-    storage.insert("mode".into(), "native".into());
+    storage.insert("mode".into(), status.mode.as_str().into());
     storage.insert("availability".into(), "unavailable".into());
-    storage.insert("availabilityReason".into(), status["reason"].clone());
+    storage.insert("availabilityReason".into(), json!(reason));
     storage.insert("metricsAvailability".into(), "stale".into());
     storage.insert("availabilityObservedAt".into(), observed_at.into());
     Value::Object(storage)
 }
 
-fn record_status(db: &Db<'_>, id: &str, node: &str, status: &Value) -> Result<()> {
+fn record_status(db: &Db<'_>, id: &str, node: &str, status: &DiskStatus) -> Result<()> {
     let Some(current) = db.run(id)? else {
         return Ok(());
     };

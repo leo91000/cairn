@@ -57,7 +57,7 @@ async fn metadata_writes_by_frozen_snapshot_size() {
             .transaction(move |db| {
                 db.add_run_fixture(&json!({
                     "id": "measured", "chatId": "measured", "status": "succeeded",
-                    "storage": { "mode": "on-demand", "localBytes": 1000 },
+                    "storage": { "mode": "vm-image", "localBytes": 1000 },
                     "snapshot": { "agent": { "instructions": "x".repeat(kib * 1024) } },
                 }))?;
                 Ok(())
@@ -88,7 +88,7 @@ async fn metadata_writes_by_frozen_snapshot_size() {
             store
                 .update_run_boundary(
                     "measured",
-                    json!({ "storage": { "mode": "on-demand", "localBytes": 1000 } }),
+                    json!({ "storage": { "mode": "vm-image", "localBytes": 1000 } }),
                 )
                 .await
                 .unwrap();
@@ -128,7 +128,7 @@ async fn metadata_writes_by_frozen_snapshot_size() {
                     let result = store
                         .update_run_boundary(
                             "measured",
-                            json!({ "storage": { "mode": "on-demand", "localBytes": value } }),
+                            json!({ "storage": { "mode": "vm-image", "localBytes": value } }),
                         )
                         .await
                         .unwrap();

@@ -266,19 +266,12 @@ pub async fn authorize(owner: &super::environment::OwnerLease, context: &Value) 
     persist(&owner.directory, &record).await
 }
 
-pub async fn status(directory: &Path) -> Result<Value> {
-    let record = read_record(directory).await?;
-    let bytes = crate::microvm::budget::allocated(directory)?;
-    Ok(serde_json::json!({
-        "mode": "on-demand",
-        "storage": FORMAT,
-        "availability": "available",
-        "size": record.size,
-        "localBytes": bytes,
-        "activeLocalBytes": bytes,
-        "paused": false,
-        "waitingFor": null
-    }))
+pub async fn status(directory: &Path) -> Result<super::status::DiskStatus> {
+    read_record(directory).await?;
+    Ok(super::status::DiskStatus::available(
+        super::status::StorageMode::VmImage,
+        crate::microvm::budget::allocated(directory)?,
+    ))
 }
 
 /// Caller holds the environment's logical and physical locks and has fenced its consumers.

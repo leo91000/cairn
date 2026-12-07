@@ -902,7 +902,10 @@ mod tests {
                 if request.uri().path().ends_with("/storage-status") {
                     calls.fetch_add(1, Ordering::SeqCst);
                 }
-                axum::Json(json!({ "mode": "on-demand", "localBytes": 4096 }))
+                axum::Json(json!({
+                    "mode": "vm-image", "availability": "available", "localBytes": 4096,
+                    "paused": false, "waitingFor": null,
+                }))
             }
         });
         let (listener, address) = crate::common::bind().await;
@@ -928,7 +931,7 @@ mod tests {
                     db.add_run_fixture(&json!({
                         "id": run, "chatId": run, "status": "succeeded", "createdAt": now(),
                         "isolated": true, "nodeId": crate::nodes::LOCAL_NODE_ID,
-                        "storage": { "mode": "on-demand" }
+                        "storage": { "mode": "vm-image" }
                     }))?;
                     Ok(())
                 }

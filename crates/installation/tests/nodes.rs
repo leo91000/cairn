@@ -2804,9 +2804,11 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
 
     let runner = Router::new().fallback(|| async {
         Json(json!({
-            "mode": "on-demand",
+            "mode": "vm-image",
+            "availability": "available",
             "localBytes": 114688,
-            "activeLocalBytes": 114688,
+            "paused": false,
+            "waitingFor": null,
         }))
     });
     let (runner_url, server) = common::serve_locally(runner).await;
@@ -2814,7 +2816,7 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
     let run = id();
     let mut record = run_record(&run, RunStatus::Succeeded);
     record["nodeId"] = LOCAL_NODE_ID.into();
-    record["storage"] = json!({ "mode": "on-demand", "localBytes": 0 });
+    record["storage"] = json!({ "mode": "vm-image", "localBytes": 0 });
     record["backup"] =
         json!({ "status": "ready", "requestedRevision": 1, "acknowledgedRevision": 1 });
     owner.add_run_fixture(&record).await;
@@ -2839,9 +2841,11 @@ async fn completed_run_storage_refresh_replaces_stale_local_usage() {
 
     let runner = Router::new().fallback(|| async {
         Json(json!({
-            "mode": "on-demand",
+            "mode": "vm-image",
+            "availability": "available",
             "localBytes": 4096,
-            "activeLocalBytes": 4096,
+            "paused": false,
+            "waitingFor": null,
         }))
     });
     let (runner_url, server) = common::serve_locally(runner).await;
@@ -2850,7 +2854,7 @@ async fn completed_run_storage_refresh_replaces_stale_local_usage() {
     let volume = format!("{run}:{LOCAL_NODE_ID}");
     let mut record = run_record(&run, RunStatus::Succeeded);
     record["nodeId"] = LOCAL_NODE_ID.into();
-    record["storage"] = json!({ "mode": "on-demand", "localBytes": 1_048_576 });
+    record["storage"] = json!({ "mode": "vm-image", "localBytes": 1_048_576 });
     owner.add_run_fixture(&record).await;
     owner
         .put(

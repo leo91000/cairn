@@ -453,7 +453,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await details.click()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   // A running native conversation synchronizes like a VM: its last sync stays visible.
-  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', localBytes: 191392768 } } as any)
+  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'native', localBytes: 191392768 } } as any)
   await heartbeat()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   await expect(chip).toHaveCount(0)
@@ -478,7 +478,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     },
   }))
   await nodeAction.click()
-  await expect(panel).toContainText('Last execution: Native protected · shared host GPU · files load on demand')
+  await expect(panel).toContainText('Last execution: Native protected · shared host GPU · checkpoints between turns')
   await expect(panel).toContainText('Node privilege change in progress; current privileges are unconfirmed. New placements are blocked.')
   privilegeStatus = 'failed'
   await expect(panel).toContainText('Node privilege change failed; current privileges are unconfirmed. New placements are blocked.')
@@ -491,7 +491,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   workspace.service.store.updateRun(detail.run.id, { status: 'succeeded', sessionId: null, executionBackend: null } as any)
   workspace.service.store.updateRun(detail.run.id, {
     storage: {
-      mode: 'on-demand',
+      mode: 'vm-image',
       localBytes: 191392768,
     },
   } as any)
@@ -499,10 +499,11 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await details.click()
   await expect(nodeAction).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 15000 })
   await nodeAction.click()
+  await expect(panel).toContainText('Local VM disk image')
   await expect(panel).toContainText('182.5 MiB on this node')
   workspace.service.store.updateRun(detail.run.id, {
     storage: {
-      mode: 'on-demand',
+      mode: 'vm-image',
       localBytes: 191392768,
       waitingFor: 'disk-space',
     },
@@ -536,7 +537,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(panel).toBeVisible()
   workspace.service.store.updateRun(detail.run.id, {
     storage: {
-      mode: 'on-demand',
+      mode: 'vm-image',
       localBytes: 191392768,
       waitingFor: null,
     },
@@ -612,7 +613,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await page.mouse.click(5, 5)
   await expect(panel).toHaveCount(0)
   await expect(header).toBeFocused()
-  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', waitingFor: 'storage-observation' } } as any)
+  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'vm-image', waitingFor: 'storage-observation' } } as any)
   await heartbeat()
   await expect(header).toContainText('Checking storage', { timeout: 15000 })
   await page.emulateMedia({ colorScheme: 'dark' })

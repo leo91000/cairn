@@ -38,6 +38,11 @@ export interface Run {
   resources?: ExecutionResources | null
   nativeMode?: import('../../nodes').NativeModeRequest | null
   suspendedByExclusive?: ExclusiveReservation | null
+  /**
+   * The node's report on the run's local disk. Its `mode` is `vm-image` (a
+   * Firecracker VM's local ext4 image) or `native` (a native node's
+   * retained directory).
+   */
   storage?: import('../../run-boundaries').RunStorage | null
   executionBackend?: 'firecracker' | 'native' | null
   /**

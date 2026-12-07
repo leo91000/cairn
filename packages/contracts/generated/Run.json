@@ -2047,6 +2047,7 @@
     "storage": {
       "additionalProperties": true,
       "default": null,
+      "description": "The node's report on the run's local disk. Its `mode` is `vm-image` (a\nFirecracker VM's local ext4 image) or `native` (a native node's\nretained directory).",
       "type": [
         "object",
         "null"

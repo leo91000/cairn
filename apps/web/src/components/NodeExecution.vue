@@ -89,7 +89,7 @@ const position = ref<Record<string, string>>({ left: '16px', top: '80px', maxHei
 const sheet = ref(false)
 // With only the master runner there is nothing to choose, so stay out of the way unless something happens.
 const relevant = computed(() => (!!props.run.nodeId && props.run.nodeId !== LOCAL_NODE_ID)
-  || props.run.storage?.mode === 'on-demand'
+  || props.run.storage?.mode === 'vm-image'
   || nodes.value.some(candidate => !candidate.local)
   || !!error.value
   || (props.run.status === 'running' && !!props.run.suspendedByExclusive)
@@ -380,10 +380,10 @@ onUnmounted(() => {
             </h2>
             <p class="m-0! mt-0.5!">
               <template v-if="run.executionBackend === 'native'">
-                Last execution: {{ nativeModeLabel(run.nativeMode?.mode ?? 'protected') }} · shared host GPU · {{ run.storage?.mode === 'native' ? 'checkpoints between turns' : 'files load on demand' }}
+                Last execution: {{ nativeModeLabel(run.nativeMode?.mode ?? 'protected') }} · shared host GPU{{ run.storage?.mode === 'native' ? ' · checkpoints between turns' : '' }}
               </template>
-              <template v-else-if="run.storage?.mode === 'on-demand'">
-                Files load on demand
+              <template v-else-if="run.storage?.mode === 'vm-image'">
+                Local VM disk image
               </template>
             </p>
             <p v-if="run.executionBackend === 'native' && (privilegeNotice || privilegeError)" role="status" class="m-0! mt-1!">

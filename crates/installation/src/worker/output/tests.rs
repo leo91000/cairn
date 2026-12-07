@@ -714,7 +714,7 @@ async fn side_compaction_controls_update_transient_state_without_entering_histor
 #[tokio::test]
 async fn runtime_disk_notice_preserves_storage_status_and_redacts_all_payloads() {
     let mut fixture = Fixture::new().await;
-    let storage = json!({ "mode": "on-demand", "localBytes": 123, "activeLocalBytes": 123 });
+    let storage = json!({ "mode": "vm-image", "localBytes": 123 });
     fixture
         .service
         .store
@@ -737,7 +737,7 @@ async fn runtime_disk_notice_preserves_storage_status_and_redacts_all_payloads()
         .store
         .update_run_boundary(
             &fixture.id,
-            json!({ "storage": { "mode": "on-demand", "localBytes": 0 } }),
+            json!({ "storage": { "mode": "vm-image", "localBytes": 0 } }),
         )
         .await
         .unwrap();

@@ -62,7 +62,11 @@ fn fresh_schema() -> Vec<(String, String, String)> {
 const V42_REWRITES: &[(&str, &str)] = &[
     (
         "SELECT group_concat(kind) FROM (SELECT kind FROM records ORDER BY kind)",
-        "environment-retirements,native-capacity-retirement-baselines,node-volumes",
+        "environment-retirements,native-capacity-retirement-baselines,node-volumes,node-volumes",
+    ),
+    (
+        "SELECT group_concat(id || '=' || (data ->> '$.storageMode'), ' ') FROM (SELECT id,data FROM records WHERE kind='node-volumes' ORDER BY id)",
+        "native-volume=native volume=vm-image",
     ),
     (
         "SELECT disk_capacity FROM nodes",
@@ -82,7 +86,7 @@ const V42_REWRITES: &[(&str, &str)] = &[
     ),
     (
         "SELECT group_concat(id || '=' || boundary, ' ') FROM (SELECT id,boundary FROM runs ORDER BY id)",
-        r#"mission-run={} run={"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","environmentExpired":true}"#,
+        r#"mission-run={"storage":{"mode":"native"}} run={"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","storage":{"mode":"vm-image","localBytes":4096},"environmentExpired":true}"#,
     ),
     (
         "SELECT group_concat(id || ':' || chat_id || ':' || chat_title, ' ') FROM (SELECT * FROM runs ORDER BY id)",
@@ -129,7 +133,6 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     assert_eq!(schema(&migrated), schema(&fresh));
     for (sql, expected) in [
         ("SELECT data FROM kv", "true"),
-        ("SELECT data FROM records WHERE kind='node-volumes'", "{}"),
         (
             "SELECT data FROM records WHERE kind='environment-retirements'",
             r#"{"id":"retirement","runId":"run","nodes":[]}"#,
@@ -156,7 +159,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         ),
         (
             "SELECT boundary FROM runs WHERE id='run'",
-            r#"{"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","environmentExpired":true}"#,
+            r#"{"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","storage":{"mode":"vm-image","localBytes":4096},"environmentExpired":true}"#,
         ),
         (
             "SELECT snapshot FROM runs WHERE id='mission-run'",
@@ -242,7 +245,7 @@ fn every_supported_version_upgrades_to_the_fresh_schema() {
                 r#"{"remainingMs":100}"#,
             ),
             ("SELECT group_concat(id) FROM placements", "execution"),
-            ("SELECT CAST(count(*) AS TEXT) FROM records", "3"),
+            ("SELECT CAST(count(*) AS TEXT) FROM records", "4"),
             (
                 "SELECT CAST(json_type(data,'$.diskAttempts') IS NULL AS TEXT) FROM records WHERE kind='environment-retirements'",
                 "1",

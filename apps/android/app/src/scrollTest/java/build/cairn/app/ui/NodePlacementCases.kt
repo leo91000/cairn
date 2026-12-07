@@ -1219,9 +1219,10 @@ abstract class NodePlacementCases {
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Disque local").fetchSemanticsNodes().isNotEmpty()
             }
-            // Native directories synchronize while running, like VM disks.
+            // Native directories report their usage while running, like VM disks.
             compose.runOnIdle {
-                run.value = run.value.copy(storage = RunStorage(mode = "on-demand"))
+                run.value =
+                    run.value.copy(storage = RunStorage(mode = "native", localBytes = 191392768))
             }
             compose.onNodeWithText("Disque local").assertExists()
             compose.waitUntil(20000) {
@@ -1253,8 +1254,8 @@ abstract class NodePlacementCases {
             compose
                 .onNodeWithText("Dernière exécution : Natif protégé · GPU partagé")
                 .assertExists()
-            compose.onNodeWithText("Fichiers chargés à la demande").assertExists()
-            compose.onNodeWithText("Sauvegarde entre les tours").assertDoesNotExist()
+            compose.onNodeWithText("Sauvegarde entre les tours").assertExists()
+            compose.onNodeWithText("Image disque locale de la VM").assertDoesNotExist()
             capture("native-run-synchronized")
         }
     }
@@ -1372,7 +1373,7 @@ abstract class NodePlacementCases {
                                         ),
                                     storage =
                                         RunStorage(
-                                            mode = "on-demand",
+                                            mode = "vm-image",
                                             localBytes = 191392768,
                                         ),
                                     chatId = "",
@@ -1388,7 +1389,7 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Node : Mon serveur").performClick()
-            compose.onNodeWithText("Fichiers chargés à la demande").assertExists()
+            compose.onNodeWithText("Image disque locale de la VM").assertExists()
             compose.onNodeWithText("182,5 Mio sur cette node").assertExists()
             capture("execution-sheet")
             compose.onNodeWithText("Enregistrer").performScrollTo().assertIsNotEnabled()

@@ -829,9 +829,8 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
         .unwrap()
         .unwrap();
     volume["materialized"] = true.into();
-    volume["storageMode"] = "on-demand".into();
+    volume["storageMode"] = "native".into();
     volume["diskMiB"] = 256.into();
-    volume["activeDiskMiB"] = 256.into();
     f.service.store.put("node-volumes", volume).await.unwrap();
     node["diskCapacity"]["usedBytes"] = (256 * 1024 * 1024u64).into();
     node["diskCapacity"]["retainedBytes"] = json!({ text(&run, "id"): 256 * 1024 * 1024u64 });
