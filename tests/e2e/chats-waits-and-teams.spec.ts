@@ -143,6 +143,46 @@ test('stopping a scheduled wait cancels its wakeup and pauses the conversation',
   await expect(card).toHaveCount(0)
 })
 
+test('a turn that never ends after its wait shows it blocks the resume and resumes on request', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Run the suite in the background, then report' })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
+  const detail = await workspace.api(`/api/chats/${chat.id}`)
+  // The turn scheduled its wait 11 minutes ago, its deadline passed, and it never reported its end.
+  const wakeup = {
+    id: randomUUID(),
+    messageId: detail.run.chatExecution.messageId,
+    seconds: 60,
+    reason: 'Wait for the test suite',
+    createdAt: Date.now() - 11 * 60_000,
+    wakeAt: Date.now() - 10 * 60_000,
+  }
+  workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup })
+  workspace.service.store.event(detail.run.id, 'chat.sleep', wakeup.reason, wakeup)
+  workspace.service.store.updateRun(detail.run.id, { status: 'running', finishedAt: null })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('blocked')
+
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const card = page.locator('.chat-wait')
+  await expect(card).toContainText(/The previous turn is blocking the resume.*Wait for the test suite/)
+  await expect(headerStatus(page, 'Wait blocked')).toBeVisible()
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    await expect(card).toBeVisible()
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
+  }
+
+  await card.getByRole('button', { name: 'Stop it and resume', exact: true }).click()
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.summary, { timeout: 30000 }).toContain('Cairn stopped it')
+  const resumed = await workspace.api(`/api/chats/${chat.id}`)
+  expect(resumed.paused).toBe(false)
+  expect(resumed.wakeup).toBeNull()
+  expect(resumed.run.id).toBe(detail.run.id)
+  expect(resumed.run.sessionId).toBe(detail.run.sessionId)
+  await expect(card.getByRole('button', { name: 'Stop it and resume' })).toHaveCount(0)
+})
+
 test('a durable condition wait follows a dependency across restart and queue pause', async ({ page, workspace }) => {
   test.setTimeout(90000)
   const agent = workspace.service.store.get('agents', '00000000-0000-4000-8000-000000000001')!
