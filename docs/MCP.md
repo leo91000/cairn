@@ -281,7 +281,8 @@ stopped/failed execution under the existing recovery rules, and is refused once 
 turn's message was returned (`turnReturned`)
 ([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)). When a scheduled wait's
 result arrives while the turn that registered it never ends, `waitResume` reports it;
-once that turn shows no progress for 10 minutes (`blocked`), `resume_chat_wait` stops
+once that turn shows no progress for 10 minutes (60 after its engine announced
+background tasks) and no managed job still runs (`blocked`), `resume_chat_wait` stops
 it like Stop, keeps the wait's result, session and workspace, and continues with that
 result without pausing the conversation ([wait_for](WAIT-FOR.md#tour-qui-ne-se-termine-pas)). Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when

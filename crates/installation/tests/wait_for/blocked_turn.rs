@@ -61,8 +61,12 @@ impl Fixture {
 
     /// The wait was registered `IDLE_MS` ago, and the turn showed nothing since.
     async fn age_wait(&self) {
+        self.age_wait_by(IDLE_MS).await;
+    }
+
+    async fn age_wait_by(&self, age: i64) {
         let mut chat = self.s.conversation_boundary(&self.chat).await.unwrap();
-        chat["wakeup"]["createdAt"] = (now() - IDLE_MS).into();
+        chat["wakeup"]["createdAt"] = (now() - age).into();
         self.s.store.save_conversation_boundary(chat).await.unwrap();
     }
 
@@ -77,13 +81,17 @@ impl Fixture {
 
     /// Everything the run recorded happened `IDLE_MS` ago.
     async fn age_events(&self) {
+        self.age_events_by(IDLE_MS).await;
+    }
+
+    async fn age_events_by(&self, age: i64) {
         let run = self.run.clone();
         self.s
             .store
             .transaction(move |db| {
                 db.0.execute(
                     "UPDATE events SET created_at=? WHERE run_id=?",
-                    rusqlite::params![now() - IDLE_MS, run],
+                    rusqlite::params![now() - age, run],
                 )?;
                 Ok(())
             })
@@ -228,7 +236,10 @@ async fn a_silent_turn_blocking_a_finished_job_wait_resumes_on_request_with_its_
     let prompt = text(&resumed["run"]["chatExecution"], "text");
     assert!(prompt.contains(&job), "{prompt}");
     assert!(prompt.contains("3152 tests passed"), "{prompt}");
-    assert!(prompt.contains("Cairn stopped it"), "{prompt}");
+    assert!(
+        prompt.contains("Cairn stopped it on an explicit request"),
+        "{prompt}"
+    );
     let messages = resumed["messages"].as_array().unwrap();
     let follow_up = messages
         .iter()
@@ -293,7 +304,7 @@ async fn progress_open_tools_and_unfinished_jobs_never_offer_a_takeover() {
     f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
 
-    // The engine says it waits for its own background tasks: the turn is still active.
+    // The engine says it waits for its own background tasks: a longer, still bounded delay.
     let f = Fixture::new().await;
     f.finished_job().await;
     f.age_wait().await;
@@ -304,10 +315,34 @@ async fn progress_open_tools_and_unfinished_jobs_never_offer_a_takeover() {
     .await;
     f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.age_wait_by(61 * 60_000).await;
+    f.age_events_by(61 * 60_000).await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     f.record(EventKind::TurnWaiting, json!({ "tasks": [] }))
         .await;
     f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+
+    // A wait that timed out while another managed job still runs: stopping the turn would
+    // stop that job too, so no takeover is offered.
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let (run, running) = (f.run.clone(), id());
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES('other',?,'attempt',?,'fixture',NULL)",
+                [run, running],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let detail = f.tick().await;
+    assert_eq!(detail["waitResume"]["state"], "waiting_for_turn");
+    let (status, _) = f.resume_wait(&detail["wakeup"]["id"]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
 
     // A job still running is not a ready wait, whatever the turn does.
     let f = Fixture::new().await;

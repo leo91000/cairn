@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 /// wait. Heartbeats and Cairn's own records are not progress.
 pub(crate) const BLOCKED_AFTER_MS: i64 = 10 * 60_000;
 
+/// The longer bound for a turn whose engine last said it waits for its own background
+/// tasks: such a task may legitimately run long, or never notify the engine.
+pub(crate) const BACKGROUND_BLOCKED_AFTER_MS: i64 = 60 * 60_000;
+
 /// Kept long enough to outlast a slow stop; a newer wakeup or run never matches it.
 const TAKEOVER_RETENTION_MS: i64 = 7 * 24 * 60 * 60_000;
 
@@ -97,9 +101,10 @@ pub(crate) fn request_takeover(
 /// adapter items and engine turn markers, and the worker's substantive progress clock.
 struct TurnActivity {
     at: i64,
-    /// A tool call is still open, the engine waits for its own background tasks, or Cairn
-    /// is finalizing the turn.
+    /// A tool call is still open, or Cairn is finalizing the turn.
     busy: bool,
+    /// How long the turn may stay silent before it blocks the wait.
+    patience: i64,
 }
 
 /// Tool items whose completion the turn still owes.
@@ -117,6 +122,7 @@ fn turn_activity(
     let mut activity = TurnActivity {
         at: wakeup.created_at,
         busy: false,
+        patience: BLOCKED_AFTER_MS,
     };
 
     let progress: Option<String> =
@@ -139,8 +145,8 @@ fn turn_activity(
     let latest =
         db.0.prepare_cached(
             "SELECT created_at,type,payload FROM events WHERE run_id=? AND type IN \
-             ('item.started','item.updated','item.completed','turn.started','turn.waiting') \
-             ORDER BY id DESC LIMIT 1",
+             ('item.started','item.updated','item.completed','turn.started','turn.waiting',\
+             'engine.retry','provider.limit') ORDER BY id DESC LIMIT 1",
         )?
         .query_row([run_id], |row| {
             Ok((
@@ -153,7 +159,7 @@ fn turn_activity(
     if let Some((at, kind, payload)) = latest {
         activity.at = activity.at.max(at);
         // The engine's last word is that it waits for its own background tasks.
-        activity.busy |= kind == "turn.waiting"
+        let background = kind == "turn.waiting"
             && payload
                 .and_then(|payload| serde_json::from_str::<Value>(&payload).ok())
                 .is_some_and(|payload| {
@@ -161,12 +167,15 @@ fn turn_activity(
                         .as_array()
                         .is_some_and(|tasks| !tasks.is_empty())
                 });
+        if background {
+            activity.patience = BACKGROUND_BLOCKED_AFTER_MS;
+        }
     }
 
     // Without complete progress coverage, read an open tool from the recorded items, but
     // only when the turn would otherwise block.
     let covered = progress.as_ref().is_some_and(|progress| progress.complete);
-    if !activity.busy && !covered && time.saturating_sub(activity.at) >= BLOCKED_AFTER_MS {
+    if !activity.busy && !covered && time.saturating_sub(activity.at) >= activity.patience {
         // Only the current turn's records: its start is the latest turn boundary.
         let start: i64 = db.0.prepare_cached(
             "SELECT COALESCE(MAX(id),0) FROM events WHERE run_id=? AND (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true'))",
@@ -175,7 +184,7 @@ fn turn_activity(
         activity.busy =
             db.0.prepare_cached(&format!(
                 "SELECT EXISTS(SELECT 1 FROM events s WHERE s.run_id=?1 AND s.id>?2 \
-                 AND s.type IN ('item.started','item.updated') \
+                 AND s.type='item.started' \
                  AND json_extract(s.payload,'$.item.type') IN {TOOL_ITEMS} \
                  AND coalesce(json_extract(s.payload,'$.item.status'),'in_progress') \
                    NOT IN ('completed','failed','stopped','cancelled') \
@@ -191,9 +200,10 @@ fn turn_activity(
 }
 
 /// Where a wakeup whose result or deadline arrived stands while the turn that scheduled
-/// it has not ended. Only a turn without progress for [`BLOCKED_AFTER_MS`], no open tool
-/// and no announced background task blocks it; a final message, heartbeats or a live
-/// process prove nothing either way.
+/// it has not ended. Only a turn without progress for [`BLOCKED_AFTER_MS`] (or
+/// [`BACKGROUND_BLOCKED_AFTER_MS`] after its engine announced background tasks), without
+/// an open tool and whose managed jobs all ended blocks it; a final message, heartbeats or
+/// a live process prove nothing either way.
 pub(crate) fn resume_state(
     db: &Db<'_>,
     chat: &Conversation,
@@ -236,7 +246,11 @@ pub(crate) fn resume_state(
         return Ok(None);
     }
     let activity = turn_activity(db, run, wakeup, time)?;
-    let blocked = !activity.busy && time.saturating_sub(activity.at) >= BLOCKED_AFTER_MS;
+    // Stopping the turn would also stop managed jobs that still run.
+    let running_job =
+        crate::worker::jobs::has_pending_job(db, crate::validation::text(run, "id"), None)?;
+    let blocked =
+        !activity.busy && !running_job && time.saturating_sub(activity.at) >= activity.patience;
     Ok(Some(ChatWaitResume {
         wakeup_id: wakeup.id.clone(),
         state: if blocked {
@@ -361,7 +375,7 @@ pub(crate) fn resume_prompt(reason: &str, observation: Option<&Value>) -> String
 
 /// Told to the agent when its previous turn was stopped to resume the wait.
 const TAKEOVER_NOTICE: &str = " The previous turn did not end after scheduling this wait and \
-    showed no progress, so Cairn stopped it at a person's request. Its last actions may be \
+    showed no progress, so Cairn stopped it on an explicit request. Its last actions may be \
     incomplete: check their effects before continuing, and do not repeat them blindly.";
 
 fn blocked_key(chat_id: &str) -> String {

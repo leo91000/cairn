@@ -193,7 +193,7 @@ impl Service {
             // A wait resumed explicitly outlives the stop of the turn that blocked it.
             let ended = run
                 .as_ref()
-                .filter(|run| needs_attention(&chat, Some(run)))
+                .filter(|run| chat.wakeup.is_some() && needs_attention(&chat, Some(run)))
                 .cloned();
             let taking_over = match ended {
                 Some(ended) => {

@@ -80,7 +80,7 @@ const UNSETTLED: &str = "(outcome IS NULL OR json_extract(outcome,'$.state')='ru
 
 const CACHED_RECEIPT_READ_BUDGET: Duration = Duration::from_secs(2);
 
-pub(super) fn has_pending_job(db: &Db<'_>, run: &str, attempt: Option<&str>) -> Result<bool> {
+pub(crate) fn has_pending_job(db: &Db<'_>, run: &str, attempt: Option<&str>) -> Result<bool> {
     Ok(db.0.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM background_jobs

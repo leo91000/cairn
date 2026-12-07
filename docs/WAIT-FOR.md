@@ -324,12 +324,15 @@ périmètre de la demande initiale et des permissions courantes.
 Cairn ne reprend automatiquement qu’après la fin prouvée du tour qui a programmé
 l’attente (run `succeeded`). Si ce tour reste `running` alors que le résultat ou
 l’échéance est arrivé, `waitResume` de la conversation l’indique :
-`waiting_for_turn` tant que le tour a progressé depuis moins de 10 minutes, qu’un
-outil reste ouvert ou que le moteur annonce attendre ses propres tâches de fond,
-puis `blocked`. Seuls les éléments d’activité de
-l’adaptateur, les marqueurs de tour et l’horloge de progrès du worker comptent ;
-un dernier message, les heartbeats et les journaux de statut ne prouvent ni la
-fin ni l’activité. Le passage à `blocked` est annoncé une fois par un événement
+`waiting_for_turn` tant que le tour a progressé depuis moins de 10 minutes (60
+minutes après que le moteur a annoncé attendre ses propres tâches de fond), qu’un
+outil reste ouvert ou qu’un job géré du run tourne encore, puis `blocked`. Arrêter le
+tour arrêterait aussi ce job : la reprise n’est donc pas proposée tant qu’il tourne.
+Une pause de la conversation retient la reprise demandée (`stopping`) jusqu’à sa levée.
+Seuls les éléments d’activité de l’adaptateur, les marqueurs de tour, les nouvelles
+tentatives et limites signalées par le moteur et l’horloge de progrès du worker
+comptent ; un dernier message, les heartbeats et les journaux de statut ne prouvent
+ni la fin ni l’activité. Le passage à `blocked` est annoncé une fois par un événement
 de statut et une trace qui ne contiennent que les identifiants et les durées.
 
 La reprise reste explicite : `resume_chat_wait` (web, Android, MCP public et
