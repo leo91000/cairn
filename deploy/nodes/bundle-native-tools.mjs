@@ -18,8 +18,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
 
-// These are the admission limits of already installed native supervisors.
-// A newer image must remain installable before its supervisor can be updated.
+// These are the admission limits that native supervisors enforce.
 export const nativeToolBundle = {
   noun: 'Native tool',
   extractedBytes: 1024 ** 3,
@@ -28,8 +27,8 @@ export const nativeToolBundle = {
   manifest: {},
 }
 
-// Tools the first bundle has no room for. Only supervisors that know this bundle
-// fetch it (native-host.py `extraToolsPath`), and they enforce these same limits.
+// Tools the first bundle has no room for. Supervisors fetch this bundle from
+// native-host.py `extraToolsPath` and enforce these same limits.
 export const extraToolBundle = {
   noun: 'Extra native tool',
   extractedBytes: 512 * 1024 ** 2,

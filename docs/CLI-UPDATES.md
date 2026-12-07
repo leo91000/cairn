@@ -70,11 +70,11 @@ checks that they equal the versions CI resolved. Native node bundles
 (`deploy/nodes/bundle-native-tools.mjs`) refuse an executable whose version
 differs from the image's resolved version. Antigravity ships in a second native
 bundle, `/opt/cairn-native-extra-tools.zip`, because the first one must stay
-within the 1 GiB extraction limit of installed supervisors. The second bundle has
-its own manifest (`"bundle": "extra"`, only `bin/agy`) and its own limits:
-512 MiB extracted, 256 MiB downloaded. Antigravity 1.5.14 is 261 MiB extracted
-and 97 MiB compressed. Only supervisors that know the second bundle install it;
-see [deployment](DEPLOYMENT.md). MicroVM guests are built from the same
+within its 1 GiB extraction limit. The second bundle has its own manifest
+(`"bundle": "extra"`, only `bin/agy`) and its own limits: 512 MiB extracted,
+256 MiB downloaded. Antigravity 1.5.14 is 261 MiB extracted and 97 MiB
+compressed. Native supervisors install both bundles; see
+[deployment](DEPLOYMENT.md). MicroVM guests are built from the same
 runtime stage.
 Direct Docker builds must pass these build arguments too; see
 [deployment setup](DEPLOYMENT.md) and the [agent toolkit](TOOLKIT.md).

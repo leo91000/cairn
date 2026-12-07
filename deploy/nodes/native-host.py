@@ -62,7 +62,7 @@ PREREQUISITES = {
     'accounts': 'Native Docker requires iptables, iproute2 and account tools (useradd/groupadd/usermod/getent); install distribution packages before enrollment.',
     'subids': 'Native Docker requires root-managed /etc/subuid and /etc/subgid databases.',
     'tun': 'Native Docker requires the existing /dev/net/tun character device.',
-    'kernel': 'Native storage requires Linux 6.11 or newer for legacy device retirement and directory consumer fencing.',
+    'kernel': 'Native storage requires Linux 6.11 or newer for directory consumer fencing.',
     'apparmor': 'Restricted user namespaces require AppArmor tooling and a writable root-managed profile for the managed RootlessKit binary.',
     'e2fsprogs': 'Native storage migration requires e2fsprogs (mkfs.ext4/e2fsck/resize2fs).',
     'rsync': 'Native directory seeding and verified migration require rsync.',
@@ -354,9 +354,7 @@ def json_request(manager, endpoint, payload=None, token=None):
         return json.loads(data)
 
 
-# The first tool bundle is capped by the limits of supervisors installed before
-# this one. Tools that do not fit it ship in a separate bundle with its own limits.
-EXTRA_FIELDS = ('extraToolsSha256', 'extraToolsSize', 'extraToolsPath')
+# Antigravity ships in a separate tool bundle with its own limits.
 EXTRA_EXTRACTED = 512 * 1024 * 1024
 EXTRA_COMPRESSED = 256 * 1024 * 1024
 ARTIFACTS = {
@@ -366,33 +364,21 @@ ARTIFACTS = {
 }
 
 
-def has_extra_tools(release):
-    return 'extraToolsSha256' in release
-
-
 def version_name(release):
-    name = release['sha256'] + '-' + release['toolsSha256']
-    return name + '-' + release['extraToolsSha256'] if has_extra_tools(release) else name
+    return release['sha256'] + '-' + release['toolsSha256'] + '-' + release['extraToolsSha256']
 
 
 def validate_release(value):
-    for field in ('sha256', 'toolsSha256'):
+    for field in ('sha256', 'toolsSha256', 'extraToolsSha256'):
         if not re.fullmatch('[0-9a-f]{64}', value.get(field, '')):
             raise ValueError('Invalid native release digest.')
     if value.get('os') != 'linux' or value.get('arch') != 'x86_64' or value.get('nativeHostProtocol') != 2 or value.get('executionProtocol') != 2:
         raise ValueError('Native release platform/protocol is incompatible.')
-    if value.get('binaryPath') != '/internal/nodes/native-binary' or value.get('toolsPath') != '/internal/nodes/native-tools':
+    if value.get('binaryPath') != '/internal/nodes/native-binary' or value.get('toolsPath') != '/internal/nodes/native-tools' \
+            or value.get('extraToolsPath') != '/internal/nodes/native-extra-tools':
         raise ValueError('Unexpected native artifact endpoint.')
-    for field, maximum in (('size', 256 * 1024 * 1024), ('toolsSize', 512 * 1024 * 1024)):
+    for field, maximum in (('size', 256 * 1024 * 1024), ('toolsSize', 512 * 1024 * 1024), ('extraToolsSize', EXTRA_COMPRESSED)):
         if not isinstance(value.get(field), int) or not 0 < value[field] <= maximum:
-            raise ValueError('Invalid native artifact size.')
-    # Managers older than the extra tool bundle omit it; a release that names it names all of it.
-    if any(field in value for field in EXTRA_FIELDS):
-        if not re.fullmatch('[0-9a-f]{64}', value.get('extraToolsSha256', '')):
-            raise ValueError('Invalid native release digest.')
-        if value.get('extraToolsPath') != '/internal/nodes/native-extra-tools':
-            raise ValueError('Unexpected native artifact endpoint.')
-        if not isinstance(value.get('extraToolsSize'), int) or not 0 < value['extraToolsSize'] <= EXTRA_COMPRESSED:
             raise ValueError('Invalid native artifact size.')
     if not re.fullmatch('[A-Za-z0-9._-]{1,100}', value.get('runtimeId', '')):
         raise ValueError('Invalid native runtime identifier.')
@@ -504,17 +490,13 @@ def verify_installed(directory, release):
                 raise ValueError('Installed native integrity check failed.')
     verified(directory / 'cairn', release['size'], release['sha256'])
     manifest = json.loads((directory / 'tools/manifest.json').read_text())
-    entries = tool_inventory(manifest)
-    if has_extra_tools(release):
-        entries = entries + extra_tool_inventory(json.loads((directory / 'tools/extra-manifest.json').read_text()))
+    entries = tool_inventory(manifest) + extra_tool_inventory(json.loads((directory / 'tools/extra-manifest.json').read_text()))
     for entry in entries:
         verified(directory / 'tools' / entry['path'], entry['size'], entry['sha256'])
 
 
 def installed_matches(current, release):
     installed = json.loads((current / 'release.json').read_text())
-    # A supervisor that predates the extra tool bundle installed its version without
-    # it, under a name without its digest, while recording the release it was offered.
     return all(release.get(field) == installed.get(field) for field in ('sha256', 'toolsSha256', 'extraToolsSha256')) \
         and current.name == version_name(release)
 
@@ -555,10 +537,9 @@ def prepare(manager, release, code=None, token=None):
         archive = download(manager, release, temporary, tools=True, code=code, token=token)
         unpack_tools(archive, temporary)
         archive.unlink()
-        if has_extra_tools(release):
-            archive = download(manager, release, temporary, code=code, token=token, extra=True)
-            unpack_extra_tools(archive, temporary)
-            archive.unlink()
+        archive = download(manager, release, temporary, code=code, token=token, extra=True)
+        unpack_extra_tools(archive, temporary)
+        archive.unlink()
         # Version checks catch ABI/library mismatches before stopping an active node.
         subprocess.run([str(binary), '--version'], check=True, timeout=15, stdout=subprocess.DEVNULL)
         atomic_json(temporary / 'release.json', release)
@@ -578,9 +559,8 @@ def verify_workload_tools(directory):
         environment = {'PATH': str(directory / 'tools/bin') + ':/usr/bin:/bin', 'HOME': str(home), 'LANG': 'C.UTF-8',
                        'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}
         executables = [(directory / 'cairn', '--version')]
-        entries = tool_inventory(json.loads((directory / 'tools/manifest.json').read_text()))
-        if (directory / 'tools/extra-manifest.json').exists():
-            entries = entries + extra_tool_inventory(json.loads((directory / 'tools/extra-manifest.json').read_text()))
+        entries = tool_inventory(json.loads((directory / 'tools/manifest.json').read_text())) \
+            + extra_tool_inventory(json.loads((directory / 'tools/extra-manifest.json').read_text()))
         for entry in entries:
             argument = '--help' if entry['path'] == 'bin/codex-code-mode-host' else '--version'
             executables.append((directory / 'tools' / entry['path'], argument))
