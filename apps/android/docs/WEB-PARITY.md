@@ -1,5 +1,14 @@
 # Android 0.6.0 / web parity
 
+## Composer drafts without links (2026-12-07)
+
+The web keeps composer drafts only in account-scoped browser storage and moves
+them between the central Beacon and installation subdomains through the opaque
+transfer mailbox. It no longer reads draft text from a link (`?draft=`) or
+carries it through sign-in. Fil section folding is stored per section. Android
+keeps its native draft storage and never accepted draft text in links; public MCP
+and `cairn_installation` are unchanged.
+
 ## Navigation, Fil et Réglages (2026-11-29)
 
 Le Fil affiche une liste de conversations actives en sections repliables

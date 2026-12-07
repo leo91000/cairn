@@ -51,7 +51,6 @@ async function navigationSetup() {
   vi.stubGlobal('fetch', fetch)
   const api = await import('../src/api')
   const beaconSession = await import('../src/beacon-session')
-  const legacyDraftLocation = await import('../src/legacy-draft-location')
   const workspaceDrafts = await import('../src/workspace-drafts')
   const transfer = Promise.withResolvers<string | undefined>()
   const handoff = vi.fn(() => transfer.promise)
@@ -83,7 +82,6 @@ async function navigationSetup() {
     },
     './client-performance-runtime': { startClientPerformance: () => ({ stop() {} }) },
     './draft-transfer': { transferInstallationDrafts: handoff, transferParameter: 'cairn_draft_transfer' },
-    './legacy-draft-location': legacyDraftLocation,
     './workspace-drafts': workspaceDrafts,
   }
   const source = readFileSync(new URL('../src/BeaconApp.vue', import.meta.url), 'utf8')
@@ -136,7 +134,7 @@ it('keeps direct authorization stopped while canonical navigation waits for brow
   try {
     await vue.nextTick()
     await new Promise(resolve => setTimeout(resolve, 0))
-    expect(fixture.handoff).toHaveBeenCalledWith('install', 'quiet-cedar', 'account', { legacyDraft: undefined })
+    expect(fixture.handoff).toHaveBeenCalledWith('install', 'quiet-cedar', 'account')
     expect(fixture.authorizations()).toEqual([])
     expect(fixture.state.redirecting).toBe(true)
     expect(fixture.location.assign).not.toHaveBeenCalled()

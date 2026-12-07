@@ -29,7 +29,6 @@ import {
 } from './document-lifetime'
 import { clearHistoryCache } from './history-cache'
 import { InstallationTransport } from './installation-transport'
-import { forgetLegacyAccountDrafts } from './legacy-draft-location'
 import { observeTransport } from './transport-observation'
 import { forgetAccountDrafts, forgetUnauthenticatedWorkspaceDrafts, rotateDraftGeneration } from './workspace-drafts'
 
@@ -699,17 +698,15 @@ export function duration(start: number | null, end: number | null) {
 export function finishAccountSignOut(accountId = state.accountId) {
   rotateDraftGeneration(accountId, installationSubdomains ? beaconOrigin : undefined)
   forgetAccountDrafts(accountId)
-  forgetLegacyAccountDrafts(accountId)
   clearBeaconOAuthReturns()
   clearTabWorkingDrafts()
   state.authenticated = false
   state.csrf = ''
 }
 
-export function endUnauthenticatedBeaconSession({ preserveLegacyArrival = false } = {}) {
-  const generationChanges = forgetUnauthenticatedWorkspaceDrafts(state.accountId, installationSubdomains ? beaconOrigin : undefined)
-  forgetLegacyAccountDrafts(undefined, { preserveIncoming: preserveLegacyArrival, generationChanges })
-  if (preserveLegacyArrival)
+export function endUnauthenticatedBeaconSession({ preserveOAuthReturns = false } = {}) {
+  forgetUnauthenticatedWorkspaceDrafts(state.accountId, installationSubdomains ? beaconOrigin : undefined)
+  if (preserveOAuthReturns)
     pruneBeaconOAuthReturns()
   else
     clearBeaconOAuthReturns()

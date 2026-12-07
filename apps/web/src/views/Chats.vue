@@ -141,7 +141,6 @@ import {
   X,
 } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
-import { takeLegacyDraft } from '../legacy-draft-location'
 import { modelCatalogs } from '../models'
 import { useReadWhileOpen } from '../reads'
 import { useRetryState } from '../run-retry'
@@ -747,11 +746,10 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
     const conversationText = window.location.pathname === '/chats'
       ? takeTransferredConversationText(draftScope.accountId, draftScope.installationId)
       : undefined
-    const incomingText = takeLegacyDraft(window.location.pathname, state.installationId, state.installationSlug)
-    draft.value = conversationText ?? saved.text ?? incomingText ?? ''
+    draft.value = conversationText ?? saved.text ?? ''
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
-    if (conversationText !== undefined || (saved.text === null && incomingText))
+    if (conversationText !== undefined)
       persistDraft(draftKey, draft.value, String(planning.value))
   }
   finally {

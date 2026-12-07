@@ -11,7 +11,6 @@ import {
   logoutAccount,
   state,
 } from '../src/api'
-import { captureLegacyDraft, restoreLegacyDraft, takeLegacyDraft } from '../src/legacy-draft-location'
 import {
   activeAccountDraftReturnId,
   activeWorkingDraftId,
@@ -126,26 +125,20 @@ it('restores a quota-limited draft to the departing account and scrubs its sessi
   expect(readWorkspaceDraft(chat)).toEqual({ text: 'Member’s own draft', plan: 'false' })
 })
 
-it.each([false, true])('scrubs Account snapshots, working drafts and legacy handoffs when the session ends (logout request: %s)', async (requestLogout) => {
+it.each([false, true])('scrubs Account snapshots and working drafts when the session ends (logout request: %s)', async (requestLogout) => {
   vi.stubGlobal('sessionStorage', storage(true))
   saveWorkspaceDraft(chat, 'Working draft', 'false', { scope })
   const snapshot = stashAccountDrafts(scope.accountId, scope.installationId)
   expect(snapshot).toBeDefined()
   vi.stubGlobal('sessionStorage', storage())
 
-  const path = '/chats/chat-id'
   vi.stubGlobal('window', {
-    location: new URL(`https://cairn.test${path}?draft=Incoming`),
+    location: new URL('https://cairn.test/chats/chat-id'),
     history: { state: null, replaceState: vi.fn() },
     removeEventListener: vi.fn(),
   })
   vi.stubGlobal('document', { cookie: '', removeEventListener: vi.fn() })
-  captureLegacyDraft()
   sessionStorage.setItem(chat, 'Session draft')
-  sessionStorage.setItem('cairn-chat-draft:installation:chat-id', 'Legacy composer draft')
-  sessionStorage.setItem('cairn-legacy-draft-handoff', JSON.stringify({ accountId: scope.accountId }))
-  localStorage.setItem('cairn-legacy-draft-handoff:pending', JSON.stringify({ accountId: scope.accountId }))
-  localStorage.setItem('cairn-legacy-draft-handoff:other', JSON.stringify({ accountId: 'other' }))
   localStorage.setItem('cairn-draft-transfer:account:member:-:installation:pending', '{}')
   Object.assign(state, { accountId: scope.accountId, csrf: 'fixture', authenticated: true })
   const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
@@ -160,10 +153,8 @@ it.each([false, true])('scrubs Account snapshots, working drafts and legacy hand
     expect(state.authenticated).toBe(false)
     expect(state.csrf).toBe('')
     expect(sessionStorage.length).toBe(0)
-    expect(takeLegacyDraft(path)).toBeUndefined()
     expect(localStorage.getItem('cairn-draft-generation:member')).toMatch(/^\d+$/)
-    expect(localStorage.getItem('cairn-legacy-draft-handoff:other')).not.toBeNull()
-    expect(localStorage.length).toBe(2)
+    expect(localStorage.length).toBe(1)
     restoreAccountDrafts(snapshot, undefined, scope)
     expect(readWorkspaceDraft(workspaceDraftKey(scope, 'chat-id', '', '')).text).toBeNull()
   }
@@ -172,38 +163,26 @@ it.each([false, true])('scrubs Account snapshots, working drafts and legacy hand
   }
 })
 
-it('cleans up a revoked browser after reload and keeps its newly captured sign-in draft', () => {
-  const path = '/installations/installation/chats'
+it('cleans up a revoked browser after reload', () => {
   vi.stubGlobal('window', {
-    location: new URL(`https://cairn.test${path}?draft=Fresh`),
+    location: new URL('https://cairn.test/installations/installation/chats'),
     history: { state: null, replaceState: vi.fn() },
   })
   vi.stubGlobal('document', { cookie: '' })
-  captureLegacyDraft()
   rememberDraftAccount(scope.accountId)
   saveWorkspaceDraft(chat, 'Account session draft', 'true', { scope })
   const snapshot = stashAccountDrafts(scope.accountId, scope.installationId)!
-  sessionStorage.setItem('cairn-chat-draft:installation:other-chat', 'Pre-upgrade draft')
-  const oldSnapshot = `cairn-account-drafts:${crypto.randomUUID()}`
-  const oldMailbox = `cairn-draft-transfer:${crypto.randomUUID()}`
-  localStorage.setItem(oldSnapshot, JSON.stringify({ accountId: scope.accountId, entries: [] }))
-  localStorage.setItem(oldMailbox, JSON.stringify({ accountId: scope.accountId, drafts: {} }))
-  localStorage.setItem('cairn-legacy-draft-handoff:pending', JSON.stringify({ accountId: scope.accountId }))
+  const mailbox = `cairn-draft-transfer:account:member:-:installation:${crypto.randomUUID()}`
+  localStorage.setItem(mailbox, JSON.stringify({ accountId: scope.accountId, drafts: {} }))
 
   clearPendingWorkspaceDrafts()
   expect(state.accountId).toBe('')
-  endUnauthenticatedBeaconSession({ preserveLegacyArrival: true })
+  endUnauthenticatedBeaconSession({ preserveOAuthReturns: true })
 
-  expect(sessionStorage.length).toBe(1)
-  expect(sessionStorage.key(0)).toMatch(/^cairn-legacy-draft-handoff:/)
-  expect(localStorage.getItem(backupKey(snapshot))).toBeNull()
-  expect(localStorage.getItem(oldSnapshot)).toBeNull()
-  expect(localStorage.getItem(oldMailbox)).toBeNull()
-  expect(localStorage.getItem('cairn-legacy-draft-handoff:pending')).toBeNull()
-  expect(localStorage.getItem('cairn-draft-generation:member')).toMatch(/^\d+$/)
-  restoreLegacyDraft(scope.accountId)
-  expect(takeLegacyDraft(path)).toBe('Fresh')
   expect(sessionStorage.length).toBe(0)
+  expect(localStorage.getItem(backupKey(snapshot))).toBeNull()
+  expect(localStorage.getItem(mailbox)).toBeNull()
+  expect(localStorage.getItem('cairn-draft-generation:member')).toMatch(/^\d+$/)
   restoreAccountDrafts(snapshot, undefined, scope)
   expect(readWorkspaceDraft(workspaceDraftKey(scope, 'chat-id', '', '')).text).toBeNull()
 })
@@ -612,25 +591,8 @@ it('scrubs old-generation copies on a subdomain after sign-out on the Beacon ori
   expect(readWorkspaceDraft(ownerKey).text).toBeNull()
 })
 
-it('adopts merge-base text and Plan once and removes all legacy drafts on sign-out', () => {
-  const legacy = 'cairn-chat-draft:installation:chat-id'
-  const unrelated = 'cairn-chat-draft:other-installation:new:main:'
-  sessionStorage.setItem(legacy, 'Plan from the merge base')
-  sessionStorage.setItem(`${legacy}:plan`, 'true')
-  sessionStorage.setItem(`${unrelated}:plan`, 'true')
-
-  expect(readWorkspaceDraft(chat)).toEqual({ text: 'Plan from the merge base', plan: 'true' })
-  expect(sessionStorage.getItem(chat)).toBe('Plan from the merge base')
-  expect(sessionStorage.getItem(legacy)).toBeNull()
-  expect(sessionStorage.getItem(`${legacy}:plan`)).toBeNull()
-  forgetAccountDrafts(scope.accountId)
-  expect(sessionStorage.length).toBe(0)
-})
-
-it('purges path-based drafts with old or absent generations after a tab missed sign-out', () => {
+it('purges drafts with an old generation after a tab missed sign-out', () => {
   const awayTab = sessionStorage
-  const legacy = 'cairn-chat-draft:installation:chat-id'
-  awayTab.setItem(legacy, 'Unclaimed merge-base draft')
   saveWorkspaceDraft(chat, 'Draft before sign-out', 'true', { scope })
 
   vi.stubGlobal('sessionStorage', storage())
@@ -655,8 +617,6 @@ it('reconciles persisted permanent deletion after a tab was away, then expires t
   const now = Date.now()
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
   const awayTab = sessionStorage
-  const legacy = 'cairn-chat-draft:installation:chat-slug'
-  awayTab.setItem(legacy, 'Unclaimed slug draft')
   saveWorkspaceDraft(chat, 'UUID draft', 'true', { scope })
   saveWorkspaceDraft(slug, 'Slug draft', 'false', { scope })
   saveWorkspaceDraft(otherChat, 'Different chat', 'false', { scope })
@@ -665,7 +625,7 @@ it('reconciles persisted permanent deletion after a tab was away, then expires t
   forgetConversationDrafts(scope.installationId, 'chat-id', 'chat-slug')
   vi.stubGlobal('sessionStorage', awayTab)
   reconcileWorkspaceDrafts()
-  for (const key of [chat, slug, legacy]) {
+  for (const key of [chat, slug]) {
     expect(awayTab.getItem(key)).toBeNull()
     expect(awayTab.getItem(`${key}:plan`)).toBeNull()
   }
@@ -788,9 +748,6 @@ it('reconciles UUID and slug drafts against confirmed absence even when external
   const otherInstallation = workspaceDraftKey({ ...scope, installationId: 'elsewhere' }, 'chat-id', '', '')
   for (const key of [chat, slug, otherChat, trashed, provisional, otherInstallation])
     saveWorkspaceDraft(key, key, 'true', { scope: key === otherInstallation ? { ...scope, installationId: 'elsewhere' } : scope })
-  const legacy = 'cairn-chat-draft:installation:legacy-slug'
-  sessionStorage.setItem(legacy, 'legacy text')
-
   localStorage.setItem('external-data', 'untouched')
   vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
     throw new DOMException('Storage full', 'QuotaExceededError')
@@ -800,13 +757,12 @@ it('reconciles UUID and slug drafts against confirmed absence even when external
   forgetConversationDrafts(scope.installationId, 'chat-id', 'chat-slug')
   vi.stubGlobal('sessionStorage', awayTab)
   expect(localStorage.length).toBe(1)
-  const confirmed = vi.fn(async (id: string) => ['chat-id', 'chat-slug', 'legacy-slug'].includes(id))
+  const confirmed = vi.fn(async (id: string) => ['chat-id', 'chat-slug'].includes(id))
   await reconcileMissingConversationDrafts(scope, [{ id: 'chat-id-other' }], confirmed, new AbortController().signal)
 
-  expect(confirmed.mock.calls.flat().sort()).toEqual(['chat-id', 'chat-slug', 'legacy-slug', 'trashed-chat'])
+  expect(confirmed.mock.calls.flat().sort()).toEqual(['chat-id', 'chat-slug', 'trashed-chat'])
   for (const key of [chat, slug])
     expect(readWorkspaceDraft(key)).toEqual({ text: null, plan: null })
-  expect(sessionStorage.getItem(legacy)).toBeNull()
   for (const key of [otherChat, trashed, provisional, otherInstallation])
     expect(readWorkspaceDraft(key)).toEqual({ text: key, plan: 'true' })
 })
@@ -1012,7 +968,7 @@ it('never persists plugin OAuth callback secrets to localStorage and clears OAut
   const staleId = crypto.randomUUID()
   expect(saveBeaconOAuthReturn(activeId, '/installations/alpha/chats')).toBe(true)
   local.setItem(`cairn-installation-return:${staleId}`, JSON.stringify({ destination: '/claim', expiresAt: Date.now() - 1 }))
-  endUnauthenticatedBeaconSession({ preserveLegacyArrival: true })
+  endUnauthenticatedBeaconSession({ preserveOAuthReturns: true })
   expect(local.getItem(`cairn-installation-return:${staleId}`)).toBeNull()
   expect(local.getItem(`cairn-installation-return:${activeId}`)).not.toBeNull()
 

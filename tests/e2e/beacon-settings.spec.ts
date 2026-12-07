@@ -1,11 +1,10 @@
-import type { Page, Request } from '@playwright/test'
+import type { Page } from '@playwright/test'
 import type { Workspace } from './fixtures'
 import { Buffer } from 'node:buffer'
 import { renderedOutlineContrast, renderedPlaceholderContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import {
   expectClearedDraftStaysCleared,
   expectEditedAccountDraftSurvivesSend,
-  expectLegacyDraftSurvivesRedirect,
   expectNewerProvisionalDraftSurvives,
   expectProvisionalDraftSurvivesAccount,
   fillSessionStorage,
@@ -1448,29 +1447,6 @@ for (const planFirst of [false, true]) {
   })
 }
 
-isolatedWorkspaceTest('upgrading restores merge-base text and Plan and sign-out scrubs every legacy draft', async ({ page, workspace }) => {
-  await enableChatPlan(workspace.api)
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  const path = workspacePath(`/chats/${chat.id}`)
-  await page.goto(path)
-  await signIn(page)
-  await page.evaluate(({ installation, chat }) => {
-    const key = `cairn-chat-draft:${installation}:${chat}`
-    sessionStorage.setItem(key, 'Unsaved before the upgrade')
-    sessionStorage.setItem(`${key}:plan`, 'true')
-    sessionStorage.setItem('cairn-chat-draft:another-installation:new:main:', 'Legacy text outside this installation')
-  }, { installation: workspace.installationId, chat: chat.id })
-  await page.reload()
-  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('Unsaved before the upgrade')
-  await expect(page.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'true')
-  expect(await page.evaluate(key => sessionStorage.getItem(key), `cairn-chat-draft:${workspace.installationId}:${chat.id}`)).toBeNull()
-
-  await signOutFromMenu(page)
-  await page.waitForURL(new URL('/', workspace.url).href)
-  await expect(page.getByLabel('Email address', { exact: true })).toBeVisible()
-  expect(await page.evaluate(() => Object.keys(sessionStorage).filter(key => key.startsWith('cairn-chat-draft')))).toEqual([])
-})
-
 isolatedWorkspaceTest('path-based sign-out revokes drafts in tabs that were away from Cairn', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   const path = workspacePath(`/chats/${chat.id}`)
@@ -1501,13 +1477,6 @@ isolatedWorkspaceTest('path-based sign-out revokes drafts in tabs that were away
   finally {
     await tab.close()
   }
-})
-
-isolatedWorkspaceTest('a legacy draft survives the path-based UUID to slug redirect without leaking in HTTP', async ({ page, workspace }) => {
-  const destination = new URL(workspacePath('/chats'), workspace.url).href
-  await page.goto(destination)
-  await signIn(page)
-  await expectLegacyDraftSurvivesRedirect(page, `${workspace.url}/installations/${workspace.installationId}/chats`, destination)
 })
 
 async function newDraftTestSession(page: Page, workspace: Workspace) {
@@ -1583,22 +1552,18 @@ isolatedWorkspaceTest('remote device revocation scrubs session drafts and Accoun
   }
 })
 
-for (const [title, text, backFromProvider] of [
-  ['path-based OAuth returns a legacy draft through an opaque ID', 'sample'],
-  ['Browser Back from Google then reloading keeps the signed-out legacy draft', 'sample', true],
-  ['reloading after path-based OAuth cancellation keeps the legacy draft for retry', 'retry-sample'],
-  ['path-based OAuth returns a legacy draft when session storage is full', 'quota-oauth'],
+for (const [title, mode] of [
+  ['path-based OAuth returns to the requested page through an opaque ID', 'return'],
+  ['Browser Back from Google then reloading keeps the signed-out return', 'back'],
+  ['reloading after path-based OAuth cancellation keeps the return for retry', 'retry'],
+  ['path-based OAuth returns to the requested page when session storage is full', 'quota'],
 ] as const) {
   isolatedWorkspaceTest(title, async ({ page, workspace }) => {
     const destination = new URL(workspacePath('/chats'), workspace.url).href
-    const legacy = `${destination}?draft=${text}`
     const provider = new URL('/fixture-oauth?state=opaque-state', workspace.url)
     provider.hostname = '127.0.0.1'
     const callback = new URL('/fixture-oauth-callback?state=opaque-state', workspace.url)
     const cancelled = new URL('/?sign_in_error=oauth', workspace.url)
-    const requests: Request[] = []
-    page.on('request', request => requests.push(request))
-    await page.route(legacy, route => route.continue({ url: destination }), { times: 1 })
     await page.route('**/api/account/options', async (route) => {
       const response = await route.fetch()
       await route.fulfill({ response, json: { ...await response.json(), google: true } })
@@ -1627,13 +1592,13 @@ for (const [title, text, backFromProvider] of [
       })
     })
 
-    await page.goto(legacy)
+    await page.goto(destination)
     const google = page.getByRole('button', { name: 'Continue with Google', exact: true })
-    if (text === 'quota-oauth')
+    if (mode === 'quota')
       await fillSessionStorage(page)
 
     await google.click()
-    if (backFromProvider) {
+    if (mode === 'back') {
       await expect(page.getByRole('link', { name: 'Authorize fixture sign-in', exact: true })).toBeVisible()
       await page.goBack()
       await expect(page).toHaveURL(destination)
@@ -1642,7 +1607,7 @@ for (const [title, text, backFromProvider] of [
       await google.click()
     }
 
-    if (text === 'retry-sample') {
+    if (mode === 'retry') {
       await page.getByRole('link', { name: 'Cancel fixture sign-in', exact: true }).click()
       await expect(page.getByText('Sign-in was cancelled or could not be verified.', { exact: false })).toBeVisible()
       await expect(page).toHaveURL(destination)
@@ -1653,15 +1618,7 @@ for (const [title, text, backFromProvider] of [
 
     await page.getByRole('link', { name: 'Authorize fixture sign-in', exact: true }).click()
     await expect(page).toHaveURL(destination)
-    await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(text)
-    expect(requests.some(request => new URL(request.url()).searchParams.has('cairn_legacy_draft_handoff'))).toBe(true)
-    for (const request of requests) {
-      if (request.url() !== legacy)
-        expect(decodeURIComponent(request.url())).not.toContain(text)
-      expect(request.headers().referer ?? '').not.toContain(text)
-    }
-
-    expect(await page.evaluate(() => document.referrer)).not.toContain(text)
+    await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeEditable()
     expect(await page.evaluate(() => Object.keys(localStorage).filter(key => key.startsWith('cairn-installation-return:')))).toEqual([])
   })
 }
@@ -1730,31 +1687,6 @@ isolatedWorkspaceTest('signing out scrubs the recovered Owner draft before a Mem
   await page.goto(conversation)
   await expect(composer).toBeEditable()
   await expect(composer).toHaveValue('')
-})
-
-isolatedWorkspaceTest('a legacy path-based draft reaches the composer without appearing in Beacon request referrers', async ({ page, workspace }) => {
-  const path = workspacePath('/chats')
-  await page.goto(path)
-  await signIn(page)
-
-  const text = 'legacy-secret-draft'
-  const requests: Request[] = []
-  page.on('request', (request) => {
-    if (!request.isNavigationRequest() && new URL(request.url()).origin === workspace.url)
-      requests.push(request)
-  })
-
-  await page.evaluate(({ path, text }) => history.replaceState(history.state, '', `${path}?draft=${text}`), { path, text })
-  const sessionRequest = page.waitForResponse(response => new URL(response.url()).pathname === '/api/account/session')
-  await page.reload()
-  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(text)
-  await expect(page).toHaveURL(new URL(path, workspace.url).href)
-  const session = (await sessionRequest).request()
-  expect(await session.headerValue('referer')).toBe(`${workspace.url}/`)
-  for (const request of requests) {
-    expect(request.url()).not.toContain(text)
-    expect(request.headers().referer ?? '').not.toContain(text)
-  }
 })
 
 isolatedWorkspaceTest('reloading Settings keeps a quota-backed draft and Plan choice through Back to Cairn', async ({ page, workspace }) => {

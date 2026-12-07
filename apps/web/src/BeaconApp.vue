@@ -81,13 +81,6 @@ import {
   Settings,
 } from './icons'
 import { installationKey } from './installation-context'
-import {
-  clearLegacyDraft,
-  forwardLegacyDraft,
-  legacyDraftForNavigation,
-  legacyDraftSignInReturnPath,
-  restoreLegacyDraft,
-} from './legacy-draft-location'
 import { focusAfterAsyncAction } from './navigation-focus'
 import Authorize from './views/Authorize.vue'
 import {
@@ -212,15 +205,10 @@ watch(session, (value) => {
     resetFilView()
   }
 
-  if (previousAccount && state.accountId !== previousAccount)
-    clearLegacyDraft()
-
   if (!value?.authenticated) {
     if (installationHost && !state.signingOut && !state.redirecting) {
       const login = new URL('/', beaconOrigin)
-      const returnUrl = sanitizeWorkspaceReturnUrl(new URL(window.location.href))
-      forwardLegacyDraft(returnUrl)
-      login.searchParams.set('return_to', returnUrl.href)
+      login.searchParams.set('return_to', sanitizeWorkspaceReturnUrl(new URL(window.location.href)).href)
       redirect(login.href)
     }
 
@@ -229,9 +217,6 @@ watch(session, (value) => {
 
   if (state.accountId && state.accountId !== previousAccount)
     rememberDraftAccount(state.accountId)
-
-  if (installation.value)
-    restoreLegacyDraft(state.accountId, installation.value.id, installation.value.slug)
 
   if (installationHost && accountPage) {
     const keyboard = accountUrlParams.get(accountKeyboardFocusParam) === '1'
@@ -347,7 +332,7 @@ async function loadSession() {
     const request = accountRequest('session').then((account: AccountSession | null) => {
       const current = account === null ? signedOutSession : account
       if (current?.authenticated === false && current.account === null)
-        endUnauthenticatedBeaconSession({ preserveLegacyArrival: true })
+        endUnauthenticatedBeaconSession({ preserveOAuthReturns: true })
       return current
     })
     const [account, available] = await Promise.all([request, accountRequest('options')])
@@ -638,10 +623,7 @@ async function oauth(provider: 'google' | 'github') {
       // tab-scoped sessionStorage and never fall back to persistent localStorage.
       const destination = pluginCallbackPage
         ? pluginCallbackLocation
-        : legacyDraftSignInReturnPath(new URL(
-            claimPage ? '/claim' : `${window.location.pathname}${window.location.search}${window.location.hash}`,
-            window.location.origin,
-          ))
+        : claimPage ? '/claim' : `${window.location.pathname}${window.location.search}${window.location.hash}`
       if (!saveBeaconOAuthReturn(returnId, destination, { tabOnly: pluginCallbackPage })) {
         error.value = pluginCallbackPage
           ? 'Unable to preserve this sign-in return in browser session storage. Sign in with an email code or passkey on this page, or free session storage and try again.'
@@ -676,15 +658,10 @@ async function navigateInstallation(value: { id: string, slug?: string }, destin
     if (keyboardReturn)
       markWorkspaceKeyboardReturn(target)
 
-    if (target.origin === window.location.origin) {
-      forwardLegacyDraft(target, state.accountId)
-    }
-    else if (value.slug) {
-      const legacyDraft = legacyDraftForNavigation(target)
-      const transferId = await transferInstallationDrafts(value.id, value.slug, session.value?.account?.id || '', { legacyDraft })
+    if (target.origin !== window.location.origin && value.slug) {
+      const transferId = await transferInstallationDrafts(value.id, value.slug, session.value?.account?.id || '')
       if (transferId)
         target.searchParams.set(transferParameter, transferId)
-      clearLegacyDraft()
     }
 
     redirect(target.href)

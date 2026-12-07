@@ -204,8 +204,7 @@ async function loadShown() {
 }
 
 function select(rule: HookRuleSummary) {
-  const { mission: _legacy, ...query } = route.query
-  void router.replace({ query: { ...query, rule: rule.id } })
+  void router.replace({ query: { ...route.query, rule: rule.id } })
 }
 
 function closeSheet() {
