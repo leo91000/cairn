@@ -255,7 +255,7 @@ fn route(method: &str, path: &str) -> Result<()> {
             "start" | crate::background_jobs::protocol::NATIVE_RECOVERY_REFUSAL_PATH,
         ] => method == "GET" && uuid(id) && uuid(turn),
         ["runs", id, "projects", project] => method == "POST" && uuid(id) && uuid(project),
-        ["storage-policy"] | ["storage-policy", "probe"] => method == "POST",
+        ["storage-policy"] => method == "POST",
         ["disks", id, operation] => {
             method == "POST" && uuid(id) && ["delete", "storage-status"].contains(operation)
         }

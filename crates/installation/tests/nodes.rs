@@ -3447,10 +3447,6 @@ async fn saved_storage_policy_is_retried_after_the_controller_fails_to_confirm_i
             }),
         )
         .route(
-            "/storage-policy/probe",
-            axum::routing::post(|| async { StatusCode::OK }),
-        )
-        .route(
             "/storage-policy",
             axum::routing::post(move |Json(configuration): Json<Value>| {
                 let applied = configured.clone();

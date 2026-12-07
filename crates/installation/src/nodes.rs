@@ -591,31 +591,6 @@ pub(crate) async fn configure_storage_live(
     }
     let policy = request.storage;
     policy.validate().map_err(Error::bad)?;
-    let current = s.get_node(node).await?;
-    if current.revoked {
-        return Err(Error::conflict("Node revoked."));
-    }
-    if current.revision != request.revision {
-        return Err(Error::conflict(
-            "This node was changed elsewhere. Reload it before saving.",
-        ));
-    }
-    // Disks are local to their node: saving its limits needs no S3 bucket.
-    let secret = runner_secret(s).await?;
-    authorize.recheck().await?;
-    let response = s
-        .http
-        .post(format!("{}/storage-policy/probe", controller_url(s, node)))
-        .bearer_auth(secret)
-        .json(&policy)
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|_| Error::unavailable("Node storage probe unavailable."))?;
-    if !response.status().is_success() {
-        return Err(Error::conflict("Node did not pass its storage probe."));
-    }
-    authorize.recheck().await?;
     let node = node.to_owned();
     let (value, configuration) = s
         .store

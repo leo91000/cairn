@@ -133,12 +133,6 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             }
             json!({ "ready": true })
         }
-        ("POST", ["storage-policy", "probe"]) => {
-            let policy: crate::storage::policy::Policy =
-                serde_json::from_value(input(request, 16384).await?)?;
-            policy.validate().map_err(Error::bad)?;
-            json!({ "ready": true })
-        }
         ("POST", ["storage-policy"]) => {
             let configuration: crate::storage::policy::Configuration =
                 serde_json::from_value(input(request, 16384).await?)?;

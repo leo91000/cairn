@@ -76,7 +76,6 @@ pub(super) async fn handler(State(broker): State<Broker>, request: Request) -> R
         ["exclusive", "release"] => exclusive_release(&broker, request).await,
         ["node-budget"] => node_budget(&broker, request).await,
         ["storage-policy"] => storage_policy(&broker, request).await,
-        ["storage-policy", "probe"] => storage_policy_probe(request).await,
         ["disks", run, "storage-status"] => disk_storage(&broker, request, run).await,
         ["disks", run, action] => {
             let (run, action) = ((*run).to_owned(), (*action).to_owned());
@@ -156,14 +155,6 @@ async fn node_budget(broker: &Broker, request: Request) -> Result<Response> {
     let bytes = body(request, 16384, "Invalid node budget.").await?;
     let budget = decode(&bytes, "Invalid node budget.")?;
     broker.pool.configure(budget).await?;
-    json_response(json!({ "ready": true }))
-}
-
-async fn storage_policy_probe(request: Request) -> Result<Response> {
-    require_post(&request)?;
-    let bytes = body(request, 16384, "Invalid storage policy.").await?;
-    let policy: crate::storage::policy::Policy = serde_json::from_slice(&bytes)?;
-    policy.validate().map_err(Error::bad)?;
     json_response(json!({ "ready": true }))
 }
 
