@@ -621,7 +621,14 @@ fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Resu
         let patch = crate::runs::RunChanges {
             status: Some(RunStatus::Cancelled),
             finished_at: Some(Some(now())),
-            summary: Some(("Cancelled before execution.").to_owned()),
+            summary: Some(
+                if stop == Stop::Takeover {
+                    "Stopped to resume the scheduled wait."
+                } else {
+                    "Cancelled before execution."
+                }
+                .to_owned(),
+            ),
             retry: Some(None),
             ..Default::default()
         };

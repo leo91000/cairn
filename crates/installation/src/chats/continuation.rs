@@ -117,6 +117,24 @@ struct TurnActivity {
     patience: i64,
 }
 
+fn suspended_key(run_id: &str) -> String {
+    format!("wait-suspended:{run_id}")
+}
+
+/// The latest moment the tick saw the turn of this wakeup suspended by Cairn.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Suspension {
+    wakeup_id: String,
+    seen_at: i64,
+}
+
+/// Cairn itself holds the turn: an exclusive reservation paused it, or its node is being
+/// updated or awaited.
+fn suspended(run: &Value) -> bool {
+    !run["suspendedByExclusive"].is_null() || !run["nodeState"].is_null()
+}
+
 /// Tool items whose completion the turn still owes.
 const TOOL_ITEMS: &str =
     "('command_execution','mcp_tool_call','web_search','subagent','collab_tool_call')";
@@ -134,6 +152,12 @@ fn turn_activity(
         busy: false,
         patience: BLOCKED_AFTER_MS,
     };
+    // Time Cairn kept the turn suspended is not its silence.
+    if let Some(suspended) = db.kv_as::<Suspension>(&suspended_key(run_id))?
+        && suspended.wakeup_id == wakeup.id
+    {
+        activity.at = activity.at.max(suspended.seen_at);
+    }
 
     // An unreadable record is no evidence of progress either way.
     let progress: Option<String> =
@@ -203,25 +227,30 @@ fn turn_activity(
     // Items are identified within their parent, as the worker does.
     let covered = progress.as_ref().is_some_and(|progress| progress.complete);
     if !covered && time.saturating_sub(activity.at) >= activity.patience {
+        // One pass over the turn's items: an item is open when a tool started and nothing
+        // closed or replaced it since.
         activity.busy = db
             .0
             .prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 FROM events s WHERE s.run_id=?1 AND s.id>?2 \
-                 AND s.type='item.started' \
-                 AND json_extract(s.payload,'$.item.type') IN {TOOL_ITEMS} \
-                 AND coalesce(json_extract(s.payload,'$.item.status'),'in_progress') \
-                   NOT IN ('completed','failed','stopped','cancelled') \
-                 AND NOT EXISTS(SELECT 1 FROM events c WHERE c.run_id=s.run_id AND c.id>s.id \
-                   AND c.type IN ('item.started','item.updated','item.completed') \
-                   AND coalesce(json_extract(c.payload,'$.item.parent_id'),'') \
-                     =coalesce(json_extract(s.payload,'$.item.parent_id'),'') \
-                   AND (json_extract(c.payload,'$.item.replaces_id')=json_extract(s.payload,'$.item.id') \
-                   OR (c.type!='item.started' \
-                   AND json_extract(c.payload,'$.item.id')=json_extract(s.payload,'$.item.id') \
-                   AND CASE WHEN json_extract(s.payload,'$.item.type')='subagent' \
-                     THEN json_extract(c.payload,'$.item.status') IN ('completed','failed','stopped') \
-                     ELSE c.type='item.completed' OR json_extract(c.payload,'$.item.status') \
-                       IN ('completed','failed','stopped','cancelled') END))))"
+                "WITH items AS (SELECT type, \
+                   coalesce(json_extract(payload,'$.item.parent_id'),'') AS parent, \
+                   json_extract(payload,'$.item.id') AS item, \
+                   json_extract(payload,'$.item.type') AS kind, \
+                   json_extract(payload,'$.item.status') AS status, \
+                   json_extract(payload,'$.item.replaces_id') AS replaces \
+                   FROM events WHERE run_id=?1 AND id>?2 \
+                   AND type IN ('item.started','item.updated','item.completed')), \
+                 marks AS (SELECT parent, item, \
+                   type='item.started' AND kind IN {TOOL_ITEMS} \
+                     AND coalesce(status,'in_progress') \
+                       NOT IN ('completed','failed','stopped','cancelled') AS opened, \
+                   CASE WHEN kind='subagent' THEN coalesce(status IN ('completed','failed','stopped'),0) \
+                     ELSE type='item.completed' \
+                       OR coalesce(status IN ('completed','failed','stopped','cancelled'),0) END AS closed \
+                   FROM items \
+                   UNION ALL SELECT parent, replaces, 0, 1 FROM items WHERE replaces IS NOT NULL) \
+                 SELECT EXISTS(SELECT 1 FROM marks GROUP BY parent, item \
+                   HAVING max(opened)=1 AND max(closed)=0)"
             ))?
             .query_row(rusqlite::params![run_id, start], |row| row.get(0))?;
     }
@@ -261,8 +290,7 @@ pub(crate) fn resume_state(
         || run["status"] != RunStatus::Running
         || !run["cancelRequestedAt"].is_null()
         || run["recoveryPending"] == true
-        || !run["suspendedByExclusive"].is_null()
-        || !run["nodeState"].is_null()
+        || suspended(run)
     {
         return Ok(None);
     }
@@ -433,6 +461,8 @@ const RECHECK_MS: i64 = 30_000;
 pub(crate) struct WaitCheck {
     wakeup_id: String,
     last_event: i64,
+    /// A suspension starts or ends without an event.
+    suspended: bool,
     recheck_at: i64,
 }
 
@@ -497,7 +527,8 @@ fn announce_blocked(db: &Db<'_>, chat_id: &str, time: i64) -> Result<()> {
 }
 
 impl Service {
-    /// Announces a ready wait that the still running turn which scheduled it blocks.
+    /// Announces a ready wait that the still running turn which scheduled it blocks, and
+    /// remembers when Cairn itself suspended that turn.
     pub(crate) async fn chat_announce_blocked_wait(
         &self,
         chat: &Conversation,
@@ -507,51 +538,79 @@ impl Service {
             return Ok(());
         };
         let (chat, run, checks) = (chat.clone(), run.clone(), self.wait_checks.clone());
+        let run_id = crate::validation::text(&run, "id").to_owned();
+        let held = suspended(&run);
         let time = crate::config::now();
-        let blocked = self
+        let evaluation = self
             .store
             .read({
-                let chat = chat.clone();
+                let (chat, run, run_id, wakeup_id) =
+                    (chat.clone(), run.clone(), run_id.clone(), wakeup_id.clone());
                 move |db| {
-                    let last = last_event(db, crate::validation::text(&run, "id"))?;
+                    let last = last_event(db, &run_id)?;
                     // Nothing happened in the run since an evaluation that is still current.
                     let current = checks.lock().unwrap().get(&chat.id).is_some_and(|check| {
                         check.wakeup_id == wakeup_id
                             && check.last_event == last
+                            && check.suspended == held
                             && time < check.recheck_at
                     });
                     if current {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     let state = resume_state(db, &chat, Some(&run), time)?
                         .filter(|state| state.state == ChatWaitResumeState::Blocked);
-                    checks.lock().unwrap().insert(
-                        chat.id.clone(),
-                        WaitCheck {
-                            wakeup_id,
-                            last_event: last,
-                            recheck_at: if state.is_some() {
-                                i64::MAX
-                            } else {
-                                time.saturating_add(RECHECK_MS)
-                            },
-                        },
-                    );
-                    let previous = announced(db, &chat.id)?;
-                    Ok(state.is_some_and(|state| {
-                        previous.is_none_or(|previous| {
-                            previous.wakeup_id != state.wakeup_id
-                                || previous.idle_since != state.idle_since
-                        })
-                    }))
+                    let unannounced = state.as_ref().is_some_and(|state| {
+                        announced(db, &chat.id)
+                            .ok()
+                            .flatten()
+                            .is_none_or(|previous| {
+                                previous.wakeup_id != state.wakeup_id
+                                    || previous.idle_since != state.idle_since
+                            })
+                    });
+                    Ok(Some((last, state.is_some(), unannounced)))
                 }
             })
             .await?;
-        if blocked {
+        let Some((last, blocked, unannounced)) = evaluation else {
+            return Ok(());
+        };
+        if held {
+            let (key, wakeup) = (suspended_key(&run_id), wakeup_id.clone());
             self.store
-                .transaction(move |db| announce_blocked(db, &chat.id, time))
+                .transaction(move |db| {
+                    db.set_as(
+                        &key,
+                        &Suspension {
+                            wakeup_id: wakeup,
+                            seen_at: time,
+                        },
+                        Some(time.saturating_add(TAKEOVER_RETENTION_MS)),
+                    )
+                })
                 .await?;
         }
+        if unannounced {
+            let chat_id = chat.id.clone();
+            self.store
+                .transaction(move |db| announce_blocked(db, &chat_id, time))
+                .await?;
+        }
+        // An announced silence waits for an event; anything else is looked at again soon.
+        self.wait_checks.lock().unwrap().insert(
+            chat.id.clone(),
+            WaitCheck {
+                wakeup_id,
+                last_event: last,
+                suspended: held,
+                recheck_at: if blocked {
+                    i64::MAX
+                } else {
+                    time.saturating_add(RECHECK_MS)
+                },
+            },
+        );
         Ok(())
     }
 

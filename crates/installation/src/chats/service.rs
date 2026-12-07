@@ -167,7 +167,10 @@ impl Service {
                 // Messages sent while compacting wait for the next turn instead of steering.
                 // A queued run has no process to read steering yet: it is claimed once one
                 // runs, so a turn that never ran gives it back with its message.
-                if !is_compaction(run) && run["status"] != RunStatus::Queued {
+                // A turn being stopped without a pause (to resume its wait) takes no steering:
+                // the message starts the next turn instead of reaching the dying one.
+                let stopping_unpaused = !run["cancelRequestedAt"].is_null() && !chat.paused;
+                if !is_compaction(run) && run["status"] != RunStatus::Queued && !stopping_unpaused {
                     self.publish_steering(&chat, run, side_open.contains(&chat.id))
                         .await?;
                 }

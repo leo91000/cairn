@@ -808,5 +808,60 @@ async fn a_turn_cairn_suspended_never_blocks_its_wait() {
     assert!(f.tick().await["waitResume"].is_null());
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::CONFLICT);
     suspend("placement_node_state", None).await;
-    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+    // The suspension was not the turn's silence: its delay starts again from there.
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+}
+
+#[tokio::test]
+async fn a_message_sent_while_the_turn_stops_starts_the_next_turn_without_replay() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    f.s.worker
+        .active
+        .lock()
+        .await
+        .insert(f.run.clone(), tokio_util::sync::CancellationToken::new());
+    let executing = HashSet::from([f.run.clone()]);
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    // A person writes while the worker still stops the turn: the message replaces the wait,
+    // and the dying turn never receives it.
+    let message = id();
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": message, "text": "Here is the receipt", "mode": "steer" }),
+    )
+    .await
+    .unwrap();
+    f.s.chat_tick(&executing).await.unwrap();
+    let held = f.s.chat_detail(&f.chat).await.unwrap();
+    let sent = held["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == message)
+        .unwrap()
+        .clone();
+    assert_eq!(sent["status"], "queued", "{held}");
+    assert!(held["wakeup"].is_null());
+
+    f.s.worker.active.lock().await.remove(&f.run);
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Cancelled),
+                finished_at: Some(Some(now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.tick().await;
+    let next = f.tick().await;
+    assert_eq!(next["paused"], false, "{next}");
+    assert_eq!(next["run"]["status"], "queued");
+    assert_eq!(next["run"]["chatExecution"]["messageId"], message);
+    assert_eq!(next["run"]["chatExecution"]["recovery"], false);
 }
