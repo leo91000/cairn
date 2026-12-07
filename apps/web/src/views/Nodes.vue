@@ -749,10 +749,9 @@ function revoke() {
       @close="cleaning = null"
     >
       <div class="node-form">
-        <p>These disks belong to conversations that now run on another machine, or are older copies set aside when a recovery point replaced a disk.</p>
-        <p>After a failover, an old disk can hold changes newer than the recovery point the conversation resumed from. Deleting it is permanent.</p>
+        <p>These disks belong to conversations that were deleted or now run on another machine. Deleting them is permanent.</p>
         <p class="text-sm text-muted">
-          The machine must be online. Disks of conversations that are running or moving are kept.
+          The machine must be online. Disks of running conversations are kept.
         </p>
         <UiAlert v-if="error">
           {{ error }}

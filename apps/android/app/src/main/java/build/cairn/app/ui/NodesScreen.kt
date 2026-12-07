@@ -604,7 +604,7 @@ fun NodesScreen(
     cleaning?.let { node ->
         Confirm(
             "Libérer les anciens disques de ${node.name} ?",
-            "Ces disques appartiennent à des conversations qui tournent maintenant sur une autre machine, ou sont d’anciennes copies mises de côté lors d’une reprise. Après une bascule, un ancien disque peut contenir des changements plus récents que le point de reprise utilisé. La suppression est définitive. La machine doit être en ligne ; les disques des conversations en cours ou en déplacement sont conservés.",
+            "Ces disques appartiennent à des conversations supprimées ou qui tournent maintenant sur une autre machine. La suppression est définitive. La machine doit être en ligne ; les disques des conversations en cours sont conservés.",
             state.busy,
             state.error,
             { cleaning = null },

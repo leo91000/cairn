@@ -1358,6 +1358,15 @@ backup view. Android
 uses native French labels; web uses its execution panel and node capacity details.
 Both apps describe the native filesystem prerequisite. Public MCP and `cairn_installation` expose the same node capability payload.
 
+Node storage settings hold only the free disk reserve in both apps, public MCP and
+`cairn_installation`; the shared memory cache field is gone from editors and
+summaries. The execution node panel names only the states nodes report: waiting
+for a compatible node, updating the node, a full disk and a paused storage check
+(`storage-observation`). Old disk cleanup describes disks of deleted
+conversations or of conversations now running on another machine. Android
+localizes only the node alert kind the manager raises (`waiting`); web shows the
+manager's text.
+
 ## Expiring conversation links
 
 Owners can create, inspect, replace and revoke an unlisted live conversation link from
