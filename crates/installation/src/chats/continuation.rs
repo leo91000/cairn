@@ -372,7 +372,8 @@ pub(super) fn message(
     let observation = super::wait_for::observation(db, &chat.id, run.unwrap(), time)?;
     let wakeup = chat.wakeup.as_ref().unwrap();
     let mut text = resume_prompt(&wakeup.reason, observation.as_ref());
-    if taken_over(db, chat, run.unwrap())? {
+    // A turn that still ended by itself was not stopped.
+    if run.unwrap()["status"] != RunStatus::Succeeded && taken_over(db, chat, run.unwrap())? {
         text.push_str(TAKEOVER_NOTICE);
     }
     Ok(Some(json!({

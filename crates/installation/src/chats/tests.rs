@@ -2084,3 +2084,51 @@ async fn a_speed_is_refused_for_turns_another_coding_agent_runs() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_turn_stopped_to_resume_its_wait_holds_nothing_to_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run",
+                "taskId": "chat",
+                "createdAt": 0,
+                "startedAt": 1,
+                "status": "cancelled",
+                "cancelRequestedAt": 500,
+                "finishedAt": 900,
+                "chatExecution": { "messageId": "turn", "text": "Turn", "attachments": [], "recovery": false },
+                "snapshot": { "agent": { "provider": "claude" } },
+            }))?;
+            db.save_checkpoint_boundary("run", &json!({ "launched": true, "launchedTurn": "turn" }))?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat",
+                "runId": "run",
+                "agentId": "agent",
+                "wakeup": {
+                    "id": "wake", "messageId": "turn", "reason": "Job", "seconds": 60,
+                    "createdAt": 100, "wakeAt": 200,
+                },
+            }))?;
+            // A follow-up queued before the turn stopped.
+            db.put_message(&json!({
+                "id": "follow-up",
+                "chatId": "chat",
+                "text": "follow-up",
+                "status": "queued",
+                "createdAt": 300,
+            }))?;
+            assert!(turn_held(db, "chat", &run)?);
+            let chat = conversation(db, "chat")?;
+            continuation::request_takeover(db, &chat, &run, crate::config::now())?;
+            // Neither an unpause nor a plugin's message replays the stopped turn: the
+            // wait continues with its result, and the follow-up waits behind it.
+            assert!(!turn_held(db, "chat", &run)?);
+            assert!(skips_replay(db, "chat", &run)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

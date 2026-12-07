@@ -252,6 +252,12 @@ pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bo
 /// held for a person. Resuming replays the turn first, as a recovery that tells the agent to
 /// check what it did, and held messages follow it.
 pub(crate) fn turn_held(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool> {
+    // A turn stopped to resume its wait holds nothing to replay: the wait continues.
+    if let Some(chat) = db.conversation(chat_id)?
+        && continuation::takeover_pending(db, &chat, run)?
+    {
+        return Ok(false);
+    }
     let turn = run["chatExecution"]["messageId"].as_str();
     let ended_at = turn_end(db, run)?;
     Ok(db.conversation_messages(chat_id)?.iter().any(|message| {
