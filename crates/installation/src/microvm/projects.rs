@@ -68,11 +68,6 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
         }
         Err(error) => return Err(error.into()),
     };
-    if restricted && record.source.is_none() {
-        return Err(Error::conflict(
-            "Restricted project needs a private source.",
-        ));
-    }
     record.read_only = restricted;
     save(&record).await?;
     apply(&record).await?;
@@ -165,6 +160,13 @@ async fn apply(record: &Record) -> Result<()> {
         {
             return Err(Error::bad("Could not publish guest project."));
         }
+    } else if restricted {
+        // A project first published writable lives at its public path. A bind
+        // onto itself lets the same data become read-only when access narrows.
+        if !mounted(target).await? {
+            bind(target, target).await?;
+        }
+        policy(target, true).await?;
     } else if mounted(target).await? {
         policy(target, false).await?;
     }

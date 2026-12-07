@@ -148,16 +148,17 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
         "authorized"
     );
     unmount(&target).await;
-    // Legacy disks store data directly at the public path and have no source map.
-    let legacy_source = private.join("legacy");
-    std::fs::create_dir(&legacy_source).unwrap();
-    let legacy = path.join("legacy");
-    projects::publish(&legacy_source, &legacy, false)
+    // A project published writable keeps its data at the public path; later
+    // turns can narrow it to read-only and widen it again.
+    let writable_source = private.join("writable");
+    std::fs::create_dir(&writable_source).unwrap();
+    let writable = path.join("writable");
+    projects::publish(&writable_source, &writable, false)
         .await
         .unwrap();
-    assert!(projects::reopen(&legacy, true).await.unwrap());
-    assert_read_only(&legacy);
-    assert!(projects::reopen(&legacy, false).await.unwrap());
-    std::fs::write(legacy.join("changed"), "authorized").unwrap();
-    unmount(&legacy).await;
+    assert!(projects::reopen(&writable, true).await.unwrap());
+    assert_read_only(&writable);
+    assert!(projects::reopen(&writable, false).await.unwrap());
+    std::fs::write(writable.join("changed"), "authorized").unwrap();
+    unmount(&writable).await;
 }
