@@ -11,7 +11,6 @@ pub struct RunChanges {
     pub task_id: Option<String>,
     pub project_id: Option<Option<String>>,
     pub status: Option<RunStatus>,
-    pub trigger: Option<String>,
     pub created_at: Option<i64>,
     pub started_at: Option<Option<i64>>,
     pub finished_at: Option<Option<i64>>,
@@ -48,9 +47,6 @@ impl RunChanges {
         }
         if let Some(value) = self.status {
             state.status = value;
-        }
-        if let Some(value) = self.trigger {
-            state.trigger = value;
         }
         if let Some(value) = self.created_at {
             state.created_at = value;

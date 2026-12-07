@@ -17,7 +17,6 @@ pub const RUN_FIELDS: &[&str] = &[
     "taskId",
     "projectId",
     "status",
-    "trigger",
     "createdAt",
     "startedAt",
     "finishedAt",
@@ -60,7 +59,6 @@ macro_rules! wire_fields {
   '$.taskId',task_id,
   '$.projectId',project_id,
   '$.status',status,
-  '$.trigger',trigger,
   '$.createdAt',created_at,
   '$.startedAt',started_at,
   '$.finishedAt',finished_at,
@@ -112,7 +110,6 @@ pub(crate) const SCHEMA: &str = concat!(
   task_id TEXT NOT NULL CHECK(length(task_id)>0),
   project_id TEXT,
   status TEXT NOT NULL CHECK(status IN ('queued','running','waiting','succeeded','failed','cancelled','interrupted')),
-  trigger TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),
   started_at INTEGER CHECK(started_at BETWEEN 0 AND 9007199254740991),
   finished_at INTEGER CHECK(finished_at BETWEEN 0 AND 9007199254740991),
@@ -145,7 +142,7 @@ pub(crate) const SCHEMA: &str = concat!(
   snapshot TEXT CHECK(snapshot IS NULL OR json_valid(snapshot)),
   boundary TEXT NOT NULL CHECK(json_valid(boundary) AND json_type(boundary)='object' AND json_type(boundary,'$.snapshot') IS NULL),
   placement_node_id TEXT,
-  placement_node_state TEXT CHECK(placement_node_state IN ('pausing','saving','restoring','resuming','updating','waiting-for-node')),
+  placement_node_state TEXT CHECK(placement_node_state IN ('updating','waiting-for-node')),
   placement_pinned_node_id TEXT,
   placement_preferred_node_id TEXT,
   placement_target_node_id TEXT,
@@ -155,7 +152,6 @@ pub(crate) const SCHEMA: &str = concat!(
   placement_native_mode_interruption TEXT,
   placement_execution_backend TEXT CHECK(placement_execution_backend IN ('native','firecracker')),
   placement_suspended_by_exclusive TEXT CHECK(placement_suspended_by_exclusive IS NULL OR json_valid(placement_suspended_by_exclusive)),
-  dedupe TEXT UNIQUE,
   CHECK((retry_attempt IS NULL AND retry_limit IS NULL AND retry_cause IS NULL AND retry_next_at IS NULL AND retry_started_at IS NULL AND retry_deadline_at IS NULL) OR (retry_attempt IS NOT NULL AND retry_limit IS NOT NULL AND retry_cause IS NOT NULL)),
   CHECK(retry_deadline_at IS NULL OR retry_started_at IS NULL OR retry_deadline_at>=retry_started_at)
 );
@@ -169,7 +165,7 @@ CREATE UNIQUE INDEX runs_active_task ON runs(task_id) WHERE status IN ('queued',
     projection_schema!()
 );
 
-const STATE_COLUMNS: &str = "id,task_id,project_id,status,trigger,created_at,started_at,finished_at,summary,error,session_id,workspace,workspace_cleaned_at,recovery_pending,resume_available,resume_count,cancel_requested_at,account_id,account_name,account_wait_reason,account_required,capacity_wait_until,retry_attempt,retry_limit,retry_next_at,retry_started_at,retry_deadline_at,retry_cause,requested_by";
+const STATE_COLUMNS: &str = "id,task_id,project_id,status,created_at,started_at,finished_at,summary,error,session_id,workspace,workspace_cleaned_at,recovery_pending,resume_available,resume_count,cancel_requested_at,account_id,account_name,account_wait_reason,account_required,capacity_wait_until,retry_attempt,retry_limit,retry_next_at,retry_started_at,retry_deadline_at,retry_cause,requested_by";
 
 pub(crate) struct RunRecord {
     pub state: RunState,
@@ -210,56 +206,55 @@ fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunState> {
         project_id: row.get(2)?,
         status: RunStatus::parse(&row.get::<_, String>(3)?)
             .ok_or_else(|| rusqlite::Error::InvalidQuery)?,
-        trigger: row.get(4)?,
-        created_at: row.get(5)?,
-        started_at: row.get(6)?,
-        finished_at: row.get(7)?,
-        summary: row.get(8)?,
-        error: row.get(9)?,
-        session_id: row.get(10)?,
-        workspace: row.get(11)?,
-        workspace_cleaned_at: row.get(12)?,
-        recovery_pending: row.get(13)?,
-        resume_available: row.get(14)?,
-        resume_count: row.get(15)?,
-        cancel_requested_at: row.get(16)?,
-        account_id: row.get(17)?,
-        account_name: row.get(18)?,
-        account_wait_reason: row.get(19)?,
+        created_at: row.get(4)?,
+        started_at: row.get(5)?,
+        finished_at: row.get(6)?,
+        summary: row.get(7)?,
+        error: row.get(8)?,
+        session_id: row.get(9)?,
+        workspace: row.get(10)?,
+        workspace_cleaned_at: row.get(11)?,
+        recovery_pending: row.get(12)?,
+        resume_available: row.get(13)?,
+        resume_count: row.get(14)?,
+        cancel_requested_at: row.get(15)?,
+        account_id: row.get(16)?,
+        account_name: row.get(17)?,
+        account_wait_reason: row.get(18)?,
         account_required: row
-            .get::<_, Option<String>>(20)?
+            .get::<_, Option<String>>(19)?
             .map(|s| serde_json::from_value(Value::String(s)))
             .transpose()
             .map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
-                    20,
+                    19,
                     rusqlite::types::Type::Text,
                     Box::new(e),
                 )
             })?,
-        capacity_wait_until: row.get(21)?,
+        capacity_wait_until: row.get(20)?,
         requested_by: row
-            .get::<_, Option<String>>(28)?
+            .get::<_, Option<String>>(27)?
             .map(|s| serde_json::from_str(&s))
             .transpose()
             .map_err(|e| {
                 rusqlite::Error::FromSqlConversionFailure(
-                    28,
+                    27,
                     rusqlite::types::Type::Text,
                     Box::new(e),
                 )
             })?,
-        retry: match row.get::<_, Option<u32>>(22)? {
+        retry: match row.get::<_, Option<u32>>(21)? {
             None => None,
             Some(attempt) => Some(Retry {
                 attempt: u64::from(attempt),
-                limit: u64::from(row.get::<_, u32>(23)?),
-                next_attempt_at: row.get(24)?,
-                started_at: row.get(25)?,
-                deadline_at: row.get(26)?,
-                cause: serde_json::from_str(&row.get::<_, String>(27)?).map_err(|e| {
+                limit: u64::from(row.get::<_, u32>(22)?),
+                next_attempt_at: row.get(23)?,
+                started_at: row.get(24)?,
+                deadline_at: row.get(25)?,
+                cause: serde_json::from_str(&row.get::<_, String>(26)?).map_err(|e| {
                     rusqlite::Error::FromSqlConversionFailure(
-                        27,
+                        26,
                         rusqlite::types::Type::Text,
                         Box::new(e),
                     )
@@ -270,16 +265,16 @@ fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunState> {
 }
 
 fn record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
-    let boundary: String = row.get(30)?;
+    let boundary: String = row.get(29)?;
     Ok(RunRecord {
         wakeup: None,
         native_cleanup_pending: false,
         state: state_row(row)?,
-        placement: Box::new(crate::nodes::run_placement::row(row, 31)?),
-        snapshot: row.get(29)?,
+        placement: Box::new(crate::nodes::run_placement::row(row, 30)?),
+        snapshot: row.get(28)?,
         boundary: serde_json::from_str(&boundary).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
-                30,
+                29,
                 rusqlite::types::Type::Text,
                 Box::new(error),
             )
@@ -377,7 +372,6 @@ impl Db<'_> {
                 'outcome',json(boundary -> '$.outcome'),
                 'environmentExpirationCause',json(boundary -> '$.environmentExpirationCause'),
                 'suspendedByExclusive',json(placement_suspended_by_exclusive),
-                'restoredAt',json(boundary -> '$.restoredAt'),
                 'cancelRequestedAt',cancel_requested_at,
                 'sideQuestions',json(boundary -> '$.sideQuestions'),
                 'sideQuestionsCompacting',json(boundary -> '$.sideQuestionsCompacting'),
@@ -456,7 +450,6 @@ impl Db<'_> {
         state: &RunState,
         snapshot: Option<&cairn_contracts::RunSnapshot>,
         boundary: &Value,
-        dedupe: Option<&str>,
     ) -> Result<Value> {
         if boundary
             .as_object()
@@ -473,12 +466,11 @@ impl Db<'_> {
         }
         let placement: crate::nodes::run_placement::RunPlacement =
             serde_json::from_value(Value::Object(placement))?;
-        self.0.prepare_cached("INSERT INTO runs(id,task_id,project_id,status,trigger,created_at,started_at,finished_at,summary,error,session_id,workspace,workspace_cleaned_at,recovery_pending,resume_available,resume_count,cancel_requested_at,account_id,account_name,account_wait_reason,account_required,capacity_wait_until,retry_attempt,retry_limit,retry_next_at,retry_started_at,retry_deadline_at,retry_cause,requested_by,snapshot,boundary,dedupe) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![
+        self.0.prepare_cached("INSERT INTO runs(id,task_id,project_id,status,created_at,started_at,finished_at,summary,error,session_id,workspace,workspace_cleaned_at,recovery_pending,resume_available,resume_count,cancel_requested_at,account_id,account_name,account_wait_reason,account_required,capacity_wait_until,retry_attempt,retry_limit,retry_next_at,retry_started_at,retry_deadline_at,retry_cause,requested_by,snapshot,boundary) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![
             state.id,
             state.task_id,
             state.project_id,
             state.status.as_str(),
-            state.trigger,
             state.created_at,
             state.started_at,
             state.finished_at,
@@ -504,8 +496,7 @@ impl Db<'_> {
             state.retry.as_ref().map(|r| serde_json::to_string(&r.cause)).transpose()?,
             state.requested_by.as_ref().map(serde_json::to_string).transpose()?,
             snapshot.map(serde_json::to_string).transpose()?,
-            serde_json::to_string(&boundary)?,
-            dedupe
+            serde_json::to_string(&boundary)?
         ])?;
         if placement != crate::nodes::run_placement::RunPlacement::default() {
             self.save_run_placement(&state.id, &placement)?;
@@ -571,11 +562,10 @@ impl Db<'_> {
     }
 
     fn write_run_state(&self, state: &RunState) -> Result<()> {
-        self.0.prepare_cached("UPDATE runs SET task_id=?,project_id=?,status=?,trigger=?,created_at=?,started_at=?,finished_at=?,summary=?,error=?,session_id=?,workspace=?,workspace_cleaned_at=?,recovery_pending=?,resume_available=?,resume_count=?,cancel_requested_at=?,account_id=?,account_name=?,account_wait_reason=?,account_required=?,capacity_wait_until=?,retry_attempt=?,retry_limit=?,retry_next_at=?,retry_started_at=?,retry_deadline_at=?,retry_cause=?,requested_by=? WHERE id=?")?.execute(params![
+        self.0.prepare_cached("UPDATE runs SET task_id=?,project_id=?,status=?,created_at=?,started_at=?,finished_at=?,summary=?,error=?,session_id=?,workspace=?,workspace_cleaned_at=?,recovery_pending=?,resume_available=?,resume_count=?,cancel_requested_at=?,account_id=?,account_name=?,account_wait_reason=?,account_required=?,capacity_wait_until=?,retry_attempt=?,retry_limit=?,retry_next_at=?,retry_started_at=?,retry_deadline_at=?,retry_cause=?,requested_by=? WHERE id=?")?.execute(params![
             state.task_id,
             state.project_id,
             state.status.as_str(),
-            state.trigger,
             state.created_at,
             state.started_at,
             state.finished_at,
@@ -686,7 +676,7 @@ pub(crate) use capability::{RUN_OPERATIONS, RunOperation, run_operation};
 
 /// Prepared payloads still cross the unconverted chat/node boundary as JSON.
 /// Decode that boundary before the typed writer; it is not a persistent reader.
-pub(crate) fn admit_prepared(db: &Db<'_>, document: &Value, dedupe: Option<&str>) -> Result<Value> {
+pub(crate) fn admit_prepared(db: &Db<'_>, document: &Value) -> Result<Value> {
     let state: RunState = serde_json::from_value(document.clone())?;
     let snapshot: cairn_contracts::RunSnapshot =
         serde_json::from_value(document["snapshot"].clone())?;
@@ -694,5 +684,5 @@ pub(crate) fn admit_prepared(db: &Db<'_>, document: &Value, dedupe: Option<&str>
     for field in RUN_FIELDS {
         payload.as_object_mut().unwrap().remove(*field);
     }
-    db.admit_run(&state, Some(&snapshot), &payload, dedupe)
+    db.admit_run(&state, Some(&snapshot), &payload)
 }

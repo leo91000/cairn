@@ -23,10 +23,6 @@
     "prompt": {
       "default": "",
       "type": "string"
-    },
-    "worktree": {
-      "default": true,
-      "type": "boolean"
     }
   },
   "required": [
@@ -34,8 +30,7 @@
     "name",
     "prompt",
     "agentId",
-    "projectId",
-    "worktree"
+    "projectId"
   ],
   "title": "RunTaskSnapshot",
   "type": "object"

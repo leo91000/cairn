@@ -90,7 +90,6 @@ class MemberConversationTest {
                                     """{"agentIds":${usable.get()}}"""
                                 path.endsWith("/api/projects") -> """{"projects":[]}"""
                                 path.endsWith("/api/agents") -> """{"agents":[]}"""
-                                path.endsWith("/api/tasks") -> """{"tasks":[]}"""
                                 path.endsWith("/overview") -> "{}"
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 else -> "[]"

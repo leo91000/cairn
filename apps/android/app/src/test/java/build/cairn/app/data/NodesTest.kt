@@ -25,6 +25,8 @@ class NodesTest {
                     os = "linux",
                     arch = "x86_64",
                     kvm = true,
+                    backend = "firecracker",
+                    diskTotalMiB = 65536,
                 ),
             agents =
                 listOf(
@@ -197,14 +199,7 @@ class NodesTest {
             "Dernier contact il y a 2 h",
             nodeHealth(ready.copy(status = "offline", lastSeen = 0), 7_200_000, null, stale).detail,
         )
-        val native =
-            ready.copy(
-                capabilities =
-                    ready.capabilities.copy(
-                        backend = NATIVE_BACKEND,
-                        nativeModeProtocol = 1,
-                    )
-            )
+        val native = ready.copy(capabilities = ready.capabilities.copy(backend = NATIVE_BACKEND))
         assertEquals(NodeHealthState.SETUP, nodeHealth(native).state)
         val enabled = native.copy(nativeEnabled = true, nativeAccounts = listOf("person"))
 
@@ -293,11 +288,7 @@ class NodesTest {
         // Time changing privileges does not count either.
         val changing =
             waiting.copy(
-                capabilities =
-                    waiting.capabilities.copy(
-                        backend = NATIVE_BACKEND,
-                        nativeModeProtocol = 1,
-                    ),
+                capabilities = waiting.capabilities.copy(backend = NATIVE_BACKEND),
                 nativeEnabled = true,
                 nativeAccounts = listOf("person"),
                 nativeModeStatus = "pending",

@@ -55,14 +55,10 @@ or `cairn-native-node` when idle to load a refreshed supervisor.
 
 Native nodes receive the coding engines as two verified bundles. The first,
 `/opt/cairn-native-tools.zip`, holds Codex, Claude Code, OpenCode, Node and GitHub
-CLI. It stays within the 1 GiB extraction limit of supervisors that are already
-installed. The second, `/opt/cairn-native-extra-tools.zip`, holds only Antigravity
-(`agy`), with its own manifest and limits: 512 MiB extracted, 256 MiB downloaded.
-Only a refreshed native supervisor fetches the second bundle. It installs `agy`
-in the same tool directory as the other engines. A native node whose supervisor
-predates it keeps working without Antigravity. Rerun the native installer command
-and restart `cairn-native-node` when idle to add Antigravity. The node downloads
-the current release again, with both bundles.
+CLI. It stays within a 1 GiB extraction limit. The second,
+`/opt/cairn-native-extra-tools.zip`, holds only Antigravity (`agy`), with its own
+manifest and limits: 512 MiB extracted, 256 MiB downloaded. The native supervisor
+installs `agy` in the same tool directory as the other engines.
 
 ```sh
 sudo systemctl status cairn-node-gateway

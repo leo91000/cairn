@@ -59,7 +59,7 @@ impl Preparation {
         let state = self.state();
         let policy =
             match std::fs::read(state.unwrap_or(&self.directory).join("storage-policy.json")) {
-                Ok(bytes) => serde_json::from_slice::<super::policy::Policy>(&bytes)?,
+                Ok(bytes) => crate::storage::policy::saved(&bytes)?,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     super::policy::for_node(&self.context["policy"])?
                 }
@@ -545,7 +545,7 @@ pub(crate) async fn capacity_blocked(state: &Path) -> Result<bool> {
     let observing = state.to_owned();
     let worker = tokio::task::spawn_blocking(move || -> Result<bool> {
         let policy = match std::fs::read(observing.join("storage-policy.json")) {
-            Ok(bytes) => serde_json::from_slice::<super::policy::Policy>(&bytes)?,
+            Ok(bytes) => crate::storage::policy::saved(&bytes)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 super::policy::Policy::default()
             }

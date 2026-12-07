@@ -17,7 +17,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
-COPY crates/block-storage/Cargo.toml ./crates/block-storage/Cargo.toml
 COPY crates/code-mode/Cargo.toml ./crates/code-mode/Cargo.toml
 COPY crates/contracts/Cargo.toml ./crates/contracts/Cargo.toml
 COPY vendor ./vendor
@@ -34,8 +33,7 @@ COPY crates/rules-eval/Cargo.toml ./crates/rules-eval/Cargo.toml
 # Cargo's package lock lives outside this mount. Serialize registry writers
 # across build stages, including the independently pinned Firecracker toolchain.
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p crates/block-storage/src crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/rules-eval/src \
-    && printf '' > crates/block-storage/src/lib.rs \
+    mkdir -p crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/rules-eval/src \
     && printf '' > crates/code-mode/src/lib.rs \
     && printf '' > crates/contracts/src/lib.rs \
     && printf '' > crates/node-gateway/src/lib.rs \
@@ -50,7 +48,6 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharin
     && printf 'fn main() {}\n' > crates/beacon/src/main.rs \
     && printf '' > crates/protocol/src/lib.rs \
     && printf '' > crates/beacon/src/lib.rs && cargo build --locked --release --bin cairn
-COPY crates/block-storage ./crates/block-storage
 COPY crates/code-mode ./crates/code-mode
 COPY crates/contracts ./crates/contracts
 COPY crates/plugin-api ./crates/plugin-api
@@ -62,7 +59,7 @@ COPY crates/installation ./crates/installation
 COPY crates/protocol ./crates/protocol
 COPY deploy/nodes ./deploy/nodes
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    touch crates/block-storage/src/lib.rs crates/code-mode/src/lib.rs crates/contracts/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/protocol/src/lib.rs \
+    touch crates/code-mode/src/lib.rs crates/contracts/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/protocol/src/lib.rs \
     crates/plugin-api/src/lib.rs crates/plugin-host/src/lib.rs crates/plugin-runtime/src/lib.rs crates/rules-eval/src/lib.rs && \
     cargo build --locked --release --bin cairn && cp target/release/cairn /usr/local/bin/cairn
 
@@ -78,7 +75,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
     && rustup target add x86_64-unknown-linux-musl
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
-COPY crates/block-storage/Cargo.toml ./crates/block-storage/Cargo.toml
 COPY crates/code-mode/Cargo.toml ./crates/code-mode/Cargo.toml
 COPY crates/contracts/Cargo.toml ./crates/contracts/Cargo.toml
 COPY vendor ./vendor
@@ -91,8 +87,7 @@ COPY crates/plugin-runtime/Cargo.toml ./crates/plugin-runtime/Cargo.toml
 COPY crates/node-gateway/Cargo.toml ./crates/node-gateway/Cargo.toml
 COPY crates/rules-eval/Cargo.toml ./crates/rules-eval/Cargo.toml
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
-    mkdir -p crates/block-storage/src crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/rules-eval/src \
-    && printf '' > crates/block-storage/src/lib.rs \
+    mkdir -p crates/code-mode/src crates/contracts/src crates/installation/src crates/installation/examples crates/beacon/src crates/protocol/src crates/plugin-api/src crates/plugin-host/src crates/plugin-runtime/src crates/node-gateway/src crates/rules-eval/src \
     && printf '' > crates/code-mode/src/lib.rs \
     && printf '' > crates/contracts/src/lib.rs \
     && printf '' > crates/node-gateway/src/lib.rs \

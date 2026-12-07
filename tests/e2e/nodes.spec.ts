@@ -67,7 +67,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     imageDigest: null,
     updateError: null,
     retainedRuns: null,
-    diskGrowthProtocol: null,
     diskCapacity: null,
     occupiedSlots: 0,
     availableSlots: 4,
@@ -75,7 +74,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     staleDisks: { count: 2, diskMiB: 3072 },
     diskAccounting: null,
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -90,7 +88,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     capabilities: {
       backend: 'firecracker',
 
-      nativeModeProtocol: 0,
       diskTotalMiB: 0,
       cpu: 8,
       memoryMiB: 16384,
@@ -164,7 +161,7 @@ test('shows disk accounting and keeps the storage draft revision through invento
   await page.screenshot({ path: 'test-results/nodes-disk-accounting-phone.png', fullPage: true })
   await panel.getByRole('button', { name: 'Edit storage settings', exact: true }).click()
   const editor = page.getByRole('dialog', { name: 'Storage · Disk capacity fixture' })
-  await editor.getByLabel('Shared memory cache (MiB)', { exact: true }).fill('1024')
+  await editor.getByLabel('Minimum free disk (MiB)', { exact: true }).fill('4096')
   const requests: { revision: string, storage: ExecutionNode['storage'] }[] = []
   await page.route(`**/api/nodes/${node.id}/storage`, async (route) => {
     const input = route.request().postDataJSON()
@@ -192,13 +189,13 @@ test('shows disk accounting and keeps the storage draft revision through invento
   await editor.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await panel.getByRole('button', { name: 'Edit storage settings', exact: true }).click()
   await expect(editor.getByLabel('Minimum free disk (%)', { exact: true })).toHaveValue('10')
-  await editor.getByLabel('Shared memory cache (MiB)', { exact: true }).fill('1024')
+  await editor.getByLabel('Minimum free disk (MiB)', { exact: true }).fill('2048')
   await editor.getByRole('button', { name: 'Save storage settings', exact: true }).click()
   await expect(editor).toHaveCount(0)
   expect(requests[1]?.revision).toBe('remote-change')
   expect(node.storage.reservePercent).toBe(10)
-  expect(node.storage.memoryCacheMiB).toBe(1024)
-  expect(Object.keys(requests[1]!.storage).sort()).toEqual(['memoryCacheMiB', 'reserveMiB', 'reservePercent'])
+  expect(node.storage.reserveMiB).toBe(2048)
+  expect(Object.keys(requests[1]!.storage).sort()).toEqual(['reserveMiB', 'reservePercent'])
 })
 
 test('registers, configures and revokes a node through the owner interface', async ({ page, workspace }) => {
@@ -225,6 +222,7 @@ test('registers, configures and revokes a node through the owner interface', asy
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
@@ -297,7 +295,7 @@ test('registers, configures and revokes a node through the owner interface', asy
   await node.getByRole('button', { name: 'Edit storage settings', exact: true }).click()
   const storage = page.getByRole('dialog', { name: 'Storage · Browser Linux' })
   await expect(storage.getByLabel('Clean disk cache budget (MiB)')).toHaveCount(0)
-  await expect(storage.getByLabel('Shared memory cache (MiB)')).toHaveValue('256')
+  await expect(storage.getByLabel('Minimum free disk (MiB)')).toHaveValue('10240')
   await page.screenshot({ path: 'test-results/storage-phone.png' })
   await page.keyboard.press('Escape')
   await expect(storage).toHaveCount(0)
@@ -372,10 +370,12 @@ test('conversation placement distinguishes a preference from a strict pin and sh
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
       },
     },
   })
@@ -401,10 +401,12 @@ test('conversation placement distinguishes a preference from a strict pin and sh
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
       },
     },
   })
@@ -614,12 +616,12 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await page.mouse.click(5, 5)
   await expect(panel).toHaveCount(0)
   await expect(header).toBeFocused()
-  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', waitingFor: 'integrity' } } as any)
+  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', waitingFor: 'storage-observation' } } as any)
   await heartbeat()
-  await expect(header).toContainText('Disk needs attention', { timeout: 15000 })
+  await expect(header).toContainText('Checking storage', { timeout: 15000 })
   await page.emulateMedia({ colorScheme: 'dark' })
   await header.click()
-  await expect(panel).toContainText('Paused: disk integrity needs attention')
+  await expect(panel).toContainText('Paused until storage can be checked; resumes automatically')
   await page.screenshot({ path: 'test-results/execution-phone-error-dark.png' })
   await page.keyboard.press('Escape')
   await connection.getByRole('button', { name: 'Close dialog', exact: true }).click()
@@ -702,10 +704,12 @@ test('finishing the first step keeps an agent allowed while it was open', async 
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
       },
     },
   })
@@ -749,6 +753,7 @@ test('native enrollment requires explicit people and native agent grants', async
     cpu: 8,
     memoryMiB: 16384,
     diskMiB: 65536,
+    diskTotalMiB: 65536,
     kvm: false,
   }
   // A native agent already runs on another native machine.
@@ -880,9 +885,11 @@ test('switching a machine to native enrolls it again and retires the previous no
   const machine = {
     os: 'linux',
     arch: 'x86_64',
+    backend: 'firecracker',
     cpu: 8,
     memoryMiB: 16384,
     diskMiB: 65536,
+    diskTotalMiB: 65536,
   }
   const vm = await enroll((await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Workstation' })).code, { ...machine, kvm: true })
   const main = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === MAIN_AGENT_ID)
@@ -1043,11 +1050,11 @@ test('previews node administrator powers and keeps failed transitions visibly bl
       os: 'linux',
       arch: 'x86_64',
       backend: 'native',
-      nativeModeProtocol: 1,
       kvm: false,
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     limits: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 },
     nativeModeObserved: { mode: 'protected', generation: null, status: 'applied' },
@@ -1142,7 +1149,6 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
     exclusiveAgents: [],
     staleDisks: { count: 0, diskMiB: 0 },
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -1157,11 +1163,11 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
       os: 'linux',
       arch: 'x86_64',
       backend: 'native',
-      nativeModeProtocol: 1,
       kvm: false,
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     nativeModeObserved: { mode: 'protected', generation: null, status: 'applied' },
     nativeModeProposal: { previewId: 'proposal', mode: 'administrator', status: 'pending' },
@@ -1175,6 +1181,7 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     staleDisks: { count: 1, diskMiB: 1024 },
   })
@@ -1231,7 +1238,6 @@ test('a silent built-in runner needs attention, and rows open and return focus f
     exclusiveAgents: [],
     staleDisks: { count: 0, diskMiB: 0 },
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -1244,6 +1250,7 @@ test('a silent built-in runner needs attention, and rows open and return focus f
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
   }
   // Server time comes from the online machine: the device clock does not matter.
@@ -1307,7 +1314,6 @@ test('slow listings still show the machines, and an older answer never replaces 
     exclusiveAgents: [],
     staleDisks: { count: 0, diskMiB: 0 },
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -1320,6 +1326,7 @@ test('slow listings still show the machines, and an older answer never replaces 
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     lastSeen: Date.now(),
   }
@@ -1364,7 +1371,6 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
     exclusiveAgents: [],
     staleDisks: { count: 1, diskMiB: 2048 },
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -1377,6 +1383,7 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
       cpu: 4,
       memoryMiB: 8192,
       diskMiB: 65536,
+      diskTotalMiB: 65536,
     },
     lastSeen: Date.now(),
   }

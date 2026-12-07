@@ -505,7 +505,6 @@ pub(crate) fn pressure_victim(
     if run.status.is_resumable()
         && run.workspace_cleaned_at.is_none()
         && !chat.cancelled_by_deletion
-        && !chat.session_restart_requested
         && let Some(current) = db.run(run_id)?
         && crate::worker::control::has_saved_work_resume(db, &current, &run)?
     {
@@ -649,104 +648,6 @@ impl Service {
     }
 }
 
-/// A restoration keeps the historical offer lifetime: any later failed or
-/// interrupted turn can offer a fresh session, even after an intervening success.
-/// Both clients consume this availability rather than duplicating the rule.
-pub(crate) fn can_request_new_session(
-    chat: &crate::chats::Conversation,
-    run: Option<&Value>,
-) -> bool {
-    chat.lifecycle == Lifecycle::Active
-        && !chat.session_restart_requested
-        && run.is_some_and(|run| {
-            !run["restoredAt"].is_null()
-                && matches!(
-                    RunStatus::of(run),
-                    Some(RunStatus::Failed | RunStatus::Interrupted)
-                )
-        })
-}
-
-pub(crate) fn request_new_session(db: &Db<'_>, id: &str) -> Result<Value> {
-    let mut chat = required(db.conversation(id)?, "Chat not found")?;
-    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
-        return Err(Error::conflict("This conversation has been deleted."));
-    }
-    let run = required(
-        db.run(chat.run_id.as_deref().unwrap_or(""))?,
-        "Run not found",
-    )?;
-    // A confirmation retried after a lost response keeps the already recorded intention.
-    if chat.session_restart_requested {
-        return Ok(serde_json::to_value(chat)?);
-    }
-
-    if !can_request_new_session(&chat, Some(&run)) {
-        return Err(Error::conflict(
-            "A fresh session is available after a restored session fails.",
-        ));
-    }
-    db.change_run(
-        text(&run, "id"),
-        crate::runs::RunChanges {
-            session_id: Some(None),
-            resume_available: Some(false),
-            ..Default::default()
-        },
-    )?;
-    chat.session_restart_requested = true;
-    chat.wakeup = None;
-    chat.paused = true;
-    let saved = serde_json::to_value(db.save_conversation(&chat)?)?;
-    // A person asked for a new session: rules wait until they resume it.
-    Ok(saved)
-}
-
-impl Service {
-    pub async fn chat_new_session(&self, id: &str, confirmed: bool) -> Result<Value> {
-        self.chat_new_session_authorized(id, confirmed, |_| Ok(()))
-            .await
-    }
-
-    pub(crate) async fn chat_new_session_authorized<F>(
-        &self,
-        id: &str,
-        confirmed: bool,
-        authorize: F,
-    ) -> Result<Value>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
-        self.chat_new_session_live(
-            id,
-            confirmed,
-            crate::authorization::Authorization::once(authorize),
-        )
-        .await
-    }
-
-    pub(crate) async fn chat_new_session_live(
-        &self,
-        id: &str,
-        confirmed: bool,
-        authorize: crate::authorization::Authorization,
-    ) -> Result<Value> {
-        authorize.recheck().await?;
-        if !confirmed {
-            return Err(Error::conflict(
-                "Confirm starting a fresh agent session using the preserved history and files.",
-            ));
-        }
-        let id = id.to_owned();
-        self.store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                request_new_session(db, &id)
-            })
-            .await
-    }
-}
-
 #[cfg(test)]
 use crate::run_fixture::DbRunFixture;
 
@@ -774,7 +675,6 @@ mod tests {
             let chat = crate::config::id();
             db.add_run_fixture(
                 &json!({"id": run, "taskId": chat, "createdAt": 0, "status": "succeeded"}),
-                None,
             )?;
             db.save_conversation_boundary(&json!({
                 "id": chat, "runId": run, "lifecycle": "trash", "purgeAt": now() - 1,
@@ -819,67 +719,6 @@ mod tests {
         service.shutdown.cancel();
     }
 
-    #[tokio::test]
-    async fn fresh_session_intent_survives_a_live_checkpoint_persist() {
-        use crate::{
-            store::Store,
-            worker::checkpoint::{Checkpoint, RunCheckpoint},
-        };
-
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run",
-                        "taskId": "chat",
-                        "createdAt": 0,
-                        "status": "failed",
-                        "sessionId": "old-native",
-                        "restoredAt": 10,
-                    }),
-                    None,
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let state = RunCheckpoint::from_value(json!({
-            "launched": true,
-            "completed": true,
-            "controllerRecoveries": 2,
-            "prepared": { "workspace": "preserved" },
-        }))
-        .unwrap();
-        let checkpoint = Checkpoint::new(store.clone(), "run".into(), state);
-        checkpoint.persist().await.unwrap();
-        let before = store.checkpoint_boundary("run").await.unwrap();
-        store
-            .transaction(|db| {
-                db.save_conversation_boundary(&json!({
-                    "id": "chat",
-                    "runId": "run",
-                    "wakeup": crate::run_fixture::complete_wakeup_fixture(&json!({ "wakeAt": 100 })),
-                }))?;
-                request_new_session(db, "chat")
-            })
-            .await
-            .unwrap();
-        assert_eq!(store.checkpoint_boundary("run").await.unwrap(), before);
-
-        // Force the old worker's late write with the real checkpoint owner.
-        // This is an isolated non-VM interleaving, not production frequency evidence.
-        checkpoint.persist().await.unwrap();
-        let chat = store.conversation_boundary("chat").await.unwrap().unwrap();
-        assert_eq!(chat["sessionRestartRequested"], true);
-        assert_eq!(chat["paused"], true);
-        assert!(chat["wakeup"].is_null());
-        let run = store.run("run").await.unwrap();
-        assert!(run["sessionId"].is_null());
-        assert_eq!(run["resumeAvailable"], false);
-    }
-
     #[test]
     fn inactivity_boundary_is_inclusive_and_missing_timestamps_are_preserved() {
         let chat = json!({ "lastActivityAt": 100, "updatedAt": 1 });
@@ -905,14 +744,11 @@ mod tests {
                 let chat = crate::config::id();
                 let sampled = now();
                 let activity = sampled - DAY;
-                db.add_run_fixture(
-                    &json!({
-                        "id": run, "taskId": chat, "trigger": "chat", "status": "failed",
-                        "resumeAvailable": true, "sessionId": "saved-session",
-                        "createdAt": activity, "finishedAt": activity,
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": run, "taskId": chat, "status": "failed",
+                    "resumeAvailable": true, "sessionId": "saved-session",
+                    "createdAt": activity, "finishedAt": activity,
+                }))?;
                 db.update_run_placement(
                     &run,
                     crate::nodes::run_placement::PlacementChanges {

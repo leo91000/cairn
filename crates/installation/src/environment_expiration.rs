@@ -705,8 +705,6 @@ struct Retirement {
     /// Older turns may have released capacity before their manager plan was erased.
     #[serde(default)]
     manager_plans: Vec<String>,
-    #[serde(default)]
-    disk_attempts: Vec<RetiredAttempt>,
     process: Option<ProcessIdentity>,
     isolated: bool,
     account_id: Option<String>,
@@ -724,24 +722,6 @@ struct Retirement {
 }
 
 impl Retirement {
-    fn attempts_on_node(&self, node: &str) -> Vec<String> {
-        let mut ids = self
-            .disk_attempts
-            .iter()
-            .chain(&self.attempts)
-            .filter(|attempt| attempt.node_id == node)
-            .map(|attempt| attempt.id.clone())
-            .collect::<Vec<_>>();
-        if self.attempt_node.as_deref() == Some(node)
-            && let Some(attempt) = &self.attempt
-        {
-            ids.push(attempt.clone());
-        }
-        ids.sort();
-        ids.dedup();
-        ids
-    }
-
     fn plan_ids(&self) -> Vec<String> {
         let mut ids = self
             .attempt
@@ -756,44 +736,14 @@ impl Retirement {
     }
 }
 
-/// The old manager could persist a partial batch as the baseline for the next
-/// request, or stop between batches with no fence at all. Repair those states
-/// before the worker or incoming heartbeats can use them for admission.
+/// A restart ends the requests of the previous process. Their capacity fences
+/// remain until a node acknowledges the unlink or the request is retried.
 pub(crate) fn restore_interrupted_deletion_fences(db: &Db<'_>) -> Result<()> {
-    // Requests belonged to the previous manager, but their capacity fences
-    // still protect against granting space from an unacknowledged unlink.
     db.0.prepare_cached(
         "UPDATE records SET data=json_remove(data,'$.inFlight')
          WHERE kind=?1 AND json_extract(data,'$.inFlight')=1",
     )?
     .execute([DISK_DELETIONS])?;
-    for data in db.json_rows(
-        "SELECT data FROM records WHERE kind=?1
-         AND json_extract(data, '$.local')=1 AND json_extract(data, '$.fenced')=1",
-        [RETIREMENTS],
-    )? {
-        let retirement: Retirement = serde_json::from_value(data)?;
-        if retirement.background {
-            // Background requests always publish their fence before dispatch.
-            continue;
-        }
-        for node in &retirement.nodes {
-            if retirement.attempts_on_node(node).len() <= crate::storage::retirement::MAX_ATTEMPTS
-                || !tracks_native_disk_deletion(db, node)?
-            {
-                continue;
-            }
-            let key = disk_deletion_key(&retirement.run_id, node, Some(&retirement.id));
-            if db
-                .get(DISK_DELETIONS, &key)?
-                .is_some_and(|existing| existing["wholeRetirement"] == true)
-            {
-                continue;
-            }
-            crate::nodes::disk_capacity::invalidate_retirement_baseline(db, node)?;
-            save_disk_deletion(db, &key, node, None, retirement.background)?;
-        }
-    }
     Ok(())
 }
 
@@ -827,7 +777,7 @@ pub(crate) fn runs_on_node(db: &Db<'_>, node: &str) -> Result<Vec<String>> {
              WHERE (json_type(runs.boundary,'$.environmentState') IS NOT 'text'
                  AND (runs.placement_node_id=?1 OR json_extract(run_checkpoints.state,'$.nodeId')=?1))
                 OR EXISTS(SELECT 1 FROM placements p JOIN attempts a ON a.id=p.id
-                    WHERE p.run_id=runs.id AND p.node_id=?1 AND p.role='execution' AND a.released=0
+                    WHERE p.run_id=runs.id AND p.node_id=?1 AND a.released=0
                       AND (json_type(runs.boundary,'$.environmentState') IS NOT 'text'
                         OR runs.placement_target_node_id IS NULL OR runs.placement_target_node_id=p.node_id)
                       AND NOT EXISTS(SELECT 1 FROM records retired
@@ -1105,32 +1055,14 @@ fn detach_environment_in(
         }
     }
     let recorded = db.attempts()?;
-    let disk_attempts = recorded
-        .iter()
-        .filter(|attempt| {
-            attempt.run_id == run_id
-                && attempt.role == crate::nodes::placement::AttemptRole::Execution
-        })
-        .map(|attempt| RetiredAttempt {
-            id: attempt.id.clone(),
-            node_id: attempt.node_id.clone(),
-        })
-        .collect();
     let manager_plans = recorded
         .iter()
-        .filter(|attempt| {
-            attempt.run_id == run_id
-                && attempt.role == crate::nodes::placement::AttemptRole::Execution
-        })
+        .filter(|attempt| attempt.run_id == run_id)
         .map(|attempt| attempt.id.clone())
         .collect();
     let attempts = recorded
         .into_iter()
-        .filter(|attempt| {
-            attempt.run_id == run_id
-                && !attempt.released
-                && attempt.role == crate::nodes::placement::AttemptRole::Execution
-        })
+        .filter(|attempt| attempt.run_id == run_id && !attempt.released)
         .map(|attempt| RetiredAttempt {
             id: attempt.id,
             node_id: attempt.node_id,
@@ -1165,7 +1097,6 @@ fn detach_environment_in(
         attempt_node,
         attempts,
         manager_plans,
-        disk_attempts,
         process: checkpoint.process().cloned(),
         isolated,
         account_id: run["accountId"].as_str().map(str::to_owned),
@@ -1230,7 +1161,6 @@ fn detach_environment_in(
         "requiredRuntime": null,
         "runtimeId": null,
         "workspaces": [],
-        "restoredAt": null,
         "contextUsage": null,
     });
     let mut changes = crate::runs::RunChanges {
@@ -1362,7 +1292,6 @@ fn detach_environment_in(
         chat.environment_retry_after = None;
         if resume {
             chat.cancelled_by_deletion = false;
-            chat.session_restart_requested = false;
         }
         db.save_conversation(&chat)?;
     }
@@ -1440,10 +1369,7 @@ impl Service {
                     || checkpoint.node_id.as_ref().and_then(|node| node.as_deref())
                         == Some(node.as_str())
                     || db.attempts()?.iter().any(|attempt| {
-                        attempt.run_id == run
-                            && attempt.node_id == node
-                            && !attempt.released
-                            && attempt.role == crate::nodes::placement::AttemptRole::Execution
+                        attempt.run_id == run && attempt.node_id == node && !attempt.released
                     });
                 if occupied {
                     return Err(Error::conflict(
@@ -1616,17 +1542,6 @@ impl Service {
             *retirement = self
                 .store
                 .transaction(move |db| {
-                    // Match the per-run backup index's partial predicate.
-                    db.0.execute(
-                        "DELETE FROM records WHERE kind='node-backups'
-                         AND json_extract(data,'$.runId')=?",
-                        [&run],
-                    )?;
-                    db.0.execute(
-                        "DELETE FROM records WHERE kind='node-disk-grants'
-                         AND json_extract(data,'$.runId')=?",
-                        [&run],
-                    )?;
                     db.remove_account_lease(&run)?;
                     db.update_run_boundary(&run, &json!({ "storage":null }))?;
                     detached.local = true;
@@ -1651,7 +1566,6 @@ impl Service {
                 &node,
                 retirement.isolated,
                 &retirement.id,
-                &retirement.attempts_on_node(&node),
             )
             .await
             {
@@ -1826,7 +1740,7 @@ mod tests {
                     .unwrap()
                 };
                 let mut record = json!({
-                    "id": node, "capabilities": {"backend": "native"}, "diskGrowthProtocol": 1,
+                    "id": node, "capabilities": {"backend": "native"},
                 });
                 let observation = json!({
                     "protocol": 1, "capturedAt": at, "usedBytes": 10, "freeBytes": 20,
@@ -2032,11 +1946,11 @@ mod tests {
                 ] {
                     let (run, chat, turn) = (id(), id(), id());
                     db.add_run_fixture(&json!({
-                    "id": run, "taskId": chat, "trigger": "chat", "status": "running",
-                    "executionBackend": backend,
-                    "sessionId": "saved-session", "startedAt": 1,
-                    "chatExecution": { "messageId": turn, "text": "Wake", "attachments": [] },
-                }), None)?;
+                        "id": run, "taskId": chat, "status": "running",
+                        "executionBackend": backend,
+                        "sessionId": "saved-session", "startedAt": 1,
+                        "chatExecution": { "messageId": turn, "text": "Wake", "attachments": [] },
+                    }))?;
                     db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;
                     db.save_checkpoint_boundary(
                         &run,
@@ -2078,14 +1992,11 @@ mod tests {
                 for completed in [false, true] {
                     let run_status = if completed { "succeeded" } else { "failed" };
                     let (run, chat, turn, fresh, pending_rule) = (id(), id(), id(), id(), id());
-                    db.add_run_fixture(
-                    &json!({
-                        "id": run, "taskId": chat, "trigger": "chat", "status": run_status,
+                    db.add_run_fixture(&json!({
+                        "id": run, "taskId": chat, "status": run_status,
                         "sessionId": "saved-session", "startedAt": 1, "finishedAt": 900,
                         "chatExecution": { "messageId": turn, "text": "Wake", "attachments": [] },
-                    }),
-                    None,
-                )?;
+                    }))?;
                     db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;
                     db.save_checkpoint_boundary(
                         &run,
@@ -2176,12 +2087,11 @@ mod tests {
             store.transaction(move |db| {
                 let (run, attempt) = (id(), id());
                 db.add_run_fixture(&json!({
-                    "id": run, "taskId": run, "trigger": "chat",
-                    "status": if published { RunStatus::Failed } else { RunStatus::Succeeded },
+                    "id": run, "taskId": run,                     "status": if published { RunStatus::Failed } else { RunStatus::Succeeded },
                     "summary": "Provider result", "finishedAt": 42, "isolated": true,
                     "recoveryPending": !published, "cancelRequestedAt": explicit_stop.then_some(43),
                     "error": published.then_some("Native cleanup is still pending"),
-                }), None)?;
+                }))?;
                 let mut checkpoint = json!({
                     "runnerId": attempt,
                     "prepared": { "backend": "native", "isolated": true },
@@ -2233,7 +2143,7 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(|db| {
             let (run,chat,newest) = (id(),id(),id());
-            db.add_run_fixture(&json!({ "id":run, "taskId":chat, "status":"succeeded", "createdAt":0, "environmentState":"expired", "environmentRetirementId":newest }),None)?;
+            db.add_run_fixture(&json!({ "id":run, "taskId":chat, "status":"succeeded", "createdAt":0, "environmentState":"expired", "environmentRetirementId":newest }))?;
             db.save_conversation_boundary(&json!({ "id":chat,"runId":run,"environmentState":"expired","environmentExpiredAt":42,"environmentError":"new cleanup failure" }))?;
             let old = Retirement { id:id(),run_id:run.clone(),expired_at:42,..Retirement::default() };
             save_progress(db,old.clone(),Some("old cleanup failure".into()),false)?;
@@ -2268,7 +2178,7 @@ mod tests {
         let (initial_lease, initial_checkpoint) = (lease.clone(), saved.clone());
         store.transaction(move |db| {
             let run = &initial_lease.run_id;
-            db.add_run_fixture(&json!({ "id": run, "taskId": "chat", "trigger": "chat", "status": "running", "sessionId": "saved-session" }), None)?;
+            db.add_run_fixture(&json!({ "id": run, "taskId": "chat", "status": "running", "sessionId": "saved-session" }))?;
             db.save_conversation_boundary(&json!({ "id": "chat", "runId": run }))?;
             db.save_coding_account(&account)?;
             db.reserve_account_lease(&initial_lease)?;
@@ -2350,7 +2260,7 @@ mod tests {
         };
         let (owner, checkpoint) = (run.clone(), saved.clone());
         store.transaction(move |db| {
-            db.add_run_fixture(&json!({ "id": owner, "taskId": "chat", "trigger": "chat", "status": "running", "createdAt": 0, "sessionId": "old-session" }), None)?;
+            db.add_run_fixture(&json!({ "id": owner, "taskId": "chat", "status": "running", "createdAt": 0, "sessionId": "old-session" }))?;
             db.save_conversation_boundary(&json!({ "id": "chat", "runId": owner }))?;
             checkpoint.store_in(db, &owner)?;
             request_in(db, &owner, &Expiration::new(Cause::NodeChange), true)
@@ -2411,36 +2321,31 @@ async fn a_failed_background_fence_update_keeps_every_disk_queued_for_retry() {
     let first = crate::nodes::LOCAL_NODE_ID;
     let second = id();
     let fail = Arc::new(AtomicBool::new(true));
-    let node_routes = axum::Router::new()
-        .route(
-            "/health",
-            axum::routing::get(|| async { axum::Json(json!({ "diskRetirementProtocol": 2 })) }),
-        )
-        .route(
-            "/disks/{run}/delete",
-            axum::routing::post({
+    let node_routes = axum::Router::new().route(
+        "/disks/{run}/delete",
+        axum::routing::post({
+            let fail = fail.clone();
+            move |axum::Json(body): axum::Json<Value>| {
                 let fail = fail.clone();
-                move |axum::Json(body): axum::Json<Value>| {
-                    let fail = fail.clone();
-                    async move {
-                        if fail.load(Ordering::SeqCst) {
-                            (
-                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                                axum::Json(json!({})),
-                            )
-                        } else {
-                            (
-                                axum::http::StatusCode::OK,
-                                axum::Json(json!({
-                                    "deleted": true, "retirementId": body["retirementId"],
-                                    "poolStamp": { "bootId": "fixture", "bootMs": 1 },
-                                })),
-                            )
-                        }
+                async move {
+                    if fail.load(Ordering::SeqCst) {
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(json!({})),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::OK,
+                            axum::Json(json!({
+                                "deleted": true, "retirementId": body["retirementId"],
+                                "poolStamp": { "bootId": "fixture", "bootMs": 1 },
+                            })),
+                        )
                     }
                 }
-            }),
-        );
+            }
+        }),
+    );
     let app = node_routes
         .clone()
         .nest(&format!("/internal/execution/{second}"), node_routes);

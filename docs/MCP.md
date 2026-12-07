@@ -254,7 +254,7 @@ freely composed ordinary messages.
 | --- | --- |
 | `read` | `list_chats`, `get_chat`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
 | `manage` | `create_chat`, `rename_chat`, `delete_chat`, `restore_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility` |
-| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `set_chat_paused`, `stop_chat`, `resume_chat`, `restart_chat_session`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
+| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `set_chat_paused`, `stop_chat`, `resume_chat`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
 `list_chats` supports agent/project filters and active/trash views. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
@@ -279,9 +279,7 @@ while that turn still holds a message: one from before it ended, or steering or 
 answer it claimed after Stop. `resume_chat` resumes a
 stopped/failed execution under the existing recovery rules, and is refused once the
 turn's message was returned (`turnReturned`)
-([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)). A failed
-restored session can use `restart_chat_session` with `confirm: true` to keep its
-history and files but start a fresh native session. Chat summaries report
+([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)). Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when
 unknown) and `compaction` (`supported`, `running`, `available`, `reason`).
 `compact_chat` compacts the Codex or Claude Code context of an idle conversation as
@@ -431,11 +429,9 @@ without changing its next scheduled occurrence. The same operations are
 available through the apps and `cairn_installation`.
 
 `get_installation_settings`, `get_installation_overview` and `list_audit` use the
-read scope. S3 storage settings and probes are no longer exposed on HTTP, public
-MCP or `cairn_installation`. Task storage limits remain available through
-`get_task_storage_limits` and `save_task_storage_limits`. Node storage policies
-retain the shared memory cache and disk reserve, without S3 cache/synchronization
-fields. `get_node_runtime_settings` (read) and `save_node_runtime_settings` (manage)
+read scope. Task storage limits are available through `get_task_storage_limits`
+and `save_task_storage_limits`. Node storage policies hold the free disk reserve.
+`get_node_runtime_settings` (read) and `save_node_runtime_settings` (manage)
 read or save only the installation's disconnection and shutdown deadlines.
 `mark_read` and `snooze_chat` use manage and apply to the account that
 authorized the connection. `snooze_chat` accepts

@@ -234,11 +234,13 @@ async fn finish_drain(s: &Service, node: &str, generation: String, error: Value)
 
 async fn drain(s: &Service, node: &str, diagnostic: &mut Drain) -> Result<()> {
     let mut failure = None;
-    for attempt in s.store.attempts().await?.into_iter().filter(|a| {
-        a.node_id == node
-            && super::is_active_attempt(a)
-            && a.role == super::placement::AttemptRole::Execution
-    }) {
+    for attempt in s
+        .store
+        .attempts()
+        .await?
+        .into_iter()
+        .filter(|a| a.node_id == node && super::is_active_attempt(a))
+    {
         diagnostic.counters.attempts += 1;
         diagnostic.next(Phase::Preparation);
         let run = s.store.run(&attempt.run_id).await?;

@@ -181,11 +181,10 @@ pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
 }
 
 /// A chat whose last turn did not succeed returns what it never delivered, unless a
-/// deletion cancelled it or the user asked for a fresh session.
+/// deletion cancelled it.
 pub(super) fn needs_attention(chat: &Conversation, run: Option<&Value>) -> bool {
     run.is_some_and(|run| run["status"] != RunStatus::Succeeded)
         && !chat.cancelled_by_deletion
-        && !chat.session_restart_requested
         && chat.environment_state != Some(EnvironmentState::Expired)
 }
 
@@ -558,15 +557,12 @@ pub(super) fn continue_run(
     let restart_requested = expired
         || fresh_environment_without_session
         || unfinished_handoff
-        || new_input_without_antigravity_session
-        || chat.session_restart_requested
-        || checkpoint.fresh_session == Some(true);
+        || new_input_without_antigravity_session;
     let keeps_session = provider == Provider::of_run(run)? && !restart_requested;
     if !keeps_session {
         if !expired && (run["sessionId"].is_string() || new_input_without_antigravity_session) {
             checkpoint.workspace_initialized = Some(true);
         }
-        checkpoint.fresh_session = Some(false);
         execution.context = Some(handoff_context(db, run_id)?);
         checkpoint.launched = Some(false);
         // The same turn relaunched with another coding agent keeps its earlier launch: the
@@ -662,7 +658,6 @@ pub(super) fn continue_run(
     checkpoint.controller_recovery_reservation = None;
     checkpoint.provider_failure_attempt = None;
     checkpoint.acknowledge_finalization_observation();
-    checkpoint.move_recovery_reservation = None;
     checkpoint.provider_retry_reservation = None;
     checkpoint.pending_paid_admission = None;
     checkpoint.controller_observation = None;
@@ -837,7 +832,7 @@ pub(super) fn launch_turn(
         if let Some(seed) = db.kv(&crate::delegation::snapshot::key(&chat.id))? {
             snapshot["delegatedProject"] = json!({ "project": seed["project"] });
         }
-        crate::runs::admit_prepared(db, &snapshot, None)?;
+        crate::runs::admit_prepared(db, &snapshot)?;
         chat.run_id = Some(text(&snapshot, "id").to_owned());
         text(&snapshot, "id").to_owned()
     };
@@ -868,7 +863,6 @@ pub(super) fn launch_turn(
         previous_turn.as_ref(),
     )?;
     chat.cancelled_by_deletion = false;
-    chat.session_restart_requested = false;
     chat.environment_state = None;
     chat.wakeup = None;
     db.save_conversation(&chat)?;

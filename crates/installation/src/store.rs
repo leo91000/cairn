@@ -36,7 +36,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-pub(crate) const DATABASE_VERSION: i64 = 40;
+pub(crate) const DATABASE_VERSION: i64 = 41;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -106,7 +106,7 @@ impl Store {
         let fresh = !file.exists();
         let mut writer = Connection::open(&file)?;
         let version: i64 = writer.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !matches!(version, 39 | DATABASE_VERSION) && !(fresh && version == 0) {
+        if !matches!(version, 39 | 40 | DATABASE_VERSION) && !(fresh && version == 0) {
             return Err(Error::bad("Unsupported installation database version."));
         }
         writer.set_prepared_statement_cache_capacity(128);
@@ -116,7 +116,7 @@ impl Store {
         if version != DATABASE_VERSION {
             // Rebuilding tables requires foreign keys to be off on this connection.
             // Check the resulting database before committing the upgrade.
-            writer.pragma_update(None, "foreign_keys", version != 39)?;
+            writer.pragma_update(None, "foreign_keys", !matches!(version, 39 | 40))?;
             let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
             let empty = fresh
@@ -128,7 +128,6 @@ impl Store {
                 tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind NOT IN ('node-attempts','node-exclusive-requests','agentAccounts','chats','nodes','projects','agents','tasks','mcps','plugin-connections','plugin-packages','plugin-requests','plugin-activity','plugin-timers','plugin-events','plugin-deliveries','plugin-storage','plugin-http-receipts')),data TEXT NOT NULL,updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS records_kind ON records(kind,updated_at DESC);
-CREATE INDEX IF NOT EXISTS records_node_backups_run ON records(json_extract(data,'$.runId')) WHERE kind='node-backups';
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),type TEXT NOT NULL CHECK(length(type)>0),text TEXT NOT NULL,payload TEXT CHECK(payload IS NULL OR json_valid(payload)));
 CREATE TABLE run_checkpoints(run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,state TEXT NOT NULL CHECK(json_valid(state) AND json_type(state)='object'));
 CREATE INDEX IF NOT EXISTS events_run ON events(run_id,id);
@@ -174,8 +173,11 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
                 tx.execute_batch(crate::worker::jobs::SCHEMA)?;
                 tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
                 tx.execute_batch(crate::timeline::SCHEMA)?;
-            } else if version == 39 {
-                tx.execute_batch(include_str!("schema_v40.sql"))?;
+            } else if matches!(version, 39 | 40) {
+                if version == 39 {
+                    tx.execute_batch(include_str!("schema_v40.sql"))?;
+                }
+                tx.execute_batch(include_str!("schema_v41.sql"))?;
                 if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                     return Err(Error::bad(
                         "Installation database upgrade failed its foreign key check.",
@@ -346,11 +348,6 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
         self.read(move |db| db.list(&kind)).await
     }
 
-    pub async fn node_backups_for_run(&self, run: &str) -> Result<Vec<Value>> {
-        let run = run.to_owned();
-        self.read(move |db| db.node_backups_for_run(&run)).await
-    }
-
     pub async fn kv(&self, key: &str) -> Result<Option<Value>> {
         self.kv_as(key).await
     }
@@ -513,13 +510,6 @@ impl Db<'_> {
             [kind],
         )?;
         Ok(values)
-    }
-
-    pub fn node_backups_for_run(&self, run: &str) -> Result<Vec<Value>> {
-        self.json_rows(
-            "SELECT data FROM records WHERE kind='node-backups' AND json_extract(data,'$.runId')=?",
-            [run],
-        )
     }
 
     pub fn get(&self, kind: &str, id: &str) -> Result<Option<Value>> {
@@ -1367,7 +1357,7 @@ mod schema_tests {
                 "id": id, "taskId": "task", "status": "succeeded", "createdAt": created_at,
             }))
             .unwrap();
-            db.admit_run(&state, None, &json!({}), None).unwrap();
+            db.admit_run(&state, None, &json!({})).unwrap();
         }
         for full in [false, true] {
             for (status, task) in [

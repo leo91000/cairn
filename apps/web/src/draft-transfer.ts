@@ -1,4 +1,3 @@
-import type { LegacyDraft } from './legacy-draft-location'
 import { beaconAccountFetch } from './beacon-account-fetch'
 import {
   beaconOrigin,
@@ -7,11 +6,8 @@ import {
   installationSubdomains,
   installationUrl,
 } from './beacon-location'
-import { acceptLegacyDraft, validLegacyDraft } from './legacy-draft-location'
 import {
   importWorkspaceDrafts,
-  legacyDraftsRevoked,
-  legacyWorkspaceDraftPrefix,
   workspaceDraftPrefix,
   workspaceDraftStorageScope,
   workspaceSessionDraftTimestamp,
@@ -131,8 +127,6 @@ export function restoreInstallationDrafts(installationId: string, accountId: str
 
       if (!importWorkspaceDrafts(scope, drafts))
         throw new Error('Unable to persist transferred drafts')
-      if (validLegacyDraft(batch.legacyDraft))
-        acceptLegacyDraft(batch.legacyDraft, batch.id)
       if (window.location.pathname === '/chats' && validConversationText(batch.conversationText))
         transferredConversation = { installationId, accountId, text: batch.conversationText }
     }
@@ -149,23 +143,18 @@ export async function transferInstallationDrafts(
   id: string,
   slug: string,
   accountId: string,
-  { legacyDraft, conversationText }: { legacyDraft?: LegacyDraft, conversationText?: string } = {},
+  { conversationText }: { conversationText?: string } = {},
 ) {
   if (!installationSubdomains || !centralAccount || !accountId)
     return
   const drafts: Record<string, string> = {}
   const prefix = workspaceDraftPrefix({ installationId: id, accountId })
-  const legacyPrefix = legacyWorkspaceDraftPrefix(id)
-  const includeLegacy = !legacyDraftsRevoked()
-  const legacy = new Map<string, string>()
   for (let i = 0; i < sessionStorage.length; i++) {
     const key = sessionStorage.key(i)
     if (!key || (!key.endsWith(':plan') && sessionStorage.getItem(`${key}:plan`) === null))
       continue
     if (key.startsWith(prefix))
       drafts[key] = sessionStorage.getItem(key) || ''
-    else if (includeLegacy && key.startsWith(legacyPrefix))
-      legacy.set(key, sessionStorage.getItem(key) || '')
   }
 
   const scopedDraftKeys = new Set(Object.keys(drafts).map(key => key.replace(/:plan$/, '')))
@@ -176,15 +165,7 @@ export async function transferInstallationDrafts(
       timestamps[key] = timestamp
   }
 
-  for (const [key, value] of legacy) {
-    const target = key.slice(legacyPrefix.length).split(':').map(encodeURIComponent).join(':')
-    const scopedKey = prefix + target
-    // Keep an existing scoped draft's text and Plan choice together.
-    if (!scopedDraftKeys.has(scopedKey.replace(/:plan$/, '')))
-      drafts[scopedKey] = value
-  }
-
-  if (!legacyDraft && !conversationText && !Object.values(drafts).some(Boolean))
+  if (!conversationText && !Object.values(drafts).some(Boolean))
     return
 
   const transferId = crypto.randomUUID()
@@ -214,7 +195,6 @@ export async function transferInstallationDrafts(
           accountId,
           drafts,
           timestamps,
-          legacyDraft,
           conversationText,
         }, target.origin)
       }
@@ -227,11 +207,6 @@ export async function transferInstallationDrafts(
     window.addEventListener('message', receive)
     document.body.append(frame)
   })
-
-  for (const [key, value] of legacy) {
-    if (sessionStorage.getItem(key) === value)
-      sessionStorage.removeItem(key)
-  }
 
   return transferId
 }
@@ -258,8 +233,6 @@ export async function receiveInstallationDrafts(slug: string) {
     try {
       const fields = draftEntries(data.drafts, installation.id, session.account.id)
       draftTimestamps(data.timestamps, fields)
-      if (data.legacyDraft !== undefined && !validLegacyDraft(data.legacyDraft))
-        throw new Error('Invalid legacy draft transfer')
       if (data.conversationText !== undefined && !validConversationText(data.conversationText))
         throw new Error('Invalid conversation text transfer')
 
@@ -271,7 +244,6 @@ export async function receiveInstallationDrafts(slug: string) {
         expiresAt: Date.now() + transferLifetime,
         drafts: data.drafts,
         timestamps: data.timestamps,
-        legacyDraft: data.legacyDraft,
         conversationText: data.conversationText,
       }))
       ok = true

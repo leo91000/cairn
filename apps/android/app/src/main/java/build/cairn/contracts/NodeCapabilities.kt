@@ -7,16 +7,12 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class NodeCapabilities(
     val arch: String,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val backend: String = "firecracker",
+    val backend: String,
     val cpu: Long,
     val diskMiB: Long,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val diskTotalMiB: Long = 0,
+    val diskTotalMiB: Long,
     val kvm: Boolean,
     val memoryMiB: Long,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val nativeModeProtocol: Long = 0,
     val os: String,
 ) {
     init {
@@ -25,6 +21,5 @@ data class NodeCapabilities(
         require(diskMiB >= 0L)
         require(diskTotalMiB >= 0L)
         require(memoryMiB >= 0L)
-        require(nativeModeProtocol >= 0L)
     }
 }

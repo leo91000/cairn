@@ -34,15 +34,12 @@ async fn failed_paused_chats_without_wakeups_do_not_need_the_writer() {
         service
             .store
             .transaction(move |db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run",
-                        "taskId": "chat",
-                        "status": status,
-                        "createdAt": 0,
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "status": status,
+                    "createdAt": 0,
+                }))?;
                 db.save_conversation_boundary(&json!({
                     "id": "chat",
                     "runId": "run",
@@ -97,15 +94,12 @@ async fn an_idle_tick_does_not_lose_a_concurrently_committed_wakeup() {
     service
         .store
         .transaction(|db| {
-            db.add_run_fixture(
-                &json!({
-                    "id": "run",
-                    "taskId": "chat",
-                    "status": "failed",
-                    "createdAt": 0,
-                }),
-                None,
-            )?;
+            db.add_run_fixture(&json!({
+                "id": "run",
+                "taskId": "chat",
+                "status": "failed",
+                "createdAt": 0,
+            }))?;
             db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run", "paused": true }))
         })
         .await
@@ -196,15 +190,12 @@ async fn measure_failed_paused_scheduler() {
         service
             .store
             .write(move |db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run",
-                        "taskId": "chat",
-                        "status": status,
-                        "createdAt": 0,
-                    }),
-                    None,
-                )
+                db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "status": status,
+                    "createdAt": 0,
+                }))
             })
             .await
             .unwrap();
@@ -317,10 +308,7 @@ async fn rolled_back_state_and_events_never_publish_a_store_revision() {
     let store = Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            db.add_run_fixture(
-                &json!({"id": "run", "taskId": "task", "status": "running"}),
-                None,
-            )?;
+            db.add_run_fixture(&json!({"id": "run", "taskId": "task", "status": "running"}))?;
             Ok(())
         })
         .await
@@ -387,10 +375,7 @@ async fn a_caught_transition_rollback_only_notifies_for_retained_work() {
     let store = Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            db.add_run_fixture(
-                &json!({"id": "run", "taskId": "task", "status": "running"}),
-                None,
-            )?;
+            db.add_run_fixture(&json!({"id": "run", "taskId": "task", "status": "running"}))?;
             Ok(())
         })
         .await

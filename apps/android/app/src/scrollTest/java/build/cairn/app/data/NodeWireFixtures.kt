@@ -40,6 +40,8 @@ private fun completeNodeWire(value: JsonElement): JsonElement {
                         cpu = 8,
                         memoryMiB = 16384,
                         diskMiB = 65536,
+                        backend = "firecracker",
+                        diskTotalMiB = 65536,
                     ),
                 limits = NodeResources(cpu = 4, memoryMiB = 8192, diskMiB = 32768),
                 storage = NodeStoragePolicy(),

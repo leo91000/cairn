@@ -238,10 +238,7 @@ impl Worker {
             ));
         }
         let managed = managed_workspaces(&run);
-        if run["snapshot"]["task"]["worktree"] != true
-            || !run["workspace"].is_string()
-            || managed.is_empty()
-        {
+        if !run["workspace"].is_string() || managed.is_empty() {
             return Err(Error::conflict(
                 "This run has no managed worktree to clean up.",
             ));
@@ -618,9 +615,7 @@ pub(crate) fn requeue(
     crate::chats::require_workspace_not_cleaned(&run)?;
     let replay_refused = db.conversations_boundary()?.iter().any(|chat| {
         chat["runId"] == id
-            && (chat["cancelledByDeletion"] == true
-                || chat["sessionRestartRequested"] == true
-                || chat["environmentState"].is_string())
+            && (chat["cancelledByDeletion"] == true || chat["environmentState"].is_string())
     });
     if replay_refused {
         return Err(Error::conflict(
@@ -727,7 +722,6 @@ pub(crate) fn requeue(
         checkpoint.controller_recovery_reservation = None;
         checkpoint.provider_failure_attempt = None;
         checkpoint.acknowledge_finalization_observation();
-        checkpoint.move_recovery_reservation = None;
         checkpoint.provider_retry_reservation = None;
         checkpoint.pending_paid_admission = None;
         checkpoint.controller_observation = None;
@@ -1359,12 +1353,11 @@ mod tests {
                     let chat = format!("chat-{turn}");
                     db.add_run_fixture(
                         &json!({
-                            "id": run, "taskId": chat, "trigger": "chat", "status": "failed",
+                            "id": run, "taskId": chat, "status": "failed",
                             "sessionId": "saved-session", "resumeAvailable": true,
                             "chatExecution": { "messageId": turn, "text": "Review work", "attachments": [] },
                             "snapshot": { "agent": { "provider": "antigravity" } },
                         }),
-                        None,
                     )?;
                     db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;
                     let saved = RunCheckpoint {
@@ -1390,12 +1383,11 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({
-                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "failed",
+                        "id": "run", "taskId": "chat", "status": "failed",
                         "sessionId": "saved-session", "resumeAvailable": true,
                         "chatExecution": { "messageId": "turn", "text": "Review work", "attachments": [] },
                         "snapshot": { "agent": { "provider": "antigravity" } },
                     }),
-                    None,
                 )?;
                 db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
                 db.save_checkpoint_boundary(
@@ -1479,7 +1471,6 @@ mod tests {
                             "taskId": "chat",
                             "status": "failed",
                             "error": final_error,
-                            "trigger": "chat",
                             "createdAt": 0,
                             "workspace": "/workspace",
                             "chatExecution": {
@@ -1497,7 +1488,6 @@ mod tests {
                                 },
                             },
                         }),
-                        None,
                     )?;
                     db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
                     if let Some((status, text, changed_after_launch, mode)) = pending {
@@ -1644,7 +1634,6 @@ mod tests {
                 let run = json!({
                     "id": "run",
                     "taskId": "chat",
-                    "trigger": "chat",
                     "status": "failed",
                     "createdAt": 0,
                     "chatExecution": { "messageId": "message" },
@@ -1655,7 +1644,7 @@ mod tests {
                         },
                     },
                 });
-                db.add_run_fixture(&run, None)?;
+                db.add_run_fixture(&run)?;
                 db.save_conversation_boundary(&json!({
                     "id": "chat",
                     "runId": "run",
@@ -1721,28 +1710,24 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "chat-run",
-                        "taskId": "chat-task",
-                        "status": "failed",
-                        "trigger": "chat",
-                        "createdAt": 0,
-                        "resumeAvailable": true,
-                        "sessionId": "saved-session",
-                        "chatExecution": { "messageId": "chat-turn" },
-                        "snapshot": {
-                            "agent": {
-                                "id": crate::config::MAIN_AGENT_ID,
-                                "provider": "codex",
-                                "model": "",
-                                "reasoning": "low",
-                                "speed": "",
-                            },
+                db.add_run_fixture(&json!({
+                    "id": "chat-run",
+                    "taskId": "chat-task",
+                    "status": "failed",
+                    "createdAt": 0,
+                    "resumeAvailable": true,
+                    "sessionId": "saved-session",
+                    "chatExecution": { "messageId": "chat-turn" },
+                    "snapshot": {
+                        "agent": {
+                            "id": crate::config::MAIN_AGENT_ID,
+                            "provider": "codex",
+                            "model": "",
+                            "reasoning": "low",
+                            "speed": "",
                         },
-                    }),
-                    None,
-                )?;
+                    },
+                }))?;
                 db.save_checkpoint_boundary(
                     "chat-run",
                     &json!({
@@ -2356,7 +2341,6 @@ mod tests {
             );
         }
         let mut snapshot = f.s.store.run(&f.run).await.unwrap()["snapshot"].clone();
-        snapshot["task"]["worktree"] = true.into();
         snapshot["projects"] = json!([project]);
         f.s.store
             .change_run(
@@ -2521,14 +2505,11 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "cancelled",
-                        "workspace": "/saved/workspace", "workspaceCleanedAt": 10,
-                        "chatExecution": { "messageId": "held-turn" },
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "cancelled",
+                    "workspace": "/saved/workspace", "workspaceCleanedAt": 10,
+                    "chatExecution": { "messageId": "held-turn" },
+                }))?;
                 let error = requeue(db, "run", Some("held-turn"), None, None, None).unwrap_err();
                 assert_eq!(error.status, 409);
                 assert!(error.message.contains("cleanup is in progress"));
@@ -2547,9 +2528,9 @@ mod tests {
             store
                 .transaction(move |db| {
                     db.add_run_fixture(&json!({
-                    "id": "run", "taskId": "chat", "trigger": "chat", "status": "cancelled", "createdAt": 0,
+                    "id": "run", "taskId": "chat", "status": "cancelled", "createdAt": 0,
                     "resumeAvailable": true, "chatExecution": { "messageId": "previous-turn" },
-                }), None)?;
+                }))?;
                     db.save_checkpoint_boundary("run", &json!({
                     "completed": completed, "outputInterrupted": true, "launched": true, "prepared": { "cwd": "/workspace" },
                         "retiredEnvironmentDeadline": 1000,
@@ -2575,14 +2556,11 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run", "taskId": "chat", "status": "running", "trigger": "chat",
-                        "sessionId": "saved-session", "resumeAvailable": true,
-                        "chatExecution": { "messageId": "message" },
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "running",
+                    "sessionId": "saved-session", "resumeAvailable": true,
+                    "chatExecution": { "messageId": "message" },
+                }))?;
                 let saved = RunCheckpoint::from_value(json!({
                     "runnerId": "runner", "launched": true, "launchedTurn": "message",
                     "antigravityControllerTurn": "controller-turn",
@@ -2616,16 +2594,12 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run",
-                        "taskId": "chat",
-                        "status": "running",
-                        "trigger": "chat",
-                        "createdAt": 0,
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "status": "running",
+                    "createdAt": 0,
+                }))?;
                 db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
                 // As from the run view or cancel_run: no rule can write before it pauses.
                 request_cancel(db, "run", true)?;
@@ -2637,16 +2611,12 @@ mod tests {
         // Cancelling only a scheduled wakeup pauses the conversation too.
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "waiting",
-                        "taskId": "waiting-chat",
-                        "status": "succeeded",
-                        "trigger": "chat",
-                        "createdAt": 0,
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "waiting",
+                    "taskId": "waiting-chat",
+                    "status": "succeeded",
+                    "createdAt": 0,
+                }))?;
                 db.save_conversation_boundary(&json!({
                     "id": "waiting-chat",
                     "runId": "waiting",
@@ -2671,10 +2641,7 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({"id":"held", "taskId":"task", "status":"succeeded"}),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({"id":"held", "taskId":"task", "status":"succeeded"}))?;
                 let mut saved = RunCheckpoint::fresh(None);
                 saved.runner_id = Some(Some("attempt".into()));
                 saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
@@ -2697,13 +2664,10 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "mission", "taskId": "task", "status": "waiting", "createdAt": 0,
-                        "wakeup": { "id": "wake" },
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "mission", "taskId": "task", "status": "waiting", "createdAt": 0,
+                    "wakeup": { "id": "wake" },
+                }))?;
                 request_cancel(db, "mission", true)?;
                 let run = db.run("mission")?.unwrap();
                 assert_eq!(run["status"], "cancelled");

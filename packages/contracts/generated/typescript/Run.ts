@@ -48,12 +48,10 @@ export interface Run {
   nodeState?: string | null
   pinnedNodeId?: string | null
   preferredNodeId?: string | null
-  restoredAt?: number | null
   id: string
   taskId: string
   projectId: string | null
   status: RunStatus
-  trigger: string
   createdAt: number
   startedAt: number | null
   finishedAt: number | null

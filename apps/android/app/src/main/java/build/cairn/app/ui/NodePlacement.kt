@@ -20,10 +20,6 @@ import kotlinx.coroutines.delay
 
 private val nodeStates =
     mapOf(
-        "pausing" to "Suspension de l’exécution",
-        "saving" to "Synchronisation de l’environnement",
-        "restoring" to "Restauration de l’environnement",
-        "resuming" to "Reprise de la conversation",
         "waiting-for-node" to "En attente d’une node compatible",
         "updating" to "Mise à jour de la node",
     )
@@ -83,7 +79,6 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
         (run.nodeId != null && run.nodeId != LOCAL_NODE_ID) ||
             placement.nodes.any { !it.local } ||
             run.nodeState != null ||
-            run.restoredAt != null ||
             run.capacityWaitUntil != null ||
             run.storage?.mode == "on-demand" ||
             exclusive != null ||
@@ -108,7 +103,6 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
             }
         }
     }
-    val failed = run.storage?.waitingFor == "integrity"
     val pending = run.storage?.waitingFor != null
     val sync =
         when {
@@ -120,7 +114,6 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
         }
     val tone =
         when {
-            failed -> MaterialTheme.colorScheme.error
             pending -> signal.warning
             exclusive != null -> signal.warning
             else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -197,11 +190,6 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
                     Text(
                         "${formatBytes(local)} sur cette node",
                         style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                run.restoredAt?.let {
-                    Text(
-                        "Reprise depuis un point du ${date(it)} ; le chat plus récent reste visible."
                     )
                 }
                 run.capacityWaitUntil?.let { Text("Attente de capacité jusqu’à ${date(it)}") }
@@ -345,8 +333,7 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
 
 private fun storageState(state: String): String =
     when (state) {
-        "storage-unavailable" -> "En attente du stockage"
         "disk-space" -> "En pause : espace disque insuffisant"
-        "integrity" -> "Le disque nécessite une vérification"
+        "storage-observation" -> "En pause : vérification du stockage"
         else -> state
     }

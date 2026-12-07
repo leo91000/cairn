@@ -363,7 +363,7 @@ impl Pool {
                 let disk = budget::disk_bytes(&state)?;
                 let (total, free) = crate::storage::policy::space(&state)?;
                 let policy = match std::fs::read(state.join("storage-policy.json")) {
-                    Ok(bytes) => serde_json::from_slice::<crate::storage::policy::Policy>(&bytes)?,
+                    Ok(bytes) => crate::storage::policy::saved(&bytes)?,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         crate::storage::policy::Policy::default()
                     }
@@ -810,7 +810,7 @@ impl Pool {
             return Ok(());
         }
         let policy = match tokio::fs::read(self.state.join("storage-policy.json")).await {
-            Ok(bytes) => serde_json::from_slice::<crate::storage::policy::Policy>(&bytes)?,
+            Ok(bytes) => crate::storage::policy::saved(&bytes)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 crate::storage::policy::Policy::default()
             }
@@ -1594,7 +1594,6 @@ mod tests {
             let policy = crate::storage::policy::Policy {
                 reserve_mi_b: 64,
                 reserve_percent: 1,
-                ..Default::default()
             };
             let mut active = pool.reserve(&cold_plan("active")).await.unwrap();
             let active_directory = state.join("disks").join(crate::config::id());

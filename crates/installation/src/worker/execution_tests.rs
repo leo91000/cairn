@@ -29,14 +29,11 @@ async fn committed_stop_survives_interrupted_output_settlement() {
     let saved = service
         .store
         .transaction(move |db| {
-            db.add_run_fixture(
-                &json!({
-                    "id": owner, "taskId": owner, "status": "running", "trigger": "chat",
-                    "cancelRequestedAt": 10, "resumeAvailable": true,
-                    "chatExecution": { "messageId": "message" },
-                }),
-                None,
-            )?;
+            db.add_run_fixture(&json!({
+                "id": owner, "taskId": owner, "status": "running",
+                "cancelRequestedAt": 10, "resumeAvailable": true,
+                "chatExecution": { "messageId": "message" },
+            }))?;
             let saved = RunCheckpoint::from_value(json!({
                 "runnerId": "runner", "launched": true, "launchedTurn": "message",
                 "prepared": { "backend": "firecracker", "isolated": true },
@@ -116,14 +113,11 @@ async fn live_fencing_returns_confirmed_no_start_to_bounded_capacity_wait() {
     let saved = service
         .store
         .transaction(move |db| {
-            db.add_run_fixture(
-                &json!({
-                    "id": fixture_id, "taskId": fixture_id, "status": "queued", "trigger": "chat",
-                    "sessionId": "previous-session", "recoveryPending": true,
-                    "error": "Provider delivery is uncertain.",
-                }),
-                None,
-            )?;
+            db.add_run_fixture(&json!({
+                "id": fixture_id, "taskId": fixture_id, "status": "queued",
+                "sessionId": "previous-session", "recoveryPending": true,
+                "error": "Provider delivery is uncertain.",
+            }))?;
             let mut saved = RunCheckpoint::from_value(json!({
                 "runnerId": "old-attempt", "prepared": {"backend": "native", "isolated": true},
                 "remainingMs": null, "launched": true, "launchedTurn": "current-input",
@@ -202,11 +196,8 @@ async fn delete_cleanup_evidence_survives_live_checkpoint_persistence() {
     service
         .store
         .transaction(move |db| {
-            db.add_run_fixture(
-                &json!({ "id": fixture_id, "taskId": fixture_id,
-            "status": "running", "isolated": true }),
-                None,
-            )?;
+            db.add_run_fixture(&json!({ "id": fixture_id, "taskId": fixture_id,
+            "status": "running", "isolated": true }))?;
             Ok(())
         })
         .await
@@ -372,13 +363,10 @@ async fn request_during_native_delete(stop: bool, response: NativeDeleteResponse
     let saved = service
         .store
         .transaction(move |db| {
-            db.add_run_fixture(
-                &json!({
-                    "id": fixture, "taskId": fixture, "status": "succeeded", "trigger": "chat",
-                    "isolated": true, "recoveryPending": true, "finishedAt": 42,
-                }),
-                None,
-            )?;
+            db.add_run_fixture(&json!({
+                "id": fixture, "taskId": fixture, "status": "succeeded",
+                "isolated": true, "recoveryPending": true, "finishedAt": 42,
+            }))?;
             let saved = RunCheckpoint::from_value(json!({
                 "runnerId": attempt,
                 "prepared": { "backend": "native", "isolated": true },
@@ -539,9 +527,9 @@ async fn restarted_recovery_hands_off_before_waiting_on_the_account() {
         .store
         .transaction(move |db| {
             db.add_run_fixture(&json!({
-            "id": fixture_id, "taskId": fixture_id, "status": "succeeded", "trigger": "chat",
-            "isolated": true, "recoveryPending": true, "finishedAt": 42, "accountId": account,
-        }), None)?;
+                "id": fixture_id, "taskId": fixture_id, "status": "succeeded",
+                "isolated": true, "recoveryPending": true, "finishedAt": 42, "accountId": account,
+            }))?;
             RunCheckpoint::from_value(json!({
                 "runnerId": attempt,
                 "prepared": { "backend": "native", "isolated": true },
@@ -607,44 +595,43 @@ async fn a_live_native_handoff_settles_while_credential_release_is_blocked() {
             .to_owned();
         let conversation = chat.clone();
         let fixture = id.clone();
-        let saved =
-            service
-                .store
-                .transaction(move |db| {
-                    let attempt = crate::config::id();
-                    let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
-                    db.add_run_fixture(&json!({
-                "id": fixture, "taskId": fixture, "status": "succeeded", "trigger": "chat",
-                "isolated": true, "recoveryPending": true, "finishedAt": 42,
-                "snapshot": { "agent": agent }, "sessionId": "saved-session",
-            }), None)?;
-                    let mut chat = db.conversation(&conversation)?.unwrap();
-                    chat.run_id = Some(fixture.clone());
-                    db.save_conversation(&chat)?;
-                    let until = if settlement == Settlement::Deadline {
-                        0
-                    } else {
-                        now() + 60_000
-                    };
-                    let state = if settlement == Settlement::CleanFlush {
-                        "retired"
-                    } else {
-                        "observing"
-                    };
-                    let saved = RunCheckpoint::from_value(json!({
-                        "runnerId": attempt,
-                        "prepared": { "backend": "native", "isolated": true },
-                        "settled": { "status": "succeeded", "finishedAt": 42 },
-                        "pendingNativeCleanup": {
-                            "attempt": attempt, "state": state, "until": until,
-                            "message": "Native disk cleanup is still in progress."
-                        },
-                    }))?;
-                    saved.store_in(db, &fixture)?;
-                    Ok(saved)
-                })
-                .await
-                .unwrap();
+        let saved = service
+            .store
+            .transaction(move |db| {
+                let attempt = crate::config::id();
+                let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
+                db.add_run_fixture(&json!({
+                    "id": fixture, "taskId": fixture, "status": "succeeded",
+                    "isolated": true, "recoveryPending": true, "finishedAt": 42,
+                    "snapshot": { "agent": agent }, "sessionId": "saved-session",
+                }))?;
+                let mut chat = db.conversation(&conversation)?.unwrap();
+                chat.run_id = Some(fixture.clone());
+                db.save_conversation(&chat)?;
+                let until = if settlement == Settlement::Deadline {
+                    0
+                } else {
+                    now() + 60_000
+                };
+                let state = if settlement == Settlement::CleanFlush {
+                    "retired"
+                } else {
+                    "observing"
+                };
+                let saved = RunCheckpoint::from_value(json!({
+                    "runnerId": attempt,
+                    "prepared": { "backend": "native", "isolated": true },
+                    "settled": { "status": "succeeded", "finishedAt": 42 },
+                    "pendingNativeCleanup": {
+                        "attempt": attempt, "state": state, "until": until,
+                        "message": "Native disk cleanup is still in progress."
+                    },
+                }))?;
+                saved.store_in(db, &fixture)?;
+                Ok(saved)
+            })
+            .await
+            .unwrap();
         service
             .worker
             .active
@@ -829,11 +816,9 @@ async fn late_native_flush_preserves_settled_success_when_quarantine_clears() {
             .transaction(move |db| {
                 db.add_run_fixture(
                     &json!({
-                        "id": fixture_id, "taskId": fixture_id, "trigger": "chat",
-                        "status": "succeeded", "summary": "Completed reply", "isolated": true,
+                        "id": fixture_id, "taskId": fixture_id,                         "status": "succeeded", "summary": "Completed reply", "isolated": true,
                         "recoveryPending": true, "finishedAt": 42
                     }),
-                    None,
                 )?;
                 let mut saved = RunCheckpoint::from_value(json!({
                     "runnerId": attempt, "prepared": { "backend": "native", "isolated": true },
@@ -941,7 +926,7 @@ async fn late_native_flush_preserves_settled_success_when_quarantine_clears() {
             service.store.transaction(move |db| {
                 db.add_run_fixture(&json!({
                     "id": fixture, "taskId": fixture, "status": "succeeded", "recoveryPending": true,
-                }), None)?;
+                }))?;
                 Ok(())
             }).await.unwrap();
             let preparation = service.worker.run_preparation_lock(&unrelated).await;
@@ -1028,7 +1013,6 @@ async fn live_shutdown_defers_cleanup_observation_even_after_fencing() {
         .transaction(move |db| {
             db.add_run_fixture(
                 &json!({ "id": owner, "taskId": owner, "status": "running", "isolated": true }),
-                None,
             )?;
             let mut saved = RunCheckpoint::from_value(json!({
                 "runnerId": "old", "prepared": { "backend": "native", "isolated": true },
@@ -1098,7 +1082,7 @@ async fn a_superseded_preparation_error_retries_the_current_choice_unless_stoppe
         let id = crate::config::id();
         let owner = id.clone();
         service.store.transaction(move |db| {
-            db.add_run_fixture(&json!({ "id": owner, "taskId": owner, "status": "running", "createdAt": now(), "environmentState": "expired", "environmentAdmissionRevision": "new-selection" }), None)?;
+            db.add_run_fixture(&json!({ "id": owner, "taskId": owner, "status": "running", "createdAt": now(), "environmentState": "expired", "environmentAdmissionRevision": "new-selection" }))?;
             Ok(())
         }).await.unwrap();
         let checkpoint = Checkpoint::new(
@@ -1163,7 +1147,7 @@ async fn provider_failure_with_lost_terminal_result_never_replays() {
         });
         service
             .store
-            .transaction(move |db| db.add_run_fixture(&record, None).map(|_| ()))
+            .transaction(move |db| db.add_run_fixture(&record).map(|_| ()))
             .await
             .unwrap();
         let saved = RunCheckpoint::from_value(json!({
@@ -1249,7 +1233,7 @@ async fn failure_settlement_rechecks_deadline_after_waiting_for_store() {
     let run = json!({ "id": id, "taskId": id, "status": "running" });
     service
         .store
-        .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+        .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
         .await
         .unwrap();
     let saved = RunCheckpoint::from_value(json!({
@@ -1324,7 +1308,7 @@ async fn generic_failure_settlement_rechecks_cancel_and_deadline_in_transaction(
             let run = json!({ "id": id, "taskId": id, "status": "running", "sessionId": if can_recover { Some("session") } else { None } });
             service
                 .store
-                .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+                .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
                 .await
                 .unwrap();
             let saved = RunCheckpoint::from_value(json!({
@@ -1435,7 +1419,7 @@ async fn transport_failure_schedules_only_confirmed_provider_ending_for_current_
         let run = json!({ "id": id, "taskId": id, "status": "running", "sessionId": "session" });
         service
             .store
-            .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+            .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
             .await
             .unwrap();
         let cause = crate::run_retry::Cause::classify(
@@ -1499,7 +1483,7 @@ async fn reclamation_measurement_rechecks_before_the_capacity_refusal_backoff() 
         let run = json!({ "id": id, "taskId": id, "status": "running" });
         service
             .store
-            .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+            .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
             .await
             .unwrap();
         let saved = RunCheckpoint::from_value(json!({
@@ -1567,7 +1551,7 @@ async fn capacity_refunds_only_paid_rejected_current_attempt() {
         let run = json!({ "id": id, "taskId": id, "status": "running" });
         service
             .store
-            .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+            .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
             .await
             .unwrap();
         let mut saved = RunCheckpoint::from_value(json!({
@@ -1665,7 +1649,7 @@ async fn provider_capacity_refund_requires_same_attempt_and_retry_cause() {
         let run = json!({ "id": id, "taskId": id, "status": "running" });
         service
             .store
-            .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+            .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
             .await
             .unwrap();
         let retry_cause = if same_cause {
@@ -1776,7 +1760,7 @@ async fn failure_settlement_rechecks_deadline_after_waiting_for_store_reconcilia
     let run = json!({ "id": id, "taskId": id, "status": "running" });
     service
         .store
-        .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+        .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
         .await
         .unwrap();
     let saved = RunCheckpoint::from_value(json!({
@@ -1825,7 +1809,7 @@ async fn failure_settlement_rechecks_deadline_after_waiting_for_store_reconcilia
     let run = json!({ "id": resumed_id, "taskId": resumed_id, "status": "running" });
     service
         .store
-        .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+        .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
         .await
         .unwrap();
     let saved = RunCheckpoint::from_value(json!({
@@ -1866,7 +1850,7 @@ async fn failure_settlement_rechecks_deadline_after_waiting_for_store_reconcilia
         let run = json!({ "id": retry_id, "taskId": retry_id, "status": "running" });
         service
             .store
-            .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+            .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
             .await
             .unwrap();
         let saved = RunCheckpoint::from_value(json!({
@@ -1962,7 +1946,7 @@ async fn generic_failure_settlement_rechecks_cancel_and_deadline_in_transaction_
             let run = json!({ "id": id, "taskId": id, "status": "running", "sessionId": if can_recover { Some("session") } else { None } });
             service
                 .store
-                .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+                .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
                 .await
                 .unwrap();
             let saved = RunCheckpoint::from_value(json!({
@@ -2080,7 +2064,7 @@ async fn remote_preparation_failures_stop_after_three_recoveries() {
                     "status": "running",
                     "sessionId": "saved-session",
                 });
-                db.add_run_fixture(&record, None)?;
+                db.add_run_fixture(&record)?;
                 Ok(())
             }
         })
@@ -2178,7 +2162,7 @@ async fn native_mode_recovery_is_paid_and_admitted_after_fencing() {
             "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } } });
         service
             .store
-            .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+            .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
             .await
             .unwrap();
         let saved = RunCheckpoint::from_value(json!({
@@ -2269,7 +2253,7 @@ async fn native_mode_recovery_retries_pre_session_interruptions_but_not_revocati
     });
     service
         .store
-        .transaction(move |db| db.add_run_fixture(&record, None).map(|_| ()))
+        .transaction(move |db| db.add_run_fixture(&record).map(|_| ()))
         .await
         .unwrap();
     let saved = RunCheckpoint::from_value(json!({
@@ -2361,7 +2345,7 @@ async fn completed_turns_never_request_remote_publication() {
                         "isolated": true,
                         "storage": { "mode": "on-demand" },
                     });
-                    db.add_run_fixture(&record, None)?;
+                    db.add_run_fixture(&record)?;
                     Ok(())
                 }
             })

@@ -1311,28 +1311,23 @@ impl Mcps {
                 configuration.add_stdio(&server, tools, env);
             }
         }
-        let workspace = !s.config.runner_url.is_empty() || run["trigger"] == "chat";
-        if workspace {
-            configuration.add_workspace(origin);
-        }
+        configuration.add_workspace(origin);
         let installation = access["installation"] == true;
         if installation {
             configuration.add_internal(origin, "cairn_installation", "/mcp-installation", None);
         }
-        if workspace || installation || !servers.is_empty() {
-            configuration.env.insert(RUN_TOKEN_ENV, token.clone());
-            let grant = RunGrant {
-                run_id: text(run, "id").to_owned(),
-                message_id: crate::waits::execution_id(run).as_str().map(str::to_owned),
-                servers,
-                workspace,
-                installation,
-            };
-            let expires = crate::run_limits::budget_ms(agent).map(|budget| now() + budget);
-            s.store
-                .transaction(move |db| db.save_mcp_run_grant(&grant_key(&token), &grant, expires))
-                .await?;
-        }
+        configuration.env.insert(RUN_TOKEN_ENV, token.clone());
+        let grant = RunGrant {
+            run_id: text(run, "id").to_owned(),
+            message_id: crate::waits::execution_id(run).as_str().map(str::to_owned),
+            servers,
+            workspace: true,
+            installation,
+        };
+        let expires = crate::run_limits::budget_ms(agent).map(|budget| now() + budget);
+        s.store
+            .transaction(move |db| db.save_mcp_run_grant(&grant_key(&token), &grant, expires))
+            .await?;
         configuration.redactions.retain(|r| r.len() > 3);
         let mut rendered = provider
             .adapter()

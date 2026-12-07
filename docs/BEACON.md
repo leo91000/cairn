@@ -346,7 +346,7 @@ or missing policy leaves existing entries unchanged.
 
 Starting,
 continuing (sending or editing a queued message, attaching files, resuming a paused
-queue, retrying or resuming a run, a fresh session, compacting, switching the coding
+queue, retrying or resuming a run, compacting, switching the coding
 agent), steering, answering or cancelling an agent's question, launching by hand,
 deleting or restoring a conversation and cleaning up a task run's workspace require
 access to its agent; creating or editing a task requires access to the agent it is

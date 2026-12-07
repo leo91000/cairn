@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-/// Wire UUID for an existing run; distinct from a mission/task identifier.
+/// Wire UUID for an existing run; distinct from its conversation identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(transparent)]
 #[schemars(inline)]

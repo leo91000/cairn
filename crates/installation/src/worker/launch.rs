@@ -46,7 +46,6 @@ use tracing::Instrument;
 /// Exit code reported for processes the worker had to stop.
 const STOPPED: i32 = 143;
 const SUMMARY_LIMIT: usize = 100_000;
-const HISTORY_LIMIT: usize = 16_000;
 
 #[cfg(test)]
 #[path = "launch_stream_tests.rs"]
@@ -275,10 +274,7 @@ struct RunnerPlan<'a> {
     full_native_seed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     archive_only: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    environment_protocol: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    turn_id: Option<&'a str>,
+    turn_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     native_recovery_before_boot_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1268,12 +1264,10 @@ impl Execution<'_> {
             if has_live_environment(&saved, self.retained, &workspace.env) {
                 // A failed provider turn must not implicitly replay jobs or
                 // resume a controller that account rotation would fence.
-                // A conversation continues with its next message (ADR-0091); a mission is resumed.
-                return Err(Error::conflict(if self.run["trigger"] == "chat" {
-                    "Provider account exhausted in a live environment. Background work will stop."
-                } else {
-                    "Provider account exhausted in a live environment. Background work will stop; resume explicitly with an available account."
-                }));
+                // A conversation continues with its next message (ADR-0091).
+                return Err(Error::conflict(
+                    "Provider account exhausted in a live environment. Background work will stop.",
+                ));
             }
             // This adapter has exited; its side questions cannot wait for a different
             // account, even though the run and turn remain running during the switch.
@@ -1316,11 +1310,7 @@ impl Execution<'_> {
                     .run(&id)?
                     .ok_or_else(|| Error::not_found("Run not found"))?;
                 let owner = crate::waits::Owner::for_run(db, &record)?;
-                let owner_id = if record["trigger"] == "chat" {
-                    db.conversation_for_run(&id)?.map(|chat| chat.id)
-                } else {
-                    Some(id.clone())
-                };
+                let owner_id = db.conversation_for_run(&id)?.map(|chat| chat.id);
                 if owner.resumable(&record)
                     && let Some(owner_id) = owner_id
                     && crate::waits::observation(db, &owner_id, &record, now())?.is_some()

@@ -361,7 +361,6 @@ async fn fence_attempt_authorized(
             .map(|outcome| outcome.status)
             .filter(|status| matches!(status, RunStatus::Succeeded | RunStatus::Failed));
         let may_defer = settled_status == Some(RunStatus::Succeeded)
-            && run["trigger"] == "chat"
             && run["status"] == RunStatus::Succeeded
             && run["recoveryPending"] == true
             && checkpoint
@@ -448,15 +447,12 @@ async fn fence_attempt_authorized(
                         FencedCleanup::Deferred(pending) => {
                             let state = db.run_state(&id)?;
                             let settles_completed_turn = state.as_ref().is_some_and(|state| {
-                                state.trigger == "chat"
-                                    && state.status == RunStatus::Succeeded
-                                    && state.recovery_pending
+                                state.status == RunStatus::Succeeded && state.recovery_pending
                             });
                             let waits_for_reuse = pending.awaiting_retirement()
                                 && explicit_native_cleanup_retry(saved, &attempt)
                                 && state.is_some_and(|state| {
-                                    state.trigger == "chat"
-                                        && state.status == RunStatus::Queued
+                                    state.status == RunStatus::Queued
                                         && state.cancel_requested_at.is_none()
                                 });
                             let eligible = observed_pending.is_some()

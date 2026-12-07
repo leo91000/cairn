@@ -87,43 +87,19 @@ it('keeps new conversation text when a chat draft is deleted before the mailbox 
   expect(localStorage.getItem(key)).toBeNull()
 })
 
-it.each(['account-id', 'foreign-account'])('restores the legacy link payload only for its authorized account: %s', async (accountId) => {
-  const transfer = await import('../src/draft-transfer')
-  const { takeLegacyDraft } = await import('../src/legacy-draft-location')
-  const key = mailbox()
-  const batch = JSON.parse(localStorage.getItem(key)!)
-  batch.drafts = {}
-  batch.legacyDraft = { path: '/chats/chat-slug', text: 'Private link text' }
-  localStorage.setItem(key, JSON.stringify(batch))
-
-  transfer.prepareDraftTransfer()
-  expect(window.location.href).toBe(`${child}/chats/chat-slug?bookmark=yes#reply`)
-  transfer.restoreInstallationDrafts('installation-id', accountId)
-  expect(takeLegacyDraft('/chats/chat-slug')).toBe(accountId === 'account-id' ? 'Private link text' : undefined)
-
-  transfer.restoreInstallationDrafts('installation-id', 'account-id')
-  expect(takeLegacyDraft('/chats/chat-slug')).toBeUndefined()
-  expect(localStorage.getItem(key) === null).toBe(accountId === 'account-id')
-})
-
 it('retains the opaque mailbox ID across a reload before the account session loads', async () => {
   const key = mailbox()
-  const batch = JSON.parse(localStorage.getItem(key)!)
-  batch.drafts = {}
-  batch.legacyDraft = { path: '/chats/chat-slug', text: 'Private link text' }
-  localStorage.setItem(key, JSON.stringify(batch))
 
   const firstLoad = await import('../src/draft-transfer')
   firstLoad.prepareDraftTransfer()
   expect(window.location.search).toBe('?bookmark=yes')
-  expect(JSON.stringify(window.history.state)).not.toContain('Private link text')
+  expect(JSON.stringify(window.history.state)).not.toContain('An original draft')
   // A transient session error leaves the mailbox unread. Reload drops module state.
   vi.resetModules()
   const reload = await import('../src/draft-transfer')
-  const { takeLegacyDraft } = await import('../src/legacy-draft-location')
   reload.prepareDraftTransfer()
   reload.restoreInstallationDrafts('installation-id', 'account-id')
-  expect(takeLegacyDraft('/chats/chat-slug')).toBe('Private link text')
+  expect(sessionStorage.getItem(draftKey)).toBe('An original draft')
   expect(localStorage.getItem(key)).toBeNull()
   expect(JSON.stringify(window.history.state)).not.toContain(transferId)
 })
@@ -133,7 +109,6 @@ it('removes both aliases of a deleted chat from a pending mailbox and restores a
   const slugKey = draftKey.replace('chat-id', 'chat-slug')
   const otherKey = draftKey.replace('chat-id', 'other-chat')
   const batch = JSON.parse(localStorage.getItem(key)!)
-  batch.legacyDraft = { path: '/chats/chat-slug', text: 'Deleted chat from a legacy link' }
   batch.timestamps = { [draftKey]: 100, [slugKey]: 200, [otherKey]: 300 }
   batch.drafts = {
     ...batch.drafts,
@@ -278,7 +253,7 @@ it('keeps a newer ordinary draft with its own Plan choice', async () => {
   expect(sessionStorage.getItem(`${draftKey}:plan`)).toBe('false')
 })
 
-it.each(['saved', 'rejected', 'signed-out'])('transfers unprefixed central drafts only with the current account and cleans up after acknowledgment: %s', async (outcome) => {
+it.each(['saved', 'rejected', 'signed-out'])('transfers this installation’s drafts only with the current account and waits for acknowledgment: %s', async (outcome) => {
   const listeners = new EventTarget()
   const frame = {
     contentWindow: { postMessage: vi.fn() },
@@ -292,15 +267,12 @@ it.each(['saved', 'rejected', 'signed-out'])('transfers unprefixed central draft
   })
   vi.stubGlobal('document', { ...document, createElement: () => frame, body: { append: begin } })
   const transfer = await import('../src/draft-transfer')
-  const legacy = 'cairn-chat-draft:installation-id:'
-  const newDraft = `${legacy}new:agent-id:`
-  const otherInstallation = 'cairn-chat-draft:other-installation:new:agent-id:'
-  const scopedNewDraft = 'cairn-chat-draft:account:account-id:-:installation-id:new:agent-id:'
-  sessionStorage.setItem(newDraft, 'Legacy new-chat text')
+  const newDraft = 'cairn-chat-draft:account:account-id:-:installation-id:new:agent-id:'
+  const otherInstallation = 'cairn-chat-draft:account:account-id:-:other-installation:new:agent-id:'
+  sessionStorage.setItem(newDraft, 'New-chat text')
   sessionStorage.setItem(`${newDraft}:plan`, 'true')
-  sessionStorage.setItem(`${legacy}chat-id`, 'Legacy text for an existing chat')
-  sessionStorage.setItem(`${legacy}chat-id:plan`, 'true')
   sessionStorage.setItem(otherInstallation, 'Unrelated installation draft')
+  sessionStorage.setItem(`${otherInstallation}:plan`, 'false')
   sessionStorage.setItem(draftKey, 'Existing scoped text')
   sessionStorage.setItem(`${draftKey}:plan`, 'false')
   sessionStorage.setItem(draftKey.replace('cairn-chat-draft:', 'cairn-chat-draft-meta:'), '250')
@@ -327,24 +299,19 @@ it.each(['saved', 'rejected', 'signed-out'])('transfers unprefixed central draft
   expect(message.drafts).toEqual({
     [draftKey]: 'Existing scoped text',
     [`${draftKey}:plan`]: 'false',
-    [scopedNewDraft]: 'Legacy new-chat text',
-    [`${scopedNewDraft}:plan`]: 'true',
+    [newDraft]: 'New-chat text',
+    [`${newDraft}:plan`]: 'true',
   })
   expect(message.timestamps).toEqual({ [draftKey]: 250 })
-  expect(sessionStorage.getItem(newDraft)).toBe('Legacy new-chat text')
   deliver({ kind: 'cairn-drafts-saved', transferId: message.transferId, ok: outcome === 'saved' })
 
-  if (outcome === 'saved') {
+  if (outcome === 'saved')
     await expect(pending).resolves.toBe(message.transferId)
-    for (const key of [newDraft, `${newDraft}:plan`, `${legacy}chat-id`, `${legacy}chat-id:plan`])
-      expect(sessionStorage.getItem(key)).toBeNull()
-  }
-  else {
+  else
     await expect(pending).rejects.toThrow('They remain saved here')
-    expect(sessionStorage.getItem(newDraft)).toBe('Legacy new-chat text')
-    expect(sessionStorage.getItem(`${newDraft}:plan`)).toBe('true')
-  }
 
+  expect(sessionStorage.getItem(newDraft)).toBe('New-chat text')
+  expect(sessionStorage.getItem(`${newDraft}:plan`)).toBe('true')
   expect(sessionStorage.getItem(otherInstallation)).toBe('Unrelated installation draft')
 })
 

@@ -990,7 +990,7 @@ async fn chat_questions_redact_private_answers_and_content_chunks_detect_changes
 }
 
 #[tokio::test]
-async fn chat_recovery_tools_preserve_confirmation_and_retention_rules() {
+async fn chat_recovery_tools_preserve_retention_rules() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
@@ -1002,7 +1002,6 @@ async fn chat_recovery_tools_preserve_confirmation_and_retention_rules() {
             run_id,
             cairn_installation::runs::RunChanges {
                 status: Some(RunStatus::Failed),
-                boundary: Some(serde_json::json!({"restoredAt": 1})),
                 ..Default::default()
             },
         )
@@ -1013,31 +1012,6 @@ async fn chat_recovery_tools_preserve_confirmation_and_retention_rules() {
         .await
         .unwrap();
     let chat_id = text(&target, "taskId").to_owned();
-    let denied = call(
-        &s,
-        &configuration,
-        "restart_chat_session",
-        json!({ "chatId": chat_id }),
-    )
-    .await;
-    assert_eq!(denied["result"]["isError"], true);
-    let restarted = call(
-        &s,
-        &configuration,
-        "restart_chat_session",
-        json!({ "chatId": chat_id, "confirm": true }),
-    )
-    .await;
-    assert_eq!(result(&restarted)["sessionRestartRequested"], true);
-    assert_eq!(result(&restarted)["paused"], true);
-    let replay = call(
-        &s,
-        &configuration,
-        "resume_chat",
-        json!({ "chatId": chat_id }),
-    )
-    .await;
-    assert_eq!(replay["result"]["isError"], true);
     let deleted = call(
         &s,
         &configuration,

@@ -1791,10 +1791,9 @@ async fn profile_conversation_opening() {
                     let id = id();
                     run["id"] = id.clone().into();
                     run["status"] = "succeeded".into();
-                    run["trigger"] = "chat".into();
                     run["summary"] = summary.clone().into();
                     run["finishedAt"] = 1.into();
-                    db.add_run_fixture(&run, None)?;
+                    db.add_run_fixture(&run)?;
                     id
                 };
                 let mut chat = chat;

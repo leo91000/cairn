@@ -1266,7 +1266,7 @@ mod background_wait_tests {
             let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
             let run = db.add_run_fixture(&json!({
                 "id": id, "taskId": id, "status": "succeeded", "snapshot": {"agent": agent},
-            }), None)?;
+            }))?;
             let job = crate::config::id();
             let outcome = json!({
                 "state": "finished", "diskRecovery": {"state": "pending"},

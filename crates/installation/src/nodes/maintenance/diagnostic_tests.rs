@@ -631,23 +631,20 @@ async fn add_attempt(
     service
         .store
         .transaction(move |db| {
-            db.add_run_fixture(
-                &json!({
-                    "id": run_id,
-                    "taskId": id(),
-                    "createdAt": 0,
-                    "status": "running",
-                    "nodeId": node_id,
-                    "sessionId": if session { json!("private-session") } else { Value::Null },
-                    "backup": {
-                        "requestedRevision": 1,
-                        "acknowledgedRevision": 0,
-                        "blockEnvelope": 3,
-                    },
-                    "snapshot": { "agent": { "access": { "backend": backend } } },
-                }),
-                None,
-            )?;
+            db.add_run_fixture(&json!({
+                "id": run_id,
+                "taskId": id(),
+                "createdAt": 0,
+                "status": "running",
+                "nodeId": node_id,
+                "sessionId": if session { json!("private-session") } else { Value::Null },
+                "backup": {
+                    "requestedRevision": 1,
+                    "acknowledgedRevision": 0,
+                    "blockEnvelope": 3,
+                },
+                "snapshot": { "agent": { "access": { "backend": backend } } },
+            }))?;
             db.save_checkpoint_boundary(
                 &run_id,
                 &json!({
@@ -659,7 +656,6 @@ async fn add_attempt(
                 "id": attempt_id,
                 "runId": run_id,
                 "nodeId": node_id,
-                "role": "execution",
                 "released": false,
             }))?;
             Ok(())

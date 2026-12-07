@@ -444,7 +444,6 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
         assert_eq!(result(&updated)["nativeEnabled"], true);
         assert_eq!(result(&updated)["capabilities"]["backend"], "native");
         let mut capable = s.node_boundary(next).await.unwrap();
-        capable["capabilities"]["nativeModeProtocol"] = 1.into();
         capable["exclusiveReservations"] = true.into();
         s.store.put_node_fixture(capable).await.unwrap();
         let (_, preview) = node_management_call(
@@ -661,7 +660,6 @@ async fn node_storage_controls_share_probes_persistence_and_permissions_across_b
     let owner_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let policy = json!({
-        "memoryCacheMiB": 512,
         "reserveMiB": 2048,
         "reservePercent": 7,
     });
@@ -689,7 +687,12 @@ async fn node_storage_controls_share_probes_persistence_and_permissions_across_b
         )
         .await;
         assert_eq!(result(&updated)["storage"], policy);
-        for removed in ["cacheMiB", "backupSeconds", "maxDirtySeconds"] {
+        for removed in [
+            "cacheMiB",
+            "memoryCacheMiB",
+            "backupSeconds",
+            "maxDirtySeconds",
+        ] {
             let mut obsolete = policy.clone();
             obsolete[removed] = 60.into();
             let revision = s.get_node(node).await.unwrap().revision;
@@ -729,7 +732,7 @@ async fn node_storage_controls_share_probes_persistence_and_permissions_across_b
         let pending_token = token.to_owned();
         let pending_node = node.to_owned();
         let mut draft = policy.clone();
-        draft["memoryCacheMiB"] = 1024.into();
+        draft["reservePercent"] = 9.into();
         let revision = s.get_node(node).await.unwrap().revision;
         let pending = tokio::spawn(async move {
             node_management_call(
@@ -767,7 +770,7 @@ async fn node_storage_controls_share_probes_persistence_and_permissions_across_b
 
         fail_probe.store(true, Ordering::SeqCst);
         let mut rejected = policy.clone();
-        rejected["memoryCacheMiB"] = 1024.into();
+        rejected["reservePercent"] = 9.into();
         let (_, response) = node_management_call(
             &app,
             endpoint,
@@ -787,7 +790,7 @@ async fn node_storage_controls_share_probes_persistence_and_permissions_across_b
     let pending_node = last_node.clone();
     let revision = s.get_node(&last_node).await.unwrap().revision;
     let mut draft = policy.clone();
-    draft["memoryCacheMiB"] = 1024.into();
+    draft["reservePercent"] = 9.into();
     let pending = tokio::spawn(async move {
         node_management_call(
             &pending_app,
@@ -1343,7 +1346,6 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "compact_chat",
         "delete_chat",
         "resume_chat",
-        "restart_chat_session",
         "restore_chat",
         "read_chat_content",
     ]);

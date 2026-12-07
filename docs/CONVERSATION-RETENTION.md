@@ -90,17 +90,13 @@ before acknowledging it. Receipts survive subsequent environments and controller
 restarts, so delayed duplicates are harmless. They remain permanently (one small
 receipt per retired environment on that node).
 
-The manager checks `diskRetirementProtocol: 2` before sending deletion and requires
-the matching acknowledgement. Fresh environments require a compatible controller;
-legacy controllers cannot silently ignore the request identity. The bundled VM
-controller shares the manager volume, so its verified upgrade is also required
-before manager namespace reuse. That proof survives temporary controller outages.
+The manager requires the acknowledgement that matches the retirement identity.
 Controller deletion without an identity requires `permanentlyDeleted: true` and is
 reserved for irreversible conversation purge. Manual whole stale-disk cleanup uses
 the same durable queue and rechecks current ownership in its writer transaction.
-Revocation also expires retained environments in legacy, restorable Trash. It
-keeps those conversations trashed and paused without extending their restoration
-deadline. New conversation deletion retains ADR-0041 behavior with no recovery
+Revocation also expires the retained environments of trashed conversations that
+can still be restored before their deadline. It keeps those conversations trashed
+and paused without extending that deadline. New conversation deletion retains ADR-0041 behavior with no recovery
 window.
 
 After expiration, send a new message to recreate the environment, and resume the

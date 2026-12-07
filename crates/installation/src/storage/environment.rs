@@ -59,7 +59,7 @@ fn real_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Resolve on control operations only; block reads keep their existing Volume.
+/// Resolve on control operations only; a running environment keeps the path it opened.
 pub fn directory(state: &Path, run: &str) -> Result<PathBuf> {
     identity(run)?;
     let logical = state.join("disks").join(run);

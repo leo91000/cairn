@@ -139,9 +139,8 @@ impl Admission {
         target: &Path,
         sample: Option<(u64, Instant)>,
     ) -> Result<Self> {
-        let policy = serde_json::from_slice::<crate::storage::policy::Policy>(&std::fs::read(
-            state.join("storage-policy.json"),
-        )?)?;
+        let policy =
+            crate::storage::policy::saved(&std::fs::read(state.join("storage-policy.json"))?)?;
         policy.validate().map_err(Error::bad)?;
         let budget =
             serde_json::from_slice(&std::fs::read(state.join(crate::microvm::budget::FILE))?)?;
@@ -291,7 +290,7 @@ impl Admission {
 
     pub fn admit(&mut self, allocation: u64) -> Result<()> {
         let policy = match std::fs::read(self.state.join("storage-policy.json")) {
-            Ok(bytes) => serde_json::from_slice::<crate::storage::policy::Policy>(&bytes)?,
+            Ok(bytes) => crate::storage::policy::saved(&bytes)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.policy.clone(),
             Err(error) => return Err(error.into()),
         };

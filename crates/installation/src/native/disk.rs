@@ -91,7 +91,7 @@ pub(super) fn physical_headroom_and_deficit(
     peers: u64,
 ) -> Result<(u64, u64, u64)> {
     let policy = match std::fs::read(state.join("storage-policy.json")) {
-        Ok(bytes) => serde_json::from_slice::<crate::storage::policy::Policy>(&bytes)?,
+        Ok(bytes) => crate::storage::policy::saved(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
         Err(error) => return Err(error.into()),
     };

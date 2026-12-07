@@ -328,10 +328,12 @@ async function enroll(page: Page, workspace: Workspace, name: string, exclusive:
       capabilities: {
         os: 'linux',
         arch: 'x86_64',
+        backend: 'firecracker',
         kvm: true,
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
       },
     },
   })
@@ -1070,6 +1072,7 @@ test('the execution backend chooses which nodes an agent can be granted', async 
         cpu: 8,
         memoryMiB: 16384,
         diskMiB: 65536,
+        diskTotalMiB: 65536,
         kvm: false,
       },
     },

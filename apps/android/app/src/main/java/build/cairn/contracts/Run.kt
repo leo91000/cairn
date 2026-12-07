@@ -71,8 +71,6 @@ data class Run(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val resources: ExecutionResources? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val restoredAt: Long? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val resumeAvailable: Boolean = false,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val resumeCount: Long = 0,
@@ -95,8 +93,6 @@ data class Run(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val taskName: String = "",
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val trigger: String = "",
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val unread: Boolean = false,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val usage: JsonObject? = null,
@@ -116,7 +112,7 @@ data class Run(
         environmentExpirationCause?.let {
             require(Regex("^(inactivity|node-change|node-revocation)\$").containsMatchIn(it))
         }
-        environmentState?.let { require(Regex("^(cleaning|expired)\$").containsMatchIn(it)) }
+        environmentState?.let { require(Regex("^expired\$").containsMatchIn(it)) }
         provider?.let {
             require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
         }

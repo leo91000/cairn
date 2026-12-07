@@ -139,10 +139,12 @@ async fn exercise(relay: &RelayedInstallation, gateway: &Gateway) -> String {
             "capabilities": {
                 "os": "linux",
                 "arch": "x86_64",
+                "backend": "firecracker",
                 "kvm": true,
                 "cpu": 4,
                 "memoryMiB": 8192,
                 "diskMiB": 32768,
+                "diskTotalMiB": 32768,
             },
         }))
         .send()

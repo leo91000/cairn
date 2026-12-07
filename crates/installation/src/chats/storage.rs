@@ -51,8 +51,6 @@ pub struct Conversation {
     #[serde(default)]
     pub previous_lifecycle: Option<ConversationLifecycle>,
     #[serde(default)]
-    pub session_restart_requested: bool,
-    #[serde(default)]
     pub cancelled_by_deletion: bool,
     #[serde(default)]
     pub agent_name: Option<String>,
@@ -82,9 +80,6 @@ pub struct Conversation {
     pub environment_error: Option<String>,
     #[serde(default)]
     pub environment_retry_after: Option<i64>,
-    /// Retained historical account reference; it does not select an account.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_id: Option<String>,
 }
 
 /// Private answer material is reconstructed from the questionnaire tables.
@@ -137,7 +132,6 @@ CREATE TABLE conversations(
     retry_after INTEGER CHECK(retry_after BETWEEN 0 AND 9007199254740991),
     lifecycle_error TEXT,
     previous_lifecycle TEXT CHECK(previous_lifecycle IN ('active','trash','purging')),
-    session_restart_requested INTEGER NOT NULL CHECK(session_restart_requested IN (0,1)),
     cancelled_by_deletion INTEGER NOT NULL CHECK(cancelled_by_deletion IN (0,1)),
     agent_name TEXT,
     project_name TEXT,
@@ -151,7 +145,6 @@ CREATE TABLE conversations(
     environment_expired_at INTEGER CHECK(environment_expired_at BETWEEN 0 AND 9007199254740991),
     environment_error TEXT,
     environment_retry_after INTEGER CHECK(environment_retry_after BETWEEN 0 AND 9007199254740991),
-    account_id TEXT,
     persisted_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX conversations_run ON conversations(run_id) WHERE run_id IS NOT NULL;
@@ -193,7 +186,7 @@ CREATE TABLE message_attachments(
 ) WITHOUT ROWID;
 ";
 
-const COLUMNS: &str = "id,slug,title,agent_id,project_id,run_id,paused,lifecycle,created_at,updated_at,last_activity_at,revision,trashed_at,purge_at,restored_at,retry_after,lifecycle_error,previous_lifecycle,session_restart_requested,cancelled_by_deletion,agent_name,project_name,NULL,NULL,native_principals,native_authority_nodes,native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,environment_state,environment_expired_at,environment_error,environment_retry_after,account_id";
+const COLUMNS: &str = "id,slug,title,agent_id,project_id,run_id,paused,lifecycle,created_at,updated_at,last_activity_at,revision,trashed_at,purge_at,restored_at,retry_after,lifecycle_error,previous_lifecycle,cancelled_by_deletion,agent_name,project_name,NULL,NULL,native_principals,native_authority_nodes,native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,environment_state,environment_expired_at,environment_error,environment_retry_after";
 
 fn decode<T: serde::de::DeserializeOwned>(
     row: &rusqlite::Row<'_>,
@@ -233,25 +226,23 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
         retry_after: r.get(15)?,
         lifecycle_error: r.get(16)?,
         previous_lifecycle: decode_enum(r, 17)?,
-        session_restart_requested: r.get(18)?,
-        cancelled_by_deletion: r.get(19)?,
-        agent_name: r.get(20)?,
-        project_name: r.get(21)?,
-        requested_by: decode(r, 22)?,
-        wakeup: decode(r, 23)?,
-        native_principals: decode(r, 24)?,
-        native_authority_nodes: decode(r, 25)?,
-        native_parent_run_id: r.get(26)?,
-        native_parent_access: r.get(27)?,
-        native_provenance_unknown: r.get(28)?,
-        native_plugin_grants: decode(r, 29)?,
+        cancelled_by_deletion: r.get(18)?,
+        agent_name: r.get(19)?,
+        project_name: r.get(20)?,
+        requested_by: decode(r, 21)?,
+        wakeup: decode(r, 22)?,
+        native_principals: decode(r, 23)?,
+        native_authority_nodes: decode(r, 24)?,
+        native_parent_run_id: r.get(25)?,
+        native_parent_access: r.get(26)?,
+        native_provenance_unknown: r.get(27)?,
+        native_plugin_grants: decode(r, 28)?,
         environment_state: r
-            .get::<_, Option<String>>(30)?
+            .get::<_, Option<String>>(29)?
             .map(|value| ConversationEnvironmentState::parse(&value).unwrap()),
-        environment_expired_at: r.get(31)?,
-        environment_error: r.get(32)?,
-        environment_retry_after: r.get(33)?,
-        account_id: r.get(34)?,
+        environment_expired_at: r.get(30)?,
+        environment_error: r.get(31)?,
+        environment_retry_after: r.get(32)?,
     })
 }
 
@@ -468,7 +459,7 @@ impl Db<'_> {
             c.slug = self.new_conversation_slug()?;
         }
         c.revision = id();
-        self.0.prepare_cached("INSERT INTO conversations(id,slug,title,agent_id,project_id,run_id,paused,lifecycle,created_at,updated_at,last_activity_at,revision,trashed_at,purge_at,restored_at,retry_after,lifecycle_error,previous_lifecycle,session_restart_requested,cancelled_by_deletion,agent_name,project_name,native_principals,native_authority_nodes,native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,environment_state,environment_expired_at,environment_error,environment_retry_after,account_id,persisted_at,live_agent_id,live_project_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT id FROM agents WHERE id=?),(SELECT id FROM projects WHERE id=?)) ON CONFLICT(id) DO UPDATE SET slug=excluded.slug,title=excluded.title,agent_id=excluded.agent_id,project_id=excluded.project_id,run_id=excluded.run_id,paused=excluded.paused,lifecycle=excluded.lifecycle,created_at=excluded.created_at,updated_at=excluded.updated_at,last_activity_at=excluded.last_activity_at,revision=excluded.revision,trashed_at=excluded.trashed_at,purge_at=excluded.purge_at,restored_at=excluded.restored_at,retry_after=excluded.retry_after,lifecycle_error=excluded.lifecycle_error,previous_lifecycle=excluded.previous_lifecycle,session_restart_requested=excluded.session_restart_requested,cancelled_by_deletion=excluded.cancelled_by_deletion,agent_name=excluded.agent_name,project_name=excluded.project_name,native_principals=excluded.native_principals,native_authority_nodes=excluded.native_authority_nodes,native_parent_run_id=excluded.native_parent_run_id,native_parent_access=excluded.native_parent_access,native_provenance_unknown=excluded.native_provenance_unknown,native_plugin_grants=excluded.native_plugin_grants,environment_state=excluded.environment_state,environment_expired_at=excluded.environment_expired_at,environment_error=excluded.environment_error,environment_retry_after=excluded.environment_retry_after,account_id=excluded.account_id,persisted_at=excluded.persisted_at,live_agent_id=excluded.live_agent_id,live_project_id=excluded.live_project_id")?.execute(params![
+        self.0.prepare_cached("INSERT INTO conversations(id,slug,title,agent_id,project_id,run_id,paused,lifecycle,created_at,updated_at,last_activity_at,revision,trashed_at,purge_at,restored_at,retry_after,lifecycle_error,previous_lifecycle,cancelled_by_deletion,agent_name,project_name,native_principals,native_authority_nodes,native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,environment_state,environment_expired_at,environment_error,environment_retry_after,persisted_at,live_agent_id,live_project_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT id FROM agents WHERE id=?),(SELECT id FROM projects WHERE id=?)) ON CONFLICT(id) DO UPDATE SET slug=excluded.slug,title=excluded.title,agent_id=excluded.agent_id,project_id=excluded.project_id,run_id=excluded.run_id,paused=excluded.paused,lifecycle=excluded.lifecycle,created_at=excluded.created_at,updated_at=excluded.updated_at,last_activity_at=excluded.last_activity_at,revision=excluded.revision,trashed_at=excluded.trashed_at,purge_at=excluded.purge_at,restored_at=excluded.restored_at,retry_after=excluded.retry_after,lifecycle_error=excluded.lifecycle_error,previous_lifecycle=excluded.previous_lifecycle,cancelled_by_deletion=excluded.cancelled_by_deletion,agent_name=excluded.agent_name,project_name=excluded.project_name,native_principals=excluded.native_principals,native_authority_nodes=excluded.native_authority_nodes,native_parent_run_id=excluded.native_parent_run_id,native_parent_access=excluded.native_parent_access,native_provenance_unknown=excluded.native_provenance_unknown,native_plugin_grants=excluded.native_plugin_grants,environment_state=excluded.environment_state,environment_expired_at=excluded.environment_expired_at,environment_error=excluded.environment_error,environment_retry_after=excluded.environment_retry_after,persisted_at=excluded.persisted_at,live_agent_id=excluded.live_agent_id,live_project_id=excluded.live_project_id")?.execute(params![
             c.id,
             c.slug,
             c.title,
@@ -487,7 +478,6 @@ impl Db<'_> {
             c.retry_after,
             c.lifecycle_error,
             c.previous_lifecycle.map(ConversationLifecycle::as_str),
-            c.session_restart_requested,
             c.cancelled_by_deletion,
             c.agent_name,
             c.project_name,
@@ -501,7 +491,6 @@ impl Db<'_> {
             c.environment_expired_at,
             c.environment_error,
             c.environment_retry_after,
-            c.account_id,
             now(), c.agent_id, c.project_id
         ])?;
         self.save_lineage(&c.id, c.requested_by.as_ref())?;

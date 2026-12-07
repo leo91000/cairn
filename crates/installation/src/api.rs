@@ -414,15 +414,6 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             )
             .await?
         }
-        ("POST", ["chats", id, "new-session"]) => {
-            chat_command(
-                s,
-                input,
-                "restart_chat_session",
-                json!({ "chatId": id, "confirm": confirmed }),
-            )
-            .await?
-        }
         ("POST", ["chats", id, "resume"]) => {
             let mut args = if input.body.is_null() {
                 json!({})

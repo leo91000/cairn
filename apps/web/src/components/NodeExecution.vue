@@ -46,22 +46,16 @@ const emit = defineEmits<{ relevance: [relevant: boolean] }>()
 const nodes = ref<ExecutionNode[]>([])
 const nodeOptions = computed(() => nodes.value.map(node => ({ value: node.id, label: node.name })))
 const labels: Record<string, string> = {
-  'pausing': 'Pausing execution',
-  'saving': 'Saving the environment',
-  'restoring': 'Restoring the environment',
-  'resuming': 'Resuming the conversation',
   'waiting-for-node': 'Waiting for a compatible node',
   'updating': 'Updating the node',
 }
 const storageLabels: Record<string, string> = {
-  'storage-unavailable': 'Waiting for storage; resumes automatically',
   'disk-space': 'Paused until disk space is available',
-  'integrity': 'Paused: disk integrity needs attention',
+  'storage-observation': 'Paused until storage can be checked; resumes automatically',
 }
 const storageShort: Record<string, string> = {
-  'storage-unavailable': 'Waiting for storage',
   'disk-space': 'Disk full',
-  'integrity': 'Disk needs attention',
+  'storage-observation': 'Checking storage',
 }
 const modes: { value: Mode, label: string }[] = [{ value: 'automatic', label: 'Automatic' }, { value: 'preferred', label: 'Prefer a node' }, { value: 'fixed', label: 'Fix to a node' }]
 const modeHelp: Record<Mode, string> = { automatic: 'Picks an authorized node with a free slot and shared resource headroom.', preferred: 'Uses this node when it is available, otherwise fails over to another.', fixed: 'Waits for this machine; no automatic failover.' }
@@ -99,19 +93,19 @@ const relevant = computed(() => (!!props.run.nodeId && props.run.nodeId !== LOCA
   || nodes.value.some(candidate => !candidate.local)
   || !!error.value
   || (props.run.status === 'running' && !!props.run.suspendedByExclusive)
-  || !!(props.run.nodeState || props.run.restoredAt || props.run.capacityWaitUntil))
+  || !!(props.run.nodeState || props.run.capacityWaitUntil))
 watch(relevant, value => emit('relevance', value), { immediate: true })
 const destinations = computed(() => nodes.value.filter(candidate => candidate.id !== props.run.nodeId))
 const destinationOptions = computed(() => destinations.value.map(node => ({ value: node.id, label: `${node.name} · ${node.capabilities.backend === 'native' ? 'Native' : 'Firecracker VM'}` })))
 const canMove = computed(() => !busy.value && !!destination.value && destination.value !== props.run.nodeId)
 const changed = computed(() => mode.value !== savedPlacement.value.mode || (mode.value !== 'automatic' && selection.value !== savedPlacement.value.selection))
 const localBytes = computed(() => props.run.storage?.localBytes)
-// The chip carries one state: the most serious thing going on, so a failure never hides behind a routine save.
-const status = computed((): { tone: 'bad' | 'warn' | 'busy' | 'ok' | 'idle', label: string } => {
+// The chip carries one state: the most serious thing going on.
+const status = computed((): { tone: 'warn' | 'busy' | 'ok' | 'idle', label: string } => {
   const run = props.run
   const waiting = run.storage?.waitingFor
   if (waiting)
-    return { tone: waiting === 'integrity' ? 'bad' : 'warn', label: storageShort[waiting] || waiting }
+    return { tone: 'warn', label: storageShort[waiting] || waiting }
   // The attention chip names the node's own cause: the header already names a suspension.
   if (run.status === 'running' && run.suspendedByExclusive && props.variant === 'chip')
     return { tone: 'busy', label: 'Suspended for exclusive work' }
@@ -139,7 +133,6 @@ watch(showChip, async (shown) => {
   props.fallbackFocus?.()?.focus()
 })
 const chipTone = {
-  bad: 'border-coral/40 bg-coral-soft text-coral',
   warn: 'border-warning/40 bg-warning-surface text-warning',
   busy: 'border-line bg-inset text-accent',
   ok: 'border-line bg-inset text-muted',
@@ -353,7 +346,7 @@ onUnmounted(() => {
           class="shrink-0 animate-spin motion-reduce:animate-none"
         />
         <Icon
-          v-else-if="status.tone === 'bad' || status.tone === 'warn'"
+          v-else-if="status.tone === 'warn'"
           :name="TriangleAlert"
           :size="12"
           class="shrink-0"
@@ -425,12 +418,12 @@ onUnmounted(() => {
             <h3 class="m-0! text-xs! font-semibold text-ink">
               Local workspace storage
             </h3>
-            <span v-if="status.label" :class="status.tone === 'bad' ? 'text-coral' : status.tone === 'warn' ? 'text-warning' : status.tone === 'busy' ? 'text-accent' : ''">{{ status.label }}</span>
+            <span v-if="status.label" :class="status.tone === 'warn' ? 'text-warning' : status.tone === 'busy' ? 'text-accent' : ''">{{ status.label }}</span>
           </div>
           <p v-if="localBytes !== undefined" class="m-0! mt-1.5!">
             {{ formatBytes(localBytes) }} on this node
           </p>
-          <p v-if="run.storage?.waitingFor" class="m-0! mt-1.5!" :class="run.storage.waitingFor === 'integrity' ? 'text-coral' : 'text-warning'">
+          <p v-if="run.storage?.waitingFor" class="m-0! mt-1.5! text-warning">
             {{ storageLabels[run.storage.waitingFor] || run.storage.waitingFor }}.
           </p>
           <p v-if="run.nodeState" class="m-0! mt-1.5!">
@@ -447,9 +440,6 @@ onUnmounted(() => {
           </div>
           <p v-if="run.capacityWaitUntil" class="m-0! mt-1.5!">
             Waiting for capacity until {{ new Date(run.capacityWaitUntil).toLocaleString() }}.
-          </p>
-          <p v-if="run.restoredAt" class="m-0! mt-1.5!">
-            Resumed from a recovery point of {{ new Date(run.restoredAt).toLocaleString() }}. More recent messages remain visible; restored files can be older.
           </p>
         </section>
 

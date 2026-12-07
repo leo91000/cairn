@@ -551,10 +551,9 @@ mod tests {
                     "id": "run",
                     "taskId": "chat",
                     "status": "succeeded",
-                    "trigger": "chat",
                     "createdAt": 1,
                 });
-                db.add_run_fixture(&run, None)?;
+                db.add_run_fixture(&run)?;
                 db.save_conversation_boundary(&chat)?;
                 db.event(
                     "run",
@@ -727,7 +726,7 @@ mod tests {
             });
             s.store
                 .transaction(move |db| {
-                    db.add_run_fixture(&foreground, None)?;
+                    db.add_run_fixture(&foreground)?;
                     Ok(())
                 })
                 .await

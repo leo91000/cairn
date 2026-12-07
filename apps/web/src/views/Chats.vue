@@ -29,7 +29,6 @@ import { compactChat } from '../../../../packages/contracts/generated/compactCha
 import { createChat } from '../../../../packages/contracts/generated/createChat'
 import { deleteChatMessage } from '../../../../packages/contracts/generated/deleteChatMessage'
 import { editChatMessage } from '../../../../packages/contracts/generated/editChatMessage'
-import { restartChatSession } from '../../../../packages/contracts/generated/restartChatSession'
 import { restoreChat } from '../../../../packages/contracts/generated/restoreChat'
 import { resumeChat } from '../../../../packages/contracts/generated/resumeChat'
 import { sendChatMessage } from '../../../../packages/contracts/generated/sendChatMessage'
@@ -141,7 +140,6 @@ import {
   X,
 } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
-import { takeLegacyDraft } from '../legacy-draft-location'
 import { modelCatalogs } from '../models'
 import { useReadWhileOpen } from '../reads'
 import { useRetryState } from '../run-retry'
@@ -747,11 +745,10 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
     const conversationText = window.location.pathname === '/chats'
       ? takeTransferredConversationText(draftScope.accountId, draftScope.installationId)
       : undefined
-    const incomingText = takeLegacyDraft(window.location.pathname, state.installationId, state.installationSlug)
-    draft.value = conversationText ?? saved.text ?? incomingText ?? ''
+    draft.value = conversationText ?? saved.text ?? ''
     if (saved.plan !== null || !keepPlanning)
       planning.value = saved.plan === 'true'
-    if (conversationText !== undefined || (saved.text === null && incomingText))
+    if (conversationText !== undefined)
       persistDraft(draftKey, draft.value, String(planning.value))
   }
   finally {
@@ -1088,7 +1085,6 @@ async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId
   }
 }
 
-const newSession = ref(false)
 const compacting = ref(false)
 // Where focus returns after the compaction dialog: the header pill may be gone by then.
 const compactionOpener = ref<HTMLElement>()
@@ -1310,7 +1306,7 @@ const actionGroups = computed(() => [
   { id: 'danger', label: '', actions: conversationActions.value.filter(action => action.danger) },
 ].filter(group => group.actions.length))
 
-async function action(name: 'pause' | 'stop' | 'restore' | 'new-session' | 'compact', body?: { paused?: boolean, confirm?: boolean }) {
+async function action(name: 'pause' | 'stop' | 'restore' | 'compact', body?: { paused?: boolean }) {
   if (!detail.value || busy.value)
     return false
   busy.value = true
@@ -1323,8 +1319,6 @@ async function action(name: 'pause' | 'stop' | 'restore' | 'new-session' | 'comp
       await stopChat(api, { chatId })
     else if (name === 'restore')
       await restoreChat(api, { chatId })
-    else if (name === 'new-session')
-      await restartChatSession(api, { chatId, confirm: body?.confirm ?? false })
     else
       await compactChat(api, { chatId })
     return true
@@ -1550,7 +1544,6 @@ function loadConversation(id: string | undefined, previousId: string | undefined
   // Focus inside the dropdown returns to its trigger rather than to the page.
   menuButton.value?.hide()
   connectionOpen.value = false
-  newSession.value = false
   editing.value = null
   error.value = ''
   clearAttachments()
@@ -1603,14 +1596,6 @@ function key(event: KeyboardEvent) {
       </p>
       <UiButton :disabled="busy || readOnly || !detail?.compaction?.available" @click="action('compact').then((succeeded) => { if (succeeded) closeCompaction() })">
         Compact context
-      </UiButton>
-    </div>
-  </Modal>
-  <Modal v-if="newSession" title="Start a fresh agent session?" @close="newSession = false">
-    <div class="p-6">
-      <p>The conversation history and working files will be preserved. The next message will use a new native agent session.</p>
-      <UiButton :disabled="busy || readOnly" @click="action('new-session', { confirm: true }).then((succeeded) => { if (succeeded) newSession = false })">
-        Confirm new session
       </UiButton>
     </div>
   </Modal>
@@ -2270,15 +2255,6 @@ function key(event: KeyboardEvent) {
                 Open Connections
               </RouterLink>
             </UiNotice>
-            <div v-if="detail?.canRequestNewSession && !readOnly" class="mb-3 rounded-lg border border-line p-3 text-sm">
-              <p>If the restored native session is incompatible, start a fresh session using the preserved history and files.</p>
-              <UiButton :disabled="busy" @click="newSession = true">
-                Start a fresh agent session
-              </UiButton>
-            </div>
-            <p v-if="detail?.sessionRestartRequested && !readOnly" class="mb-3 text-sm text-muted">
-              Ready for a fresh session. {{ held ? 'Resume the queue to start it.' : 'Your next message starts it.' }}
-            </p>
             <!-- Cancelled by a deletion and restored from the trash: returned messages go to their author's composer instead. -->
             <details v-if="detail?.messages.some(message => message.status === 'cancelled' && !message.returnedTo)" class="mb-3 rounded-lg border border-line p-3 text-xs">
               <summary class="cursor-pointer text-muted">

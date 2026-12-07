@@ -7,10 +7,7 @@ mod previous_run;
 use cairn_contracts::{
     AcquireExclusiveInput, ExclusiveState, NativeModeRequest, NodeResources, RunId, RunState,
 };
-use cairn_installation::nodes::{
-    attempts::{Attempt, AttemptRole},
-    exclusive_state::Reservation,
-};
+use cairn_installation::nodes::{attempts::Attempt, exclusive_state::Reservation};
 
 fn identity(n: u128) -> String {
     uuid::Uuid::from_u128((4_u128 << 76) | (2_u128 << 62) | n).to_string()
@@ -19,11 +16,6 @@ fn identity(n: u128) -> String {
 fn attempt(n: u128) -> Attempt {
     Attempt {
         id: identity(10000 + n),
-        role: if n.is_multiple_of(2) {
-            AttemptRole::Execution
-        } else {
-            AttemptRole::Destination
-        },
         run_id: identity(n),
         node_id: cairn_installation::nodes::LOCAL_NODE_ID.into(),
         resources: NodeResources {
@@ -47,7 +39,7 @@ fn attempt(n: u128) -> Attempt {
 fn prepare_runs(db: &Db<'_>) {
     for n in 0..1000 {
         let state:RunState=serde_json::from_value(json!({"id":identity(n),"taskId":identity(n+20000),"status":"succeeded","createdAt":1700000000000_i64})).unwrap();
-        db.admit_run(&state, None, &json!({}), None).unwrap();
+        db.admit_run(&state, None, &json!({})).unwrap();
     }
 }
 
@@ -103,7 +95,7 @@ impl StorageEntity for Reservation {
 
     fn prepare(db: &Db<'_>) {
         prepare_runs(db);
-        let node:cairn_contracts::ExecutionNode=serde_json::from_value(json!({"id":cairn_installation::nodes::LOCAL_NODE_ID,"name":"Measurement node","revision":"reference","local":true,"createdAt":1700000000000_i64,"capabilities":{"os":"linux","arch":"x86_64","kvm":true,"cpu":16,"memoryMiB":65536,"diskMiB":262144},"limits":{"cpu":8,"memoryMiB":32768,"diskMiB":131072},"storage":cairn_contracts::NodeStoragePolicy::default(),"staleDisks":cairn_contracts::StaleDisks::default()})).unwrap();
+        let node:cairn_contracts::ExecutionNode=serde_json::from_value(json!({"id":cairn_installation::nodes::LOCAL_NODE_ID,"name":"Measurement node","revision":"reference","local":true,"createdAt":1700000000000_i64,"capabilities":{"os":"linux","arch":"x86_64","backend":"firecracker","kvm":true,"cpu":16,"memoryMiB":65536,"diskMiB":262144,"diskTotalMiB":262144},"limits":{"cpu":8,"memoryMiB":32768,"diskMiB":131072},"storage":cairn_contracts::NodeStoragePolicy::default(),"staleDisks":cairn_contracts::StaleDisks::default()})).unwrap();
         db.save_node(&node).unwrap();
         for n in 0..1000 {
             db.save_attempt(&attempt(n)).unwrap();
@@ -236,7 +228,7 @@ impl StorageEntity for PlacementRun {
                 .unwrap();
         } else {
             let state: RunState = serde_json::from_value(self.0.clone()).unwrap();
-            db.admit_run(&state, None, &self.boundary(), None).unwrap();
+            db.admit_run(&state, None, &self.boundary()).unwrap();
         }
         db.audit(Self::SAVE, &json!({"id":self.id()})).unwrap();
     }

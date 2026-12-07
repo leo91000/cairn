@@ -1,4 +1,3 @@
-import { legacyDraftHandoffId, legacyDraftHandoffParam } from './legacy-draft-location'
 import { settingsPage } from './settings-paths'
 import {
   accountDraftReturnParam,
@@ -63,7 +62,7 @@ function workspaceReturnStorageKey(accountId?: string, installationId?: string) 
   return `${workspaceReturnStoragePrefix}${accountId || 'local'}:${installationId || 'local'}`
 }
 
-const workspaceSelectors = new Set(['agent', 'bookmark', 'instance', 'mission', 'project', 'question', 'rule', 'section', 'source', 'task'])
+const workspaceSelectors = new Set(['agent', 'bookmark', 'instance', 'project', 'question', 'rule', 'section', 'source'])
 
 /** Return links can cross origins and appear in request logs. Keep only navigation state. */
 export function sanitizeWorkspaceReturnUrl(url: URL) {
@@ -254,11 +253,7 @@ export function workspaceReturn(value: string | null, installations: Array<{ id:
     if (!installationSubdomains || !installations.some(item => item.slug && new URL(installationUrl(item.slug)).origin === url.origin))
       return
 
-    const safe = sanitizeWorkspaceReturnUrl(url)
-    const legacyHandoff = legacyDraftHandoffId(url)
-    if (legacyHandoff)
-      safe.searchParams.set(legacyDraftHandoffParam, legacyHandoff)
-    return safe.href
+    return sanitizeWorkspaceReturnUrl(url).href
   }
   catch { return undefined }
 }

@@ -96,7 +96,7 @@ async fn stale_chat_preparation_preserves_the_new_backend_and_the_queued_message
             "id": "run", "taskId": "chat", "createdAt": 0, "status": "succeeded",
             "environmentState": "expired", "environmentAdmissionRevision": "old",
             "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex", "access": { "backend": "firecracker" } } },
-        }), None)?;
+        }))?;
         db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID, "environmentState": "expired" }))?;
         let stale = db.run("run")?.unwrap();
         let message = db.put_message(&json!({ "id": "next", "chatId": "chat", "text": "Keep queued", "status": "queued", "createdAt": 1 }))?;
@@ -125,10 +125,10 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
             ..Default::default()
         })?;
         db.add_run_fixture(&json!({
-            "id": "run", "taskId": "chat", "status": "succeeded", "trigger": "chat",
+            "id": "run", "taskId": "chat", "status": "succeeded",
             "chatExecution": { "messageId": "previous", "text": "Done", "attachments": [], "recovery": false },
             "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } },
-        }), None)?;
+        }))?;
         db.save_conversation_boundary(&json!({
             "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
             "nativeProvenanceUnknown": false,
@@ -382,7 +382,7 @@ async fn chats_and_run_summaries_show_the_coding_agent_of_the_latest_turn() {
                     "status": "succeeded",
                     "snapshot": { "agent": agent },
                 });
-                db.add_run_fixture(&run, None)?;
+                db.add_run_fixture(&run)?;
                 db.save_conversation_boundary(
                     &json!({ "id": id, "runId": id, "agentId": "agent" }),
                 )?;
@@ -429,7 +429,6 @@ async fn a_failed_turn_returns_what_it_never_delivered() {
                     "chatExecution": { "messageId": "turn", "text": "Turn", "attachments": [], "recovery": false },
                     "snapshot": { "agent": { "provider": "codex" } },
                 }),
-                None,
             )?;
             let profile = serde_json::from_value(run["snapshot"]["agent"].clone())?;
             db.save_agent(&profile)?;
@@ -568,7 +567,6 @@ async fn a_failed_compaction_returns_nothing_and_holds_rule_messages() {
                     "chatExecution": { "messageId": "first", "text": "", "attachments": [], "recovery": false, "operation": COMPACT },
                     "snapshot": { "agent": { "provider": "codex" } },
                 }),
-                None,
             )?;
             db.save_conversation_boundary(&json!({
                 "id": "chat",
@@ -628,7 +626,6 @@ async fn uncertain_launches_and_answers_are_held_not_returned() {
                         "chatExecution": { "messageId": "turn", "text": "Turn", "attachments": [], "recovery": false },
                         "snapshot": { "agent": { "provider": "codex" } },
                     }),
-                    None,
                 )?;
                 db.save_checkpoint_boundary("run", &json!({ "launched": launched }))?;
                 db.save_conversation_boundary(&json!({
@@ -703,20 +700,17 @@ async fn launches_without_a_message_are_not_this_turns() {
                 if let Some(id) = message_id {
                     execution["messageId"] = id.into();
                 }
-                let run = db.add_run_fixture(
-                    &json!({
-                        "id": "run",
-                        "taskId": "chat",
-                        "createdAt": 0,
-                        "startedAt": 1,
-                        "status": "cancelled",
-                        "cancelRequestedAt": 500,
-                        "finishedAt": 900,
-                        "chatExecution": execution,
-                        "snapshot": { "agent": { "provider": "codex" } },
-                    }),
-                    None,
-                )?;
+                let run = db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "createdAt": 0,
+                    "startedAt": 1,
+                    "status": "cancelled",
+                    "cancelRequestedAt": 500,
+                    "finishedAt": 900,
+                    "chatExecution": execution,
+                    "snapshot": { "agent": { "provider": "codex" } },
+                }))?;
                 db.save_checkpoint_boundary(
                     "run",
                     &json!({
@@ -791,7 +785,6 @@ async fn an_answer_claimed_after_stop_replays_the_stopped_turn() {
                     "chatExecution": { "messageId": "turn", "text": "Turn", "attachments": [], "recovery": false },
                     "snapshot": { "agent": { "provider": "codex" } },
                 }),
-                None,
             )?;
             db.save_checkpoint_boundary("run", &json!({
                 "launched": true,
@@ -854,7 +847,6 @@ async fn antigravity_follow_up_refusal_keeps_the_queue_available_without_replay(
                     "chatExecution": {"messageId":"initial","text":"Initial","attachments":[]},
                     "snapshot": {"agent":{"provider":"antigravity"}},
                 }),
-                None,
             )?;
             db.save_checkpoint_boundary("run", &json!({
                 "launched": true,
@@ -912,15 +904,12 @@ async fn an_unknown_paid_retry_cannot_switch_engines_while_waiting_for_an_accoun
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            let run = db.add_run_fixture(
-                &json!({
-                    "id": "run", "taskId": "chat", "status": "queued",
-                    "accountWaitReason": "Waiting for a Antigravity account with available usage.",
-                    "chatExecution": {"messageId":"input","text":"Continue","attachments":[]},
-                    "snapshot": {"agent":{"provider":"antigravity"}},
-                }),
-                None,
-            )?;
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "queued",
+                "accountWaitReason": "Waiting for a Antigravity account with available usage.",
+                "chatExecution": {"messageId":"input","text":"Continue","attachments":[]},
+                "snapshot": {"agent":{"provider":"antigravity"}},
+            }))?;
             assert!(super::coding_agent::provider_blocked(db, &run)?);
             db.save_checkpoint_boundary(
                 "run",
@@ -954,7 +943,6 @@ async fn steering_waits_until_a_retained_native_provider_is_admitted() {
                     "id": "run", "taskId": "chat", "status": "running",
                     "chatExecution": { "messageId": "wake", "text": "Wake", "attachments": [] },
                 }),
-                None,
             )?;
             let mut checkpoint = json!({
                 "turnPending": true,
@@ -985,7 +973,6 @@ async fn a_new_message_supersedes_an_uncertain_native_wakeup() {
                     "chatExecution": { "messageId": "wake", "text": "Wake", "attachments": [] },
                     "snapshot": { "agent": { "provider": "claude" } },
                 }),
-                None,
             )?;
             db.save_checkpoint_boundary(
                 "run",
@@ -1047,15 +1034,12 @@ async fn steering_waits_for_the_recovered_native_turn_to_acknowledge_input() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            let run = db.add_run_fixture(
-                &json!({
-                    "id": "run", "taskId": "chat", "status": "running", "trigger": "chat",
-                    "sessionId": "saved-session", "startedAt": 1,
-                    "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
-                    "snapshot": {"agent": {"provider": "claude"}},
-                }),
-                None,
-            )?;
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "running",
+                "sessionId": "saved-session", "startedAt": 1,
+                "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
+                "snapshot": {"agent": {"provider": "claude"}},
+            }))?;
             db.save_conversation_boundary(&json!({"id": "chat", "runId": "run"}))?;
             db.put_message(&json!({
                 "id": "fresh", "chatId": "chat", "text": "New request", "status": "queued",
@@ -1127,15 +1111,12 @@ async fn stopped_native_wake_keeps_the_steering_omitted_from_its_inbox() {
     let store = crate::store::Store::open(root.path()).unwrap();
     let run = store
         .transaction(|db| {
-            let run = db.add_run_fixture(
-                &json!({
-                    "id": "run", "taskId": "chat", "status": "running", "trigger": "chat",
-                    "sessionId": "saved-session", "startedAt": 1,
-                    "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
-                    "snapshot": {"agent": {"provider": "claude"}},
-                }),
-                None,
-            )?;
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "running",
+                "sessionId": "saved-session", "startedAt": 1,
+                "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
+                "snapshot": {"agent": {"provider": "claude"}},
+            }))?;
             db.save_conversation_boundary(&json!({"id": "chat", "runId": "run"}))?;
             for (id, created) in [("included", 2), ("omitted", 3)] {
                 db.put_message(&json!({
@@ -1234,15 +1215,12 @@ async fn successful_native_wake_keeps_ambiguous_steering_out_of_the_next_turn() 
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            let run = db.add_run_fixture(
-                &json!({
-                    "id": "run", "taskId": "chat", "status": "succeeded", "trigger": "chat",
-                    "sessionId": "saved-session",
-                    "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
-                    "snapshot": {"agent": {"provider": "claude"}},
-                }),
-                None,
-            )?;
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "succeeded",
+                "sessionId": "saved-session",
+                "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
+                "snapshot": {"agent": {"provider": "claude"}},
+            }))?;
             db.save_conversation_boundary(&json!({
                 "id": "chat", "runId": "run",
                 "wakeup": {
@@ -1309,11 +1287,10 @@ async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adop
                 let id = crate::config::id();
                 let run = db.add_run_fixture(
                     &json!({
-                        "id": id, "taskId": id, "status": "succeeded", "trigger": "chat",
+                        "id": id, "taskId": id, "status": "succeeded",
                         "sessionId": "saved-session",
                         "snapshot": {"agent": {"provider": "codex"}},
                     }),
-                    None,
                 )?;
                 let chat = json!({"id": id, "runId": id, "agentId": "agent"});
                 db.save_conversation_boundary(&chat)?;
@@ -1333,12 +1310,16 @@ async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adop
                         expires_at: deadline,
                     });
                 }
-                saved.fresh_session = handoff.then_some(true);
                 saved.store_in(db, &id)?;
                 let execution = serde_json::from_value(json!({
                     "messageId": "new-input", "text": "Continue", "attachments": [],
                 }))?;
-                super::continue_run(db, &fixture_chat(&chat), &run, &run, execution, wakeup)?;
+                // Another coding agent takes the conversation over with a fresh session.
+                let mut snapshot = run.clone();
+                if handoff {
+                    snapshot["snapshot"]["agent"]["provider"] = "claude".into();
+                }
+                super::continue_run(db, &fixture_chat(&chat), &run, &snapshot, execution, wakeup)?;
 
                 let queued = db.run(&id)?.unwrap();
                 assert_eq!(queued["status"], RunStatus::Queued);
@@ -1376,7 +1357,6 @@ async fn a_new_message_can_start_when_antigravity_has_no_verified_session() {
                     "chatExecution": {"messageId":"initial","text":"Initial","attachments":[]},
                     "snapshot": {"agent":{"provider":"antigravity"}},
                 }),
-                None,
             )?;
             db.save_checkpoint_boundary("run", &json!({
                 "launched": true,
@@ -1427,7 +1407,6 @@ async fn later_turns_and_steering_return_only_what_never_left() {
                     "chatExecution": { "messageId": "second", "text": "Second", "attachments": [], "recovery": false },
                     "snapshot": { "agent": { "provider": "codex" } },
                 }),
-                None,
             )?;
             db.save_checkpoint_boundary("run", &json!({
                 "launched": true,
@@ -1497,7 +1476,6 @@ async fn a_turn_after_a_failure_gives_up_the_retained_environment() {
                     "chatExecution": { "messageId": "turn", "text": "Turn", "attachments": [], "recovery": false },
                     "snapshot": { "agent": { "provider": "codex" } },
                 }),
-                None,
             )?;
             let profile = serde_json::from_value(run["snapshot"]["agent"].clone())?;
             db.save_agent(&profile)?;
@@ -1558,7 +1536,7 @@ async fn compaction_runs_only_between_turns_and_keeps_the_last_reply() {
                 "chatExecution": { "messageId": "first", "text": "First", "attachments": [], "recovery": false },
                 "snapshot": { "agent": { "provider": "codex" } },
             });
-            db.add_run_fixture(&run, None)?;
+            db.add_run_fixture(&run)?;
             db.save_checkpoint_boundary("run", &json!({ "completed": true, "launched": true }))?;
             db.save_conversation_boundary(&json!({
                     "id": "chat",
@@ -1663,7 +1641,6 @@ async fn compaction_explains_why_it_is_unavailable() {
                         "sessionId": session,
                         "snapshot": { "agent": { "provider": provider } },
                     }),
-                    None,
                 )?;
                 db.save_conversation_boundary(&json!({
                         "id": id,
@@ -1691,7 +1668,6 @@ async fn compaction_explains_why_it_is_unavailable() {
             // A run that names no coding agent still shows its conversation.
             db.add_run_fixture(
                 &json!({ "id": "unnamed", "taskId": "unnamed", "createdAt": 0, "status": "succeeded" }),
-                None,
             )?;
             db.save_conversation_boundary(&json!({
                     "id": "unnamed",
@@ -1708,125 +1684,6 @@ async fn compaction_explains_why_it_is_unavailable() {
         })
         .await
         .unwrap();
-}
-
-#[tokio::test]
-async fn continuation_consumes_chat_and_checkpoint_fresh_session_requests_once() {
-    use crate::store::Store;
-
-    for checkpoint_restart in [false, true] {
-        for (isolated, native) in [(false, false), (true, false), (true, true)] {
-            let root = tempfile::tempdir().unwrap();
-            let store = Store::open(root.path()).unwrap();
-            store
-                .transaction(move |db| {
-                    let run = json!({
-                        "id": "run",
-                        "taskId": "chat",
-                        "createdAt": 0,
-                        "status": "failed",
-                        "sessionId": "old-native",
-                        "snapshot": { "agent": { "provider": "codex" } },
-                    });
-                    let run = db.add_run_fixture(&run, None)?;
-                    let profile = serde_json::from_value(run["snapshot"]["agent"].clone())?;
-                    db.save_agent(&profile)?;
-                    db.event("run", &EventKind::ChatUser, "Context to preserve", None)?;
-                    let chat = json!({
-                        "id": "chat",
-                        "runId": "run",
-                        "sessionRestartRequested": !checkpoint_restart,
-                        "agentId": crate::config::MAIN_AGENT_ID,
-                    });
-                    db.save_conversation_boundary(&chat)?;
-                    db.save_question(&serde_json::from_value(json!({
-                        "id": "old-session", "chatId":"chat", "runId":"run",
-                        "source":"cairn", "status":"pending", "blocking":true,
-                        "fields":[{"id":"field","title":"Question awaiting an answer"}],
-                    }))?)?;
-                    let mut prepared = json!({ "isolated": isolated, "workspace": "preserved" });
-                    if native {
-                        prepared["backend"] = "native".into();
-                    }
-                    db.save_checkpoint_boundary(
-                        "run",
-                        &json!({
-                            "freshSession": checkpoint_restart,
-                            "completed": true,
-                            "launched": true,
-                            "prepared": prepared,
-                            "controllerRecoveries": 2,
-                        }),
-                    )?;
-                    let message = json!({
-                        "id": "next",
-                        "chatId": "chat",
-                        "text": "Continue",
-                        "status": "queued",
-                        "createdAt": 1,
-                    });
-                    let message = db.put_message(&message)?;
-                    launch_turn(db, "chat", Some(run.clone()), message, run)?;
-                    let queued = db.run("run")?.unwrap();
-                    assert_eq!(queued["status"], "queued");
-                    assert!(queued["sessionId"].is_null());
-                    assert_eq!(queued["resumeAvailable"], false);
-                    assert!(
-                        text(&queued["chatExecution"], "context").contains("Context to preserve")
-                    );
-                    let checkpoint = db.checkpoint_boundary("run")?.unwrap();
-                    assert_eq!(checkpoint["prepared"], prepared);
-                    assert_eq!(checkpoint["launched"], false);
-                    assert_eq!(checkpoint["workspaceInitialized"], true);
-                    assert_eq!(checkpoint["freshSession"], false);
-                    assert!(checkpoint["controllerRecoveries"].is_null());
-                    let chat = db.conversation_boundary("chat")?.unwrap();
-                    assert_eq!(chat["sessionRestartRequested"], false);
-                    let question =
-                        serde_json::to_value(db.question("chat", "old-session")?.unwrap())?;
-                    assert_eq!(question["status"], "pending");
-                    assert_eq!(question["blocking"], true);
-
-                    // A later ordinary continuation resumes the newly established session.
-                    let _resumed = db.change_run(
-                        "run",
-                        crate::runs::RunChanges {
-                            session_id: Some(Some("new-native".into())),
-                            ..Default::default()
-                        },
-                    )?;
-                    let resumed = db.run("run")?.unwrap();
-                    let mut interrupted = db.checkpoint_boundary("run")?.unwrap();
-                    interrupted["completed"] = false.into();
-                    interrupted["outputInterrupted"] = true.into();
-                    db.save_checkpoint_boundary("run", &interrupted)?;
-                    continue_run(
-                        db,
-                        &chat,
-                        &resumed,
-                        &resumed,
-                        ChatExecution {
-                            message_id: "later".into(),
-                            text: "Keep going".into(),
-                            attachments: Vec::new(),
-                            recovery: false,
-                            context: None,
-                            plan: false,
-                            after_plan: false,
-                            operation: None,
-                            previous: None,
-                        },
-                    )?;
-                    let next = db.run("run")?.unwrap();
-                    assert!(db.checkpoint_boundary("run")?.unwrap()["outputInterrupted"].is_null());
-                    assert_eq!(next["sessionId"], "new-native");
-                    assert!(next["chatExecution"]["context"].is_null());
-                    Ok(())
-                })
-                .await
-                .unwrap();
-        }
-    }
 }
 
 #[test]
@@ -1879,7 +1736,7 @@ fn provider_changes_must_wait_for_the_next_turn_and_model_aliases_are_valid() {
     let mut run = run;
     run["id"] = "run".into();
     run["taskId"] = "chat".into();
-    db.add_run_fixture(&run, None).unwrap();
+    db.add_run_fixture(&run).unwrap();
     let chat = json!({ "runId": "run" });
     let mut message = parse_message(json!({
         "id": id(),
@@ -1951,17 +1808,14 @@ async fn plan_requests_cannot_steer_a_working_turn_or_run_on_opencode() {
                 ),
                 ("opencode", "opencode", "succeeded", Value::Null),
             ] {
-                db.add_run_fixture(
-                    &json!({
-                        "id": id,
-                        "taskId": id,
-                        "createdAt": 0,
-                        "status": status,
-                        "snapshot": { "agent": { "provider": provider } },
-                        "chatExecution": chat_execution,
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": id,
+                    "taskId": id,
+                    "createdAt": 0,
+                    "status": status,
+                    "snapshot": { "agent": { "provider": provider } },
+                    "chatExecution": chat_execution,
+                }))?;
             }
             let chat = |id: &str| json!({ "id": id, "runId": id, "agentId": claude });
             let (working, planning_chat, opencode) =
@@ -2163,7 +2017,7 @@ async fn a_speed_is_refused_for_turns_another_coding_agent_runs() {
                 "status": "succeeded",
                 "snapshot": { "agent": { "provider": "claude" } },
             });
-            db.add_run_fixture(&run, None)?;
+            db.add_run_fixture(&run)?;
             let new_codex = json!({ "id": "new-codex", "runId": null, "agentId": codex });
             let new_claude = json!({ "id": "new-claude", "runId": null, "agentId": claude });
             let switched = json!({ "id": "switched", "runId": "claude-run", "agentId": codex });
@@ -2209,7 +2063,7 @@ async fn a_speed_is_refused_for_turns_another_coding_agent_runs() {
                 "status": "running",
                 "snapshot": { "agent": { "provider": "codex", "speed": "priority" } },
             });
-            db.add_run_fixture(&running, None)?;
+            db.add_run_fixture(&running)?;
             let steering = json!({ "id": "steering", "runId": "codex-run", "agentId": codex });
             db.save_conversation_boundary(&steering)?;
             let switching = json!({

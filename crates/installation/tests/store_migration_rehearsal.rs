@@ -52,7 +52,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         upgraded,
         json!({
             "versionBefore": 39,
-            "versionAfter": 40,
+            "versionAfter": 41,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -66,6 +66,10 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     for (sql, expected) in [
         ("SELECT data FROM kv", "true"),
         ("SELECT data FROM records WHERE kind='node-volumes'", "{}"),
+        (
+            "SELECT data FROM records WHERE kind='environment-retirements'",
+            r#"{"id":"retirement","runId":"run","nodes":[]}"#,
+        ),
         (
             "SELECT status FROM chat_questions WHERE blocking=0",
             "cancelled",
@@ -84,8 +88,28 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         ),
         ("SELECT environment_state FROM conversations", "expired"),
         (
-            "SELECT boundary FROM runs",
+            "SELECT boundary FROM runs WHERE id='run'",
             r#"{"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity"}"#,
+        ),
+        (
+            "SELECT snapshot FROM runs WHERE id='mission-run'",
+            r#"{"task":{"id":"mission","name":"Mission"},"agent":{"id":"agent","name":"Agent","provider":"codex"}}"#,
+        ),
+        (
+            "SELECT task_name || '/' || agent_name || '/' || provider FROM runs WHERE id='mission-run'",
+            "Mission/Agent/codex",
+        ),
+        (
+            "SELECT CAST(count(*) AS TEXT) FROM runs WHERE placement_node_state IS NOT NULL",
+            "0",
+        ),
+        (
+            "SELECT group_concat(id) FROM (SELECT id FROM runs ORDER BY id)",
+            "mission-run,run",
+        ),
+        (
+            "SELECT json_object('runs',(SELECT count(*) FROM run_views),'events',(SELECT count(*) FROM pragma_foreign_key_list('events') WHERE \"table\"='runs'))",
+            r#"{"runs":2,"events":1}"#,
         ),
         (
             "SELECT state FROM run_checkpoints",
@@ -111,6 +135,12 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
             "SELECT document FROM coding_agent_configurations",
             r#"model = "configured""#,
         ),
+        (
+            "SELECT CAST(count(*) AS TEXT) FROM records WHERE kind IN ('node-backups','node-disk-grants')",
+            "0",
+        ),
+        ("SELECT group_concat(id) FROM placements", "execution"),
+        ("SELECT group_concat(id) FROM attempts", "execution"),
     ] {
         assert_eq!(read(&migrated, sql), expected, "{sql}");
     }
@@ -123,8 +153,48 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     );
 
     let reopened = store_migration::upgrade_copy(copy.path()).unwrap();
-    assert_eq!(reopened["versionBefore"], 40);
-    assert_eq!(reopened["versionAfter"], 40);
+    assert_eq!(reopened["versionBefore"], 41);
+    assert_eq!(reopened["versionAfter"], 41);
+}
+
+#[test]
+fn a_database_that_already_ran_the_v40_step_upgrades_to_the_fresh_schema() {
+    let directory = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let mut db = Connection::open(directory.path().join("manager.db")).unwrap();
+    db.execute_batch(include_str!("fixtures/v39-schema.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("fixtures/v39-state.sql"))
+        .unwrap();
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute_batch(include_str!("../src/schema_v40.sql"))
+        .unwrap();
+    tx.commit().unwrap();
+    drop(db);
+
+    let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
+    assert_eq!(upgraded["versionBefore"], 40);
+    assert_eq!(upgraded["versionAfter"], 41);
+
+    drop(Store::open(fresh.path()).unwrap());
+    let fresh = Connection::open(fresh.path().join("manager.db")).unwrap();
+    let migrated = Connection::open(directory.path().join("manager.db")).unwrap();
+    assert_eq!(schema(&migrated), schema(&fresh));
+    for (sql, expected) in [
+        (
+            "SELECT state FROM run_checkpoints",
+            r#"{"remainingMs":100}"#,
+        ),
+        ("SELECT group_concat(id) FROM placements", "execution"),
+        ("SELECT CAST(count(*) AS TEXT) FROM records", "2"),
+        (
+            "SELECT CAST(json_type(data,'$.diskAttempts') IS NULL AS TEXT) FROM records WHERE kind='environment-retirements'",
+            "1",
+        ),
+    ] {
+        assert_eq!(read(&migrated, sql), expected, "{sql}");
+    }
 }
 
 #[test]
@@ -166,7 +236,7 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    for version in [36, 37, 38, 41] {
+    for version in [36, 37, 38, 42] {
         db.pragma_update(None, "user_version", version).unwrap();
         let error = store_migration::upgrade_copy(root.path()).unwrap_err();
         assert_eq!(error.message, MESSAGE);

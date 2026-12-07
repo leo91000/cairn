@@ -390,7 +390,7 @@ resume and retry columns. `RunSnapshot` freezes the mission, agent, projects and
 skills used for that execution. `RunChanges` applies typed assignments under the
 existing SQLite actor transaction; a savepoint also rolls back a failed assignment
 when its caller handles the error and commits the outer transaction. The active
-mission unique index and admission dedupe key remain authoritative.
+conversation unique index remains authoritative.
 
 The shared run registry owns `run_task`, `retry_run`, `cancel_run`, `cleanup_run`,
 `list_runs`, `get_run` and `read_run_content`, beside the existing `resume_run`.
@@ -768,7 +768,7 @@ apps, HTTP, public MCP, `cairn_installation` and their generated contracts. Task
 storage limits remain available with their existing authorization.
 `NodeRuntimeSettings` is the shared contract for the retained disconnection and
 shutdown deadlines on HTTP, public MCP, `cairn_installation` and both apps.
-`NodeStoragePolicy` retains only memory cache and free disk reserve controls.
+`NodeStoragePolicy` holds only the free disk reserve controls.
 
 Constrained
 `WITHOUT ROWID` tables keyed by account replace prefix scans of KV.

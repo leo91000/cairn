@@ -229,10 +229,12 @@ async fn additional_nodes_enroll_directly_and_keep_their_channel_outside_the_rel
             "capabilities": {
                 "os": "linux",
                 "arch": "x86_64",
+                "backend": "firecracker",
                 "kvm": true,
                 "cpu": 4,
                 "memoryMiB": 8192,
                 "diskMiB": 32768,
+                "diskTotalMiB": 32768,
             },
         }))
         .send()

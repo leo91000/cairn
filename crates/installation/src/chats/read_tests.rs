@@ -192,24 +192,21 @@ async fn lightweight_cards_match_full_execution_metadata() {
                     });
                     db.admit_run(&state, None, &json!({
                         "contextUsage": { "contextTokens": 42, "contextWindow": 100, "estimated": true },
-                        "restoredAt": 1, "suspendedByExclusive": reservation,
+                        "suspendedByExclusive": reservation,
                         "chatExecution": { "operation": if index == 1 { "compact" } else { "message" } },
                         "sideQuestions": fresh,
-                    }), None)?;
+                    }))?;
                     db.0.execute("UPDATE runs SET snapshot=? WHERE id=?", rusqlite::params![
                         json!({ "agent": { "provider": provider, "instructions": "x".repeat(128 * 1024) } }).to_string(), id,
                     ])?;
                     db.0.execute("INSERT INTO run_checkpoints(run_id,state) VALUES(?,?)", rusqlite::params![
-                        id, json!({ "freshSession": fresh, "prepared": { "fixture": "y".repeat(128 * 1024) } }).to_string(),
+                        id, json!({ "prepared": { "fixture": "y".repeat(128 * 1024) } }).to_string(),
                     ])?;
                     let chat: Conversation = serde_json::from_value(json!({ "id": id, "runId": id, "agentName": "Retained agent" }))?;
                     let full_run = db.run(&id)?;
                     let expected = conversation_view_with_run(db, chat.clone(), full_run.as_ref())?;
                     let actual = conversation_view(db, chat)?;
                     assert_eq!(serde_json::to_value(&actual)?, serde_json::to_value(expected)?, "{id}");
-                    if status == "succeeded" && provider == "codex" {
-                        assert_eq!(actual.compaction.unwrap().available, !fresh);
-                    }
                 }
             }
         }
@@ -228,7 +225,7 @@ async fn lightweight_cards_match_full_execution_metadata() {
                 "chatExecution": { "operation": "message" }, "sideQuestions": true,
                 "sideQuestionsCompacting": compacting,
                 "sideQuestionsClosed": closed,
-            }), None)?;
+            }))?;
             db.0.execute("UPDATE runs SET snapshot=? WHERE id=?", rusqlite::params![
                 json!({ "agent": { "provider": "claude" } }).to_string(), id,
             ])?;
@@ -266,7 +263,7 @@ async fn lightweight_runs_keep_the_plan_boundary_of_the_turn() {
             ] {
                 let state =
                     serde_json::from_value(json!({ "id": id, "taskId": id, "status": "running" }))?;
-                db.admit_run(&state, None, &json!({ "chatExecution": execution }), None)?;
+                db.admit_run(&state, None, &json!({ "chatExecution": execution }))?;
                 let full = db.run(id)?.unwrap();
                 let light = db.conversation_run(id)?.unwrap();
                 assert_eq!(planning(&light), planning(&full), "{id}");
@@ -379,7 +376,7 @@ async fn answers_preserve_choice_order_and_saved_privacy() {
                     "status": "running",
                     "createdAt": 1,
                 }))?;
-                db.admit_run(&state, None, &json!({}), None)?;
+                db.admit_run(&state, None, &json!({}))?;
                 db.save_conversation_boundary(&json!({
                     "id": chat_seed,
                     "runId": run_seed,

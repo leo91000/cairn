@@ -216,9 +216,6 @@ pub struct RunCheckpoint {
     /// A recovery already charged to the budget, bound to the stopped attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub controller_recovery_reservation: Option<String>,
-    /// A paid move recovery that reached its destination, bound to the stopped attempt.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub move_recovery_reservation: Option<String>,
     /// A provider retry already scheduled and charged to this attempt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_retry_reservation: Option<String>,
@@ -230,8 +227,6 @@ pub struct RunCheckpoint {
     pub capacity_retry_at: Option<i64>,
     #[serde(default, with = "nullable", skip_serializing_if = "Option::is_none")]
     pub settled: Nullable<Settled>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fresh_session: Option<bool>,
     /// The node domain owns the resource negotiation at this boundary (A9/A10).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<crate::nodes::Resources>,
@@ -403,7 +398,6 @@ impl RunCheckpoint {
         }
         if let Some(chat) = db.conversation_for_run(run_id)?
             && chat.lifecycle == cairn_contracts::ConversationLifecycle::Active
-            && !chat.session_restart_requested
             && let Some(wake) = chat.wakeup
             && wake.message_id.as_deref() == run["chatExecution"]["messageId"].as_str()
         {
@@ -576,18 +570,7 @@ impl RunCheckpoint {
     }
 
     /// A display decision must not decode the retained workspace, tool sources,
-    /// process identity and recovery state merely to inspect this flag.
-    pub(crate) fn compaction_flags_in(db: &Db<'_>, run_id: &str) -> Result<(bool, bool)> {
-        let flags = db.0.prepare_cached(
-            "SELECT json_extract(state,'$.freshSession'), json_extract(state,'$.heldEnvironment.expiresAt') FROM run_checkpoints WHERE run_id=?",
-        )?.query_row([run_id], |row| {
-            let fresh: Option<bool> = row.get(0)?;
-            let deadline: Option<i64> = row.get(1)?;
-            Ok((fresh.unwrap_or(false), deadline.is_some_and(|deadline| now() >= deadline)))
-        }).optional()?;
-        Ok(flags.unwrap_or_default())
-    }
-
+    /// process identity and recovery state merely to inspect the hold.
     pub(crate) fn held_deadline_elapsed_in(db: &Db<'_>, run_id: &str, at: i64) -> Result<bool> {
         let deadline: Option<Option<i64>> = db
             .0
@@ -1521,7 +1504,6 @@ impl RunCheckpoint {
         self.provider_retry_not_before = None;
         self.reset_finalization_observation();
         self.controller_recovery_reservation = None;
-        self.move_recovery_reservation = None;
         self.provider_retry_reservation = None;
     }
 
@@ -2103,7 +2085,6 @@ mod tests {
             "settled": null,
             "prepared": { "isolated": true, "backend": "firecracker" },
             "runnerId": "runner",
-            "freshSession": true,
             "administrativePauseObservation": {"attempt":"attempt", "totalMs":123},
         });
         let checkpoint = RunCheckpoint::from_value(stored.clone()).unwrap();
@@ -2151,7 +2132,6 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({ "id": "deadline-fixture", "taskId": "deadline", "status": "running" }),
-                    None,
                 )?;
                 Ok(())
             })
@@ -2218,7 +2198,6 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({ "id": "budget-fixture", "taskId": "budget", "status": "running" }),
-                    None,
                 )?;
                 Ok(())
             })
@@ -2264,7 +2243,6 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({ "id": "paid-binding", "taskId": "task", "status": "running" }),
-                    None,
                 )?;
                 Ok(())
             })
@@ -2321,7 +2299,6 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({ "id": "replacement", "taskId": "task", "status": "running" }),
-                    None,
                 )?;
                 Ok(())
             })
@@ -2354,7 +2331,6 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                     &json!({ "id": "pause-decision", "taskId": "pause", "status": "running" }),
-                    None,
                 )?;
                 Ok(())
             })
@@ -2390,7 +2366,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
         store.transaction(|db| {
-            db.add_run_fixture(&json!({ "id": "ownership", "taskId": "task", "status": "queued", "recoveryPending": true, "nodeId": "node-a" }), None)?;
+            db.add_run_fixture(&json!({ "id": "ownership", "taskId": "task", "status": "queued", "recoveryPending": true, "nodeId": "node-a" }))?;
             Ok(())
         }).await.unwrap();
         let saved = RunCheckpoint::from_value(json!({
@@ -2487,10 +2463,7 @@ mod tests {
         let store = Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({ "id": "run", "taskId": "task", "status": "queued" }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({ "id": "run", "taskId": "task", "status": "queued" }))?;
                 Ok(())
             })
             .await

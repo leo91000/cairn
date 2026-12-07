@@ -40,7 +40,6 @@ pub(crate) fn resumable(chat: &Conversation, run: Option<&Value>) -> bool {
     chat.wakeup.is_some()
         && chat.lifecycle == ConversationLifecycle::Active
         && !chat.paused
-        && !chat.session_restart_requested
         && run.is_some_and(|run| {
             run["status"] == RunStatus::Succeeded
                 && run["cancelRequestedAt"].is_null()

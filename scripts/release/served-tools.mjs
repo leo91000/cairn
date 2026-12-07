@@ -43,8 +43,7 @@ async function content(fetch, url, digest, headers) {
 }
 
 // The agent tool versions of the installation image production serves, read from
-// that immutable image's configuration, so CI can qualify a rollback to it. Images
-// built before a tool was resolved do not name it.
+// that immutable image's configuration, so CI can qualify a rollback to it.
 export async function servedTools(publicUrl, { fetch = globalThis.fetch } = {}) {
   const release = JSON.parse(await request(fetch, new URL('/install/release', publicUrl)))
   const [, name, digest] = /^ghcr\.io\/([a-z0-9._-]+\/[a-z0-9._-]+)@(sha256:[a-f0-9]{64})$/.exec(release?.image ?? '') ?? []
@@ -65,10 +64,13 @@ export async function servedTools(publicUrl, { fetch = globalThis.fetch } = {}) 
   return Object.fromEntries(Object.entries(environment).filter(([, variable]) => variables.get(variable)).map(([tool, variable]) => [tool, variables.get(variable)]))
 }
 
-// The engine releases a rollback to the served image would run. An image built
-// before an engine was resolved shipped that engine's `legacy` release.
+// The engine releases a rollback to the served image would run.
 export function rollbackTargets(tools) {
-  return Object.fromEntries(Object.entries(engines).filter(([, engine]) => engine.legacy).map(([tool, engine]) => [tool, tools[tool] ?? engine.legacy]))
+  return Object.fromEntries(['claude', 'opencode'].map((tool) => {
+    if (!tools[tool])
+      throw new Error(`The served image does not record its ${engines[tool].name} release`)
+    return [tool, tools[tool]]
+  }))
 }
 
 // The release CI resumes sessions with in both directions, or null when no rollback

@@ -148,7 +148,7 @@ pub async fn reconfigure(service: &mut Arc<Service>, change: impl FnOnce(&mut Co
 pub async fn add_run(store: &Store, record: &Value) {
     let record = record.clone();
     store
-        .write(move |db| db.add_run_fixture(&record, None))
+        .write(move |db| db.add_run_fixture(&record))
         .await
         .unwrap();
 }

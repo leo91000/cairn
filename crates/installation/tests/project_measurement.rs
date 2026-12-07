@@ -904,8 +904,7 @@ impl StorageEntity for MeasuredRun {
             for field in cairn_installation::runs::RUN_FIELDS {
                 boundary.as_object_mut().unwrap().remove(*field);
             }
-            db.admit_run(&state, Some(&snapshot), &boundary, None)
-                .unwrap();
+            db.admit_run(&state, Some(&snapshot), &boundary).unwrap();
         }
         db.audit(Self::SAVE, &json!({"id": id})).unwrap();
     }
@@ -1043,7 +1042,6 @@ async fn node_storage_layouts() {
                 memory_mi_b: 65536,
                 disk_mi_b: 262144,
                 disk_total_mi_b: 1048576,
-                native_mode_protocol: 1,
             };
             ExecutionNode {
                 id: NodeId(uuid::Uuid::from_u128((4_u128 << 76) | (2_u128 << 62) | n)),

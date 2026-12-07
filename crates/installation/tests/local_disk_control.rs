@@ -1,11 +1,9 @@
 use cairn_installation::{
     config::id,
-    nodes::snapshots,
     storage::{image, policy::Policy},
 };
 use serde_json::{Value, json};
 use std::{
-    io::{Seek, SeekFrom, Write},
     path::Path,
     sync::{
         Arc,
@@ -20,38 +18,6 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-
-const MIB: u64 = 1024 * 1024;
-
-#[tokio::test]
-async fn holes_are_indexed_as_zero_blocks_without_reading_them() {
-    let root = TempDir::new().unwrap();
-    let disk = root.path().join("disk");
-    // A 1 GiB sparse disk with data in two places, like a mostly empty VM disk.
-    let mut file = std::fs::File::create(&disk).unwrap();
-    file.set_len(1024 * MIB).unwrap();
-    file.seek(SeekFrom::Start(3 * MIB)).unwrap();
-    file.write_all(b"workspace").unwrap();
-    file.seek(SeekFrom::Start(700 * MIB)).unwrap();
-    file.write_all(&[7; 4096]).unwrap();
-    file.sync_all().unwrap();
-    let manifest = snapshots::index(&disk).await.unwrap();
-    snapshots::validate(&manifest).unwrap();
-    let hashed = manifest["blocks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|b| b["hash"].is_string())
-        .map(|b| b["offset"].as_u64().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(hashed, vec![0, 700 * MIB / (4 * MIB) * 4 * MIB]);
-    // Only allocated extents are read, not the whole logical size.
-    assert!(
-        manifest["localBytesRead"].as_u64().unwrap() <= 16 * MIB,
-        "{}",
-        manifest["localBytesRead"]
-    );
-}
 
 /// How a VM controller command is exercised, and which acknowledgement is lost.
 #[derive(Clone, Copy)]
@@ -102,7 +68,6 @@ fn reserve(reserve_mi_b: u64) -> Policy {
     Policy {
         reserve_mi_b,
         reserve_percent: 1,
-        ..Policy::default()
     }
 }
 

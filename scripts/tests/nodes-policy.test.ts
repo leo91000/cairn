@@ -45,14 +45,12 @@ it('formats node sizes, recovery ages and blocking reasons for people', () => {
     imageDigest: null,
     updateError: null,
     retainedRuns: null,
-    diskGrowthProtocol: null,
     diskCapacity: null,
     occupiedSlots: 0,
     availableSlots: 4,
     staleDisks: { count: 0, diskMiB: 0 },
     diskAccounting: null,
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -68,7 +66,6 @@ it('formats node sizes, recovery ages and blocking reasons for people', () => {
     capabilities: {
       backend: 'firecracker',
 
-      nativeModeProtocol: 0,
       diskTotalMiB: 0,
       os: 'linux',
       arch: 'x86_64',

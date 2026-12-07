@@ -764,7 +764,7 @@ async fn neither_agent_interface_can_review_an_administrator_node() {
     for _ in 0..2 {
         let node = cairn_installation::config::id();
         s.store.put_node_fixture(json!({
-            "id": node, "capabilities": { "backend": "native", "nativeModeProtocol": 1 },
+            "id": node, "capabilities": { "backend": "native" },
             "nativeModeRequest": { "mode": "administrator", "generation": cairn_installation::config::id() },
             "nativeReviewedAgents": [],
         })).await.unwrap();
@@ -1076,7 +1076,6 @@ async fn installation_resume_selection_authorizes_target_before_catalog_discover
     let conversation = s.chat_detail(&chat_id).await.unwrap();
     let target_id = text(&conversation, "runId").to_owned();
     let queued = s.store.run(&target_id).await.unwrap();
-    assert_eq!(queued["trigger"], "chat");
     assert_eq!(queued["chatExecution"]["messageId"], turn_id);
     assert_eq!(
         queued["snapshot"]["agent"]["access"]["nodes"],

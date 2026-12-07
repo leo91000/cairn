@@ -84,7 +84,6 @@ class SignalJourneyTest {
             id = "failed-run",
             taskId = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
             status = "failed",
-            trigger = "chat",
             startedAt = now - 7_200_000,
             finishedAt = now - 7_000_000,
             snapshot = Snapshot(task = daily, agent = main),
@@ -254,7 +253,6 @@ class SignalJourneyTest {
                                                         .removeSuffix("/stream"),
                                                 taskId = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
                                                 status = "running",
-                                                trigger = "chat",
                                                 snapshot =
                                                     Snapshot(
                                                         task = daily,

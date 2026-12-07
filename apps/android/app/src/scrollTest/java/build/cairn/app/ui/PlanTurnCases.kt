@@ -115,7 +115,7 @@ abstract class PlanTurnCases {
                     id = CHAT,
                     title = "Plan avec pièce refusée",
                     agentId = MAIN_AGENT_ID,
-                    run = Run(id = "run", taskId = CHAT, status = "succeeded", trigger = "chat"),
+                    run = Run(id = "run", taskId = CHAT, status = "succeeded"),
                 )
             val proposal =
                 RunEvent(
@@ -193,7 +193,6 @@ abstract class PlanTurnCases {
                             id = "run",
                             taskId = CHAT,
                             status = "succeeded",
-                            trigger = "chat",
                             snapshot =
                                 Snapshot(
                                     task =
@@ -376,7 +375,6 @@ abstract class PlanTurnCases {
                             id = "run",
                             taskId = CHAT,
                             status = "succeeded",
-                            trigger = "chat",
                             snapshot =
                                 Snapshot(
                                     task =
@@ -503,7 +501,7 @@ abstract class PlanTurnCases {
                     id = CHAT,
                     title = "Reprise du plan",
                     agentId = MAIN_AGENT_ID,
-                    run = Run(id = "run", taskId = CHAT, status = "succeeded", trigger = "chat"),
+                    run = Run(id = "run", taskId = CHAT, status = "succeeded"),
                 )
             fun proposal(id: Long) =
                 RunEvent(
@@ -589,7 +587,7 @@ abstract class PlanTurnCases {
                     title = "Révision du plan",
                     agentId = MAIN_AGENT_ID,
                     paused = status == "queued",
-                    run = Run(id = "run", taskId = CHAT, status = runStatus, trigger = "chat"),
+                    run = Run(id = "run", taskId = CHAT, status = runStatus),
                     messages =
                         if (status == null) emptyList()
                         else
@@ -856,7 +854,6 @@ abstract class PlanTurnCases {
                             "/api/installations/fixture/api/chats/$CHAT" ->
                                 wireJson.encodeToString(chat)
                             "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
-                            "/api/installations/fixture/api/tasks" -> """{"tasks":[]}"""
                             "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
                             "/api/installations/fixture/api/overview" -> "{}"
                             else ->

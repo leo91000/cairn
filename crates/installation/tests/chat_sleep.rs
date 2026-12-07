@@ -468,8 +468,9 @@ async fn queued_follow_ups_are_not_held_by_a_wakeup_that_cannot_resume() {
         .unwrap();
     f.schedule().await;
     f.finish().await;
+    // A wakeup scheduled by another turn cannot resume this one.
     let mut chat = f.service.conversation_boundary(&f.chat).await.unwrap();
-    chat["sessionRestartRequested"] = true.into();
+    chat["wakeup"]["messageId"] = id().into();
     f.service
         .store
         .save_conversation_boundary(chat)
@@ -521,12 +522,7 @@ async fn delay_rejects_invalid_inputs_and_pending_steering() {
 
 #[tokio::test]
 async fn common_questionnaires_survive_replacing_the_native_session() {
-    for (provider, fresh_session, expected_pending) in [
-        ("codex", false, 1),
-        ("opencode", false, 1),
-        ("claude", false, 1),
-        ("codex", true, 1),
-    ] {
+    for provider in ["codex", "opencode", "claude"] {
         let f = Fixture::new().await;
         let question = "a".repeat(64);
         f.service
@@ -546,16 +542,6 @@ async fn common_questionnaires_survive_replacing_the_native_session() {
             .await
             .unwrap();
         f.finish().await;
-        if fresh_session {
-            f.service
-                .store
-                .save_checkpoint_boundary(
-                    &f.run,
-                    json!({ "completed": true, "launched": true, "freshSession": true }),
-                )
-                .await
-                .unwrap();
-        }
         let model = if provider == "opencode" {
             "opencode/fixture"
         } else {
@@ -581,10 +567,7 @@ async fn common_questionnaires_survive_replacing_the_native_session() {
             "provider={provider}: {detail}"
         );
         assert_eq!(detail["run"]["snapshot"]["agent"]["provider"], provider);
-        assert_eq!(
-            detail["pendingQuestions"], expected_pending,
-            "provider={provider}, fresh_session={fresh_session}"
-        );
+        assert_eq!(detail["pendingQuestions"], 1, "provider={provider}");
         assert_eq!(detail["questions"][0]["status"], "pending");
         f.service
             .question_answer(

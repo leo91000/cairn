@@ -231,7 +231,6 @@ mod tests {
     fn omitted_resume_rejects_only_a_catalog_hidden_saved_opencode_auto_model() {
         let run = serde_json::json!({
             "status": "cancelled",
-            "trigger": "chat",
             "resumeAvailable": true,
             "workspaceCleanedAt": null,
             "snapshot": { "agent": { "provider": "opencode", "model": "auto/retired-model" } },

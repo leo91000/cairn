@@ -406,10 +406,6 @@ pub struct Chat {
     #[serde(deserialize_with = "nullable_wire")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     pub read_at: Option<i64>,
-    #[serde(default)]
-    pub session_restart_requested: bool,
-    #[serde(default)]
-    pub can_request_new_session: bool,
     /// The last turn's own message went back to its author: that turn cannot be resumed,
     /// and sending the message again continues the conversation (ADR-0091).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

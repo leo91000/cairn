@@ -24,13 +24,13 @@ async fn preparation_fixture(root: &Path) -> (Arc<Service>, Value) {
         .unwrap();
     let id = crate::config::id();
     let record = json!({
-        "id": id, "taskId": id, "status": "running", "trigger": "chat",
+        "id": id, "taskId": id, "status": "running",
         "snapshot": { "agent": agent, "task": { "id": id }, "projects": [] },
     });
     let run = service
         .store
         .transaction(move |db| {
-            let run = db.add_run_fixture(&record, None)?;
+            let run = db.add_run_fixture(&record)?;
             db.save_conversation_boundary(
                 &json!({ "id": record["taskId"], "runId": record["id"] }),
             )?;
@@ -281,10 +281,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                                     .is_some_and(|until| until > node_boot_ms
                                         && until < node_boot_ms + 65_000)
                             );
-                            assert_eq!(
-                                request_id,
-                                format!("turn-storage-gate:{}", plan["turnId"].as_str().unwrap())
-                            );
+                            assert_eq!(request_id, plan["turnId"].as_str().unwrap());
                             if stop_during_native {
                                 requested.cancel();
                                 return std::future::pending::<Response>().await;
@@ -2223,7 +2220,7 @@ async fn active_clean_exit_requires_managed_provider_completion() {
             let run_fixture = json!({ "id": id, "taskId": id, "status": "running" });
             service
                 .store
-                .transaction(move |db| db.add_run_fixture(&run_fixture, None).map(|_| ()))
+                .transaction(move |db| db.add_run_fixture(&run_fixture).map(|_| ()))
                 .await
                 .unwrap();
             let saved = RunCheckpoint::from_value(json!({

@@ -125,7 +125,7 @@ impl App {
         self.service
             .store
             .transaction(move |db| {
-                db.add_run_fixture(&record, None)?;
+                db.add_run_fixture(&record)?;
                 db.event(&run, &EventKind::ChatUser, &context, payload.as_ref())?;
                 Ok(())
             })
@@ -357,160 +357,6 @@ async fn deletion_waits_for_running_agents_before_removing_their_files() {
 }
 
 #[tokio::test]
-async fn incompatible_restored_session_requires_consent_and_never_restarts_on_its_own() {
-    let app = App::new().await;
-    let mut chat = app.create_chat().await;
-    let run = id();
-    chat["runId"] = run.clone().into();
-    chat["paused"] = true.into();
-    app.add_finished_run(
-        &run,
-        RunStatus::Failed,
-        json!({ "sessionId": "old-native", "restoredAt": 10 }),
-        "Context to preserve",
-    )
-    .await;
-    app.service
-        .store
-        .save_conversation_boundary(chat.clone())
-        .await
-        .unwrap();
-    common::set_checkpoint(
-        &app.service.store,
-        &run,
-        json!({ "prepared": { "workspace": "preserved" }, "launched": true }),
-    )
-    .await;
-    let path = format!("{}/new-session", chat_path(&chat));
-    assert_eq!(
-        app.request("POST", &path, json!({})).await.0,
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        app.request("POST", &path, json!({ "confirm": true }))
-            .await
-            .0,
-        StatusCode::OK
-    );
-    let pause = format!("{}/pause", chat_path(&chat));
-    assert_eq!(
-        app.request("POST", &pause, json!({ "paused": false }))
-            .await
-            .0,
-        StatusCode::OK
-    );
-    app.tick().await;
-    let (_, run) = app.get(&format!("/api/runs/{run}")).await;
-    assert_ne!(run["status"], RunStatus::Queued);
-    assert_ne!(run["status"], RunStatus::Running);
-    assert!(run["sessionId"].is_null());
-}
-
-#[tokio::test]
-async fn fresh_session_availability_uses_restored_runs_and_keeps_its_lifetime() {
-    for historical_chat in [false, true] {
-        let app = App::new().await;
-        let mut chat = app.create_chat().await;
-        let run = id();
-        chat["runId"] = run.clone().into();
-        app.add_finished_run(&run, RunStatus::Failed, json!({}), "History")
-            .await;
-        app.service
-            .store
-            .save_conversation_boundary(chat.clone())
-            .await
-            .unwrap();
-        if historical_chat {
-            app.service
-                .store
-                .update_run_boundary_fixture(&run, json!({ "restoredAt": 10 }))
-                .await
-                .unwrap();
-        }
-        let path = chat_path(&chat);
-        assert_eq!(
-            app.get(&path).await.1["canRequestNewSession"],
-            historical_chat
-        );
-        if !historical_chat {
-            assert_eq!(
-                app.request(
-                    "POST",
-                    &format!("{path}/new-session"),
-                    json!({ "confirm": true })
-                )
-                .await
-                .0,
-                StatusCode::CONFLICT
-            );
-            app.service
-                .store
-                .update_run_boundary_fixture(&run, json!({ "restoredAt": 10 }))
-                .await
-                .unwrap();
-        }
-        for (status, available) in [
-            ("failed", true),
-            ("succeeded", false),
-            ("running", false),
-            ("interrupted", true),
-            ("failed", true),
-        ] {
-            app.service
-                .store
-                .change_run(
-                    &run,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(RunStatus::parse(status).unwrap()),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            assert_eq!(app.get(&path).await.1["canRequestNewSession"], available);
-            assert_eq!(app.get(CHATS).await.1[0]["canRequestNewSession"], available);
-        }
-        // No checkpoint access is needed to record the durable request.
-        assert_eq!(
-            app.request(
-                "POST",
-                &format!("{path}/new-session"),
-                json!({ "confirm": true })
-            )
-            .await
-            .0,
-            StatusCode::OK
-        );
-        assert_eq!(app.get(&path).await.1["canRequestNewSession"], false);
-        // A lost HTTP response can cause the same confirmation to be retried.
-        let (status, pending) = app
-            .request(
-                "POST",
-                &format!("{path}/new-session"),
-                json!({ "confirm": true }),
-            )
-            .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(pending["sessionRestartRequested"], true);
-        assert_eq!(pending["paused"], true);
-        let mut chat = app
-            .service
-            .store
-            .conversation_boundary(text(&chat, "id"))
-            .await
-            .unwrap()
-            .unwrap();
-        chat["lifecycle"] = "trash".into();
-        app.service
-            .store
-            .save_conversation_boundary(chat)
-            .await
-            .unwrap();
-        assert_eq!(app.get(&path).await.1["canRequestNewSession"], false);
-    }
-}
-
-#[tokio::test]
 async fn inactivity_never_archives_even_with_an_old_enabled_policy() {
     let app = App::new().await;
     let mut chat = app.create_chat().await;
@@ -610,7 +456,6 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
         let mut chat = app.create_chat().await;
         let run = id();
         let node = id();
-        let grant = id();
         app.add_finished_run(
             &run,
             RunStatus::Succeeded,
@@ -634,14 +479,6 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
         app.service
             .store
             .save_checkpoint_boundary(&run, json!({ "nodeId": node }))
-            .await
-            .unwrap();
-        app.service
-            .store
-            .put(
-                "node-disk-grants",
-                json!({ "id": grant, "runId": run, "nodeId": node }),
-            )
             .await
             .unwrap();
         if recorded_volume {
@@ -674,14 +511,6 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
             assert!(
                 app.service
                     .store
-                    .get("node-disk-grants", &grant)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                app.service
-                    .store
                     .get("node-volumes", &format!("{run}:{node}"))
                     .await
                     .unwrap()
@@ -691,14 +520,6 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
         } else {
             assert_eq!(app.get(&path).await.0, StatusCode::OK);
             assert!(directory.join("private.txt").exists());
-            assert!(
-                app.service
-                    .store
-                    .get("node-disk-grants", &grant)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
             assert!(
                 app.service
                     .store
@@ -1023,35 +844,12 @@ async fn interrupted_environment_retirement_accepts_messages_and_retries_after_p
         .save_conversation_boundary(chat.clone())
         .await
         .unwrap();
-    let retiring_run = run.clone();
-    app.service
-        .store
-        .transaction(move |db| {
-            for kind in ["node-backups", "node-disk-grants"] {
-                db.put(
-                    kind,
-                    &json!({ "id": format!("{kind}-old"), "runId": retiring_run }),
-                )?;
-                db.put(
-                    kind,
-                    &json!({ "id": format!("{kind}-kept"), "runId": "different-run" }),
-                )?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
     app.service.cleanup_conversations().await.unwrap();
     let detail = app.get(&chat_path(&chat)).await.1;
     assert_eq!(detail["environmentState"], "expired");
     assert_eq!(detail["environmentExpirationCause"], "inactivity");
     assert!(detail["environmentError"].is_null());
     app.service.retire_environments().await.unwrap();
-    for kind in ["node-backups", "node-disk-grants"] {
-        let records = app.service.store.list(kind).await.unwrap();
-        assert_eq!(records.len(), 1, "{kind}");
-        assert_eq!(records[0]["id"], format!("{kind}-kept"));
-    }
     let detail = app.get(&chat_path(&chat)).await.1;
     assert!(detail["environmentError"].is_string());
     assert_eq!(

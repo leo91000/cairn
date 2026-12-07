@@ -121,7 +121,7 @@ each new turn, after its current policy is checked. No daemon runs between turns
 Images, BuildKit cache, named volumes and stopped container metadata reside in
 `/docker` on the conversation's quota-backed directory. Runtime sockets, PIDs,
 network namespaces and processes are ephemeral. They never travel in checkpoints.
-Local consolidation is crash consistent; completed turns fence all processes and
+The local directory is crash consistent; completed turns fence all processes and
 flush/unmount before sealing. A crash can lose unflushed pages, including database
 transactions not yet synced by a container. The disk remains local to its node;
 losing the node loses its working files.

@@ -110,12 +110,7 @@ fn observation_reply_matches(
                 request_id: returned,
                 ..
             },
-        ) => {
-            request_id == returned
-                && request_id
-                    .starts_with(crate::background_jobs::protocol::RESUME_WITH_STORAGE_GATE)
-                && plan["nativeResumeQuotaRequired"] == true
-        }
+        ) => request_id == returned && plan["nativeResumeQuotaRequired"] == true,
         (
             Request::ResumeTurn { request_id, .. },
             Event::Accepted {
@@ -244,7 +239,6 @@ pub(super) enum Retirement<'a> {
 
 pub(super) fn completed_chat(db: &Db<'_>, run: &cairn_contracts::RunState) -> Result<bool> {
     Ok(run.status == RunStatus::Succeeded
-        && run.trigger == "chat"
         && db
             .conversation_for_run(&run.id)?
             .is_some_and(|chat| chat.wakeup.is_none()))
@@ -304,7 +298,7 @@ pub(super) fn settle_retirement(
             db.event(id, &EventKind::Error, message, None)?;
             Settled::failure(RunStatus::Failed, message)
         }
-    } else if run.status == RunStatus::Succeeded && run.trigger == "chat" {
+    } else if run.status == RunStatus::Succeeded {
         if let Some(attempt) = saved.runner_id().map(str::to_owned) {
             saved.remember_native_wake(db, id, &attempt, held_deadline)?;
         }
@@ -510,15 +504,12 @@ impl ObservationRetry<'_> {
 pub(super) enum ObservationRequest<'a> {
     LookupJob(&'a str),
     JobStatus(&'a str),
-    LegacyJobStatus(&'a str),
     Activity,
 }
 
 impl ObservationRequest<'_> {
     fn request(&self) -> crate::background_jobs::protocol::Request {
-        use crate::background_jobs::protocol::{
-            ACTIVITY_WITH_DISK_RECOVERY, JOB_STATUS_WITH_RECOVERY, Request,
-        };
+        use crate::background_jobs::protocol::Request;
         let request_id = crate::config::id();
         match self {
             Self::LookupJob(call_id) => Request::LookupJob {
@@ -526,16 +517,10 @@ impl ObservationRequest<'_> {
                 call_id: (*call_id).into(),
             },
             Self::JobStatus(job_id) => Request::JobStatus {
-                request_id: format!("{JOB_STATUS_WITH_RECOVERY}{request_id}"),
-                job_id: (*job_id).into(),
-            },
-            Self::LegacyJobStatus(job_id) => Request::JobStatus {
                 request_id,
                 job_id: (*job_id).into(),
             },
-            Self::Activity => Request::Activity {
-                request_id: format!("{ACTIVITY_WITH_DISK_RECOVERY}{request_id}"),
-            },
+            Self::Activity => Request::Activity { request_id },
         }
     }
 }
@@ -547,14 +532,7 @@ pub(crate) async fn observe_job_status(
     attempt: &str,
     job: &str,
 ) -> Result<crate::background_jobs::protocol::Event> {
-    observe(
-        s,
-        run,
-        attempt,
-        ObservationRequest::LegacyJobStatus(job),
-        None,
-    )
-    .await
+    observe(s, run, attempt, ObservationRequest::JobStatus(job), None).await
 }
 
 pub(super) async fn observe(
@@ -573,9 +551,7 @@ pub(super) async fn observe(
     // while the manager was reading the response.
     if matches!(
         request,
-        ObservationRequest::LookupJob(_)
-            | ObservationRequest::JobStatus(_)
-            | ObservationRequest::LegacyJobStatus(_)
+        ObservationRequest::LookupJob(_) | ObservationRequest::JobStatus(_)
     ) {
         record_job_control_failure(s, text(run, "id"), attempt, &result).await;
     }
@@ -833,7 +809,6 @@ async fn read_native_disk_activity(
     match response {
         Ok(Event::Activity { disk, .. }) => Ok(disk),
         Ok(_) => Err(crate::background_jobs::protocol::invalid_control_frame()),
-        Err(error) if error.is_not_found() => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -1239,7 +1214,7 @@ async fn request_after_preparation(
             ENVIRONMENT_REQUEST_TIMEOUT
         });
     on_dispatch().await?;
-    let response = environment_response(dispatch, id, attempt, route, request);
+    let response = environment_response(dispatch, id, attempt, request);
     if let Some(cancel) = cancel {
         // The dispatch marker has already committed. Let Stop proceed to the
         // normal controller fence without waiting for the original HTTP reply.
@@ -1257,10 +1232,9 @@ async fn environment_response(
     dispatch: reqwest::RequestBuilder,
     id: &str,
     attempt: &str,
-    route: &str,
     request: &crate::background_jobs::protocol::Request,
 ) -> Result<crate::background_jobs::protocol::Event> {
-    use crate::background_jobs::protocol::{NATIVE_DISK_RECEIPTS_PATH, Request};
+    use crate::background_jobs::protocol::Request;
 
     let response = dispatch.send().await.map_err(|error| {
         tracing::debug!(
@@ -1275,11 +1249,6 @@ async fn environment_response(
         )
     })?;
     let status = response.status();
-    if route == NATIVE_DISK_RECEIPTS_PATH && status == reqwest::StatusCode::NOT_FOUND {
-        return Err(Error::not_found(
-            "Controller has no native disk receipt endpoint.",
-        ));
-    }
     if !status.is_success() && status != reqwest::StatusCode::BAD_GATEWAY {
         let transport_unavailable = response
             .headers()
@@ -1303,13 +1272,12 @@ async fn environment_response(
         if status == reqwest::StatusCode::BAD_GATEWAY {
             use crate::background_jobs::protocol::{
                 CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME, RESUME_DEADLINE_ELAPSED,
-                RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE,
+                RESUME_PAUSED_BY_STORAGE,
             };
 
             let body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
             let message = "Execution controller failed to complete the control request.";
-            if matches!(request, Request::ResumeTurn { request_id, .. }
-                    if request_id.starts_with(RESUME_WITH_STORAGE_GATE))
+            if matches!(request, Request::ResumeTurn { .. })
                 && let Some(code @ (RESUME_PAUSED_BY_STORAGE | RESUME_DEADLINE_ELAPSED)) =
                     body["code"].as_str()
             {
@@ -1606,8 +1574,8 @@ mod tests {
 
     #[test]
     fn a_native_quota_refusal_requires_the_exact_gated_request() {
-        use crate::background_jobs::protocol::{Event, RESUME_WITH_STORAGE_GATE, Request};
-        let id = format!("{RESUME_WITH_STORAGE_GATE}turn");
+        use crate::background_jobs::protocol::{Event, Request};
+        let id = "turn".to_owned();
         let request = Request::ResumeTurn {
             request_id: id.clone(),
             turn_id: "turn".into(),
@@ -1683,10 +1651,7 @@ mod tests {
                 let message = "New credential paths require a fresh environment.";
                 for (id, status) in [("active", "running"), ("completed", "succeeded")] {
                     let chat = format!("chat-{id}");
-                    db.add_run_fixture(
-                        &json!({"id":id, "taskId":chat, "status":status, "trigger":"chat"}),
-                        None,
-                    )?;
+                    db.add_run_fixture(&json!({"id":id, "taskId":chat, "status":status}))?;
                     db.save_conversation_boundary(&json!({"id": chat, "runId": id}))?;
                     let mut saved = RunCheckpoint::fresh(None);
                     settle_retirement(
@@ -1726,7 +1691,7 @@ mod tests {
             .await
             .unwrap();
         service.store.transaction(move |db| {
-            let record = db.add_run_fixture(&json!({"id":"observed","taskId":"observed","status":"succeeded","snapshot":{"agent":agent,"projects":[]}}),None)?;
+            let record = db.add_run_fixture(&json!({"id":"observed","taskId":"observed","status":"succeeded","snapshot":{"agent":agent,"projects":[]}}))?;
             db.save_conversation_boundary(&json!({ "id": "observed", "runId": "observed" }))?;
             let mut saved = RunCheckpoint::fresh(None);
             saved.runner_id = Some(Some("attempt".into()));

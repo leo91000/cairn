@@ -48,8 +48,6 @@ fn summary(chat: &Value) -> Result<Value> {
         "environmentError",
         "error",
         "lastActivityAt",
-        "sessionRestartRequested",
-        "canRequestNewSession",
         "pendingSideQuestions",
         "canAskSideQuestion",
         "sideQuestionReason",
@@ -308,7 +306,7 @@ pub(crate) async fn invoke(
     let origin = crate::native::policy::origin();
     let control = matches!(
         name,
-        "restore_chat" | "resume_chat" | "restart_chat_session" | "switch_chat_coding_agent"
+        "restore_chat" | "resume_chat" | "switch_chat_coding_agent"
     ) || (name == "set_chat_paused" && args["paused"] != true);
     if origin.known() {
         match name {
@@ -357,7 +355,6 @@ pub(crate) async fn invoke(
             | "edit_chat_message"
             | "answer_chat_question"
             | "cancel_chat_question"
-            | "restart_chat_session"
             | "switch_chat_coding_agent"
             | "resume_chat"
             | "compact_chat" => {
@@ -471,7 +468,6 @@ pub(crate) async fn invoke(
         // A message written since the turn stopped starts the next turn instead of a replay.
         if !paused
             && !record.0.cancelled_by_deletion
-            && !record.0.session_restart_requested
             && !record.2
             && let Some(run) = record.1.filter(|run| run.status.is_resumable())
         {
@@ -660,21 +656,23 @@ pub(crate) async fn invoke(
             commit_authority.authorize(db)?;
             let id = text(&args, "chatId");
             match name.as_str() {
-                "restart_chat_session" => {
-                    if args["confirm"] != true {
-                        return Err(Error::conflict("Confirm starting a fresh agent session using the preserved history and files."));
-                    }
-                    crate::conversation_lifecycle::request_new_session(db, id)
-                }
                 "create_chat" => chats::create_as(db, args, &origin),
-                "send_chat_message" => chats::send(db, id, chats::parse_message(args["message"].clone())?, None, &origin),
+                "send_chat_message" => chats::send(
+                    db,
+                    id,
+                    chats::parse_message(args["message"].clone())?,
+                    None,
+                    &origin,
+                ),
                 "edit_chat_message" => {
                     let mut message = args["message"].clone();
                     message["id"] = args["messageId"].clone();
                     let message = chats::parse_edit(message)?;
                     chats::edit_as(db, id, text(&args, "messageId"), Some(message), &origin)
                 }
-                "delete_chat_message" => chats::edit_as(db, id, text(&args, "messageId"), None, &origin),
+                "delete_chat_message" => {
+                    chats::edit_as(db, id, text(&args, "messageId"), None, &origin)
+                }
                 "set_chat_paused" => chats::pause_in(db, id, args["paused"] == true),
                 "rename_chat" => {
                     let title = text(&args, "title").trim();
@@ -683,11 +681,21 @@ pub(crate) async fn invoke(
                             "Choose a nonempty title without control characters.",
                         ));
                     }
-                    if title.chars().count() > 90 { return Err(Error::bad("Choose a title of at most 90 characters.")); }
+                    if title.chars().count() > 90 {
+                        return Err(Error::bad("Choose a title of at most 90 characters."));
+                    }
                     let mut chat = required(db.conversation(id)?, "Chat not found")?;
-                    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active { return Err(Error::conflict("This conversation has been deleted.")); }
-                    if chat.revision != text(&args, "revision") { return Err(Error::conflict("This conversation changed. Reload before renaming.")); }
-                    if chat.last_activity_at.is_none() { chat.last_activity_at = Some(chat.updated_at); }
+                    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+                        return Err(Error::conflict("This conversation has been deleted."));
+                    }
+                    if chat.revision != text(&args, "revision") {
+                        return Err(Error::conflict(
+                            "This conversation changed. Reload before renaming.",
+                        ));
+                    }
+                    if chat.last_activity_at.is_none() {
+                        chat.last_activity_at = Some(chat.updated_at);
+                    }
                     chat.title = title.to_owned();
                     chat.updated_at = now();
                     let saved = db.save_conversation(&chat)?;

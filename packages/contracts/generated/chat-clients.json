@@ -130,13 +130,6 @@
     "path": "/chats/{chatId}/compact"
   },
   {
-    "input": "ConfirmChatInput",
-    "method": "POST",
-    "name": "restartChatSession",
-    "output": "Chat",
-    "path": "/chats/{chatId}/new-session"
-  },
-  {
     "input": "ChatInput",
     "method": "POST",
     "name": "restoreChat",

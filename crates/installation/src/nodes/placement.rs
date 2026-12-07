@@ -27,7 +27,7 @@ const IMAGE_HEADROOM_MIB: u64 = 128;
 /// The seed must be remeasured on a new worker attempt before using a pressure eviction.
 const PRESSURE_PREPARATION: &str = "nativePressurePreparation";
 
-pub(crate) use super::attempts::{Attempt, AttemptRole};
+pub(crate) use super::attempts::Attempt;
 
 fn retained_victim_activity(
     db: &Db<'_>,
@@ -63,25 +63,14 @@ fn native_default_disk_mib(limit: u64) -> u64 {
         .min(limit.saturating_sub(IMAGE_HEADROOM_MIB) / 4 * 4)
 }
 
-fn disk_total(volume: &Value, requested: u64, replacing: bool) -> u64 {
+fn disk_total(volume: &Value, requested: u64) -> u64 {
     if volume.is_null() || volume["storageMode"] == super::ON_DEMAND {
-        let local = volume["diskMiB"]
+        return volume["diskMiB"]
             .as_u64()
             .unwrap_or(IMAGE_HEADROOM_MIB)
             .max(IMAGE_HEADROOM_MIB);
-        return if replacing {
-            local.saturating_add(IMAGE_HEADROOM_MIB)
-        } else {
-            local
-        };
     }
-    let total = volume["diskMiB"].as_u64().unwrap_or(0);
-    let added = if replacing {
-        requested
-    } else {
-        requested.saturating_sub(total)
-    };
-    total.saturating_add(added)
+    volume["diskMiB"].as_u64().unwrap_or(0).max(requested)
 }
 
 /// The node and capacity chosen for an attempt.
@@ -109,7 +98,6 @@ struct Request<'a> {
     run: &'a Value,
     access: &'a Value,
     checkpoint: &'a Value,
-    moving: bool,
     preparation: PreparationProof,
 }
 
@@ -128,18 +116,12 @@ impl<'a> Request<'a> {
             run,
             access,
             checkpoint,
-            moving: run["placementTransition"] == true,
             preparation: PreparationProof::ProtocolBound,
         }
     }
 
     fn run_id(&self) -> &'a str {
         text(self.run, "id")
-    }
-
-    /// A move to another node copies the disk beside any stale copy already there.
-    fn replacing(&self, node: &str) -> bool {
-        self.moving && self.checkpoint["nodeId"] != node
     }
 
     fn needs_remeasured_preparation(&self) -> bool {
@@ -150,8 +132,7 @@ impl<'a> Request<'a> {
 
     fn fixed_destination(&self, node: &str) -> bool {
         self.run["targetNodeId"].is_string()
-            || !self.moving
-                && self.checkpoint["nodeId"] == node
+            || self.checkpoint["nodeId"] == node
                 && self.checkpoint["fixedDestinationAdmission"] == true
     }
 
@@ -171,8 +152,8 @@ impl<'a> Request<'a> {
             .flatten()
             .all(|tag| super::node_tags(node).any(|present| present == tag));
         let only = |field: &str| run[field].as_str().is_none_or(|only| only == id);
-        // An existing environment stays where it is unless it is moving.
-        let existing = self.moving || self.checkpoint["nodeId"].as_str().is_none_or(|p| p == id);
+        // An existing environment stays where it is.
+        let existing = self.checkpoint["nodeId"].as_str().is_none_or(|p| p == id);
         let local_unconfigured = node["local"] == true && !configured;
         // Development's shared process is not an available VM controller.
         let automatic_needs_controller = policy(&run["snapshot"]["agent"])["backend"] == "auto"
@@ -204,7 +185,7 @@ impl<'a> Request<'a> {
             return false;
         }
         let retrying_stale_refusal = self.refused_at(node).is_some_and(|at| {
-            if node["diskGrowthProtocol"] == 1 {
+            if crate::native::policy::node_native(node) {
                 super::disk_capacity::observation(node)
                     .is_none_or(|sample| sample.captured_at <= at)
             } else {
@@ -242,7 +223,7 @@ impl<'a> Request<'a> {
                 .or(self.checkpoint["resources"]["diskMiB"].as_u64())
         };
         let disk = prior.unwrap_or_else(|| {
-            if node["diskGrowthProtocol"] == 1 {
+            if crate::native::policy::node_native(node) {
                 native_default_disk_mib(limits.disk_mi_b)
             } else {
                 defaults().disk_mi_b.min(limits.disk_mi_b)
@@ -278,12 +259,9 @@ impl Fleet<'_> {
             .filter(move |a| a.node_id == node && is_active_attempt(a))
     }
 
-    /// Each live execution or pending destination owns one slot, atomically.
-    fn free_slots(&self, request: &Request, node: &Value) -> u64 {
-        let used = self
-            .active_on(text(node, "id"))
-            .filter(|attempt| !(request.moving && attempt.run_id == request.run["id"]))
-            .count() as u64;
+    /// Each live execution owns one slot, atomically.
+    fn free_slots(&self, node: &Value) -> u64 {
+        let used = self.active_on(text(node, "id")).count() as u64;
         let capacity = super::slots(node).min(node["runtimeSlots"].as_u64().unwrap_or(u64::MAX));
         capacity.saturating_sub(used)
     }
@@ -296,7 +274,7 @@ impl Fleet<'_> {
         model: DiskModel,
         reuse: bool,
     ) -> Result<Option<f64>> {
-        let free = self.free_slots(request, node);
+        let free = self.free_slots(node);
         let storage_policy = crate::storage::policy::for_node(&node["storage"])?;
         if free == 0
             || node["pressure"].is_string()
@@ -307,9 +285,9 @@ impl Fleet<'_> {
         Ok(Some(free as f64 / super::slots(node) as f64))
     }
 
-    fn describe(&self, request: &Request, node: &Value) -> Result<String> {
+    fn describe(&self, node: &Value) -> Result<String> {
         let name = node["name"].as_str().unwrap_or_else(|| text(node, "id"));
-        let free = self.free_slots(request, node);
+        let free = self.free_slots(node);
         let pressure = node["pressure"].as_str().unwrap_or("shared disk space");
         Ok(format!("{name} has {free} free slots; check {pressure}"))
     }
@@ -324,13 +302,13 @@ impl Fleet<'_> {
         reuse: bool,
     ) -> bool {
         let id = text(node, "id");
-        if node["diskGrowthProtocol"] == 1 && crate::native::policy::node_native(node) {
+        if crate::native::policy::node_native(node) {
             return super::disk_capacity::admission_fits(
                 node,
                 self.attempts,
                 request.run_id(),
                 resources.disk_mi_b.saturating_mul(1_048_576),
-                reuse && !request.replacing(id),
+                reuse,
                 model,
             );
         }
@@ -360,7 +338,7 @@ impl Fleet<'_> {
             .iter()
             .find(|v| v["nodeId"] == id && v["runId"] == *run_id)
             .unwrap_or(&Value::Null);
-        let needed = disk_total(volume, resources.disk_mi_b, request.replacing(id));
+        let needed = disk_total(volume, resources.disk_mi_b);
         let limit = node["limits"]["diskMiB"].as_u64().unwrap_or(0);
         used.checked_add(needed).is_some_and(|total| total <= limit)
     }
@@ -679,7 +657,6 @@ fn retryable_native_preparation<'a>(
         attempt.id == runner
             && attempt.run_id == run["id"]
             && attempt.node_id == node
-            && attempt.role == AttemptRole::Execution
             && (!attempt.released || !attempt.disk_materialized)
     })
 }
@@ -860,7 +837,7 @@ impl Snapshot {
             };
             if background == Some(BackgroundDeletion::InFlight) {
                 // The controller refuses new starts during physical retirement.
-                full.push(fleet.describe(request, node)?);
+                full.push(fleet.describe(node)?);
                 continue;
             }
             let Some(AdmissionCapacity {
@@ -868,7 +845,7 @@ impl Snapshot {
                 pressure,
             }) = admission_capacity(db, node)?
             else {
-                full.push(fleet.describe(request, node)?);
+                full.push(fleet.describe(node)?);
                 continue;
             };
             let sample = observation(&admission_node);
@@ -901,13 +878,12 @@ impl Snapshot {
             };
             let Some(headroom) = fleet.fit(request, &admission_node, &resources, model, reuse)?
             else {
-                full.push(fleet.describe(request, node)?);
+                full.push(fleet.describe(node)?);
                 continue;
             };
             let mut candidate = self.candidate(request, node, resources, headroom);
             if let Some((pressure, sample)) =
                 current.filter(|(pressure, _)| pressure.staging.is_some())
-                && !request.moving
                 && crate::native::policy::node_native(node)
             {
                 candidate.staging_required = true;
@@ -935,9 +911,7 @@ impl Snapshot {
                                         sample,
                                         request.run_id(),
                                         allowance,
-                                        reuse
-                                            && staging.verified_quota
-                                            && !request.replacing(text(node, "id")),
+                                        reuse && staging.verified_quota,
                                         staging.charge(model),
                                     ) == 0
                             })
@@ -955,7 +929,7 @@ impl Snapshot {
                             candidate.archive_only = staging.is_some();
                         }
                         let Some((staging, preparation)) = staging else {
-                            full.push(fleet.describe(request, node)?);
+                            full.push(fleet.describe(node)?);
                             continue;
                         };
                         candidate.staging_charge = Some(super::disk_capacity::StagingCharge {
@@ -966,7 +940,7 @@ impl Snapshot {
                         });
                     }
                     PreparationProof::Unavailable => {
-                        full.push(fleet.describe(request, node)?);
+                        full.push(fleet.describe(node)?);
                         continue;
                     }
                     _ => {}
@@ -1058,8 +1032,7 @@ fn persisted_placement_request<'a>(
     current: Option<&'a Value>,
 ) -> Option<&'a Value> {
     current.filter(|current| {
-        request["placementTransition"] != true
-            && !super::run_agent(current).is_empty()
+        !super::run_agent(current).is_empty()
             && super::run_agent(current) == super::run_agent(request)
     })
 }
@@ -1090,9 +1063,7 @@ fn reserve_in(
         .is_some_and(|run| run["environmentState"] == "expired");
     let run = if let Some(current) = persisted_placement_request(run, persisted.as_ref()) {
         current
-    } else if run["placementTransition"] == true
-        || (!awaiting_environment && policy(&run["snapshot"]["agent"])["backend"] != "auto")
-    {
+    } else if !awaiting_environment && policy(&run["snapshot"]["agent"])["backend"] != "auto" {
         run
     } else {
         persisted
@@ -1266,9 +1237,6 @@ impl Snapshot {
             ReclaimState, ScheduledRetirement, pressure_reclaim_state, scheduled_retirement,
         };
 
-        if request.moving {
-            return Ok(None);
-        }
         // An unconfirmed retirement still belongs to this request when its
         // node drops out of the eligible fleet. A ready destination can be
         // used if that first node is no longer able to run the request.
@@ -1295,7 +1263,7 @@ impl Snapshot {
                     && request.refused_at(node).is_none()
                     && !node["pressure"].is_string()
                     && !self.retiring.contains(&id)
-                    && self.fleet().free_slots(request, node) > 0
+                    && self.fleet().free_slots(node) > 0
                     && ready.is_some_and(|ready| {
                         ready.preference()
                             < (
@@ -1340,7 +1308,6 @@ impl Snapshot {
             if preferred.is_some_and(|preferred| preferred != id)
                 || ready.is_some_and(|candidate| candidate.node["id"] != node["id"])
                     && request.refused_at(node).is_some()
-                || node["diskGrowthProtocol"] != 1
                 || !crate::native::policy::node_native(node)
                 || !request.eligible(node, configured)
                 || self.retiring.iter().any(|retiring| retiring == id)
@@ -1348,7 +1315,7 @@ impl Snapshot {
             {
                 continue;
             }
-            let slots = fleet.free_slots(request, node);
+            let slots = fleet.free_slots(node);
             let Some(resources) = request.resources_for(node).filter(|_| slots > 0) else {
                 continue;
             };
@@ -1597,10 +1564,7 @@ impl Snapshot {
                 let attempts = || related.iter().copied();
                 let item = (activity, run.clone());
                 let released = |attempt: &super::attempts::Attempt| {
-                    attempt.released
-                        && attempt.node_id == id
-                        && attempt.role == AttemptRole::Execution
-                        && attempt.disk_materialized
+                    attempt.released && attempt.node_id == id && attempt.disk_materialized
                 };
                 let proof = pressure.reclaimable.get(run).filter(|proof| {
                     super::disk_capacity::matches_retained_generation(
@@ -1799,11 +1763,9 @@ fn admit(
 ) -> Result<Value> {
     let run = request.run;
     let id = text(&best.node, "id");
-    let still_owned = attempts.iter().any(|a| {
-        a.run_id == run["id"]
-            && is_active_attempt(a)
-            && (!request.moving || a.role == AttemptRole::Destination)
-    });
+    let still_owned = attempts
+        .iter()
+        .any(|a| a.run_id == run["id"] && is_active_attempt(a));
     if still_owned {
         return Err(Error::conflict(
             "Previous execution still owns this conversation.",
@@ -1824,21 +1786,16 @@ fn admit(
         volume["storageMode"] = super::ON_DEMAND.into();
     }
     let previous = volume["diskMiB"].as_u64().unwrap_or(0);
-    let disk = disk_total(&volume, best.resources.disk_mi_b, request.replacing(id));
+    let disk = disk_total(&volume, best.resources.disk_mi_b);
     volume["diskMiB"] = disk.into();
     let lease_expires_at = now() + RESERVATION_LEASE_MS;
     let automatic = policy(&run["snapshot"]["agent"])["backend"] == "auto";
-    if automatic && !request.moving {
+    if automatic {
         volume["automaticAdmissionAttempt"] = attempt.into();
         volume["automaticAdmissionRevision"] = run["environmentAdmissionRevision"].clone();
     }
     let record = Attempt {
         id: attempt.into(),
-        role: if request.moving {
-            AttemptRole::Destination
-        } else {
-            AttemptRole::Execution
-        },
         run_id: request.run_id().into(),
         node_id: id.into(),
         resources: best.resources.clone(),
@@ -1917,7 +1874,6 @@ pub fn publish_admission(db: &Db<'_>, run: &str, attempt: &str, revision: &Value
     let checkpoint = super::db_checkpoint(db, run)?;
     if held.run_id != run
         || held.released
-        || held.role != AttemptRole::Execution
         || checkpoint["runnerId"] != attempt
         || checkpoint["nodeId"] != held.node_id
     {
@@ -1988,7 +1944,7 @@ pub(crate) fn release_before_publication(
     let Some(held) = db.attempt(attempt)?.filter(|held| !held.released) else {
         return Ok(());
     };
-    if held.disk_materialized || held.role != AttemptRole::Execution {
+    if held.disk_materialized {
         return release_in(db, attempt);
     }
     let current = db.run(&held.run_id)?.unwrap_or_default();
@@ -2073,7 +2029,6 @@ pub(crate) async fn renew_preparation(s: &Service, run: &str, attempt: &str) -> 
 pub(crate) fn release_unclaimed(db: &Db<'_>, run: Option<&str>) -> Result<()> {
     for attempt in db.attempts()? {
         if attempt.released
-            || attempt.role != AttemptRole::Execution
             || attempt.disk_materialized
             || attempt.lease_required
             || run.is_some_and(|run| run != attempt.run_id)
@@ -2190,7 +2145,7 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
 }
 
 fn rejected_native_preparation(db: &Db<'_>, attempt: &Attempt) -> Result<Option<Value>> {
-    if attempt.role != AttemptRole::Execution || !attempt.disk_materialized {
+    if !attempt.disk_materialized {
         return Ok(None);
     }
     let checkpoint = super::db_checkpoint(db, &attempt.run_id)?;
@@ -2475,7 +2430,6 @@ mod tests {
                         "environmentAdmissionRevision": if changed { id() } else { revision.clone() },
                         "snapshot": {"agent": {"access": {"backend": "native"}}},
                     }),
-                    None,
                 )?;
                 db.put_attempt_fixture(&json!({
                     "id": attempt, "runId": run, "nodeId": node, "released": false,
@@ -2547,7 +2501,7 @@ mod tests {
             db.add_run_fixture(&json!({
                 "id": run_id, "taskId": id(), "createdAt": now(), "status": "queued",
                 "snapshot": {"agent": {"access": {"backend": "auto", "nodes": [&native, &vm]}}},
-            }), None)?;
+            }))?;
             let run = db.run(&run_id)?.unwrap();
             let access = json!({"backend":"auto","nodes":[&native,&vm]});
             let request = Request::new(&run, &access, &Value::Null);
@@ -2642,7 +2596,6 @@ mod tests {
                 "id": id, "accepting": true, "lastSeen": now(),
                 "executionReady": true, "runtimeId": super::super::component_runtime(),
                 "capabilities": {"backend": "native"},
-            "diskGrowthProtocol": 1,
             "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 16384},
                 "diskCapacity": {"protocol": 1, "capturedAt": captured, "freeBytes": 1,
                     "usedBytes": 0, "ownedBytes": {}, "requests": []},
@@ -2683,13 +2636,10 @@ mod tests {
                     }))?;
                 }
                 let run = id();
-                db.add_run_fixture(
-                    &json!({
-                        "id": run, "taskId": id(), "createdAt": now(), "status": "queued",
-                        "snapshot": {"agent": agent}, "preferredNodeId": primary,
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": run, "taskId": id(), "createdAt": now(), "status": "queued",
+                    "snapshot": {"agent": agent}, "preferredNodeId": primary,
+                }))?;
                 let cached = db.run(&run)?.unwrap();
                 assert!(
                     check_in(
@@ -2779,7 +2729,7 @@ mod tests {
                     "id":node, "name":node, "accepting":true, "lastSeen":at, "executionReady":true,
                     "nativeEnabled":true, "nativeAccounts":[principal], "runtimeId":super::super::component_runtime(),
                     "nativeModeObserved":{"mode":"protected","generation":null,"status":"applied"},
-                    "capabilities":{"backend":"native","nativeModeProtocol":1},
+                    "capabilities":{"backend":"native"},
                     "limits":{"cpu":2,"memoryMiB":4096,"diskMiB":180*1024}, "slots":4,
                 });
                 let mut sample = json!({
@@ -2803,9 +2753,9 @@ mod tests {
             }
             for (run, attempt, days) in [(&oldest, &old_attempt, 3), (&active, &active_attempt, 2)] {
                 let activity = at - days * crate::conversation_lifecycle::DAY;
-                db.add_run_fixture(&json!({"id":run,"taskId":id(),"trigger":"chat","status":"succeeded",
+                db.add_run_fixture(&json!({"id":run,"taskId":id(),"status":"succeeded",
                     "createdAt":activity,"finishedAt":activity,"nodeId":primary,"isolated":true,
-                }), None)?;
+                }))?;
                 db.update_run_placement(run, super::super::run_placement::PlacementChanges {
                     node_id: Some(Some(primary.clone())),
                     ..Default::default()
@@ -2814,11 +2764,11 @@ mod tests {
                 db.put_attempt_fixture(&json!({"id":attempt,"runId":run,"nodeId":primary,
                     "released":true,"diskMaterialized":true,"createdAt":activity}))?;
             }
-            let run = json!({"id":incoming,"taskId":id(),"trigger":"chat","status":"queued","createdAt":at,
+            let run = json!({"id":incoming,"taskId":id(),"status":"queued","createdAt":at,
                 "snapshot":{"agent":agent},"resources":{"diskMiB":40*1024},"preferredNodeId":primary,
                 "nativeProvenanceUnknown":false,"nativePrincipals":[principal],"nativeAuthorityNodes":[primary,fallback],
             });
-            db.add_run_fixture(&run, None)?;
+            db.add_run_fixture(&run)?;
             db.update_run_placement(&incoming, super::super::run_placement::PlacementChanges {
                 preferred_node_id: Some(Some(primary.clone())),
                 ..Default::default()
@@ -2855,10 +2805,7 @@ mod tests {
                 let unavailable = id();
                 let another = id();
                 let oldest = id();
-                db.add_run_fixture(
-                    &json!({"id": queued, "taskId": id(), "status": "queued"}),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({"id": queued, "taskId": id(), "status": "queued"}))?;
                 db.update_run_placement(
                     &queued,
                     super::super::run_placement::PlacementChanges {
@@ -3027,7 +2974,7 @@ mod tests {
                         "executionReady": true, "runtimeId": super::super::component_runtime(),
                         "capabilities": {"backend": "native"},
                         "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 180 * 1024},
-                        "slots": 4, "diskGrowthProtocol": 1,
+                        "slots": 4,
                         "diskCapacity": {
                             "protocol": 1, "capturedAt": stamp, "usedBytes": (102400 - free) * MIB,
                             "freeBytes": free * MIB, "ownedBytes": {}, "retainedBytes": retained,
@@ -3079,12 +3026,10 @@ mod tests {
                     let activity = stamp - age * crate::conversation_lifecycle::DAY;
                     db.add_run_fixture(
                         &json!({
-                            "id": victim, "taskId": id(), "trigger": "chat",
-                            "status": if queued { "queued" } else { "succeeded" },
+                            "id": victim, "taskId": id(),                             "status": if queued { "queued" } else { "succeeded" },
                             "createdAt": activity, "nodeId": primary,
                             "executionBackend": "native", "isolated": true,
                         }),
-                        None,
                     )?;
                     db.update_run_placement(
                         victim,
@@ -3120,7 +3065,7 @@ mod tests {
                     "id": queued, "taskId": id(), "status": "queued",
                     "resources": {"diskMiB":40 * 1024}, "snapshot": {"agent": {"access": {"backend": "native"}}},
                 });
-                db.add_run_fixture(&run, None)?;
+                db.add_run_fixture(&run)?;
                 let run = db.run(&queued)?.unwrap();
                 let mut snapshot = Snapshot {
                     access: json!({"backend": "native", "nodes": [&primary, &fallback, &higher_priority]}),
@@ -3208,9 +3153,9 @@ mod tests {
                 let extra = id();
                 let activity = stamp - crate::conversation_lifecycle::DAY;
                 db.add_run_fixture(&json!({
-                    "id": extra, "taskId": id(), "trigger": "chat", "status": "succeeded",
+                    "id": extra, "taskId": id(), "status": "succeeded",
                     "createdAt": activity, "finishedAt": activity, "nodeId": primary,
-                }), None)?;
+                }))?;
                 db.update_run_placement(
                     &extra,
                     super::super::run_placement::PlacementChanges {

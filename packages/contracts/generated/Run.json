@@ -1058,10 +1058,6 @@
         "prompt": {
           "default": "",
           "type": "string"
-        },
-        "worktree": {
-          "default": true,
-          "type": "boolean"
         }
       },
       "required": [
@@ -1069,8 +1065,7 @@
         "name",
         "prompt",
         "agentId",
-        "projectId",
-        "worktree"
+        "projectId"
       ],
       "type": "object"
     },
@@ -1855,7 +1850,7 @@
     },
     "environmentState": {
       "default": null,
-      "pattern": "^(cleaning|expired)$",
+      "pattern": "^expired$",
       "type": [
         "string",
         "null"
@@ -1993,14 +1988,6 @@
       ],
       "default": null
     },
-    "restoredAt": {
-      "default": null,
-      "format": "int64",
-      "type": [
-        "integer",
-        "null"
-      ]
-    },
     "resumeAvailable": {
       "default": false,
       "type": "boolean"
@@ -2083,10 +2070,6 @@
       "default": "",
       "type": "string"
     },
-    "trigger": {
-      "default": "",
-      "type": "string"
-    },
     "unread": {
       "default": false,
       "type": "boolean"
@@ -2139,7 +2122,6 @@
     "taskId",
     "projectId",
     "status",
-    "trigger",
     "createdAt",
     "startedAt",
     "finishedAt",
@@ -2183,8 +2165,7 @@
     "nodeId",
     "nodeState",
     "pinnedNodeId",
-    "preferredNodeId",
-    "restoredAt"
+    "preferredNodeId"
   ],
   "title": "Run",
   "type": "object"

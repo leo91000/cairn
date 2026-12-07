@@ -566,10 +566,12 @@ async fn serve_controller(State(state): State<Arc<Controller>>, request: Request
             "capabilities": {
                 "os": "linux",
                 "arch": "x86_64",
+                "backend": "firecracker",
                 "kvm": true,
                 "cpu": 8,
                 "memoryMiB": 16384,
                 "diskMiB": 131_072,
+                "diskTotalMiB": 131_072,
             },
         }))
         .into_response();

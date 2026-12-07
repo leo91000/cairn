@@ -312,7 +312,6 @@ function currentRunner(): ExecutionNode {
     imageDigest: null,
     updateError: null,
     retainedRuns: null,
-    diskGrowthProtocol: null,
     diskCapacity: null,
     occupiedSlots: 0,
     availableSlots: 4,
@@ -320,7 +319,6 @@ function currentRunner(): ExecutionNode {
     staleDisks: { count: 0, diskMiB: 0 },
     diskAccounting: null,
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -334,8 +332,6 @@ function currentRunner(): ExecutionNode {
     tags: [],
     capabilities: {
       backend: 'firecracker',
-
-      nativeModeProtocol: 0,
       diskTotalMiB: 0,
       cpu: 0,
       memoryMiB: 0,

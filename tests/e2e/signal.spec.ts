@@ -48,7 +48,7 @@ test('wide Run history column headers meet AA contrast in both themes', async ({
   await authenticateWorkspace(page)
   for (const colorScheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme })
-    for (const name of ['Task', 'Outcome', 'Started', 'Duration', 'Trigger']) {
+    for (const name of ['Task', 'Outcome', 'Started', 'Duration']) {
       const header = page.getByRole('columnheader', { name, exact: true })
       await expect(header).toBeVisible()
       await expect.poll(() => renderedTextContrast(header), { message: `${name} column in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)

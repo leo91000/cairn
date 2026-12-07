@@ -430,13 +430,10 @@ describe('fil-view', () => {
     expect(keepFilFilterOpen('notes', group, outside)).toBe(true)
   })
 
-  it('stores each section independently so concurrent tabs never overwrite each other and migrates legacy arrays', async () => {
-    const browser = installBrowserStub({ 'cairn.fil.collapsed': JSON.stringify(['waiting']) })
+  it('stores each section independently so concurrent tabs never overwrite each other', async () => {
+    const browser = installBrowserStub({ 'cairn.fil.collapsed.waiting': '1', 'cairn.fil.collapsed.recent': '0' })
     const mod = await import('../src/fil-view')
     expect(mod.collapsedFilSections.value).toEqual(['waiting'])
-    expect(browser.store.has('cairn.fil.collapsed')).toBe(false)
-    expect(browser.store.get('cairn.fil.collapsed.waiting')).toBe('1')
-    expect(browser.store.get('cairn.fil.collapsed.recent')).toBe('0')
 
     // Simulate concurrent tab A collapsing Unread while tab B collapses Running without overwriting each other.
     browser.store.set('cairn.fil.collapsed.unread', '1')

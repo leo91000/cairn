@@ -23,7 +23,7 @@ async fn remote_codex_close_recovery_caps_the_lease_even_with_a_held_generation(
             db.add_run_fixture(&json!({
                 "id": run, "status": "queued", "recoveryPending": true, "taskId": id(),
                 "snapshot": { "agent": agent },
-            }), None)?;
+            }))?;
             db.put_attempt_fixture(&json!({ "id": attempt, "runId": run, "nodeId": node }))?;
             let mut checkpoint = json!({
                 "runnerId": attempt, "nodeId": node,
@@ -80,7 +80,7 @@ async fn native_lease_uses_the_proof_captured_before_refresh_published() {
                 "id": node_id,
                 "nativeEnabled": true,
                 "nativeAccounts": [account],
-                "capabilities": { "backend": "native", "kvm": false, "nativeModeProtocol": 1 },
+                "capabilities": { "backend": "native", "kvm": false },
                 "nativeModeObserved": { "mode": "protected", "status": "applied" },
             }))?;
             let agent = agent_fixture::profile(json!({
@@ -99,7 +99,6 @@ async fn native_lease_uses_the_proof_captured_before_refresh_published() {
                     "nativePrincipals": [account],
                     "nativeAuthorityNodes": [node_id],
                 }),
-                None,
             )?;
             let attempt = id();
             db.save_checkpoint_boundary(

@@ -1,20 +1,5 @@
 use super::*;
 
-fn job_status_for_reader(
-    request_id: &str,
-    mut outcome: crate::background_jobs::Outcome,
-) -> crate::background_jobs::Outcome {
-    use crate::background_jobs::{Outcome, protocol::JOB_STATUS_WITH_RECOVERY};
-
-    if request_id.starts_with(JOB_STATUS_WITH_RECOVERY) {
-        return outcome;
-    }
-    if let Outcome::Finished { disk_recovery, .. } = &mut outcome {
-        *disk_recovery = None;
-    }
-    outcome
-}
-
 pub(super) async fn input(request: Request, limit: usize) -> Result<Value> {
     let bytes = axum::body::to_bytes(request.into_body(), limit)
         .await
@@ -434,7 +419,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             };
 
             // A distinct route keeps the read entirely outside the guest
-            // control channel, including with an older installed controller.
+            // control channel.
             let operation: Operation = serde_json::from_value(input(request, 16384).await?)?;
             let mut capacity = controller.capacity.lock().await;
             let response = match operation {
@@ -463,9 +448,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 crate::background_jobs::protocol::NATIVE_RESUME_READINESS_PATH,
             ],
         ) => {
-            use crate::background_jobs::protocol::{
-                Event, RESUME_WAITING_FOR_QUOTA, RESUME_WITH_STORAGE_GATE, Request,
-            };
+            use crate::background_jobs::protocol::{Event, RESUME_WAITING_FOR_QUOTA, Request};
             uuid(id)?;
             let Request::ResumeTurn {
                 request_id,
@@ -478,7 +461,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 ));
             };
             uuid(&turn_id)?;
-            if request_id != format!("{RESUME_WITH_STORAGE_GATE}{turn_id}") {
+            if request_id != turn_id {
                 return Err(Error::bad("Invalid native continuation request identity."));
             }
             let cutoff = plan["resumeBeforeBootMs"]
@@ -521,9 +504,9 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 DiskRecovery, Outcome,
                 controller::{NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal},
                 protocol::{
-                    ACTIVITY_WITH_DISK_RECOVERY, Event, RESUME_DEADLINE_ELAPSED,
-                    RESUME_PAUSED_BY_STORAGE, RESUME_WAITING_FOR_QUOTA, RESUME_WITH_STORAGE_GATE,
-                    Request as Operation, resume_deadline_elapsed, resume_paused_by_storage,
+                    Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE,
+                    RESUME_WAITING_FOR_QUOTA, Request as Operation, resume_deadline_elapsed,
+                    resume_paused_by_storage,
                 },
             };
 
@@ -539,25 +522,24 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 return Ok(Json(Event::JobStatus {
                     request_id: request_id.clone(),
                     job_id: job_id.clone(),
-                    outcome: job_status_for_reader(request_id, outcome),
+                    outcome,
                 })
                 .into_response());
             }
-            let recovery_activity = matches!(&operation, Operation::Activity { request_id }
-                if request_id.starts_with(ACTIVITY_WITH_DISK_RECOVERY));
-            let disk_activity = if recovery_activity {
+            let activity = matches!(&operation, Operation::Activity { .. });
+            let disk_activity = if activity {
                 controller.capacity.lock().await.disk_activity(id)
             } else {
                 None
             };
             let control = controller.environments.lock().await.get(*id).cloned();
-            // Storage-gated continuations carry the node clock and exact wire identity.
+            // Continuations carry the node clock and exact wire identity.
             let resume = match &operation {
                 Operation::ResumeTurn {
                     request_id,
                     turn_id,
                     plan,
-                } if request_id.starts_with(RESUME_WITH_STORAGE_GATE) => Some((
+                } => Some((
                     text(plan, "resumeBootId").to_owned(),
                     plan["resumeBeforeBootMs"]
                         .as_u64()
@@ -618,7 +600,6 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             let frozen = storage_paused();
             let known_frozen = frozen && control.is_some();
             if let Operation::Activity { request_id } = &operation
-                && recovery_activity
                 && (known_frozen
                     || disk_activity
                         .as_ref()
@@ -707,9 +688,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     control.request(operation).await?
                 };
             if let Event::JobStatus {
-                request_id,
-                job_id,
-                outcome,
+                job_id, outcome, ..
             } = &mut response
             {
                 let failed = failed_job(outcome);
@@ -719,7 +698,7 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                         .observe_disk_failure(id, Some((job_id, receipt)))
                         .await
                 {
-                    *outcome = job_status_for_reader(request_id, observed);
+                    *outcome = observed;
                     return Ok(Json(response).into_response());
                 }
                 if let Outcome::Finished {
@@ -731,7 +710,6 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     *disk_error = None;
                     *disk_recovery = status;
                 }
-                *outcome = job_status_for_reader(request_id, outcome.clone());
             }
             if let Event::Activity { disk, .. } = &mut response {
                 *disk = disk_activity;

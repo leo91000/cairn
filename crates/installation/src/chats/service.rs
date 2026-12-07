@@ -382,9 +382,8 @@ impl Service {
             "prompt": prompt,
             "agentId": chat.agent_id,
             "projectId": chat.project_id,
-            "worktree": true,
         });
-        let mut snapshot = self.snapshot(task, "chat").await?;
+        let mut snapshot = self.snapshot(task).await?;
         snapshot["snapshot"]["delegation"] = crate::delegation::role(
             &serde_json::to_value(&chat)?,
             &snapshot["snapshot"]["agent"],

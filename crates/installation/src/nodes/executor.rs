@@ -357,14 +357,11 @@ impl Executor {
         if method == "POST"
             && let ["runs", attempt, "environment"] = parts.as_slice()
         {
-            use crate::background_jobs::protocol::{
-                RESUME_WITH_STORAGE_GATE, Request, resume_paused_by_storage,
-            };
+            use crate::background_jobs::protocol::{Request, resume_paused_by_storage};
             let request: Request = serde_json::from_slice(body)?;
-            if let Request::ResumeTurn { request_id, .. } = request {
-                let gated_resume = self.native && request_id.starts_with(RESUME_WITH_STORAGE_GATE);
+            if let Request::ResumeTurn { .. } = request {
                 let staging_error = |error: Error| {
-                    if gated_resume
+                    if self.native
                         && error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL)
                     {
                         // This refusal precedes the local controller request.

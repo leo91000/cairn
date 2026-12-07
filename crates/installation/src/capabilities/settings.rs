@@ -23,7 +23,7 @@ pub(crate) const SETTINGS_OPERATIONS: &[SettingsOperation] = &[
     SettingsOperation {
         name: "save_node_runtime_settings",
         scope: "manage",
-        description: "Save the installation's node disconnection and shutdown deadlines. S3 publication and cache settings are no longer supported.",
+        description: "Save the installation's node disconnection and shutdown deadlines.",
     },
     SettingsOperation {
         name: "get_chat_plan_settings",

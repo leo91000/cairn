@@ -27,7 +27,6 @@ async fn seed_retained_environments(service: &Service, kib: usize, count: u32) {
                         "nodeId": NODE, "storage": { "mode": "native" },
                         "snapshot": { "agent": { "instructions": instructions } },
                     }),
-                    None,
                 )?;
                 db.save_checkpoint_boundary(
                     &run,

@@ -1031,7 +1031,6 @@ pub(crate) fn run_history(db: &Db<'_>, id: &str, after: i64) -> Result<Value> {
                 task_id: state.task_id,
                 project_id: state.project_id,
                 status: state.status,
-                trigger: state.trigger,
                 created_at: state.created_at,
                 started_at: state.started_at,
                 finished_at: state.finished_at,

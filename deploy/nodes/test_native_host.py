@@ -18,18 +18,13 @@ SPEC.loader.exec_module(host)
 
 
 def release(**changes):
-    value = dict(sha256='a' * 64, toolsSha256='b' * 64, size=3, toolsSize=3,
+    value = dict(sha256='a' * 64, toolsSha256='b' * 64, extraToolsSha256='c' * 64, size=3, toolsSize=3, extraToolsSize=3,
                  os='linux', arch='x86_64', nativeHostProtocol=2, executionProtocol=2,
                  runtimeId='synthetic-runtime',
-                 binaryPath='/internal/nodes/native-binary', toolsPath='/internal/nodes/native-tools')
+                 binaryPath='/internal/nodes/native-binary', toolsPath='/internal/nodes/native-tools',
+                 extraToolsPath='/internal/nodes/native-extra-tools')
     value.update(changes)
     return value
-
-
-def extra(**changes):
-    value = dict(extraToolsSha256='c' * 64, extraToolsSize=3, extraToolsPath='/internal/nodes/native-extra-tools')
-    value.update(changes)
-    return release(**value)
 
 
 def write_bundle(archive, files, **manifest):
@@ -134,6 +129,8 @@ class NativeHostTests(unittest.TestCase):
                     bundle.writestr('bin/' + name, payload)
                 bundle.writestr('manifest.json', json.dumps(dict(version=1, os='linux', arch='x86_64', files=files)))
             host.unpack_tools(archive, root)
+            write_bundle(root / 'extra-tools.zip', {'agy': payload}, bundle='extra')
+            host.unpack_extra_tools(root / 'extra-tools.zip', root)
             companion = root / 'tools/bin/codex-code-mode-host'
             self.assertEqual(payload, companion.read_bytes())
             self.assertEqual(0o555, companion.stat().st_mode & 0o777)
@@ -148,28 +145,28 @@ class NativeHostTests(unittest.TestCase):
     def test_workload_probe_executes_the_companion_as_the_managed_user(self):
         files = [{'path': 'bin/' + name} for name in
                  ('codex', 'claude', 'opencode', 'node', 'gh', 'codex-code-mode-host')]
-        manifest = dict(version=1, os='linux', arch='x86_64', files=files)
+        manifests = {'manifest.json': dict(version=1, os='linux', arch='x86_64', files=files),
+                     'extra-manifest.json': dict(version=1, os='linux', arch='x86_64', bundle='extra', files=[{'path': 'bin/agy'}])}
         workload = Mock(pw_uid=1234, pw_gid=5678)
         with patch.object(host.pwd, 'getpwnam', return_value=workload), \
                 patch.object(host.os, 'chown'), \
-                patch.object(host.Path, 'read_text', return_value=json.dumps(manifest)), \
+                patch.object(host.Path, 'read_text', autospec=True, side_effect=lambda path: json.dumps(manifests[path.name])), \
                 patch.object(host.subprocess, 'run') as run:
             host.verify_workload_tools(Path('/synthetic'))
-        companion = run.call_args_list[-1]
+        companion = next(call for call in run.call_args_list if call.args[0][0].endswith('codex-code-mode-host'))
         self.assertEqual(['/synthetic/tools/bin/codex-code-mode-host', '--help'], companion.args[0])
         self.assertEqual(1234, companion.kwargs['user'])
         self.assertEqual(5678, companion.kwargs['group'])
         self.assertEqual([], companion.kwargs['extra_groups'])
 
-    def test_extra_tool_bundle_is_optional_but_complete_when_named(self):
-        self.assertEqual(extra(), host.validate_release(extra()))
-        self.assertFalse(host.has_extra_tools(host.validate_release(release())))
-        self.assertEqual('a' * 64 + '-' + 'b' * 64, host.version_name(release()))
-        self.assertEqual('a' * 64 + '-' + 'b' * 64 + '-' + 'c' * 64, host.version_name(extra()))
-        partial = extra()
-        partial.pop('extraToolsSize')
-        for value in (partial, extra(extraToolsSha256='../escape'), extra(extraToolsPath='/internal/nodes/native-tools'),
-                      extra(extraToolsSize=256 * 1024 * 1024 + 1), extra(extraToolsSize=0), extra(extraToolsSize='3')):
+    def test_extra_tool_bundle_is_required_and_complete(self):
+        self.assertEqual(release(), host.validate_release(release()))
+        self.assertEqual('a' * 64 + '-' + 'b' * 64 + '-' + 'c' * 64, host.version_name(release()))
+        partial = [release() for _ in range(3)]
+        for value, field in zip(partial, ('extraToolsSha256', 'extraToolsSize', 'extraToolsPath')):
+            value.pop(field)
+        for value in (*partial, release(extraToolsSha256='../escape'), release(extraToolsPath='/internal/nodes/native-tools'),
+                      release(extraToolsSize=256 * 1024 * 1024 + 1), release(extraToolsSize=0), release(extraToolsSize='3')):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 host.validate_release(value)
 
@@ -186,7 +183,7 @@ class NativeHostTests(unittest.TestCase):
             self.assertEqual(0o555, agy.stat().st_mode & 0o777)
             self.assertEqual(['bin/agy'], [entry['path'] for entry in json.loads((root / 'tools/extra-manifest.json').read_text())['files']])
             (root / 'cairn').write_bytes(payload)
-            metadata = extra(size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
+            metadata = release(size=len(payload), sha256=hashlib.sha256(payload).hexdigest())
             host.verify_installed(root, metadata)
             agy.chmod(0o755)
             agy.write_bytes(b'corrupted antigravity')
@@ -220,7 +217,7 @@ class NativeHostTests(unittest.TestCase):
             payloads = {'/internal/nodes/native-binary': binary, '/internal/nodes/native-tools': (stage / 'tools.zip').read_bytes(),
                         '/internal/nodes/native-extra-tools': (stage / 'extra-tools.zip').read_bytes()}
             digest = lambda data: hashlib.sha256(data).hexdigest()
-            metadata = extra(sha256=digest(binary), size=len(binary),
+            metadata = release(sha256=digest(binary), size=len(binary),
                              toolsSha256=digest(payloads['/internal/nodes/native-tools']), toolsSize=len(payloads['/internal/nodes/native-tools']),
                              extraToolsSha256=digest(payloads['/internal/nodes/native-extra-tools']),
                              extraToolsSize=len(payloads['/internal/nodes/native-extra-tools']))
@@ -238,21 +235,16 @@ class NativeHostTests(unittest.TestCase):
             self.assertFalse((directory / 'extra-tools.zip').exists())
             host.verify_installed(directory, metadata)
 
-    def test_version_installed_without_the_extra_bundle_is_replaced(self):
+    def test_installed_version_matches_every_release_digest(self):
         with tempfile.TemporaryDirectory() as temporary:
-            versions = Path(temporary)
-            metadata = extra()
-            legacy = versions / (metadata['sha256'] + '-' + metadata['toolsSha256'])
-            current = versions / host.version_name(metadata)
-            for directory in (legacy, current):
-                directory.mkdir()
-                # Supervisors record the full release they were offered, including fields they ignore.
-                (directory / 'release.json').write_text(json.dumps(metadata))
-            self.assertFalse(host.installed_matches(legacy, metadata))
+            metadata = release()
+            current = Path(temporary) / host.version_name(metadata)
+            current.mkdir()
+            (current / 'release.json').write_text(json.dumps(metadata))
             self.assertTrue(host.installed_matches(current, metadata))
-            self.assertFalse(host.installed_matches(current, extra(extraToolsSha256='d' * 64)))
-            (legacy / 'release.json').write_text(json.dumps(release()))
-            self.assertTrue(host.installed_matches(legacy, release()))
+            for field in ('sha256', 'toolsSha256', 'extraToolsSha256'):
+                with self.subTest(field=field):
+                    self.assertFalse(host.installed_matches(current, release(**{field: 'd' * 64})))
 
     def test_workload_probe_runs_extra_tools_without_self_updates(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -417,6 +409,9 @@ class NativeHostTests(unittest.TestCase):
                 (root / 'tools/bin' / name).write_bytes(payload)
                 entries.append(dict(path='bin/' + name, size=len(payload), sha256=digest))
             (root / 'tools/manifest.json').write_text(json.dumps(dict(version=1, os='linux', arch='x86_64', files=entries)))
+            (root / 'tools/bin/agy').write_bytes(payload)
+            (root / 'tools/extra-manifest.json').write_text(json.dumps(dict(version=1, os='linux', arch='x86_64', bundle='extra',
+                                                                              files=[dict(path='bin/agy', size=len(payload), sha256=digest)])))
             metadata = release(size=len(payload), sha256=digest)
             host.verify_installed(root, metadata)
             (root / 'tools/bin/codex').write_bytes(b'corrupted bytes')

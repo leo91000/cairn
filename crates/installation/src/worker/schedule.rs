@@ -834,11 +834,6 @@ fn controller_budget_exhausted(
     if refunded_capacity {
         return false;
     }
-    if saved.has_controller_recovery_reservation()
-        && saved.runner_id() == saved.move_recovery_reservation.as_deref()
-    {
-        return false;
-    }
     let exception = saved
         .prepared()
         .is_some_and(|prepared| prepared["backend"] == "native")

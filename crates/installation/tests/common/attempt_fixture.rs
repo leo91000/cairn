@@ -10,7 +10,7 @@ use cairn_installation::{
 use serde_json::{Value, json};
 
 pub fn attempt(value: &Value) -> Result<Attempt> {
-    let mut complete = json!({"id":id(),"runId":id(),"nodeId":cairn_installation::nodes::LOCAL_NODE_ID,"role":"execution","resources":{"cpu":2,"memoryMiB":4096,"diskMiB":32768},"runtimeId":"fixture","createdAt":now(),"released":false});
+    let mut complete = json!({"id":id(),"runId":id(),"nodeId":cairn_installation::nodes::LOCAL_NODE_ID,"resources":{"cpu":2,"memoryMiB":4096,"diskMiB":32768},"runtimeId":"fixture","createdAt":now(),"released":false});
     let mut value = value.clone();
     if let Some(resources) = value.get_mut("resources") {
         let mut defaults = complete["resources"].clone();

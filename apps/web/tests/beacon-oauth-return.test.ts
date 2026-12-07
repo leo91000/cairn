@@ -34,7 +34,7 @@ it.each([false, true])('consumes only the OAuth attempt that returned, even with
   const tabs = [tab(full), tab(full)]
   const ids = [crypto.randomUUID(), crypto.randomUUID()]
   const paths = ['first', 'second'].map(chat =>
-    `/installations/quiet-cedar/chats/${chat}?cairn_legacy_draft_handoff=${crypto.randomUUID()}`)
+    `/installations/quiet-cedar/chats/${chat}?agent=${crypto.randomUUID()}`)
 
   for (const [index, session] of tabs.entries()) {
     vi.stubGlobal('sessionStorage', session)

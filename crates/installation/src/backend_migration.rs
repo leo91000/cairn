@@ -212,9 +212,8 @@ fn change_expired_backend(
     let run_id = text(&chat, "runId");
     if crate::environment_expiration::pending(db, run_id)? {
         let run = required(db.run_state(run_id)?, "Run not found")?;
-        let completing_chat = run.trigger == "chat"
-            && run.status == crate::run_status::RunStatus::Succeeded
-            && run.recovery_pending;
+        let completing_chat =
+            run.status == crate::run_status::RunStatus::Succeeded && run.recovery_pending;
         if crate::worker::checkpoint::RunCheckpoint::finishing_native_turn_in(
             db,
             run_id,
@@ -564,13 +563,10 @@ mod tests {
         store
             .transaction(|db| {
                 let run = id();
-                db.add_run_fixture(
-                    &json!({
-                        "id": run, "taskId": run, "trigger": "chat", "status": "succeeded",
-                        "recoveryPending": true
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": run, "taskId": run, "status": "succeeded",
+                    "recoveryPending": true
+                }))?;
                 let attempt = id();
                 let mut checkpoint = json!({
                     "runnerId": attempt,
@@ -630,12 +626,12 @@ mod tests {
                 "nativeAuthorityNodes": [node],
                 "nativeProvenanceUnknown": false,
             });
-            db.add_run_fixture(&parent_run, None)?;
+            db.add_run_fixture(&parent_run)?;
             let agent = serde_json::to_value(crate::agent_fixture::profile(json!({ "id": target, "access": { "backend": "native", "nodes": [node] } }))?)?;
             db.save_agent(&serde_json::from_value(agent.clone())?)?;
             db.put_node_fixture(&json!({
                 "id": node,
-                "capabilities": { "backend": "native", "nativeModeProtocol": 1 },
+                "capabilities": { "backend": "native" },
                 "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
                 "nativeEnabled": true,
                 "nativeAccounts": ["owner", "editor"],

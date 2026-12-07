@@ -210,9 +210,7 @@ impl Warmer {
                         super::disk::begin_independent_storage_write(&worker.state).await?;
                     let policy =
                         match tokio::fs::read(worker.state.join("storage-policy.json")).await {
-                            Ok(bytes) => {
-                                serde_json::from_slice::<crate::storage::policy::Policy>(&bytes)?
-                            }
+                            Ok(bytes) => crate::storage::policy::saved(&bytes)?,
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                                 crate::storage::policy::Policy::default()
                             }

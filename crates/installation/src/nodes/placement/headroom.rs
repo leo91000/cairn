@@ -62,7 +62,6 @@ fn select(
         || node["accepting"] != true
         || node["nativeEnabled"] != true
         || node["executionReady"] != true
-        || node["diskGrowthProtocol"] != 1
         || node["runtimeId"] != nodes::component_runtime()
         || node["pressure"].is_string()
         || node["maintenance"].is_string()
@@ -211,10 +210,7 @@ fn select(
             }
         } else if (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
             && related.iter().any(|attempt| {
-                attempt.node_id == id
-                    && attempt.released
-                    && attempt.role == super::AttemptRole::Execution
-                    && attempt.disk_materialized
+                attempt.node_id == id && attempt.released && attempt.disk_materialized
             })
         {
             let estimate = pressure.measurement_estimates.get(run).filter(matching);
@@ -341,10 +337,10 @@ mod tests {
                     "id": node_id, "accepting": true, "lastSeen": at, "nativeEnabled": true,
                     "nativeAccounts": [account],
                 "executionReady": true, "runtimeId": nodes::component_runtime(),
-                    "capabilities": { "backend": "native", "nativeModeProtocol": 1 },
+                    "capabilities": { "backend": "native" },
                     "nativeModeObserved": { "mode": "protected", "status": "applied" },
                 "limits": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 200 * 1024 },
-                "slots": 4, "diskGrowthProtocol": 1,
+                "slots": 4,
             });
             db.put_node_fixture(&node)?;
             db.save_conversation_boundary(&json!({
@@ -357,10 +353,9 @@ mod tests {
                 let activity = at - age * crate::conversation_lifecycle::DAY;
                 db.add_run_fixture(
                     &json!({
-                        "id": run, "taskId": id(), "trigger": "chat", "status": status,
+                        "id": run, "taskId": id(), "status": status,
                         "createdAt": activity, "finishedAt": activity, "nodeId": node_id,
                     }),
-                    None,
                 )?;
                 db.update_run_placement(run, nodes::run_placement::PlacementChanges {
                     node_id: Some(Some(node_id.clone())),

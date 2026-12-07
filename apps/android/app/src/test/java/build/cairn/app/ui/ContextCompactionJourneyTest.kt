@@ -70,7 +70,7 @@ class ContextCompactionJourneyTest {
                     status = "succeeded",
                     provider = "claude",
                     runId = "run",
-                    run = Run(id = "run", taskId = chatId, status = "succeeded", trigger = "chat"),
+                    run = Run(id = "run", taskId = chatId, status = "succeeded"),
                     contextUsage =
                         ContextUsage(
                             contextTokens = 150_000,
@@ -236,8 +236,6 @@ class ContextCompactionJourneyTest {
                                         )
                                     )
                                 "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
-                                "/api/installations/fixture/api/tasks" -> """{"tasks":[]}"""
-                                "/api/installations/fixture/api/tasks/activity",
                                 "/api/installations/fixture/api/skills" -> "[]"
                                 "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
                                 "/api/installations/fixture/api/overview" ->

@@ -111,12 +111,6 @@ async fn serve_jobs_controller(
     request: Request,
 ) -> Response {
     let path = request.uri().path().to_owned();
-    if path == "/health" {
-        let mut value =
-            common::read_json(serve_controller(State(state.legacy.clone()), request).await).await;
-        value["environmentProtocol"] = 1.into();
-        return Json(value).into_response();
-    }
     if path.ends_with("/environment") {
         let bytes = axum::body::to_bytes(request.into_body(), 256 * 1024)
             .await
@@ -645,7 +639,7 @@ async fn verify_managed_turn_quota_failure(restart: bool) {
     let running = fixture
         .until(&run, |run| run["sessionId"] == "fixture-session")
         .await;
-    assert_eq!(state.turns.lock().await[0].0["environmentProtocol"], 1);
+    assert!(state.turns.lock().await[0].0["turnId"].is_string());
     tokio::fs::write(state.root.join("fail-provider-quota"), "")
         .await
         .unwrap();
@@ -816,7 +810,7 @@ async fn verify_managed_codex_routing_retry(restart: Option<ManagedRetryRestart>
         .until(&run, |run| run["sessionId"] == "fixture-session")
         .await;
     let plan = state.turns.lock().await[0].0.clone();
-    assert_eq!(plan["environmentProtocol"], 1);
+    assert!(plan["turnId"].is_string());
     tokio::fs::write(state.root.join("fail-codex-routing"), "")
         .await
         .unwrap();
@@ -1015,7 +1009,7 @@ async fn verify_managed_job_wait(
         .until(&run, |run| run["sessionId"].is_string())
         .await;
     let plan = state.turns.lock().await[0].0.clone();
-    assert_eq!(plan["environmentProtocol"], 1);
+    assert!(plan["turnId"].is_string());
     let command = "echo $$ > job.pid; while [ ! -e finish-job ]; do sleep 0.05; done; printf 'measurement-complete: No space left on device'; exit 7";
     let job = workspace_call(
         &plan,

@@ -1,7 +1,6 @@
 import type {
   Browser,
   Page,
-  Request,
   TestInfo,
 } from '@playwright/test'
 import type { AddressInfo } from 'node:net'
@@ -16,7 +15,6 @@ import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import {
   expectClearedDraftStaysCleared,
   expectEditedAccountDraftSurvivesSend,
-  expectLegacyDraftSurvivesRedirect,
   expectProvisionalDraftSurvivesAccount,
   fillSessionStorage,
   openAccountReturnInNewTab,
@@ -50,16 +48,8 @@ test('a subdomain Account history entry cannot restore an explicitly cleared quo
   await runInstallationSubdomainJourney(page, browser, testInfo, 'cleared-draft')
 })
 
-test('a central legacy draft survives the subdomain redirect without leaking in HTTP', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-redirect')
-})
-
-test('a legacy draft transfer survives a transient subdomain session error and reload', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-session-error')
-})
-
 test('deleting a conversation in another tab preserves the rest of a pending draft transfer', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-transfer-deletion')
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'transfer-deletion')
 })
 
 test('Plan fixture setup waits for a successful settings read after a 503', async ({ page, browser }, testInfo) => {
@@ -70,24 +60,6 @@ test('sending an edited subdomain Account draft keeps the original return snapsh
   await runInstallationSubdomainJourney(page, browser, testInfo, 'edited-send')
 })
 
-test('a legacy draft survives email-code sign-in with clean Beacon URLs and is consumed once', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-sign-in')
-})
-
-test('a legacy draft survives subdomain OAuth sign-in through the central Beacon', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-oauth')
-})
-
-for (const method of ['google', 'email'] as const) {
-  test(`reloading a path-based legacy draft before ${method} sign-in keeps the draft`, async ({ page, browser }, testInfo) => {
-    await runInstallationSubdomainJourney(page, browser, testInfo, `legacy-reload-${method}`)
-  })
-}
-
-test('two full tabs complete Google sign-in in order and recover their own legacy drafts', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'concurrent-oauth')
-})
-
 test('subdomain transfer follows the newer slug revision and keeps its Plan choice', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'newer-slug-transfer')
 })
@@ -96,12 +68,8 @@ test('sending in one tab leaves the other tab’s Account draft intact', async (
   await runInstallationSubdomainJourney(page, browser, testInfo, 'isolated-send')
 })
 
-test('a central pre-upgrade session draft transfers to the subdomain and is removed from central storage', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-session-redirect')
-})
-
-test('a central pre-upgrade draft transfers when the destination subdomain session storage is full', async ({ page, browser }, testInfo) => {
-  await runInstallationSubdomainJourney(page, browser, testInfo, 'legacy-session-quota')
+test('a central draft transfers when the destination subdomain session storage is full', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'session-quota')
 })
 
 test('Back to Cairn recovers the first quota-limited draft after ten more Account visits', async ({ page, browser }, testInfo) => {
@@ -126,7 +94,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'account-reauth' | 'account-shortcuts' | 'account-palette' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'legacy-redirect' | 'legacy-session-redirect' | 'legacy-session-quota' | 'legacy-session-error' | 'legacy-transfer-deletion' | 'legacy-sign-in' | 'legacy-oauth' | 'legacy-reload-google' | 'legacy-reload-email' | 'concurrent-oauth' | 'newer-slug-transfer' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
+  scenario: 'account-access' | 'account-reauth' | 'account-shortcuts' | 'account-palette' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'session-quota' | 'transfer-deletion' | 'newer-slug-transfer' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -145,7 +113,6 @@ async function runInstallationSubdomainJourney(
   const isolated = new URL(database)
   isolated.searchParams.set('options', `-c search_path=${schema}`)
   let frontPort = 0
-  let holdOAuth = false
   let paletteRequests: { url: string, referrer: string }[] | undefined
   const forwardHost = (host: string) => host.startsWith('localhost:') ? `cairn.localhost:${frontPort}` : host
   const upgraded = new Set<Duplex>()
@@ -156,12 +123,6 @@ async function runInstallationSubdomainJourney(
       const callback = new URL(provider.searchParams.get('redirect_uri')!)
       callback.searchParams.set('state', provider.searchParams.get('state')!)
       callback.searchParams.set('code', 'fixture-verified')
-      if (holdOAuth) {
-        response.writeHead(200, { 'content-type': 'text/html' })
-          .end(`<a href="${callback.href.replaceAll('&', '&amp;')}">Authorize fixture sign-in</a>`)
-        return
-      }
-
       response.writeHead(302, { location: callback.href }).end()
       return
     }
@@ -246,15 +207,8 @@ async function runInstallationSubdomainJourney(
       await page.getByRole('button', { name: 'Sign in', exact: true }).click()
     }
 
-    async function signInForDraftJourney() {
-      if (scenario === 'legacy-oauth' || scenario === 'concurrent-oauth' || scenario === 'legacy-reload-google')
-        await page.getByRole('button', { name: 'Continue with Google', exact: true }).click()
-      else
-        await signInWithEmail()
-    }
-
     await page.goto(origin)
-    await signInForDraftJourney()
+    await signInWithEmail()
     await page.getByRole('button', { name: 'Add an installation', exact: true }).click()
     const code = await page.getByLabel('Installation claim code').inputValue()
     fixture.start('target/debug/cairn', {
@@ -322,7 +276,7 @@ async function runInstallationSubdomainJourney(
       return
     }
 
-    if (scenario === 'legacy-transfer-deletion') {
+    if (scenario === 'transfer-deletion') {
       await enableChatPlan(installationRequest)
 
       const deleted = await installationRequest('/api/chats', 'POST', {})
@@ -330,13 +284,24 @@ async function runInstallationSubdomainJourney(
       const accountUrl = `${origin}/installations/${installation.slug}/settings/account`
       await page.goto(accountUrl)
       await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
-      await page.evaluate(({ id, deleted, retained }) => {
-        const prefix = `cairn-chat-draft:${id}:`
+      await page.evaluate(({
+        accountId,
+        installationId,
+        deleted,
+        retained,
+      }) => {
+        const generation = localStorage.getItem(`cairn-draft-generation:${accountId}`) ?? '-'
+        const prefix = `cairn-chat-draft:account:${accountId}:${generation}:${installationId}:`
         for (const [chat, text] of [[deleted, 'Delete this draft'], [retained, 'Keep this Plan draft']]) {
           sessionStorage.setItem(prefix + chat, text)
           sessionStorage.setItem(`${prefix}${chat}:plan`, 'true')
         }
-      }, { id: installation.id, deleted: deleted.slug, retained: retained.id })
+      }, {
+        accountId: session.account.id,
+        installationId: installation.id,
+        deleted: deleted.slug,
+        retained: retained.id,
+      })
       const sessionPath = `${hostedOrigin}/api/account/session`
       let failedSession = false
       await page.route(sessionPath, (route) => {
@@ -378,128 +343,6 @@ async function runInstallationSubdomainJourney(
       return
     }
 
-    if (scenario === 'legacy-session-error') {
-      const entry = `${origin}/installations/${installation.slug}/chats`
-      const destination = `${hostedOrigin}/chats`
-      const legacyUrl = `${entry}?draft=example`
-      const requests: Request[] = []
-      let sessionFailures = 0
-      page.on('request', request => requests.push(request))
-      await page.route(legacyUrl, route => route.continue({ url: entry }), { times: 1 })
-      await page.route(`${hostedOrigin}/api/account/session`, (route) => {
-        if (route.request().frame() === page.mainFrame() && sessionFailures === 0) {
-          sessionFailures++
-          return route.fulfill({ status: 503 })
-        }
-
-        return route.fallback()
-      })
-
-      await page.goto(legacyUrl)
-      await expect(page.getByText('Unable to reach Cairn. Please try again.', { exact: true })).toBeVisible()
-      await expect(page).toHaveURL(destination)
-      await expect(composer).toHaveCount(0)
-      expect(requests.some(request => new URL(request.url()).pathname === '/browser/drafts')).toBe(true)
-      expect(sessionFailures).toBe(1)
-      await page.reload()
-      await expect(page).toHaveURL(destination)
-      await expect(composer).toHaveValue('example')
-      for (const request of requests) {
-        if (request.url() !== legacyUrl)
-          expect(request.url()).not.toContain('example')
-        expect(await request.headerValue('referer') ?? '').not.toContain('example')
-      }
-
-      expect(await page.evaluate(() => document.referrer)).not.toContain('example')
-      return
-    }
-
-    if (scenario === 'legacy-redirect') {
-      const entry = `${origin}/installations/${installation.slug}/chats`
-      const destination = `${hostedOrigin}/chats`
-      const legacyUrl = `${entry}?draft=example`
-      const scripts = `${hostedOrigin}/assets/**`
-      await page.route(legacyUrl, route => route.continue({ url: entry }), { times: 1 })
-      await page.route(scripts, (route) => {
-        const request = route.request()
-        // The small handoff frame can save the draft even when the workspace
-        // document cannot load its entry script.
-        return request.resourceType() === 'script' && request.frame() === page.mainFrame()
-          ? route.abort()
-          : route.continue()
-      })
-      await page.goto(legacyUrl)
-      await expect(page).toHaveURL(url => url.origin === hostedOrigin && url.pathname === '/chats')
-      expect(page.url()).not.toContain('example')
-      expect(new URL(page.url()).searchParams.get('cairn_draft_transfer')).toMatch(/^[a-f0-9-]{36}$/)
-      await expect(composer).toHaveCount(0)
-      await page.unroute(scripts)
-      await page.reload()
-      await expect(page).toHaveURL(destination)
-      await expect(composer).toHaveValue('example')
-      const cleanTab = await page.context().newPage()
-      try {
-        await expectLegacyDraftSurvivesRedirect(cleanTab, entry, destination)
-      }
-      finally {
-        await cleanTab.close()
-      }
-
-      return
-    }
-
-    if (scenario === 'concurrent-oauth') {
-      await signOutFromMenu(page)
-      await expect(page).toHaveURL(`${origin}/`)
-      holdOAuth = true
-      const second = await page.context().newPage()
-      try {
-        const tabs = [page, second]
-        const drafts = ['private-draft-of-tab-A', 'private-draft-of-tab-B']
-        const central = `${origin}/installations/${installation.slug}/chats`
-        const requests: Request[] = []
-        const links = drafts.map(text => `${central}?draft=${text}`)
-        for (const [index, tab] of tabs.entries()) {
-          tab.on('request', request => requests.push(request))
-          const link = links[index]!
-          await tab.route(link, route => route.continue({ url: central }), { times: 1 })
-          await tab.goto(link)
-          await expect(tab).toHaveURL(central)
-          await expect(tab.getByLabel('Email address')).toBeVisible()
-          await fillSessionStorage(tab)
-        }
-
-        for (const tab of tabs) {
-          await tab.getByRole('button', { name: 'Continue with Google', exact: true }).click()
-          await expect(tab.getByRole('link', { name: 'Authorize fixture sign-in' })).toBeVisible()
-        }
-
-        for (const [index, tab] of tabs.entries()) {
-          await tab.getByRole('link', { name: 'Authorize fixture sign-in' }).click()
-          await expect(tab).toHaveURL(`${hostedOrigin}/chats`)
-          await expect(tab.getByLabel('Message', { exact: true })).toHaveValue(drafts[index]!)
-          for (const text of drafts)
-            expect(await tab.evaluate(() => document.referrer)).not.toContain(text)
-        }
-
-        expect(requests.filter(request => new URL(request.url()).pathname === '/test/provider/authorize')).toHaveLength(2)
-        for (const request of requests) {
-          const url = decodeURIComponent(request.url())
-          const referrer = request.headers().referer ?? ''
-          for (const text of drafts) {
-            if (!links.includes(request.url()))
-              expect(url).not.toContain(text)
-            expect(referrer).not.toContain(text)
-          }
-        }
-      }
-      finally {
-        await second.close()
-      }
-
-      return
-    }
-
     if (scenario === 'newer-slug-transfer') {
       await enableChatPlan(installationRequest)
       const chat = await installationRequest('/api/chats', 'POST', { agentId: MAIN_AGENT_ID })
@@ -526,53 +369,6 @@ async function runInstallationSubdomainJourney(
       await page.reload()
       await expect(composer).toHaveValue('Newer slug Plan draft')
       await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
-      return
-    }
-
-    if (scenario === 'legacy-sign-in' || scenario === 'legacy-oauth') {
-      const destination = `${hostedOrigin}/chats`
-      const legacyUrl = `${destination}?draft=example`
-      await signOutFromMenu(page)
-      await expect(page).toHaveURL(`${origin}/`)
-      await page.route(legacyUrl, route => route.continue({ url: destination }), { times: 1 })
-      await page.goto(legacyUrl)
-      await expect(page).toHaveURL(url => url.origin === origin && url.searchParams.has('return_to'))
-      await expect(page.getByLabel('Email address')).toBeVisible()
-      const signIn = new URL(page.url())
-      expect(signIn.origin).toBe(origin)
-      expect(decodeURIComponent(signIn.href)).not.toContain('example')
-      const returnUrl = new URL(signIn.searchParams.get('return_to')!)
-      expect(returnUrl.href).not.toContain('example')
-      expect(returnUrl.searchParams.get('cairn_legacy_draft_handoff')).toMatch(/^[a-f0-9-]{36}$/)
-      await signInForDraftJourney()
-      await expect(page).toHaveURL(destination)
-      await expect(composer).toHaveValue('example')
-
-      await signOutFromMenu(page)
-      await expect(page).toHaveURL(`${origin}/`)
-      // Reusing the original return link cannot replay the draft after logout.
-      await page.goto(signIn.href)
-      await signInForDraftJourney()
-      await expect(page).toHaveURL(destination)
-      await expect(composer).toHaveValue('')
-      return
-    }
-
-    if (scenario === 'legacy-reload-google' || scenario === 'legacy-reload-email') {
-      await signOutFromMenu(page)
-      await expect(page).toHaveURL(`${origin}/`)
-      const entry = `${origin}/installations/${installation.slug}/chats`
-      const legacyUrl = `${entry}?draft=sample`
-      await page.route(legacyUrl, route => route.continue({ url: entry }), { times: 1 })
-      await page.goto(legacyUrl)
-      await expect(page.getByLabel('Email address')).toBeVisible()
-      await expect(page).toHaveURL(entry)
-      await page.reload()
-      await expect(page.getByLabel('Email address')).toBeVisible()
-      await expect(page).toHaveURL(entry)
-      await signInForDraftJourney()
-      await expect(page).toHaveURL(`${hostedOrigin}/chats`)
-      await expect(composer).toHaveValue('sample')
       return
     }
 
@@ -620,42 +416,44 @@ async function runInstallationSubdomainJourney(
       return
     }
 
-    if (scenario === 'legacy-session-redirect' || scenario === 'legacy-session-quota') {
+    if (scenario === 'session-quota') {
       await enableChatPlan(installationRequest)
-      if (scenario === 'legacy-session-quota')
-        await fillSessionStorage(page)
+      await fillSessionStorage(page)
 
       const accountUrl = `${origin}/installations/${installation.slug}/settings/account`
-      const profile = page.getByRole('heading', { name: 'Profile', exact: true })
-      const key = `cairn-chat-draft:${installation.id}:new:${MAIN_AGENT_ID}:`
-      const text = 'Plan saved on central Beacon before the upgrade'
+      const text = 'Plan saved on central Beacon'
       await page.goto(accountUrl)
-      await expect(profile).toBeVisible()
-      await page.evaluate(({ key, text }) => {
+      await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await page.evaluate(({
+        accountId,
+        installationId,
+        agentId,
+        text,
+      }) => {
+        const generation = localStorage.getItem(`cairn-draft-generation:${accountId}`) ?? '-'
+        const key = `cairn-chat-draft:account:${accountId}:${generation}:${installationId}:new:${agentId}:`
         sessionStorage.setItem(key, text)
         sessionStorage.setItem(`${key}:plan`, 'true')
-      }, { key, text })
+      }, {
+        accountId: session.account.id,
+        installationId: installation.id,
+        agentId: MAIN_AGENT_ID,
+        text,
+      })
 
       await page.goto(`${origin}/installations/${installation.id}/chats`)
       await expect(page).toHaveURL(`${hostedOrigin}/chats`)
       await expect(composer).toHaveValue(text)
-      await expect(page.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'true')
-
-      if (scenario === 'legacy-session-quota') {
-        expect(await page.evaluate(text => ({
-          session: Object.values(sessionStorage).includes(text),
-          fallback: Object.keys(localStorage).some(key => key.startsWith('cairn-working-drafts:') && localStorage.getItem(key)?.includes(text)),
-          mailbox: Object.keys(localStorage).some(key => key.startsWith('cairn-draft-transfer:')),
-        }), text)).toEqual({ session: false, fallback: true, mailbox: false })
-        await page.evaluate(() => sessionStorage.removeItem('test-quota-padding'))
-        await page.reload()
-        await expect(composer).toHaveValue(text)
-        await expect(page.getByRole('button', { name: 'Plan first', exact: true })).toHaveAttribute('aria-pressed', 'true')
-      }
-
-      await page.goto(accountUrl)
-      await expect(profile).toBeVisible()
-      expect(await page.evaluate(key => [sessionStorage.getItem(key), sessionStorage.getItem(`${key}:plan`)], key)).toEqual([null, null])
+      await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
+      expect(await page.evaluate(text => ({
+        session: Object.values(sessionStorage).includes(text),
+        fallback: Object.keys(localStorage).some(key => key.startsWith('cairn-working-drafts:') && localStorage.getItem(key)?.includes(text)),
+        mailbox: Object.keys(localStorage).some(key => key.startsWith('cairn-draft-transfer:')),
+      }), text)).toEqual({ session: false, fallback: true, mailbox: false })
+      await page.evaluate(() => sessionStorage.removeItem('test-quota-padding'))
+      await page.reload()
+      await expect(composer).toHaveValue(text)
+      await expect(planToggle).toHaveAttribute('aria-pressed', 'true')
       return
     }
 

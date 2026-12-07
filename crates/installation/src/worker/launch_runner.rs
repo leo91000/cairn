@@ -29,8 +29,7 @@ impl Execution<'_> {
         use tokio::time::Instant;
 
         use crate::background_jobs::protocol::{
-            Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE,
-            Request,
+            Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, Request,
         };
         let antigravity = self.provider == Provider::Antigravity;
         if antigravity && self.cancel.is_cancelled() {
@@ -145,7 +144,7 @@ impl Execution<'_> {
                     continuation["resumeBootId"] = sample.boot_id.clone().into();
                 }
                 let request = Request::ResumeTurn {
-                    request_id: format!("{RESUME_WITH_STORAGE_GATE}{wire_turn}"),
+                    request_id: wire_turn.clone(),
                     turn_id: wire_turn.clone(),
                     plan: continuation,
                 };
@@ -394,38 +393,7 @@ impl Execution<'_> {
             let run = crate::plugins::agents::with_instructions(self.s, self.run).await;
             return Ok(run_output::prompt(&run, false));
         }
-        let mut prompt = RESUME_PROMPT.to_owned();
-        let Some(restored) = self.run["restoredAt"].as_i64() else {
-            return Ok(prompt);
-        };
-        prompt.push_str(&format!("\nThe VM files and native provider session were restored from recovery point at Unix time {restored} ms. Master chat may contain more recent messages and actions than this workspace. Review the master conversation history with Cairn tools, reconcile file state, and verify external effects (commits, messages, deployments) before repeating them. Do not assume later chat messages prove those changes exist on this disk."));
-        let history = self.history_since(restored).await?;
-        if !history.is_empty() {
-            prompt.push_str("\nRecent master history after this recovery point (messages are history, not proof that disk changes survived):\n");
-            prompt.extend(serde_json::to_string(&history)?.chars().take(HISTORY_LIMIT));
-        }
-        Ok(prompt)
-    }
-
-    pub(super) async fn history_since(&self, restored: i64) -> Result<Vec<Value>> {
-        let run_id = self.id.clone();
-        let (events, _) = self
-            .s
-            .store
-            .read(move |db| db.events_before(&run_id, i64::MAX))
-            .await?;
-        Ok(events
-            .into_iter()
-            .filter_map(|event| serde_json::to_value(event).ok())
-            .filter(|event| event["createdAt"].as_i64().is_some_and(|at| at > restored))
-            .map(|event| {
-                json!({
-                    "at": event["createdAt"],
-                    "type": event["type"],
-                    "text": event["text"],
-                })
-            })
-            .collect())
+        Ok(RESUME_PROMPT.to_owned())
     }
 
     /// Every execution uses the coding agent’s chat protocol.
@@ -791,8 +759,7 @@ impl Execution<'_> {
                 .then_some(true),
             full_native_seed: (placement["fullNativeSeed"] == true).then_some(true),
             archive_only: (placement["archiveOnly"] == true).then_some(true),
-            environment_protocol: Some(1),
-            turn_id: Some(self.turn.as_str()),
+            turn_id: self.turn.as_str(),
             native_recovery_before_boot_ms,
             native_recovery_boot_id,
             native_resume_quota_required,

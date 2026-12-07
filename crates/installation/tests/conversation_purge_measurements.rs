@@ -73,15 +73,12 @@ async fn populate(service: &Service, count: usize) -> Value {
                 let artifact = chat.as_object_mut().unwrap().remove("artifactId").unwrap();
                 let cid = chat["id"].as_str().unwrap();
                 let run = chat["runId"].as_str().unwrap();
-                db.add_run_fixture(
-                    &json!({
-                        "id": run,
-                        "taskId": cid,
-                        "status": "succeeded",
-                        "createdAt": 0,
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": run,
+                    "taskId": cid,
+                    "status": "succeeded",
+                    "createdAt": 0,
+                }))?;
                 db.save_conversation_boundary(&chat)?;
                 for event in 0..16 {
                     db.event(

@@ -4,8 +4,7 @@ use super::*;
 async fn native_mode_confirmation_covers_targets_and_reservations() {
     let f = Fixture::new().await;
     let node_id = text(&f.node, "id");
-    let mut node = f.node.clone();
-    node["capabilities"]["nativeModeProtocol"] = 1.into();
+    let node = f.node.clone();
     f.service.store.put_node_fixture(node).await.unwrap();
     let source = id();
     let mut incoming = Vec::new();
@@ -127,7 +126,6 @@ async fn native_mode_transition_and_unavailability_keep_the_environment_on_its_s
     .await;
     let mut node = f.node.clone();
     let generation = id();
-    node["capabilities"]["nativeModeProtocol"] = 1.into();
     node["nativeModeRequest"] = json!({ "mode": "administrator", "generation": generation });
     node["nativeReviewedAgents"] = json!([f.agent["id"]]);
     node["executionReady"] = false.into();
@@ -189,7 +187,6 @@ async fn deleting_an_agent_revokes_admin_review_before_reusing_its_creation_id()
     node["nativeModeRequest"] = json!({ "mode": "administrator", "generation": generation });
     node["nativeModeObserved"] =
         json!({ "mode": "administrator", "generation": generation, "status": "applied" });
-    node["capabilities"]["nativeModeProtocol"] = 1.into();
     node["nativeReviewedAgents"] = json!([f.agent["id"]]);
     let original = f.run();
     let before = node.clone();
@@ -946,7 +943,6 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
         }
         let chat = f.service.conversation_boundary(&cid).await.unwrap();
         assert_eq!(chat["wakeup"], wake);
-        assert_ne!(chat["sessionRestartRequested"], true);
         f.service.chat_tick(&HashSet::new()).await.unwrap();
         let continued = f.service.store.run(&rid).await.unwrap();
         assert_eq!(

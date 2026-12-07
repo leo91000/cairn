@@ -86,7 +86,7 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
             agentName = "Agent principal",
             projectName = "Cairn",
             runId = "run",
-            run = run.copy(trigger = "chat"),
+            run = run,
             updatedAt = timestamp,
         )
     private val events =

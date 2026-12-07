@@ -46,7 +46,6 @@ fn summarized_run(index: usize, run: &str) -> Value {
         "status": status,
         "createdAt": 1,
         "finishedAt": 2,
-        "trigger": "chat",
         "summary": summary,
     })
 }
@@ -62,7 +61,7 @@ async fn restart_restores_missing_chat_summaries_once_without_repeating_existing
         .store
         .transaction(move |db| {
             for (index, run_id) in fixtures.iter().enumerate() {
-                db.add_run_fixture(&summarized_run(index, run_id), None)?;
+                db.add_run_fixture(&summarized_run(index, run_id))?;
                 if index == 1 || index == 2 {
                     let existing = json!({
                         "type": "item.completed",
@@ -442,7 +441,6 @@ async fn concurrent_messages_and_answers_are_idempotent_and_survive_restart() {
         "projectId": null,
         "status": RunStatus::Running,
         "createdAt": now(),
-        "trigger": "chat",
         "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } },
     });
     common::add_run(&service.store, &run).await;

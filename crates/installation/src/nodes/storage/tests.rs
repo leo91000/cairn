@@ -113,25 +113,22 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
     );
     s.store
         .transaction(move |db| {
-            db.add_run_fixture(
-                &json!({
-                    "id": saved_run,
-                    "taskId": id(),
-                    "status": "cancelled",
-                    "createdAt": 0,
-                    "nodeId": saved_node,
-                    "isolated": true,
-                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID } },
-                    "storage": {
-                        "mode": "native",
-                        "availability": "unavailable",
-                        "availabilityReason": "missing_native_directory",
-                        "metricsAvailability": "stale",
-                        "localBytes": 8192
-                    }
-                }),
-                None,
-            )?;
+            db.add_run_fixture(&json!({
+                "id": saved_run,
+                "taskId": id(),
+                "status": "cancelled",
+                "createdAt": 0,
+                "nodeId": saved_node,
+                "isolated": true,
+                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID } },
+                "storage": {
+                    "mode": "native",
+                    "availability": "unavailable",
+                    "availabilityReason": "missing_native_directory",
+                    "metricsAvailability": "stale",
+                    "localBytes": 8192
+                }
+            }))?;
             db.save_checkpoint_boundary(
                 &saved_checkpoint_run,
                 &json!({
@@ -219,25 +216,22 @@ async fn concurrent_native_storage_refreshes_preserve_observation_order() {
     let node_id = crate::nodes::LOCAL_NODE_ID;
     s.store
         .transaction(move |db| {
-            db.add_run_fixture(
-                &json!({
-                    "id": saved_run,
-                    "taskId": id(),
-                    "status": "cancelled",
-                    "createdAt": 0,
-                    "nodeId": node_id,
-                    "isolated": true,
-                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID } },
-                    "storage": {
-                        "mode": "native",
-                        "availability": "unavailable",
-                        "availabilityReason": "missing_native_directory",
-                        "metricsAvailability": "stale",
-                        "localBytes": 8192
-                    }
-                }),
-                None,
-            )?;
+            db.add_run_fixture(&json!({
+                "id": saved_run,
+                "taskId": id(),
+                "status": "cancelled",
+                "createdAt": 0,
+                "nodeId": node_id,
+                "isolated": true,
+                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID } },
+                "storage": {
+                    "mode": "native",
+                    "availability": "unavailable",
+                    "availabilityReason": "missing_native_directory",
+                    "metricsAvailability": "stale",
+                    "localBytes": 8192
+                }
+            }))?;
             Ok(())
         })
         .await

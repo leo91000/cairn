@@ -24,11 +24,9 @@ function invoke(args, overrides = {}) {
   try {
     const callsFile = path.join(directory, 'calls.jsonl')
     const binaries = {
-      cairn_block_storage: path.join(directory, 'block-storage-test'),
       cairn_installation: path.join(directory, 'installation-test'),
     }
     const testsByBinary = {
-      'block-storage-test': namespaceTests.filter(test => test.target === 'cairn_block_storage').map(test => test.name),
       'installation-test': namespaceTests.filter(test => test.target === 'cairn_installation').map(test => test.name),
     }
     const fixture = `#!/usr/bin/env node
@@ -40,12 +38,11 @@ fs.appendFileSync(process.env.CAIRN_NAMESPACE_CALLS, JSON.stringify({ name, args
 if (name === 'cargo') {
   if (process.env.CAIRN_NAMESPACE_BUILD_FAILURE) process.exit(17);
   console.log(JSON.stringify({ reason: 'compiler-artifact', target: { name: 'cairn_beacon' }, executable: '/must-not-run' }));
-  console.log(JSON.stringify({ reason: 'compiler-artifact', target: { name: 'cairn_block_storage' }, executable: null }));
-  console.log(JSON.stringify({ reason: 'compiler-artifact', target: { name: 'cairn_block_storage' }, executable: process.env.CAIRN_NAMESPACE_BLOCK_BINARY }));
+  console.log(JSON.stringify({ reason: 'compiler-artifact', target: { name: 'cairn_contracts' }, executable: process.env.CAIRN_NAMESPACE_OTHER_BINARY }));
   console.log(JSON.stringify({ reason: 'compiler-artifact', target: { name: 'cairn_installation' }, executable: null }));
   console.log(JSON.stringify({ reason: 'compiler-artifact', target: { name: 'cairn_installation' }, executable: process.env.CAIRN_NAMESPACE_BINARY }));
 }
-else if (name === 'block-storage-test' || name === 'installation-test') {
+else if (name === 'installation-test') {
   const tests = ${JSON.stringify(testsByBinary)}[name];
   if (!process.env.CAIRN_NAMESPACE_ABSENT) {
     for (const test of tests) {
@@ -55,7 +52,7 @@ else if (name === 'block-storage-test' || name === 'installation-test') {
 }
 else process.exit(Number(process.env.CAIRN_NAMESPACE_QUALIFICATION_STATUS || '0'));
 `
-    for (const name of ['cargo', 'block-storage-test', 'installation-test', 'sudo', 'unshare']) {
+    for (const name of ['cargo', 'installation-test', 'sudo', 'unshare']) {
       const location = path.join(directory, name)
       writeFileSync(location, fixture)
       chmodSync(location, 0o755)
@@ -68,7 +65,7 @@ else process.exit(Number(process.env.CAIRN_NAMESPACE_QUALIFICATION_STATUS || '0'
         ...process.env,
         PATH: `${directory}${path.delimiter}${process.env.PATH}`,
         CAIRN_NAMESPACE_CALLS: callsFile,
-        CAIRN_NAMESPACE_BLOCK_BINARY: binaries.cairn_block_storage,
+        CAIRN_NAMESPACE_OTHER_BINARY: path.join(directory, 'contracts-test'),
         CAIRN_NAMESPACE_BINARY: binaries.cairn_installation,
         CAIRN_AUTH_SOCKET: '/must-not-reach-tests',
         ...overrides,

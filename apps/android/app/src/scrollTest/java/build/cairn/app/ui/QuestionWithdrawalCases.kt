@@ -82,11 +82,6 @@ abstract class QuestionWithdrawalCases {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -226,7 +221,6 @@ abstract class QuestionWithdrawalCases {
                                 path.endsWith("/models") -> """{"connected":true,"models":[]}"""
                                 path.endsWith("/projects") -> """{"projects":[]}"""
                                 path.endsWith("/agents") -> """{"agents":[]}"""
-                                path.endsWith("/tasks") -> """{"tasks":[]}"""
                                 path.endsWith("/mcps") -> """{"mcps":[]}"""
                                 else -> "[]"
                             }

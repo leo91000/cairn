@@ -64,7 +64,6 @@ import build.cairn.app.data.*
 import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatMessageInput
 import build.cairn.contracts.ChatMessageReference
-import build.cairn.contracts.ConfirmChatInput
 import build.cairn.contracts.CreateChatInput
 import build.cairn.contracts.EditChatMessage
 import build.cairn.contracts.EditChatMessageInput
@@ -80,7 +79,6 @@ import build.cairn.contracts.deleteChatMessage
 import build.cairn.contracts.editChatMessage
 import build.cairn.contracts.getChat
 import build.cairn.contracts.renameChat
-import build.cairn.contracts.restartChatSession
 import build.cairn.contracts.restoreChat
 import build.cairn.contracts.resumeChat
 import build.cairn.contracts.sendChatMessage
@@ -234,7 +232,6 @@ internal fun ChatPage(
     var menu by remember { mutableStateOf(false) }
     var fullscreen by rememberSaveable(id) { mutableStateOf(false) }
     var queueExpanded by rememberSaveable(id) { mutableStateOf(false) }
-    var newSession by remember(id) { mutableStateOf(false) }
     var compacting by remember(id) { mutableStateOf(false) }
     var sharing by remember(id) { mutableStateOf(false) }
     var renaming by remember(id) { mutableStateOf(false) }
@@ -1539,21 +1536,6 @@ internal fun ChatPage(
                         if (chat?.environmentState != null) {
                             EnvironmentExpirationNotice(chat.environmentError)
                         }
-                        if (chat?.canRequestNewSession == true && !readOnly)
-                            TextButton(
-                                { newSession = true },
-                                Modifier.padding(horizontal = 8.dp),
-                            ) {
-                                Text("Repartir avec une nouvelle session agent")
-                            }
-                        if (chat?.sessionRestartRequested == true && !readOnly)
-                            Text(
-                                if (held) "Reprenez la file pour démarrer la nouvelle session."
-                                else "Votre prochain message démarre la nouvelle session.",
-                                Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                         // Cancelled by a deletion and restored from the trash: returned messages
                         // go to their author's composer instead.
                         val cancelled =
@@ -2389,19 +2371,6 @@ internal fun ChatPage(
                             listState.animateScrollToItem(index + if (id == null) 1 else 0)
                         }
                     } else side.unreachable(itemId, replyEventId)
-                }
-            if (newSession && chat != null)
-                Confirm(
-                    "Nouvelle session agent ?",
-                    "L’historique et les fichiers sont conservés. Votre prochain message utilisera une nouvelle session native.",
-                    state.busy,
-                    state.error,
-                    { newSession = false },
-                ) {
-                    vm.perform {
-                        api.restartChatSession(ConfirmChatInput(chatId = chat.id, confirm = true))
-                        newSession = false
-                    }
                 }
             if (sharing && chat != null && state.isOwner)
                 ConversationSharingDialog(vm, chat.id) { sharing = false }

@@ -49,9 +49,7 @@ fn current_policy(
     fallback: &super::policy::Policy,
 ) -> io::Result<super::policy::Policy> {
     match fs::read(state.join("storage-policy.json")) {
-        Ok(bytes) => {
-            serde_json::from_slice::<super::policy::Policy>(&bytes).map_err(io::Error::other)
-        }
+        Ok(bytes) => crate::storage::policy::saved(&bytes).map_err(io::Error::other),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(fallback.clone()),
         Err(error) => Err(error),
     }
@@ -355,8 +353,7 @@ pub(crate) fn epoch_capacity(state: &Path) -> io::Result<u64> {
     }
     let reserve = match fs::read(state.join("storage-policy.json")) {
         Ok(bytes) => {
-            let policy = serde_json::from_slice::<super::policy::Policy>(&bytes)
-                .map_err(io::Error::other)?;
+            let policy = crate::storage::policy::saved(&bytes).map_err(io::Error::other)?;
             let (total, _) = super::policy::physical_space(state)?;
             policy.reserve(total)
         }
@@ -518,7 +515,6 @@ mod tests {
         let policy = super::super::policy::Policy {
             reserve_mi_b: 64,
             reserve_percent: 1,
-            ..Default::default()
         };
         (state, first, second, policy)
     }

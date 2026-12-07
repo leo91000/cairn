@@ -152,4 +152,10 @@ class CompactFilTest {
         assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/account"))
         assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/appearance"))
     }
+
+    @Test
+    fun `run log and run details share the run diagnostic classification`() {
+        assertEquals(PerfScreen.RUN, PerfScreen.fromRoute("runs"))
+        assertEquals(PerfScreen.RUN, PerfScreen.fromRoute("run/{id}"))
+    }
 }

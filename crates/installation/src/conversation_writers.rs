@@ -833,11 +833,11 @@ fn eligible_run(
     grant: &str,
     eligibility: &Eligibility,
 ) -> Result<Eligible> {
-    // Tasks (scheduled, manual or delegated) and missions never qualify.
+    // Delegated conversations never qualify.
     let run_id = text(run, "id");
     let chat = db
         .conversation_for_run(run_id)?
-        .filter(|chat| run["trigger"] == "chat" && chat.requested_by.is_none())
+        .filter(|chat| chat.requested_by.is_none())
         .ok_or_else(|| refused("This run is not a conversation."))?;
 
     let created = db

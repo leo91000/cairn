@@ -822,7 +822,6 @@ pub(super) fn matches_retained_generation<'a>(
             && attempt.node_id == node
             && attempt.released
             && attempt.disk_materialized
-            && attempt.role == super::attempts::AttemptRole::Execution
     }) else {
         return false;
     };
@@ -1216,12 +1215,8 @@ fn retirement_baseline_key(node: &str) -> String {
     format!("{RETIREMENT_BASELINES}:{node}")
 }
 
-pub(crate) fn invalidate_retirement_baseline(db: &Db<'_>, node: &str) -> Result<()> {
-    db.remove(RETIREMENT_BASELINES, &retirement_baseline_key(node))
-}
-
 pub(crate) fn forget_retirement_baseline(db: &Db<'_>, node: &str) -> Result<()> {
-    invalidate_retirement_baseline(db, node)?;
+    db.remove(RETIREMENT_BASELINES, &retirement_baseline_key(node))?;
     db.remove(ALLOWANCE_RELEASES, &allowance_release_key(node))
 }
 
@@ -1602,7 +1597,6 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
     if !crate::native::policy::node_native(node) {
         return Ok(Value::Null);
     }
-    node["diskGrowthProtocol"] = 1.into();
     let Ok(mut sample) = serde_json::from_value::<Observation>(body.clone()) else {
         node["diskCapacity"] = Value::Null;
         return growth_reply_without_grants(db, text(node, "id"));
@@ -1873,7 +1867,6 @@ mod tests {
                 let node = "node";
                 db.add_run_fixture(
                     &json!({ "id": "queued", "taskId": crate::config::id(), "status": "queued" }),
-                    None,
                 )?;
                 request_headroom_measurement(db, node, &["background".into()])?;
                 assert_eq!(
@@ -1915,7 +1908,7 @@ mod tests {
                 let fixture =
                     |id| json!({"id": id, "taskId": crate::config::id(), "status": "queued"});
                 for run in ["first", "second", "later", "same", "upgrade"] {
-                    db.add_run_fixture(&fixture(run), None)?;
+                    db.add_run_fixture(&fixture(run))?;
                 }
                 let expire_deadline = |run: &str| -> Result<()> {
                     let mut admission = db.run(run)?.unwrap()[MEASUREMENT_ADMISSION].clone();
@@ -2097,13 +2090,10 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run", "taskId": "chat", "status": "queued", "trigger": "chat",
-                        "resumeAvailable": true, "chatExecution": { "messageId": "saved-turn" },
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "queued",
+                    "resumeAvailable": true, "chatExecution": { "messageId": "saved-turn" },
+                }))?;
                 assert!(wait_for_measurement(
                     db,
                     "first",
@@ -2832,11 +2822,9 @@ mod tests {
             .transaction(|db| {
                 let mut node = node();
                 node["capabilities"]["backend"] = "native".into();
-                node["diskGrowthProtocol"] = 1.into();
                 let reply = report(db, &mut node, &Value::Null)?;
                 assert_eq!(reply["grants"], json!([]));
                 assert!(admission_capacity(db, &node)?.is_none());
-                assert_eq!(node["diskGrowthProtocol"], 1);
                 assert!(!fits(
                     &node,
                     &[],

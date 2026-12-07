@@ -845,7 +845,7 @@ async fn archive_seed(s: &Service, project: &Value, root: &Path) -> PathBuf {
     std::fs::create_dir(root).unwrap();
     let run = json!({
         "id": id(),
-        "snapshot": { "agent": { "access": { "backend": "native" } }, "task": { "worktree": true } },
+        "snapshot": { "agent": { "access": { "backend": "native" } } },
     });
     let entry = execution::project_seed(&run, project, &s.config, root, &RunCredentials::default())
         .await

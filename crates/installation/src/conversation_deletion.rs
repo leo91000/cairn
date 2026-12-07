@@ -20,18 +20,7 @@ async fn remove(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Forgets disk grants after deletion.
-fn forget_disk_grants(db: &Db<'_>, run: &str, node: &str) -> Result<()> {
-    for grant in db.list("node-disk-grants")? {
-        if grant["runId"] == run && grant["nodeId"] == node {
-            db.remove("node-disk-grants", text(&grant, "id"))?;
-        }
-    }
-    Ok(())
-}
-
 fn forget_deleted_disk(db: &Db<'_>, run: &str, node: &str) -> Result<()> {
-    forget_disk_grants(db, run, node)?;
     db.remove("node-volumes", &format!("{run}:{node}"))
 }
 
@@ -187,7 +176,6 @@ pub(crate) async fn delete_retired_disk(
     node: &str,
     isolated: bool,
     retirement: &str,
-    _attempts: &[String],
 ) -> Result<()> {
     if forget_revoked_disk(s, run, node).await? {
         return Ok(());
@@ -453,36 +441,9 @@ pub async fn purge(s: &Service, chat: Value) -> Result<()> {
         s.accounts.recover_run(s, &s.store.run(&run).await?).await?;
     }
     delete_disks(s, &run).await?;
-    retire_disk_metadata(s, &run).await?;
     s.purge_retired_resources(&run).await?;
     files(s, &chat).await?;
     s.store.transaction(move |db| forget(db, &cid, &run)).await
-}
-
-/// Forget retired disk metadata locally.
-pub(crate) async fn retire_disk_metadata(s: &Service, run: &str) -> Result<()> {
-    if run.is_empty() {
-        return Ok(());
-    }
-    crate::validation::uuid(run)?;
-    remove(&s.config.data_dir.join("node-backups").join(run)).await?;
-
-    let run = run.to_owned();
-    s.store
-        .transaction(move |db| {
-            for point in db.node_backups_for_run(&run)? {
-                db.remove("node-backups", text(&point, "id"))?;
-            }
-
-            for grant in db.list("node-disk-grants")? {
-                if grant["runId"] == run {
-                    db.remove("node-disk-grants", text(&grant, "id"))?;
-                }
-            }
-
-            Ok(())
-        })
-        .await
 }
 
 #[cfg(test)]
@@ -495,7 +456,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(|db| {
-            db.add_run_fixture(&json!({ "id": "run", "taskId": "chat", "status": "succeeded", "createdAt": 0 }), None)?;
+            db.add_run_fixture(&json!({ "id": "run", "taskId": "chat", "status": "succeeded", "createdAt": 0 }))?;
             db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
             db.put_attempt_fixture(&json!({ "id": "unpublished", "runId": "run", "diskMaterialized": true, "released": false }))?;
             forget(db, "chat", "run")?;
@@ -512,15 +473,12 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run",
-                        "taskId": "chat",
-                        "status": "succeeded",
-                        "createdAt": 0,
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "status": "succeeded",
+                    "createdAt": 0,
+                }))?;
                 db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
                 let [_, _, used] = crate::chats::side_question_prefixes("chat");
                 for index in 0..512 {
@@ -557,7 +515,7 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(&json!({ "id": "run", "taskId": "chat", "status": "succeeded", "createdAt": 0 }), None)?;
+                db.add_run_fixture(&json!({ "id": "run", "taskId": "chat", "status": "succeeded", "createdAt": 0 }))?;
                 db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
                 let keys = [
                     "turn-speed:run",
@@ -603,76 +561,6 @@ mod retirement_tests {
     };
 
     #[tokio::test]
-    async fn expiration_retires_local_disk_metadata() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::common::config(root.path()))
-            .await
-            .unwrap();
-        let retired_run = crate::config::id();
-        let retained_run = crate::config::id();
-        let (retired, retained) = (retired_run.clone(), retained_run.clone());
-        service
-            .store
-            .transaction(move |db| {
-                for run in [&retired, &retained] {
-                    let backup = json!({
-                        "id": format!("node-backups:{run}"),
-                        "runId": run,
-                        "destination": "local"
-                    });
-                    let grant = json!({
-                        "id": format!("node-disk-grants:{run}"),
-                        "runId": run
-                    });
-                    db.put("node-backups", &backup)?;
-                    db.put("node-disk-grants", &grant)?;
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let staging = service.config.data_dir.join("node-backups");
-        for run in [&retired_run, &retained_run] {
-            let directory = staging.join(run);
-            tokio::fs::create_dir_all(&directory).await.unwrap();
-            tokio::fs::write(directory.join("metadata"), b"staging")
-                .await
-                .unwrap();
-        }
-
-        retire_disk_metadata(&service, &retired_run).await.unwrap();
-
-        assert!(!staging.join(&retired_run).exists());
-        assert_eq!(
-            tokio::fs::read(staging.join(&retained_run).join("metadata"))
-                .await
-                .unwrap(),
-            b"staging"
-        );
-        for kind in ["node-backups", "node-disk-grants"] {
-            let retired_record = format!("{kind}:{retired_run}");
-            let retained_record = format!("{kind}:{retained_run}");
-            assert!(
-                service
-                    .store
-                    .get(kind, &retired_record)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                service
-                    .store
-                    .get(kind, &retained_record)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-        }
-        service.shutdown.cancel();
-    }
-
-    #[tokio::test]
     async fn a_purge_acknowledgement_and_disk_metadata_change_commit_together() {
         use crate::{node_fixture::DbNodeFixture, run_fixture::DbRunFixture};
 
@@ -695,7 +583,7 @@ mod retirement_tests {
             db.put_node_fixture(&json!({"id": node, "capabilities": {"backend": "native"}}))?;
             db.add_run_fixture(&json!({
                 "id": run_id, "taskId": crate::config::id(), "status": "succeeded", "createdAt": 0,
-            }), None)?;
+            }))?;
             db.put("node-volumes", &json!({
                 "id": format!("{run_id}:{node}"), "runId": run_id, "nodeId": node, "materialized": true,
             }))?;
@@ -798,7 +686,7 @@ mod retirement_tests {
 
         let worker = service.clone();
         let pending = tokio::spawn(async move {
-            delete_retired_disk(&worker, &run, &node, true, &retirement, &[]).await
+            delete_retired_disk(&worker, &run, &node, true, &retirement).await
         });
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
@@ -857,7 +745,7 @@ mod retirement_tests {
             .unwrap();
         for _ in 0..3 {
             assert!(
-                delete_retired_disk(&service, &run, node, false, &retirement, &[])
+                delete_retired_disk(&service, &run, node, false, &retirement)
                     .await
                     .is_err()
             );
@@ -870,7 +758,7 @@ mod retirement_tests {
                     .is_some()
             );
         }
-        delete_retired_disk(&service, &run, node, false, &retirement, &[])
+        delete_retired_disk(&service, &run, node, false, &retirement)
             .await
             .unwrap();
         assert!(

@@ -1,4 +1,4 @@
-import type { Page, Request, Route } from '@playwright/test'
+import type { Page, Route } from '@playwright/test'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import { expect, useRelayForHttpMocks } from './fixtures'
 import { sidebar } from './navigation'
@@ -232,40 +232,4 @@ export async function expectClearedDraftStaysCleared(page: Page, workspaceUrl: s
   await expect(page).toHaveURL(workspaceUrl)
   await expect(composer).toHaveValue('')
   await expect(plan).toHaveAttribute('aria-pressed', 'false')
-}
-
-export async function expectLegacyDraftSurvivesRedirect(page: Page, entry: string, destination: string) {
-  const text = 'Example'
-  const legacy = `${entry}?draft=${text}`
-  const requests: Request[] = []
-  const record = (request: Request) => {
-    if (request.url() !== legacy)
-      requests.push(request)
-  }
-
-  page.on('request', record)
-  // Give the browser the legacy address while fetching the first document from
-  // its clean URL. A real initial HTTP navigation containing a query has
-  // already disclosed that query by the time any browser code can run.
-  await page.route(legacy, route => route.continue({ url: entry }), { times: 1 })
-
-  try {
-    await page.goto(legacy)
-    await expect(page).toHaveURL(destination)
-    await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(text)
-    expect(requests.some((request) => {
-      if (!request.isNavigationRequest())
-        return false
-      const url = new URL(request.url())
-      url.searchParams.delete('cairn_draft_transfer')
-      return url.href === destination
-    })).toBe(true)
-    for (const request of requests) {
-      expect(request.url()).not.toContain(text)
-      expect(request.headers().referer ?? '').not.toContain(text)
-    }
-  }
-  finally {
-    page.off('request', record)
-  }
 }

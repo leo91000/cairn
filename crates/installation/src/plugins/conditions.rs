@@ -917,7 +917,7 @@ mod tests {
                     "id": "run", "taskId": "task", "status": "succeeded", "createdAt": now(),
                     "snapshot": { "agent": source }, "chatExecution": { "messageId": "message" },
                 });
-                db.add_run_fixture(&captured_run, None)?;
+                db.add_run_fixture(&captured_run)?;
                 let chat = db.save_conversation_boundary(&json!({
                         "id": "chat", "agentId": "00000000-0000-4000-8000-000000000011", "runId": "run",
                         "wakeup": {
@@ -1004,7 +1004,7 @@ mod tests {
                     "snapshot": { "agent": { "id": agent } },
                     "chatExecution": { "messageId": "message" },
                 });
-                db.add_run_fixture(&run, None)?;
+                db.add_run_fixture(&run)?;
                 let run = db.run("run")?.unwrap();
                 db.save_conversation_boundary(&json!({
                     "id": "chat",

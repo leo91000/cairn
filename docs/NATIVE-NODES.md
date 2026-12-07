@@ -169,11 +169,10 @@ Missing retained data fails explicitly rather than recreating the original seed.
 
 CPU/RAM/process limits and read/write IO rates use per-execution and shared cgroups.
 Project quotas count allocated storage, including managed tmp and Docker data, and
-bound zero-length files with inode limits. Negotiated native work volumes reserve
-disk allowances for active executions and their in-flight setup. Admission uses
-a conservative bound when active ownership and total usage are sampled separately.
-Unnegotiated nodes and
-controller staging keep the configured free-space reserve. The native controller
+bound zero-length files with inode limits. Native work volumes reserve disk
+allowances for active executions and their in-flight setup. Admission uses a
+conservative bound when active ownership and total usage are sampled separately.
+Virtual machine nodes and controller staging keep the configured free-space reserve. The native controller
 pauses workloads when physical work-volume space is exhausted. Administrator
 limits remain cooperative.
 

@@ -127,15 +127,6 @@
           ],
           "default": null
         },
-        "diskGrowthProtocol": {
-          "default": null,
-          "format": "uint32",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
         "exclusiveAgents": {
           "default": [],
           "items": {
@@ -495,7 +486,6 @@
           "type": "string"
         },
         "backend": {
-          "default": "firecracker",
           "pattern": "^(firecracker|native)$",
           "type": "string"
         },
@@ -510,7 +500,6 @@
           "type": "integer"
         },
         "diskTotalMiB": {
-          "default": 0,
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -523,12 +512,6 @@
           "minimum": 0,
           "type": "integer"
         },
-        "nativeModeProtocol": {
-          "default": 0,
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
         "os": {
           "type": "string"
         }
@@ -536,10 +519,12 @@
       "required": [
         "os",
         "arch",
+        "backend",
         "kvm",
         "cpu",
         "memoryMiB",
-        "diskMiB"
+        "diskMiB",
+        "diskTotalMiB"
       ],
       "type": "object"
     },
@@ -681,12 +666,6 @@
     "NodeStoragePolicy": {
       "additionalProperties": false,
       "properties": {
-        "memoryCacheMiB": {
-          "default": 256,
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
         "reserveMiB": {
           "default": 10240,
           "format": "uint64",

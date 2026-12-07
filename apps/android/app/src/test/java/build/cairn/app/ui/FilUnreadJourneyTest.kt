@@ -180,11 +180,6 @@ class FilUnreadJourneyTest {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -316,11 +311,6 @@ class FilUnreadJourneyTest {
                                     )
                                         """{"agents":[]}"""
                                     else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
-                                    else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
                                     )
@@ -420,7 +410,6 @@ class FilUnreadJourneyTest {
                                     id = "done-run",
                                     taskId = "a2b21257-b699-5665-82a6-6ee68c85fe62",
                                     status = "succeeded",
-                                    trigger = "chat",
                                     finishedAt = chats.first().finishedAt,
                                 )
                             return stream(LiveState(chat = chats.first().copy(run = run)))
@@ -448,11 +437,6 @@ class FilUnreadJourneyTest {
                                             true
                                     )
                                         """{"agents":[]}"""
-                                    else if (
-                                        request.requestUrl?.encodedPath?.endsWith("/api/tasks") ==
-                                            true
-                                    )
-                                        """{"tasks":[]}"""
                                     else if (
                                         request.requestUrl?.encodedPath?.endsWith("/api/mcps") ==
                                             true
@@ -587,7 +571,6 @@ class FilUnreadJourneyTest {
                                             )
                                         path.endsWith("/api/projects") -> """{"projects":[]}"""
                                         path.endsWith("/api/agents") -> """{"agents":[]}"""
-                                        path.endsWith("/api/tasks") -> """{"tasks":[]}"""
                                         path.endsWith("/api/mcps") -> """{"mcps":[]}"""
                                         else -> "[]"
                                     }
@@ -701,7 +684,6 @@ class FilUnreadJourneyTest {
                                             )
                                         path.endsWith("/api/projects") -> """{"projects":[]}"""
                                         path.endsWith("/api/agents") -> """{"agents":[]}"""
-                                        path.endsWith("/api/tasks") -> """{"tasks":[]}"""
                                         path.endsWith("/api/mcps") -> """{"mcps":[]}"""
                                         else -> "[]"
                                     }

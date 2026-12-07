@@ -764,7 +764,7 @@ def main():
                     model='fixture', reasoning='low', sandbox=sandbox, writableRoots=[str(workspace)],
                     args=['--fixture-workload', workload]),
                 imports=[dict(source=str(workspace), target=str(workspace)), dict(source=str(data / 'runs' / run / 'home'), target='/home/node')])
-            plan.update(environmentProtocol=1, turnId=str(uuid.uuid4()))
+            plan.update(turnId=str(uuid.uuid4()))
             if environment:
                 plan['expires'] = int(time.time()*1000)+300000
             if run in base_archives and connector_sample is None:

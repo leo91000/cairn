@@ -146,11 +146,6 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
         description: "Resume a failed or stopped chat turn using its saved session, subject to existing recovery rules. An optional selection changes only this turn's model, reasoning and speed for the same coding agent; runId and turnId are required and guard against stale selections. An empty model resolves to the current catalog default unless preserveModel is true, which requires a blank saved model and keeps it blank. For Codex, an empty selection speed inherits the saved request and standard explicitly selects Standard. A turn whose message was returned to its author (turnReturned) cannot be resumed; that message continues the conversation instead. When Antigravity asks for a new message, send one to continue the preserved conversation. Use set_chat_paused(false) to resume queued follow-ups.",
     },
     ChatOperation {
-        name: "restart_chat_session",
-        scope: "run",
-        description: "Request a fresh agent session using preserved history and workspace after an unrecoverable session failure. Requires confirm: true and leaves the queue paused.",
-    },
-    ChatOperation {
         name: "restore_chat",
         scope: "manage",
         description: "Restore a deleted conversation only while the existing retention rules still permit recovery. Does not replay cancelled work.",
@@ -269,10 +264,6 @@ impl ChatOperation {
             "resume_chat" => (
                 schema_for::<ResumeChatInput>(Contract::Deserialize),
                 schema_for::<Run>(Contract::Serialize),
-            ),
-            "restart_chat_session" => (
-                schema_for::<ConfirmChatInput>(Contract::Deserialize),
-                schema_for::<Chat>(Contract::Serialize),
             ),
             "restore_chat" => (
                 schema_for::<ChatInput>(Contract::Deserialize),
@@ -483,10 +474,6 @@ impl ChatOperation {
                 let input: ResumeChatInput = decode(input)?;
                 serde_json::to_value(input)?
             }
-            "restart_chat_session" => {
-                let input: ConfirmChatInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
             "restore_chat" => {
                 let input: ChatInput = decode(input)?;
                 serde_json::to_value(input)?
@@ -543,7 +530,6 @@ impl ChatOperation {
                 | "stop_chat"
                 | "compact_chat"
                 | "delete_chat"
-                | "restart_chat_session"
                 | "restore_chat"
         ) {
             return s.store.read(move |db| crate::chats::view(db, result)).await;

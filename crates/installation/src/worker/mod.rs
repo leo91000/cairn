@@ -562,13 +562,10 @@ mod tests {
                     ("pending-fence", true, false),
                     ("attempt-bound", false, true),
                 ] {
-                    db.add_run_fixture(
-                        &json!({
-                            "id": id, "taskId": id, "status": "queued", "sessionId": "session",
-                            "retry": retry, "recoveryPending": recovery_pending,
-                        }),
-                        None,
-                    )?;
+                    db.add_run_fixture(&json!({
+                        "id": id, "taskId": id, "status": "queued", "sessionId": "session",
+                        "retry": retry, "recoveryPending": recovery_pending,
+                    }))?;
                     let mut saved = checkpoint::RunCheckpoint::from_value(json!({
                         "prepared": { "backend": "native", "isolated": true },
                         "runnerId": "old-attempt", "remainingMs": null,
@@ -628,11 +625,10 @@ mod tests {
                 let agent_snapshot = db.agent_snapshot(&agent.id.to_string())?.unwrap();
                 let run = db.add_run_fixture(
                     &json!({
-                        "id": "run", "taskId": "chat", "status": "succeeded", "trigger": "chat",
+                        "id": "run", "taskId": "chat", "status": "succeeded",
                         "sessionId": "saved-session", "snapshot": {"agent": agent_snapshot},
                         "chatExecution": {"messageId": "previous-turn", "text": "Wait", "attachments": []},
                     }),
-                    None,
                 )?;
                 let mut wakeup = json!({
                     "id": "wake", "messageId": "previous-turn", "reason": "Wait for the build",
@@ -642,7 +638,7 @@ mod tests {
                     let target = crate::config::id();
                     db.add_run_fixture(&json!({
                         "id": target, "taskId": "target", "status": "succeeded", "finishedAt": at,
-                    }), None)?;
+                    }))?;
                     wakeup["condition"] = json!({"type": "run_finished", "runId": target});
                     wakeup["createdAt"] = (deadline - 100).into();
                 }
@@ -692,7 +688,6 @@ mod tests {
                 for (id, session) in [("held", Some("saved-session")), ("fresh", None)] {
                     db.add_run_fixture(
                         &json!({"id":id, "taskId":id, "status":"queued", "sessionId":session}),
-                        None,
                     )?;
                     let mut saved = checkpoint::RunCheckpoint::fresh(None);
                     saved.runner_id = Some(Some(format!("{id}-attempt")));
@@ -746,9 +741,9 @@ mod tests {
                 ] {
                     let chat_id = format!("chat-{id}");
                     db.add_run_fixture(&json!({
-                    "id": id, "taskId": chat_id, "status": "running", "trigger": "chat",
+                    "id": id, "taskId": chat_id, "status": "running",
                     "chatExecution": {"messageId": "current", "text": "Work", "attachments": []},
-                }), None)?;
+                }))?;
                     db.save_conversation_boundary(&json!({"id": chat_id, "runId": id}))?;
                     let mut saved = checkpoint::RunCheckpoint::fresh(None);
                     saved.runner_id = Some(Some("attempt".into()));
@@ -797,7 +792,6 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(
                 &json!({"id":"held", "taskId":"task", "status":"queued", "recoveryPending":true}),
-                None,
             )?;
                 let mut saved = checkpoint::RunCheckpoint::fresh(None);
                 saved.runner_id = Some(Some("attempt".into()));
@@ -830,44 +824,49 @@ mod tests {
         use crate::run_fixture::DbRunFixture;
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
-        store.transaction(|db| {
-            let finished_at = now() - 2_000;
-            db.add_run_fixture(&json!({
-                "id": "closing", "taskId": "chat", "status": "succeeded", "trigger": "chat", "finishedAt": finished_at,
+        store
+            .transaction(|db| {
+                let finished_at = now() - 2_000;
+                db.add_run_fixture(&json!({
+                "id": "closing", "taskId": "chat", "status": "succeeded", "finishedAt": finished_at,
                 "chatExecution": {"messageId": "previous", "text": "Work", "attachments": []},
-            }), None)?;
-            db.save_conversation_boundary(&json!({"id": "chat", "runId": "closing"}))?;
-            let mut chat = db.conversation("chat")?.unwrap();
-            chat.wakeup = Some(serde_json::from_value(json!({
-                "id": "wait", "messageId": "previous", "reason": "Waiting for a delay",
-                "seconds": 60, "createdAt": finished_at, "wakeAt": finished_at + 60_000,
-            }))?);
-            db.save_conversation(&chat)?;
-            let mut saved = checkpoint::RunCheckpoint::fresh(None);
-            saved.runner_id = Some(Some("attempt".into()));
-            saved.completed = Some(true);
-            saved.retained_completion = Some(checkpoint::RetainedCompletion {
-                message_id: "previous".into(),
-                finished_at,
-                output_summary: None,
-            });
-            saved.closing_held_generation = Some("generation".into());
-            saved.held_environment = Some(checkpoint::HeldEnvironment {
-                attempt: "attempt".into(), generation: "generation".into(), expires_at: finished_at + 1_000,
-            });
-            saved.store_in(db, "closing")?;
-            restore_after_restart(db)?;
-            let saved = checkpoint::RunCheckpoint::load_in(db, "closing")?.unwrap();
-            assert!(saved.closing_held_generation.is_none());
-            assert!(saved.held_environment.is_none());
-            assert_eq!(saved.settled().unwrap().status, RunStatus::Succeeded);
-            let run = db.run_state("closing")?.unwrap();
-            assert!(run.recovery_pending);
-            assert_eq!(run.status, RunStatus::Succeeded);
-            assert_eq!(run.finished_at, Some(finished_at));
-            assert!(db.conversation("chat")?.unwrap().wakeup.is_some());
-            Ok(())
-        }).await.unwrap();
+            }))?;
+                db.save_conversation_boundary(&json!({"id": "chat", "runId": "closing"}))?;
+                let mut chat = db.conversation("chat")?.unwrap();
+                chat.wakeup = Some(serde_json::from_value(json!({
+                    "id": "wait", "messageId": "previous", "reason": "Waiting for a delay",
+                    "seconds": 60, "createdAt": finished_at, "wakeAt": finished_at + 60_000,
+                }))?);
+                db.save_conversation(&chat)?;
+                let mut saved = checkpoint::RunCheckpoint::fresh(None);
+                saved.runner_id = Some(Some("attempt".into()));
+                saved.completed = Some(true);
+                saved.retained_completion = Some(checkpoint::RetainedCompletion {
+                    message_id: "previous".into(),
+                    finished_at,
+                    output_summary: None,
+                });
+                saved.closing_held_generation = Some("generation".into());
+                saved.held_environment = Some(checkpoint::HeldEnvironment {
+                    attempt: "attempt".into(),
+                    generation: "generation".into(),
+                    expires_at: finished_at + 1_000,
+                });
+                saved.store_in(db, "closing")?;
+                restore_after_restart(db)?;
+                let saved = checkpoint::RunCheckpoint::load_in(db, "closing")?.unwrap();
+                assert!(saved.closing_held_generation.is_none());
+                assert!(saved.held_environment.is_none());
+                assert_eq!(saved.settled().unwrap().status, RunStatus::Succeeded);
+                let run = db.run_state("closing")?.unwrap();
+                assert!(run.recovery_pending);
+                assert_eq!(run.status, RunStatus::Succeeded);
+                assert_eq!(run.finished_at, Some(finished_at));
+                assert!(db.conversation("chat")?.unwrap().wakeup.is_some());
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -877,7 +876,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
         store.transaction(|db| {
-            db.add_run_fixture(&json!({ "id": "run", "taskId": "task", "status": "succeeded", "createdAt": 0, "environmentExpiredAt": 1 }), None)?;
+            db.add_run_fixture(&json!({ "id": "run", "taskId": "task", "status": "succeeded", "createdAt": 0, "environmentExpiredAt": 1 }))?;
             checkpoint::RunCheckpoint { runner_id: Some(Some("bound".into())), ..Default::default() }.store_in(db, "run")?;
             for (attempt, leased) in [("unclaimed", false), ("bound", false), ("leased", true)] {
                 db.put_attempt_fixture(&json!({ "id": attempt, "runId": "run", "released": false, "leaseRequired": leased, "diskMaterialized": false }))?;
@@ -926,14 +925,11 @@ mod tests {
             .transaction({
                 let run = run.clone();
                 move |db| {
-                    db.add_run_fixture(
-                        &json!({
-                            "id": run, "taskId": run, "status": "succeeded", "createdAt": now(),
-                            "isolated": true, "nodeId": crate::nodes::LOCAL_NODE_ID,
-                            "storage": { "mode": "on-demand" }
-                        }),
-                        None,
-                    )?;
+                    db.add_run_fixture(&json!({
+                        "id": run, "taskId": run, "status": "succeeded", "createdAt": now(),
+                        "isolated": true, "nodeId": crate::nodes::LOCAL_NODE_ID,
+                        "storage": { "mode": "on-demand" }
+                    }))?;
                     Ok(())
                 }
             })

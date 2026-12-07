@@ -459,13 +459,6 @@ fn main() {
                 "path": "/chats/{chatId}/compact"
             },
             {
-                "name": "restartChatSession",
-                "input": "ConfirmChatInput",
-                "output": "Chat",
-                "method": "POST",
-                "path": "/chats/{chatId}/new-session"
-            },
-            {
                 "name": "restoreChat",
                 "input": "ChatInput",
                 "output": "Chat",

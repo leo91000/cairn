@@ -7,7 +7,6 @@ import {
 } from './beacon-location'
 import BeaconApp from './BeaconApp.vue'
 import { prepareDraftTransfer } from './draft-transfer'
-import { captureLegacyDraft } from './legacy-draft-location'
 import { workspaceRouter } from './router'
 import DraftTransfer from './views/DraftTransfer.vue'
 import { startWebUpdates } from './web-update'
@@ -16,7 +15,6 @@ import '@fontsource-variable/dm-sans/wght.css'
 import '@fontsource-variable/manrope/wght.css'
 import './styles/index.css'
 
-captureLegacyDraft()
 listenForDraftCleanup()
 reconcileWorkspaceDrafts()
 window.addEventListener('pageshow', reconcileWorkspaceDrafts)

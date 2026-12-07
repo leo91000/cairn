@@ -8,9 +8,6 @@ use crate::{
 };
 use serde_json::Value;
 
-// Referenced by the manager's startup reconciliation for interrupted batched retirements.
-pub(crate) const MAX_ATTEMPTS: usize = 64;
-
 use std::path::{Path, PathBuf};
 
 pub(crate) struct Retirement {

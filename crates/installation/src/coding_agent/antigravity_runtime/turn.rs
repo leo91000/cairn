@@ -65,11 +65,7 @@ struct Receipt {
     last_submission_acp: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_acp_admission: Option<String>,
-    #[serde(
-        default,
-        alias = "acpPreparedSession",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     prepared_session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acp_refusal: Option<AcpRefusal>,
@@ -78,9 +74,6 @@ struct Receipt {
     answer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     answer_item_id: Option<String>,
-    // Older receipts carry the full replay item instead of its identity.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    items: Vec<Value>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,10 +147,6 @@ impl Receipt {
                 }),
             )
             .await?;
-        } else {
-            for item in &self.items {
-                emit(events, json!({ "type": "item.completed", "item": item })).await?;
-            }
         }
         emit(events, json!({ "type": "turn.completed" })).await
     }
@@ -1228,7 +1217,6 @@ impl Turn<'_> {
         }
         self.receipt.answer = text(result, "response").trim_end().to_owned();
         self.receipt.answer_item_id.clone_from(&self.last_answer);
-        self.receipt.items.clear();
         self.receipt.save(&self.receipt_path).await?;
         Ok(true)
     }

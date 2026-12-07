@@ -119,7 +119,7 @@ class NativeParityPreviewTest {
                     agentName = agent.name,
                     projectName = project.name,
                     runId = run.id,
-                    run = run.copy(trigger = "chat"),
+                    run = run,
                     updatedAt = now,
                 )
             val files =

@@ -53,8 +53,6 @@ function chat(id: string, values: Partial<ChatView> = {}): ChatView {
     revision: '',
     lifecycle: 'active',
     personParticipated: false,
-    sessionRestartRequested: false,
-    canRequestNewSession: false,
     unread: false,
 
     id,

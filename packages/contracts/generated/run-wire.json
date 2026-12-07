@@ -62,7 +62,6 @@
       "status": "queued",
       "summary": "",
       "taskId": "mission",
-      "trigger": "",
       "workspace": null,
       "workspaceCleanedAt": null
     },
@@ -91,7 +90,6 @@
       "status": "interrupted",
       "summary": "",
       "taskId": "mission",
-      "trigger": "",
       "workspace": null,
       "workspaceCleanedAt": null
     }
