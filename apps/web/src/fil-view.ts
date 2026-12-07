@@ -183,43 +183,12 @@ export function visibleFilMenuControl(list: HTMLElement | undefined) {
   )
 }
 
-const legacyStorageKey = 'cairn.fil.collapsed'
 const sectionKeyPrefix = 'cairn.fil.collapsed.'
 const sectionKeys: FilSectionKey[] = ['needs', 'unread', 'running', 'waiting', 'recent']
 const sectionKeySet = new Set<unknown>(sectionKeys)
 const defaultCollapsed = new Set<FilSectionKey>(['recent'])
 
-function legacyCollapsed(): Set<FilSectionKey> | null {
-  try {
-    const raw = localStorage.getItem(legacyStorageKey)
-    if (raw === null)
-      return null
-    const value = JSON.parse(raw)
-    return Array.isArray(value)
-      ? new Set(value.filter((item): item is FilSectionKey => sectionKeySet.has(item)))
-      : null
-  }
-  catch {
-    return null
-  }
-}
-
-function migrateLegacyIfNeeded() {
-  const legacy = legacyCollapsed()
-  if (!legacy)
-    return
-  try {
-    for (const key of sectionKeys) {
-      if (localStorage.getItem(`${sectionKeyPrefix}${key}`) === null)
-        localStorage.setItem(`${sectionKeyPrefix}${key}`, legacy.has(key) ? '1' : '0')
-    }
-
-    localStorage.removeItem(legacyStorageKey)
-  }
-  catch {}
-}
-
-function readSectionCollapsed(key: FilSectionKey, fallback: Set<FilSectionKey>): boolean {
+function readSectionCollapsed(key: FilSectionKey): boolean {
   try {
     const value = localStorage.getItem(`${sectionKeyPrefix}${key}`)
     if (value === '1')
@@ -229,15 +198,13 @@ function readSectionCollapsed(key: FilSectionKey, fallback: Set<FilSectionKey>):
   }
   catch {}
 
-  return fallback.has(key)
+  return defaultCollapsed.has(key)
 }
 
 const unsavedOverrides = new Map<FilSectionKey, boolean>()
 
 function stored(): FilSectionKey[] {
-  migrateLegacyIfNeeded()
-  const fallback = legacyCollapsed() ?? defaultCollapsed
-  return sectionKeys.filter(key => unsavedOverrides.get(key) ?? readSectionCollapsed(key, fallback))
+  return sectionKeys.filter(key => unsavedOverrides.get(key) ?? readSectionCollapsed(key))
 }
 
 /** The Fil sections folded on this device; Recent starts folded so what needs action stays in view. */
@@ -247,9 +214,6 @@ if (typeof window !== 'undefined') {
   window.addEventListener('storage', (event) => {
     if (event.key === null) {
       unsavedOverrides.clear()
-      collapsedFilSections.value = stored()
-    }
-    else if (event.key === legacyStorageKey) {
       collapsedFilSections.value = stored()
     }
     else if (event.key.startsWith(sectionKeyPrefix)) {
@@ -329,7 +293,6 @@ export function resetFilView() {
 }
 
 export function setFilSectionCollapsed(key: FilSectionKey, collapse: boolean) {
-  migrateLegacyIfNeeded()
   try {
     localStorage.setItem(`${sectionKeyPrefix}${key}`, collapse ? '1' : '0')
     unsavedOverrides.delete(key)
