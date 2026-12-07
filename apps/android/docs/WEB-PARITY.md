@@ -1421,8 +1421,8 @@ wait observation and retain pause/stop behavior. No platform-only control is
 introduced.
 
 When a wait's result arrives while the turn that scheduled it never ends, both
-cards follow the conversation's `waitResume`: "Result ready · waiting for the
-current turn to end" / « Résultat prêt · fin du tour en cours attendue », then,
+cards follow the conversation's `waitResume`: "Ready to resume · waiting for the
+current turn to end" / « Prêt à reprendre · fin du tour en cours attendue », then,
 after 10 minutes without progress, "The previous turn is blocking the resume" /
 « Le tour précédent bloque la reprise » with an explicit "Stop it and resume" /
 « L’arrêter et reprendre » action calling `resumeChatWait`. The header reads

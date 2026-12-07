@@ -20,7 +20,7 @@ class ChatWaitTest {
         assertNull(waitResumeView(null))
         val waiting = waitResumeView(resume("waiting_for_turn"), 2_000)!!
         assertFalse(waiting.canResume)
-        assertEquals("Résultat prêt · fin du tour en cours attendue", waiting.title)
+        assertEquals("Prêt à reprendre · fin du tour en cours attendue", waiting.title)
         val blocked = waitResumeView(resume("blocked"), 2_000)!!
         assertTrue(blocked.canResume)
         assertEquals("Le tour précédent bloque la reprise", blocked.title)

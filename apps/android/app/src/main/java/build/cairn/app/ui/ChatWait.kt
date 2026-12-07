@@ -140,13 +140,13 @@ internal fun waitResumeView(
         "blocked" ->
             WaitResumeView(
                 "Le tour précédent bloque la reprise",
-                "Le résultat est arrivé, mais le tour qui a programmé cette attente ne s’est pas " +
+                "L’attente est terminée, mais le tour qui l’a programmée ne s’est pas " +
                     "terminé et ne progresse plus depuis ${wakeTime(resume.idleSince, now)}. " +
                     "Reprendre arrête ce tour et continue avec le résultat, la même session et " +
                     "le même espace de travail.",
                 true,
             )
-        else -> WaitResumeView("Résultat prêt · fin du tour en cours attendue", "", false)
+        else -> WaitResumeView("Prêt à reprendre · fin du tour en cours attendue", "", false)
     }
 
 internal val LocalLiveWait = compositionLocalOf<LiveWait?> { null }

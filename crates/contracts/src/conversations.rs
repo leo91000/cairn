@@ -306,12 +306,13 @@ pub struct ChatCompaction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatWaitResumeState {
-    // The turn showed progress recently, or runs a tool: it may still end by itself.
+    /// The turn showed progress recently, runs a tool or waits for its engine's background
+    /// tasks: it may still end by itself.
     WaitingForTurn,
-    // The turn showed no progress for the bounded delay since `idleSince`: it blocks the
-    // continuation, which a person can resume explicitly.
+    /// The turn showed no progress for the bounded delay since `idleSince`: it blocks the
+    /// continuation, which a person can resume explicitly.
     Blocked,
-    // A person asked to resume: Cairn stops that turn, then continues with the wait's result.
+    /// A person asked to resume: Cairn stops that turn, then continues with the wait's result.
     Stopping,
 }
 

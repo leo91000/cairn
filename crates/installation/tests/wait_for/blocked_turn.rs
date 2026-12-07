@@ -75,6 +75,48 @@ impl Fixture {
             .unwrap();
     }
 
+    /// Everything the run recorded happened `IDLE_MS` ago.
+    async fn age_events(&self) {
+        let run = self.run.clone();
+        self.s
+            .store
+            .transaction(move |db| {
+                db.0.execute(
+                    "UPDATE events SET created_at=? WHERE run_id=?",
+                    rusqlite::params![now() - IDLE_MS, run],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// The worker's progress record of the current turn.
+    async fn progress(&self, phase: &str, complete: bool) {
+        let (run, turn) = (
+            self.run.clone(),
+            self.tick().await["wakeup"]["messageId"].clone(),
+        );
+        let (old, phase) = (now() - IDLE_MS, phase.to_owned());
+        self.s
+            .store
+            .transaction(move |db| {
+                let progress = json!({
+                    "version": 1, "executionId": "execution", "runnerId": null, "process": null,
+                    "turnId": turn, "startedAt": old, "advancedAt": old, "finalizedAt": null,
+                    "phase": phase, "phaseAt": old, "complete": complete, "items": {},
+                    "providerStarted": true, "persistedAt": old,
+                });
+                db.0.execute(
+                    "INSERT INTO run_progress(run_id,state) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET state=excluded.state",
+                    [run, progress.to_string()],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
     /// The status events announcing that the turn blocks a wait.
     async fn blocked_announcements(&self) -> Vec<Value> {
         let run = self.run.clone();
@@ -235,25 +277,37 @@ async fn progress_open_tools_and_unfinished_jobs_never_offer_a_takeover() {
     let f = Fixture::new().await;
     f.finished_job().await;
     f.age_wait().await;
-    let (run, turn) = (f.run.clone(), f.tick().await["wakeup"]["messageId"].clone());
-    let old = now() - IDLE_MS;
-    f.s.store
-        .transaction(move |db| {
-            let progress = json!({
-                "version": 1, "executionId": "execution", "runnerId": null, "process": null,
-                "turnId": turn, "startedAt": old, "advancedAt": old, "finalizedAt": null,
-                "phase": "tool", "phaseAt": old, "complete": true, "items": {},
-                "providerStarted": true, "persistedAt": old,
-            });
-            db.0.execute(
-                "INSERT INTO run_progress(run_id,state) VALUES(?,?)",
-                [run, progress.to_string()],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    f.progress("tool", true).await;
     assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+
+    // Without complete coverage, the recorded items still show the open tool.
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.progress("provider", false).await;
+    let tool = |status: &str| json!({ "item": { "id": "build", "type": "command_execution", "status": status } });
+    f.record(EventKind::ItemStarted, tool("in_progress")).await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.record(EventKind::ItemCompleted, tool("completed")).await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+
+    // The engine says it waits for its own background tasks: the turn is still active.
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.record(
+        EventKind::TurnWaiting,
+        json!({ "tasks": [{ "id": "task", "description": "Test suite" }] }),
+    )
+    .await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.record(EventKind::TurnWaiting, json!({ "tasks": [] }))
+        .await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
 
     // A job still running is not a ready wait, whatever the turn does.
     let f = Fixture::new().await;
@@ -328,4 +382,54 @@ async fn pause_stop_and_new_input_keep_their_meaning_for_a_blocked_wait() {
     let next = f.tick().await;
     assert!(next["wakeup"].is_null());
     assert_eq!(next["run"]["chatExecution"]["messageId"], message, "{next}");
+}
+
+#[tokio::test]
+async fn an_executing_turn_is_stopped_through_its_worker_before_the_wait_resumes() {
+    let f = Fixture::new().await;
+    let job = f.finished_job().await;
+    f.age_wait().await;
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    let token = tokio_util::sync::CancellationToken::new();
+    f.s.worker
+        .active
+        .lock()
+        .await
+        .insert(f.run.clone(), token.clone());
+    let executing = HashSet::from([f.run.clone()]);
+
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    assert!(
+        token.is_cancelled(),
+        "The worker's cancellation is the Stop fencing"
+    );
+    let stopping = f.s.store.run(&f.run).await.unwrap();
+    assert_eq!(stopping["status"], "running");
+    assert!(stopping["cancelRequestedAt"].is_number());
+    // While the worker still owns the run, nothing starts beside it.
+    f.s.chat_tick(&executing).await.unwrap();
+    let held = f.s.chat_detail(&f.chat).await.unwrap();
+    assert_eq!(held["run"]["status"], "running");
+    assert_eq!(held["waitResume"]["state"], "stopping");
+    assert_eq!(held["wakeup"]["id"], wakeup);
+    assert_eq!(held["paused"], false);
+
+    // The worker settles the stop and releases the run.
+    f.s.worker.active.lock().await.remove(&f.run);
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Cancelled),
+                finished_at: Some(Some(now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let resumed = f.tick().await;
+    assert_eq!(resumed["run"]["status"], "queued", "{resumed}");
+    assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
+    assert!(text(&resumed["run"]["chatExecution"], "text").contains(&job));
+    assert_eq!(resumed["paused"], false);
 }

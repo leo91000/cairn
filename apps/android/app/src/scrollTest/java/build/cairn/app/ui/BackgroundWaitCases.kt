@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
@@ -1049,6 +1050,49 @@ abstract class BackgroundWaitCases {
         compose.onNodeWithText("Voir plus").assertExists().performClick()
         compose.onNodeWithText("Voir moins").assertExists().performClick()
         compose.onNodeWithText("Voir plus").assertExists()
+    }
+
+    @Test
+    fun aTurnBlockingItsReadyWaitOffersAnExplicitResume() {
+        val wakeup = wakeupFixture("wait", "message", "Attendre la suite de tests", 60, 1, 60001)
+        fun resume(state: String) =
+            build.cairn.contracts.ChatWaitResume(
+                idleSince = 1,
+                requestedAt = null,
+                state = state,
+                wakeupId = "wait",
+            )
+        val requested = AtomicReference<String?>(null)
+        var live by
+            mutableStateOf(
+                LiveWait(wakeup, paused = false, resume = resume("waiting_for_turn")) {
+                    requested.set(it)
+                }
+            )
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides live) {
+                    // The conversation scrolls: a long explanation never hides the action.
+                    androidx.compose.foundation.layout.Column(
+                        Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())
+                    ) {
+                        WaitCard(ActivityWait(wakeup))
+                    }
+                }
+            }
+        }
+        // The turn may still end by itself: nothing to stop yet.
+        compose.onNodeWithText("Prêt à reprendre", substring = true).assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
+        compose.runOnIdle { live = live.copy(resume = resume("blocked")) }
+        compose.onNodeWithText("Le tour précédent bloque la reprise").assertExists()
+        compose.onNodeWithTag("chat-wait-resume").performScrollTo().assertIsDisplayed()
+        capture("blocked-wait-android")
+        compose.onNodeWithTag("chat-wait-resume").performClick()
+        compose.runOnIdle { assertEquals("wait", requested.get()) }
+        compose.runOnIdle { live = live.copy(resume = resume("stopping")) }
+        compose.onNodeWithText("Arrêt du tour précédent pour reprendre").assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
     }
 
     @Test

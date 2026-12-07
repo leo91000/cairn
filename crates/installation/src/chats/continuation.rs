@@ -91,14 +91,20 @@ pub(crate) fn request_takeover(
 /// adapter items and engine turn markers, and the worker's substantive progress clock.
 struct TurnActivity {
     at: i64,
-    /// A tool call is still open, or Cairn is finalizing the turn.
+    /// A tool call is still open, the engine waits for its own background tasks, or Cairn
+    /// is finalizing the turn.
     busy: bool,
 }
+
+/// Tool items whose completion the turn still owes.
+const TOOL_ITEMS: &str =
+    "('command_execution','mcp_tool_call','web_search','subagent','collab_tool_call')";
 
 fn turn_activity(
     db: &Db<'_>,
     run: &Value,
     wakeup: &cairn_contracts::ChatWakeup,
+    time: i64,
 ) -> Result<TurnActivity> {
     use crate::worker::progress::{Phase, Progress};
     let run_id = crate::validation::text(run, "id");
@@ -111,39 +117,75 @@ fn turn_activity(
         db.0.prepare_cached("SELECT state FROM run_progress WHERE run_id=?")?
             .query_row([run_id], |row| row.get(0))
             .optional()?;
-    if let Some(progress) = progress
+    let progress = progress
         .map(|state| serde_json::from_str::<Progress>(&state))
         .transpose()?
-        .filter(|progress| progress.turn_id == wakeup.message_id)
-    {
+        .filter(|progress| progress.turn_id == wakeup.message_id);
+    if let Some(progress) = &progress {
         activity.at = activity
             .at
             .max(progress.advanced_at.unwrap_or(progress.started_at))
             .max(progress.phase_at);
-        // Without complete coverage an open tool cannot be certified either way.
         activity.busy = progress.phase == Phase::Finalizing
             || (progress.complete && progress.phase == Phase::Tool);
     }
 
-    // An engine waiting for its own background tasks after the wait was registered
-    // counts as progress when it says so, not as an activity that never ends.
-    let latest: Option<i64> =
+    let latest =
         db.0.prepare_cached(
-            "SELECT created_at FROM events WHERE run_id=? AND type IN \
+            "SELECT created_at,type,payload FROM events WHERE run_id=? AND type IN \
              ('item.started','item.updated','item.completed','turn.started','turn.waiting') \
              ORDER BY id DESC LIMIT 1",
         )?
-        .query_row([run_id], |row| row.get(0))
+        .query_row([run_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
         .optional()?;
-    if let Some(at) = latest {
+    if let Some((at, kind, payload)) = latest {
         activity.at = activity.at.max(at);
+        // The engine's last word is that it waits for its own background tasks.
+        activity.busy |= kind == "turn.waiting"
+            && payload
+                .and_then(|payload| serde_json::from_str::<Value>(&payload).ok())
+                .is_some_and(|payload| {
+                    payload["tasks"]
+                        .as_array()
+                        .is_some_and(|tasks| !tasks.is_empty())
+                });
+    }
+
+    // Without complete progress coverage, read an open tool from the recorded items, but
+    // only when the turn would otherwise block.
+    let covered = progress.as_ref().is_some_and(|progress| progress.complete);
+    if !activity.busy && !covered && time.saturating_sub(activity.at) >= BLOCKED_AFTER_MS {
+        let since = progress
+            .as_ref()
+            .map_or(wakeup.created_at, |progress| progress.started_at);
+        activity.busy =
+            db.0.prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM events s WHERE s.run_id=?1 AND s.created_at>=?2 \
+                 AND s.type IN ('item.started','item.updated') \
+                 AND json_extract(s.payload,'$.item.type') IN {TOOL_ITEMS} \
+                 AND coalesce(json_extract(s.payload,'$.item.status'),'in_progress') \
+                   NOT IN ('completed','failed','stopped','cancelled') \
+                 AND NOT EXISTS(SELECT 1 FROM events c WHERE c.run_id=s.run_id AND c.id>s.id \
+                   AND c.type IN ('item.updated','item.completed') \
+                   AND json_extract(c.payload,'$.item.id')=json_extract(s.payload,'$.item.id') \
+                   AND (c.type='item.completed' OR json_extract(c.payload,'$.item.status') \
+                     IN ('completed','failed','stopped','cancelled'))))"
+            ))?
+            .query_row(rusqlite::params![run_id, since], |row| row.get(0))?;
     }
     Ok(activity)
 }
 
 /// Where a wakeup whose result or deadline arrived stands while the turn that scheduled
-/// it has not ended. Only a turn without progress for [`BLOCKED_AFTER_MS`] blocks it; a
-/// final message, heartbeats or a live process prove nothing either way.
+/// it has not ended. Only a turn without progress for [`BLOCKED_AFTER_MS`], no open tool
+/// and no announced background task blocks it; a final message, heartbeats or a live
+/// process prove nothing either way.
 pub(crate) fn resume_state(
     db: &Db<'_>,
     chat: &Conversation,
@@ -185,7 +227,7 @@ pub(crate) fn resume_state(
     if !ready {
         return Ok(None);
     }
-    let activity = turn_activity(db, run, wakeup)?;
+    let activity = turn_activity(db, run, wakeup, time)?;
     let blocked = !activity.busy && time.saturating_sub(activity.at) >= BLOCKED_AFTER_MS;
     Ok(Some(ChatWaitResume {
         wakeup_id: wakeup.id.clone(),

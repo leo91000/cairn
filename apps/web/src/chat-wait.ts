@@ -287,13 +287,13 @@ export function waitResumeView(resume: ChatWaitResume | null | undefined, now = 
   if (resume.state === 'blocked') {
     return {
       title: 'The previous turn is blocking the resume',
-      detail: `The result arrived, but the turn that scheduled this wait has not ended and shows no progress since ${wakeTime(resume.idleSince, now)}. Resuming stops that turn and continues with the result, the same session and workspace.`,
+      detail: `The wait is over, but the turn that scheduled it has not ended and shows no progress since ${wakeTime(resume.idleSince, now)}. Resuming stops that turn and continues with the result, the same session and workspace.`,
       canResume: true,
     }
   }
 
   return {
-    title: 'Result ready · waiting for the current turn to end',
+    title: 'Ready to resume · waiting for the current turn to end',
     detail: '',
     canResume: false,
   }
