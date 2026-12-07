@@ -18,6 +18,9 @@ mod mode;
 pub mod policy;
 mod protection;
 mod quota;
+
+pub(crate) use quota::starting_headroom;
+
 pub mod releases;
 mod service;
 mod spares;

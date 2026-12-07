@@ -122,6 +122,9 @@ async fn controller_unstarted_proof_only_restores_the_matching_turn() {
             saved.record_launch(Some("progress-turn".into()));
             saved.antigravity_controller_turn = Some("controller-turn".into());
             saved.antigravity_paid_turn = Some("progress-turn".into());
+            saved.native_resume = Some(crate::worker::checkpoint::NativeResume::Dispatched {
+                deadline: now() + 30_000,
+            });
         })
         .await
         .unwrap();
@@ -155,6 +158,7 @@ async fn controller_unstarted_proof_only_restores_the_matching_turn() {
         let saved = f.checkpoint.snapshot().await;
         assert_eq!(saved.start_rejected == Some(true), restored);
         assert_eq!(saved.antigravity_paid_turn.is_none(), restored);
+        assert_eq!(saved.native_resume_uncertain(), !restored);
         let run = f.service.store.run_state(&f.id).await.unwrap();
         assert_eq!(run.resume_available, restored);
         assert!(run.retry.is_none());

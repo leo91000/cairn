@@ -455,13 +455,75 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             };
             return Ok(Json(response).into_response());
         }
+        (
+            "POST",
+            [
+                "runs",
+                id,
+                crate::background_jobs::protocol::NATIVE_RESUME_READINESS_PATH,
+            ],
+        ) => {
+            use crate::background_jobs::protocol::{
+                Event, RESUME_WAITING_FOR_QUOTA, RESUME_WITH_STORAGE_GATE, Request,
+            };
+            uuid(id)?;
+            let Request::ResumeTurn {
+                request_id,
+                turn_id,
+                plan,
+            } = serde_json::from_value(input(request, 4096).await?)?
+            else {
+                return Err(Error::bad(
+                    "Expected a native continuation readiness query.",
+                ));
+            };
+            uuid(&turn_id)?;
+            if request_id != format!("{RESUME_WITH_STORAGE_GATE}{turn_id}") {
+                return Err(Error::bad("Invalid native continuation request identity."));
+            }
+            let cutoff = plan["resumeBeforeBootMs"]
+                .as_u64()
+                .ok_or_else(|| Error::bad("Missing native continuation deadline."))?;
+            let storage = controller.attempt_storage(id).await;
+            let mut observed = None;
+            let result = controller
+                .verify_resume_quota(
+                    id,
+                    text(&plan, "resumeBootId"),
+                    cutoff,
+                    plan["nativeResumeQuotaRequired"] == true,
+                    || {
+                        storage
+                            .as_ref()
+                            .is_some_and(|storage| storage.blocks_control())
+                    },
+                    &mut observed,
+                )
+                .await;
+            // A readiness query cannot reach the workload and creates no
+            // dispatch identity or durable refusal.
+            let reply = match result {
+                Ok(_) => Event::Accepted { request_id },
+                Err(error) if error.code.as_deref() == Some(RESUME_WAITING_FOR_QUOTA) => {
+                    let retry_before_boot_ms = observed.ok_or(error)?;
+                    Event::ResumeQuotaPending {
+                        request_id,
+                        retry_before_boot_ms,
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            serde_json::to_value(reply)?
+        }
         ("POST", ["runs", id, "environment"]) => {
             use super::super::disk_recovery::failed_job;
             use crate::background_jobs::{
                 DiskRecovery, Outcome,
+                controller::{NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal},
                 protocol::{
-                    ACTIVITY_WITH_DISK_RECOVERY, Event, RESUME_WITH_STORAGE_GATE,
-                    Request as Operation, resume_paused_by_storage,
+                    ACTIVITY_WITH_DISK_RECOVERY, Event, RESUME_DEADLINE_ELAPSED,
+                    RESUME_PAUSED_BY_STORAGE, RESUME_WAITING_FOR_QUOTA, RESUME_WITH_STORAGE_GATE,
+                    Request as Operation, resume_deadline_elapsed, resume_paused_by_storage,
                 },
             };
 
@@ -489,9 +551,54 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 None
             };
             let control = controller.environments.lock().await.get(*id).cloned();
-            // Existing managers do not recognize a pre-dispatch refusal.
-            let gated_resume = matches!(&operation, Operation::ResumeTurn { request_id, .. }
-                if request_id.starts_with(RESUME_WITH_STORAGE_GATE));
+            // Storage-gated continuations carry the node clock and exact wire identity.
+            let resume = match &operation {
+                Operation::ResumeTurn {
+                    request_id,
+                    turn_id,
+                    plan,
+                } if request_id.starts_with(RESUME_WITH_STORAGE_GATE) => Some((
+                    text(plan, "resumeBootId").to_owned(),
+                    plan["resumeBeforeBootMs"]
+                        .as_u64()
+                        .ok_or_else(|| Error::bad("Missing native continuation deadline."))?,
+                    plan["nativeResumeQuotaRequired"] == true,
+                    turn_id.clone(),
+                    request_id.clone(),
+                )),
+                _ => None,
+            };
+            let _turn_dispatch = if let Some((boot, deadline, _, turn, _)) = &resume {
+                uuid(id)?;
+                uuid(turn)?;
+                let gate = controller.starting.lock(&format!("{id}/{turn}")).await;
+                let control = control
+                    .as_ref()
+                    .ok_or_else(|| Error::unavailable("Execution environment is not active."))?;
+                if control.native_turn_was_forwarded(turn).await
+                    || native_recovery_refusal(
+                        &controller.file(id, NATIVE_RECOVERY_REFUSAL_FILE),
+                        id,
+                        turn,
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Err(Error::conflict("This native dispatch was already decided."));
+                }
+                if controller
+                    .continuation_deadline(id, boot, *deadline)
+                    .await
+                    .is_none()
+                {
+                    controller.record_native_no_start(id, turn).await?;
+                    return Err(resume_deadline_elapsed());
+                }
+                Some(gate)
+            } else {
+                None
+            };
+            let gated_resume = resume.is_some();
             let storage = if gated_resume
                 || matches!(
                     operation,
@@ -544,7 +651,12 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                         job_id: None,
                     })
                     .into_response()),
-                    Operation::ResumeTurn { .. } => Err(resume_paused_by_storage()),
+                    Operation::ResumeTurn { .. } => {
+                        if let Some((_, _, _, turn, _)) = &resume {
+                            controller.record_native_no_start(id, turn).await?;
+                        }
+                        Err(resume_paused_by_storage())
+                    }
                     _ => Err(Error::coded(
                         504,
                         "environment_observation_delayed",
@@ -552,13 +664,48 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                     )),
                 };
             }
-            let mut response = if gated_resume {
-                control
-                    .resume_with_storage_gate(operation, &storage_paused)
-                    .await?
-            } else {
-                control.request(operation).await?
-            };
+            let mut response =
+                if let Some((boot, resume_before, quota_required, turn, request_id)) = resume {
+                    let mut quota_cutoff = None;
+                    let reply = control
+                        .resume_with_storage_gate(
+                            operation,
+                            &storage_paused,
+                            controller.verify_resume_quota(
+                                id,
+                                &boot,
+                                resume_before,
+                                quota_required,
+                                storage_paused,
+                                &mut quota_cutoff,
+                            ),
+                        )
+                        .await;
+                    if reply.as_ref().is_err_and(|error| {
+                        matches!(
+                            error.code.as_deref(),
+                            Some(
+                                RESUME_PAUSED_BY_STORAGE
+                                    | RESUME_WAITING_FOR_QUOTA
+                                    | RESUME_DEADLINE_ELAPSED
+                            )
+                        )
+                    }) {
+                        controller.record_native_no_start(id, &turn).await?;
+                        if let Some(retry_before_boot_ms) = quota_cutoff {
+                            return Ok(Json(Event::ResumeQuotaPending {
+                                request_id,
+                                retry_before_boot_ms,
+                            })
+                            .into_response());
+                        }
+                    }
+                    controller
+                        .retain_native_resume_refusal(id, &turn, reply?)
+                        .await?
+                } else {
+                    control.request(operation).await?
+                };
             if let Event::JobStatus {
                 request_id,
                 job_id,
@@ -591,10 +738,47 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             }
             serde_json::to_value(response)?
         }
+        (
+            "GET",
+            [
+                "runs",
+                id,
+                crate::background_jobs::protocol::NATIVE_RESUME_CLOCK_PATH,
+            ],
+        ) => {
+            uuid(id)?;
+            let sample = crate::nodes::disk_capacity::PoolStamp::capture()
+                .ok_or_else(|| Error::unavailable("Native monotonic clock is unavailable."))?;
+            serde_json::to_value(sample)?
+        }
+        (
+            "GET",
+            [
+                "runs",
+                id,
+                "turn",
+                turn,
+                crate::background_jobs::protocol::NATIVE_RECOVERY_REFUSAL_PATH,
+            ],
+        ) => {
+            use crate::background_jobs::controller::{
+                NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal,
+            };
+            uuid(id)?;
+            uuid(turn)?;
+            let refusal = native_recovery_refusal(
+                &controller.file(id, NATIVE_RECOVERY_REFUSAL_FILE),
+                id,
+                turn,
+            )
+            .await?
+            .ok_or_else(|| Error::not_found("No native recovery refusal for this turn."))?;
+            serde_json::to_value(refusal)?
+        }
         ("GET", ["runs", id, "turn", turn]) | ("GET", ["runs", id, "turn", turn, "start"]) => {
             use crate::background_jobs::controller::{
-                STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE, check_unstarted_turn,
-                stopped_turn_receipt,
+                NATIVE_RECOVERY_REFUSAL_FILE, STOPPED_TURN_RECEIPT_FILE, UNSTARTED_TURN_FILE,
+                check_unstarted_turn, native_recovery_refusal, stopped_turn_receipt,
             };
 
             uuid(id)?;
@@ -603,6 +787,19 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
             let control = controller.environments.lock().await.get(*id).cloned();
             let Some(control) = control else {
                 if starting {
+                    if let Some(refusal) = native_recovery_refusal(
+                        &controller.file(id, NATIVE_RECOVERY_REFUSAL_FILE),
+                        id,
+                        turn,
+                    )
+                    .await?
+                    {
+                        return Err(Error::coded(
+                            409,
+                            crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED,
+                            refusal.message,
+                        ));
+                    }
                     check_unstarted_turn(&controller.file(id, UNSTARTED_TURN_FILE), turn).await?;
                 }
                 if let Some(receipt) =

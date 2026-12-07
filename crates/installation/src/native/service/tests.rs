@@ -840,6 +840,272 @@ async fn foreground_recovery_activity_survives_the_provider_and_reports_the_resu
 }
 
 #[tokio::test]
+async fn recovered_wake_can_wait_through_a_generic_storage_pause() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_fixture, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let clock = crate::nodes::disk_capacity::PoolStamp::capture().unwrap();
+    let mut cutoff = clock.boot_ms + 5_000;
+    controller
+        .leases
+        .lock()
+        .await
+        .insert(attempt.clone(), cutoff);
+    let paused = AtomicBool::new(true);
+    let stop = CancellationToken::new();
+    let waiting = controller.wait_for_recovered_quota(
+        &attempt,
+        &clock.boot_id,
+        &mut cutoff,
+        false,
+        || paused.load(Ordering::Acquire),
+        &stop,
+    );
+    let (result, ()) = tokio::join!(waiting, async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        paused.store(false, Ordering::Release);
+    });
+    assert_eq!(
+        result.unwrap().map(|gate| gate.deadline),
+        Some(clock.boot_ms + 5_000)
+    );
+}
+
+#[tokio::test]
+async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
+    use crate::background_jobs::{
+        channel::Channel,
+        controller::Control,
+        protocol::{
+            Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE,
+            Request as Operation,
+        },
+    };
+    use crate::microvm::wire;
+    use tokio::io::AsyncReadExt;
+
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let run = crate::config::id();
+    let turn = crate::config::id();
+    let (host, mut guest) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(host);
+    let control = Control::for_plan(json!({ "id": attempt, "runId": run }));
+    control.attach(channel, "generation".into()).await.unwrap();
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control);
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&attempt, &run, 32 << 30);
+    controller
+        .leases
+        .lock()
+        .await
+        .insert(attempt.clone(), crate::nodes::boot_ms() + 10_000);
+    let boot = crate::nodes::disk_capacity::PoolStamp::capture()
+        .unwrap()
+        .boot_id;
+    let request = |sampled_boot: &str, turn: &str, quota_required| {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/runs/{attempt}/environment"))
+            .header("authorization", "Bearer synthetic-private-controller-token")
+            .body(Body::from(
+                serde_json::to_vec(&Operation::ResumeTurn {
+                    request_id: format!("{RESUME_WITH_STORAGE_GATE}{turn}"),
+                    turn_id: turn.to_owned(),
+                    plan: json!({
+                        "id": attempt, "runId": run, "resumeBootId": sampled_boot,
+                        "resumeBeforeBootMs": crate::nodes::boot_ms() + 10_000,
+                        "nativeResumeQuotaRequired": quota_required,
+                    }),
+                })
+                .unwrap(),
+            ))
+            .unwrap()
+    };
+    let readiness_turn = crate::config::id();
+    let mut readiness = request(&boot, &readiness_turn, true);
+    *readiness.uri_mut() = format!(
+        "/runs/{attempt}/{}",
+        crate::background_jobs::protocol::NATIVE_RESUME_READINESS_PATH
+    )
+    .parse()
+    .unwrap();
+    let error = route(controller.clone(), readiness).await.unwrap_err();
+    assert_eq!(error.code.as_deref(), Some(RESUME_PAUSED_BY_STORAGE));
+    assert!(
+        crate::background_jobs::controller::native_recovery_refusal(
+            &controller.file(
+                &attempt,
+                crate::background_jobs::controller::NATIVE_RECOVERY_REFUSAL_FILE,
+            ),
+            &attempt,
+            &readiness_turn,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let mut refused = Vec::new();
+    for (sampled_boot, expected) in [
+        (boot.clone(), RESUME_PAUSED_BY_STORAGE),
+        (crate::config::id(), RESUME_DEADLINE_ELAPSED),
+    ] {
+        let refused_turn = crate::config::id();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            route(
+                controller.clone(),
+                request(&sampled_boot, &refused_turn, true),
+            ),
+        )
+        .await
+        .expect("pre-dispatch refusal must not wait for the guest")
+        .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some(expected));
+        assert!(
+            crate::background_jobs::controller::native_recovery_refusal(
+                &controller.file(
+                    &attempt,
+                    crate::background_jobs::controller::NATIVE_RECOVERY_REFUSAL_FILE
+                ),
+                &attempt,
+                &refused_turn,
+            )
+            .await
+            .unwrap()
+            .is_some()
+        );
+        refused.push(refused_turn);
+    }
+    // A later poll must leave the old wire ID sealed even if its payload
+    // would now pass quota checks.
+    for refused_turn in refused {
+        let error = route(controller.clone(), request(&boot, &refused_turn, false))
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, "This native dispatch was already decided.");
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), guest.read_u8())
+            .await
+            .is_err()
+    );
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(
+            route(controller.clone(), request(&boot, &turn, false)),
+            async {
+                let mut peer = tokio::io::BufReader::new(guest);
+                let frame = wire::read(&mut peer).await.unwrap().unwrap();
+                assert_eq!(frame["plan"]["nativeResumeQuotaRequired"], false);
+                wire::write(
+                    &mut peer,
+                    &Event::TurnRefused {
+                        request_id: format!("{RESUME_WITH_STORAGE_GATE}{turn}"),
+                        turn_id: turn.clone(),
+                        message: "The cutoff elapsed inside the environment.".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        )
+    })
+    .await
+    .unwrap();
+    let response = result.unwrap();
+    assert!(response.status().is_success());
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_slice::<Event>(&body).unwrap(),
+        Event::Refused { .. }
+    ));
+    assert!(
+        crate::background_jobs::controller::native_recovery_refusal(
+            &controller.file(
+                &attempt,
+                crate::background_jobs::controller::NATIVE_RECOVERY_REFUSAL_FILE
+            ),
+            &attempt,
+            &turn,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+}
+
+#[tokio::test]
+async fn recovered_admission_refusal_survives_removal_of_the_live_controller() {
+    use crate::background_jobs::controller::{
+        NATIVE_RECOVERY_REFUSAL_FILE, record_native_recovery_refusal,
+    };
+    use crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED;
+
+    let (_root, controller) = fixture().await;
+    let (attempt, turn, other_turn) = (
+        crate::config::id(),
+        crate::config::id(),
+        crate::config::id(),
+    );
+    let message = "The retained native workspace still has insufficient project quota.";
+    record_native_recovery_refusal(
+        &controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE),
+        &attempt,
+        &turn,
+        message,
+        false,
+    )
+    .await
+    .unwrap();
+    let request = |turn: &str, operation: &str| {
+        Request::builder()
+            .method("GET")
+            .uri(format!("/runs/{attempt}/turn/{turn}/{operation}"))
+            .header("authorization", "Bearer synthetic-private-controller-token")
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let response = route(
+        controller.clone(),
+        request(&turn, "native-recovery-refusal"),
+    )
+    .await
+    .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let receipt: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        receipt,
+        json!({ "attemptId": attempt, "turnId": turn, "message": message })
+    );
+    let error = route(
+        controller.clone(),
+        request(&other_turn, "native-recovery-refusal"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, 404);
+    let error = route(controller, request(&turn, "start"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code.as_deref(),
+        Some(NATIVE_RECOVERY_ADMISSION_REFUSED)
+    );
+}
+
+#[tokio::test]
 async fn process_only_native_output_defers_disk_diagnosis_until_exit() {
     let (_root, controller) = fixture().await;
     let id = crate::config::id();
@@ -1311,6 +1577,88 @@ async fn start_path_observes_deadline_and_cancellation_before_storage_admission(
     assert!(controller.admission.try_lock().is_ok());
     assert!(controller.active.lock().await.is_empty());
     drop(held);
+}
+
+#[tokio::test]
+async fn stop_seals_a_control_registered_while_its_marker_is_written() {
+    use crate::background_jobs::controller::{
+        Control, NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal,
+    };
+
+    let (_fixture, controller) = fixture().await;
+    let (run, attempt, turn) = (
+        crate::config::id(),
+        crate::config::id(),
+        crate::config::id(),
+    );
+    let guard = controller
+        .state
+        .join("roots")
+        .join(&attempt)
+        .with_extension("e")
+        .join("startup");
+    tokio::fs::create_dir_all(guard.parent().unwrap())
+        .await
+        .unwrap();
+    tokio::fs::write(&guard, []).await.unwrap();
+    let admission = controller.admission.lock().await;
+    let mut active = controller.active.lock().await;
+    let stopping = tokio::spawn({
+        let controller = controller.clone();
+        let (attempt, turn) = (attempt.clone(), turn.clone());
+        async move { controller.stop_attempt_turn(&attempt, Some(&turn)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !controller.native_stop_pending(&attempt) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !guard.exists(),
+        "Stop must revoke startup before waiting on admission"
+    );
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), Control::default());
+    active.insert(
+        attempt.clone(),
+        Attempt {
+            run,
+            expires: None,
+            stop: CancellationToken::new(),
+            started: false,
+            protection: None,
+            suspension: Arc::new(super::super::suspension::Suspension::new(
+                &controller.state,
+                &attempt,
+            )),
+            live_access: Arc::default(),
+        },
+    );
+    drop(active);
+    let path = controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE);
+    let proof = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(proof) = native_recovery_refusal(&path, &attempt, &turn)
+                .await
+                .unwrap()
+            {
+                break proof;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!proof.capacity);
+    // Keep global admission held so the test never calls the systemd backend.
+    stopping.abort();
+    assert!(stopping.await.unwrap_err().is_cancelled());
+    drop(admission);
 }
 
 #[tokio::test]
@@ -3429,6 +3777,122 @@ async fn native_budget_supports_six_slots_and_rejects_invalid_capacities() {
         );
     }
     assert_eq!(controller.budget.lock().await["slots"], 6);
+}
+
+#[tokio::test]
+async fn replacement_slot_refusal_seals_and_receipts_the_exact_attempt() {
+    use crate::background_jobs::controller::{
+        NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal,
+    };
+
+    let (_root, controller) = fixture().await;
+    controller.budget.lock().await["slots"] = 0.into();
+    let (run, attempt, turn) = (
+        crate::config::id(),
+        crate::config::id(),
+        crate::config::id(),
+    );
+    let stage = controller.data.join("runs").join(&run);
+    for directory in [
+        stage.join("workspace"),
+        stage.join("home"),
+        controller.data.join("runner-plans"),
+    ] {
+        private_dir(&directory).await.unwrap();
+    }
+    let clock = crate::nodes::disk_capacity::PoolStamp::capture().unwrap();
+    let plan = json!({
+        "id": attempt, "runId": run, "backend": "native", "nodeLeaseRequired": true,
+        "expires": null,
+        "cwd": stage.join("workspace"), "projectRoot": stage.join("workspace"),
+        "sandbox": "workspace-write", "args": [], "prompt": "fixture",
+        "resources": { "cpu": 1, "memoryMiB": 128, "diskMiB": 128 },
+        "imports": [
+            { "source": stage.join("workspace"), "target": stage.join("workspace") },
+            { "source": stage.join("home"), "target": "/home/node" }
+        ],
+        "environmentProtocol": 1, "turnId": turn,
+        "nativeRecoveryBeforeBootMs": clock.boot_ms + 30_000,
+        "nativeRecoveryBootId": clock.boot_id,
+    });
+    let path = controller
+        .data
+        .join("runner-plans")
+        .join(format!("{attempt}.json"));
+    atomic_write(&path, plan.to_string().as_bytes())
+        .await
+        .unwrap();
+    controller.plan(&attempt).await.unwrap();
+    controller
+        .record_native_no_start(&attempt, &turn)
+        .await
+        .unwrap();
+    controller
+        .leases
+        .lock()
+        .await
+        .insert(attempt.clone(), clock.boot_ms + 30_000);
+
+    assert_eq!(
+        controller.start(&attempt).await.unwrap_err().message,
+        crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED
+    );
+    let receipt = native_recovery_refusal(
+        &controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE),
+        &attempt,
+        &turn,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(receipt.capacity);
+    controller
+        .record_native_no_start(&attempt, &turn)
+        .await
+        .unwrap();
+    assert!(
+        native_recovery_refusal(
+            &controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE),
+            &attempt,
+            &turn,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .capacity
+    );
+    controller.budget.lock().await["slots"] = 1.into();
+    assert_eq!(
+        controller.start(&attempt).await.unwrap_err().message,
+        "Attempt has already stopped."
+    );
+
+    // A previous launch may have left the active map during cleanup without
+    // a final exit. Disk retirement must not claim this turn never started.
+    tokio::fs::remove_file(controller.file(&attempt, "stopped"))
+        .await
+        .unwrap();
+    tokio::fs::remove_file(controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE))
+        .await
+        .unwrap();
+    atomic_write(&controller.file(&attempt, "run"), run.as_bytes())
+        .await
+        .unwrap();
+    let _retirement = PendingDiskRetirement::begin(&controller.disk_retirements);
+    assert_eq!(
+        controller.start(&attempt).await.unwrap_err().message,
+        "Attempt has already stopped."
+    );
+    assert!(
+        native_recovery_refusal(
+            &controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE),
+            &attempt,
+            &turn,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
 }
 
 #[tokio::test]

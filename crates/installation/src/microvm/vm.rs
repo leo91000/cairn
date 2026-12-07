@@ -1100,7 +1100,7 @@ async fn run(
                             .begin(&turn_id, logs.metadata().await?.len())
                             .await?;
                     }
-                    EnvironmentEvent::TurnFinished { turn_id, code } => {
+                    EnvironmentEvent::TurnFinished { turn_id, code, .. } => {
                         control
                             .finished(plan.id(), &turn_id, code, logs.metadata().await?.len())
                             .await?;

@@ -3,6 +3,7 @@
 use futures_util::TryStreamExt;
 use std::{collections::HashSet, time::Duration};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 tokio::task_local! {
     /// Stable JSON-RPC identity scoped to the authenticated request.
@@ -18,10 +19,12 @@ use crate::{
     error::{Error, Result},
     nodes::LeaseGrant,
     run_status::RunStatus,
+    service::Service,
     store::Db,
     validation::text,
 };
 use cairn_contracts::EventKind;
+use serde_json::Value;
 
 pub(super) const DEADLINE_MESSAGE: &str = "Environment background work reached its time limit.";
 pub(super) const HELD_DEADLINE_CODE: &str = "environment_background_deadline";
@@ -99,6 +102,27 @@ fn observation_reply_matches(
                 ..
             },
         ) => request_id == returned && job_id == observed,
+        (
+            Request::ResumeTurn {
+                request_id, plan, ..
+            },
+            Event::ResumeQuotaPending {
+                request_id: returned,
+                ..
+            },
+        ) => {
+            request_id == returned
+                && request_id
+                    .starts_with(crate::background_jobs::protocol::RESUME_WITH_STORAGE_GATE)
+                && plan["nativeResumeQuotaRequired"] == true
+        }
+        (
+            Request::ResumeTurn { request_id, .. },
+            Event::Accepted {
+                request_id: returned,
+            },
+        ) => request_id == returned,
+        (_, Event::ResumeQuotaPending { .. }) => false,
         (Request::LookupJob { .. } | Request::JobStatus { .. } | Request::Activity { .. }, _) => {
             false
         }
@@ -253,6 +277,14 @@ pub(super) fn settle_retirement(
             .or(Some(DEADLINE_MESSAGE)),
         Retirement::Interrupted(message) => Some(message),
     };
+    let parked_past_hold = if matches!(reason, Retirement::Deadline)
+        && observed_control_failure.is_none()
+        && let Some(attempt) = saved.runner_id().map(str::to_owned)
+    {
+        saved.remember_native_wake(db, id, &attempt, held_deadline)?
+    } else {
+        false
+    };
     let settled = if run.cancel_requested_at.is_some() {
         Settled::failure(RunStatus::Cancelled, "Background work was stopped.")
     } else if let Some(message) = interruption {
@@ -261,9 +293,11 @@ pub(super) fn settle_retirement(
         // applies when a separate error interrupted supervision.
         if matches!(reason, Retirement::Deadline)
             && observed_control_failure.is_none()
-            && completed_chat(db, &run)?
+            && (parked_past_hold || completed_chat(db, &run)?)
         {
-            db.event(id, &EventKind::Diagnostic, message, None)?;
+            if !parked_past_hold {
+                db.event(id, &EventKind::Diagnostic, message, None)?;
+            }
             Settled::from_state(&run)
         } else {
             crate::chats::continuation::cancel_for_run(db, id)?;
@@ -271,6 +305,9 @@ pub(super) fn settle_retirement(
             Settled::failure(RunStatus::Failed, message)
         }
     } else if run.status == RunStatus::Succeeded && run.trigger == "chat" {
+        if let Some(attempt) = saved.runner_id().map(str::to_owned) {
+            saved.remember_native_wake(db, id, &attempt, held_deadline)?;
+        }
         saved.retired_environment_deadline = Some(held_deadline);
         Settled::from_state(&run)
     } else {
@@ -410,6 +447,31 @@ impl Observation {
         Ok(())
     }
 
+    /// Refusals can arrive after Stop or revocation. They can update the same
+    /// turn's receipt, but must never overwrite a replacement owner's state.
+    pub(super) fn require_resume_identity(
+        &self,
+        db: &Db<'_>,
+        saved: &RunCheckpoint,
+        admission_revision: &Value,
+    ) -> Result<()> {
+        let run = crate::error::required(db.run(&self.run)?, "Run not found")?;
+        crate::environment_expiration::require_admission_revision(&run, admission_revision)?;
+        let same_hold = saved
+            .held_environment
+            .as_ref()
+            .is_some_and(|held| held.attempt == self.attempt && held.generation == self.generation);
+        if !same_hold
+            || saved.runner_id() != Some(&self.attempt)
+            || crate::waits::execution_id(&run) != &self.execution
+        {
+            return Err(Error::conflict(
+                "The observed environment ended or changed.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn authority(&self) -> crate::capabilities::plugin_packages::Authority {
         let observation = self.clone();
         crate::capabilities::plugin_packages::Authority::default()
@@ -533,6 +595,7 @@ async fn observe_with_retry(
         Some(attempt),
         "environment",
         &request.request(),
+        None,
         async || retry.check_running(s),
     )
     .await;
@@ -556,6 +619,7 @@ async fn observe_with_retry(
                 Some(attempt),
                 "environment",
                 &request.request(),
+                None,
                 async || {
                     retry.authorize(s, run).await?;
                     if Instant::now() >= deadline {
@@ -963,6 +1027,7 @@ pub(crate) async fn request_bound(
         expected_attempt,
         "environment",
         request,
+        None,
         async || Ok(()),
     )
     .await
@@ -981,6 +1046,136 @@ pub(super) async fn request_disk_receipt(
         Some(expected_attempt),
         NATIVE_DISK_RECEIPTS_PATH,
         request,
+        None,
+        async || Ok(()),
+    )
+    .await
+}
+
+/// Read the retained node's boot clock before sending a command that can start a turn.
+/// The sample predates receipt, so adding the time left at receipt gives a conservative
+/// node-local cutoff without assuming that wall clocks on both machines agree.
+pub(super) async fn resume_clock(
+    s: &Service,
+    run: &Value,
+    attempt: &str,
+) -> Result<(crate::nodes::disk_capacity::PoolStamp, Instant)> {
+    use crate::background_jobs::protocol::NATIVE_RESUME_CLOCK_PATH;
+    use crate::nodes::disk_capacity::PoolStamp;
+
+    let saved = RunCheckpoint::load(&s.store, text(run, "id"))
+        .await?
+        .ok_or_else(|| Error::conflict("No active environment."))?;
+    require_attempt(&saved, Some(attempt))?;
+    let url = crate::nodes::transport::url_for_node(
+        s,
+        saved.node_id.as_ref().and_then(|value| value.as_deref()),
+    );
+    let response = s
+        .http
+        .get(format!("{url}/runs/{attempt}/{NATIVE_RESUME_CLOCK_PATH}"))
+        .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
+        .timeout(ENVIRONMENT_REQUEST_TIMEOUT)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|_| Error::unavailable("Could not read the native node's continuation clock."))?;
+    let body = crate::process::read_bounded(
+        tokio_util::io::StreamReader::new(response.bytes_stream().map_err(std::io::Error::other)),
+        1024,
+    )
+    .await?;
+    let received_at = Instant::now();
+    let sampled: PoolStamp = serde_json::from_slice(&body)?;
+    if sampled.boot_ms == u64::MAX || crate::validation::uuid(&sampled.boot_id).is_err() {
+        return Err(Error::bad_gateway("Invalid native continuation clock."));
+    }
+    Ok((sampled, received_at))
+}
+
+/// Only the authenticated controller's exact attempt and turn can establish
+/// that a recovered replacement refused admission before sending provider input.
+pub(super) async fn read_native_recovery_refusal(
+    s: &Service,
+    saved: &RunCheckpoint,
+) -> Option<crate::background_jobs::protocol::NativeRecoveryRefusal> {
+    use crate::background_jobs::protocol::{NATIVE_RECOVERY_REFUSAL_PATH, NativeRecoveryRefusal};
+
+    let attempt = saved.runner_id()?;
+    let turn = saved.native_recovery_turn.as_deref()?;
+    if !saved.native_resume_uncertain() {
+        return None;
+    }
+    let url = crate::nodes::transport::url_for_node(
+        s,
+        saved.node_id.as_ref().and_then(|value| value.as_deref()),
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let response = s
+            .http
+            .get(format!(
+                "{url}/runs/{attempt}/turn/{turn}/{NATIVE_RECOVERY_REFUSAL_PATH}"
+            ))
+            .bearer_auth(
+                crate::execution::secret(&s.config.data_dir, "runner-secret")
+                    .await
+                    .ok()?,
+            )
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let body = crate::process::read_bounded(
+            tokio_util::io::StreamReader::new(
+                response.bytes_stream().map_err(std::io::Error::other),
+            ),
+            4096,
+        )
+        .await
+        .ok()?;
+        let refusal: NativeRecoveryRefusal = serde_json::from_slice(&body).ok()?;
+        (refusal.attempt_id == attempt && refusal.turn_id == turn).then_some(refusal)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub(super) async fn resume_readiness(
+    s: &Service,
+    run: &Value,
+    attempt: &str,
+    request: &crate::background_jobs::protocol::Request,
+    cancel: &CancellationToken,
+) -> Result<crate::background_jobs::protocol::Event> {
+    use crate::background_jobs::protocol::{NATIVE_RESUME_READINESS_PATH, Request};
+    let Request::ResumeTurn {
+        request_id,
+        turn_id,
+        plan,
+    } = request
+    else {
+        return Err(Error::bad(
+            "Expected a native continuation readiness query.",
+        ));
+    };
+    let request = Request::ResumeTurn {
+        request_id: request_id.clone(),
+        turn_id: turn_id.clone(),
+        plan: serde_json::json!({
+            "nativeResumeQuotaRequired": plan["nativeResumeQuotaRequired"],
+            "resumeBootId": plan["resumeBootId"],
+            "resumeBeforeBootMs": plan["resumeBeforeBootMs"],
+        }),
+    };
+    request_after_preparation(
+        s,
+        run,
+        Some(attempt),
+        NATIVE_RESUME_READINESS_PATH,
+        &request,
+        Some(cancel),
         async || Ok(()),
     )
     .await
@@ -992,6 +1187,7 @@ pub(super) async fn request_tracking_dispatch(
     expected_attempt: &str,
     request: &crate::background_jobs::protocol::Request,
     attempted: &mut bool,
+    cancel: Option<&CancellationToken>,
     authorize: impl AsyncFnOnce() -> Result<()>,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
     request_after_preparation(
@@ -1000,6 +1196,7 @@ pub(super) async fn request_tracking_dispatch(
         Some(expected_attempt),
         "environment",
         request,
+        cancel,
         async || {
             authorize().await?;
             *attempted = true;
@@ -1015,10 +1212,10 @@ async fn request_after_preparation(
     expected_attempt: Option<&str>,
     route: &str,
     request: &crate::background_jobs::protocol::Request,
+    cancel: Option<&CancellationToken>,
     on_dispatch: impl AsyncFnOnce() -> Result<()>,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
-    use crate::background_jobs::protocol::{NATIVE_DISK_RECEIPTS_PATH, Request};
-    use crate::error::Error;
+    use crate::background_jobs::protocol::Request;
     let id = text(run, "id");
     let saved = RunCheckpoint::load(&s.store, id)
         .await?
@@ -1042,6 +1239,29 @@ async fn request_after_preparation(
             ENVIRONMENT_REQUEST_TIMEOUT
         });
     on_dispatch().await?;
+    let response = environment_response(dispatch, id, attempt, route, request);
+    if let Some(cancel) = cancel {
+        // The dispatch marker has already committed. Let Stop proceed to the
+        // normal controller fence without waiting for the original HTTP reply.
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(Error::conflict("Execution stopped during native continuation.")),
+            result = response => result,
+        }
+    } else {
+        response.await
+    }
+}
+
+async fn environment_response(
+    dispatch: reqwest::RequestBuilder,
+    id: &str,
+    attempt: &str,
+    route: &str,
+    request: &crate::background_jobs::protocol::Request,
+) -> Result<crate::background_jobs::protocol::Event> {
+    use crate::background_jobs::protocol::{NATIVE_DISK_RECEIPTS_PATH, Request};
+
     let response = dispatch.send().await.map_err(|error| {
         tracing::debug!(
             run_id = id,
@@ -1082,17 +1302,18 @@ async fn request_after_preparation(
     .and_then(|bytes| {
         if status == reqwest::StatusCode::BAD_GATEWAY {
             use crate::background_jobs::protocol::{
-                CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME, RESUME_PAUSED_BY_STORAGE,
-                RESUME_WITH_STORAGE_GATE,
+                CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME, RESUME_DEADLINE_ELAPSED,
+                RESUME_PAUSED_BY_STORAGE, RESUME_WITH_STORAGE_GATE,
             };
 
             let body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
             let message = "Execution controller failed to complete the control request.";
-            if body["code"] == RESUME_PAUSED_BY_STORAGE
-                && matches!(request, Request::ResumeTurn { request_id, .. }
+            if matches!(request, Request::ResumeTurn { request_id, .. }
                     if request_id.starts_with(RESUME_WITH_STORAGE_GATE))
+                && let Some(code @ (RESUME_PAUSED_BY_STORAGE | RESUME_DEADLINE_ELAPSED)) =
+                    body["code"].as_str()
             {
-                return Err(Error::coded(502, RESUME_PAUSED_BY_STORAGE, message));
+                return Err(Error::coded(502, code, message));
             }
             if let Some(code @ (CONTROL_INTERRUPTED | INVALID_CONTROL_FRAME)) =
                 body["code"].as_str()
@@ -1381,6 +1602,29 @@ mod tests {
         let gateway_timeout =
             environment_request_rejected(reqwest::StatusCode::GATEWAY_TIMEOUT, false);
         assert!(observation_transport_failed(&gateway_timeout));
+    }
+
+    #[test]
+    fn a_native_quota_refusal_requires_the_exact_gated_request() {
+        use crate::background_jobs::protocol::{Event, RESUME_WITH_STORAGE_GATE, Request};
+        let id = format!("{RESUME_WITH_STORAGE_GATE}turn");
+        let request = Request::ResumeTurn {
+            request_id: id.clone(),
+            turn_id: "turn".into(),
+            plan: serde_json::json!({"nativeResumeQuotaRequired": true}),
+        };
+        let reply = |request_id| Event::ResumeQuotaPending {
+            request_id,
+            retry_before_boot_ms: 17,
+        };
+        assert!(observation_reply_matches(&request, &reply(id.clone())));
+        assert!(!observation_reply_matches(&request, &reply("other".into())));
+        assert!(!observation_reply_matches(
+            &Request::Activity {
+                request_id: id.clone()
+            },
+            &reply(id)
+        ));
     }
 
     #[test]

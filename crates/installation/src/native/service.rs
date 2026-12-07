@@ -10,6 +10,7 @@ mod terminal_tests;
 use super::{atomic_write, bootstrap, directory, disk, mode, systemd, workspace};
 use crate::runner::exclusive::{Ledger, Reservations};
 use crate::{
+    background_jobs::protocol::Event as EnvironmentEvent,
     error::{Error, Result},
     microvm::{plan::Plan, protocol::Event, wire},
     skills::private_dir,
@@ -358,10 +359,7 @@ impl Controller {
         control: crate::background_jobs::controller::Control,
         stop: CancellationToken,
     ) -> Result<()> {
-        use crate::background_jobs::{
-            channel::Channel,
-            protocol::{Event as EnvironmentEvent, Request as EnvironmentRequest},
-        };
+        use crate::background_jobs::{channel::Channel, protocol::Request as EnvironmentRequest};
         let (stream, _) = tokio::time::timeout(Duration::from_secs(30), listener.accept())
             .await
             .map_err(|_| Error::timeout("Execution environment did not connect."))??;
@@ -413,14 +411,66 @@ impl Controller {
         let turn = plan["turnId"]
             .as_str()
             .ok_or_else(|| Error::bad("Missing provider turn identity."))?;
-        let initial = control
-            .request(EnvironmentRequest::ResumeTurn {
-                request_id: format!("start-{turn}"),
-                turn_id: turn.into(),
-                plan: plan.clone(),
-            })
-            .await?;
-        if let EnvironmentEvent::Refused { message, .. } = initial {
+        let start = || EnvironmentRequest::ResumeTurn {
+            request_id: format!("start-{turn}"),
+            turn_id: turn.into(),
+            plan: plan.clone(),
+        };
+        let initial = if let Some(mut until) = plan["nativeRecoveryBeforeBootMs"].as_u64() {
+            use crate::background_jobs::protocol::{
+                NATIVE_RECOVERY_ADMISSION_REFUSED, RESUME_PAUSED_BY_STORAGE,
+            };
+
+            let storage = self.attempt_storage(id).await;
+            let paused = || {
+                self.native_stop_pending(id)
+                    || stop.is_cancelled()
+                    || storage
+                        .as_ref()
+                        .is_some_and(|storage| storage.blocks_control())
+            };
+            loop {
+                let check = self.wait_for_recovered_quota(
+                    id,
+                    text(plan, "nativeRecoveryBootId"),
+                    &mut until,
+                    plan["nativeResumeQuotaRequired"] == true,
+                    paused,
+                    &stop,
+                );
+                match control
+                    .resume_with_storage_gate(start(), &paused, check)
+                    .await
+                {
+                    Err(error) if error.code.as_deref() == Some(RESUME_PAUSED_BY_STORAGE) => {
+                        // This refusal happened before dispatch, after the last
+                        // readback. Retry under the same (possibly shortened) cutoff.
+                        tokio::select! {
+                            () = stop.cancelled() => return Err(Error::coded(
+                                409, NATIVE_RECOVERY_ADMISSION_REFUSED,
+                                "Execution stopped before the native continuation started.",
+                            )),
+                            () = tokio::time::sleep(Duration::from_millis(
+                                until.saturating_sub(crate::nodes::boot_ms()).min(250)
+                            )) => {}
+                        }
+                    }
+                    response => break response?,
+                }
+            }
+        } else {
+            control.request(start()).await?
+        };
+        if let EnvironmentEvent::Refused { message, .. } =
+            self.retain_native_resume_refusal(id, turn, initial).await?
+        {
+            if plan["nativeRecoveryBeforeBootMs"].is_u64() {
+                return Err(Error::coded(
+                    409,
+                    crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED,
+                    "The native environment refused the recovered turn before provider startup.",
+                ));
+            }
             return Err(Error::unavailable(message));
         }
         let mut command_output = super::disk_recovery::CommandOutput::default();
@@ -443,7 +493,14 @@ impl Controller {
                     self.workload_output(id, stderr, &bytes, &mut command_output)
                         .await?;
                 }
-                Some(EnvironmentEvent::TurnFinished { turn_id, code }) => {
+                Some(EnvironmentEvent::TurnFinished {
+                    turn_id,
+                    code,
+                    provider_never_started,
+                }) => {
+                    if provider_never_started {
+                        self.record_native_no_start(id, &turn_id).await?;
+                    }
                     let mut log = self.log_lock.lock().await;
                     let length = tokio::fs::metadata(self.file(id, "log")).await?.len();
                     control.finished(id, &turn_id, code, length).await?;
@@ -523,6 +580,9 @@ impl Controller {
         crate::runner::validate_plan(&Plan::new(checked), id, &guest_data)?;
         if plan.as_value()["backend"] != "native"
             || !plan.node_lease_required()
+            || (!plan.as_value()["nativeRecoveryBeforeBootMs"].is_null()
+                && (plan.as_value()["environmentProtocol"] != 1
+                    || uuid(text(plan.as_value(), "nativeRecoveryBootId")).is_err()))
             || plan.as_value().get("command").is_some()
         {
             return Err(Error::bad(
@@ -543,11 +603,44 @@ impl Controller {
     }
 
     async fn leased(&self, id: &str) -> bool {
+        self.active_lease_deadline(id).await.is_some()
+    }
+
+    async fn active_lease_deadline(&self, id: &str) -> Option<u64> {
         self.leases
             .lock()
             .await
             .get(id)
-            .is_some_and(|until| *until > crate::nodes::boot_ms())
+            .copied()
+            .filter(|until| *until > crate::nodes::boot_ms())
+    }
+
+    async fn continuation_deadline(&self, id: &str, boot_id: &str, cutoff: u64) -> Option<u64> {
+        let sample = crate::nodes::disk_capacity::PoolStamp::capture()?;
+        if sample.boot_id != boot_id {
+            return None;
+        }
+        self.active_lease_deadline(id)
+            .await
+            .map(|lease| lease.min(cutoff))
+            .filter(|until| *until > crate::nodes::boot_ms())
+    }
+
+    async fn revoke_native_startup(&self, id: &str) -> Result<()> {
+        let path = self
+            .state
+            .join("roots")
+            .join(id)
+            .with_extension("e")
+            .join("startup");
+        match tokio::fs::remove_file(path).await {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => Ok(result?),
+        }
+    }
+
+    fn native_stop_pending(&self, id: &str) -> bool {
+        self.stop.is_cancelled() || !matches!(self.file(id, "stopped").try_exists(), Ok(false))
     }
 
     async fn persist_mode(&self, state: &Value) -> Result<()> {
@@ -691,20 +784,148 @@ impl Controller {
         let _attempt = self.starting.lock(id).await;
         let mut observation = self.bootstrap.begin(id);
         let active = self.active.lock().await.contains_key(id);
+        if !active {
+            self.require_unstarted(id)?;
+        }
         let mut retirements = self.disk_retirements.subscribe();
-        let _admission = tokio::select! {
+        let admission = tokio::select! {
             biased;
-            () = wait_for_disk_retirement(&mut retirements), if !active => {
-                observation.rejected();
-                return Err(disk_retirement_busy());
-            }
-            admission = self.admission.lock() => admission,
+            () = wait_for_disk_retirement(&mut retirements), if !active => None,
+            admission = self.admission.lock() => Some(admission),
         };
-        let result = self.start_observed(id, &mut observation).await;
-        if result.is_err() {
+        let result = if let Some(_admission) = admission {
+            self.start_observed(id, &mut observation).await
+        } else {
+            Err(disk_retirement_busy())
+        };
+        if let Err(error) = &result {
             observation.rejected();
+            self.record_recovered_capacity_refusal(id, error).await;
         }
         result
+    }
+
+    async fn record_recovered_capacity_refusal(&self, id: &str, error: &Error) {
+        let canonical = crate::nodes::disk_capacity::native_preparation_refused(
+            error.status,
+            Some(&error.message),
+            error.code.as_deref(),
+        );
+        if !canonical || self.active.lock().await.contains_key(id) || !self.was_never_registered(id)
+        {
+            return;
+        }
+        let Ok(plan) = self.plan(id).await else {
+            return;
+        };
+        let Some(turn) = plan["turnId"]
+            .as_str()
+            .filter(|_| plan["nativeRecoveryBeforeBootMs"].is_u64())
+        else {
+            return;
+        };
+        // The per-attempt start lock is still held. Seal this attempt before
+        // making the no-start receipt readable, even if a POST is duplicated.
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                atomic_write(&self.file(id, "stopped"), b"1")
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+        if let Err(failure) = self
+            .record_native_refusal(id, turn, &error.message, true)
+            .await
+        {
+            tracing::warn!(attempt = id, turn, error = %failure.message, "Could not persist native capacity refusal");
+        }
+    }
+
+    async fn record_native_refusal(
+        &self,
+        id: &str,
+        turn: &str,
+        message: &str,
+        capacity: bool,
+    ) -> Result<()> {
+        use crate::background_jobs::controller::{
+            NATIVE_RECOVERY_REFUSAL_FILE, record_native_recovery_refusal,
+        };
+        let starting = self.starting.clone();
+        let path = self.file(id, NATIVE_RECOVERY_REFUSAL_FILE);
+        let (attempt, turn, message) = (id.to_owned(), turn.to_owned(), message.to_owned());
+        let writing = tokio::spawn(async move {
+            let _ledger = starting.lock(&format!("native-refusals/{attempt}")).await;
+            record_native_recovery_refusal(&path, &attempt, &turn, &message, capacity)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(attempt, turn, error = %error.message, "Could not persist native refusal");
+                })
+        });
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(1), writing).await,
+            Ok(Ok(Ok(())))
+        ) {
+            return Ok(());
+        }
+        // A dropped request leaves the writer holding the lock until its atomic
+        // update settles, so a delayed rename cannot erase a later receipt.
+        Err(Error::unavailable(
+            "Could not confirm the native continuation was declined.",
+        ))
+    }
+
+    async fn record_native_no_start(&self, id: &str, turn: &str) -> Result<()> {
+        self.record_native_refusal(
+            id,
+            turn,
+            "The native continuation stopped before sending input to the agent.",
+            false,
+        )
+        .await
+    }
+
+    async fn retain_native_resume_refusal(
+        &self,
+        id: &str,
+        expected_turn: &str,
+        reply: EnvironmentEvent,
+    ) -> Result<EnvironmentEvent> {
+        let EnvironmentEvent::TurnRefused {
+            request_id,
+            turn_id,
+            message,
+        } = reply
+        else {
+            return Ok(reply);
+        };
+        if turn_id != expected_turn {
+            return Err(crate::background_jobs::protocol::invalid_control_frame());
+        }
+        self.record_native_no_start(id, expected_turn).await?;
+        Ok(EnvironmentEvent::Refused {
+            request_id,
+            message,
+        })
+    }
+
+    fn was_never_registered(&self, id: &str) -> bool {
+        ["run", "active", "exit", "log"]
+            .into_iter()
+            .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)))
+    }
+
+    fn require_unstarted(&self, id: &str) -> Result<()> {
+        if ["run", "active", "exit", "stopped"]
+            .into_iter()
+            .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)))
+        {
+            return Ok(());
+        }
+        Err(Error::conflict("Attempt has already stopped."))
     }
 
     async fn start_observed(&self, id: &str, observation: &mut bootstrap::Scope) -> Result<()> {
@@ -713,9 +934,7 @@ impl Controller {
             observation.already_running();
             return Ok(());
         }
-        if self.file(id, "exit").exists() || self.file(id, "stopped").exists() {
-            return Err(Error::conflict("Attempt has already stopped."));
-        }
+        self.require_unstarted(id)?;
         if !self.leased(id).await {
             return Err(Error::conflict(
                 "Native execution lease is missing or expired.",
@@ -1636,7 +1855,7 @@ impl Controller {
         } else {
             identity.clone()
         };
-        let bindings = self
+        let bindings = match self
             .prepare_files(
                 plan.clone(),
                 identity.clone(),
@@ -1649,7 +1868,26 @@ impl Controller {
                 preparation,
                 ready_usage,
             )
-            .await?;
+            .await
+        {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                if let Some(turn) = plan["turnId"].as_str()
+                    && plan["nativeRecoveryBeforeBootMs"].is_u64()
+                    && crate::nodes::disk_capacity::native_preparation_refused(
+                        error.status,
+                        Some(&error.message),
+                        error.code.as_deref(),
+                    )
+                {
+                    // This attempt is registered, but no unit or control connection
+                    // was submitted. The registration prevents a second start.
+                    self.record_native_refusal(id, turn, &error.message, true)
+                        .await?;
+                }
+                return Err(error);
+            }
+        };
         let stage = self.data.join("runs").join(text(plan, "runId"));
         let temporary = directory::temporary(&self.state, text(plan, "runId"))?;
         let docker_data = if administrator {
@@ -1830,6 +2068,14 @@ impl Controller {
             }
             auth_proxy
         };
+        let startup_pool = if plan["environmentProtocol"] == 1 {
+            let path = workspace::data_root(&self.state).join(".cairn-provider-capacity");
+            super::quota::prepare_startup_pool_view(&path)?;
+            plan["nativeStartupGuard"] = true.into();
+            Some(path)
+        } else {
+            None
+        };
         let plan_file = container.with_extension("plan.json");
         let encoded_plan = serde_json::to_vec(&plan)?;
         trace.phase(Phase::PoolAccounting);
@@ -1881,6 +2127,7 @@ impl Controller {
             docker_runtime: Some(runtime.as_path()),
             temporary: &temporary,
             auth: auth.as_deref(),
+            startup_pool: startup_pool.as_deref(),
         };
         let (listener, control, uid) = {
             if stop.is_cancelled() {
@@ -1891,6 +2138,16 @@ impl Controller {
             // Keep the directory controller-owned: another same-UID run must
             // not be able to replace the listener. Only the admitted UID may connect.
             tokio::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o711)).await?;
+            // Stop revokes this entry inside the already-mounted read-only directory.
+            // Priming it before the durable Stop check also covers registration races.
+            tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(directory.join("startup"))
+                .await?;
+            if self.native_stop_pending(id) {
+                return Err(Error::conflict("Environment stopped before admission."));
+            }
             let socket = directory.join("control.sock");
             let listener = tokio::net::UnixListener::bind(&socket)?;
             let uid = if administrator {
@@ -1954,6 +2211,19 @@ impl Controller {
                     .environment(&id, &plan, uid, listener, control.clone(), stop.clone())
                     .await
                 {
+                    if error.code.as_deref()
+                        == Some(crate::background_jobs::protocol::NATIVE_RECOVERY_ADMISSION_REFUSED)
+                        && let Some(turn) = plan["turnId"].as_str()
+                    {
+                        let error = controller
+                            .record_native_refusal(&id, turn, &error.message, false)
+                            .await
+                            .err()
+                            .unwrap_or(error);
+                        control.fail_with(error).await;
+                        stop.cancel();
+                        return;
+                    }
                     control.fail_with(error).await;
                     stop.cancel();
                 }

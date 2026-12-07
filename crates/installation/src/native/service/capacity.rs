@@ -1,11 +1,20 @@
 use super::super::capacity::Capacity;
 use super::super::disk_recovery::{Observation, Pressure};
+use super::super::quota::{RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES};
 use super::*;
-use crate::background_jobs::{Outcome, Receipt};
+use crate::background_jobs::{
+    Outcome, Receipt, controller::NativeResumeAdmission, protocol::NativeStartupSpace,
+};
 use std::os::unix::fs::MetadataExt;
 
 static QUOTA_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static RECOVERY_NOTICES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+struct DiskRecoverySample {
+    observation: Observation,
+    startup_space: NativeStartupSpace,
+    observed_boot_ms: u64,
+}
 
 impl Controller {
     pub(super) async fn attempt_storage(
@@ -35,7 +44,132 @@ impl Controller {
         job.and_then(|(job, _)| capacity.disk_failure_job(id, job))
     }
 
-    async fn disk_recovery_sample(&self, run: &str) -> Option<Observation> {
+    pub(super) async fn verify_resume_quota(
+        &self,
+        id: &str,
+        boot: &str,
+        cutoff: u64,
+        quota_required: bool,
+        storage_paused: impl Fn() -> bool,
+        quota_cutoff: &mut Option<u64>,
+    ) -> Result<Option<NativeResumeAdmission>> {
+        use crate::background_jobs::protocol::{
+            DISK_RECOVERY_WINDOW_MS, resume_deadline_elapsed, resume_paused_by_storage,
+            resume_waiting_for_quota,
+        };
+        let sample = if quota_required {
+            self.resume_quota_sample(id).await
+        } else {
+            None
+        };
+        let deadline = self.continuation_deadline(id, boot, cutoff).await;
+        let Some(deadline) = deadline.filter(|until| *until > crate::nodes::boot_ms()) else {
+            return Err(resume_deadline_elapsed());
+        };
+        if self.native_stop_pending(id) {
+            return Err(Error::conflict("The execution environment is stopping."));
+        }
+        if let Some(sample) = &sample
+            && matches!(
+                sample.observation.pressure,
+                Pressure::Available {
+                    quota_reached: true
+                }
+            )
+        {
+            // Anchor the window to the node's observation. Receipt write or
+            // transport delay must not grant an extra startup interval.
+            *quota_cutoff = Some(
+                deadline.min(
+                    sample
+                        .observed_boot_ms
+                        .saturating_add(DISK_RECOVERY_WINDOW_MS as u64),
+                ),
+            );
+            return Err(resume_waiting_for_quota());
+        }
+        if storage_paused()
+            || (quota_required
+                && sample.as_ref().is_none_or(|sample| {
+                    !matches!(
+                        sample.observation.pressure,
+                        Pressure::Available {
+                            quota_reached: false
+                        }
+                    )
+                }))
+        {
+            return Err(resume_paused_by_storage());
+        }
+        Ok(Some(NativeResumeAdmission {
+            deadline,
+            startup_space: sample
+                .map_or_else(NativeStartupSpace::default, |sample| sample.startup_space),
+        }))
+    }
+
+    pub(super) async fn wait_for_recovered_quota(
+        &self,
+        id: &str,
+        boot: &str,
+        cutoff: &mut u64,
+        quota_required: bool,
+        storage_paused: impl Fn() -> bool,
+        stop: &CancellationToken,
+    ) -> Result<Option<NativeResumeAdmission>> {
+        use crate::background_jobs::protocol::{
+            NATIVE_RECOVERY_ADMISSION_REFUSED, RESUME_PAUSED_BY_STORAGE,
+        };
+        loop {
+            let mut observed_cutoff = None;
+            let error = match self
+                .verify_resume_quota(
+                    id,
+                    boot,
+                    *cutoff,
+                    quota_required,
+                    &storage_paused,
+                    &mut observed_cutoff,
+                )
+                .await
+            {
+                Ok(deadline) => return Ok(deadline),
+                Err(error) => error,
+            };
+            if let Some(observed) = observed_cutoff {
+                *cutoff = (*cutoff).min(observed);
+            } else if error.code.as_deref() != Some(RESUME_PAUSED_BY_STORAGE) {
+                return Err(Error::coded(
+                    409,
+                    NATIVE_RECOVERY_ADMISSION_REFUSED,
+                    error.message,
+                ));
+            }
+            tokio::select! {
+                () = stop.cancelled() => return Err(Error::coded(
+                    409, NATIVE_RECOVERY_ADMISSION_REFUSED,
+                    "Execution stopped before the native continuation started.",
+                )),
+                () = tokio::time::sleep(Duration::from_millis(
+                    cutoff.saturating_sub(crate::nodes::boot_ms()).min(250)
+                )) => {}
+            }
+        }
+    }
+
+    async fn resume_quota_sample(&self, id: &str) -> Option<DiskRecoverySample> {
+        let run = self.capacity.lock().await.attempts.get(id)?.run.clone();
+        self.disk_recovery_sample(&run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
+            .await
+            .filter(|sample| sample.observation.quota_bytes.is_some())
+    }
+
+    async fn disk_recovery_sample(
+        &self,
+        run: &str,
+        minimum_free_bytes: u64,
+        minimum_free_inodes: u64,
+    ) -> Option<DiskRecoverySample> {
         let permit = QUOTA_PROBES.try_acquire().ok()?;
         let (state, run) = (self.state.clone(), run.to_owned());
         let sampled_at = std::time::Instant::now();
@@ -43,28 +177,59 @@ impl Controller {
             // Hold the permit in the blocking task. A stuck kernel read must
             // not enqueue another read each time supervision gets a tick.
             let _permit = permit;
-            if super::super::directory::work_pool_protected(&state)? {
-                return Ok((Pressure::PoolFull, None));
+            let (free, reserve) = super::super::directory::work_pool_headroom(&state)?;
+            let available = free.saturating_sub(reserve);
+            if available == 0 || available < minimum_free_bytes {
+                return Ok((Pressure::PoolFull, None, reserve, 0));
             }
-            super::super::quota::recovery_pressure(&state, &run)
+            let (pressure, quota) = super::super::quota::recovery_pressure(
+                &state,
+                &run,
+                minimum_free_bytes,
+                minimum_free_inodes,
+            )?;
+            if minimum_free_bytes > 0
+                && quota
+                    .as_ref()
+                    .is_some_and(|quota| available < quota.minimum_bytes)
+            {
+                return Ok((Pressure::PoolFull, None, reserve, 0));
+            }
+            // Stamp the result on the probing thread, before the async task
+            // or HTTP relay has a chance to defer its observation.
+            Ok::<_, Error>((pressure, quota, reserve, crate::nodes::boot_ms()))
         });
         let sample = tokio::time::timeout(Duration::from_millis(500), sample)
             .await
             .ok()?
             .ok()?;
-        let (pressure, quota_bytes) = sample.unwrap_or((Pressure::Unconfirmed, None));
-        Some(Observation {
-            pressure,
-            quota_bytes,
-            sampled_at,
+        let (pressure, quota, pool_reserve, observed_boot_ms) =
+            sample.unwrap_or((Pressure::Unconfirmed, None, 0, 0));
+        Some(DiskRecoverySample {
+            observation: Observation {
+                pressure,
+                quota_bytes: quota.as_ref().map(|quota| quota.limit_bytes),
+                sampled_at,
+            },
+            startup_space: NativeStartupSpace {
+                pool_reserve,
+                minimum_bytes: quota.as_ref().map_or(0, |quota| quota.minimum_bytes),
+                soft_quota_may_mask_headroom: quota
+                    .is_some_and(|quota| quota.soft_quota_may_mask_headroom),
+            },
+            observed_boot_ms,
         })
     }
 
     pub(super) async fn diagnose_disk_after_exit(&self, id: &str, run: &str) {
         if self.capacity.lock().await.disk_recovery_pending(id)
-            && let Some(sample) = self.disk_recovery_sample(run).await
+            && let Some(sample) = self.disk_recovery_sample(run, 0, 1).await
         {
-            let diagnosis = self.capacity.lock().await.observe_disk_recovery(id, sample);
+            let diagnosis = self
+                .capacity
+                .lock()
+                .await
+                .observe_disk_recovery(id, sample.observation);
             if let Some(message) = diagnosis {
                 tracing::info!(attempt = id, run, %message, "Native disk diagnosis after exit");
             }
@@ -88,15 +253,14 @@ impl Controller {
         let pending = plan["environmentProtocol"] == 1
             && self.capacity.lock().await.disk_recovery_pending(id);
         let pressure = if pending {
-            Some(
-                self.disk_recovery_sample(run)
-                    .await
-                    .unwrap_or_else(|| Observation {
-                        pressure: Pressure::ProbeUnavailable,
-                        quota_bytes: None,
-                        sampled_at: std::time::Instant::now(),
-                    }),
-            )
+            Some(self.disk_recovery_sample(run, 0, 1).await.map_or_else(
+                || Observation {
+                    pressure: Pressure::ProbeUnavailable,
+                    quota_bytes: None,
+                    sampled_at: std::time::Instant::now(),
+                },
+                |sample| sample.observation,
+            ))
         } else {
             None
         };
@@ -902,6 +1066,21 @@ impl Controller {
         };
 
         uuid(id)?;
+        // A request already in the control channel can still be waiting for
+        // exec, including in a frozen cgroup. Revoke its startup permission first.
+        if self.revoke_native_startup(id).await.is_err()
+            && let Some(attempt) = self.active.lock().await.get(id)
+        {
+            attempt.stop.cancel();
+        }
+        let control = self.environments.lock().await.get(id).cloned();
+        let mut sealed_unstarted = if let Some(control) = &control {
+            // A retained request can still be refreshing files or proving quota.
+            // Close admission immediately, independently of storage writes.
+            control.seal_native_admission(turn).await
+        } else {
+            false
+        };
         // Publish cancellation before waiting for an admission that may itself
         // be waiting for storage. Its waiter observes this durable marker.
         let written = tokio::time::timeout(
@@ -917,6 +1096,12 @@ impl Controller {
                 "Could not persist the native stop marker.",
             ));
         }
+        // Cover publication while the environment directory was still registering.
+        if self.revoke_native_startup(id).await.is_err()
+            && let Some(attempt) = self.active.lock().await.get(id)
+        {
+            attempt.stop.cancel();
+        }
         // A dropped request may interrupt the drain, but must still stop the
         // owned unit through its existing attempt cancellation token.
         let (_stop_on_drop, unregistered) = {
@@ -924,14 +1109,36 @@ impl Controller {
             let stop = active
                 .get(id)
                 .map(|attempt| attempt.stop.clone().drop_guard());
-            let unregistered = stop.is_none()
-                && ["run", "active", "exit", "log"]
-                    .into_iter()
-                    .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)));
+            let unregistered = stop.is_none() && self.was_never_registered(id);
             (stop, unregistered)
         };
-        if !self.stop.is_cancelled() {
+        // Registration publishes the control while holding the active lock.
+        // With the stop marker written and that lock observed, the second read
+        // also seals a control that was still registering at the first read.
+        let control = if control.is_none() {
             let control = self.environments.lock().await.get(id).cloned();
+            if let Some(control) = &control {
+                sealed_unstarted = control.seal_native_admission(turn).await;
+            }
+            control
+        } else {
+            control
+        };
+        if let Some(turn) = turn {
+            // A startup returning a canonical capacity refusal owns this
+            // lock until it has sealed and published the stronger evidence.
+            let start = if control.is_none() && unregistered {
+                tokio::time::timeout(Duration::from_secs(1), self.starting.lock(id))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if sealed_unstarted || (start.is_some() && self.was_never_registered(id)) {
+                let _ = self.record_native_no_start(id, turn).await;
+            }
+        }
+        if !self.stop.is_cancelled() {
             let path = self.file(id, UNSTARTED_TURN_FILE);
             if let Some(control) = control {
                 control

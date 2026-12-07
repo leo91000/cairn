@@ -47,6 +47,7 @@ pub(super) async fn erase_native_attempts(controller: &Controller, run: &str) ->
             "cleanup-result",
             crate::background_jobs::controller::UNSTARTED_TURN_FILE,
             crate::background_jobs::controller::STOPPED_TURN_RECEIPT_FILE,
+            crate::background_jobs::controller::NATIVE_RECOVERY_REFUSAL_FILE,
         ] {
             require_removed(tokio::fs::remove_file(controller.file(&id, extension)).await)?;
         }

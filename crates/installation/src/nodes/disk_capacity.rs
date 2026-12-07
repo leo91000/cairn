@@ -16,13 +16,26 @@ pub(crate) const NATIVE_PREPARATION_HEADROOM: &str = "Native data pool lacks pre
 pub(crate) const NATIVE_PREPARATION_SHARED_BUDGET: &str =
     "Native preparation exceeds the remaining shared disk budget.";
 
+pub(crate) fn native_preparation_refused(
+    status: u16,
+    reason: Option<&str>,
+    code: Option<&str>,
+) -> bool {
+    status == 503 && (reason == Some(NATIVE_SLOT_OCCUPIED) || code == Some(NATIVE_DISK_RETIRING))
+        || status == 507
+            && matches!(
+                reason,
+                Some(NATIVE_PREPARATION_HEADROOM | NATIVE_PREPARATION_SHARED_BUDGET)
+            )
+}
+
 /// Both a sample start and a disk retirement acknowledgement are stamped by
 /// the same controller clock, before any sampling and after physical deletion.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PoolStamp {
-    boot_id: String,
-    boot_ms: u64,
+    pub(crate) boot_id: String,
+    pub(crate) boot_ms: u64,
 }
 
 impl PoolStamp {

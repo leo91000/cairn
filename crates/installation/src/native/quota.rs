@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     fs::File,
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, RawFd},
         unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
@@ -16,6 +16,63 @@ use std::{
 };
 
 pub(super) mod migration;
+
+// A retained turn needs space for launch files and the provider's first local writes.
+pub(super) const RESUME_HEADROOM_BYTES: u64 = super::disk::MIB;
+pub(super) const RESUME_HEADROOM_INODES: u64 = 4;
+
+/// A read-only bind of an empty directory lets the workload see unrestricted
+/// filesystem capacity without gaining access to any other workspace.
+pub(super) fn prepare_startup_pool_view(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    match std::fs::create_dir(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let directory = open(path)?;
+    let metadata = directory.metadata()?;
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.dev()
+            != path
+                .parent()
+                .ok_or_else(|| Error::bad("Missing pool directory."))?
+                .metadata()?
+                .dev()
+        || project_io(&directory)? != 0
+        || std::fs::read_dir(path)?.next().is_some()
+    {
+        return Err(Error::unavailable(
+            "Native capacity view is not an empty unrestricted pool directory.",
+        ));
+    }
+    directory.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
+/// A project-inheriting directory reports its quota-limited capacity on ext4
+/// and XFS. The forked provider child can recheck it without allocating.
+pub(crate) fn starting_headroom(fd: RawFd, reserve: u64, minimum: u64) -> Option<bool> {
+    let mut status = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::fstatfs(fd, status.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let status = unsafe { status.assume_init() };
+    let unit = if status.f_frsize > 0 {
+        status.f_frsize
+    } else {
+        status.f_bsize
+    };
+    let available = status
+        .f_bavail
+        .saturating_mul(u64::try_from(unit).unwrap_or(0));
+    Some(
+        available.saturating_sub(reserve) >= RESUME_HEADROOM_BYTES.max(minimum)
+            && status.f_ffree >= RESUME_HEADROOM_INODES,
+    )
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -44,12 +101,13 @@ struct Quota {
 }
 
 impl Quota {
-    fn exhausted(&self, allocation_unit: u64, now: u64) -> bool {
+    fn exhausted(&self, allocation_unit: u64, minimum_free_inodes: u64, now: u64) -> bool {
         let blocks_reached = |limit: u64| {
             let remaining = limit.saturating_mul(1024).saturating_sub(self.space);
             limit > 0 && (remaining == 0 || remaining < allocation_unit)
         };
-        let inodes_reached = |limit: u64| limit > 0 && self.inodes >= limit;
+        let inodes_reached =
+            |limit: u64| limit > 0 && limit.saturating_sub(self.inodes) < minimum_free_inodes;
         let expired = |deadline| deadline > 0 && deadline <= now;
         blocks_reached(self.block_hard)
             || inodes_reached(self.inode_hard)
@@ -723,15 +781,27 @@ pub(super) fn usage_with_inodes(root_path: &Path) -> Result<(u64, u64)> {
     Ok((usage.space, usage.inodes))
 }
 
+pub(super) struct RecoveryQuota {
+    pub limit_bytes: u64,
+    pub minimum_bytes: u64,
+    pub soft_quota_may_mask_headroom: bool,
+}
+
 pub(super) fn recovery_pressure(
     state: &Path,
     run: &str,
-) -> Result<(super::disk_recovery::Pressure, Option<u64>)> {
+    minimum_free_bytes: u64,
+    minimum_free_inodes: u64,
+) -> Result<(super::disk_recovery::Pressure, Option<RecoveryQuota>)> {
     use super::disk_recovery::Pressure;
 
     // Stat the pool root, outside the project's quota-restricted view.
     let pool = super::workspace::filesystem(&super::workspace::data_root(state))?;
-    if pool.f_bavail == 0 || (pool.f_files > 0 && pool.f_favail == 0) {
+    let pool_free = pool.f_bavail.saturating_mul(pool.f_frsize);
+    if pool_free == 0
+        || pool_free < minimum_free_bytes
+        || (pool.f_files > 0 && pool.f_favail < minimum_free_inodes)
+    {
         return Ok((Pressure::PoolFull, None));
     }
 
@@ -751,12 +821,28 @@ pub(super) fn recovery_pressure(
         .zip(pool_identity(&root).ok())
         .and_then(|(metadata, identity)| read_allocation_unit(&root, metadata.dev(), &identity))
         .unwrap_or(pool.f_frsize);
+    let minimum_bytes = allocation_unit.max(minimum_free_bytes);
+    let at = crate::config::now().max(0) as u64 / 1000;
+    let active_grace = |soft: u64, hard: u64, deadline: u64| {
+        soft > 0 && (hard == 0 || soft < hard) && (deadline == 0 || deadline > at)
+    };
     Ok((
         Pressure::Available {
-            quota_reached: quota
-                .exhausted(allocation_unit, crate::config::now().max(0) as u64 / 1000),
+            quota_reached: quota.exhausted(minimum_bytes, minimum_free_inodes, at),
         },
-        (limit > 0).then_some(limit),
+        (limit > 0).then_some(RecoveryQuota {
+            limit_bytes: limit,
+            minimum_bytes,
+            soft_quota_may_mask_headroom: active_grace(
+                quota.block_soft,
+                quota.block_hard,
+                quota.block_time,
+            ) || active_grace(
+                quota.inode_soft,
+                quota.inode_hard,
+                quota.inode_time,
+            ),
+        }),
     ))
 }
 
@@ -1126,17 +1212,20 @@ mod tests {
             inode_soft: 100,
             ..Default::default()
         };
-        assert!(!quota.exhausted(4096, 9));
-        assert!(quota.exhausted(4096, 10));
+        assert!(!quota.exhausted(4096, 1, 9));
+        assert!(quota.exhausted(4096, 1, 10));
         quota.space -= 32 << 10;
-        assert!(!quota.exhausted(4096, 10));
-        assert!(!quota.exhausted(32 << 10, 10));
-        assert!(quota.exhausted(64 << 10, 10));
+        assert!(!quota.exhausted(4096, 1, 10));
+        assert!(!quota.exhausted(32 << 10, 1, 10));
+        assert!(quota.exhausted(64 << 10, 1, 10));
         quota.space = 1 << 20;
         quota.inodes = 100;
-        assert!(!quota.exhausted(4096, 10));
+        assert!(!quota.exhausted(4096, 1, 10));
         quota.inode_time = 9;
-        assert!(quota.exhausted(4096, 10));
+        assert!(quota.exhausted(4096, 1, 10));
+        quota.inodes = 99;
+        assert!(!quota.exhausted(4096, 1, 10));
+        assert!(quota.exhausted(4096, RESUME_HEADROOM_INODES, 10));
     }
 
     use std::{fs::OpenOptions, io::Write};
@@ -1320,6 +1409,7 @@ mod tests {
             Allowance, JobStatus, Observation, Pressure, Recovery, failed_receipt,
         };
         use crate::background_jobs::DiskRecovery;
+        use std::io::{Seek, SeekFrom};
         use std::time::Instant;
 
         assert_eq!(
@@ -1467,14 +1557,36 @@ mod tests {
                 "{failure}"
             );
             let observe = || {
-                let (pressure, quota_bytes) = recovery_pressure(&state, run).unwrap();
+                let (pressure, quota) = recovery_pressure(&state, run, 0, 1).unwrap();
                 Observation {
                     pressure,
-                    quota_bytes,
+                    quota_bytes: quota.map(|quota| quota.limit_bytes),
                     sampled_at: Instant::now(),
                 }
             };
             let full = observe();
+            let pool_view = pool.join(".cairn-provider-capacity");
+            prepare_startup_pool_view(&pool_view).unwrap();
+            let unrestricted = open(&pool_view).unwrap();
+            assert_eq!(
+                starting_headroom(unrestricted.as_raw_fd(), 0, 0),
+                Some(true)
+            );
+            let (free, _) = super::super::directory::work_pool_headroom(&state).unwrap();
+            let reserve = free.saturating_sub(RESUME_HEADROOM_BYTES / 2);
+            assert_eq!(
+                starting_headroom(unrestricted.as_raw_fd(), reserve, 0),
+                Some(false)
+            );
+            let (_, stock_limit) =
+                recovery_pressure(&state, run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
+                    .unwrap();
+            assert!(!stock_limit.unwrap().soft_quota_may_mask_headroom);
+            let project_directory = open(&workload).unwrap();
+            assert_eq!(
+                starting_headroom(project_directory.as_raw_fd(), 0, 0),
+                Some(false)
+            );
             assert!(matches!(
                 (full.pressure, full.quota_bytes),
                 (
@@ -1484,6 +1596,35 @@ mod tests {
                     Some(4_194_304)
                 )
             ));
+            if cycle == 0 {
+                let full_len = file.metadata().unwrap().len();
+                file.set_len(full_len - (RESUME_HEADROOM_BYTES / 2))
+                    .unwrap();
+                assert!(matches!(
+                    observe().pressure,
+                    Pressure::Available {
+                        quota_reached: false
+                    }
+                ));
+                assert!(matches!(
+                    recovery_pressure(&state, run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
+                        .unwrap()
+                        .0,
+                    Pressure::Available {
+                        quota_reached: true
+                    }
+                ));
+                // Restore the allocation before checking disk-failure recovery.
+                file.seek(SeekFrom::End(0)).unwrap();
+                file.write_all(&vec![42; (RESUME_HEADROOM_BYTES / 2) as usize])
+                    .unwrap();
+                assert!(matches!(
+                    observe().pressure,
+                    Pressure::Available {
+                        quota_reached: true
+                    }
+                ));
+            }
             let mut denied = Recovery::default();
             denied.record(Some(("denied", &failed_receipt())));
             let at_limit = Allowance {
@@ -1518,6 +1659,10 @@ mod tests {
             ));
             prepare(&state, &workload, 8 * 1024 * 1024).await.unwrap();
             let grown = observe();
+            assert_eq!(
+                starting_headroom(project_directory.as_raw_fd(), 0, 0),
+                Some(true)
+            );
             assert!(matches!(
                 (grown.pressure, grown.quota_bytes),
                 (
@@ -1526,6 +1671,14 @@ mod tests {
                     },
                     Some(8_388_608)
                 )
+            ));
+            assert!(matches!(
+                recovery_pressure(&state, run, RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES)
+                    .unwrap()
+                    .0,
+                Pressure::Available {
+                    quota_reached: false
+                }
             ));
             assert!(!recovery.observe(grown, granted).0);
             assert!(matches!(

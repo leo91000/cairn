@@ -534,6 +534,28 @@ pub(super) async fn record(
     }
 
     activity.observe(&event);
+    if event["type"] == "chat.delivered"
+        && let Some(message) = event["messageId"].as_str()
+        && checkpoint
+            .read(|saved| {
+                saved.native_recovery_turn.is_some()
+                    && saved.native_steering_ready != Some(true)
+                    && saved.launched_turn.as_deref() == Some(message)
+            })
+            .await
+    {
+        let message = message.to_owned();
+        checkpoint
+            .decide(move |saved, _| {
+                if saved.native_recovery_turn.is_some()
+                    && saved.launched_turn.as_deref() == Some(message.as_str())
+                {
+                    saved.native_steering_ready = Some(true);
+                }
+                Ok(())
+            })
+            .await?;
+    }
     if handle_chat_control(s, id, &event, secrets).await? {
         return Ok(false);
     }

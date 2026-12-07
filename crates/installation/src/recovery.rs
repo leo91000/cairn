@@ -392,6 +392,9 @@ async fn fence_attempt_authorized(
                     &authorize,
                     settled_status,
                     may_defer,
+                    checkpoint
+                        .as_ref()
+                        .and_then(|saved| saved.native_recovery_turn.as_deref()),
                 )
                 .await?
             }
@@ -585,6 +588,7 @@ pub(crate) async fn fence_retired(
             &crate::authorization::Authorization::default(),
             None,
             false,
+            None,
         )
         .await?;
     }
@@ -723,6 +727,7 @@ async fn fence_runner(
     authorize: &crate::authorization::Authorization,
     settled_status: Option<RunStatus>,
     may_defer: bool,
+    turn: Option<&str>,
 ) -> Result<FencedCleanup> {
     authorize.recheck().await?;
     if runner_url.is_empty() {
@@ -733,9 +738,10 @@ async fn fence_runner(
     let credential = secret(&s.config.data_dir, "runner-secret").await?;
     authorize.recheck().await?;
     let url = format!("{runner_url}/runs/{attempt}");
+    let delete_url = turn.map_or_else(|| url.clone(), |turn| format!("{url}?turn={turn}"));
     let response = s
         .http
-        .delete(&url)
+        .delete(delete_url)
         .bearer_auth(&credential)
         .timeout(Duration::from_secs(10))
         .send()
