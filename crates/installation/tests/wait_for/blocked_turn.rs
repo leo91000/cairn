@@ -148,16 +148,25 @@ impl Fixture {
     }
 
     async fn resume_wait(&self, wakeup: &Value) -> (StatusCode, Value) {
+        self.post(
+            &format!("/api/chats/{}/wait/resume", self.chat),
+            json!({ "wakeupId": wakeup }),
+        )
+        .await
+    }
+
+    /// An owner's request through the HTTP routes the apps use.
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value) {
         let app = cairn_installation::http::router(self.s.clone())
             .await
             .unwrap();
-        let request = common::request("POST", &format!("/api/chats/{}/wait/resume", self.chat))
+        let request = common::request("POST", path)
             .extension(InstallationIdentity::trusted(
                 InstallationRole::Owner,
                 "fixture-owner",
             ))
             .header("content-type", "application/json")
-            .body(Body::from(json!({ "wakeupId": wakeup }).to_string()))
+            .body(Body::from(body.to_string()))
             .unwrap();
         let response = common::send(&app, request).await;
         (response.status(), common::read_json(response).await)
@@ -600,4 +609,109 @@ async fn steering_a_queued_follow_up_replaces_the_wait_like_a_new_message() {
     let steered = f.tick().await;
     assert!(steered["wakeup"].is_null(), "{steered}");
     assert!(steered["waitResume"].is_null());
+}
+
+#[tokio::test]
+async fn a_run_stopped_to_resume_its_wait_is_not_finished_for_its_observers() {
+    let f = Fixture::new().await;
+    // Another conversation's silent turn: its wait was due long ago.
+    let target = f.target().await;
+    let (target_run, target_chat) = (
+        text(&target, "id").to_owned(),
+        text(&target, "taskId").to_owned(),
+    );
+    f.s.store
+        .change_run(
+            &target_run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let wakeup = id();
+    let mut chat = f.s.conversation_boundary(&target_chat).await.unwrap();
+    chat["wakeup"] = json!(crate::common::run_fixture::complete_wakeup_fixture(
+        &json!({
+            "id": wakeup, "messageId": target["chatExecution"]["messageId"],
+            "createdAt": now() - IDLE_MS, "wakeAt": now() - IDLE_MS + 60_000,
+        })
+    ));
+    f.s.store.save_conversation_boundary(chat).await.unwrap();
+    // This conversation waits for that run to finish.
+    f.schedule(json!({ "type": "run_finished", "runId": target_run }))
+        .await;
+    f.finish().await;
+    assert_eq!(
+        f.s.chat_detail(&target_chat).await.unwrap()["waitResume"]["state"],
+        "blocked"
+    );
+
+    let (status, stopping) = f
+        .post(
+            &format!("/api/chats/{target_chat}/wait/resume"),
+            json!({ "wakeupId": wakeup }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stopping}");
+    // A pause holds the stopped run before its continuation: it is still not finished.
+    f.s.chat_pause(&target_chat, true).await.unwrap();
+    let observer = f.tick().await;
+    assert_eq!(
+        f.s.store.run(&target_run).await.unwrap()["status"],
+        "cancelled"
+    );
+    assert_eq!(observer["run"]["status"], "succeeded", "{observer}");
+    assert!(observer["wakeup"].is_object(), "The observer keeps waiting");
+
+    // Resuming the queue through the apps' route continues the wait, never the stopped turn.
+    let (status, resumed) = f
+        .post(
+            &format!("/api/chats/{target_chat}/pause"),
+            json!({ "paused": false }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    f.tick().await;
+    let continued = f.s.chat_detail(&target_chat).await.unwrap();
+    assert_eq!(continued["run"]["status"], "queued", "{continued}");
+    assert_eq!(continued["run"]["chatExecution"]["messageId"], wakeup);
+    assert!(
+        f.tick().await["wakeup"].is_object(),
+        "The observer still waits"
+    );
+}
+
+#[tokio::test]
+async fn a_restart_while_the_turn_stops_still_resumes_the_wait() {
+    let f = Fixture::new().await;
+    let job = f.finished_job().await;
+    f.age_wait().await;
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    // The worker owns the turn when the takeover is requested, then the installation restarts.
+    f.s.worker
+        .active
+        .lock()
+        .await
+        .insert(f.run.clone(), tokio_util::sync::CancellationToken::new());
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    let restarted = f.restart().await;
+    restarted.worker.tick(&restarted).await.unwrap();
+    let run = f.run.clone();
+    common::eventually(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        async || {
+            let state = restarted.store.run(&run).await.unwrap();
+            (state["status"] == "cancelled" && state["recoveryPending"] != true).then_some(())
+        },
+    )
+    .await;
+    restarted.chat_tick(&HashSet::new()).await.unwrap();
+    let resumed = restarted.chat_detail(&f.chat).await.unwrap();
+    assert_eq!(resumed["run"]["status"], "queued", "{resumed}");
+    assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
+    assert!(text(&resumed["run"]["chatExecution"], "text").contains(&job));
+    assert_eq!(resumed["paused"], false);
 }

@@ -688,10 +688,12 @@ fn native_result(
             let status = RunStatus::of(&target)
                 .ok_or_else(|| Error::bad_gateway("Unknown target run state."))?;
             // A conversation continues while input waits: after a success, or after a
-            // failure that no longer pauses it (ADR-0091).
+            // failure that no longer pauses it (ADR-0091). A turn stopped to resume its
+            // wait continues too.
             if !status.is_active()
                 && let Some(chat) = db.conversation_for_run(run_id)?
                 && ((status == RunStatus::Succeeded && chat.wakeup.is_some())
+                    || continuation::takeover_pending(db, &chat, &target)?
                     || ((status == RunStatus::Succeeded || !chat.paused)
                         && continuation::has_pending_input(db, &chat)?))
             {

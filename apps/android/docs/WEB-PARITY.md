@@ -1423,7 +1423,8 @@ introduced.
 When a wait's result arrives while the turn that scheduled it never ends, both
 cards follow the conversation's `waitResume`: "Ready to resume · waiting for the
 current turn to end" / « Prêt à reprendre · fin du tour en cours attendue », then,
-after 10 minutes without progress, "The previous turn is blocking the resume" /
+after 10 minutes without progress (60 after the engine announced background tasks),
+"The previous turn is blocking the resume" /
 « Le tour précédent bloque la reprise » with an explicit "Stop it and resume" /
 « L’arrêter et reprendre » action calling `resumeChatWait`. The header reads
 "Wait blocked" / « Attente bloquée ». Public MCP and `cairn_installation` expose
