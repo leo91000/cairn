@@ -726,6 +726,13 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     if run_id.is_empty() {
         return Ok(Turn::Waiting);
     }
+    // A turn stopped to resume its wait is not over for the person: Cairn continues it.
+    if let Some(conversation) = db.conversation(&delivery.chat_id)?
+        && let Some(run) = db.run(&run_id)?
+        && crate::chats::continuation::takeover_pending(db, &conversation, &run)?
+    {
+        return Ok(Turn::Waiting);
+    }
     let delivered: Option<i64> = db.0.query_row(
         "SELECT id FROM events WHERE run_id=?1 AND type='chat.user' AND json_extract(payload,'$.messageId')=?2 ORDER BY id LIMIT 1",
         rusqlite::params![run_id, delivery.id.as_str()], |row| row.get(0),

@@ -634,11 +634,13 @@ fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Resu
         };
         db.change_run(id, patch)?;
         // A run waiting for an automatic retry shows the stop in its conversation; a wait's
-        // own card already shows its cancellation.
-        if run
-            .retry
-            .as_ref()
-            .is_some_and(|r| r.next_attempt_at.is_some())
+        // own card already shows its cancellation. A takeover ends the stopped turn as the
+        // worker would, so every observer sees that turn end the same way.
+        if stop == Stop::Takeover
+            || run
+                .retry
+                .as_ref()
+                .is_some_and(|r| r.next_attempt_at.is_some())
         {
             db.event(id, &EventKind::Status, RunStatus::Cancelled.as_str(), None)?;
         }

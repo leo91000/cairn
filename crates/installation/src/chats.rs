@@ -290,14 +290,18 @@ fn conversation_view_with_run(
     let wait_resume = match run.filter(|_| unfinished_wait) {
         // The detail already holds the complete run; a list row holds a projection.
         Some(run) if run["snapshot"]["agent"]["id"].is_string() => {
-            continuation::resume_state(db, &chat, Some(run), now())?
+            continuation::resume_state(db, &chat, Some(run), now())
         }
-        Some(run) => {
-            let full = db.run(text(run, "id"))?;
-            continuation::resume_state(db, &chat, full.as_ref(), now())?
-        }
-        None => None,
-    };
+        Some(run) => db
+            .run(text(run, "id"))
+            .and_then(|full| continuation::resume_state(db, &chat, full.as_ref(), now())),
+        None => Ok(None),
+    }
+    // One unreadable record must not hide the conversation: it shows no resume state.
+    .unwrap_or_else(|error| {
+        tracing::warn!(chat_id = %chat.id, error = %error, "Wait resume state unavailable");
+        None
+    });
     let failure = preparation_failure(db, &chat)?;
     let failure_at = failure.as_ref().map(|failure| failure.at);
     let error = failure.map(|failure| failure.message);

@@ -59,7 +59,16 @@ pub(super) fn steering_run(db: &Db<'_>, expected: &Value) -> Result<Option<Value
     let unchanged = current
         .as_ref()
         .is_some_and(|current| same_turn(expected, current));
-    if !unchanged || RunCheckpoint::held_steering_blocked_in(db, id, now())? {
+    // A turn being stopped without a pause (to resume its wait) takes no steering, checked
+    // again when it is claimed: the message starts the next turn instead of reaching the
+    // dying one.
+    let stopping_unpaused = current
+        .as_ref()
+        .is_some_and(|current| !current["cancelRequestedAt"].is_null())
+        && db
+            .conversation_for_run(id)?
+            .is_some_and(|chat| !chat.paused);
+    if !unchanged || stopping_unpaused || RunCheckpoint::held_steering_blocked_in(db, id, now())? {
         return Ok(None);
     }
     Ok(current)

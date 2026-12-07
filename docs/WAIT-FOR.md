@@ -332,7 +332,12 @@ entrée réclamée (seul Stop s’applique alors), puis `blocked`. Arrêter le
 tour arrêterait aussi ce job : la reprise n’est donc pas proposée tant qu’il tourne.
 Une pause de la conversation retient la reprise demandée (`stopping`) jusqu’à sa levée.
 Un tour que Cairn suspend lui-même (réservation exclusive, nœud en mise à jour ou
-attendu) n’est jamais déclaré `blocked`.
+attendu) n’est jamais déclaré `blocked`, et ce temps ne compte pas comme silence.
+Un outil ou un sous-agent encore ouvert et la finalisation du tour par Cairn n’ont pas
+de limite : seul Stop les interrompt, et il annule l’attente. Le tour arrêté se termine
+`cancelled` pour tous ses observateurs (hooks de Cairn compris), puis la reprise
+rouvre la conversation comme tout réveil ; le relais des plugins n’invite pas à
+réécrire tant que cette reprise est en attente.
 Seuls les éléments d’activité de l’adaptateur, les marqueurs de tour, les nouvelles
 tentatives et limites signalées par le moteur et l’horloge de progrès du worker
 comptent ; un dernier message, les heartbeats et les journaux de statut ne prouvent

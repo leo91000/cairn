@@ -3753,3 +3753,65 @@ async fn a_held_conversation_uses_no_conversation_slot() {
     .await;
     assert_eq!(current["blocks"], json!([]), "{current}");
 }
+
+#[tokio::test]
+async fn a_turn_stopped_to_resume_its_wait_does_not_end_the_conversation() {
+    let f = granted().await;
+    rule_on(&f, OWNER, plugin(&f), json!([start("start")]), limits()).await;
+    let ended = rule_on(
+        &f,
+        OWNER,
+        cairn("ended"),
+        json!([remember("outcome", "outcome", "outcome")]),
+        limits(),
+    )
+    .await;
+    emit(&f, "first", message("alice", "hello")).await;
+    engine::tick(&f.s).await.unwrap();
+    let chat = bound(&f, OWNER, "chat:alice").await.unwrap();
+    let run = launched(&f, &chat).await;
+    fixture::running_conversation(&f.s, &chat).await;
+    event(&f, &run, "turn.started", "", None).await;
+    engine::tick(&f.s).await.unwrap();
+
+    // The turn scheduled a wait 11 minutes ago, its deadline passed, and it went silent.
+    let now = cairn_installation::config::now();
+    let turn = f.s.store.run(&run).await.unwrap()["chatExecution"]["messageId"].clone();
+    let wakeup = cairn_installation::config::id();
+    let mut record = f.s.conversation_boundary(&chat).await.unwrap();
+    record["wakeup"] = json!({
+        "id": wakeup, "messageId": turn, "reason": "Wait for the job", "seconds": 60,
+        "createdAt": now - 11 * 60_000, "wakeAt": now - 10 * 60_000,
+    });
+    f.s.store.save_conversation_boundary(record).await.unwrap();
+    let silent = run.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "UPDATE events SET created_at=? WHERE run_id=?",
+                rusqlite::params![now - 11 * 60_000, silent],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (status, resumed) = call(
+        &f,
+        OWNER,
+        "POST",
+        &format!("/api/chats/{chat}/wait/resume"),
+        json!({ "wakeupId": wakeup }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(resumed["waitResume"]["state"], "stopping");
+
+    // The stopped turn ends as any stopped turn does, then the wait continues the
+    // conversation instead of pausing it.
+    assert_eq!(f.s.store.run(&run).await.unwrap()["status"], "cancelled");
+    engine::tick(&f.s).await.unwrap();
+    assert_eq!(values(&f, &ended).await["outcome"], "cancelled");
+    let detail = f.s.chat_detail(&chat).await.unwrap();
+    assert_eq!(detail["paused"], false);
+    assert_eq!(detail["wakeup"]["id"], wakeup);
+}
