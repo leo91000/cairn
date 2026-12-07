@@ -364,15 +364,12 @@ async fn files(s: &Service, chat: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Deletes every record of a conversation and its run, including share tokens.
+/// Deletes every record of a conversation and its run.
 fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
     let [side_questions, open_side_questions, used_side_questions] =
         crate::chats::side_question_prefixes(cid);
     for prefix in [side_questions, open_side_questions] {
-        for (key, value) in db.keys(&prefix)? {
-            if let Some(token) = value["publicToken"].as_str() {
-                db.delete(&format!("artifact-share:{token}"))?;
-            }
+        for (key, _) in db.keys(&prefix)? {
             db.delete(&key)?;
         }
     }
