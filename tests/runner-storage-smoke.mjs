@@ -107,7 +107,7 @@ export async function storageSmoke({
     try {
       await until(async () => {
         sample = await status()
-        return sample.storage === 'local-ext4-v1' && sample.availability === 'available' && !sample.paused
+        return sample.mode === 'vm-image' && sample.availability === 'available' && !sample.paused
       })
     }
     catch (error) {

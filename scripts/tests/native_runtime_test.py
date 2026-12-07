@@ -105,7 +105,7 @@ def running_local_storage(api, run):
 
 def completed_local_disk(api, manager, run):
     status = api('/disks/' + run + '/storage-status')
-    assert status['storage'] == 'local-directory-v1'
+    assert status['mode'] == 'native'
     assert status['availability'] == 'available'
     assert not status['paused']
     result = manager('inspect', run=run)
@@ -1275,7 +1275,7 @@ fi
             metrics['localDirectoryAllocatedBytes'] = retained['allocatedBytes']
             metrics['referenceRawBytes'] = len(asset) + 128 * 4096
             status = api('/disks/' + run + '/storage-status')
-            assert status['storage'] == 'local-directory-v1'
+            assert status['mode'] == 'native'
             receipt = dict(attempt=first)
             try:
                 api('/disks/' + run + '/evict', receipt)
@@ -1407,7 +1407,7 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             if stop_errors:
                 raise stop_errors[0]
             fenced(run, resumed)
-            assert api('/disks/' + run + '/storage-status')['storage'] == 'local-directory-v1'
+            assert api('/disks/' + run + '/storage-status')['mode'] == 'native'
             try:
                 api('/disks/' + run + '/evict', receipt)
             except urllib.error.HTTPError as error:
