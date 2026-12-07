@@ -258,6 +258,11 @@ internal fun ChatPage(
         } else rise.snapTo(0f)
     }
     fun persistDraft() {
+        // As on the web, a conversation observed deleted, by anyone, takes its draft along.
+        if (id != null && chat != null && chat.lifecycle != "active") {
+            vm.chatDrafts.remove(id)
+            return
+        }
         if (vm.state.value.session.authenticated && !vm.state.value.signingOut)
             vm.chatDrafts[draftKey] =
                 ChatDraft(
