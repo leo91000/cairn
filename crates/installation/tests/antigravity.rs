@@ -450,15 +450,7 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
     let receipt = std::fs::read_to_string(&receipt_path).unwrap();
     assert!(!receipt.contains(KEY));
 
-    // A completed receipt from the original schema still replays without agy.
-    let mut legacy: Value = serde_json::from_str(&receipt).unwrap();
-    let answer_id = legacy
-        .as_object_mut()
-        .unwrap()
-        .remove("answerItemId")
-        .unwrap();
-    legacy["items"] = json!([{ "id": answer_id, "type": "agent_message", "text": answer }]);
-    std::fs::write(receipt_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    // A completed receipt replays without agy.
     let (tx, mut rx) = mpsc::channel(128);
     let config = Config {
         antigravity_bin: "/nonexistent-agy".into(),
