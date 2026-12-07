@@ -17,6 +17,10 @@ ALTER TABLE placements DROP COLUMN role;
 DELETE FROM records WHERE kind IN ('node-backups','node-disk-grants');
 DROP INDEX IF EXISTS records_node_backups_run;
 
+-- Retirements: one request deletes a retired disk, whatever its attempts.
+UPDATE records SET data=json_remove(data,'$.diskAttempts')
+WHERE kind='environment-retirements' AND json_type(data,'$.diskAttempts') IS NOT NULL;
+
 -- Run checkpoints: no move recovery is ever reserved.
 UPDATE run_checkpoints SET state=json_remove(state,'$.moveRecoveryReservation')
 WHERE json_type(state,'$.moveRecoveryReservation') IS NOT NULL;

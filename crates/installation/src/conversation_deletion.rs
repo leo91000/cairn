@@ -176,7 +176,6 @@ pub(crate) async fn delete_retired_disk(
     node: &str,
     isolated: bool,
     retirement: &str,
-    _attempts: &[String],
 ) -> Result<()> {
     if forget_revoked_disk(s, run, node).await? {
         return Ok(());
@@ -690,7 +689,7 @@ mod retirement_tests {
 
         let worker = service.clone();
         let pending = tokio::spawn(async move {
-            delete_retired_disk(&worker, &run, &node, true, &retirement, &[]).await
+            delete_retired_disk(&worker, &run, &node, true, &retirement).await
         });
         tokio::time::timeout(Duration::from_secs(5), entered.notified())
             .await
@@ -749,7 +748,7 @@ mod retirement_tests {
             .unwrap();
         for _ in 0..3 {
             assert!(
-                delete_retired_disk(&service, &run, node, false, &retirement, &[])
+                delete_retired_disk(&service, &run, node, false, &retirement)
                     .await
                     .is_err()
             );
@@ -762,7 +761,7 @@ mod retirement_tests {
                     .is_some()
             );
         }
-        delete_retired_disk(&service, &run, node, false, &retirement, &[])
+        delete_retired_disk(&service, &run, node, false, &retirement)
             .await
             .unwrap();
         assert!(

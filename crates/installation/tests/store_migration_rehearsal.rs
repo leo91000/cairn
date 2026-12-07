@@ -67,6 +67,10 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         ("SELECT data FROM kv", "true"),
         ("SELECT data FROM records WHERE kind='node-volumes'", "{}"),
         (
+            "SELECT data FROM records WHERE kind='environment-retirements'",
+            r#"{"id":"retirement","runId":"run","nodes":[]}"#,
+        ),
+        (
             "SELECT status FROM chat_questions WHERE blocking=0",
             "cancelled",
         ),
@@ -163,7 +167,11 @@ fn a_database_that_already_ran_the_v40_step_upgrades_to_the_fresh_schema() {
             r#"{"remainingMs":100}"#,
         ),
         ("SELECT group_concat(id) FROM placements", "execution"),
-        ("SELECT CAST(count(*) AS TEXT) FROM records", "1"),
+        ("SELECT CAST(count(*) AS TEXT) FROM records", "2"),
+        (
+            "SELECT CAST(json_type(data,'$.diskAttempts') IS NULL AS TEXT) FROM records WHERE kind='environment-retirements'",
+            "1",
+        ),
     ] {
         assert_eq!(read(&migrated, sql), expected, "{sql}");
     }

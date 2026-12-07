@@ -5,7 +5,8 @@ VALUES ('run','00000000-0000-4000-8000-000000000001','succeeded','chat',100,0,0,
 INSERT INTO run_checkpoints VALUES ('run','{"migratedMissionWakeupId":"wait","antigravityReceiptConfirmed":true,"moveRecoveryReservation":"attempt","remainingMs":100}');
 INSERT INTO records VALUES ('volume','node-volumes','{}',100),
                            ('backup','node-backups','{"runId":"run"}',100),
-                           ('grant','node-disk-grants','{"runId":"run"}',100);
+                           ('grant','node-disk-grants','{"runId":"run"}',100),
+                           ('retirement','environment-retirements','{"id":"retirement","runId":"run","nodes":[],"diskAttempts":[{"id":"attempt","nodeId":"node"}]}',100);
 INSERT INTO placements(id,run_id,node_id,role,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at)
 VALUES ('execution','run','00000000-0000-4000-8000-000000000002','execution',1,128,128,'runtime',100),
        ('destination','run','00000000-0000-4000-8000-000000000002','destination',1,128,128,'runtime',100);

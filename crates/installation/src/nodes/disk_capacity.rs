@@ -1215,12 +1215,8 @@ fn retirement_baseline_key(node: &str) -> String {
     format!("{RETIREMENT_BASELINES}:{node}")
 }
 
-pub(crate) fn invalidate_retirement_baseline(db: &Db<'_>, node: &str) -> Result<()> {
-    db.remove(RETIREMENT_BASELINES, &retirement_baseline_key(node))
-}
-
 pub(crate) fn forget_retirement_baseline(db: &Db<'_>, node: &str) -> Result<()> {
-    invalidate_retirement_baseline(db, node)?;
+    db.remove(RETIREMENT_BASELINES, &retirement_baseline_key(node))?;
     db.remove(ALLOWANCE_RELEASES, &allowance_release_key(node))
 }
 

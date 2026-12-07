@@ -705,8 +705,6 @@ struct Retirement {
     /// Older turns may have released capacity before their manager plan was erased.
     #[serde(default)]
     manager_plans: Vec<String>,
-    #[serde(default)]
-    disk_attempts: Vec<RetiredAttempt>,
     process: Option<ProcessIdentity>,
     isolated: bool,
     account_id: Option<String>,
@@ -724,24 +722,6 @@ struct Retirement {
 }
 
 impl Retirement {
-    fn attempts_on_node(&self, node: &str) -> Vec<String> {
-        let mut ids = self
-            .disk_attempts
-            .iter()
-            .chain(&self.attempts)
-            .filter(|attempt| attempt.node_id == node)
-            .map(|attempt| attempt.id.clone())
-            .collect::<Vec<_>>();
-        if self.attempt_node.as_deref() == Some(node)
-            && let Some(attempt) = &self.attempt
-        {
-            ids.push(attempt.clone());
-        }
-        ids.sort();
-        ids.dedup();
-        ids
-    }
-
     fn plan_ids(&self) -> Vec<String> {
         let mut ids = self
             .attempt
@@ -756,44 +736,14 @@ impl Retirement {
     }
 }
 
-/// The old manager could persist a partial batch as the baseline for the next
-/// request, or stop between batches with no fence at all. Repair those states
-/// before the worker or incoming heartbeats can use them for admission.
+/// A restart ends the requests of the previous process. Their capacity fences
+/// remain until a node acknowledges the unlink or the request is retried.
 pub(crate) fn restore_interrupted_deletion_fences(db: &Db<'_>) -> Result<()> {
-    // Requests belonged to the previous manager, but their capacity fences
-    // still protect against granting space from an unacknowledged unlink.
     db.0.prepare_cached(
         "UPDATE records SET data=json_remove(data,'$.inFlight')
          WHERE kind=?1 AND json_extract(data,'$.inFlight')=1",
     )?
     .execute([DISK_DELETIONS])?;
-    for data in db.json_rows(
-        "SELECT data FROM records WHERE kind=?1
-         AND json_extract(data, '$.local')=1 AND json_extract(data, '$.fenced')=1",
-        [RETIREMENTS],
-    )? {
-        let retirement: Retirement = serde_json::from_value(data)?;
-        if retirement.background {
-            // Background requests always publish their fence before dispatch.
-            continue;
-        }
-        for node in &retirement.nodes {
-            if retirement.attempts_on_node(node).len() <= crate::storage::retirement::MAX_ATTEMPTS
-                || !tracks_native_disk_deletion(db, node)?
-            {
-                continue;
-            }
-            let key = disk_deletion_key(&retirement.run_id, node, Some(&retirement.id));
-            if db
-                .get(DISK_DELETIONS, &key)?
-                .is_some_and(|existing| existing["wholeRetirement"] == true)
-            {
-                continue;
-            }
-            crate::nodes::disk_capacity::invalidate_retirement_baseline(db, node)?;
-            save_disk_deletion(db, &key, node, None, retirement.background)?;
-        }
-    }
     Ok(())
 }
 
@@ -1105,14 +1055,6 @@ fn detach_environment_in(
         }
     }
     let recorded = db.attempts()?;
-    let disk_attempts = recorded
-        .iter()
-        .filter(|attempt| attempt.run_id == run_id)
-        .map(|attempt| RetiredAttempt {
-            id: attempt.id.clone(),
-            node_id: attempt.node_id.clone(),
-        })
-        .collect();
     let manager_plans = recorded
         .iter()
         .filter(|attempt| attempt.run_id == run_id)
@@ -1155,7 +1097,6 @@ fn detach_environment_in(
         attempt_node,
         attempts,
         manager_plans,
-        disk_attempts,
         process: checkpoint.process().cloned(),
         isolated,
         account_id: run["accountId"].as_str().map(str::to_owned),
@@ -1627,7 +1568,6 @@ impl Service {
                 &node,
                 retirement.isolated,
                 &retirement.id,
-                &retirement.attempts_on_node(&node),
             )
             .await
             {
