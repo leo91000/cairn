@@ -8,29 +8,10 @@ use cairn_contracts::{NativeModeRequest, NodeResources};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AttemptRole {
-    #[default]
-    Execution,
-    Destination,
-}
-
-impl AttemptRole {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Execution => "execution",
-            Self::Destination => "destination",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Attempt {
     pub id: String,
-    #[serde(default)]
-    pub role: AttemptRole,
     pub run_id: String,
     pub node_id: String,
     pub resources: NodeResources,
@@ -59,7 +40,6 @@ CREATE TABLE placements(
     node_id TEXT NOT NULL CHECK(length(node_id)>0),
     -- The virtual development runner is usable before its first inventory observation.
     inventory_node_id TEXT GENERATED ALWAYS AS (nullif(node_id,'00000000-0000-4000-8000-000000000002')) VIRTUAL REFERENCES nodes(id),
-    role TEXT NOT NULL CHECK(role IN ('execution','destination')),
     cpu INTEGER NOT NULL CHECK(cpu BETWEEN 1 AND 4096),
     memory_mi_b INTEGER NOT NULL CHECK(memory_mi_b BETWEEN 128 AND 1073741824),
     disk_mi_b INTEGER NOT NULL CHECK(disk_mi_b BETWEEN 0 AND 1099511627776),
@@ -85,30 +65,24 @@ CREATE TABLE attempts(
 CREATE INDEX attempts_released ON attempts(released_at);
 ";
 
-const COLUMNS: &str = "p.id,p.role,p.run_id,p.node_id,p.cpu,p.memory_mi_b,p.disk_mi_b,p.runtime_id,p.created_at,a.lease_expires_at,a.released,a.native_mode,a.native_generation,a.additional_disk_mi_b,a.disk_materialized,a.released_at,a.lease_required,a.lease_duration_ms";
+const COLUMNS: &str = "p.id,p.run_id,p.node_id,p.cpu,p.memory_mi_b,p.disk_mi_b,p.runtime_id,p.created_at,a.lease_expires_at,a.released,a.native_mode,a.native_generation,a.additional_disk_mi_b,a.disk_materialized,a.released_at,a.lease_required,a.lease_duration_ms";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Attempt> {
-    let role: String = row.get(1)?;
-    let mode: Option<String> = row.get(11)?;
-    let generation: Option<String> = row.get(12)?;
+    let mode: Option<String> = row.get(10)?;
+    let generation: Option<String> = row.get(11)?;
     Ok(Attempt {
         id: row.get(0)?,
-        role: match role.as_str() {
-            "execution" => AttemptRole::Execution,
-            "destination" => AttemptRole::Destination,
-            _ => return Err(rusqlite::Error::InvalidQuery),
-        },
-        run_id: row.get(2)?,
-        node_id: row.get(3)?,
+        run_id: row.get(1)?,
+        node_id: row.get(2)?,
         resources: NodeResources {
-            cpu: row.get(4)?,
-            memory_mi_b: row.get::<_, i64>(5)? as u64,
-            disk_mi_b: row.get::<_, i64>(6)? as u64,
+            cpu: row.get(3)?,
+            memory_mi_b: row.get::<_, i64>(4)? as u64,
+            disk_mi_b: row.get::<_, i64>(5)? as u64,
         },
-        runtime_id: row.get(7)?,
-        created_at: row.get(8)?,
-        lease_expires_at: row.get(9)?,
-        released: row.get(10)?,
+        runtime_id: row.get(6)?,
+        created_at: row.get(7)?,
+        lease_expires_at: row.get(8)?,
+        released: row.get(9)?,
         native_mode: mode.map(|mode| NativeModeRequest {
             mode: if mode == "administrator" {
                 cairn_contracts::NativeMode::Administrator
@@ -117,11 +91,11 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Attempt> {
             },
             generation,
         }),
-        additional_disk_mi_b: row.get::<_, i64>(13)? as u64,
-        disk_materialized: row.get(14)?,
-        released_at: row.get(15)?,
-        lease_required: row.get(16)?,
-        lease_duration_ms: row.get::<_, Option<i64>>(17)?.map(|value| value as u64),
+        additional_disk_mi_b: row.get::<_, i64>(12)? as u64,
+        disk_materialized: row.get(13)?,
+        released_at: row.get(14)?,
+        lease_required: row.get(15)?,
+        lease_duration_ms: row.get::<_, Option<i64>>(16)?.map(|value| value as u64),
     })
 }
 
@@ -197,14 +171,13 @@ impl Db<'_> {
             previous.run_id != attempt.run_id
                 || previous.node_id != attempt.node_id
                 || previous.runtime_id != attempt.runtime_id
-                || previous.role != attempt.role
         }) {
             return Err(crate::error::Error::conflict(
                 "Attempt identity is already bound.",
             ));
         }
-        self.0.prepare_cached("INSERT INTO placements(id,run_id,node_id,role,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at,live_run_id) VALUES(?,?,?,?,?,?,?,?,?,(SELECT id FROM runs WHERE id=?2)) ON CONFLICT(id) DO UPDATE SET live_run_id=excluded.live_run_id,cpu=excluded.cpu,memory_mi_b=excluded.memory_mi_b,disk_mi_b=excluded.disk_mi_b")?.execute(params![
-            attempt.id, attempt.run_id, attempt.node_id, attempt.role.as_str(), attempt.resources.cpu, attempt.resources.memory_mi_b as i64, attempt.resources.disk_mi_b as i64, attempt.runtime_id, attempt.created_at
+        self.0.prepare_cached("INSERT INTO placements(id,run_id,node_id,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at,live_run_id) VALUES(?,?,?,?,?,?,?,?,(SELECT id FROM runs WHERE id=?2)) ON CONFLICT(id) DO UPDATE SET live_run_id=excluded.live_run_id,cpu=excluded.cpu,memory_mi_b=excluded.memory_mi_b,disk_mi_b=excluded.disk_mi_b")?.execute(params![
+            attempt.id, attempt.run_id, attempt.node_id, attempt.resources.cpu, attempt.resources.memory_mi_b as i64, attempt.resources.disk_mi_b as i64, attempt.runtime_id, attempt.created_at
         ])?;
         self.0.prepare_cached("INSERT INTO attempts(id,lease_expires_at,released,native_mode,native_generation,additional_disk_mi_b,disk_materialized,released_at,lease_required,lease_duration_ms) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET lease_expires_at=excluded.lease_expires_at,released=excluded.released,native_mode=excluded.native_mode,native_generation=excluded.native_generation,additional_disk_mi_b=excluded.additional_disk_mi_b,disk_materialized=excluded.disk_materialized,released_at=excluded.released_at,lease_required=excluded.lease_required,lease_duration_ms=excluded.lease_duration_ms")?.execute(params![
             attempt.id,attempt.lease_expires_at,attempt.released,
@@ -236,7 +209,6 @@ mod tests {
         let store = Store::open(root.path()).unwrap();
         let attempt = Attempt {
             id: "attempt".into(),
-            role: AttemptRole::Execution,
             run_id: "run".into(),
             node_id: super::super::LOCAL_NODE_ID.into(),
             resources: NodeResources::default(),

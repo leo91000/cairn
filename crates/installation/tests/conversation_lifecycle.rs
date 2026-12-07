@@ -610,7 +610,6 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
         let mut chat = app.create_chat().await;
         let run = id();
         let node = id();
-        let grant = id();
         app.add_finished_run(
             &run,
             RunStatus::Succeeded,
@@ -634,14 +633,6 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
         app.service
             .store
             .save_checkpoint_boundary(&run, json!({ "nodeId": node }))
-            .await
-            .unwrap();
-        app.service
-            .store
-            .put(
-                "node-disk-grants",
-                json!({ "id": grant, "runId": run, "nodeId": node }),
-            )
             .await
             .unwrap();
         if recorded_volume {
@@ -674,14 +665,6 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
             assert!(
                 app.service
                     .store
-                    .get("node-disk-grants", &grant)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                app.service
-                    .store
                     .get("node-volumes", &format!("{run}:{node}"))
                     .await
                     .unwrap()
@@ -691,14 +674,6 @@ async fn permanent_revocation_does_not_block_requested_conversation_erasure() {
         } else {
             assert_eq!(app.get(&path).await.0, StatusCode::OK);
             assert!(directory.join("private.txt").exists());
-            assert!(
-                app.service
-                    .store
-                    .get("node-disk-grants", &grant)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
             assert!(
                 app.service
                     .store
@@ -1023,35 +998,12 @@ async fn interrupted_environment_retirement_accepts_messages_and_retries_after_p
         .save_conversation_boundary(chat.clone())
         .await
         .unwrap();
-    let retiring_run = run.clone();
-    app.service
-        .store
-        .transaction(move |db| {
-            for kind in ["node-backups", "node-disk-grants"] {
-                db.put(
-                    kind,
-                    &json!({ "id": format!("{kind}-old"), "runId": retiring_run }),
-                )?;
-                db.put(
-                    kind,
-                    &json!({ "id": format!("{kind}-kept"), "runId": "different-run" }),
-                )?;
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
     app.service.cleanup_conversations().await.unwrap();
     let detail = app.get(&chat_path(&chat)).await.1;
     assert_eq!(detail["environmentState"], "expired");
     assert_eq!(detail["environmentExpirationCause"], "inactivity");
     assert!(detail["environmentError"].is_null());
     app.service.retire_environments().await.unwrap();
-    for kind in ["node-backups", "node-disk-grants"] {
-        let records = app.service.store.list(kind).await.unwrap();
-        assert_eq!(records.len(), 1, "{kind}");
-        assert_eq!(records[0]["id"], format!("{kind}-kept"));
-    }
     let detail = app.get(&chat_path(&chat)).await.1;
     assert!(detail["environmentError"].is_string());
     assert_eq!(

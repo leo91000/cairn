@@ -128,7 +128,6 @@ impl Store {
                 tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind NOT IN ('node-attempts','node-exclusive-requests','agentAccounts','chats','nodes','projects','agents','tasks','mcps','plugin-connections','plugin-packages','plugin-requests','plugin-activity','plugin-timers','plugin-events','plugin-deliveries','plugin-storage','plugin-http-receipts')),data TEXT NOT NULL,updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS records_kind ON records(kind,updated_at DESC);
-CREATE INDEX IF NOT EXISTS records_node_backups_run ON records(json_extract(data,'$.runId')) WHERE kind='node-backups';
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),type TEXT NOT NULL CHECK(length(type)>0),text TEXT NOT NULL,payload TEXT CHECK(payload IS NULL OR json_valid(payload)));
 CREATE TABLE run_checkpoints(run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,state TEXT NOT NULL CHECK(json_valid(state) AND json_type(state)='object'));
 CREATE INDEX IF NOT EXISTS events_run ON events(run_id,id);
@@ -349,11 +348,6 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
         self.read(move |db| db.list(&kind)).await
     }
 
-    pub async fn node_backups_for_run(&self, run: &str) -> Result<Vec<Value>> {
-        let run = run.to_owned();
-        self.read(move |db| db.node_backups_for_run(&run)).await
-    }
-
     pub async fn kv(&self, key: &str) -> Result<Option<Value>> {
         self.kv_as(key).await
     }
@@ -516,13 +510,6 @@ impl Db<'_> {
             [kind],
         )?;
         Ok(values)
-    }
-
-    pub fn node_backups_for_run(&self, run: &str) -> Result<Vec<Value>> {
-        self.json_rows(
-            "SELECT data FROM records WHERE kind='node-backups' AND json_extract(data,'$.runId')=?",
-            [run],
-        )
     }
 
     pub fn get(&self, kind: &str, id: &str) -> Result<Option<Value>> {

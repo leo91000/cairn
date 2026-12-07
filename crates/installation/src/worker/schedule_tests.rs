@@ -2710,60 +2710,6 @@ async fn provider_retry_authorization_is_bound_to_attempt_and_confirmed_cause() 
 }
 
 #[tokio::test]
-async fn transferred_move_authorization_is_attempt_scoped_and_consumed() {
-    let (_root, service, _chat, run, _workspace) = fixture().await;
-    for (replace, consume, cancelled, expired) in [
-        (false, false, false, false),
-        (true, false, false, false),
-        (false, true, false, false),
-        (false, false, true, false),
-        (false, false, false, true),
-    ] {
-        let id = run.clone();
-        service
-            .store
-            .transaction(move |db| {
-                db.change_run(
-                    &id,
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Queued),
-                        cancel_requested_at: Some(cancelled.then(now)),
-                        ..Default::default()
-                    },
-                )?;
-                let mut saved = RunCheckpoint::from_value(json!({
-                    "prepared": { "backend": "firecracker", "isolated": true },
-                    "runnerId": "attempt", "completed": false, "terminalCode": 75,
-                    "remainingMs": if expired { Some(0) } else { None },
-                    "controllerRecoveries": 4, "controllerRecoveryReservation": "attempt",
-                    "moveRecoveryReservation": "attempt",
-                }))?;
-                if replace {
-                    saved.runner_id = Some(Some("replacement".into()));
-                }
-                if consume {
-                    saved.bind_paid_admission("new-attempt", &db.run_state(&id)?.unwrap());
-                }
-                saved.store_in(db, &id)?;
-                assert_eq!(
-                    finish_recovery(db, &id, Some(&saved))?,
-                    !replace && !consume && !cancelled && !expired
-                );
-                assert_eq!(
-                    RunCheckpoint::load_in(db, &id)?
-                        .unwrap()
-                        .controller_recoveries(),
-                    4
-                );
-                Ok(())
-            })
-            .await
-            .unwrap();
-    }
-    service.shutdown.cancel();
-}
-
-#[tokio::test]
 async fn paid_native_mode_recovery_can_settle_at_and_above_controller_ceiling() {
     let (_root, service, _chat, run, _workspace) = fixture().await;
     for count in [3, 4, 5] {

@@ -2965,64 +2965,6 @@ async fn an_unreachable_owner_is_fenced_only_after_its_last_lease_and_cannot_ren
 }
 
 #[tokio::test]
-async fn abandoned_return_to_a_node_releases_only_the_unmaterialized_disk_reservation() {
-    let owner = Owner::new().await;
-    let (node, agent, run) = (id(), id(), id());
-    owner
-        .put_node_fixture(schedulable_node(&node, &limits(4, 8192, 65536)))
-        .await;
-    owner.grant_nodes(&agent, json!([node])).await;
-    owner
-        .add_run_fixture(&run_record(&run, RunStatus::Running))
-        .await;
-    let original = agent_run(&run, &agent);
-    let attempt = id();
-    placement::reserve(&owner.service, &original, &attempt)
-        .await
-        .unwrap();
-    placement::materialize(&owner.service, &attempt)
-        .await
-        .unwrap();
-    placement::release(&owner.service, &attempt).await.unwrap();
-    owner.set_checkpoint(&run, json!({ "nodeId": id() })).await;
-    let mut returning = original.clone();
-    returning["placementTransition"] = true.into();
-    let pending = id();
-    placement::reserve(&owner.service, &returning, &pending)
-        .await
-        .unwrap();
-    let other = agent_run(&id(), &agent);
-    let parallel = id();
-    placement::reserve(&owner.service, &other, &parallel)
-        .await
-        .expect("An S3 disk should not reserve its logical size on a node");
-    placement::release(&owner.service, &parallel).await.unwrap();
-    placement::release(&owner.service, &pending).await.unwrap();
-    placement::release(&owner.service, &pending).await.unwrap();
-    let replacement = id();
-    placement::reserve(&owner.service, &other, &replacement)
-        .await
-        .expect("Cancellation must return the unused destination space");
-    let thin = id();
-    placement::reserve(&owner.service, &agent_run(&id(), &agent), &thin)
-        .await
-        .expect("A retained S3 disk should consume only local cache headroom");
-    placement::release(&owner.service, &thin).await.unwrap();
-    placement::release(&owner.service, &replacement)
-        .await
-        .unwrap();
-    let restored = id();
-    placement::reserve(&owner.service, &returning, &restored)
-        .await
-        .unwrap();
-    placement::materialize(&owner.service, &restored)
-        .await
-        .unwrap();
-    placement::release(&owner.service, &restored).await.unwrap();
-    owner.set_checkpoint(&run, json!({ "nodeId": node })).await;
-}
-
-#[tokio::test]
 async fn legacy_disks_keep_their_size_and_resource_requests_do_not_reserve_capacity() {
     let owner = Owner::new().await;
     let (node, agent, run) = (id(), id(), id());

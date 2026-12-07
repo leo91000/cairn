@@ -111,6 +111,12 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
             "SELECT document FROM coding_agent_configurations",
             r#"model = "configured""#,
         ),
+        (
+            "SELECT CAST(count(*) AS TEXT) FROM records WHERE kind IN ('node-backups','node-disk-grants')",
+            "0",
+        ),
+        ("SELECT group_concat(id) FROM placements", "execution"),
+        ("SELECT group_concat(id) FROM attempts", "execution"),
     ] {
         assert_eq!(read(&migrated, sql), expected, "{sql}");
     }
@@ -151,10 +157,16 @@ fn a_database_that_already_ran_the_v40_step_upgrades_to_the_fresh_schema() {
     let fresh = Connection::open(fresh.path().join("manager.db")).unwrap();
     let migrated = Connection::open(directory.path().join("manager.db")).unwrap();
     assert_eq!(schema(&migrated), schema(&fresh));
-    assert_eq!(
-        read(&migrated, "SELECT state FROM run_checkpoints"),
-        r#"{"remainingMs":100}"#
-    );
+    for (sql, expected) in [
+        (
+            "SELECT state FROM run_checkpoints",
+            r#"{"remainingMs":100}"#,
+        ),
+        ("SELECT group_concat(id) FROM placements", "execution"),
+        ("SELECT CAST(count(*) AS TEXT) FROM records", "1"),
+    ] {
+        assert_eq!(read(&migrated, sql), expected, "{sql}");
+    }
 }
 
 #[test]

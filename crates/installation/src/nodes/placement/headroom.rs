@@ -210,10 +210,7 @@ fn select(
             }
         } else if (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
             && related.iter().any(|attempt| {
-                attempt.node_id == id
-                    && attempt.released
-                    && attempt.role == super::AttemptRole::Execution
-                    && attempt.disk_materialized
+                attempt.node_id == id && attempt.released && attempt.disk_materialized
             })
         {
             let estimate = pressure.measurement_estimates.get(run).filter(matching);

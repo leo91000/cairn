@@ -1472,13 +1472,6 @@ async fn failed_manager_erasure_allows_destination_admission_and_preserves_its_n
         home: manager.join("codex"),
         model: "fixture".into(),
     };
-    let point =
-        json!({ "id":id(), "runId":change.run, "destination":"s3", "bucket":"new-environment" });
-    let grant = json!({ "id":id(), "runId":change.run, "nodeId":change.destination });
-    let (new_point, new_grant) = (
-        point["id"].as_str().unwrap().to_owned(),
-        grant["id"].as_str().unwrap().to_owned(),
-    );
     let retired = failed[0]["id"].as_str().unwrap().to_owned();
     let source = change.source.clone();
     change
@@ -1488,8 +1481,6 @@ async fn failed_manager_erasure_allows_destination_admission_and_preserves_its_n
         .transaction(move |db| {
             db.save_coding_account(&account)?;
             db.reserve_account_lease(&lease)?;
-            db.put("node-backups", &point)?;
-            db.put("node-disk-grants", &grant)?;
             let mut record = db.get("environment-retirements", &retired)?.unwrap();
             record["workspaces"] = json!([]);
             record["retryAfter"] = Value::Null;
@@ -1506,26 +1497,6 @@ async fn failed_manager_erasure_allows_destination_admission_and_preserves_its_n
     assert_eq!(
         tokio::fs::read(manager.join("new.txt")).await.unwrap(),
         b"new environment"
-    );
-    assert!(
-        change
-            .owner
-            .service
-            .store
-            .get("node-backups", &new_point)
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        change
-            .owner
-            .service
-            .store
-            .get("node-disk-grants", &new_grant)
-            .await
-            .unwrap()
-            .is_some()
     );
     assert_eq!(
         change

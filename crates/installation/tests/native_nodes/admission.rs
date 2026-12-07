@@ -404,7 +404,7 @@ async fn automatic_placement_uses_agent_priorities_and_falls_back_without_conver
                 f.service
                     .store
                     .put_attempt_fixture(json!({
-                        "id": id(), "runId": id(), "nodeId": f.node["id"], "role": "execution",
+                        "id": id(), "runId": id(), "nodeId": f.node["id"],
                         "released": false, "leaseExpiresAt": now() + 60_000,
                         "resources": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 },
                     }))

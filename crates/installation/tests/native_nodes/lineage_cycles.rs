@@ -481,7 +481,6 @@ async fn fresh_environment_cannot_reserve_or_materialize_after_a_back_edge() {
         candidate["targetNodeId"] = destination["id"].clone();
         candidate["pinnedNodeId"] = Value::Null;
         candidate["preferredNodeId"] = Value::Null;
-        candidate["placementTransition"] = true.into();
         candidate["requiredRuntime"] = destination["runtimeId"].clone();
 
         let saved = candidate.clone();
@@ -533,7 +532,6 @@ async fn fresh_environment_cannot_reserve_or_materialize_after_a_back_edge() {
         assert_eq!(changed["nativeParentRunId"], descendant.run["id"]);
         let attempts_before = f.service.store.attempts().await.unwrap();
         let volumes_before = f.service.store.list("node-volumes").await.unwrap();
-        let grants_before = f.service.store.list("node-disk-grants").await.unwrap();
         let rejected = id();
         let reserve_error = placement::reserve(&f.service, &candidate, &rejected)
             .await
@@ -553,10 +551,6 @@ async fn fresh_environment_cannot_reserve_or_materialize_after_a_back_edge() {
         assert_eq!(
             f.service.store.list("node-volumes").await.unwrap(),
             volumes_before
-        );
-        assert_eq!(
-            f.service.store.list("node-disk-grants").await.unwrap(),
-            grants_before
         );
         let held_state = f.service.store.attempt(&held).await.unwrap().unwrap();
         assert!(!held_state.disk_materialized);

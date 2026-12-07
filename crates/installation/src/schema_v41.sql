@@ -7,4 +7,18 @@ ALTER TABLE nodes DROP COLUMN native_mode_protocol;
 ALTER TABLE nodes DROP COLUMN disk_growth_protocol;
 ALTER TABLE nodes DROP COLUMN storage_memory_cache_mi_b;
 
+-- Placements: environments never move, so every placement is an execution.
+-- Foreign keys are off here: delete a move destination's attempt explicitly.
+DELETE FROM attempts WHERE id IN (SELECT id FROM placements WHERE role='destination');
+DELETE FROM placements WHERE role='destination';
+ALTER TABLE placements DROP COLUMN role;
+
+-- Records: node backups and disk grants have no reader or writer.
+DELETE FROM records WHERE kind IN ('node-backups','node-disk-grants');
+DROP INDEX IF EXISTS records_node_backups_run;
+
+-- Run checkpoints: no move recovery is ever reserved.
+UPDATE run_checkpoints SET state=json_remove(state,'$.moveRecoveryReservation')
+WHERE json_type(state,'$.moveRecoveryReservation') IS NOT NULL;
+
 PRAGMA user_version=41;

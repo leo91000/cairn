@@ -659,7 +659,6 @@ async fn add_attempt(
                 "id": attempt_id,
                 "runId": run_id,
                 "nodeId": node_id,
-                "role": "execution",
                 "released": false,
             }))?;
             Ok(())

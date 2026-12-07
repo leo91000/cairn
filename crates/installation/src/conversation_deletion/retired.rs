@@ -97,10 +97,8 @@ async fn detach_namespaces(s: &Service, run: &str, retirement: &str) -> Result<(
         Err(error) => return Err(error.into()),
     };
     if !detached {
-        for kind in ["runs", "node-backups"] {
-            let source = s.config.data_dir.join(kind).join(run);
-            quarantine(&source, &retired.join(kind)).await?;
-        }
+        let source = s.config.data_dir.join("runs").join(run);
+        quarantine(&source, &retired.join("runs")).await?;
         crate::skills::atomic_write(&phase, retirement.as_bytes()).await?;
     }
     // Re-sync even when an interrupted caller left the phase file visible.

@@ -7,10 +7,7 @@ mod previous_run;
 use cairn_contracts::{
     AcquireExclusiveInput, ExclusiveState, NativeModeRequest, NodeResources, RunId, RunState,
 };
-use cairn_installation::nodes::{
-    attempts::{Attempt, AttemptRole},
-    exclusive_state::Reservation,
-};
+use cairn_installation::nodes::{attempts::Attempt, exclusive_state::Reservation};
 
 fn identity(n: u128) -> String {
     uuid::Uuid::from_u128((4_u128 << 76) | (2_u128 << 62) | n).to_string()
@@ -19,11 +16,6 @@ fn identity(n: u128) -> String {
 fn attempt(n: u128) -> Attempt {
     Attempt {
         id: identity(10000 + n),
-        role: if n.is_multiple_of(2) {
-            AttemptRole::Execution
-        } else {
-            AttemptRole::Destination
-        },
         run_id: identity(n),
         node_id: cairn_installation::nodes::LOCAL_NODE_ID.into(),
         resources: NodeResources {

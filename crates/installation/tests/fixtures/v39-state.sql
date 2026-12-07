@@ -2,8 +2,15 @@
 INSERT INTO runs(id,task_id,status,trigger,created_at,recovery_pending,resume_available,resume_count,boundary)
 VALUES ('run','00000000-0000-4000-8000-000000000001','succeeded','chat',100,0,0,0,
         '{"sourceTaskId":"mission","sourceTaskPrompt":"Check the deployment","missionTurnId":"turn","retiredSharedCheckout":true,"backendMigration":null,"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"storage-migration"}');
-INSERT INTO run_checkpoints VALUES ('run','{"migratedMissionWakeupId":"wait","antigravityReceiptConfirmed":true,"remainingMs":100}');
-INSERT INTO records VALUES ('volume','node-volumes','{}',100);
+INSERT INTO run_checkpoints VALUES ('run','{"migratedMissionWakeupId":"wait","antigravityReceiptConfirmed":true,"moveRecoveryReservation":"attempt","remainingMs":100}');
+INSERT INTO records VALUES ('volume','node-volumes','{}',100),
+                           ('backup','node-backups','{"runId":"run"}',100),
+                           ('grant','node-disk-grants','{"runId":"run"}',100);
+INSERT INTO placements(id,run_id,node_id,role,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at)
+VALUES ('execution','run','00000000-0000-4000-8000-000000000002','execution',1,128,128,'runtime',100),
+       ('destination','run','00000000-0000-4000-8000-000000000002','destination',1,128,128,'runtime',100);
+INSERT INTO attempts(id,released,additional_disk_mi_b,disk_materialized,lease_required)
+VALUES ('execution',1,0,1,0),('destination',0,0,0,1);
 INSERT INTO conversations(id,slug,title,agent_id,run_id,paused,lifecycle,created_at,updated_at,revision,
                           session_restart_requested,cancelled_by_deletion,environment_state,environment_expired_at,persisted_at)
 VALUES ('00000000-0000-4000-8000-000000000001','scheduled','Scheduled','agent','run',0,'active',100,100,

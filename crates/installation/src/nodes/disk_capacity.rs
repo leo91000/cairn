@@ -822,7 +822,6 @@ pub(super) fn matches_retained_generation<'a>(
             && attempt.node_id == node
             && attempt.released
             && attempt.disk_materialized
-            && attempt.role == super::attempts::AttemptRole::Execution
     }) else {
         return false;
     };

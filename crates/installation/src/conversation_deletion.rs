@@ -20,18 +20,7 @@ async fn remove(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Forgets disk grants after deletion.
-fn forget_disk_grants(db: &Db<'_>, run: &str, node: &str) -> Result<()> {
-    for grant in db.list("node-disk-grants")? {
-        if grant["runId"] == run && grant["nodeId"] == node {
-            db.remove("node-disk-grants", text(&grant, "id"))?;
-        }
-    }
-    Ok(())
-}
-
 fn forget_deleted_disk(db: &Db<'_>, run: &str, node: &str) -> Result<()> {
-    forget_disk_grants(db, run, node)?;
     db.remove("node-volumes", &format!("{run}:{node}"))
 }
 
@@ -453,36 +442,9 @@ pub async fn purge(s: &Service, chat: Value) -> Result<()> {
         s.accounts.recover_run(s, &s.store.run(&run).await?).await?;
     }
     delete_disks(s, &run).await?;
-    retire_disk_metadata(s, &run).await?;
     s.purge_retired_resources(&run).await?;
     files(s, &chat).await?;
     s.store.transaction(move |db| forget(db, &cid, &run)).await
-}
-
-/// Forget retired disk metadata locally.
-pub(crate) async fn retire_disk_metadata(s: &Service, run: &str) -> Result<()> {
-    if run.is_empty() {
-        return Ok(());
-    }
-    crate::validation::uuid(run)?;
-    remove(&s.config.data_dir.join("node-backups").join(run)).await?;
-
-    let run = run.to_owned();
-    s.store
-        .transaction(move |db| {
-            for point in db.node_backups_for_run(&run)? {
-                db.remove("node-backups", text(&point, "id"))?;
-            }
-
-            for grant in db.list("node-disk-grants")? {
-                if grant["runId"] == run {
-                    db.remove("node-disk-grants", text(&grant, "id"))?;
-                }
-            }
-
-            Ok(())
-        })
-        .await
 }
 
 #[cfg(test)]
@@ -601,76 +563,6 @@ mod retirement_tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-
-    #[tokio::test]
-    async fn expiration_retires_local_disk_metadata() {
-        let root = tempfile::tempdir().unwrap();
-        let service = Service::new(crate::common::config(root.path()))
-            .await
-            .unwrap();
-        let retired_run = crate::config::id();
-        let retained_run = crate::config::id();
-        let (retired, retained) = (retired_run.clone(), retained_run.clone());
-        service
-            .store
-            .transaction(move |db| {
-                for run in [&retired, &retained] {
-                    let backup = json!({
-                        "id": format!("node-backups:{run}"),
-                        "runId": run,
-                        "destination": "local"
-                    });
-                    let grant = json!({
-                        "id": format!("node-disk-grants:{run}"),
-                        "runId": run
-                    });
-                    db.put("node-backups", &backup)?;
-                    db.put("node-disk-grants", &grant)?;
-                }
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let staging = service.config.data_dir.join("node-backups");
-        for run in [&retired_run, &retained_run] {
-            let directory = staging.join(run);
-            tokio::fs::create_dir_all(&directory).await.unwrap();
-            tokio::fs::write(directory.join("metadata"), b"staging")
-                .await
-                .unwrap();
-        }
-
-        retire_disk_metadata(&service, &retired_run).await.unwrap();
-
-        assert!(!staging.join(&retired_run).exists());
-        assert_eq!(
-            tokio::fs::read(staging.join(&retained_run).join("metadata"))
-                .await
-                .unwrap(),
-            b"staging"
-        );
-        for kind in ["node-backups", "node-disk-grants"] {
-            let retired_record = format!("{kind}:{retired_run}");
-            let retained_record = format!("{kind}:{retained_run}");
-            assert!(
-                service
-                    .store
-                    .get(kind, &retired_record)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                service
-                    .store
-                    .get(kind, &retained_record)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-        }
-        service.shutdown.cancel();
-    }
 
     #[tokio::test]
     async fn a_purge_acknowledgement_and_disk_metadata_change_commit_together() {

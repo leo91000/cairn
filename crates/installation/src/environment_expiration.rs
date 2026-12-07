@@ -827,7 +827,7 @@ pub(crate) fn runs_on_node(db: &Db<'_>, node: &str) -> Result<Vec<String>> {
              WHERE (json_type(runs.boundary,'$.environmentState') IS NOT 'text'
                  AND (runs.placement_node_id=?1 OR json_extract(run_checkpoints.state,'$.nodeId')=?1))
                 OR EXISTS(SELECT 1 FROM placements p JOIN attempts a ON a.id=p.id
-                    WHERE p.run_id=runs.id AND p.node_id=?1 AND p.role='execution' AND a.released=0
+                    WHERE p.run_id=runs.id AND p.node_id=?1 AND a.released=0
                       AND (json_type(runs.boundary,'$.environmentState') IS NOT 'text'
                         OR runs.placement_target_node_id IS NULL OR runs.placement_target_node_id=p.node_id)
                       AND NOT EXISTS(SELECT 1 FROM records retired
@@ -1107,10 +1107,7 @@ fn detach_environment_in(
     let recorded = db.attempts()?;
     let disk_attempts = recorded
         .iter()
-        .filter(|attempt| {
-            attempt.run_id == run_id
-                && attempt.role == crate::nodes::placement::AttemptRole::Execution
-        })
+        .filter(|attempt| attempt.run_id == run_id)
         .map(|attempt| RetiredAttempt {
             id: attempt.id.clone(),
             node_id: attempt.node_id.clone(),
@@ -1118,19 +1115,12 @@ fn detach_environment_in(
         .collect();
     let manager_plans = recorded
         .iter()
-        .filter(|attempt| {
-            attempt.run_id == run_id
-                && attempt.role == crate::nodes::placement::AttemptRole::Execution
-        })
+        .filter(|attempt| attempt.run_id == run_id)
         .map(|attempt| attempt.id.clone())
         .collect();
     let attempts = recorded
         .into_iter()
-        .filter(|attempt| {
-            attempt.run_id == run_id
-                && !attempt.released
-                && attempt.role == crate::nodes::placement::AttemptRole::Execution
-        })
+        .filter(|attempt| attempt.run_id == run_id && !attempt.released)
         .map(|attempt| RetiredAttempt {
             id: attempt.id,
             node_id: attempt.node_id,
@@ -1440,10 +1430,7 @@ impl Service {
                     || checkpoint.node_id.as_ref().and_then(|node| node.as_deref())
                         == Some(node.as_str())
                     || db.attempts()?.iter().any(|attempt| {
-                        attempt.run_id == run
-                            && attempt.node_id == node
-                            && !attempt.released
-                            && attempt.role == crate::nodes::placement::AttemptRole::Execution
+                        attempt.run_id == run && attempt.node_id == node && !attempt.released
                     });
                 if occupied {
                     return Err(Error::conflict(
@@ -1616,17 +1603,6 @@ impl Service {
             *retirement = self
                 .store
                 .transaction(move |db| {
-                    // Match the per-run backup index's partial predicate.
-                    db.0.execute(
-                        "DELETE FROM records WHERE kind='node-backups'
-                         AND json_extract(data,'$.runId')=?",
-                        [&run],
-                    )?;
-                    db.0.execute(
-                        "DELETE FROM records WHERE kind='node-disk-grants'
-                         AND json_extract(data,'$.runId')=?",
-                        [&run],
-                    )?;
                     db.remove_account_lease(&run)?;
                     db.update_run_boundary(&run, &json!({ "storage":null }))?;
                     detached.local = true;

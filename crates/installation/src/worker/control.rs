@@ -727,7 +727,6 @@ pub(crate) fn requeue(
         checkpoint.controller_recovery_reservation = None;
         checkpoint.provider_failure_attempt = None;
         checkpoint.acknowledge_finalization_observation();
-        checkpoint.move_recovery_reservation = None;
         checkpoint.provider_retry_reservation = None;
         checkpoint.pending_paid_admission = None;
         checkpoint.controller_observation = None;
