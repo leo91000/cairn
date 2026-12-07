@@ -1602,7 +1602,6 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
     if !crate::native::policy::node_native(node) {
         return Ok(Value::Null);
     }
-    node["diskGrowthProtocol"] = 1.into();
     let Ok(mut sample) = serde_json::from_value::<Observation>(body.clone()) else {
         node["diskCapacity"] = Value::Null;
         return growth_reply_without_grants(db, text(node, "id"));
@@ -2832,11 +2831,9 @@ mod tests {
             .transaction(|db| {
                 let mut node = node();
                 node["capabilities"]["backend"] = "native".into();
-                node["diskGrowthProtocol"] = 1.into();
                 let reply = report(db, &mut node, &Value::Null)?;
                 assert_eq!(reply["grants"], json!([]));
                 assert!(admission_capacity(db, &node)?.is_none());
-                assert_eq!(node["diskGrowthProtocol"], 1);
                 assert!(!fits(
                     &node,
                     &[],

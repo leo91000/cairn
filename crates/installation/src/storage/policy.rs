@@ -11,10 +11,28 @@ pub fn for_node(value: &serde_json::Value) -> Result<Policy> {
     } else {
         serde_json::Value::Object(serde_json::Map::new())
     };
-    let policy = serde_json::from_value::<Policy>(value)
-        .map_err(|_| Error::bad("Invalid node storage limits."))?;
+    let policy = local(value).map_err(|_| Error::bad("Invalid node storage limits."))?;
     policy.validate().map_err(Error::bad)?;
     Ok(policy)
+}
+
+/// Decode the node's persisted copy of the manager's last policy push.
+pub(crate) fn saved(bytes: &[u8]) -> serde_json::Result<Policy> {
+    local(serde_json::from_slice(bytes)?)
+}
+
+/// Node-local copies of the policy (the persisted push, runner plans and image
+/// contexts) are caches of the manager's node record. Read only the limits the
+/// node enforces, so a field the manager stopped sending is not an error.
+fn local(value: serde_json::Value) -> serde_json::Result<Policy> {
+    let serde_json::Value::Object(mut fields) = value else {
+        return serde_json::from_value(value);
+    };
+    let limits = ["reserveMiB", "reservePercent"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), fields.remove(key)?)))
+        .collect();
+    serde_json::from_value(serde_json::Value::Object(limits))
 }
 
 /// Private controller packet. Only committed policy changes advance this generation.
@@ -57,20 +75,14 @@ impl Control {
                 let saved = tokio::fs::read(state.join("storage-policy.json"))
                     .await
                     .ok();
-                let Some(policy) =
-                    saved.and_then(|bytes| serde_json::from_slice::<Policy>(&bytes).ok())
-                else {
+                let Some(policy) = saved.and_then(|bytes| self::saved(&bytes).ok()) else {
                     return Ok(false);
                 };
                 policy
             }
         };
-        let mut reduced = previous.clone();
-        reduced.reserve_mi_b = configuration.policy.reserve_mi_b;
-        reduced.reserve_percent = configuration.policy.reserve_percent;
-        if reduced != configuration.policy
-            || reduced.reserve_mi_b > previous.reserve_mi_b
-            || reduced.reserve_percent > previous.reserve_percent
+        if configuration.policy.reserve_mi_b > previous.reserve_mi_b
+            || configuration.policy.reserve_percent > previous.reserve_percent
         {
             return Ok(false);
         }
@@ -182,13 +194,12 @@ mod configuration_tests {
             policy: Policy {
                 reserve_mi_b: 64,
                 reserve_percent: 1,
-                ..first.policy.clone()
             },
         };
-        relief.policy.memory_cache_mi_b = 128;
+        relief.policy.reserve_percent = first.policy.reserve_percent + 1;
         assert!(!restarted.apply_relief(root.path(), &relief).await.unwrap());
         assert_eq!(restarted.current().await, None);
-        relief.policy.memory_cache_mi_b = first.policy.memory_cache_mi_b;
+        relief.policy.reserve_percent = 1;
         assert!(restarted.apply_relief(root.path(), &relief).await.unwrap());
         assert_eq!(restarted.current().await, Some(relief));
     }
@@ -202,7 +213,6 @@ mod configuration_tests {
             policy: Policy {
                 reserve_mi_b: 4096,
                 reserve_percent: 10,
-                ..Policy::default()
             },
         };
         assert!(!control.apply_relief(root.path(), &first).await.unwrap());
@@ -212,17 +222,10 @@ mod configuration_tests {
             Policy {
                 reserve_mi_b: 8192,
                 reserve_percent: 5,
-                ..first.policy.clone()
             },
             Policy {
                 reserve_mi_b: 2048,
                 reserve_percent: 20,
-                ..first.policy.clone()
-            },
-            Policy {
-                reserve_mi_b: 2048,
-                memory_cache_mi_b: 128,
-                ..first.policy.clone()
             },
         ] {
             let configuration = Configuration {
@@ -243,7 +246,6 @@ mod configuration_tests {
             policy: Policy {
                 reserve_mi_b: 128,
                 reserve_percent: 2,
-                ..first.policy.clone()
             },
         };
         let latest = Configuration {
@@ -251,7 +253,6 @@ mod configuration_tests {
             policy: Policy {
                 reserve_mi_b: 64,
                 reserve_percent: 1,
-                ..first.policy.clone()
             },
         };
         let (second_result, latest_result) = tokio::join!(
@@ -296,14 +297,14 @@ mod configuration_tests {
         let first = Configuration {
             generation: 1,
             policy: Policy {
-                memory_cache_mi_b: 4,
+                reserve_mi_b: 4096,
                 ..Policy::default()
             },
         };
         let second = Configuration {
             generation: 2,
             policy: Policy {
-                memory_cache_mi_b: 8,
+                reserve_mi_b: 8192,
                 ..first.policy.clone()
             },
         };
@@ -320,7 +321,7 @@ mod configuration_tests {
         let equivocation = Configuration {
             generation: second.generation,
             policy: Policy {
-                memory_cache_mi_b: 16,
+                reserve_mi_b: 16384,
                 ..second.policy.clone()
             },
         };
@@ -330,5 +331,24 @@ mod configuration_tests {
         assert_eq!(restarted.current().await, None);
         restarted.apply(root.path(), second.clone()).await.unwrap();
         assert_eq!(restarted.current().await, Some(second));
+    }
+
+    #[test]
+    fn node_copies_of_the_policy_read_only_the_enforced_limits() {
+        let policy =
+            saved(br#"{"reserveMiB":64,"reservePercent":1,"memoryCacheMiB":256}"#).unwrap();
+        assert_eq!(
+            policy,
+            Policy {
+                reserve_mi_b: 64,
+                reserve_percent: 1,
+            }
+        );
+        assert_eq!(
+            for_node(&serde_json::json!({ "memoryCacheMiB": 256 })).unwrap(),
+            Policy::default()
+        );
+        assert!(saved(b"invalid").is_err());
+        assert!(saved(br#"{"reserveMiB":"64"}"#).is_err());
     }
 }

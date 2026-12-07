@@ -1409,7 +1409,6 @@ async fn native_node(f: &Fixture, accounts: &Value) -> Value {
         "runtimeId": "development",
         "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
         "capabilities": {
-            "nativeModeProtocol": 1,
             "backend": "native",
             "os": "linux",
             "arch": "x86_64",

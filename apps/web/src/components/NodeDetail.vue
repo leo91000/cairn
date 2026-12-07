@@ -452,12 +452,6 @@ const reserve = computed(() => {
             </h3>
             <dl v-if="node.storage" class="mb-4 grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-2 text-sm">
               <dt class="text-muted">
-                Memory cache
-              </dt>
-              <dd class="text-right tabular-nums">
-                {{ formatMiB(node.storage.memoryCacheMiB) }}
-              </dd>
-              <dt class="text-muted">
                 Minimum free disk
               </dt>
               <dd class="text-right tabular-nums">

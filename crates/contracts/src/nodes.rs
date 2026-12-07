@@ -60,9 +60,8 @@ impl NodeResources {
         Ok(())
     }
 
-    /// Admission subtracts the pool reserve and journal from a configured disk
-    /// budget. Persist that derived allowance without reapplying the budget's
-    /// 128 MiB minimum, including when reading historical attempts.
+    /// Native admission can derive a workload allowance below a configured disk
+    /// budget's 128 MiB minimum. Persist that allowance without reapplying it.
     pub fn validate_allocation(&self) -> Result<(), &'static str> {
         if !(1..=4096).contains(&self.cpu)
             || !(128..=1_073_741_824).contains(&self.memory_mi_b)
@@ -83,8 +82,6 @@ pub struct NodeCapabilities {
     #[schemars(with = "String", pattern("^(firecracker|native)$"))]
     pub backend: NodeBackend,
     pub kvm: bool,
-    #[serde(default)]
-    pub native_mode_protocol: u32,
     pub cpu: u32,
     #[ts(type = "number")]
     pub memory_mi_b: u64,
@@ -142,8 +139,6 @@ impl NodeCapabilities {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct NodeStoragePolicy {
     #[ts(type = "number")]
-    pub memory_cache_mi_b: u64,
-    #[ts(type = "number")]
     pub reserve_mi_b: u64,
     #[ts(type = "number")]
     pub reserve_percent: u64,
@@ -152,7 +147,6 @@ pub struct NodeStoragePolicy {
 impl Default for NodeStoragePolicy {
     fn default() -> Self {
         Self {
-            memory_cache_mi_b: 256,
             reserve_mi_b: 10240,
             reserve_percent: 5,
         }
@@ -161,8 +155,7 @@ impl Default for NodeStoragePolicy {
 
 impl NodeStoragePolicy {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if !(4..=4096).contains(&self.memory_cache_mi_b)
-            || !(64..=16 * 1024 * 1024).contains(&self.reserve_mi_b)
+        if !(64..=16 * 1024 * 1024).contains(&self.reserve_mi_b)
             || !(1..=50).contains(&self.reserve_percent)
         {
             return Err("Invalid storage limits.");
@@ -348,9 +341,6 @@ pub struct ExecutionNode {
     #[ts(optional = nullable)]
     pub retained_runs: Option<Vec<String>>,
     // A11 owns disk-growth accounting. The observation is typed at its boundary.
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub disk_growth_protocol: Option<u32>,
     #[serde(default)]
     #[ts(optional = nullable)]
     pub disk_capacity: Option<NodeDiskObservation>,

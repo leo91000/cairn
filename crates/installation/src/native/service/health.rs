@@ -522,7 +522,6 @@ mod tests {
             policy: storage::policy::Policy {
                 reserve_mi_b: 64,
                 reserve_percent: 1,
-                ..Default::default()
             },
         };
         let (fresh, _) =

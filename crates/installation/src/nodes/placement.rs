@@ -204,7 +204,7 @@ impl<'a> Request<'a> {
             return false;
         }
         let retrying_stale_refusal = self.refused_at(node).is_some_and(|at| {
-            if node["diskGrowthProtocol"] == 1 {
+            if crate::native::policy::node_native(node) {
                 super::disk_capacity::observation(node)
                     .is_none_or(|sample| sample.captured_at <= at)
             } else {
@@ -242,7 +242,7 @@ impl<'a> Request<'a> {
                 .or(self.checkpoint["resources"]["diskMiB"].as_u64())
         };
         let disk = prior.unwrap_or_else(|| {
-            if node["diskGrowthProtocol"] == 1 {
+            if crate::native::policy::node_native(node) {
                 native_default_disk_mib(limits.disk_mi_b)
             } else {
                 defaults().disk_mi_b.min(limits.disk_mi_b)
@@ -324,7 +324,7 @@ impl Fleet<'_> {
         reuse: bool,
     ) -> bool {
         let id = text(node, "id");
-        if node["diskGrowthProtocol"] == 1 && crate::native::policy::node_native(node) {
+        if crate::native::policy::node_native(node) {
             return super::disk_capacity::admission_fits(
                 node,
                 self.attempts,
@@ -1340,7 +1340,6 @@ impl Snapshot {
             if preferred.is_some_and(|preferred| preferred != id)
                 || ready.is_some_and(|candidate| candidate.node["id"] != node["id"])
                     && request.refused_at(node).is_some()
-                || node["diskGrowthProtocol"] != 1
                 || !crate::native::policy::node_native(node)
                 || !request.eligible(node, configured)
                 || self.retiring.iter().any(|retiring| retiring == id)
@@ -2642,7 +2641,6 @@ mod tests {
                 "id": id, "accepting": true, "lastSeen": now(),
                 "executionReady": true, "runtimeId": super::super::component_runtime(),
                 "capabilities": {"backend": "native"},
-            "diskGrowthProtocol": 1,
             "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 16384},
                 "diskCapacity": {"protocol": 1, "capturedAt": captured, "freeBytes": 1,
                     "usedBytes": 0, "ownedBytes": {}, "requests": []},
@@ -2779,7 +2777,7 @@ mod tests {
                     "id":node, "name":node, "accepting":true, "lastSeen":at, "executionReady":true,
                     "nativeEnabled":true, "nativeAccounts":[principal], "runtimeId":super::super::component_runtime(),
                     "nativeModeObserved":{"mode":"protected","generation":null,"status":"applied"},
-                    "capabilities":{"backend":"native","nativeModeProtocol":1},
+                    "capabilities":{"backend":"native"},
                     "limits":{"cpu":2,"memoryMiB":4096,"diskMiB":180*1024}, "slots":4,
                 });
                 let mut sample = json!({
@@ -3027,7 +3025,7 @@ mod tests {
                         "executionReady": true, "runtimeId": super::super::component_runtime(),
                         "capabilities": {"backend": "native"},
                         "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 180 * 1024},
-                        "slots": 4, "diskGrowthProtocol": 1,
+                        "slots": 4,
                         "diskCapacity": {
                             "protocol": 1, "capturedAt": stamp, "usedBytes": (102400 - free) * MIB,
                             "freeBytes": free * MIB, "ownedBytes": {}, "retainedBytes": retained,

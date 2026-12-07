@@ -200,7 +200,6 @@ pub fn capabilities(path: &Path) -> Result<Value> {
             cairn_contracts::NodeBackend::Firecracker
         },
         kvm,
-        native_mode_protocol: u32::from(crate::native::enabled()),
         cpu: u32::try_from(cpu).unwrap_or(u32::MAX),
         memory_mi_b: memory,
         disk_mi_b: mi_b(stat.f_bavail, stat.f_frsize),

@@ -42,7 +42,7 @@ pub fn applied(node: &Value) -> bool {
     if !valid_generation {
         return false;
     }
-    if node["capabilities"]["nativeModeProtocol"] != 1 {
+    if !crate::native::policy::node_native(node) {
         return false;
     }
     node["nativeModeObserved"]["status"] == "applied"
@@ -424,13 +424,13 @@ mod tests {
 
     #[test]
     fn protected_mode_requires_the_current_controller_acknowledgement() {
-        let mut node = json!({ "capabilities": { "nativeModeProtocol": 1 } });
+        let mut node = json!({ "capabilities": { "backend": "native" } });
         assert!(!applied(&node));
         node["nativeModeObserved"] = json!({
             "mode": "protected", "generation": null, "status": "applied",
         });
         assert!(applied(&node));
-        node["capabilities"]["nativeModeProtocol"] = Value::Null;
+        node["capabilities"]["backend"] = "firecracker".into();
         assert!(!applied(&node));
     }
 
@@ -447,7 +447,7 @@ mod tests {
         let mode = json!({ "mode": "protected", "generation": generation });
         let node = json!({
             "id": node_id, "nativeEnabled": true, "nativeAccounts": [person],
-            "capabilities": { "backend": "native", "nativeModeProtocol": 1 },
+            "capabilities": { "backend": "native" },
             "nativeModeRequest": mode, "nativeModeObserved": { "mode": "protected", "generation": generation, "status": "applied" },
         });
         let agent =

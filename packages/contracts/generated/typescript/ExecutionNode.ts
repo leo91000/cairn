@@ -53,7 +53,6 @@ export interface ExecutionNode {
   createdAt: number
   storage: NodeStoragePolicy
   retainedRuns?: Array<string> | null
-  diskGrowthProtocol?: number | null
   diskCapacity?: NodeDiskObservation | null
   occupiedSlots: number
   availableSlots: number

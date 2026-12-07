@@ -61,7 +61,6 @@ async fn delegated_native_administration_requires_the_requesters_current_review(
     let token = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
 
     let generation = id();
-    administrator["capabilities"]["nativeModeProtocol"] = 1.into();
     administrator["nativeModeRequest"] =
         json!({ "mode": "administrator", "generation": generation });
     administrator["nativeModeObserved"] = json!({
@@ -771,7 +770,6 @@ async fn native_admission_retains_allowances_below_the_configured_budget_minimum
         let f = Fixture::new().await;
         let mut node = f.node.clone();
         node["limits"]["diskMiB"] = budget.into();
-        node["diskGrowthProtocol"] = 1.into();
         node["diskCapacity"] = json!({
             "protocol": 1,
             "capturedAt": now(),
@@ -813,7 +811,6 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
     let f = Fixture::new().await;
     let mut node = f.node.clone();
     node["limits"]["diskMiB"] = 32768.into();
-    node["diskGrowthProtocol"] = 1.into();
     node["diskCapacity"] = json!({ "protocol": 1, "capturedAt": now(), "usedBytes": 0,
         "freeBytes": 900 * 1024 * 1024 * 1024u64, "ownedBytes": {}, "retainedBytes": {}, "requests": [] });
     f.service
@@ -1588,8 +1585,7 @@ async fn native_mode_default_protected_failure_is_observable_without_a_saved_req
         )
         .await
         .unwrap();
-    let mut capabilities = f.node["capabilities"].clone();
-    capabilities["nativeModeProtocol"] = 1.into();
+    let capabilities = f.node["capabilities"].clone();
     for state in ["failed", "pending", "applied"] {
         let body = json!({
             "runtimeId": "development", "capabilities": capabilities,

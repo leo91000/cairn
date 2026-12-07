@@ -417,9 +417,7 @@ pub async fn typed_inventory(s: &Service) -> Result<Vec<ExecutionNode>> {
                 .collect::<Result<Vec<_>>>()?;
             timing.next("disk_accounting");
             for node in &mut nodes {
-                if node.capabilities.backend == NodeBackend::Native
-                    && node.disk_growth_protocol == Some(1)
-                {
+                if node.capabilities.backend == NodeBackend::Native {
                     node.disk_accounting = serde_json::from_value(disk_capacity::accounting(
                         db,
                         &serde_json::to_value(&*node)?,
@@ -1421,7 +1419,6 @@ fn record_heartbeat(
     node.execution_ready = execution_ready(&serde_json::to_value(&node)?, body, expected);
     let mut disk_boundary = serde_json::to_value(&node)?;
     let disk_growth = disk_capacity::report(db, &mut disk_boundary, &body["diskGrowth"])?;
-    node.disk_growth_protocol = decode(disk_boundary["diskGrowthProtocol"].clone())?;
     node.disk_capacity = decode(disk_boundary["diskCapacity"].clone())?;
     db.save_node(&node)?;
     let leases = renew_leases(db, &node_id, expected.lease_ms, authority)?;

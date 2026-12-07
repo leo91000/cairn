@@ -1371,7 +1371,7 @@ async fn assert_native_project_archive_handshake(workspace_directory: &str) {
     owner
         .put_node_fixture(json!({
             "id": node, "revoked": false, "accepting": true,
-            "capabilities": { "backend": "native", "nativeModeProtocol": 1 }, "nativeEnabled": true,
+            "capabilities": { "backend": "native" }, "nativeEnabled": true,
             "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
             "nativeAccounts": [person],
         }))
@@ -3552,7 +3552,7 @@ async fn saved_storage_policy_is_retried_after_the_controller_fails_to_confirm_i
         .await;
     let before = owner.service.get_node(LOCAL_NODE_ID).await.unwrap();
     let policy = Policy {
-        memory_cache_mi_b: 512,
+        reserve_mi_b: 4096,
         ..Policy::default()
     };
     let (status, error) = owner

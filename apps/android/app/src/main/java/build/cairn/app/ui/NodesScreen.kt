@@ -1078,7 +1078,6 @@ private fun NodeStorageEditor(
     save: (NodeStoragePolicy) -> Unit,
 ) {
     val policy = node.storage
-    var memoryCache by remember { mutableStateOf(policy.memoryCacheMiB.toString()) }
     var reserve by remember { mutableStateOf(policy.reserveMiB.toString()) }
     var percent by remember { mutableStateOf(policy.reservePercent.toString()) }
     Editor(
@@ -1086,16 +1085,12 @@ private fun NodeStorageEditor(
         state.busy,
         state.error,
         close = dismiss,
-        valid =
-            memoryCache.toLongOrNull() in 4L..4096L &&
-                reserve.toLongOrNull() in 64L..16777216L &&
-                percent.toIntOrNull() in 1..50,
+        valid = reserve.toLongOrNull() in 64L..16777216L && percent.toIntOrNull() in 1..50,
         save = {
             save(
                 NodeStoragePolicy(
                     reserveMiB = reserve.toLong(),
                     reservePercent = percent.toLong(),
-                    memoryCacheMiB = memoryCache.toLong(),
                 )
             )
         },
@@ -1103,13 +1098,6 @@ private fun NodeStorageEditor(
         Text("Les fichiers de travail restent sur cette node.")
         Panel {
             Text("Disque local", style = MaterialTheme.typography.titleSmall)
-            Field(
-                "Cache mémoire partagé (Mio)",
-                memoryCache,
-                { memoryCache = it },
-                enabled = !state.busy,
-                keyboardOptions = InputKeyboards.Number,
-            )
             Field(
                 "Espace libre minimum (Mio)",
                 reserve,
@@ -1125,7 +1113,7 @@ private fun NodeStorageEditor(
                 keyboardOptions = InputKeyboards.Number,
             )
             Text(
-                "La plus grande réserve s’applique aux transferts du contrôleur et aux nodes sans agrandissement natif négocié. Un volume de travail natif négocié réserve de la place pour les exécutions actives et peut libérer les environnements inactifs.",
+                "La plus grande réserve s’applique aux transferts du contrôleur et aux nodes de machines virtuelles. Un volume de travail natif réserve de la place pour les exécutions actives et peut libérer les environnements inactifs.",
                 style = MaterialTheme.typography.bodySmall,
             )
         }

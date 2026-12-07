@@ -34,12 +34,6 @@
       "minimum": 0,
       "type": "integer"
     },
-    "nativeModeProtocol": {
-      "default": 0,
-      "format": "uint32",
-      "minimum": 0,
-      "type": "integer"
-    },
     "os": {
       "type": "string"
     }

@@ -431,11 +431,9 @@ without changing its next scheduled occurrence. The same operations are
 available through the apps and `cairn_installation`.
 
 `get_installation_settings`, `get_installation_overview` and `list_audit` use the
-read scope. S3 storage settings and probes are no longer exposed on HTTP, public
-MCP or `cairn_installation`. Task storage limits remain available through
-`get_task_storage_limits` and `save_task_storage_limits`. Node storage policies
-retain the shared memory cache and disk reserve, without S3 cache/synchronization
-fields. `get_node_runtime_settings` (read) and `save_node_runtime_settings` (manage)
+read scope. Task storage limits are available through `get_task_storage_limits`
+and `save_task_storage_limits`. Node storage policies hold the free disk reserve.
+`get_node_runtime_settings` (read) and `save_node_runtime_settings` (manage)
 read or save only the installation's disconnection and shutdown deadlines.
 `mark_read` and `snooze_chat` use manage and apply to the account that
 authorized the connection. `snooze_chat` accepts

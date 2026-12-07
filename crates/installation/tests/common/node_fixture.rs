@@ -55,7 +55,6 @@ impl DbNodeFixture for Db<'_> {
             && node.execution_ready
             && (value.get("diskCapacity").is_none() || node.disk_capacity.is_some())
         {
-            node.disk_growth_protocol = Some(1);
             let used = node.usage.as_ref().map_or(0, |usage| {
                 usage
                     .disk_bytes

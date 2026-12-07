@@ -80,7 +80,7 @@ async fn native_lease_uses_the_proof_captured_before_refresh_published() {
                 "id": node_id,
                 "nativeEnabled": true,
                 "nativeAccounts": [account],
-                "capabilities": { "backend": "native", "kvm": false, "nativeModeProtocol": 1 },
+                "capabilities": { "backend": "native", "kvm": false },
                 "nativeModeObserved": { "mode": "protected", "status": "applied" },
             }))?;
             let agent = agent_fixture::profile(json!({

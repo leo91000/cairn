@@ -1826,7 +1826,7 @@ mod tests {
                     .unwrap()
                 };
                 let mut record = json!({
-                    "id": node, "capabilities": {"backend": "native"}, "diskGrowthProtocol": 1,
+                    "id": node, "capabilities": {"backend": "native"},
                 });
                 let observation = json!({
                     "protocol": 1, "capturedAt": at, "usedBytes": 10, "freeBytes": 20,

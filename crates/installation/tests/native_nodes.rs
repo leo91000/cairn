@@ -43,8 +43,7 @@ async fn administrator_admission(backend: &str) {
         .unwrap();
     let node_id = text(&f.node, "id");
     let path = format!("/api/nodes/{node_id}/native-mode");
-    let mut node = f.node.clone();
-    node["capabilities"]["nativeModeProtocol"] = 1.into();
+    let node = f.node.clone();
     f.service
         .store
         .put_node_fixture(node.clone())
@@ -309,7 +308,6 @@ impl Fixture {
             "runtimeId": "development",
             "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
             "capabilities": {
-                "nativeModeProtocol": 1,
                 "backend": "native",
                 "os": "linux",
                 "arch": "x86_64",
@@ -516,8 +514,7 @@ async fn unplaced_administrator_preview(backend: &str) {
         .await
         .unwrap();
     let node_id = text(&f.node, "id");
-    let mut node = f.node.clone();
-    node["capabilities"]["nativeModeProtocol"] = 1.into();
+    let node = f.node.clone();
     f.service.store.put_node_fixture(node).await.unwrap();
     let first = f.run();
     common::add_run(&f.service.store, &first).await;

@@ -1148,7 +1148,7 @@ pub(super) fn work_pool_headroom(state: &Path) -> Result<(u64, u64)> {
     }
     let (total, free) = storage::policy::space(&pool)?;
     let policy = match std::fs::read(state.join("storage-policy.json")) {
-        Ok(bytes) => serde_json::from_slice::<crate::storage::policy::Policy>(&bytes)?,
+        Ok(bytes) => crate::storage::policy::saved(&bytes)?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             storage::policy::Policy::default()
         }
@@ -1631,7 +1631,7 @@ mod tests {
                 .await
                 .unwrap();
             let plan = json!({ "runtimeId": "fixture", "resources": { "diskMiB": 64 },
-                "storage": { "owner": run, "policy": { "memoryCacheMiB": 4, "reserveMiB": 64, "reservePercent": 1 } } });
+                "storage": { "owner": run, "policy": { "reserveMiB": 64, "reservePercent": 1 } } });
             for _ in 0..2 {
                 assert!(
                     mount(state.path(), &run, &plan, &CancellationToken::new())

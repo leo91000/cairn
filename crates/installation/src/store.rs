@@ -36,7 +36,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-pub(crate) const DATABASE_VERSION: i64 = 40;
+pub(crate) const DATABASE_VERSION: i64 = 41;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -106,7 +106,7 @@ impl Store {
         let fresh = !file.exists();
         let mut writer = Connection::open(&file)?;
         let version: i64 = writer.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !matches!(version, 39 | DATABASE_VERSION) && !(fresh && version == 0) {
+        if !matches!(version, 39 | 40 | DATABASE_VERSION) && !(fresh && version == 0) {
             return Err(Error::bad("Unsupported installation database version."));
         }
         writer.set_prepared_statement_cache_capacity(128);
@@ -116,7 +116,7 @@ impl Store {
         if version != DATABASE_VERSION {
             // Rebuilding tables requires foreign keys to be off on this connection.
             // Check the resulting database before committing the upgrade.
-            writer.pragma_update(None, "foreign_keys", version != 39)?;
+            writer.pragma_update(None, "foreign_keys", !matches!(version, 39 | 40))?;
             let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
             let empty = fresh
@@ -174,8 +174,11 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
                 tx.execute_batch(crate::worker::jobs::SCHEMA)?;
                 tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
                 tx.execute_batch(crate::timeline::SCHEMA)?;
-            } else if version == 39 {
-                tx.execute_batch(include_str!("schema_v40.sql"))?;
+            } else if matches!(version, 39 | 40) {
+                if version == 39 {
+                    tx.execute_batch(include_str!("schema_v40.sql"))?;
+                }
+                tx.execute_batch(include_str!("schema_v41.sql"))?;
                 if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                     return Err(Error::bad(
                         "Installation database upgrade failed its foreign key check.",

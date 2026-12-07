@@ -635,7 +635,7 @@ mod tests {
             db.save_agent(&serde_json::from_value(agent.clone())?)?;
             db.put_node_fixture(&json!({
                 "id": node,
-                "capabilities": { "backend": "native", "nativeModeProtocol": 1 },
+                "capabilities": { "backend": "native" },
                 "nativeModeObserved": { "mode": "protected", "generation": null, "status": "applied" },
                 "nativeEnabled": true,
                 "nativeAccounts": ["owner", "editor"],

@@ -768,7 +768,7 @@ apps, HTTP, public MCP, `cairn_installation` and their generated contracts. Task
 storage limits remain available with their existing authorization.
 `NodeRuntimeSettings` is the shared contract for the retained disconnection and
 shutdown deadlines on HTTP, public MCP, `cairn_installation` and both apps.
-`NodeStoragePolicy` retains only memory cache and free disk reserve controls.
+`NodeStoragePolicy` holds only the free disk reserve controls.
 
 Constrained
 `WITHOUT ROWID` tables keyed by account replace prefix scans of KV.

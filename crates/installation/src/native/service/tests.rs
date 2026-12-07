@@ -90,7 +90,6 @@ async fn admission_and_growth_cannot_spend_an_independent_copy_commitment() {
     let policy = storage::policy::Policy {
         reserve_mi_b: 64,
         reserve_percent: 1,
-        ..storage::policy::Policy::default()
     };
     let active = crate::config::id();
     let run = crate::config::id();
@@ -582,8 +581,7 @@ async fn mixed_storage_policy_changes_still_wait_for_the_disk_gate() {
         generation: 2,
         policy: Policy {
             reserve_mi_b: 64,
-            memory_cache_mi_b: 128,
-            ..first.policy.clone()
+            reserve_percent: 10,
         },
     };
     let updating = controller.clone();
@@ -1094,35 +1092,6 @@ async fn recovered_admission_refusal_survives_removal_of_the_live_controller() {
         error.code.as_deref(),
         Some(NATIVE_RECOVERY_ADMISSION_REFUSED)
     );
-}
-
-#[tokio::test]
-async fn process_only_native_output_defers_disk_diagnosis_until_exit() {
-    let (_root, controller) = fixture().await;
-    let id = crate::config::id();
-    let run = crate::config::id();
-    let plan = json!({ "runId": run });
-    atomic_write(&controller.file(&id, "log"), b"")
-        .await
-        .unwrap();
-    controller
-        .capacity
-        .lock()
-        .await
-        .register(&id, &run, 32 << 30);
-    controller
-        .output(&id, false, crate::run_output::NATIVE_DISK_FAILURE_HINT)
-        .await
-        .unwrap();
-    assert!(controller.capacity.lock().await.disk_recovery_pending(&id));
-    controller.monitor_capacity(&id, &plan, 0, 0).await.unwrap();
-    assert!(controller.capacity.lock().await.disk_recovery_pending(&id));
-
-    controller.capacity.lock().await.finish_process(&id);
-    controller.diagnose_disk_after_exit(&id, &run).await;
-    let activity = controller.capacity.lock().await.disk_activity(&id).unwrap();
-    assert!(!activity.pending);
-    assert_eq!(activity.results.len(), 1);
 }
 
 #[tokio::test]
@@ -2332,7 +2301,6 @@ async fn close_drains_admitted_mutations_then_allows_policy_changes_and_refuses_
             policy: storage::policy::Policy {
                 reserve_mi_b: 64,
                 reserve_percent: 1,
-                memory_cache_mi_b: 128,
             },
         };
         route(

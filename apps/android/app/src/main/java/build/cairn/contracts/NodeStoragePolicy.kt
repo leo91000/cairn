@@ -7,14 +7,11 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class NodeStoragePolicy(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val memoryCacheMiB: Long = 256,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val reserveMiB: Long = 10240,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val reservePercent: Long = 5,
 ) {
     init {
-        require(memoryCacheMiB >= 0L)
         require(reserveMiB >= 0L)
         require(reservePercent >= 0L)
     }

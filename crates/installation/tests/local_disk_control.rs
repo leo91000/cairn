@@ -102,7 +102,6 @@ fn reserve(reserve_mi_b: u64) -> Policy {
     Policy {
         reserve_mi_b,
         reserve_percent: 1,
-        ..Policy::default()
     }
 }
 

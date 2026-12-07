@@ -178,7 +178,6 @@ async fn native_mode_preview_detects_concurrent_access_changes_and_agent_request
     let node_id = text(&f.node, "id");
     let path = format!("/api/nodes/{node_id}/native-mode");
     let mut node = f.node.clone();
-    node["capabilities"]["nativeModeProtocol"] = 1.into();
     f.service
         .store
         .put_node_fixture(node.clone())

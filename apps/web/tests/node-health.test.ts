@@ -28,7 +28,6 @@ function node(overrides: Partial<ExecutionNode> = {}): ExecutionNode {
     capabilities: {
       backend: 'firecracker',
 
-      nativeModeProtocol: 1,
       diskTotalMiB: 0,
       cpu: 8,
       memoryMiB: 16384,
@@ -50,7 +49,6 @@ function node(overrides: Partial<ExecutionNode> = {}): ExecutionNode {
     lastSeen: 0,
     createdAt: 0,
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -244,7 +242,6 @@ describe('node health', () => {
         ...node().capabilities,
         backend: 'native',
         kvm: false,
-        nativeModeProtocol: 1,
       },
       nativeEnabled: true,
       nativeAccounts: ['person'],
@@ -277,7 +274,6 @@ describe('node health', () => {
         ...node().capabilities,
         backend: 'native',
         kvm: false,
-        nativeModeProtocol: 1,
       },
       nativeEnabled: false,
       nativeAccounts: ['person'],

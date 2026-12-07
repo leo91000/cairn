@@ -9,7 +9,7 @@ import { setTimeout } from 'node:timers/promises'
 import { storageProbeCommand } from './storage-probe-command.mjs'
 
 export async function prepareLocalStorage({ api }) {
-  const policy = { memoryCacheMiB: 8, reserveMiB: 64, reservePercent: 1 }
+  const policy = { reserveMiB: 64, reservePercent: 1 }
   const storage = { owner: randomUUID(), policy }
   let generation = 0
 

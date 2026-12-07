@@ -62,7 +62,6 @@ fn select(
         || node["accepting"] != true
         || node["nativeEnabled"] != true
         || node["executionReady"] != true
-        || node["diskGrowthProtocol"] != 1
         || node["runtimeId"] != nodes::component_runtime()
         || node["pressure"].is_string()
         || node["maintenance"].is_string()
@@ -341,10 +340,10 @@ mod tests {
                     "id": node_id, "accepting": true, "lastSeen": at, "nativeEnabled": true,
                     "nativeAccounts": [account],
                 "executionReady": true, "runtimeId": nodes::component_runtime(),
-                    "capabilities": { "backend": "native", "nativeModeProtocol": 1 },
+                    "capabilities": { "backend": "native" },
                     "nativeModeObserved": { "mode": "protected", "status": "applied" },
                 "limits": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 200 * 1024 },
-                "slots": 4, "diskGrowthProtocol": 1,
+                "slots": 4,
             });
             db.put_node_fixture(&node)?;
             db.save_conversation_boundary(&json!({

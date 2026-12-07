@@ -15,8 +15,6 @@ data class NodeCapabilities(
     val diskTotalMiB: Long = 0,
     val kvm: Boolean,
     val memoryMiB: Long,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val nativeModeProtocol: Long = 0,
     val os: String,
 ) {
     init {
@@ -25,6 +23,5 @@ data class NodeCapabilities(
         require(diskMiB >= 0L)
         require(diskTotalMiB >= 0L)
         require(memoryMiB >= 0L)
-        require(nativeModeProtocol >= 0L)
     }
 }

@@ -764,7 +764,7 @@ async fn neither_agent_interface_can_review_an_administrator_node() {
     for _ in 0..2 {
         let node = cairn_installation::config::id();
         s.store.put_node_fixture(json!({
-            "id": node, "capabilities": { "backend": "native", "nativeModeProtocol": 1 },
+            "id": node, "capabilities": { "backend": "native" },
             "nativeModeRequest": { "mode": "administrator", "generation": cairn_installation::config::id() },
             "nativeReviewedAgents": [],
         })).await.unwrap();

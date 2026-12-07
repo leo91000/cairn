@@ -67,7 +67,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     imageDigest: null,
     updateError: null,
     retainedRuns: null,
-    diskGrowthProtocol: null,
     diskCapacity: null,
     occupiedSlots: 0,
     availableSlots: 4,
@@ -75,7 +74,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     staleDisks: { count: 2, diskMiB: 3072 },
     diskAccounting: null,
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -90,7 +88,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     capabilities: {
       backend: 'firecracker',
 
-      nativeModeProtocol: 0,
       diskTotalMiB: 0,
       cpu: 8,
       memoryMiB: 16384,
@@ -164,7 +161,7 @@ test('shows disk accounting and keeps the storage draft revision through invento
   await page.screenshot({ path: 'test-results/nodes-disk-accounting-phone.png', fullPage: true })
   await panel.getByRole('button', { name: 'Edit storage settings', exact: true }).click()
   const editor = page.getByRole('dialog', { name: 'Storage · Disk capacity fixture' })
-  await editor.getByLabel('Shared memory cache (MiB)', { exact: true }).fill('1024')
+  await editor.getByLabel('Minimum free disk (MiB)', { exact: true }).fill('4096')
   const requests: { revision: string, storage: ExecutionNode['storage'] }[] = []
   await page.route(`**/api/nodes/${node.id}/storage`, async (route) => {
     const input = route.request().postDataJSON()
@@ -192,13 +189,13 @@ test('shows disk accounting and keeps the storage draft revision through invento
   await editor.getByRole('button', { name: 'Close dialog', exact: true }).click()
   await panel.getByRole('button', { name: 'Edit storage settings', exact: true }).click()
   await expect(editor.getByLabel('Minimum free disk (%)', { exact: true })).toHaveValue('10')
-  await editor.getByLabel('Shared memory cache (MiB)', { exact: true }).fill('1024')
+  await editor.getByLabel('Minimum free disk (MiB)', { exact: true }).fill('2048')
   await editor.getByRole('button', { name: 'Save storage settings', exact: true }).click()
   await expect(editor).toHaveCount(0)
   expect(requests[1]?.revision).toBe('remote-change')
   expect(node.storage.reservePercent).toBe(10)
-  expect(node.storage.memoryCacheMiB).toBe(1024)
-  expect(Object.keys(requests[1]!.storage).sort()).toEqual(['memoryCacheMiB', 'reserveMiB', 'reservePercent'])
+  expect(node.storage.reserveMiB).toBe(2048)
+  expect(Object.keys(requests[1]!.storage).sort()).toEqual(['reserveMiB', 'reservePercent'])
 })
 
 test('registers, configures and revokes a node through the owner interface', async ({ page, workspace }) => {
@@ -297,7 +294,7 @@ test('registers, configures and revokes a node through the owner interface', asy
   await node.getByRole('button', { name: 'Edit storage settings', exact: true }).click()
   const storage = page.getByRole('dialog', { name: 'Storage · Browser Linux' })
   await expect(storage.getByLabel('Clean disk cache budget (MiB)')).toHaveCount(0)
-  await expect(storage.getByLabel('Shared memory cache (MiB)')).toHaveValue('256')
+  await expect(storage.getByLabel('Minimum free disk (MiB)')).toHaveValue('10240')
   await page.screenshot({ path: 'test-results/storage-phone.png' })
   await page.keyboard.press('Escape')
   await expect(storage).toHaveCount(0)
@@ -1043,7 +1040,6 @@ test('previews node administrator powers and keeps failed transitions visibly bl
       os: 'linux',
       arch: 'x86_64',
       backend: 'native',
-      nativeModeProtocol: 1,
       kvm: false,
       cpu: 4,
       memoryMiB: 8192,
@@ -1142,7 +1138,6 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
     exclusiveAgents: [],
     staleDisks: { count: 0, diskMiB: 0 },
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -1157,7 +1152,6 @@ test('the overview links an agent\'s privilege request to its review, and keeps 
       os: 'linux',
       arch: 'x86_64',
       backend: 'native',
-      nativeModeProtocol: 1,
       kvm: false,
       cpu: 4,
       memoryMiB: 8192,
@@ -1231,7 +1225,6 @@ test('a silent built-in runner needs attention, and rows open and return focus f
     exclusiveAgents: [],
     staleDisks: { count: 0, diskMiB: 0 },
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -1307,7 +1300,6 @@ test('slow listings still show the machines, and an older answer never replaces 
     exclusiveAgents: [],
     staleDisks: { count: 0, diskMiB: 0 },
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },
@@ -1364,7 +1356,6 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
     exclusiveAgents: [],
     staleDisks: { count: 1, diskMiB: 2048 },
     storage: {
-      memoryCacheMiB: 256,
       reserveMiB: 10240,
       reservePercent: 5,
     },

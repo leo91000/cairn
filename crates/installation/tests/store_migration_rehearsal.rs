@@ -52,7 +52,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         upgraded,
         json!({
             "versionBefore": 39,
-            "versionAfter": 40,
+            "versionAfter": 41,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -123,8 +123,38 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     );
 
     let reopened = store_migration::upgrade_copy(copy.path()).unwrap();
-    assert_eq!(reopened["versionBefore"], 40);
-    assert_eq!(reopened["versionAfter"], 40);
+    assert_eq!(reopened["versionBefore"], 41);
+    assert_eq!(reopened["versionAfter"], 41);
+}
+
+#[test]
+fn a_database_that_already_ran_the_v40_step_upgrades_to_the_fresh_schema() {
+    let directory = tempfile::tempdir().unwrap();
+    let fresh = tempfile::tempdir().unwrap();
+    let mut db = Connection::open(directory.path().join("manager.db")).unwrap();
+    db.execute_batch(include_str!("fixtures/v39-schema.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("fixtures/v39-state.sql"))
+        .unwrap();
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute_batch(include_str!("../src/schema_v40.sql"))
+        .unwrap();
+    tx.commit().unwrap();
+    drop(db);
+
+    let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
+    assert_eq!(upgraded["versionBefore"], 40);
+    assert_eq!(upgraded["versionAfter"], 41);
+
+    drop(Store::open(fresh.path()).unwrap());
+    let fresh = Connection::open(fresh.path().join("manager.db")).unwrap();
+    let migrated = Connection::open(directory.path().join("manager.db")).unwrap();
+    assert_eq!(schema(&migrated), schema(&fresh));
+    assert_eq!(
+        read(&migrated, "SELECT state FROM run_checkpoints"),
+        r#"{"remainingMs":100}"#
+    );
 }
 
 #[test]
@@ -166,7 +196,7 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    for version in [36, 37, 38, 41] {
+    for version in [36, 37, 38, 42] {
         db.pragma_update(None, "user_version", version).unwrap();
         let error = store_migration::upgrade_copy(root.path()).unwrap_err();
         assert_eq!(error.message, MESSAGE);

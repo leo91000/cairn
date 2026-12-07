@@ -110,7 +110,7 @@ async fn dispatch(s: &Arc<Service>, requests: &AtomicU64, command: &Value) -> Re
                 })
                 .await?;
             Ok(json!({ "owner": run["id"], "policy": {
-                "memoryCacheMiB": 4, "reserveMiB": 64, "reservePercent": 1
+                "reserveMiB": 64, "reservePercent": 1
             } }))
         }
         "checkpoint" => {
@@ -259,7 +259,6 @@ async fn main() -> Result<()> {
                 created_at: now(),
                 capabilities: NodeCapabilities {
                     backend: NodeBackend::Native,
-                    native_mode_protocol: 1,
                     os: "linux".into(),
                     arch: "x86_64".into(),
                     ..Default::default()
@@ -274,7 +273,6 @@ async fn main() -> Result<()> {
                 storage: NodeStoragePolicy {
                     reserve_mi_b: 64,
                     reserve_percent: 1,
-                    memory_cache_mi_b: 4,
                 },
                 ..Default::default()
             })
