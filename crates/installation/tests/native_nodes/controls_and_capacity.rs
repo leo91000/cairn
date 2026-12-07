@@ -810,6 +810,20 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
     let first = id();
     let selected = placement::reserve(&f.service, &run, &first).await.unwrap();
     assert_eq!(selected["resources"]["diskMiB"], 32_640);
+    // From its first placement, a native volume records the directory allowance,
+    // as every later placement does, rather than a VM image's headroom.
+    let volume_id = format!("{}:{}", text(&run, "id"), text(&node, "id"));
+    let placed = f
+        .service
+        .store
+        .get("node-volumes", &volume_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(placed["storageMode"], "native");
+    assert_eq!(placed["diskMiB"], 32_640);
+    let attempt = f.service.store.attempt(&first).await.unwrap().unwrap();
+    assert_eq!(attempt.additional_disk_mi_b, 32_640);
     common::set_checkpoint(
         &f.service.store,
         text(&run, "id"),
@@ -820,7 +834,6 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
     .await;
     placement::materialize(&f.service, &first).await.unwrap();
     placement::release(&f.service, &first).await.unwrap();
-    let volume_id = format!("{}:{}", text(&run, "id"), text(&node, "id"));
     let mut volume = f
         .service
         .store
