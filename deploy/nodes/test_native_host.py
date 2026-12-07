@@ -19,7 +19,7 @@ SPEC.loader.exec_module(host)
 
 def release(**changes):
     value = dict(sha256='a' * 64, toolsSha256='b' * 64, size=3, toolsSize=3,
-                 os='linux', arch='x86_64', nativeHostProtocol=2, executionProtocol=2,
+                 os='linux', arch='x86_64', nativeHostProtocol=3, executionProtocol=2,
                  runtimeId='synthetic-runtime',
                  binaryPath='/internal/nodes/native-binary', toolsPath='/internal/nodes/native-tools')
     value.update(changes)
@@ -296,11 +296,9 @@ class NativeHostTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'prjquota'):
                     host.require_data_pool()
 
-    def test_legacy_release_metadata_is_refused(self):
+    def test_release_metadata_without_the_host_protocol_is_refused(self):
         value = release()
         value.pop('nativeHostProtocol')
-        value.pop('executionProtocol')
-        value['nodeProtocol'] = 2
         with self.assertRaisesRegex(ValueError, 'protocol'):
             host.validate_release(value)
 
@@ -314,7 +312,7 @@ class NativeHostTests(unittest.TestCase):
     def test_only_exact_compatible_release_artifacts_are_accepted(self):
         self.assertEqual(release(), host.validate_release(release()))
         for change in ({'sha256': '../escape'}, {'size': 1 << 40}, {'arch': 'aarch64'},
-                       {'os': 'windows'}, {'nativeHostProtocol': 1}, {'executionProtocol': 3}, {'toolsPath': 'https://elsewhere.test/tool'},
+                       {'os': 'windows'}, {'nativeHostProtocol': 2}, {'executionProtocol': 3}, {'toolsPath': 'https://elsewhere.test/tool'},
                        {'runtimeId': 'bad%runtime'}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 host.validate_release(release(**change))
@@ -453,6 +451,8 @@ class NativeHostTests(unittest.TestCase):
                 def request(_manager, path, body=None, token=None):
                     nonlocal maintenance
                     if path.endswith('/native-release'):
+                        # The manager learns that this supervisor speaks the current protocol.
+                        self.assertEqual({'nativeHostProtocol': 3}, body)
                         return candidate_release
                     self.assertEqual(token, 'synthetic-node-token')
                     if body['action'] == 'drain':

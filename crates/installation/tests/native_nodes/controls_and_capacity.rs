@@ -1782,3 +1782,73 @@ async fn expired_authority_and_removed_members_fail_closed() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn an_outdated_native_supervisor_is_reported_until_it_is_refreshed() {
+    let f = Fixture::new().await;
+    let node = text(&f.node, "id").to_owned();
+    let token = auth::token();
+    f.service
+        .store
+        .set(
+            &format!("node-token:{}", auth::digest(&token)),
+            f.node["id"].clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let release = |body: Value| {
+        common::send(
+            &f.router,
+            Request::builder()
+                .method("POST")
+                .uri("/internal/nodes/native-release")
+                .header("host", common::HOST)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let update_error = || async {
+        f.service
+            .store
+            .node(&node)
+            .await
+            .unwrap()
+            .unwrap()
+            .update_error
+    };
+
+    // A supervisor from before the single tool bundle names no host protocol.
+    release(json!({})).await;
+    assert_eq!(
+        update_error().await.as_deref(),
+        Some(
+            "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command once to refresh it."
+        )
+    );
+    release(json!({ "nativeHostProtocol": 3 })).await;
+    assert_eq!(update_error().await, None);
+
+    // A runtime mismatch keeps the node visible as reachable but not ready.
+    let heartbeat = common::send(
+        &f.router,
+        Request::builder()
+            .method("POST")
+            .uri("/internal/nodes/heartbeat")
+            .header("host", common::HOST)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "runtimeId": "previous-release" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(heartbeat.status(), StatusCode::CONFLICT);
+    let stored = f.service.store.node(&node).await.unwrap().unwrap();
+    assert!(!stored.execution_ready);
+    assert_eq!(stored.runtime_id, "previous-release");
+    assert!(stored.last_seen.is_some_and(|seen| now() - seen < 60_000));
+}

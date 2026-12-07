@@ -18,6 +18,13 @@ static BINARY: OnceCell<(String, u64)> = OnceCell::const_new();
 static TOOLS: OnceCell<(String, u64)> = OnceCell::const_new();
 /// The supervisors' download limit for the tool bundle (deploy/nodes/native-host.py).
 const TOOLS_SIZE: u64 = 768 * 1024 * 1024;
+/// The release contract between this manager and the native host supervisor
+/// (deploy/nodes/native-host.py), which outlives the runtimes it installs.
+/// Version 3 ships every coding engine in one tool bundle.
+const NATIVE_HOST_PROTOCOL: u64 = 3;
+/// Recorded as the node's update error while its supervisor asks for releases
+/// without naming the current host protocol.
+pub(crate) const OUTDATED_SUPERVISOR: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command once to refresh it.";
 
 async fn artifact_digest(path: &str, maximum: u64) -> Result<(String, u64)> {
     let mut file = tokio::fs::File::open(path).await?;
@@ -48,7 +55,7 @@ pub async fn metadata() -> Result<Value> {
         .await?;
     Ok(json!({
         "sha256": digest, "size": size, "version": env!("CARGO_PKG_VERSION"),
-        "os": "linux", "arch": "x86_64", "nativeHostProtocol": 2, "executionProtocol": 2,
+        "os": "linux", "arch": "x86_64", "nativeHostProtocol": NATIVE_HOST_PROTOCOL, "executionProtocol": 2,
         "runtimeId": std::env::var("APP_RUNTIME_ID").unwrap_or_else(|_| "development".into()),
         "binaryPath": "/internal/nodes/native-binary",
         "toolsPath": "/internal/nodes/native-tools", "toolsSha256": tools.0, "toolsSize": tools.1,
@@ -78,6 +85,10 @@ pub async fn download(State(app): State<App>, request: Request) -> Result<Respon
                 "This node is not enrolled for native execution.",
             ));
         }
+        if path.ends_with("native-release") {
+            let current = input.body["nativeHostProtocol"] == NATIVE_HOST_PROTOCOL;
+            record_supervisor(s, &node, current).await?;
+        }
     }
     let release = metadata().await?;
     if path.ends_with("native-release") {
@@ -105,4 +116,23 @@ pub async fn download(State(app): State<App>, request: Request) -> Result<Respon
             .into_response());
     }
     Err(Error::not_found("Unknown native release operation."))
+}
+
+/// An older supervisor refuses this release without telling the manager, and
+/// the node then keeps running its previous runtime. Tell the owner why.
+async fn record_supervisor(s: &crate::service::Service, node: &str, current: bool) -> Result<()> {
+    let node = node.to_owned();
+    s.store
+        .transaction(move |db| {
+            let Some(mut record) = db.node(&node)? else {
+                return Ok(());
+            };
+            let outdated = record.update_error.as_deref() == Some(OUTDATED_SUPERVISOR);
+            if current == outdated {
+                record.update_error = (!current).then(|| OUTDATED_SUPERVISOR.to_owned());
+                db.save_node(&record)?;
+            }
+            Ok(())
+        })
+        .await
 }

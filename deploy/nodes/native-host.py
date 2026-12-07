@@ -354,8 +354,12 @@ def json_request(manager, endpoint, payload=None, token=None):
         return json.loads(data)
 
 
+# The release contract with the manager (native/releases.rs). Version 3 ships
+# every coding engine in one tool bundle. Release requests name it, so the
+# manager can tell the owner when a supervisor is too old for its release.
+NATIVE_HOST_PROTOCOL = 3
 # The tool bundle limits that deploy/nodes/bundle-native-tools.mjs and the
-# manager (native/releases.rs) also enforce.
+# manager also enforce.
 TOOLS_EXTRACTED = 1536 * 1024 * 1024
 TOOLS_COMPRESSED = 768 * 1024 * 1024
 ARTIFACTS = {
@@ -372,7 +376,7 @@ def validate_release(value):
     for field in ('sha256', 'toolsSha256'):
         if not re.fullmatch('[0-9a-f]{64}', value.get(field, '')):
             raise ValueError('Invalid native release digest.')
-    if value.get('os') != 'linux' or value.get('arch') != 'x86_64' or value.get('nativeHostProtocol') != 2 or value.get('executionProtocol') != 2:
+    if value.get('os') != 'linux' or value.get('arch') != 'x86_64' or value.get('nativeHostProtocol') != NATIVE_HOST_PROTOCOL or value.get('executionProtocol') != 2:
         raise ValueError('Native release platform/protocol is incompatible.')
     if value.get('binaryPath') != '/internal/nodes/native-binary' or value.get('toolsPath') != '/internal/nodes/native-tools':
         raise ValueError('Unexpected native artifact endpoint.')
@@ -623,7 +627,7 @@ def install(manager):
     code = getpass.getpass('Native node enrollment code: ').strip()
     if not re.fullmatch('[A-Za-z0-9_-]{43}', code):
         raise ValueError('Invalid native enrollment code.')
-    release = json_request(manager, '/internal/nodes/native-release', {'code': code})
+    release = json_request(manager, '/internal/nodes/native-release', {'code': code, 'nativeHostProtocol': NATIVE_HOST_PROTOCOL})
     directory = prepare(manager, release, code=code)
     try:
         workload = pwd.getpwnam('cairn-workload')
@@ -740,7 +744,8 @@ def run():
             draining = False
             try:
                 complete_update(manager, token, current)
-                release = validate_release(json_request(manager, '/internal/nodes/native-release', token=token))
+                release = validate_release(json_request(manager, '/internal/nodes/native-release',
+                                                        {'nativeHostProtocol': NATIVE_HOST_PROTOCOL}, token=token))
                 if not installed_matches(current, release):
                     require_storage()
                     candidate = prepare(manager, release, token=token)

@@ -1337,7 +1337,13 @@ fn record_heartbeat(
         .filter(|n| !n.revoked)
         .ok_or_else(|| Error::unauthorized("Invalid node identity."))?;
     if !matches_component_version(body) {
+        // The node answers but cannot execute: show it as awaiting a runtime
+        // update, with the release it runs, rather than as offline.
         node.execution_ready = false;
+        if let Ok(runtime) = name(text(body, "runtimeId")) {
+            node.runtime_id = runtime;
+            node.last_seen = Some(now());
+        }
         db.save_node(&node)?;
         return Ok(Err(Error::conflict(
             "Node/controller version mismatch; deploy all components at the same version.",
