@@ -1339,7 +1339,7 @@
         },
         "environmentExpirationCause": {
           "default": null,
-          "pattern": "^(inactivity|node-change|node-revocation|storage-migration)$",
+          "pattern": "^(inactivity|node-change|node-revocation)$",
           "type": [
             "string",
             "null"
@@ -2566,7 +2566,7 @@
     },
     "environmentExpirationCause": {
       "default": null,
-      "pattern": "^(inactivity|node-change|node-revocation|storage-migration)$",
+      "pattern": "^(inactivity|node-change|node-revocation)$",
       "type": [
         "string",
         "null"

@@ -1,7 +1,7 @@
 -- A current answer alongside a retired answer, and a settled scheduled run.
 INSERT INTO runs(id,task_id,status,trigger,created_at,recovery_pending,resume_available,resume_count,boundary)
 VALUES ('run','00000000-0000-4000-8000-000000000001','succeeded','chat',100,0,0,0,
-        '{"sourceTaskId":"mission","sourceTaskPrompt":"Check the deployment","missionTurnId":"turn","retiredSharedCheckout":true,"backendMigration":null,"chatExecution":{"messageId":"turn"}}');
+        '{"sourceTaskId":"mission","sourceTaskPrompt":"Check the deployment","missionTurnId":"turn","retiredSharedCheckout":true,"backendMigration":null,"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"storage-migration"}');
 INSERT INTO run_checkpoints VALUES ('run','{"migratedMissionWakeupId":"wait","antigravityReceiptConfirmed":true,"remainingMs":100}');
 INSERT INTO records VALUES ('volume','node-volumes','{}',100);
 INSERT INTO conversations(id,slug,title,agent_id,run_id,paused,lifecycle,created_at,updated_at,revision,

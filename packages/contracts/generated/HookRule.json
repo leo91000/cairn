@@ -301,7 +301,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Start a conversation with an agent the creator may use, optionally bound to a key.\nFails when the key is already bound.",
+          "description": "Start a conversation with an agent the creator may use, optionally bound to a key.\nFails when the key is already bound, unless `ifBound` is `steer`.",
           "properties": {
             "agentId": {
               "format": "uuid",
@@ -317,6 +317,25 @@
                 }
               ],
               "description": "The external author the conversation is started for, recorded as its origin\nand tested by `authorStartedConversation`."
+            },
+            "deduplicationKey": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RuleValue"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "With a key: the conversation of the key receives at most one start or\nmessage per deduplication key, whatever the rule or triggering that sends it."
+            },
+            "ifBound": {
+              "description": "With a key already bound: `fail` (the default), or `steer`, which sends the\nprompt to that conversation in the same transaction instead.",
+              "pattern": "^(fail|steer)$",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "key": {
               "anyOf": [
@@ -936,7 +955,7 @@
       "type": "string"
     },
     "source": {
-      "pattern": "^(app|publicMcp|installationAgent|duplicate|template|migration)$",
+      "pattern": "^(app|publicMcp|installationAgent|duplicate|template)$",
       "type": "string"
     },
     "updatedAt": {

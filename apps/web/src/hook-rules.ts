@@ -271,7 +271,16 @@ export function describeAction(action: RuleAction, catalog: HookRuleCatalog | nu
     }
 
     case 'startAgent':
-      return { icon, title: `Start ${agentName(action.agentId)}`, detail: [describeValue(action.prompt), action.author ? `author ${describeValue(action.author)}` : '', action.key ? `key ${describeValue(action.key)}` : ''].filter(Boolean).join(' · ') }
+      return {
+        icon,
+        title: action.key && action.ifBound === 'steer' ? `Start ${agentName(action.agentId)} or steer its conversation` : `Start ${agentName(action.agentId)}`,
+        detail: [
+          describeValue(action.prompt),
+          action.author ? `author ${describeValue(action.author)}` : '',
+          action.key ? `key ${describeValue(action.key)}` : '',
+          action.key && action.deduplicationKey ? `once per ${describeValue(action.deduplicationKey)}` : '',
+        ].filter(Boolean).join(' · '),
+      }
     case 'steerConversation':
       return { icon, title: 'Steer the conversation', detail: `${describeValue(action.key)} · ${describeValue(action.message)}` }
     case 'answerQuestion':

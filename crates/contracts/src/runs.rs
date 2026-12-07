@@ -242,7 +242,7 @@ pub struct Run {
     #[ts(optional = nullable)]
     #[schemars(
         with = "Option<String>",
-        pattern("^(inactivity|node-change|node-revocation|storage-migration)$")
+        pattern("^(inactivity|node-change|node-revocation)$")
     )]
     pub environment_expiration_cause: Option<crate::EnvironmentExpirationCause>,
     #[serde(default)]

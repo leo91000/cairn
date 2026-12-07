@@ -248,8 +248,41 @@ internal fun RuleStepPanel(
                             "Clé de conversation (facultative)",
                             action["key"],
                             variables,
-                            { patchAction("key" to optionalRuleText(it)) },
+                            {
+                                val key = optionalRuleText(it)
+                                if (key != null) patchAction("key" to key)
+                                else
+                                    patchAction(
+                                        "key" to null,
+                                        "ifBound" to null,
+                                        "deduplicationKey" to null,
+                                    )
+                            },
                         )
+                        if (action["key"].let { it != null && it !is JsonNull }) {
+                            Choice(
+                                "Si la clé a déjà une conversation",
+                                action.text("ifBound").ifEmpty { "fail" },
+                                listOf(
+                                    "fail" to "Échouer, une autre étape l’oriente",
+                                    "steer" to "Envoyer le message à cette conversation",
+                                ),
+                            ) {
+                                patchAction(
+                                    "ifBound" to if (it == "steer") JsonPrimitive("steer") else null
+                                )
+                            }
+                            RuleValueEditor(
+                                "Clé de déduplication (facultative)",
+                                action["deduplicationKey"],
+                                variables,
+                                { patchAction("deduplicationKey" to optionalRuleText(it)) },
+                            )
+                            Text(
+                                "La conversation de la clé reçoit chaque valeur une seule fois, quelle que soit la règle : une répétition n’envoie rien.",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
                         Choice(
                             "Projet",
                             action.text("projectId"),

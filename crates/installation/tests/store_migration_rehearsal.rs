@@ -85,7 +85,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         ("SELECT environment_state FROM conversations", "expired"),
         (
             "SELECT boundary FROM runs",
-            r#"{"chatExecution":{"messageId":"turn"}}"#,
+            r#"{"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity"}"#,
         ),
         (
             "SELECT state FROM run_checkpoints",

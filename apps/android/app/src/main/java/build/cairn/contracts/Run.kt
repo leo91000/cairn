@@ -114,10 +114,7 @@ data class Run(
             require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
         }
         environmentExpirationCause?.let {
-            require(
-                Regex("^(inactivity|node-change|node-revocation|storage-migration)\$")
-                    .containsMatchIn(it)
-            )
+            require(Regex("^(inactivity|node-change|node-revocation)\$").containsMatchIn(it))
         }
         environmentState?.let { require(Regex("^(cleaning|expired)\$").containsMatchIn(it)) }
         provider?.let {

@@ -164,12 +164,10 @@ fn request_text(plan: &Value) -> String {
     let current = text(&plan["execution"], "text");
     let context = text(&plan["execution"], "context");
     let expiration = plan["environmentExpiredAt"].as_i64();
-    // Expirations recorded before causes existed were all due to inactivity.
     let reason = plan["environmentExpirationCause"]
         .as_str()
         .and_then(EnvironmentExpirationCause::parse)
-        .unwrap_or(EnvironmentExpirationCause::Inactivity)
-        .reason();
+        .map_or("", EnvironmentExpirationCause::reason);
     let notice = expiration.map_or_else(String::new, |at| format!(
         "Cairn removed this conversation's previous working environment {reason} at Unix time {at} ms. Its files, unpushed changes, tools stored in the environment and native agent session were deleted. The conversation history, uploaded attachments and published artifacts were retained. Work since that expiration belongs to the new environment. Do not assume files or tool results from before that date still exist. Inspect the current workspace and external services before continuing. Actions already performed outside the environment (commits, messages, deployments and shared host changes) were not undone: verify them before repeating any action. Request missing inputs when necessary.\n\n"
     ));
@@ -225,6 +223,7 @@ mod tests {
         for context in [Value::Null, Value::from("User: Finish the deployment")] {
             let plan = json!({
                 "environmentExpiredAt": 123,
+                "environmentExpirationCause": "inactivity",
                 "inputDirectory": "/input",
                 "execution": { "text": "Continue", "context": context },
             });
@@ -243,7 +242,6 @@ mod tests {
             ("inactivity", "after inactivity"),
             ("node-change", "when the conversation changed node"),
             ("node-revocation", "when its node was revoked"),
-            ("storage-migration", "during the storage migration"),
         ] {
             let plan = json!({
                 "environmentExpiredAt": 123,

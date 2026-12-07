@@ -123,10 +123,7 @@ data class Chat(
         }
         require(createdAt in 0L..9007199254740991L)
         environmentExpirationCause?.let {
-            require(
-                Regex("^(inactivity|node-change|node-revocation|storage-migration)\$")
-                    .containsMatchIn(it)
-            )
+            require(Regex("^(inactivity|node-change|node-revocation)\$").containsMatchIn(it))
         }
         environmentExpiredAt?.let { require(it in 0L..9007199254740991L) }
         environmentState?.let { require(Regex("^expired\$").containsMatchIn(it)) }

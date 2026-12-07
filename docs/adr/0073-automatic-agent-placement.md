@@ -46,7 +46,7 @@ offering a new explicit conversion; they do not claim the agent requires moving 
 
 Database layout 11 adds ordered agent node priorities and permits `auto` in agent
 permissions. Stop the installation, back up its database and apply
-[`0011-mixed-node-agents.sql`](../migrations/0011-mixed-node-agents.sql) using
+`0011-mixed-node-agents.sql` using
 `sqlite3 -bail`. Verify `PRAGMA integrity_check` returns `ok`,
 `PRAGMA foreign_key_check` returns no rows and `PRAGMA user_version` is 11 before
 starting the new installation. The migration refuses layouts other than 10,

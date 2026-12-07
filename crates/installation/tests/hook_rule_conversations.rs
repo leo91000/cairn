@@ -3583,3 +3583,174 @@ async fn a_cancel_cause_survives_observation_after_a_new_human_turn() {
     )?)).await.unwrap();
     assert_eq!(u64::from(depth), MAX_CHAIN_DEPTH);
 }
+
+/// Starts the author's conversation, or steers it, once per value of `large`.
+fn start_or_steer_once() -> Value {
+    json!([action(
+        "start",
+        &json!({
+            "type": "startAgent",
+            "agentId": MAIN_AGENT_ID,
+            "prompt": { "type": "formula", "expression": "large" },
+            "key": key(),
+            "author": { "type": "formula", "expression": "author" },
+            "ifBound": "steer",
+            "deduplicationKey": { "type": "formula", "expression": "large" },
+        }),
+    )])
+}
+
+async fn conversation_counts(f: &Fixture, rule: &str) -> i64 {
+    let rule = rule.to_owned();
+    f.s.store
+        .read(move |db| {
+            Ok(db.0.query_row(
+                "SELECT count(*) FROM hook_rule_conversation_counts WHERE rule_id=?",
+                [rule],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+async fn texts(f: &Fixture, chat: &str) -> Vec<String> {
+    f.s.chat_detail(chat).await.unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| text(message, "text").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn overlapping_starts_reach_one_conversation_once_per_deduplication_key() {
+    let f = granted().await;
+    // Two rules on the same hook and key: their triggerings overlap for every event.
+    let first = rule_on(&f, OWNER, plugin(&f), start_or_steer_once(), limits()).await;
+    let second = rule_on(&f, OWNER, plugin(&f), start_or_steer_once(), limits()).await;
+
+    emit(&f, "a", message("alice", "pair one")).await;
+    emit(&f, "b", message("alice", "pair one")).await;
+    engine::tick(&f.s).await.unwrap();
+    let chat = bound(&f, OWNER, "chat:alice").await.expect("bound");
+    assert_eq!(texts(&f, &chat).await, ["pair one"]);
+
+    emit(&f, "c", message("alice", "pair two")).await;
+    engine::tick(&f.s).await.unwrap();
+    assert_eq!(texts(&f, &chat).await, ["pair one", "pair two"]);
+    let count =
+        f.s.store
+            .read(|db| {
+                Ok(db.0.query_row(
+                    "SELECT count(*) FROM hook_rule_conversations WHERE key IS NOT NULL",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap();
+    assert_eq!(
+        count, 1,
+        "One conversation per key, whichever rule started it."
+    );
+
+    // Every triggering succeeded; repeats sent nothing and used no conversation slot.
+    let mut results = Vec::new();
+    for rule in [&first, &second] {
+        for triggering in triggerings(&f, rule).await {
+            assert_eq!(triggering["status"], "completed", "{triggering}");
+            results.push(result(triggering["steps"].as_array().unwrap(), "start").clone());
+        }
+    }
+    assert_eq!(results.len(), 6, "{results:?}");
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result["duplicate"] == true)
+            .count(),
+        4
+    );
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result["started"] == true)
+            .count(),
+        1
+    );
+    assert_eq!(
+        conversation_counts(&f, &first).await + conversation_counts(&f, &second).await,
+        2
+    );
+}
+
+#[tokio::test]
+async fn starting_or_steering_holds_a_conversation_waiting_for_a_person() {
+    let f = granted().await;
+    let rule = rule_on(&f, OWNER, plugin(&f), start_or_steer_once(), limits()).await;
+    emit(&f, "first", message("alice", "pair one")).await;
+    engine::tick(&f.s).await.unwrap();
+    let chat = bound(&f, OWNER, "chat:alice").await.unwrap();
+
+    // A paused conversation receives nothing, and the triggering does not fail: a loop
+    // over several keys goes on with the next one.
+    f.s.chat_pause(&chat, true).await.unwrap();
+    emit(&f, "paused", message("alice", "pair two")).await;
+    engine::tick(&f.s).await.unwrap();
+    assert_eq!(texts(&f, &chat).await, ["pair one"]);
+    let held = &triggerings(&f, &rule).await[0];
+    assert_eq!(held["status"], "completed", "{held}");
+    let steps = held["steps"].as_array().unwrap();
+    assert_eq!(result(steps, "start")["held"], true);
+    assert_eq!(result(steps, "start")["reason"], "paused");
+    assert_eq!(conversation_counts(&f, &rule).await, 1);
+
+    // Once a person resumes it, the same pair is delivered: holding did not use it.
+    f.s.chat_pause(&chat, false).await.unwrap();
+    emit(&f, "resumed", message("alice", "pair two")).await;
+    engine::tick(&f.s).await.unwrap();
+    assert_eq!(texts(&f, &chat).await, ["pair one", "pair two"]);
+
+    // A failed last turn holds it the same way until its next turn starts.
+    let run = launched(&f, &chat).await;
+    set_status(&f, &run, cairn_contracts::RunStatus::Failed).await;
+    emit(&f, "failed", message("alice", "pair three")).await;
+    engine::tick(&f.s).await.unwrap();
+    let held = &triggerings(&f, &rule).await[0];
+    assert_eq!(held["status"], "completed", "{held}");
+    let steps = held["steps"].as_array().unwrap();
+    assert_eq!(result(steps, "start")["reason"], "lastTurnFailed");
+    assert!(!texts(&f, &chat).await.contains(&"pair three".to_owned()));
+}
+
+#[tokio::test]
+async fn a_held_conversation_uses_no_conversation_slot() {
+    let f = granted().await;
+    let rule = rule_on(
+        &f,
+        OWNER,
+        plugin(&f),
+        start_or_steer_once(),
+        json!({ "triggeringsPerHour": 60, "conversationsPerHour": 1 }),
+    )
+    .await;
+    emit(&f, "first", message("alice", "pair one")).await;
+    engine::tick(&f.s).await.unwrap();
+    let chat = bound(&f, OWNER, "chat:alice").await.unwrap();
+    f.s.chat_pause(&chat, true).await.unwrap();
+
+    // The hourly slot is used, yet holding sends nothing and keeps the rule running.
+    emit(&f, "paused", message("alice", "pair two")).await;
+    engine::tick(&f.s).await.unwrap();
+    let held = &triggerings(&f, &rule).await[0];
+    assert_eq!(held["status"], "completed", "{held}");
+    let (_, current) = call(
+        &f,
+        OWNER,
+        "GET",
+        &format!("/api/hook-rules/{rule}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(current["blocks"], json!([]), "{current}");
+}

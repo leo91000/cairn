@@ -186,6 +186,12 @@ WHERE json_type(state,'$.migratedMissionWakeupId') IS NOT NULL
 UPDATE conversations SET environment_state='expired' WHERE environment_state='cleaning';
 UPDATE runs SET boundary=json_set(boundary,'$.environmentState','expired')
 WHERE json_extract(boundary,'$.environmentState')='cleaning';
+-- Expirations before causes were recorded, and those of the retired storage
+-- migration, become inactivity expirations: the cause only words the notice.
+UPDATE runs SET boundary=json_set(boundary,'$.environmentExpirationCause','inactivity')
+WHERE json_type(boundary,'$.environmentExpiredAt') IS NOT NULL
+  AND (json_type(boundary,'$.environmentExpirationCause') IS NULL
+       OR json_extract(boundary,'$.environmentExpirationCause')='storage-migration');
 CREATE TEMP TABLE v40_conversations AS
 SELECT * FROM conversations;
 DROP TABLE conversations;
@@ -317,5 +323,12 @@ CREATE VIEW run_views AS SELECT runs.*,
   '$.retry',json(CASE WHEN retry_attempt IS NULL THEN NULL ELSE json_object('attempt',retry_attempt,'limit',retry_limit,'nextAttemptAt',retry_next_at,'startedAt',retry_started_at,'deadlineAt',retry_deadline_at,'cause',json(retry_cause)) END)
 ,'$.taskName',task_name,'$.agentName',agent_name,'$.provider',provider) AS summary_data
 FROM runs;
+
+CREATE TABLE hook_rule_conversation_deliveries(
+ chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+ deduplication_key TEXT NOT NULL CHECK(length(deduplication_key) BETWEEN 1 AND 200),
+ delivered_at INTEGER NOT NULL CHECK(delivered_at BETWEEN 0 AND 9007199254740991),
+ PRIMARY KEY(chat_id,deduplication_key)
+) WITHOUT ROWID;
 
 PRAGMA user_version=40;

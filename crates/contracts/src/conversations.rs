@@ -71,7 +71,6 @@ pub enum EnvironmentExpirationCause {
     Inactivity,
     NodeChange,
     NodeRevocation,
-    StorageMigration,
 }
 
 impl EnvironmentExpirationCause {
@@ -80,7 +79,6 @@ impl EnvironmentExpirationCause {
             Self::Inactivity => "inactivity",
             Self::NodeChange => "node-change",
             Self::NodeRevocation => "node-revocation",
-            Self::StorageMigration => "storage-migration",
         }
     }
 
@@ -89,7 +87,6 @@ impl EnvironmentExpirationCause {
             "inactivity" => Some(Self::Inactivity),
             "node-change" => Some(Self::NodeChange),
             "node-revocation" => Some(Self::NodeRevocation),
-            "storage-migration" => Some(Self::StorageMigration),
             _ => None,
         }
     }
@@ -100,7 +97,6 @@ impl EnvironmentExpirationCause {
             Self::Inactivity => "after inactivity",
             Self::NodeChange => "when the conversation changed node",
             Self::NodeRevocation => "when its node was revoked",
-            Self::StorageMigration => "during the storage migration",
         }
     }
 }
@@ -436,7 +432,7 @@ pub struct Chat {
     #[ts(optional = nullable)]
     #[schemars(
         with = "Option<String>",
-        pattern("^(inactivity|node-change|node-revocation|storage-migration)$")
+        pattern("^(inactivity|node-change|node-revocation)$")
     )]
     pub environment_expiration_cause: Option<EnvironmentExpirationCause>,
     #[serde(default)]

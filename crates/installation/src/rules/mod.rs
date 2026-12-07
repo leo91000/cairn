@@ -1197,10 +1197,7 @@ fn directs_by_key(db: &Db<'_>, row: &RuleRow, input: &ListHookRulesInput) -> Res
     };
     let mut directs = false;
     validation::visit_actions(&version.definition.steps, &mut |action| {
-        directs |= matches!(
-            action,
-            RuleAction::SteerConversation { .. } | RuleAction::AnswerQuestion { .. }
-        );
+        directs |= validation::directs_by_key(action);
     });
     Ok(directs
         && engine::conversations::keyed_agents(db, &row.creator_account_id)?

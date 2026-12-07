@@ -15,7 +15,7 @@ brief, un cron et une exécution sans surveillance : le run ne posait pas de que
 ne recevait pas de suite, sauf à le convertir en conversation (`convert_run_to_chat`).
 
 Cette dualité se payait dans tout le code. Les attentes durables existaient en deux
-variantes ([MISSION-WAITS](../MISSION-WAITS.md),
+variantes (`MISSION-WAITS.md`,
 [ADR-0065](0065-durable-conversation-wakeups.md)). L’autorité native, la migration
 de mode d’exécution, les déplacements de node et la reprise traitaient chacun les deux
 cas (environ 25 tests de `trigger` contre `"chat"` dans `crates/installation`).
