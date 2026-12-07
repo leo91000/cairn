@@ -673,7 +673,7 @@ mod tests {
         );
         let mut deleted = requesting;
         deleted["id"] = crate::config::id().into();
-        deleted["lifecycle"] = "trash".into();
+        deleted["lifecycle"] = "deleted".into();
         let mut orphan = delegated;
         orphan["requestedBy"]["chatId"] = deleted["id"].clone();
         assert_eq!(

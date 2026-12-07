@@ -27,7 +27,7 @@
       ]
     },
     "lifecycle": {
-      "pattern": "^(active|trash|purging)$",
+      "pattern": "^(active|deleted|purging)$",
       "type": "string"
     },
     "model": {

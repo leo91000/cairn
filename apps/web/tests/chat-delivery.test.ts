@@ -86,7 +86,7 @@ describe('chat delivery presentation', () => {
     for (const status of ['running', 'queued', 'failed'] as const)
       expect(scheduledWakeup({ ...detail, run: { ...detail.run!, status } })).toBeNull()
     expect(scheduledWakeup({ ...detail, paused: true })).toBeNull()
-    expect(scheduledWakeup({ ...detail, lifecycle: 'trash' })).toBeNull()
+    expect(scheduledWakeup({ ...detail, lifecycle: 'deleted' })).toBeNull()
     expect(scheduledWakeup({ ...detail, wakeup: null })).toBeNull()
   })
   it('keeps follow-ups queued behind a scheduled wait', () => {

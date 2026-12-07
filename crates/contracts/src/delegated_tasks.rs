@@ -146,7 +146,7 @@ pub struct DelegatedTask {
         pattern("^(idle|queued|running|waiting|succeeded|failed|cancelled|interrupted)$")
     )]
     pub status: ConversationStatus,
-    #[schemars(with = "String", pattern("^(active|trash|purging)$"))]
+    #[schemars(with = "String", pattern("^(active|deleted|purging)$"))]
     pub lifecycle: ConversationLifecycle,
     pub finished: bool,
     pub paused: bool,

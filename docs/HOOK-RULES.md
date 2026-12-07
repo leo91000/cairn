@@ -237,7 +237,7 @@ A key is text of 1 to 200 characters, usually a template such as `discord:{{thre
 `startAgent` binds the conversation it starts to a key; keys belong to the rule's
 creator, so two creators using the same key name two conversations, and a rule only
 reaches its creator's keys. A key is free again once its conversation is deleted
-(moved to the trash or purged); a finished conversation keeps its key and can be
+(whether or not cleanup has purged it yet); a finished conversation keeps its key and can be
 steered again. Merging agents detaches the keys of the conversations the merge moves,
 with the values rules remembered on them: no rule reaches them anymore.
 

@@ -21,6 +21,11 @@ INSERT INTO conversations(id,slug,title,agent_id,run_id,paused,lifecycle,created
                           session_restart_requested,cancelled_by_deletion,environment_state,environment_expired_at,account_id,persisted_at)
 VALUES ('00000000-0000-4000-8000-000000000001','scheduled','Scheduled','agent','run',0,'active',100,100,
         'revision',1,0,'cleaning',130,'account',100);
+-- A conversation deleted while restorable trash still existed.
+INSERT INTO conversations(id,slug,title,agent_id,paused,lifecycle,created_at,updated_at,revision,
+                          trashed_at,purge_at,previous_lifecycle,session_restart_requested,cancelled_by_deletion,persisted_at)
+VALUES ('00000000-0000-4000-8000-000000000003','trashed','Trashed','agent',1,'trash',100,100,
+        'revision',110,120,'active',0,0,110);
 INSERT INTO chat_messages(id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at)
 VALUES ('answer','00000000-0000-4000-8000-000000000001','revision','','','','','','queue','delivered',100);
 INSERT INTO chat_questions(id,chat_id,run_id,blocking,source,status)

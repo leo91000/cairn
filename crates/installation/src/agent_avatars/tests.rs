@@ -961,7 +961,7 @@ async fn accepted_portraits_survive_normal_completion_but_not_revocation_before_
                     .await;
             }
             "delete" => {
-                f.s.chat_trash_live(
+                f.s.chat_delete_live(
                     &chat.requested_by.unwrap().chat_id,
                     true,
                     crate::authorization::Authorization::default(),

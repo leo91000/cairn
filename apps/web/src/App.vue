@@ -385,15 +385,6 @@ async function openNewConversation(text: string, keyboard: boolean, opener: HTML
   }
 }
 
-async function openTrash(keyboard: boolean, opener: HTMLElement | null) {
-  const navigate = () => route.path.startsWith('/chats') ? Promise.resolve() : router.push('/chats')
-  if (await handOffNavigation(navigate, keyboard, opener) && route.path.startsWith('/chats')) {
-    if (keyboard)
-      focusDestination(route.path)
-    conversationView.value?.openTrash?.()
-  }
-}
-
 async function followWorkspacePage(event: MouseEvent, navigate: (event: MouseEvent) => Promise<unknown>, path: string) {
   const keyboard = event.detail === 0 && plainLinkActivation(event)
   if (keyboard) {
@@ -1363,7 +1354,6 @@ function submitSnooze() {
     @navigate="navigateWorkspace"
     @create="openNewConversation"
     @create-for-agent="(agent, keyboard, opener) => openNewConversation('', keyboard, opener, { agent })"
-    @trash="openTrash"
   />
   <ShortcutSheet v-if="shortcutsOpen" @close="shortcutsOpen = false" />
   <ConnectionSheet v-if="connectionOpen" :return-focus="connectionReturnFocus" @close="closeConnection" />

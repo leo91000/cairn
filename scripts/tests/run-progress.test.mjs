@@ -152,7 +152,7 @@ it('accepts only future canonical waits for the current resumable owner and turn
   db.exec('UPDATE runs SET status=\'succeeded\'')
   expect(valid()).toBe(1)
   expect(observeRunProgress({ ...read(), progress: null, validFutureWait: valid() }, now)).toMatchObject({ status: 'expected', phase: 'waiting' })
-  for (const statement of ['UPDATE conversations SET paused=1', 'UPDATE conversations SET paused=0,lifecycle=\'trash\'']) {
+  for (const statement of ['UPDATE conversations SET paused=1', 'UPDATE conversations SET paused=0,lifecycle=\'deleted\'']) {
     db.exec(statement)
     expect(valid()).toBe(0)
   }

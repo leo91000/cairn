@@ -53,7 +53,7 @@ async fn mcp(s: &Arc<Service>, endpoint: &str, token: &str, args: Value) -> (Sta
 }
 
 #[tokio::test]
-async fn merge_transfers_trash_chats_and_resumable_run_identities() {
+async fn merge_transfers_deleted_chats_and_run_identities() {
     let (root, s, source) = fixture().await;
     let target = s.agent_snapshot(MAIN_AGENT_ID).await.unwrap();
     let (chat_detail, run) = s
@@ -81,9 +81,7 @@ async fn merge_transfers_trash_chats_and_resumable_run_identities() {
         let source = source.clone();
         let run = run.clone();
         move |db| {
-            chat["lifecycle"] = "trash".into();
-            chat["trashedAt"] = 1.into();
-            chat["purgeAt"] = (cairn_installation::config::now() + 60_000).into();
+            chat["lifecycle"] = "deleted".into();
             db.save_conversation_boundary(&chat)?;
             db.put_message(&json!({ "id": id(), "chatId": chat["id"], "createdAt": 1, "text": "Keep this message" }))?;
             db.event(run["id"].as_str().unwrap(), &EventKind::Status, "Keep this history", None)?;
@@ -106,8 +104,7 @@ async fn merge_transfers_trash_chats_and_resumable_run_identities() {
         .await
         .unwrap();
     assert_eq!(transferred_chat["agentId"], MAIN_AGENT_ID);
-    assert_eq!(transferred_chat["lifecycle"], "trash");
-    assert_eq!(transferred_chat["trashedAt"], 1);
+    assert_eq!(transferred_chat["lifecycle"], "deleted");
     let transferred = s.store.run(run["id"].as_str().unwrap()).await.unwrap();
     original_snapshot["agent"]["id"] = MAIN_AGENT_ID.into();
     original_snapshot["task"]["agentId"] = MAIN_AGENT_ID.into();
@@ -146,10 +143,6 @@ async fn merge_transfers_trash_chats_and_resumable_run_identities() {
         s.worker.resume(&s, run_id).await.unwrap_err().status,
         StatusCode::CONFLICT
     );
-    s.chat_restore(chat["id"].as_str().unwrap()).await.unwrap();
-    let resumed = s.worker.resume(&s, run_id).await.unwrap();
-    assert_eq!(resumed["snapshot"]["agent"]["id"], MAIN_AGENT_ID);
-    assert_eq!(resumed["snapshot"]["agent"]["provider"], "claude");
     let reopened = Service::new(common::config(root.path())).await.unwrap();
     assert_eq!(
         reopened

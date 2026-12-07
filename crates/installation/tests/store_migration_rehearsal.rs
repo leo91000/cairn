@@ -59,10 +59,16 @@ fn fresh_schema() -> Vec<(String, String, String)> {
 }
 
 /// Rows rewritten by the v42 step, whatever the starting version.
-const V42_REWRITES: &[(&str, &str)] = &[(
-    "SELECT group_concat(kind) FROM (SELECT kind FROM records ORDER BY kind)",
-    "environment-retirements,node-volumes",
-)];
+const V42_REWRITES: &[(&str, &str)] = &[
+    (
+        "SELECT group_concat(kind) FROM (SELECT kind FROM records ORDER BY kind)",
+        "environment-retirements,node-volumes",
+    ),
+    (
+        "SELECT group_concat(slug || ':' || lifecycle) FROM (SELECT slug,lifecycle FROM conversations ORDER BY slug)",
+        "scheduled:active,trashed:deleted",
+    ),
+];
 
 #[test]
 fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
@@ -120,7 +126,10 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
             "SELECT CAST(next_run AS TEXT) FROM hook_rule_schedules",
             "300",
         ),
-        ("SELECT environment_state FROM conversations", "expired"),
+        (
+            "SELECT environment_state FROM conversations WHERE slug='scheduled'",
+            "expired",
+        ),
         (
             "SELECT boundary FROM runs WHERE id='run'",
             r#"{"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity"}"#,

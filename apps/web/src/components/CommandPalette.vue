@@ -29,7 +29,6 @@ import {
   Puzzle,
   Search,
   Settings,
-  Trash2,
   X,
 } from '../icons'
 import {
@@ -55,7 +54,6 @@ const emit = defineEmits<{
   navigate: [to: string, keyboard: boolean, opener: HTMLElement | null]
   create: [text: string, keyboard: boolean, opener: HTMLElement | null]
   createForAgent: [agentId: string, keyboard: boolean, opener: HTMLElement | null]
-  trash: [keyboard: boolean, opener: HTMLElement | null]
 }>()
 const dialog = ref<HTMLDialogElement>()
 const input = ref<HTMLInputElement>()
@@ -72,7 +70,7 @@ type Command = {
   avatar?: { name: string, key: string }
   keys?: string[]
   keywords?: string
-} & ({ to: string } | { create: string } | { createForAgent: string } | { trash: true } | { run: () => void })
+} & ({ to: string } | { create: string } | { createForAgent: string } | { run: () => void })
 
 const commands = computed<Command[]>(() => {
   const items: Command[] = [
@@ -83,14 +81,6 @@ const commands = computed<Command[]>(() => {
       icon: Plus,
       keys: ['C'],
       create: '',
-    },
-    {
-      id: 'trash',
-      group: 'Navigation',
-      label: 'Conversation trash',
-      icon: Trash2,
-      keywords: 'deleted conversations restore recovery',
-      trash: true,
     },
     {
       id: 'fil',
@@ -376,8 +366,6 @@ function run(command: Command, keyboard = false) {
     emit('create', command.create, keyboard, previous)
   else if ('createForAgent' in command)
     emit('createForAgent', command.createForAgent, keyboard, previous)
-  else if ('trash' in command)
-    emit('trash', keyboard, previous)
   else
     command.run()
 }

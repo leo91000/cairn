@@ -21,7 +21,7 @@ never saved opens on an outline until the stream's first snapshot.
   left the list (`removed`) and, when the order changed beyond removals, every listed id
   (`order`); a batch's `state` omits the unchanged list. The conversation's `chat` omits
   `run`, which is the state's own `run`.
-- Streams carry `historyRevision`, which trashing a conversation leaves unchanged. Clients
+- Streams carry `historyRevision`, which deleting a conversation leaves unchanged. Clients
   adopt a first-seen value without clearing, drop every saved conversation when it changes,
   and drop the saved copy of each conversation that leaves the server's list.
 - The opening page is sent without the 25 ms coalescing delay meant for live updates.

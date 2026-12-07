@@ -171,26 +171,18 @@ class MemberConversationTest {
     }
 
     @Test
-    fun `only people with access to its agent are offered to restore a deleted conversation`() {
-        val trashed =
-            chat.copy(
-                id = "trashed",
-                lifecycle = "trash",
-                purgeAt = System.currentTimeMillis() + 86_400_000,
-            )
-        asMember(trashed, AtomicReference("[]")) { vm, waitFor ->
+    fun `a deleted conversation shows its irreversible deletion without any restore action`() {
+        val deleted = chat.copy(id = "deleted", lifecycle = "deleted")
+        asMember(deleted, AtomicReference("[]")) { vm, waitFor ->
             waitFor { vm.state.value.usableAgents == emptyList<String>() }
             waitFor {
                 compose
-                    .onAllNodesWithText("Cette conversation est dans la corbeille.")
+                    .onAllNodesWithText("Suppression définitive en cours…")
                     .fetchSemanticsNodes()
                     .isNotEmpty()
             }
             compose
-                .onNodeWithText(
-                    "Seules les personnes ayant accès à Agent principal",
-                    substring = true,
-                )
+                .onNodeWithText("Cette conversation ne peut pas être restaurée.", substring = true)
                 .assertExists()
             compose.onAllNodesWithText("Restaurer la conversation").assertCountEquals(0)
         }

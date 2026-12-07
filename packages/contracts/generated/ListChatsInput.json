@@ -30,11 +30,6 @@
         "string",
         "null"
       ]
-    },
-    "view": {
-      "default": "active",
-      "pattern": "^(active|trash)$",
-      "type": "string"
     }
   },
   "title": "ListChatsInput",

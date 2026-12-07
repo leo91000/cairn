@@ -35,9 +35,6 @@ export interface Chat {
   createdAt: number
   updatedAt: number
   lastActivityAt?: number | null
-  trashedAt?: number | null
-  purgeAt?: number | null
-  restoredAt?: number | null
   finishedAt?: number | null
   /**
    * Latest visible question or finished turn to acknowledge, independently of its status.

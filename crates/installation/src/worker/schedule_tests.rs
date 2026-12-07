@@ -4481,10 +4481,10 @@ async fn deletion_during_account_preparation_leaves_no_orphan_files() {
     .await
     .unwrap();
 
-    service.chat_trash(&chat_id, true).await.unwrap();
+    service.chat_delete(&chat_id, true).await.unwrap();
     let other = service.chat_create(json!({})).await.unwrap();
     let other_id = text(&other, "id");
-    service.chat_trash(other_id, true).await.unwrap();
+    service.chat_delete(other_id, true).await.unwrap();
     service.cleanup_conversations().await.unwrap();
     service.cleanup_conversations().await.unwrap();
     assert!(
@@ -4629,7 +4629,7 @@ async fn deletion_committed_before_registration_prevents_stale_admission() {
     .await;
     let deleting = service.clone();
     let deleting_id = chat_id.clone();
-    let deletion = tokio::spawn(async move { deleting.chat_trash(&deleting_id, true).await });
+    let deletion = tokio::spawn(async move { deleting.chat_delete(&deleting_id, true).await });
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let chat = service
@@ -4639,7 +4639,7 @@ async fn deletion_committed_before_registration_prevents_stale_admission() {
                 .unwrap()
                 .unwrap();
             let run = service.store.run(&run_id).await.unwrap();
-            if chat["lifecycle"] == "trash" && !run["cancelRequestedAt"].is_null() {
+            if chat["lifecycle"] == "deleted" && !run["cancelRequestedAt"].is_null() {
                 assert_eq!(run["status"], RunStatus::Queued);
                 break;
             }

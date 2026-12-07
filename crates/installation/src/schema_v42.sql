@@ -22,4 +22,56 @@ CREATE TABLE kv(key TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER);
 INSERT INTO kv SELECT * FROM temp.v42_kv;
 DROP TABLE temp.v42_kv;
 
+-- Conversations: deletion is immediate and irreversible (ADR-0096). A trashed
+-- conversation is deleted: the next cleanup pass purges it. Drop the restore
+-- deadline, the trash and restore times and the state a restore returned to.
+CREATE TEMP TABLE v42_conversations AS
+SELECT id,slug,title,agent_id,live_agent_id,project_id,live_project_id,run_id,paused,
+       CASE lifecycle WHEN 'trash' THEN 'deleted' ELSE lifecycle END AS lifecycle,
+       created_at,updated_at,last_activity_at,revision,retry_after,lifecycle_error,
+       cancelled_by_deletion,agent_name,project_name,native_principals,native_authority_nodes,
+       native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,
+       environment_state,environment_expired_at,environment_error,environment_retry_after,persisted_at
+FROM conversations;
+DROP TABLE conversations;
+CREATE TABLE conversations(
+    id TEXT PRIMARY KEY NOT NULL,
+    slug TEXT NOT NULL UNIQUE CHECK(length(slug)>0),
+    title TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    live_agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL CHECK(live_agent_id=agent_id),
+    project_id TEXT,
+    live_project_id TEXT REFERENCES projects(id) ON DELETE SET NULL CHECK(live_project_id=project_id),
+    run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+    paused INTEGER NOT NULL CHECK(paused IN (0,1)),
+    lifecycle TEXT NOT NULL CHECK(lifecycle IN ('active','deleted','purging')),
+    created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),
+    updated_at INTEGER NOT NULL CHECK(updated_at BETWEEN 0 AND 9007199254740991),
+    last_activity_at INTEGER CHECK(last_activity_at BETWEEN 0 AND 9007199254740991),
+    revision TEXT NOT NULL CHECK(length(revision)>0),
+    retry_after INTEGER CHECK(retry_after BETWEEN 0 AND 9007199254740991),
+    lifecycle_error TEXT,
+    cancelled_by_deletion INTEGER NOT NULL CHECK(cancelled_by_deletion IN (0,1)),
+    agent_name TEXT,
+    project_name TEXT,
+    native_principals TEXT CHECK(native_principals IS NULL OR json_valid(native_principals)),
+    native_authority_nodes TEXT CHECK(native_authority_nodes IS NULL OR json_valid(native_authority_nodes)),
+    native_parent_run_id TEXT,
+    native_parent_access TEXT,
+    native_provenance_unknown INTEGER CHECK(native_provenance_unknown IN (0,1)),
+    native_plugin_grants TEXT CHECK(native_plugin_grants IS NULL OR json_valid(native_plugin_grants)) ,
+    environment_state TEXT CHECK(environment_state ='expired'),
+    environment_expired_at INTEGER CHECK(environment_expired_at BETWEEN 0 AND 9007199254740991),
+    environment_error TEXT,
+    environment_retry_after INTEGER CHECK(environment_retry_after BETWEEN 0 AND 9007199254740991),
+    persisted_at INTEGER NOT NULL
+);
+INSERT INTO conversations(id,slug,title,agent_id,live_agent_id,project_id,live_project_id,run_id,paused,lifecycle,created_at,updated_at,last_activity_at,revision,retry_after,lifecycle_error,cancelled_by_deletion,agent_name,project_name,native_principals,native_authority_nodes,native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,environment_state,environment_expired_at,environment_error,environment_retry_after,persisted_at)
+SELECT * FROM temp.v42_conversations;
+DROP TABLE temp.v42_conversations;
+CREATE UNIQUE INDEX conversations_run ON conversations(run_id) WHERE run_id IS NOT NULL;
+CREATE INDEX conversations_live_agent ON conversations(live_agent_id) WHERE live_agent_id IS NOT NULL;
+CREATE INDEX conversations_live_project ON conversations(live_project_id) WHERE live_project_id IS NOT NULL;
+CREATE INDEX conversations_updated ON conversations(persisted_at DESC,id);
+
 PRAGMA user_version=42;

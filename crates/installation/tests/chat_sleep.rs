@@ -304,8 +304,8 @@ async fn scheduled_continuation_rechecks_permissions_before_reusing_the_workspac
 }
 
 #[tokio::test]
-async fn user_input_cancel_and_trash_prevent_obsolete_wakeups() {
-    for action in ["message", "cancel", "trash", "failure"] {
+async fn user_input_cancel_and_deletion_prevent_obsolete_wakeups() {
+    for action in ["message", "cancel", "delete", "failure"] {
         let f = Fixture::new().await;
         f.schedule().await;
         f.finish().await;
@@ -318,13 +318,9 @@ async fn user_input_cancel_and_trash_prevent_obsolete_wakeups() {
                     .unwrap();
             }
             "cancel" => f.service.worker.cancel(&f.service, &f.run).await.unwrap(),
-            "trash" => {
-                assert!(f.service.chat_trash(&f.chat, false).await.is_err());
-                f.service.chat_trash(&f.chat, true).await.unwrap();
-                assert_eq!(
-                    f.service.chat_restore(&f.chat).await.unwrap_err().status,
-                    410
-                );
+            "delete" => {
+                assert!(f.service.chat_delete(&f.chat, false).await.is_err());
+                f.service.chat_delete(&f.chat, true).await.unwrap();
             }
             "failure" => {
                 f.service
@@ -343,7 +339,7 @@ async fn user_input_cancel_and_trash_prevent_obsolete_wakeups() {
         }
         let detail = f.tick().await;
         assert!(detail["wakeup"].is_null(), "{action}: {detail}");
-        if action == "trash" {
+        if action == "delete" {
             assert_eq!(
                 f.service.store.run(&f.run).await.unwrap()["status"],
                 "succeeded"

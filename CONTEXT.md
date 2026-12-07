@@ -119,11 +119,9 @@ Ensemble des fichiers, outils installés et données conservés pour le travail 
 **Expiration de l’environnement** :
 Suppression de l’environnement de travail d’une conversation, après inactivité, lors d’un changement de node, de la révocation de sa node ou d’une migration du stockage. La conversation conserve son historique, ses pièces jointes et ses artefacts ; son prochain tour démarre un environnement vide.
 
-**Conversation à la corbeille** :
-Une conversation supprimée par l’utilisateur, masquée pendant l’effacement définitif de ses données associées. Les nouvelles suppressions sont irréversibles immédiatement ; seules les conversations déjà à la corbeille avant ce changement conservent leur délai de récupération initial.
-
-**Récupération depuis la corbeille** :
-Retour d’une conversation à l’état actif, sans relancer l’agent, les envois annulés ni les liens publics révoqués.
+**Conversation supprimée** :
+Une conversation que l’utilisateur a supprimée, masquée immédiatement pendant l’effacement définitif de ses données associées. La suppression est irréversible : il n’existe ni corbeille ni récupération.
+_Avoid_ : corbeille, conversation à la corbeille
 
 **Agent de code** :
 Le moteur qui exécute le travail d’un agent : Codex (OpenAI), Claude Code (Anthropic), OpenCode ou Antigravity (Google). Chaque agent en choisit un, et une conversation peut en changer d’un message à l’autre. Quand un quota bloque la demande en cours, l’utilisateur peut choisir un autre agent de code disposant d’un compte disponible pour reprendre cette même demande avec son historique et ses fichiers.

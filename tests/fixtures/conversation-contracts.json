@@ -95,13 +95,12 @@
     },
     {
       "id": "00000000-0000-4000-8000-000000000001",
-      "title": "Retained trash",
+      "title": "Deleted",
       "agentId": "00000000-0000-4000-8000-000000000001",
       "projectId": null,
       "runId": null,
       "projectName": null,
-      "lifecycle": "trash",
-      "purgeAt": 9007199254740991,
+      "lifecycle": "deleted",
       "paused": true,
       "questions": [],
       "messages": []
@@ -156,7 +155,7 @@
     },
     {
       "id": "00000000-0000-4000-8000-000000000001",
-      "purgeAt": -1
+      "lifecycle": "trash"
     },
     {
       "id": "00000000-0000-4000-8000-000000000001",

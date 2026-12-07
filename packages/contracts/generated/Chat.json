@@ -2602,7 +2602,7 @@
     },
     "lifecycle": {
       "default": "active",
-      "pattern": "^(active|trash|purging)$",
+      "pattern": "^(active|deleted|purging)$",
       "type": "string"
     },
     "lifecycleError": {
@@ -2701,16 +2701,6 @@
         "null"
       ]
     },
-    "purgeAt": {
-      "default": null,
-      "format": "int64",
-      "maximum": 9007199254740991,
-      "minimum": 0,
-      "type": [
-        "integer",
-        "null"
-      ]
-    },
     "questions": {
       "default": [],
       "items": {
@@ -2750,16 +2740,6 @@
         }
       ],
       "default": null
-    },
-    "restoredAt": {
-      "default": null,
-      "format": "int64",
-      "maximum": 9007199254740991,
-      "minimum": 0,
-      "type": [
-        "integer",
-        "null"
-      ]
     },
     "revision": {
       "default": "",
@@ -2844,16 +2824,6 @@
     "title": {
       "default": "",
       "type": "string"
-    },
-    "trashedAt": {
-      "default": null,
-      "format": "int64",
-      "maximum": 9007199254740991,
-      "minimum": 0,
-      "type": [
-        "integer",
-        "null"
-      ]
     },
     "turnReturned": {
       "description": "The last turn's own message went back to its author: that turn cannot be resumed,\nand sending the message again continues the conversation (ADR-0091).",

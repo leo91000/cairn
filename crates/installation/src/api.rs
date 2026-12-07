@@ -399,12 +399,10 @@ async fn chat_command(s: &Arc<Service>, input: &Input, name: &str, args: Value) 
 async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result<Option<Value>> {
     let confirmed = input.body["confirm"] == true;
     let result = match route {
-        ("GET", ["chats"]) => {
-            let view = input.query.get("view").map_or("active", String::as_str);
-            s.chat_list_view(view, crate::reads::account(input)?)
-                .await?
-                .into()
-        }
+        ("GET", ["chats"]) => s
+            .active_chat_list(crate::reads::account(input)?)
+            .await?
+            .into(),
         ("DELETE", ["chats", id]) => {
             chat_command(
                 s,
@@ -436,9 +434,6 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         }
         ("POST", ["chats", id, "compact"]) => {
             chat_command(s, input, "compact_chat", json!({ "chatId": id })).await?
-        }
-        ("POST", ["chats", id, "restore"]) => {
-            chat_command(s, input, "restore_chat", json!({ "chatId": id })).await?
         }
         ("POST", ["chats", id, "pause"]) => {
             chat_command(

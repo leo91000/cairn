@@ -69,8 +69,6 @@ data class Chat(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val provider: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val purgeAt: Long? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val questions: List<ChatQuestion> = listOf(),
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val readAt: Long? = null,
@@ -78,8 +76,6 @@ data class Chat(
     val requestedBy: ConversationRequester? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val requester: ChatRequester? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val restoredAt: Long? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val revision: String = "",
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
@@ -103,8 +99,6 @@ data class Chat(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val title: String = "",
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val trashedAt: Long? = null,
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val turnReturned: Boolean? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val unread: Boolean = false,
@@ -125,21 +119,18 @@ data class Chat(
         environmentState?.let { require(Regex("^expired\$").containsMatchIn(it)) }
         finishedAt?.let { require(it in 0L..9007199254740991L) }
         lastActivityAt?.let { require(it in 0L..9007199254740991L) }
-        require(Regex("^(active|trash|purging)\$").containsMatchIn(lifecycle))
+        require(Regex("^(active|deleted|purging)\$").containsMatchIn(lifecycle))
         require(pendingQuestions >= 0L)
         require(pendingSideQuestions >= 0L)
         provider?.let {
             require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
         }
-        purgeAt?.let { require(it in 0L..9007199254740991L) }
         readAt?.let { require(it in 0L..9007199254740991L) }
-        restoredAt?.let { require(it in 0L..9007199254740991L) }
         snoozedUntil?.let { require(it in 1L..9007199254740991L) }
         require(
             Regex("^(idle|queued|running|waiting|succeeded|failed|cancelled|interrupted)\$")
                 .containsMatchIn(status)
         )
-        trashedAt?.let { require(it in 0L..9007199254740991L) }
         require(updatedAt in 0L..9007199254740991L)
     }
 }

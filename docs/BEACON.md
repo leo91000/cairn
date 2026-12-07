@@ -372,7 +372,7 @@ on the beacon origin. The installation retains file bytes, share-token
 verification and revocation. The public request carries no account identity,
 cookie or bearer credential through the relay, and permits only GET/HEAD of
 that file. Recipients need no session. Revoking visibility or moving a
-conversation to trash invalidates the link; republication creates a new link.
+deleting the conversation invalidates the link; republication creates a new link.
 An offline installation returns 503 with an explicit offline message.
 
 Beacon imposes no-store, nosniff, a sandbox CSP, no-referrer and

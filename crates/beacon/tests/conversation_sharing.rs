@@ -226,7 +226,7 @@ async fn deleting_a_conversation_revokes_its_link_and_files() {
     let response = change(&relay, &chat, reqwest::Method::PUT, json!({})).await;
     assert_eq!(response.status(), StatusCode::OK);
     let share: Value = response.json().await.unwrap();
-    relay.installation.chat_trash(&chat, true).await.unwrap();
+    relay.installation.chat_delete(&chat, true).await.unwrap();
     let url = share["publicUrl"].as_str().unwrap();
     for path in [url.to_owned(), format!("{url}/artifacts/{artifact}")] {
         let response = relay.app.client.get(path).send().await.unwrap();

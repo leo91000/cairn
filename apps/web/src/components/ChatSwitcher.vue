@@ -6,10 +6,9 @@ import {
   onMounted,
   ref,
   useId,
-  watch,
 } from 'vue'
 import { canUseAgent } from '../agent-use'
-import { api, state } from '../api'
+import { state } from '../api'
 import { waitTarget } from '../chat-wait'
 import {
   Clock,
@@ -25,50 +24,13 @@ import { iconButton } from '../ui'
 import { chatPath } from '../workspace-links'
 import ConversationDeletion from './ConversationDeletion.vue'
 import Icon from './Icon.vue'
-import VirtualSelect from './VirtualSelect.vue'
 
 // The anchor is resolved when used: a breakpoint change can hide the trigger that opened it.
 const props = defineProps<{ chats: ChatView[], selected?: string, anchor?: () => HTMLElement | undefined }>()
 const emit = defineEmits<{ close: [], create: [event: MouseEvent], deleted: [id: string] }>()
 const dialog = ref<HTMLDialogElement>()
 const query = ref('')
-const view = defineModel<'active' | 'trash'>('view', { default: 'active' })
-const views = [
-  { value: 'active', label: 'Active conversations' },
-  { value: 'trash', label: 'Trash' },
-]
-const other = ref<ChatView[]>([])
-const loading = ref(false)
-const error = ref('')
 const confirmation = ref<ChatView>()
-const conversations = computed(() => view.value === 'active' ? props.chats : other.value)
-let request = 0
-
-async function load() {
-  const sequence = ++request
-  error.value = ''
-  if (view.value === 'active') {
-    loading.value = false
-    return
-  }
-
-  loading.value = true
-  try {
-    const result = await api<ChatView[]>(`/chats?view=${view.value}`)
-    if (sequence === request)
-      other.value = result
-  }
-  catch (e) {
-    if (sequence === request)
-      error.value = (e as Error).message
-  }
-  finally {
-    if (sequence === request)
-      loading.value = false
-  }
-}
-
-watch([view, () => props.chats], load, { immediate: true })
 
 const titleId = useId()
 const previous = document.activeElement as HTMLElement | null
@@ -77,7 +39,7 @@ const groups = computed(() => {
   today.setHours(0, 0, 0, 0)
   const yesterday = new Date(today)
   yesterday.setDate(today.getDate() - 1)
-  const filtered = conversations.value.filter(chat => `${chat.title} ${chat.agentName} ${chat.projectName ?? ''}`.toLocaleLowerCase().includes(query.value.trim().toLocaleLowerCase()))
+  const filtered = props.chats.filter(chat => `${chat.title} ${chat.agentName} ${chat.projectName ?? ''}`.toLocaleLowerCase().includes(query.value.trim().toLocaleLowerCase()))
   return [
     { title: 'Today', chats: filtered.filter(chat => chat.updatedAt >= +today) },
     { title: 'Yesterday', chats: filtered.filter(chat => chat.updatedAt >= +yesterday && chat.updatedAt < +today) },
@@ -126,7 +88,7 @@ function time(timestamp: number) {
         <div aria-hidden="true" class="mx-auto mb-4 hidden h-1 w-9 shrink-0 rounded-full bg-muted/40 phone:block" />
         <header class="mb-4 flex shrink-0 items-center justify-between gap-3">
           <h2 :id="titleId" class="flex items-center gap-2">
-            Conversations <span class="text-xs font-normal text-muted">{{ conversations.length }}</span>
+            Conversations <span class="text-xs font-normal text-muted">{{ chats.length }}</span>
           </h2>
           <button :class="iconButton" aria-label="Close conversations" @click="emit('close')">
             <Icon :name="X" :size="19" />
@@ -135,22 +97,6 @@ function time(timestamp: number) {
         <button class="mb-4 flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-lg bg-accent px-3 py-2 text-xs font-semibold text-canvas" @click="emit('create', $event)">
           <Icon :name="Plus" :size="17" />New conversation
         </button>
-        <div class="mb-3 flex shrink-0 items-center justify-end">
-          <VirtualSelect
-            :model-value="view"
-            label="Conversation view"
-            :options="views"
-            compact
-            hide-label
-            @update:model-value="view = $event as 'active' | 'trash'"
-          />
-        </div>
-        <p v-if="error" role="alert" class="mb-3 text-xs text-danger">
-          {{ error }}
-        </p>
-        <p v-if="loading" role="status" class="mb-3 text-xs text-muted">
-          Loading…
-        </p>
         <label class="relative mb-4 block shrink-0">
           <Icon :name="Search" :size="16" class="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-muted" />
           <input
@@ -163,7 +109,7 @@ function time(timestamp: number) {
           >
         </label>
         <nav aria-label="Recent conversations" class="min-h-0 flex-1 overflow-auto overscroll-contain px-1 [scrollbar-width:thin]">
-          <p v-if="!conversations.length && !loading" class="px-2 py-6 text-center text-xs text-muted">
+          <p v-if="!chats.length" class="px-2 py-6 text-center text-xs text-muted">
             Your conversations will appear here.
           </p>
           <p v-else-if="!groups.length" role="status" class="px-2 py-6 text-center text-xs text-muted">
@@ -192,7 +138,7 @@ function time(timestamp: number) {
                 <time :datetime="new Date(chat.updatedAt).toISOString()" class="shrink-0 pt-1 text-[10px] text-muted">{{ time(chat.updatedAt) }}</time>
               </RouterLink>
               <button
-                v-if="view !== 'trash' && canUseAgent(state.usableAgents, chat.agentId)"
+                v-if="canUseAgent(state.usableAgents, chat.agentId)"
                 :aria-label="`Delete ${chat.title}`"
                 class="mt-2 flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[11px] text-muted hover:bg-danger-surface hover:text-danger focus-visible:outline-2 focus-visible:outline-accent"
                 @click="confirmation = chat"
@@ -211,7 +157,7 @@ function time(timestamp: number) {
       v-if="confirmation"
       :chat="confirmation"
       @close="confirmation = undefined"
-      @deleted="id => { confirmation = undefined; emit('deleted', id); load() }"
+      @deleted="id => { confirmation = undefined; emit('deleted', id) }"
     />
   </Teleport>
 </template>

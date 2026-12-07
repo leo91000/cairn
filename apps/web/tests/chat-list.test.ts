@@ -152,9 +152,9 @@ it('retries only pending draft confirmations after the server delay and backs of
 
   const scope = captureWorkspaceDraftScope(state.accountId, state.installationId)
   const deleted = workspaceDraftKey(scope, 'deleted', '', '')
-  const trash = workspaceDraftKey(scope, 'trash', '', '')
+  const active = workspaceDraftKey(scope, 'active', '', '')
   entries.set(deleted, 'Deleted draft')
-  entries.set(trash, 'Recoverable draft')
+  entries.set(active, 'Active draft')
   const attempts = [
     new ApiError('Rate limited', 429, true, '3'),
     new ApiError('Unavailable', 503),
@@ -164,7 +164,7 @@ it('retries only pending draft confirmations after the server delay and backs of
   const request = vi.mocked(apiOnce).mockImplementation(async (path) => {
     if (path === '/chats/deleted')
       throw attempts.shift()
-    return {} as never
+    return { lifecycle: 'active' } as never
   })
   const calls = (id: string) => request.mock.calls.filter(([path]) => path === `/chats/${id}`).length
 
@@ -173,7 +173,7 @@ it('retries only pending draft confirmations after the server delay and backs of
     publishChats([])
     await vi.advanceTimersByTimeAsync(0)
     expect(calls('deleted')).toBe(1)
-    expect(calls('trash')).toBe(1)
+    expect(calls('active')).toBe(1)
 
     for (const [delay, beforeRetry] of [[3000, 1], [2000, 2], [4000, 3]] as const) {
       await vi.advanceTimersByTimeAsync(delay - 1)
@@ -188,8 +188,8 @@ it('retries only pending draft confirmations after the server delay and backs of
     }
 
     expect(entries.has(deleted)).toBe(false)
-    expect(entries.get(trash)).toBe('Recoverable draft')
-    expect(calls('trash')).toBe(1)
+    expect(entries.get(active)).toBe('Active draft')
+    expect(calls('active')).toBe(1)
   }
   finally {
     request.mockReset()
@@ -198,11 +198,10 @@ it('retries only pending draft confirmations after the server delay and backs of
   }
 })
 
-it('rechecks trashed drafts after their purge deadline or recheck cap and clears purged records', async () => {
+it('drops drafts of deleted conversations at once, whether or not cleanup has claimed them', async () => {
   vi.resetModules()
   vi.useFakeTimers()
-  vi.setSystemTime(new Date('2026-12-05T10:00:00Z'))
-  const { apiOnce, ApiError, state } = await import('../src/api')
+  const { apiOnce, state } = await import('../src/api')
   const { publishChats } = await import('../src/chat-list')
   const { captureWorkspaceDraftScope, workspaceDraftKey } = await import('../src/workspace-drafts')
   const entries = new Map<string, string>()
@@ -215,28 +214,14 @@ it('rechecks trashed drafts after their purge deadline or recheck cap and clears
   })
 
   const scope = captureWorkspaceDraftScope(state.accountId, state.installationId)
-  const expiring = workspaceDraftKey(scope, 'expiring', '', '')
-  const earlyPurge = workspaceDraftKey(scope, 'early-purge', '', '')
+  const deleted = workspaceDraftKey(scope, 'deleted', '', '')
   const purging = workspaceDraftKey(scope, 'purging', '', '')
-  entries.set(expiring, 'Draft waiting for purge deadline')
-  entries.set(earlyPurge, 'Draft deleted early on another device')
-  entries.set(purging, 'Draft already purging')
+  entries.set(deleted, 'Draft of a deleted conversation')
+  entries.set(purging, 'Draft of a conversation being purged')
 
-  const start = Date.now()
-  let expiringGone = false
-  let earlyPurgeGone = false
   const request = vi.mocked(apiOnce).mockImplementation(async (path) => {
-    if (path === '/chats/expiring') {
-      if (expiringGone)
-        throw new ApiError('Chat not found', 404)
-      return { id: 'expiring', lifecycle: 'trash', purgeAt: start + 5000 } as never
-    }
-
-    if (path === '/chats/early-purge') {
-      if (earlyPurgeGone)
-        throw new ApiError('Chat not found', 404)
-      return { id: 'early-purge', lifecycle: 'trash', purgeAt: start + 86_400_000 } as never
-    }
+    if (path === '/chats/deleted')
+      return { id: 'deleted', lifecycle: 'deleted' } as never
 
     if (path === '/chats/purging')
       return { id: 'purging', lifecycle: 'purging' } as never
@@ -248,40 +233,15 @@ it('rechecks trashed drafts after their purge deadline or recheck cap and clears
   try {
     publishChats([])
     await vi.advanceTimersByTimeAsync(0)
-    expect(calls('expiring')).toBe(1)
-    expect(calls('early-purge')).toBe(1)
+    expect(calls('deleted')).toBe(1)
     expect(calls('purging')).toBe(1)
+    expect(entries.has(deleted)).toBe(false)
     expect(entries.has(purging)).toBe(false)
-    expect(entries.get(expiring)).toBe('Draft waiting for purge deadline')
-    expect(entries.get(earlyPurge)).toBe('Draft deleted early on another device')
 
-    await vi.advanceTimersByTimeAsync(4999)
-    expect(calls('expiring')).toBe(1)
-    expect(calls('early-purge')).toBe(1)
-
-    // Without any new Fil snapshot, the idle timer fires at the purge deadline; if the server
-    // is still sweeping, keep the draft and back off before rechecking automatically.
-    await vi.advanceTimersByTimeAsync(1)
-    expect(calls('expiring')).toBe(2)
-    expect(entries.get(expiring)).toBe('Draft waiting for purge deadline')
-
-    expiringGone = true
-    await vi.advanceTimersByTimeAsync(999)
-    expect(calls('expiring')).toBe(2)
-
-    await vi.advanceTimersByTimeAsync(1)
-    expect(calls('expiring')).toBe(3)
-    expect(entries.has(expiring)).toBe(false)
-
-    // Even with a distant purge deadline and an idle stream, another device's early Delete now
-    // is observed automatically at the recheck cap.
-    earlyPurgeGone = true
-    await vi.advanceTimersByTimeAsync(53_999)
-    expect(calls('early-purge')).toBe(1)
-
-    await vi.advanceTimersByTimeAsync(1)
-    expect(calls('early-purge')).toBe(2)
-    expect(entries.has(earlyPurge)).toBe(false)
+    // Deletion is irreversible: nothing is left to recheck.
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(calls('deleted')).toBe(1)
+    expect(calls('purging')).toBe(1)
   }
   finally {
     request.mockReset()

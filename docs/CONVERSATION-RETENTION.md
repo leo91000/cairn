@@ -94,10 +94,9 @@ The manager requires the acknowledgement that matches the retirement identity.
 Controller deletion without an identity requires `permanentlyDeleted: true` and is
 reserved for irreversible conversation purge. Manual whole stale-disk cleanup uses
 the same durable queue and rechecks current ownership in its writer transaction.
-Revocation also expires the retained environments of trashed conversations that
-can still be restored before their deadline. It keeps those conversations trashed
-and paused without extending that deadline. New conversation deletion retains ADR-0041 behavior with no recovery
-window.
+Revocation also expires the environment of a deleted conversation that cleanup
+has not yet claimed, and keeps it deleted and paused. Deletion follows ADR-0041:
+it is immediate and irreversible.
 
 After expiration, send a new message to recreate the environment, and resume the
 queue if it is still paused after a successful turn. The same conversation and run retain their history and artifacts;

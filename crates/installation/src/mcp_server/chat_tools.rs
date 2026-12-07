@@ -2,7 +2,7 @@
 use crate::{
     chats,
     config::now,
-    conversation_lifecycle::{in_view, require_active},
+    conversation_lifecycle::{is_active, require_active},
     error::{Error, Result, required},
     installation_mcp::management_authorization,
     service::Service,
@@ -70,7 +70,7 @@ fn summary(chat: &Value) -> Result<Value> {
 fn list(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
     let mut chats = chats::list_all(db)?;
     chats.retain(|chat| {
-        in_view(chat, text(args, "view"))
+        is_active(chat)
             && (args["agentId"].is_null() || chat["agentId"] == args["agentId"])
             && (args["projectId"].is_null() || chat["projectId"] == args["projectId"])
     });
@@ -304,10 +304,8 @@ pub(crate) async fn invoke(
     member_account: Option<String>,
 ) -> Result<Value> {
     let origin = crate::native::policy::origin();
-    let control = matches!(
-        name,
-        "restore_chat" | "resume_chat" | "switch_chat_coding_agent"
-    ) || (name == "set_chat_paused" && args["paused"] != true);
+    let control = matches!(name, "resume_chat" | "switch_chat_coding_agent")
+        || (name == "set_chat_paused" && args["paused"] != true);
     if origin.known() {
         match name {
             "create_chat" => {
@@ -344,7 +342,7 @@ pub(crate) async fn invoke(
                     crate::agent_access::authorize_member_agent_in(db, &account, &agent)
                 })
             }
-            "delete_chat" | "restore_chat" => {
+            "delete_chat" => {
                 let chat_id = text(&args, "chatId").to_owned();
                 authorize.with_guard(move |db: &Db<'_>| {
                     crate::agent_access::authorize_member_chat_agent_in(db, &account, &chat_id)
@@ -486,11 +484,6 @@ pub(crate) async fn invoke(
         s.worker.notify();
         return Ok(result);
     }
-    if name == "restore_chat" {
-        return s
-            .chat_restore_live(text(&args, "chatId"), commit_authority)
-            .await;
-    }
     if name == "resume_chat" {
         let input: cairn_contracts::ResumeChatInput =
             serde_json::from_value(args).map_err(|error| Error::bad(error.to_string()))?;
@@ -622,7 +615,7 @@ pub(crate) async fn invoke(
     }
     if name == "delete_chat" {
         return s
-            .chat_trash_live(
+            .chat_delete_live(
                 text(&args, "chatId"),
                 args["confirm"] == true,
                 commit_authority,

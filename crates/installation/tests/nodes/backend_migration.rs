@@ -1513,7 +1513,7 @@ async fn failed_manager_erasure_allows_destination_admission_and_preserves_its_n
 }
 
 #[tokio::test]
-async fn revocation_expires_retained_legacy_trash_without_resuming_it() {
+async fn revocation_expires_a_deleted_conversation_without_resuming_it() {
     let change = Change::new(RunStatus::Succeeded).await;
     let chat = change.chat.clone();
     change
@@ -1522,11 +1522,8 @@ async fn revocation_expires_retained_legacy_trash_without_resuming_it() {
         .store
         .transaction(move |db| {
             let mut chat = db.conversation(&chat)?.unwrap();
-            chat.lifecycle = cairn_contracts::ConversationLifecycle::Trash;
-            chat.previous_lifecycle = Some(cairn_contracts::ConversationLifecycle::Active);
+            chat.lifecycle = cairn_contracts::ConversationLifecycle::Deleted;
             chat.paused = true;
-            chat.trashed_at = Some(now() - 86_400_000);
-            chat.purge_at = Some(now() + 29 * 86_400_000);
             db.save_conversation(&chat)?;
             Ok(())
         })
@@ -1549,7 +1546,7 @@ async fn revocation_expires_retained_legacy_trash_without_resuming_it() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(retained["lifecycle"], "trash");
+    assert_eq!(retained["lifecycle"], "deleted");
     assert_eq!(retained["paused"], true);
     assert_eq!(retained["environmentState"], "expired");
     assert_eq!(
@@ -1579,29 +1576,6 @@ async fn revocation_expires_retained_legacy_trash_without_resuming_it() {
             .is_null()
     );
     assert!(change.owner.run(&change.run).await["sessionId"].is_null());
-    let (status, restored) = change
-        .owner
-        .send(
-            "POST",
-            &format!("/api/chats/{}/restore", change.chat),
-            json!({}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{restored}");
-    assert_eq!(restored["environmentState"], "expired");
-    let (status, selected) = change.move_to(json!({ "nodeId":change.destination })).await;
-    assert_eq!(status, StatusCode::OK, "{selected}");
-    let run = change.owner.run(&change.run).await;
-    let attempt = id();
-    assert_eq!(
-        placement::reserve(&change.owner.service, &run, &attempt)
-            .await
-            .unwrap()["nodeId"],
-        change.destination
-    );
-    placement::release(&change.owner.service, &attempt)
-        .await
-        .unwrap();
 }
 
 #[tokio::test]
