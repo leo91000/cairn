@@ -17,7 +17,6 @@ pub mod placement;
 pub mod relay;
 pub mod run_placement;
 pub(crate) mod settings;
-pub mod snapshots;
 pub mod storage;
 pub mod transport;
 pub mod workspace;

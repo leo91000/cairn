@@ -17,7 +17,6 @@ path = "src/main.rs"
 name = "native_storage_qualifier"
 
 [dependencies]
-cairn-block-storage = { workspace = true }
 cairn-code-mode = { workspace = true }
 cairn-contracts = { workspace = true }
 cairn-protocol = { workspace = true }
@@ -100,7 +99,6 @@ image = { version = "0.25", default-features = false, features = [
 async-trait = { workspace = true }
 blake3 = "1.8.7"
 flate2 = { workspace = true }
-lru = "0.18.5"
 tokio-tungstenite = { workspace = true, features = [ "rustls-tls-webpki-roots" ] }
 tower = { workspace = true, features = [ "util" ] }
 webrtc = { workspace = true, features = [
