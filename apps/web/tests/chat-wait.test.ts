@@ -429,6 +429,15 @@ describe('scheduled waits', () => {
     const waiting = { ...chat('chat', { wakeup: wakeup() }), run: { status: 'succeeded' } }
     expect(liveWakeup(waiting)).toEqual(wakeup())
     expect(liveWakeup({ ...waiting, run: { status: 'failed' } })).toBeNull()
+    // A turn stopped to resume its wait keeps it until the continuation starts.
+    const stopping = {
+      wakeupId: 'wake',
+      state: 'stopping' as const,
+      idleSince: 0,
+      requestedAt: 1,
+    }
+    expect(liveWakeup({ ...waiting, run: { status: 'cancelled' }, waitResume: stopping })).toEqual(wakeup())
+    expect(liveWakeup({ ...waiting, run: { status: 'cancelled' }, waitResume: { ...stopping, wakeupId: 'other' } })).toBeNull()
     expect(liveWakeup({ ...waiting, lifecycle: 'trash' })).toBeNull()
     expect(waitOutcome({
       state: 'completed',

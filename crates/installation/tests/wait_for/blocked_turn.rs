@@ -433,3 +433,56 @@ async fn an_executing_turn_is_stopped_through_its_worker_before_the_wait_resumes
     assert!(text(&resumed["run"]["chatExecution"], "text").contains(&job));
     assert_eq!(resumed["paused"], false);
 }
+
+#[tokio::test]
+async fn input_the_stopped_turn_claimed_keeps_an_ordinary_stop() {
+    let f = Fixture::new().await;
+    let follow_up = id();
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": follow_up, "text": "Afterwards, tidy up", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
+    f.finished_job().await;
+    f.age_wait().await;
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    // Whatever claimed it, input the stopped turn may have read is never replayed implicitly:
+    // the wait gives way to the ordinary Stop handling, which holds it behind a pause.
+    let chat = f.chat.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "UPDATE chat_messages SET status='sending' WHERE chat_id=? AND id=?",
+                [chat, follow_up],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f.tick().await;
+    let stopped = f.tick().await;
+    assert!(stopped["wakeup"].is_null(), "{stopped}");
+    assert_eq!(stopped["paused"], true);
+    assert_ne!(stopped["run"]["status"], "queued");
+}
+
+#[tokio::test]
+async fn a_new_silence_after_progress_is_announced_again() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.tick().await;
+    assert_eq!(f.blocked_announcements().await.len(), 1);
+    f.record(
+        EventKind::ItemCompleted,
+        json!({ "item": { "id": "late", "type": "agent_message", "text": "Still here" } }),
+    )
+    .await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+    f.tick().await;
+    assert_eq!(f.blocked_announcements().await.len(), 2);
+}

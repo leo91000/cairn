@@ -262,6 +262,11 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
             json!({ "provider": "claude" }),
         ),
         ("POST", format!("/api/chats/{chat}/resume"), json!({})),
+        (
+            "POST",
+            format!("/api/chats/{chat}/wait/resume"),
+            json!({ "wakeupId": "wait" }),
+        ),
         ("POST", format!("/api/runs/{run}/resume"), json!({})),
         ("POST", format!("/api/runs/{run}/cleanup"), json!({})),
         ("POST", format!("/api/runs/{chat_run}/resume"), json!({})),

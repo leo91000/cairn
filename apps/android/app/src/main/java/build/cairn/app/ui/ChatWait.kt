@@ -398,8 +398,10 @@ internal fun waitCountdown(wakeup: ChatWakeup, now: Long = System.currentTimeMil
 internal fun liveWakeup(chat: Chat?): ChatWakeup? {
     val wakeup = chat?.wakeup ?: return null
     val status = chat.run?.status ?: chat.status
-    if (chat.lifecycle != "active" || status in setOf("failed", "interrupted", "cancelled"))
-        return null
+    if (chat.lifecycle != "active") return null
+    // A turn stopped to resume its wait keeps that wait.
+    if (chat.waitResume?.wakeupId == wakeup.id) return wakeup
+    if (status in setOf("failed", "interrupted", "cancelled")) return null
     return wakeup
 }
 

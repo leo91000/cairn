@@ -11,8 +11,8 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// A turn that showed no progress for this long after its wait's result or deadline
-/// arrived blocks the continuation. Heartbeats and Cairn's own records are not progress.
+/// A turn whose last progress (or the wait's registration) is this old blocks its ready
+/// wait. Heartbeats and Cairn's own records are not progress.
 pub(crate) const BLOCKED_AFTER_MS: i64 = 10 * 60_000;
 
 /// Kept long enough to outlast a slow stop; a newer wakeup or run never matches it.
@@ -48,9 +48,15 @@ fn takeover(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<Option<Take
 }
 
 /// Whether an explicit resume of this run's wakeup is under way: the run ending
-/// stopped is then the takeover, not a failure that cancels the wait.
+/// stopped is then the takeover, not a failure that cancels the wait. Input the stopped
+/// turn claimed keeps an ordinary Stop's handling instead: it is never replayed implicitly.
 pub(crate) fn takeover_pending(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
-    Ok(chat.lifecycle == ConversationLifecycle::Active && takeover(db, chat, run)?.is_some())
+    Ok(chat.lifecycle == ConversationLifecycle::Active
+        && takeover(db, chat, run)?.is_some()
+        && !db
+            .conversation_messages(&chat.id)?
+            .iter()
+            .any(|message| message.status == MessageStatus::Sending))
 }
 
 /// The turn that blocked an explicitly resumed wakeup has ended, and Cairn released it:
@@ -161,12 +167,14 @@ fn turn_activity(
     // only when the turn would otherwise block.
     let covered = progress.as_ref().is_some_and(|progress| progress.complete);
     if !activity.busy && !covered && time.saturating_sub(activity.at) >= BLOCKED_AFTER_MS {
-        let since = progress
-            .as_ref()
-            .map_or(wakeup.created_at, |progress| progress.started_at);
+        // Only the current turn's records: its start is the latest turn boundary.
+        let start: i64 = db.0.prepare_cached(
+            "SELECT COALESCE(MAX(id),0) FROM events WHERE run_id=? AND (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true'))",
+        )?
+        .query_row([run_id], |row| row.get(0))?;
         activity.busy =
             db.0.prepare_cached(&format!(
-                "SELECT EXISTS(SELECT 1 FROM events s WHERE s.run_id=?1 AND s.created_at>=?2 \
+                "SELECT EXISTS(SELECT 1 FROM events s WHERE s.run_id=?1 AND s.id>?2 \
                  AND s.type IN ('item.started','item.updated') \
                  AND json_extract(s.payload,'$.item.type') IN {TOOL_ITEMS} \
                  AND coalesce(json_extract(s.payload,'$.item.status'),'in_progress') \
@@ -177,7 +185,7 @@ fn turn_activity(
                    AND (c.type='item.completed' OR json_extract(c.payload,'$.item.status') \
                      IN ('completed','failed','stopped','cancelled'))))"
             ))?
-            .query_row(rusqlite::params![run_id, since], |row| row.get(0))?;
+            .query_row(rusqlite::params![run_id, start], |row| row.get(0))?;
     }
     Ok(activity)
 }
@@ -360,6 +368,11 @@ fn blocked_key(chat_id: &str) -> String {
     format!("wait-blocked:{chat_id}")
 }
 
+/// One announcement per wakeup and silence: progress followed by a new silence is new.
+fn blocked_announcement(resume: &ChatWaitResume) -> String {
+    format!("{}:{}", resume.wakeup_id, resume.idle_since)
+}
+
 /// Records once per wakeup that its turn blocks it, so clients learn of a state that
 /// only time changes. The trace names identities and durations, never content.
 fn announce_blocked(db: &Db<'_>, chat_id: &str, time: i64) -> Result<()> {
@@ -372,17 +385,18 @@ fn announce_blocked(db: &Db<'_>, chat_id: &str, time: i64) -> Result<()> {
     else {
         return Ok(());
     };
+    let announcement = blocked_announcement(&resume);
     if db
         .kv(&blocked_key(chat_id))?
         .as_ref()
         .and_then(Value::as_str)
-        == Some(&resume.wakeup_id)
+        == Some(&announcement)
     {
         return Ok(());
     }
     db.set(
         &blocked_key(chat_id),
-        &resume.wakeup_id.clone().into(),
+        &announcement.into(),
         Some(time.saturating_add(TAKEOVER_RETENTION_MS)),
     )?;
     let run_id = crate::validation::text(&run, "id");
@@ -425,7 +439,7 @@ impl Service {
                     }
                     let announced = db.kv(&blocked_key(&chat.id))?;
                     Ok(announced.as_ref().and_then(Value::as_str)
-                        != state.as_ref().map(|state| state.wakeup_id.as_str()))
+                        != state.as_ref().map(blocked_announcement).as_deref())
                 }
             })
             .await?;

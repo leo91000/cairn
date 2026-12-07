@@ -240,11 +240,17 @@ export function waitCountdown(wakeup: Pick<ChatWakeup, 'condition' | 'wakeAt'>, 
 
 /**
  * The wakeup a conversation still honours: a failed or interrupted turn never resumes it, even
- * when the record lingers. A paused conversation keeps it.
+ * when the record lingers, unless it was stopped to resume that wait. A paused conversation
+ * keeps it.
  */
-export function liveWakeup(chat: (Pick<ChatView, 'wakeup' | 'lifecycle' | 'status'> & { run?: { status: string } | null }) | null | undefined) {
+export function liveWakeup(chat: (Pick<ChatView, 'wakeup' | 'lifecycle' | 'status'> & { run?: { status: string } | null, waitResume?: ChatWaitResume | null }) | null | undefined) {
   const status = chat?.run?.status ?? chat?.status
-  if (!chat?.wakeup || (chat.lifecycle && chat.lifecycle !== 'active') || ['failed', 'interrupted', 'cancelled'].includes(status ?? ''))
+  if (!chat?.wakeup || (chat.lifecycle && chat.lifecycle !== 'active'))
+    return null
+  // A turn stopped to resume its wait keeps that wait.
+  if (chat.waitResume?.wakeupId === chat.wakeup.id)
+    return chat.wakeup
+  if (['failed', 'interrupted', 'cancelled'].includes(status ?? ''))
     return null
   return chat.wakeup
 }

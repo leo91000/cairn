@@ -339,7 +339,9 @@ l’arrêt confirmé, la conversation reprend avec le résultat conservé, la m�
 session et le même espace de travail ; le texte de reprise demande à l’agent de
 vérifier les effets de ses dernières actions plutôt que de les rejouer. Les
 messages en file attendent la reprise. La demande est refusée pour un réveil
-changé ou un tour encore actif, et sa répétition est sans effet. Stop, un nouveau
+changé ou un tour encore actif ; sa répétition pendant l’arrêt ne refait rien, et
+après la reprise l’ancien réveil est refusé. Si le tour arrêté détenait une entrée
+déjà réclamée, l’arrêt suit la règle ordinaire de Stop. Stop, un nouveau
 message ou une reprise manuelle du run gardent leur sens et annulent l’attente.
 
 Les erreurs temporaires d’un plugin maintiennent l’attente jusqu’à la prochaine

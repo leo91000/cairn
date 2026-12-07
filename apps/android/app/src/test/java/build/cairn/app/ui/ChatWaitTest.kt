@@ -760,6 +760,17 @@ class ChatWaitTest {
             )
         )
         assertNull(liveWakeup(waiting.copy(lifecycle = "trash")))
+        // A turn stopped to resume its wait keeps it until the continuation starts.
+        val cancelled = waiting.copy(run = Run(id = "run", status = "cancelled", taskId = ""))
+        fun stopping(wakeupId: String) =
+            build.cairn.contracts.ChatWaitResume(
+                idleSince = 0,
+                requestedAt = 1,
+                state = "stopping",
+                wakeupId = wakeupId,
+            )
+        assertEquals(wakeup(), liveWakeup(cancelled.copy(waitResume = stopping("wake"))))
+        assertNull(liveWakeup(cancelled.copy(waitResume = stopping("other"))))
     }
 
     @Test
