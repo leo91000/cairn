@@ -2892,3 +2892,104 @@ async fn listing_rules_remains_consistent_during_concurrent_deletions() {
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["rules"], json!([]));
 }
+
+#[tokio::test]
+async fn start_or_steer_settings_reach_every_surface_with_the_same_checks() {
+    let f = granted().await;
+    let with = |key: Option<Value>, deduplication: Value| {
+        let mut action = json!({
+            "type": "startAgent", "agentId": MAIN_AGENT_ID,
+            "prompt": { "type": "literal", "value": "Resolve it." },
+            "ifBound": "steer", "deduplicationKey": deduplication,
+        });
+        if let Some(key) = key {
+            action["key"] = key;
+        }
+        let mut definition = definition(&f, MAIN_AGENT_ID);
+        definition["steps"] = json!([{ "type": "action", "id": "start", "action": action }]);
+        definition
+    };
+    let key = json!({ "type": "template", "text": "chat:{{payload.author}}" });
+    let pair = json!({ "type": "template", "text": "{{payload.author}}:1" });
+    let cases = [
+        (
+            with(None, pair.clone()),
+            vec![
+                "/steps/0/action/ifBound",
+                "/steps/0/action/deduplicationKey",
+            ],
+        ),
+        (
+            with(Some(key.clone()), json!({ "type": "literal", "value": "" })),
+            vec!["/steps/0/action/deduplicationKey"],
+        ),
+        (with(Some(key.clone()), pair.clone()), vec![]),
+    ];
+    let reader = common::relay_fixture::grant(&f.s, &["read"]).await;
+    for (definition, expected) in &cases {
+        let (status, http) = call(
+            &f,
+            OWNER,
+            "POST",
+            "/api/hook-rules/validate",
+            json!({ "definition": definition }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{http}");
+        let paths = |validated: &Value| {
+            validated["problems"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|problem| text(problem, "path").to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&http), *expected, "{http}");
+        for (endpoint, bearer) in [
+            ("/mcp", reader.as_str()),
+            ("/mcp-installation", f.bearer.as_str()),
+        ] {
+            let validated = f
+                .mcp(
+                    endpoint,
+                    bearer,
+                    "validate_hook_rule",
+                    json!({ "definition": definition }),
+                )
+                .await;
+            assert_ne!(
+                validated["result"]["isError"], true,
+                "{endpoint}: {validated}"
+            );
+            assert_eq!(
+                paths(mcp_result(&validated)),
+                *expected,
+                "{endpoint}: {validated}"
+            );
+        }
+    }
+
+    // The public MCP stores them for the owner, and every reader gets them back.
+    let manager = common::relay_fixture::grant(&f.s, &["read", "manage"]).await;
+    let created = f
+        .mcp(
+            "/mcp",
+            &manager,
+            "create_hook_rule",
+            json!({ "definition": with(Some(key), pair), "enabled": false }),
+        )
+        .await;
+    assert_ne!(created["result"]["isError"], true, "{created}");
+    let id = text(mcp_result(&created), "id").to_owned();
+    let (_, read) = call(
+        &f,
+        OWNER,
+        "GET",
+        &format!("/api/hook-rules/{id}"),
+        Value::Null,
+    )
+    .await;
+    let action = &read["definition"]["steps"][0]["action"];
+    assert_eq!(action["ifBound"], "steer", "{read}");
+    assert_eq!(action["deduplicationKey"]["text"], "{{payload.author}}:1");
+}

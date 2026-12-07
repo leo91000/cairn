@@ -174,6 +174,11 @@ local function labels(value: any): any
     return cairn.array(names)
 end
 
+-- A full commit SHA, or nil.
+local function sha(value: any): string?
+    return if type(value) == "string" and #value == 40 and string.match(value, "^%x+$") then string.lower(value) else nil
+end
+
 local function pull(value: any, repository: string, number: number?): any
     value = if type(value) == "table" then value else {}
     number = integer(value.number) or number
@@ -184,6 +189,8 @@ local function pull(value: any, repository: string, number: number?): any
         authorLogin = login(value.user),
         base = if type(value.base) == "table" then text(value.base.ref, 255) else nil,
         head = if type(value.head) == "table" then text(value.head.ref, 255) else nil,
+        baseSha = if type(value.base) == "table" then sha(value.base.sha) else nil,
+        headSha = if type(value.head) == "table" then sha(value.head.sha) else nil,
         draft = if type(value.draft) == "boolean" then value.draft else nil,
         body = text(value.body),
     }
@@ -241,13 +248,24 @@ local function translate(event: any, repository: string): (string?, any?)
         return payload.ref_type .. (if kind == "CreateEvent" then "-created" else "-deleted"),
             with(common, { name = ref, url = link(repository) })
     elseif kind == "PullRequestEvent" then
-        local names = { opened = "pull-request-opened", closed = "pull-request-closed", reopened = "pull-request-reopened" }
-        if not names[action] then
+        local names = {
+            opened = "pull-request-opened", closed = "pull-request-closed", reopened = "pull-request-reopened",
+            synchronize = "pull-request-synchronized", edited = "pull-request-base-changed",
+        }
+        local changes = if type(payload.changes) == "table" and type(payload.changes.base) == "table" then payload.changes.base else nil
+        if not names[action] or (action == "edited" and not changes) then
             return nil, nil
         end
         local values = pull(payload.pull_request, repository, integer(payload.number))
         if not values.number then
             return nil, nil
+        end
+        if action == "synchronize" then
+            values.before = sha(payload.before)
+            values.headSha = sha(payload.after) or values.headSha
+        elseif action == "edited" then
+            values.previousBase = if type(changes.ref) == "table" then text(changes.ref.from, 255) else nil
+            values.previousBaseSha = if type(changes.sha) == "table" then sha(changes.sha.from) else nil
         end
         if action == "closed" then
             local said = if type(payload.pull_request) == "table" then payload.pull_request else {}

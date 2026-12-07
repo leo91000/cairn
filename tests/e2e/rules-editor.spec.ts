@@ -190,11 +190,16 @@ test('starting an agent associates the event author and clears optional values',
   await signIn(page)
   await page.getByRole('button', { name: 'Edit Start a conversation', exact: true }).click()
   await page.getByRole('textbox', { name: 'External author (optional)', exact: true }).fill('payload.author')
+  await page.getByRole('combobox', { name: 'When the key already has a conversation', exact: true }).selectOption('steer')
+  await page.getByRole('textbox', { name: 'Deduplication key (optional)', exact: true }).fill('{{payload.channel}}:1')
   await page.getByRole('button', { name: 'Close the step', exact: true }).click()
+  await expect(page.getByText(/or steer its conversation/).first()).toBeVisible()
   await page.getByRole('button', { name: 'Save version', exact: true }).click()
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).version).toBe(2)
   const saved = await workspace.api(`/api/hook-rules/${rule.id}`)
   expect(saved.definition.steps[0].action.author).toEqual({ type: 'formula', expression: 'payload.author' })
+  expect(saved.definition.steps[0].action.ifBound).toBe('steer')
+  expect(saved.definition.steps[0].action.deduplicationKey).toEqual({ type: 'template', text: '{{payload.channel}}:1' })
   await page.goto(workspacePath(`/rules/${rule.id}/edit`))
   await page.getByRole('button', { name: 'Edit Start a conversation', exact: true }).click()
   await page.getByRole('textbox', { name: 'External author (optional)', exact: true }).fill('')
@@ -205,6 +210,8 @@ test('starting an agent associates the event author and clears optional values',
   const cleared = (await workspace.api(`/api/hook-rules/${rule.id}`)).definition.steps[0].action
   expect(cleared.author ?? null).toBeNull()
   expect(cleared.key ?? null).toBeNull()
+  expect(cleared.ifBound ?? null).toBeNull()
+  expect(cleared.deduplicationKey ?? null).toBeNull()
 })
 
 for (const free of [false, true]) {

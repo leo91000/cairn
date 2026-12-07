@@ -275,6 +275,105 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
     if path == "user/repos" {
         return json_response(StatusCode::OK, state.get("repos").unwrap_or(&json!([])));
     }
+    // Pull request reads answer from `pulls` ("owner/name#number": successive answers)
+    // and `openPulls` ("owner/name:base": successive lists), the last answer repeating.
+    if path == "graphql" && text(&body, "query").contains("CairnP") {
+        let variables = &body["variables"];
+        let repository = format!("{}/{}", text(variables, "owner"), text(variables, "name"));
+        let earlier = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| {
+                call["path"] == "graphql"
+                    && call["body"]["variables"]["owner"] == variables["owner"]
+                    && call["body"]["variables"]["name"] == variables["name"]
+                    && call["body"]["variables"]["number"] == variables["number"]
+                    && call["body"]["variables"]["base"] == variables["base"]
+                    && call["body"]["variables"]["after"].is_null()
+            })
+            .count();
+        let answer = |answers: &Value| {
+            let answers = answers.as_array().cloned().unwrap_or_default();
+            answers
+                .get(
+                    earlier
+                        .saturating_sub(1)
+                        .min(answers.len().saturating_sub(1)),
+                )
+                .cloned()
+        };
+        // A listed node spelled "unreadable" answers null with a node error, as GitHub
+        // does for a pull request this account may not read. A pull request naming a
+        // field in "$withheld" answers that field null with an error at its path.
+        let mut errors = Vec::new();
+        let mut withhold = |mut pull: Value, path: Vec<Value>| {
+            if pull == "unreadable" {
+                errors.push(json!({
+                    "type": "FORBIDDEN", "path": path,
+                    "message": "Resource protected by organization SAML enforcement.",
+                }));
+                return Value::Null;
+            }
+            if let Some(field) = pull
+                .as_object_mut()
+                .and_then(|fields| fields.remove("$withheld"))
+            {
+                let field = field.as_str().unwrap().to_owned();
+                pull[&field] = Value::Null;
+                let mut path = path;
+                path.push(field.into());
+                errors.push(json!({
+                    "type": "FORBIDDEN", "path": path,
+                    "message": "Resource protected by organization SAML enforcement.",
+                }));
+            }
+            pull
+        };
+        let data = if let Some(number) = variables["number"].as_u64() {
+            answer(&state["pulls"][format!("{repository}#{number}")]).map(|pull| {
+                let pull = withhold(pull, vec![json!("repository"), json!("pullRequest")]);
+                json!({ "repository": { "nameWithOwner": repository, "pullRequest": pull } })
+            })
+        } else {
+            let key = format!("{repository}:{}", variables["base"].as_str().unwrap_or("*"));
+            answer(&state["openPulls"][key]).map(|nodes| {
+                let nodes = nodes.as_array().cloned().unwrap_or_default();
+                let start: usize = variables["after"]
+                    .as_str()
+                    .map_or(0, |cursor| cursor.parse().unwrap());
+                let first = variables["first"].as_u64().unwrap() as usize;
+                let end = (start + first).min(nodes.len());
+                let page: Vec<Value> = nodes[start..end]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, node)| {
+                        let path = vec![
+                            json!("repository"),
+                            json!("pullRequests"),
+                            json!("nodes"),
+                            json!(index),
+                        ];
+                        withhold(node.clone(), path)
+                    })
+                    .collect();
+                json!({ "repository": { "nameWithOwner": repository, "pullRequests": {
+                    "pageInfo": { "hasNextPage": end < nodes.len(), "endCursor": end.to_string() },
+                    "nodes": page,
+                } } })
+            })
+        };
+        return match data {
+            Some(data) if errors.is_empty() => {
+                json_response(StatusCode::OK, &json!({ "data": data }))
+            }
+            Some(data) => json_response(StatusCode::OK, &json!({ "data": data, "errors": errors })),
+            None => json_response(
+                StatusCode::OK,
+                &json!({ "data": { "repository": null }, "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository." }] }),
+            ),
+        };
+    }
     if path == "graphql" && state.get("pr").is_some() {
         if state["graphqlError"] == true {
             return json_response(

@@ -9,6 +9,7 @@ use crate::{error::Result, plugins::connections::Connection, store::Db};
 use cairn_contracts::{
     HookRuleDefinition, HookRuleProblem, HookRuleTrigger, HookRuleWarning,
     PluginContributionKind as Kind, RuleAction, RuleCondition, RuleNode, RuleValue, RuleValueScope,
+    StartAgentIfBound,
 };
 use cairn_plugin_api::Manifest;
 use serde_json::Value;
@@ -338,6 +339,19 @@ pub(crate) fn check(db: &Db<'_>, request: &Request<'_>) -> Result<Checked> {
     })
 }
 
+/// Whether an action sends input to the conversation of a key, whichever agent it has.
+pub(crate) fn directs_by_key(action: &RuleAction) -> bool {
+    matches!(
+        action,
+        RuleAction::SteerConversation { .. }
+            | RuleAction::AnswerQuestion { .. }
+            | RuleAction::StartAgent {
+                if_bound: Some(StartAgentIfBound::Steer),
+                ..
+            }
+    )
+}
+
 /// Warns the creator when anyone who triggers the hook may direct an agent with broad
 /// rights, because no condition tests the author (ADR-0075, « Conséquences »).
 pub(crate) fn warnings(
@@ -352,14 +366,11 @@ pub(crate) fn warnings(
     }
     let mut started = BTreeSet::new();
     let mut directs = false;
-    visit_actions(&definition.steps, &mut |action| match action {
-        RuleAction::StartAgent { agent_id, .. } => {
+    visit_actions(&definition.steps, &mut |action| {
+        if let RuleAction::StartAgent { agent_id, .. } = action {
             started.insert(agent_id.to_string());
         }
-        RuleAction::SteerConversation { .. } | RuleAction::AnswerQuestion { .. } => {
-            directs = true;
-        }
-        _ => {}
+        directs |= directs_by_key(action);
     });
     // Steering or answering by key directs the agents of the creator's bound
     // conversations as well.
@@ -773,6 +784,8 @@ impl Checker {
                 prompt,
                 key,
                 author,
+                if_bound,
+                deduplication_key,
                 ..
             } => {
                 let prompt_path = format!("{path}/prompt");
@@ -799,6 +812,30 @@ impl Checker {
                 }
                 if let Some(author) = author {
                     self.author(author, &format!("{path}/author"), scope);
+                }
+                if key.is_none() && *if_bound == Some(StartAgentIfBound::Steer) {
+                    self.problem(
+                        &format!("{path}/ifBound"),
+                        "Only a conversation key can be bound: add one, or start every time.",
+                    );
+                }
+                if let Some(deduplication) = deduplication_key {
+                    let deduplication_path = format!("{path}/deduplicationKey");
+                    if key.is_none() {
+                        self.problem(
+                            &deduplication_path,
+                            "A deduplication key applies to the conversation of a key: add one.",
+                        );
+                    }
+                    if let RuleValue::Literal { value } = deduplication
+                        && crate::rules::engine::conversations::deduplication_key(value).is_err()
+                    {
+                        self.problem(
+                            &deduplication_path,
+                            "A deduplication key is text of 1 to 200 characters.",
+                        );
+                    }
+                    self.value(deduplication, &deduplication_path, scope);
                 }
             }
             RuleAction::SteerConversation { key, message } => {

@@ -347,8 +347,31 @@ const agentName = (id: string) => props.catalog?.agents.find(agent => agent.agen
         :problems="problemsAt('/action/key')"
         placeholder="discord:{{threadId}}"
         hint="Binds the conversation to a key, so later events can steer it or answer its questions."
-        @update:model-value="key => patch({ key: optionalRuleText(key) })"
+        @update:model-value="key => patch(optionalRuleText(key) ? { key: optionalRuleText(key) } : { key: null, ifBound: null, deduplicationKey: null })"
       />
+      <template v-if="action.key">
+        <label class="grid gap-1.5">
+          <span class="text-xs font-semibold">When the key already has a conversation</span>
+          <select :value="action.ifBound ?? 'fail'" @change="patch({ ifBound: ($event.target as HTMLSelectElement).value === 'steer' ? 'steer' : null })">
+            <option value="fail">
+              Fail, so another step steers it
+            </option>
+            <option value="steer">
+              Send the message to that conversation
+            </option>
+          </select>
+          <small v-for="problem in problemsAt('/action/ifBound')" :key="problem" class="text-xs font-semibold text-coral">{{ problem }}</small>
+        </label>
+        <RuleValueInput
+          :model-value="action.deduplicationKey ?? emptyValue()"
+          label="Deduplication key (optional)"
+          :variables="variables"
+          :problems="problemsAt('/action/deduplicationKey')"
+          placeholder="{{steps.read.headSha}}:{{steps.read.baseSha}}"
+          hint="The conversation of the key receives each value once, whichever rule sends it: a repeat sends nothing."
+          @update:model-value="deduplication => patch({ deduplicationKey: optionalRuleText(deduplication) })"
+        />
+      </template>
       <label class="grid gap-1.5">
         <span class="text-xs font-semibold">Project</span>
         <select :value="action.projectId ?? ''" @change="patch({ projectId: ($event.target as HTMLSelectElement).value || null })">

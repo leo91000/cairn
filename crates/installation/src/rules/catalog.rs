@@ -154,7 +154,7 @@ fn action(kind: &str) -> (&'static str, &'static str, bool) {
         ),
         "startAgent" => (
             "Start an agent",
-            "Starts a conversation with an agent, optionally bound to a key and recording the external author it starts for. Fails when the key is already bound: steer it instead.",
+            "Starts a conversation with an agent, optionally bound to a key and recording the external author it starts for. When the key is already bound it fails, or with ifBound steer sends the prompt to that conversation, after its current turn. With a deduplication key, the conversation of the key receives each deduplication key at most once.",
             true,
         ),
         "steerConversation" => (

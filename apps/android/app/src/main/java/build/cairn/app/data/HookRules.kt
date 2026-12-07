@@ -280,11 +280,18 @@ fun describeAction(
                 ?: action.text("tool").ifBlank { "Outil" }) to input
         }
         "startAgent" ->
-            "Démarrer ${agentName(action.text("agentId"))}" to
+            (if (action.obj("key") != null && action.text("ifBound") == "steer")
+                "Démarrer ${agentName(action.text("agentId"))} ou orienter sa conversation"
+            else "Démarrer ${agentName(action.text("agentId"))}") to
                 listOf(
                         describeValue(action.obj("prompt")),
                         action.obj("author")?.let { "auteur ${describeValue(it)}" }.orEmpty(),
                         action.obj("key")?.let { "clé ${describeValue(it)}" }.orEmpty(),
+                        action
+                            .obj("deduplicationKey")
+                            ?.takeIf { action.obj("key") != null }
+                            ?.let { "une fois par ${describeValue(it)}" }
+                            .orEmpty(),
                     )
                     .filter { it.isNotBlank() }
                     .joinToString(" · ")

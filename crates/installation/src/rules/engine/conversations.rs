@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS hook_rule_conversation_values(
  updated_at INTEGER NOT NULL CHECK(updated_at BETWEEN 0 AND 9007199254740991),
  PRIMARY KEY(chat_id,name)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS hook_rule_conversation_deliveries(
+ chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+ deduplication_key TEXT NOT NULL CHECK(length(deduplication_key) BETWEEN 1 AND 200),
+ delivered_at INTEGER NOT NULL CHECK(delivered_at BETWEEN 0 AND 9007199254740991),
+ PRIMARY KEY(chat_id,deduplication_key)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS hook_rule_turn_origins(
  message_id TEXT PRIMARY KEY NOT NULL,
  chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -87,6 +93,8 @@ pub(crate) const MAX_CHAIN_DEPTH: u32 = 8;
 pub(crate) const MAX_CONVERSATION_VALUES_BYTES: usize = 256 * 1024;
 /// A conversation key, an author and a remembered name are bounded texts.
 const MAX_KEY_CHARS: usize = 200;
+/// Deduplication keys remembered per conversation, newest first.
+const MAX_DELIVERIES: u32 = 100;
 /// Distinct authors one triggering's quota conditions may record.
 const MAX_QUOTA_AUTHORS: usize = 20;
 
@@ -112,6 +120,21 @@ pub(crate) fn key(value: &Json) -> std::result::Result<String, String> {
             "A conversation key is text of 1 to {MAX_KEY_CHARS} characters."
         )),
     }
+}
+
+/// A deduplication key evaluated from a rule value: text, or a number.
+pub(crate) fn deduplication_key(value: &Json) -> std::result::Result<String, String> {
+    let text = match value {
+        Json::Number(number) => number.to_string(),
+        other => other.as_str().unwrap_or_default().to_owned(),
+    };
+    if text.is_empty() || text.chars().count() > MAX_KEY_CHARS || text.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "A deduplication key is text of 1 to {MAX_KEY_CHARS} characters."
+        ));
+    }
+    Ok(text)
 }
 
 /// An external author: text, or a number read from the payload. Null means none.
@@ -515,6 +538,10 @@ pub(crate) fn detach(db: &Db<'_>, chat: &str) -> Result<()> {
         [chat],
     )?;
     db.0.execute("DELETE FROM hook_rule_turn_origins WHERE chat_id=?", [chat])?;
+    db.0.execute(
+        "DELETE FROM hook_rule_conversation_deliveries WHERE chat_id=?",
+        [chat],
+    )?;
     Ok(())
 }
 
@@ -683,7 +710,11 @@ fn text_input(input: &Json, field: &str, what: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
-/// Starts a conversation for the creator, optionally bound to a key that must be free.
+/// Starts a conversation for the creator, optionally bound to a key. A bound key fails,
+/// unless the action steers that conversation instead (`ifBound: steer`). Steering that
+/// way holds, without failing, a conversation that waits for a person: one paused, or
+/// whose last turn failed. Nothing is sent and its deduplication key stays unused, so a
+/// later event delivers it once a person resumes the conversation.
 fn start(
     db: &Db<'_>,
     acting: &Acting<'_>,
@@ -693,6 +724,28 @@ fn start(
 ) -> Result<Json> {
     require_depth(acting.depth)?;
     let (row, version) = (acting.row, acting.version);
+    let key = input["key"].as_str().map(str::to_owned);
+    let deduplication = input["deduplicationKey"].as_str();
+    if let Some(key) = &key
+        && input["ifBound"] == "steer"
+        && bound(db, &row.creator_account_id, key)?.is_some()
+    {
+        let prompt = text_input(input, "prompt", "prompt")?;
+        if let Some((chat, reason)) = held(db, row, version, acting.depth, key)? {
+            return Ok(json!({
+                "conversationId": chat, "key": key, "started": false,
+                "held": true, "reason": reason,
+            }));
+        }
+        let reached = reach(db, row, version, key)?;
+        let mut sent = deliver(db, acting, reached, &prompt)?;
+        if let Some(deduplication) = deduplication {
+            record_delivery(db, text(&sent, "conversationId"), deduplication)?;
+        }
+        sent["key"] = key.as_str().into();
+        sent["started"] = false.into();
+        return Ok(sent);
+    }
     let agent = agent.to_string();
     let creator = Creator {
         account: row.creator_account_id.clone(),
@@ -707,14 +760,19 @@ fn start(
     let origin = native_origin(db, row, version)?;
     require_native(db, version, &profile, &origin, None)?;
     let prompt = text_input(input, "prompt", "prompt")?;
-    let key = input["key"].as_str().map(str::to_owned);
     if let Some(key) = &key {
         if bound(db, &row.creator_account_id, key)?.is_some() {
             return Err(Error::conflict(format!(
                 "The key {key} is already bound to a conversation. Steer it instead."
             )));
         }
-        // A key whose conversation was deleted or merged away is free again.
+        // A key whose conversation was deleted or merged away is free again, and what
+        // it delivered is forgotten with it.
+        db.0.execute(
+            "DELETE FROM hook_rule_conversation_deliveries WHERE chat_id IN \
+             (SELECT chat_id FROM hook_rule_conversations WHERE creator_account_id=?1 AND key=?2)",
+            params![row.creator_account_id, key],
+        )?;
         db.0.execute(
             "UPDATE hook_rule_conversations SET key=NULL WHERE creator_account_id=?1 AND key=?2",
             params![row.creator_account_id, key],
@@ -745,18 +803,160 @@ fn start(
     let message = id();
     crate::chats::send_as_in(db, &chat, json!({ "id": message, "text": prompt }), &origin)?;
     record_rule_input(db, &chat, &message, row, acting.depth)?;
+    if let (Some(deduplication), Some(_)) = (deduplication, &key) {
+        record_delivery(db, &chat, deduplication)?;
+    }
     db.audit(
         "hook_rule.conversation_started",
         &json!({ "ruleId": row.id, "chatId": chat, "key": key }),
     )?;
-    Ok(json!({ "conversationId": chat, "messageId": message, "key": key }))
+    Ok(json!({ "conversationId": chat, "messageId": message, "key": key, "started": true }))
+}
+
+/// Remembers that the conversation received a deduplication key, keeping the newest.
+fn record_delivery(db: &Db<'_>, chat: &str, deduplication: &str) -> Result<()> {
+    db.0.prepare_cached(
+        "INSERT INTO hook_rule_conversation_deliveries VALUES(?1,?2,?3) \
+         ON CONFLICT(chat_id,deduplication_key) DO UPDATE SET delivered_at=excluded.delivered_at",
+    )?
+    .execute(params![chat, deduplication, now()])?;
+    db.0.prepare_cached(
+        "DELETE FROM hook_rule_conversation_deliveries WHERE chat_id=?1 AND deduplication_key NOT IN \
+         (SELECT deduplication_key FROM hook_rule_conversation_deliveries WHERE chat_id=?1 \
+          ORDER BY delivered_at DESC,deduplication_key DESC LIMIT ?2)",
+    )?
+    .execute(params![chat, MAX_DELIVERIES])?;
+    Ok(())
+}
+
+/// Whether a start that steers would hold its bound conversation, which waits for a
+/// person: nothing is sent, so the conversation cap is not used. When reaching that
+/// conversation would be refused, the action proceeds and fails as usual.
+pub(super) fn holds(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+    depth: u32,
+    action: &RuleAction,
+    input: &Json,
+) -> Result<bool> {
+    let RuleAction::StartAgent { .. } = action else {
+        return Ok(false);
+    };
+    let Some(key) = input["key"]
+        .as_str()
+        .filter(|_| input["ifBound"] == "steer")
+    else {
+        return Ok(false);
+    };
+    Ok(held(db, row, version, depth, key)?.is_some())
+}
+
+/// The conversation bound to a key, and why, when it waits for a person and the rule
+/// could otherwise reach it. Holding it reaches nothing.
+fn held(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+    depth: u32,
+    key: &str,
+) -> Result<Option<(String, &'static str)>> {
+    let Some(bound) = bound(db, &row.creator_account_id, key)? else {
+        return Ok(None);
+    };
+    let Some(chat) = quietly_reachable(db, row, version, depth, &bound)? else {
+        return Ok(None);
+    };
+    Ok(waiting_for_person(db, &chat)?.map(|reason| (bound.chat, reason)))
+}
+
+/// The bound conversation when every check of reaching it passes, without recording
+/// anything: an action that then sends nothing (a held conversation, a repeated
+/// deduplication key) still refuses whatever reaching it would refuse, by proceeding
+/// to the effect, which fails.
+fn quietly_reachable(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+    depth: u32,
+    bound: &Bound,
+) -> Result<Option<Conversation>> {
+    let creator = Creator {
+        account: row.creator_account_id.clone(),
+        owner: row.creator_owner,
+    };
+    if depth > MAX_CHAIN_DEPTH || !creator.uses_agent(db, &bound.agent)? {
+        return Ok(None);
+    }
+    let chat = crate::chats::conversation(db, &bound.chat)?;
+    let origin = native_origin(db, row, version)?;
+    let (agent, node) = conversation_environment(db, &chat)?;
+    if require_native(db, version, &agent, &origin, node.as_deref()).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(chat))
+}
+
+/// The result of a start whose deduplication key the conversation of its key already
+/// received: nothing is sent and the conversation cap is not used. When reaching that
+/// conversation would be refused, the action proceeds and fails as usual.
+pub(super) fn duplicate(
+    db: &Db<'_>,
+    row: &RuleRow,
+    version: &VersionRow,
+    depth: u32,
+    action: &RuleAction,
+    input: &Json,
+) -> Result<Option<Json>> {
+    let RuleAction::StartAgent { .. } = action else {
+        return Ok(None);
+    };
+    let (Some(key), Some(deduplication)) =
+        (input["key"].as_str(), input["deduplicationKey"].as_str())
+    else {
+        return Ok(None);
+    };
+    let Some(bound) = bound(db, &row.creator_account_id, key)? else {
+        return Ok(None);
+    };
+    if quietly_reachable(db, row, version, depth, &bound)?.is_none() {
+        return Ok(None);
+    }
+    let delivered: bool = db.0.query_row(
+        "SELECT EXISTS(SELECT 1 FROM hook_rule_conversation_deliveries WHERE chat_id=?1 AND deduplication_key=?2)",
+        params![bound.chat, deduplication],
+        |row| row.get(0),
+    )?;
+    Ok(delivered.then(
+        || json!({ "conversationId": bound.chat, "key": key, "started": false, "duplicate": true }),
+    ))
 }
 
 /// A failed turn no longer pauses the conversation; rules still wait until its next turn
 /// starts, which a person does by writing or resuming. A stop or cancellation pauses it,
 /// which the pause checks cover.
 fn require_person_after_failure(db: &Db<'_>, chat: &Conversation) -> Result<()> {
-    let failed = chat
+    if last_turn_failed(db, chat)? {
+        return Err(Error::conflict(
+            "This conversation's last turn failed. Rules can continue it once its next turn starts.",
+        ));
+    }
+    Ok(())
+}
+
+/// Why a conversation waits for a person before rules can write to it, if it does.
+fn waiting_for_person(db: &Db<'_>, chat: &Conversation) -> Result<Option<&'static str>> {
+    Ok(if chat.paused {
+        Some("paused")
+    } else if last_turn_failed(db, chat)? {
+        Some("lastTurnFailed")
+    } else {
+        None
+    })
+}
+
+fn last_turn_failed(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
+    Ok(chat
         .run_id
         .as_deref()
         .map(|run| db.run_state(run))
@@ -767,13 +967,7 @@ fn require_person_after_failure(db: &Db<'_>, chat: &Conversation) -> Result<()> 
                 run.status,
                 crate::run_status::RunStatus::Failed | crate::run_status::RunStatus::Interrupted
             )
-        });
-    if failed {
-        return Err(Error::conflict(
-            "This conversation's last turn failed. Rules can continue it once its next turn starts.",
-        ));
-    }
-    Ok(())
+        }))
 }
 
 /// Sends a message to the conversation of a key, which Cairn delivers after its current
@@ -782,7 +976,18 @@ fn steer(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
     require_depth(acting.depth)?;
     let key = text_input(input, "key", "conversation key")?;
     let message = text_input(input, "message", "message")?;
-    let Reached { chat, origin, .. } = reach(db, acting.row, acting.version, &key)?;
+    send(db, acting, &key, &message)
+}
+
+/// Queues a message for the conversation of a key, with every check of steering.
+fn send(db: &Db<'_>, acting: &Acting<'_>, key: &str, message: &str) -> Result<Json> {
+    let reached = reach(db, acting.row, acting.version, key)?;
+    deliver(db, acting, reached, message)
+}
+
+/// Queues a message for a reached conversation, unless it waits for a person.
+fn deliver(db: &Db<'_>, acting: &Acting<'_>, reached: Reached, message: &str) -> Result<Json> {
+    let Reached { chat, origin } = reached;
     if chat.paused {
         return Err(Error::conflict(
             "This conversation is paused. Rules can steer it again once a person resumes it.",
@@ -1006,7 +1211,9 @@ pub(super) async fn prepare(
         if let Some(snapshot) = s.store.agent_snapshot(&agent_id.to_string()).await? {
             crate::native::policy::refresh_for(s, &snapshot).await?;
         }
-        return Ok(());
+        if input["ifBound"] != "steer" {
+            return Ok(());
+        }
     }
     let Ok(key) = key(&input["key"]) else {
         return Ok(());

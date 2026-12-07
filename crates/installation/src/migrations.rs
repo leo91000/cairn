@@ -438,6 +438,8 @@ pub(crate) fn upgrade_to_v39(writer: &mut Connection) -> Result<()> {
                             project_id,
                             key: None,
                             author: None,
+                            if_bound: None,
+                            deduplication_key: None,
                         },
                     }],
                     otherwise: Vec::new(),

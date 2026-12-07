@@ -81,10 +81,7 @@ pub(super) fn verify(
         }
         let hook = match name {
             "status" | "check_run" | "check_suite" => false,
-            "pull_request" => matches!(
-                payload["action"].as_str(),
-                Some("opened" | "closed" | "reopened")
-            ),
+            "pull_request" => pull_request_hook(&body),
             _ => true,
         };
         if hook {
@@ -97,6 +94,15 @@ pub(super) fn verify(
         }
     }
     Ok((format!("github:{id}"), digest(&canonical), events))
+}
+
+// Pull request actions rules react to. Other edits stay CI hints only.
+fn pull_request_hook(body: &Value) -> bool {
+    match body["action"].as_str() {
+        Some("opened" | "closed" | "reopened" | "synchronize") => true,
+        Some("edited") => body["changes"]["base"].is_object(),
+        _ => false,
+    }
 }
 
 fn hint(name: &str, payload: &Value) -> Option<Value> {
@@ -116,13 +122,14 @@ fn hint(name: &str, payload: &Value) -> Option<Value> {
 // Keep only fields consumed by rule payloads or matching an existing CI condition.
 fn project(name: &str, body: &Value) -> Option<Value> {
     let action = body["action"].as_str().unwrap_or("");
+    let pull_request_hook = name == "pull_request" && pull_request_hook(body);
     let fields = match (name, action) {
         ("push", "") => &["ref", "before", "after", "size"][..],
         ("create" | "delete", "") => &["ref", "ref_type"],
+        ("pull_request", "synchronize") => &["number", "before", "after"],
         (
             "pull_request",
-            "opened" | "closed" | "reopened" | "synchronize" | "edited" | "ready_for_review"
-            | "converted_to_draft",
+            "opened" | "closed" | "reopened" | "edited" | "ready_for_review" | "converted_to_draft",
         ) => &["number"],
         ("status", "") => &["sha"],
         ("pull_request_review", "submitted" | "dismissed" | "edited")
@@ -155,6 +162,11 @@ fn project(name: &str, body: &Value) -> Option<Value> {
                 "closed_at",
                 "updated_at",
             ],
+        )],
+        // An update of either branch carries no description.
+        ("pull_request", "synchronize" | "edited") if pull_request_hook => &[(
+            "pull_request",
+            &["number", "title", "html_url", "draft", "updated_at"],
         )],
         ("pull_request_review", _) => &[
             ("pull_request", &["number", "title", "html_url"]),
@@ -222,14 +234,12 @@ fn project(name: &str, body: &Value) -> Option<Value> {
         ("check_run", _) => &[("check_run", &["head_sha"])],
         _ => &[],
     };
-    if !matches!(
-        (name, action),
-        ("status" | "check_run" | "check_suite", _)
-            | (
-                "pull_request",
-                "synchronize" | "edited" | "ready_for_review" | "converted_to_draft"
-            )
-    ) {
+    let hint_only = match (name, action) {
+        ("status" | "check_run" | "check_suite", _) => true,
+        ("pull_request", _) => !pull_request_hook,
+        _ => false,
+    };
+    if !hint_only {
         payload.insert("sender".into(), json!(object(&body["sender"], &["login"])));
     }
     for (field, keys) in documents {
@@ -239,9 +249,11 @@ fn project(name: &str, body: &Value) -> Option<Value> {
         }
         let mut item = object(source, keys);
         let children: &[(&str, &[&str])] = match (name, *field) {
-            ("pull_request", "pull_request") => {
-                &[("user", &["login"]), ("base", &["ref"]), ("head", &["ref"])]
-            }
+            ("pull_request", "pull_request") => &[
+                ("user", &["login"]),
+                ("base", &["ref", "sha"]),
+                ("head", &["ref", "sha"]),
+            ],
             ("issues", "issue") => &[("user", &["login"])],
             ("issue_comment", "issue") => &[("pull_request", &[])],
             ("workflow_run", "workflow_run") => {
@@ -274,6 +286,16 @@ fn project(name: &str, body: &Value) -> Option<Value> {
             );
         }
         payload.insert((*field).into(), Value::Object(item));
+    }
+    if pull_request_hook && action == "edited" {
+        let base = &body["changes"]["base"];
+        payload.insert(
+            "changes".into(),
+            json!({"base": {
+                "ref": object(&base["ref"], &["from"]),
+                "sha": object(&base["sha"], &["from"]),
+            }}),
+        );
     }
     if name == "push"
         && let Some(commits) = body["commits"].as_array()
@@ -333,6 +355,96 @@ fn object(value: &Value, fields: &[&str]) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DELIVERIES: &str = "tests/fixtures/github/pull-request-conflicts.json";
+
+    /// Signs each representative delivery as GitHub does and checks what Beacon forwards.
+    /// `CAIRN_UPDATE_FIXTURES=1` records the current projections for review instead.
+    #[test]
+    fn representative_pull_request_deliveries_forward_only_their_rule_fields() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(DELIVERIES);
+        let mut fixture: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let secret = "fixture-signing-secret";
+        let update = std::env::var_os("CAIRN_UPDATE_FIXTURES").is_some();
+        for delivery in fixture["deliveries"].as_array_mut().unwrap() {
+            let body = delivery["body"].to_string();
+            let signature = hmac::sign(
+                &hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes()),
+                body.as_bytes(),
+            );
+            let mut map = HeaderMap::new();
+            map.insert(
+                "x-hub-signature-256",
+                format!("sha256={}", hex::encode(signature))
+                    .parse()
+                    .unwrap(),
+            );
+            map.insert(
+                "x-github-event",
+                delivery["name"].as_str().unwrap().parse().unwrap(),
+            );
+            map.insert(
+                "x-github-delivery",
+                delivery["id"].as_str().unwrap().parse().unwrap(),
+            );
+            let headers = headers(&map).ok().expect("GitHub headers");
+            let (id, _, events) = verify(headers, body.as_bytes(), secret, "octo/app")
+                .ok()
+                .expect("a signed delivery");
+            assert_eq!(id, format!("github:{}", delivery["id"].as_str().unwrap()));
+
+            // Every pull request delivery still hints CI waits, rule event or not.
+            let hinted = events
+                .iter()
+                .any(|event| matches!(event, Event::GithubHint { .. }));
+            assert_eq!(
+                hinted,
+                delivery["name"] == "pull_request",
+                "{}",
+                delivery["note"]
+            );
+            let forwarded = events.into_iter().find_map(|event| match event {
+                Event::Github {
+                    name,
+                    repository,
+                    mut payload,
+                } => {
+                    assert_eq!(
+                        (name.as_str(), repository.as_str()),
+                        (delivery["name"].as_str().unwrap(), "octo/app")
+                    );
+                    assert!(payload["receivedAt"].as_u64().is_some());
+                    payload.as_object_mut().unwrap().remove("receivedAt");
+                    Some(payload)
+                }
+                _ => None,
+            });
+            let forwarded = forwarded.unwrap_or(Value::Null);
+            if update {
+                delivery["forwarded"] = forwarded;
+                continue;
+            }
+            assert_eq!(forwarded, delivery["forwarded"], "{}", delivery["note"]);
+            let encoded = forwarded.to_string();
+            for private in [
+                "private-label",
+                "octo@example.test",
+                "avatars",
+                "Private application",
+            ] {
+                assert!(!encoded.contains(private), "{private} in {encoded}");
+            }
+            // Only an opened, closed or reopened pull request carries its description.
+            if matches!(forwarded["action"].as_str(), Some("synchronize" | "edited")) {
+                assert!(!encoded.contains("Private description"), "{encoded}");
+            }
+        }
+        if update {
+            let mut encoded = serde_json::to_string_pretty(&fixture).unwrap();
+            encoded.push('\n');
+            std::fs::write(&path, encoded).unwrap();
+        }
+    }
 
     #[test]
     fn comment_and_review_projections_omit_unrelated_repository_content() {
