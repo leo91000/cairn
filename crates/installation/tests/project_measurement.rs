@@ -929,7 +929,7 @@ CREATE UNIQUE INDEX runs_active_task ON runs(task_id) WHERE status IN ('queued',
     }
 
     fn reference_list(db: &Db<'_>) -> usize {
-        let mut query = db.0.prepare_cached("SELECT json_set(json_remove(data,'$.snapshot','$.summary'),'$.taskName',json_extract(data,'$.snapshot.task.name'),'$.agentName',json_extract(data,'$.snapshot.agent.name'),'$.provider',json_extract(data,'$.snapshot.agent.provider')) FROM runs ORDER BY created_at DESC,id DESC LIMIT 1000 OFFSET 0").unwrap();
+        let mut query = db.0.prepare_cached("SELECT json_set(json_remove(data,'$.snapshot','$.summary'),'$.chatTitle',json_extract(data,'$.snapshot.chat.title'),'$.agentName',json_extract(data,'$.snapshot.agent.name'),'$.provider',json_extract(data,'$.snapshot.agent.provider')) FROM runs ORDER BY created_at DESC,id DESC LIMIT 1000 OFFSET 0").unwrap();
         let rows: Vec<Value> = query
             .query_map([], |r| r.get::<_, String>(0))
             .unwrap()
@@ -971,7 +971,7 @@ async fn run_storage_layouts() {
         let id = uuid::Uuid::from_u128((4_u128 << 76) | (2_u128 << 62) | n).to_string();
         let state: cairn_contracts::RunState = serde_json::from_value(json!({
             "id": id, "chatId": id, "status": if n % 3 == 0 { "failed" } else { "succeeded" },
-            "projectId": "00000000-0000-4000-8000-000000000005", "trigger": "manual",
+            "projectId": "00000000-0000-4000-8000-000000000005",
             "createdAt": 1700000000000_i64 + n as i64, "startedAt": 1700000000001_i64 + n as i64,
             "finishedAt": 1700000000100_i64 + n as i64, "sessionId": format!("session-{n}"),
             "summary": "Completed local task with preserved conversation context. ".repeat(12),
@@ -979,7 +979,7 @@ async fn run_storage_layouts() {
             "requestedBy": if n % 2 == 0 { json!({"runId":"parent","chatId":"chat"}) } else { Value::Null },
         })).unwrap();
         let snapshot: cairn_contracts::RunSnapshot = serde_json::from_value(json!({
-            "task": {"id":id,"agentId":"00000000-0000-4000-8000-000000000001", "name":format!("Mission {n}"), "prompt":"Inspect the repository and preserve authorization. ".repeat(20)},
+            "chat": {"id":id,"agentId":"00000000-0000-4000-8000-000000000001", "title":format!("Mission {n}"), "prompt":"Inspect the repository and preserve authorization. ".repeat(20)},
             "agent": {"id":"00000000-0000-4000-8000-000000000001", "name":"Agent", "revision":"fixture", "createdAt":0, "instructions":"Inspect callers and validate behavior. ".repeat(20),"access":cairn_contracts::AccessPolicy::default(),"exclusiveNodes":[],"plugins":[]},
             "project":null, "skills":[{"name":"review","path":"global/review","content":"Review changes independently. ".repeat(30)}],
         })).unwrap();
@@ -988,6 +988,11 @@ async fn run_storage_layouts() {
         document["isolated"] = true.into();
         document["nodeId"] = format!("node-{}",n%3).into();
         document["executionBackend"] = "native".into();
+        // The run view projects every placement field; both layouts return the same document.
+        for field in ["nativeMode", "nativeModeInterruption", "nodeState", "pinnedNodeId", "preferredNodeId", "requiredTags", "resources", "suspendedByExclusive", "targetNodeId", "wakeup"] {
+            document[field] = Value::Null;
+        }
+        document["nativeCleanupPending"] = false.into();
         MeasuredRun(document)
     }).collect();
     measure(&corpus);
