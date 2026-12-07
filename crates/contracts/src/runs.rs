@@ -232,7 +232,7 @@ pub struct Run {
     pub execution_backend: Option<String>,
     #[serde(default)]
     #[ts(optional = nullable)]
-    #[schemars(with = "Option<String>", pattern("^(cleaning|expired)$"))]
+    #[schemars(with = "Option<String>", pattern("^expired$"))]
     pub environment_state: Option<crate::ConversationEnvironmentState>,
     #[serde(default)]
     #[ts(type = "number | null")]

@@ -1355,7 +1355,7 @@
         },
         "environmentState": {
           "default": null,
-          "pattern": "^(cleaning|expired)$",
+          "pattern": "^expired$",
           "type": [
             "string",
             "null"
