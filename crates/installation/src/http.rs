@@ -81,10 +81,6 @@ pub async fn router(service: Arc<Service>) -> Result<Router> {
             any(crate::native::releases::download),
         )
         .route(
-            "/internal/nodes/native-extra-tools",
-            any(crate::native::releases::download),
-        )
-        .route(
             "/internal/nodes/native-host.py",
             any(crate::nodes::maintenance::downloads),
         )

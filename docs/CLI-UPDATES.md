@@ -10,7 +10,7 @@ before deciding whether to reuse an image. It prints JSON and, when
 | Tool | Official source | Channel | Native check in CI |
 | --- | --- | --- | --- |
 | Codex | npm `@openai/codex` | dist-tag `latest` | plan-turn boundary, side questions |
-| Claude Code | npm `@anthropic-ai/claude-code` | exact `2.1.311` | catalog, usage, turn, resumption, plan-turn boundary, side questions |
+| Claude Code | npm `@anthropic-ai/claude-code` | dist-tag `stable` | catalog, usage, turn, resumption, plan-turn boundary, side questions |
 | OpenCode | npm `opencode-ai` | dist-tag `latest` | catalog, turn, resumption |
 | Antigravity | Google updater manifest `linux_amd64.json` | current release only | `tests/antigravity.rs` |
 | GitHub CLI | GitHub `cli/cli` latest release | not draft or prerelease | none |
@@ -18,18 +18,15 @@ before deciding whether to reuse an image. It prints JSON and, when
 Tools configured with a dist-tag follow it into new minor and major releases.
 A release that breaks its adapter fails CI.
 
-Claude Code normally follows Anthropic's
+Claude Code follows Anthropic's
 [stable release channel](https://code.claude.com/docs/en/setup#configure-release-channel):
 a version "typically about one week old, skipping releases with major
 regressions", published as the npm `stable` dist-tag. Its `latest` channel is
 never used, even when it names a newer release. Anthropic notes that a newly
 launched model can require a version newer than the stable channel serves. Such
 a model becomes available to Cairn when it ships in a qualified stable release.
-Builds currently resolve `2.1.311`, the version shipped in Cairn v0.78.1.
-Anthropic's `2.1.323` puts the native tool archive above the installed
-supervisors' 1 GiB extraction limit. Return to `stable` after qualifying a
-bundle that fits the existing limits. The adapter supports Claude Code 2.1.280
-and later (its `minimum`); a channel release older than that fails resolution.
+The adapter supports Claude Code 2.1.280 and later (its `minimum`); a channel
+release older than that fails resolution.
 
 OpenCode documents its npm package `opencode-ai` as the install path and
 publishes releases on the `latest` dist-tag. Only that dist-tag is read; the
@@ -69,13 +66,13 @@ its SHA-512 first. The image records the versions as
 `APP_*_VERSION`. `/health` reports them under `tools`. The container smoke test
 checks that they equal the versions CI resolved. Native node bundles
 (`deploy/nodes/bundle-native-tools.mjs`) refuse an executable whose version
-differs from the image's resolved version. Antigravity ships in a second native
-bundle, `/opt/cairn-native-extra-tools.zip`, because the first one must stay
-within its 1 GiB extraction limit. The second bundle has its own manifest
-(`"bundle": "extra"`, only `bin/agy`) and its own limits: 512 MiB extracted,
-256 MiB downloaded. Antigravity 1.5.14 is 261 MiB extracted and 97 MiB
-compressed. Native supervisors install both bundles; see
-[deployment](DEPLOYMENT.md). MicroVM guests are built from the same
+differs from the image's resolved version. One bundle,
+`/opt/cairn-native-tools.zip`, holds every engine with Node and GitHub CLI,
+within 1.5 GiB extracted and 768 MiB downloaded; the image build fails rather
+than publish a bigger one. With Claude Code 2.1.323 (the release that outgrew
+the former 1 GiB budget) and Antigravity 1.5.14, it is 1.26 GiB extracted
+(1,349,142,862 bytes) and 499 MiB compressed, leaving about 249 MiB for later
+releases. Native supervisors install it; see [deployment](DEPLOYMENT.md). MicroVM guests are built from the same
 runtime stage.
 Direct Docker builds must pass these build arguments too; see
 [deployment setup](DEPLOYMENT.md) and the [agent toolkit](TOOLKIT.md).

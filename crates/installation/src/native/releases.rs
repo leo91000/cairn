@@ -16,10 +16,8 @@ use tokio::{io::AsyncReadExt, sync::OnceCell};
 
 static BINARY: OnceCell<(String, u64)> = OnceCell::const_new();
 static TOOLS: OnceCell<(String, u64)> = OnceCell::const_new();
-/// The second tool bundle (Antigravity's `agy`), outside the first bundle's budget.
-static EXTRA_TOOLS: OnceCell<(String, u64)> = OnceCell::const_new();
-const EXTRA_TOOLS_FILE: &str = "/opt/cairn-native-extra-tools.zip";
-const EXTRA_TOOLS_PATH: &str = "/internal/nodes/native-extra-tools";
+/// The supervisors' download limit for the tool bundle (deploy/nodes/native-host.py).
+const TOOLS_SIZE: u64 = 768 * 1024 * 1024;
 
 async fn artifact_digest(path: &str, maximum: u64) -> Result<(String, u64)> {
     let mut file = tokio::fs::File::open(path).await?;
@@ -46,10 +44,7 @@ pub async fn metadata() -> Result<Value> {
         .get_or_try_init(|| artifact_digest("/proc/self/exe", 256 * 1024 * 1024))
         .await?;
     let tools = TOOLS
-        .get_or_try_init(|| artifact_digest("/opt/cairn-native-tools.zip", 512 * 1024 * 1024))
-        .await?;
-    let extra = EXTRA_TOOLS
-        .get_or_try_init(|| artifact_digest(EXTRA_TOOLS_FILE, 256 * 1024 * 1024))
+        .get_or_try_init(|| artifact_digest("/opt/cairn-native-tools.zip", TOOLS_SIZE))
         .await?;
     Ok(json!({
         "sha256": digest, "size": size, "version": env!("CARGO_PKG_VERSION"),
@@ -57,7 +52,6 @@ pub async fn metadata() -> Result<Value> {
         "runtimeId": std::env::var("APP_RUNTIME_ID").unwrap_or_else(|_| "development".into()),
         "binaryPath": "/internal/nodes/native-binary",
         "toolsPath": "/internal/nodes/native-tools", "toolsSha256": tools.0, "toolsSize": tools.1,
-        "extraToolsPath": EXTRA_TOOLS_PATH, "extraToolsSha256": extra.0, "extraToolsSize": extra.1,
     }))
 }
 
@@ -89,9 +83,7 @@ pub async fn download(State(app): State<App>, request: Request) -> Result<Respon
     if path.ends_with("native-release") {
         return Ok(Json(release).into_response());
     }
-    let artifact = if path == EXTRA_TOOLS_PATH {
-        Some(("extraToolsSize", "extraToolsSha256", EXTRA_TOOLS_FILE))
-    } else if path.ends_with("native-tools") {
+    let artifact = if path.ends_with("native-tools") {
         Some(("toolsSize", "toolsSha256", "/opt/cairn-native-tools.zip"))
     } else if path.ends_with("native-binary") {
         Some(("size", "sha256", "/proc/self/exe"))
