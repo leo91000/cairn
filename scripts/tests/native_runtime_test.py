@@ -555,9 +555,8 @@ def main():
 
         def managed(run):
             pid = command('systemctl', 'show', supervisor, '--property=MainPID', '--value').stdout.strip()
-            mounted = state / 'native' / run
-            view = json.loads((mounted / 'view.json').read_text())
-            path = Path('/proc') / pid / 'root' / view['workspace'].lstrip('/')
+            workspace = state / 'native-data' / run / 'data/workspaces'
+            path = Path('/proc') / pid / 'root' / str(workspace).lstrip('/')
             return path / base_projects[run] if run in base_projects else path
 
         def start_controller():

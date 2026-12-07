@@ -444,24 +444,9 @@ fn measure_usage(
                 if !conversation.file_type()?.is_dir() {
                     continue;
                 }
-                let root = conversation.path();
-                let block = !root.join("directory.json").exists()
-                    && (root.join("block-initialized").exists()
-                        || root.join("block-seeding").exists());
-                if block {
-                    for file in std::fs::read_dir(&root)? {
-                        let file = file?;
-                        if file.file_name() != "data" {
-                            used = used.saturating_add(size(&file.path(), false, &mut seen)?);
-                        }
-                    }
-                } else {
-                    used = used.saturating_add(size(
-                        &root,
-                        root.join("directory.json").exists(),
-                        &mut seen,
-                    )?);
-                }
+                // Control files only: the retained directory itself is
+                // charged with the native data pool.
+                used = used.saturating_add(size(&conversation.path(), false, &mut seen)?);
             }
         } else if name == "native-preparations" {
             continue;

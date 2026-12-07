@@ -895,7 +895,7 @@ impl Controller {
             "Wrong native artifact scope.",
             move |controller, run, stop, admitted| async move {
                 let plan = controller.plan(&attempt).await?;
-                let view = directory::view(&controller.state, &run).await?;
+                let view = directory::view(&controller.state, &run)?;
                 let path = Path::new(text(&value, "path"));
                 let project_root = Path::new(text(&plan, "projectRoot"));
                 let (source, allowed) = if let Ok(relative) = path.strip_prefix(project_root) {
@@ -976,10 +976,10 @@ impl Controller {
                     if tokio::fs::canonicalize(&source).await? != source {
                         return Err(Error::bad("Native project seed changed location."));
                     }
-                    let view = directory::view(&controller.state, &run).await?;
+                    let view = directory::view(&controller.state, &run)?;
                     let target = view.workspace.join(&project);
                     if !target.exists() {
-                        let data = view.filesystem_of(&view.workspace)?;
+                        let data = &view.data;
                         // Stage on the mounted filesystem so installation is an atomic
                         // rename, and do not walk all lazy files to estimate free space.
                         let staged = tempfile::tempdir_in(data)?;

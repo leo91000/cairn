@@ -2176,7 +2176,7 @@ async fn native_project_import_uses_the_current_generation_and_preserves_retaine
             )),
         },
     );
-    let view = directory::view(&controller.state, &run).await.unwrap();
+    let view = directory::view(&controller.state, &run).unwrap();
     let retained = view.workspace.join(&project);
     private_dir(&retained).await.unwrap();
     tokio::fs::write(retained.join("file"), b"private edits")

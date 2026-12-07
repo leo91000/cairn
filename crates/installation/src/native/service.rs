@@ -1734,12 +1734,12 @@ impl Controller {
                 &mut |bytes| check.lock().map_err(Error::internal)?.admit(bytes),
             )
             .await?;
-            let view = directory::view(&controller.state, text(&plan, "runId")).await?;
+            let view = directory::view(&controller.state, text(&plan, "runId"))?;
             let administrator = plan["nativeMode"]["mode"] == "administrator";
             let docker_data = if administrator {
-                view.docker_data()?.with_file_name("docker-administrator")
+                view.docker_data().with_file_name("docker-administrator")
             } else {
-                view.docker_data()?
+                view.docker_data()
             };
             check.lock().map_err(Error::internal)?.admit(5120)?;
             tokio::fs::create_dir_all(&docker_data).await?;
@@ -1827,8 +1827,8 @@ impl Controller {
         if administrator {
             identity.host_engine = Some((self.identity.uid, self.identity.gid));
         }
-        let view = directory::view(&self.state, text(plan, "runId")).await?;
-        let data = view.filesystems[0].clone();
+        let view = directory::view(&self.state, text(plan, "runId"))?;
+        let data = view.data.clone();
         let pool = workspace::data_root(&self.state);
         let mapping_supported = !administrator
             && super::quota::reflink(&std::fs::File::open(&pool)?)?
@@ -1888,9 +1888,9 @@ impl Controller {
         let stage = self.data.join("runs").join(text(plan, "runId"));
         let temporary = directory::temporary(&self.state, text(plan, "runId"))?;
         let docker_data = if administrator {
-            view.docker_data()?.with_file_name("docker-administrator")
+            view.docker_data().with_file_name("docker-administrator")
         } else {
-            view.docker_data()?
+            view.docker_data()
         };
         // Keep the existing prepared-base admission marker. The authoritative
         // ownership mapping is stored inside the local filesystem.
@@ -2101,7 +2101,7 @@ impl Controller {
             .map(|mounted| super::directory::View::at(mounted.path()));
         let launch_view = mapped_view.as_ref().unwrap_or(&view);
         let docker_data = if idmapped {
-            launch_view.docker_data()?
+            launch_view.docker_data()
         } else {
             docker_data
         };
