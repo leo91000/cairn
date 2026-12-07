@@ -264,8 +264,7 @@ pub(crate) fn record_input(db: &Db<'_>, chat: &str, message: &str, origin: &Orig
             // current turn is still at zero until this new input is delivered.
             db.0.execute(
                 "INSERT OR IGNORE INTO hook_rule_run_depths(run_id,depth) \
-                 SELECT c.run_id,0 FROM conversations c JOIN runs r ON r.id=c.run_id \
-                 WHERE c.id=? AND r.trigger='chat'",
+                 SELECT run_id,0 FROM conversations WHERE id=? AND run_id IS NOT NULL",
                 [chat],
             )?;
         }
@@ -1239,9 +1238,9 @@ mod tests {
         service.store.transaction(|db| {
             let (run, chat, rule) = (id(), id(), id());
             db.add_run_fixture(&json!({
-                "id": run, "taskId": chat, "trigger": "chat", "status": "cancelled",
+                "id": run, "taskId": chat, "status": "cancelled",
                 "createdAt": 1, "finishedAt": 2,
-            }), None)?;
+            }))?;
             db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;
             db.0.execute(
                 "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,run_id,created_at)

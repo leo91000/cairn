@@ -1493,14 +1493,6 @@
           ],
           "default": null
         },
-        "restoredAt": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
         "resumeAvailable": {
           "default": false,
           "type": "boolean"
@@ -1580,10 +1572,6 @@
           "type": "string"
         },
         "taskName": {
-          "default": "",
-          "type": "string"
-        },
-        "trigger": {
           "default": "",
           "type": "string"
         },
@@ -1776,10 +1764,6 @@
         "prompt": {
           "default": "",
           "type": "string"
-        },
-        "worktree": {
-          "default": true,
-          "type": "boolean"
         }
       },
       "required": [
@@ -2513,10 +2497,6 @@
       "description": "The running reply's coding agent can answer a side question now.",
       "type": "boolean"
     },
-    "canRequestNewSession": {
-      "default": false,
-      "type": "boolean"
-    },
     "codingAgentSwitch": {
       "anyOf": [
         {
@@ -2802,10 +2782,6 @@
         "string",
         "null"
       ]
-    },
-    "sessionRestartRequested": {
-      "default": false,
-      "type": "boolean"
     },
     "sideQuestionReason": {
       "default": null,

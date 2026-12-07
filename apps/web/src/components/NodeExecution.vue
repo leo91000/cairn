@@ -93,7 +93,7 @@ const relevant = computed(() => (!!props.run.nodeId && props.run.nodeId !== LOCA
   || nodes.value.some(candidate => !candidate.local)
   || !!error.value
   || (props.run.status === 'running' && !!props.run.suspendedByExclusive)
-  || !!(props.run.nodeState || props.run.restoredAt || props.run.capacityWaitUntil))
+  || !!(props.run.nodeState || props.run.capacityWaitUntil))
 watch(relevant, value => emit('relevance', value), { immediate: true })
 const destinations = computed(() => nodes.value.filter(candidate => candidate.id !== props.run.nodeId))
 const destinationOptions = computed(() => destinations.value.map(node => ({ value: node.id, label: `${node.name} · ${node.capabilities.backend === 'native' ? 'Native' : 'Firecracker VM'}` })))
@@ -440,9 +440,6 @@ onUnmounted(() => {
           </div>
           <p v-if="run.capacityWaitUntil" class="m-0! mt-1.5!">
             Waiting for capacity until {{ new Date(run.capacityWaitUntil).toLocaleString() }}.
-          </p>
-          <p v-if="run.restoredAt" class="m-0! mt-1.5!">
-            Resumed from a recovery point of {{ new Date(run.restoredAt).toLocaleString() }}. More recent messages remain visible; restored files can be older.
           </p>
         </section>
 

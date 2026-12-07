@@ -122,7 +122,7 @@ async fn fixture_with_urls(
                 "status": RunStatus::Queued,
                 "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } },
             });
-            db.add_run_fixture(&run, None)?;
+            db.add_run_fixture(&run)?;
             Ok(())
         }
     }).await.unwrap();
@@ -182,7 +182,7 @@ async fn the_next_chat_turn_waits_for_old_native_cleanup_after_the_deadline() {
                 db,
                 &id,
                 &json!({
-                    "status": RunStatus::Succeeded, "trigger": "chat", "sessionId": "saved-session",
+                    "status": RunStatus::Succeeded, "sessionId": "saved-session",
                     "resumeAvailable": true, "finishedAt": 42, "recoveryPending": true,
                     "snapshot": { "agent": agent },
                     "chatExecution": { "messageId": "completed-message" },
@@ -285,8 +285,7 @@ async fn stopping_a_queued_native_resume_keeps_observing_the_old_disk() {
                 db,
                 &id,
                 &json!({
-                    "status": RunStatus::Queued, "trigger": "chat",
-                    "recoveryPending": true, "sessionId": "saved-session",
+                    "status": RunStatus::Queued,                     "recoveryPending": true, "sessionId": "saved-session",
                 }),
             )?;
             let attempt = crate::config::id();
@@ -345,8 +344,7 @@ async fn stop_and_run_cancellation_settle_a_deferred_reply_without_returning_lat
                     db,
                     &id,
                     &json!({
-                        "status": RunStatus::Succeeded, "trigger": "chat",
-                        "createdAt": 1, "finishedAt": 42, "recoveryPending": true,
+                        "status": RunStatus::Succeeded,                         "createdAt": 1, "finishedAt": 42, "recoveryPending": true,
                     }),
                 )?;
                 RunCheckpoint::from_value(json!({
@@ -363,10 +361,9 @@ async fn stop_and_run_cancellation_settle_a_deferred_reply_without_returning_lat
                 db.add_run_fixture(
                     &json!({
                         "id": other_for_fixture, "taskId": other_for_fixture,
-                        "status": "succeeded", "trigger": "chat", "accountId": account_for_fixture,
+                        "status": "succeeded", "accountId": account_for_fixture,
                         "createdAt": 0, "finishedAt": 42, "recoveryPending": true,
                     }),
-                    None,
                 )?;
                 RunCheckpoint::from_value(json!({
                     "runnerId": other_attempt,
@@ -484,7 +481,6 @@ async fn manual_resume_resets_the_budget_but_still_fences_the_old_attempt() {
                         &run,
                         &json!({
                             "status": RunStatus::Failed,
-                            "trigger": "chat",
                             "sessionId": "saved-session",
                             "resumeAvailable": true,
                             "snapshot": {
@@ -3069,7 +3065,6 @@ async fn expiry_keeps_a_control_fault_delivered_late_only_while_its_turn_is_curr
         service.store.transaction({
             let run = run.clone();
             move |db| {
-                db.0.execute("UPDATE runs SET trigger='chat' WHERE id=?", [&run])?;
                 db.change_run(&run, crate::runs::RunChanges { status: Some(RunStatus::Succeeded), ..Default::default() })?;
                 RunCheckpoint::from_value(json!({
                     "runnerId": "attempt", "completed": true,
@@ -3465,10 +3460,9 @@ async fn confirmed_native_startup_retry_keeps_quota_gate_and_cutoff() {
     store.transaction(|db| {
         let run = db.add_run_fixture(
             &json!({
-                "id": "run", "taskId": "chat", "status": "running", "trigger": "chat",
+                "id": "run", "taskId": "chat", "status": "running",
                 "sessionId": "saved-session",
             }),
-            None,
         )?;
         let state = db.run_state(text(&run, "id"))?.unwrap();
         let deadline = now() + 120_000;
@@ -3879,7 +3873,6 @@ async fn conversation_wait_releases_attempt_on_restart_even_when_cancelled() {
                     }),
                     finished_at: Some((!queued).then(now)),
                     recovery_pending: Some(queued),
-                    trigger: Some("chat".to_owned()),
                     session_id: Some(Some("saved".into())),
                     boundary: Some(json!({"isolated": true})),
                     ..Default::default()
@@ -4016,15 +4009,12 @@ async fn recovered_antigravity_stop_requires_matching_admission_evidence() {
         let store = Store::open(root.path()).unwrap();
         store
             .transaction(move |db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run", "taskId": "chat", "trigger": "chat", "status": "queued",
-                        "recoveryPending": true, "sessionId": "saved", "resumeAvailable": true,
-                        "cancelRequestedAt": 10,
-                        "chatExecution": { "messageId": "message" },
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "queued",
+                    "recoveryPending": true, "sessionId": "saved", "resumeAvailable": true,
+                    "cancelRequestedAt": 10,
+                    "chatExecution": { "messageId": "message" },
+                }))?;
                 let mut saved = RunCheckpoint::from_value(json!({
                     "runnerId": "runner", "launched": true, "launchedTurn": "message",
                     "antigravityControllerTurn": "controller-turn",
@@ -4079,11 +4069,11 @@ async fn completed_conversation_recovery_preserves_outcome_and_respects_cancella
     store
         .transaction(|db| {
             let record = json!({
-                "id": "run", "taskId": "chat", "trigger": "chat", "status": "queued", "createdAt": 0,
+                "id": "run", "taskId": "chat", "status": "queued", "createdAt": 0,
                 "recoveryPending": true, "sessionId": "saved", "resumeAvailable": false,
                 "outcome": { "status": "completed" },
             });
-            db.add_run_fixture(&record, None)?;
+            db.add_run_fixture(&record)?;
             let checkpoint = RunCheckpoint::from_value(json!({ "completed": true }))?;
             assert!(!finish_recovery(db, "run", Some(&checkpoint))?);
             let finished = db.run("run")?.unwrap();
@@ -4105,9 +4095,8 @@ async fn completed_conversation_recovery_preserves_outcome_and_respects_cancella
                 )?;
                 let mut checkpoint = checkpoint.clone();
                 if settled {
-                    checkpoint.settled = Some(Some(Settled::from_state(
-                        &db.run_state("run")?.unwrap(),
-                    )));
+                    checkpoint.settled =
+                        Some(Some(Settled::from_state(&db.run_state("run")?.unwrap())));
                 }
                 assert!(!finish_recovery(db, "run", Some(&checkpoint))?);
                 let cancelled = db.run("run")?.unwrap();
@@ -4132,7 +4121,6 @@ async fn compaction_completed_before_restart_keeps_the_last_reply_and_outcome() 
             let record = json!({
                 "id": "chat-run",
                 "taskId": "chat",
-                "trigger": "chat",
                 "status": "queued",
                 "createdAt": 0,
                 "recoveryPending": true,
@@ -4150,7 +4138,7 @@ async fn compaction_completed_before_restart_keeps_the_last_reply_and_outcome() 
                     "previous": { "summary": "Last reply", "finishedAt": 500, "outcome": outcome },
                 },
             });
-            db.add_run_fixture(&record, None)?;
+            db.add_run_fixture(&record)?;
 
             // The compaction's `turn.completed` was saved; the manager stopped before
             // settling the run, and a compaction leaves no reply in the checkpoint.

@@ -81,7 +81,7 @@ impl App {
     }
 
     /// Records a run that finished now, with the agent's final message.
-    async fn finished_run(&self, task: &str, trigger: &str, status: RunStatus) -> String {
+    async fn finished_run(&self, task: &str, status: RunStatus) -> String {
         // Finish strictly after any read mark taken in the same millisecond.
         tokio::time::sleep(Duration::from_millis(5)).await;
         let run = id();
@@ -89,7 +89,6 @@ impl App {
             "id": run,
             "taskId": task,
             "status": status,
-            "trigger": trigger,
             "createdAt": now(),
             "finishedAt": now(),
             "summary": "## Release ready\n\nI **shipped** the `0.53` notes.",
@@ -97,7 +96,7 @@ impl App {
         self.service
             .store
             .transaction(move |db| {
-                db.add_run_fixture(&record, None)?;
+                db.add_run_fixture(&record)?;
                 Ok(())
             })
             .await
@@ -111,7 +110,7 @@ impl App {
             .request(&self.owner, "POST", "/api/chats", json!({}))
             .await;
         let run = self
-            .finished_run(text(&chat, "id"), "chat", RunStatus::Succeeded)
+            .finished_run(text(&chat, "id"), RunStatus::Succeeded)
             .await;
         let mut stored = self
             .service
@@ -173,9 +172,7 @@ async fn finished_conversations_stay_unread_for_each_account_until_opened() {
     assert_eq!(find(&member, "id", chat_id)["unread"], true);
 
     // The agent's next turn is new again.
-    let run = app
-        .finished_run(chat_id, "chat", RunStatus::Succeeded)
-        .await;
+    let run = app.finished_run(chat_id, RunStatus::Succeeded).await;
     let mut stored = app.service.conversation_boundary(chat_id).await.unwrap();
     stored["runId"] = run.into();
     app.service
@@ -224,10 +221,7 @@ async fn a_waiting_conversation_only_notifies_after_it_finishes() {
     assert!(waiting["preview"].is_null());
 
     stored["wakeup"] = Value::Null;
-    stored["runId"] = app
-        .finished_run(chat_id, "chat", RunStatus::Succeeded)
-        .await
-        .into();
+    stored["runId"] = app.finished_run(chat_id, RunStatus::Succeeded).await.into();
     app.service
         .store
         .save_conversation_boundary(stored)
@@ -315,7 +309,7 @@ async fn errors_can_be_read_without_changing_their_status() {
         .request(&app.owner, "POST", "/api/chats", json!({}))
         .await;
     for status in [RunStatus::Failed, RunStatus::Cancelled] {
-        let run = app.finished_run(text(&chat, "id"), "chat", status).await;
+        let run = app.finished_run(text(&chat, "id"), status).await;
         let mut stored = app
             .service
             .conversation_boundary(text(&chat, "id"))
@@ -378,9 +372,7 @@ async fn reading_an_observed_completion_does_not_consume_newer_work() {
     let chat_id = text(&chat, "id");
     let listed = app.get(&app.owner, "/api/chats").await;
     let first_at = find(&listed, "id", chat_id)["finishedAt"].as_i64().unwrap();
-    let run = app
-        .finished_run(chat_id, "chat", RunStatus::Succeeded)
-        .await;
+    let run = app.finished_run(chat_id, RunStatus::Succeeded).await;
     let mut stored = app.service.conversation_boundary(chat_id).await.unwrap();
     stored["runId"] = run.into();
     app.service

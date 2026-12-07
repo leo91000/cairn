@@ -15,8 +15,8 @@ const hasManagedWorktrees = computed(() => {
 
 <template>
   <div class="run-details">
-    <div class="run-facts grid grid-cols-[repeat(4,_1fr)] border border-line bg-raised rounded-[10px] text-xs text-subtle phone:grid-cols-2 phone:gap-5 px-6 py-5 mx-0 my-6.5">
-      <span>Project<strong>{{ run.snapshot.projects?.map(project => project.name).join(', ') || run.snapshot.project?.name || 'Agent workspace' }}</strong></span><span>Duration<strong>{{ duration(run.startedAt, run.finishedAt) }}</strong></span><span>Triggered by<strong>{{ run.trigger }}</strong></span><span>Model<strong>{{ run.snapshot.agent.model || 'Codex default' }}</strong></span>
+    <div class="run-facts grid grid-cols-[repeat(3,_1fr)] border border-line bg-raised rounded-[10px] text-xs text-subtle phone:grid-cols-2 phone:gap-5 px-6 py-5 mx-0 my-6.5">
+      <span>Project<strong>{{ run.snapshot.projects?.map(project => project.name).join(', ') || run.snapshot.project?.name || 'Agent workspace' }}</strong></span><span>Duration<strong>{{ duration(run.startedAt, run.finishedAt) }}</strong></span><span>Model<strong>{{ run.snapshot.agent.model || 'Codex default' }}</strong></span>
     </div>
     <h3>Original instructions</h3>
     <pre class="brief-text whitespace-pre-wrap text-xs leading-[1.9] text-muted">{{ run.snapshot.task.prompt }}</pre>
@@ -30,8 +30,7 @@ const hasManagedWorktrees = computed(() => {
     </p>
     <UiButton
       v-if="canCleanUpWorktree && !active && run.workspace && !run.isolated
-        && !run.recoveryPending && !run.wakeup && run.snapshot.task.worktree
-        && hasManagedWorktrees"
+        && !run.recoveryPending && !run.wakeup && hasManagedWorktrees"
       size="small"
       @click="emit('cleanup')"
     >

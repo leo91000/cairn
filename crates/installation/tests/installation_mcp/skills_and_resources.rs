@@ -506,7 +506,7 @@ async fn both_mcp_endpoints_bind_approval_to_the_latest_root_lifecycle() {
                         "id": r, "taskId": r, "createdAt": 0, "status": "cancelled",
                         "nativeProvenanceUnknown": true, "nativePrincipals": [], "nativeAuthorityNodes": [],
                         "snapshot": { "agent": { "provider": "codex" } }
-                    }), None)?;
+                    }))?;
                     let mut chat = db.conversation_boundary(&c)?.unwrap();
                     chat["runId"] = r.clone().into();
                     db.save_conversation_boundary(&chat)?;

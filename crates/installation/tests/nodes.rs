@@ -305,8 +305,8 @@ fn capabilities(kvm: bool, cpu: u32, memory: u32, disk: u32) -> Value {
         "cpu": cpu,
         "memoryMiB": memory,
         "diskMiB": disk,
-    })
         "diskTotalMiB": disk,
+    })
 }
 
 fn enrollment(invitation: &Value, name: &str, capabilities: &Value) -> Value {
@@ -1012,15 +1012,12 @@ async fn a_conversation_cannot_use_the_local_runner_without_node_permission() {
     assert_eq!(detail["messages"], json!([]), "{detail}");
     let run = owner
         .service
-        .snapshot(
-            json!({
-                "id": id(),
-                "name": "Restricted node conversation",
-                "prompt": "Do nothing",
-                "agentId": MAIN_AGENT_ID,
-            }),
-            "chat",
-        )
+        .snapshot(json!({
+            "id": id(),
+            "name": "Restricted node conversation",
+            "prompt": "Do nothing",
+            "agentId": MAIN_AGENT_ID,
+        }))
         .await
         .unwrap();
     let error = placement::check(&owner.service, &run).await.unwrap_err();
@@ -3145,8 +3142,7 @@ async fn agents_choose_nodes_and_legacy_resource_limits_are_not_exposed() {
 async fn node_alerts_reach_the_conversation_and_clients_without_repeating() {
     let owner = Owner::new().await;
     let (run, chat) = (id(), id());
-    let mut record = run_record(&run, RunStatus::Running);
-    record["trigger"] = "chat".into();
+    let record = run_record(&run, RunStatus::Running);
     owner.add_run_fixture(&record).await;
     owner
         .save_conversation_boundary(json!({ "id": chat, "runId": run, "title": "Fixture" }))

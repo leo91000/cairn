@@ -29,7 +29,6 @@ impl Change {
         let message = id();
         let mut record = run_record(&run, status);
         record["taskId"] = chat.clone().into();
-        record["trigger"] = "chat".into();
         record["snapshot"] = agent_run(&run, &agent)["snapshot"].clone();
         record["nodeId"] = source.clone().into();
         record["pinnedNodeId"] = source.clone().into();

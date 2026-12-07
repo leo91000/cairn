@@ -119,11 +119,10 @@ CREATE INDEX events_user_input ON events(run_id,id) WHERE type='chat.user';
 CREATE INDEX events_messages ON events(run_id,json_extract(payload,'$.item.id'),id) WHERE json_extract(payload,'$.item.type')='agent_message';
 DROP TABLE run_checkpoints; DROP TABLE kv; CREATE TABLE kv(key TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER);").unwrap();
                 }
-                let state: RunState = serde_json::from_value(
-                    json!({"id":RUN,"taskId":"task","status":"running","trigger":"chat"}),
-                )
-                .unwrap();
-                Db(&db).admit_run(&state, None, &json!({}), None).unwrap();
+                let state: RunState =
+                    serde_json::from_value(json!({"id":RUN,"taskId":"task","status":"running"}))
+                        .unwrap();
+                Db(&db).admit_run(&state, None, &json!({})).unwrap();
                 let tx = db.unchecked_transaction().unwrap();
                 for n in 0..count {
                     write(&tx, reference, n);
@@ -236,11 +235,10 @@ async fn compressed_history_budget_measurement() {
             drop(store);
             let path = root.path().join("manager.db");
             let db = connection(&path);
-            let run: RunState = serde_json::from_value(
-                json!({"id":RUN,"taskId":"task","status":"running","trigger":"chat"}),
-            )
-            .unwrap();
-            Db(&db).admit_run(&run, None, &json!({}), None).unwrap();
+            let run: RunState =
+                serde_json::from_value(json!({"id":RUN,"taskId":"task","status":"running"}))
+                    .unwrap();
+            Db(&db).admit_run(&run, None, &json!({})).unwrap();
             let tx = db.unchecked_transaction().unwrap();
             for payload in &corpus {
                 Db(&tx)

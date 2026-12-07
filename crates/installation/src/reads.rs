@@ -370,7 +370,7 @@ mod tests {
             let state = serde_json::from_value(serde_json::json!({
                 "id": "run", "taskId": "task", "status": "succeeded", "summary": "## Finished\n\nSaved **answer**.",
             }))?;
-            db.admit_run(&state, None, &serde_json::json!({}), None)?;
+            db.admit_run(&state, None, &serde_json::json!({}))?;
             Ok(())
         }).await.unwrap();
         let connection = rusqlite::Connection::open(root.path().join("manager.db")).unwrap();

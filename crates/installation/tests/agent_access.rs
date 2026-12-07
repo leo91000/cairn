@@ -213,13 +213,12 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
             "taskId": chat,
             "createdAt": 0,
             "status": "failed",
-            "trigger": "chat",
             "nativeProvenanceUnknown": true,
             "nativePrincipals": [],
             "nativeAuthorityNodes": [],
         });
         s.store
-            .transaction(move |db| db.add_run_fixture(&record, None))
+            .transaction(move |db| db.add_run_fixture(&record))
             .await
             .unwrap();
     }
@@ -255,11 +254,6 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
             "POST",
             format!("/api/chats/{chat}/questions/{unknown}/cancel"),
             json!({}),
-        ),
-        (
-            "POST",
-            format!("/api/chats/{chat}/new-session"),
-            json!({ "confirm": true }),
         ),
         ("POST", format!("/api/chats/{chat}/compact"), json!({})),
         (
@@ -431,7 +425,7 @@ async fn a_delegated_task_follows_its_requesting_conversation_until_it_is_delete
         "snapshot": { "agent": { "id": MAIN_AGENT_ID } },
     });
     s.store
-        .transaction(move |db| db.add_run_fixture(&run, None).map(|_| ()))
+        .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
         .await
         .unwrap();
     let mut record = s

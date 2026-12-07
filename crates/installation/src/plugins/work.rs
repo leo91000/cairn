@@ -487,7 +487,6 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
         if crate::run_status::RunStatus::of(&run)
             .is_some_and(crate::run_status::RunStatus::is_resumable)
             && chat["cancelledByDeletion"] != true
-            && chat["sessionRestartRequested"] != true
             && held
         {
             let expected = expected.clone();

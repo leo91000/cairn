@@ -296,7 +296,6 @@ fn conversation_view_with_run(
         .transpose()?;
     let mut view = Chat {
         next_selection: None,
-        can_request_new_session: crate::conversation_lifecycle::can_request_new_session(&chat, run),
         turn_returned: run
             .map(|run| turn_returned(db, text(run, "id")))
             .transpose()?
@@ -324,7 +323,6 @@ fn conversation_view_with_run(
         trashed_at: chat.trashed_at,
         purge_at: chat.purge_at,
         restored_at: chat.restored_at,
-        session_restart_requested: chat.session_restart_requested,
         unread: false,
         lifecycle_error: chat.lifecycle_error,
         environment_state: chat.environment_state,
@@ -433,13 +431,12 @@ fn compaction_blocker(
     if let Err(error) = require_workspace_not_cleaned(run) {
         return Ok(Some(error.message));
     }
-    let (fresh_session, held_expired) = RunCheckpoint::compaction_flags_in(db, text(run, "id"))?;
-    if held_expired {
+    if RunCheckpoint::held_deadline_elapsed_in(db, text(run, "id"), now())? {
         return Ok(Some(
             "Wait for the previous environment to stop before compacting.".into(),
         ));
     }
-    if !run["sessionId"].is_string() || chat.session_restart_requested || fresh_session {
+    if !run["sessionId"].is_string() {
         return Ok(Some(
             "This conversation has no saved native session to compact.".into(),
         ));

@@ -468,12 +468,7 @@ impl Service {
         Ok(available)
     }
 
-    pub async fn snapshot(&self, task: Value, trigger: &str) -> Result<Value> {
-        if task["archived"] == true {
-            return Err(Error::conflict(
-                "Restore this archived task before running it.",
-            ));
-        }
+    pub async fn snapshot(&self, task: Value) -> Result<Value> {
         let agent = self.agent_snapshot(text(&task, "agentId")).await?;
         let all_projects = self.store.projects().await?;
         let projects = task_projects(&agent, &task, &all_projects)?;
@@ -539,7 +534,6 @@ impl Service {
             "taskId": task_id,
             "projectId": project_id,
             "status": RunStatus::Queued,
-            "trigger": trigger,
             "createdAt": now(),
             "startedAt": null,
             "finishedAt": null,

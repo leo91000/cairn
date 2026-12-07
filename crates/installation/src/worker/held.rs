@@ -239,7 +239,6 @@ pub(super) enum Retirement<'a> {
 
 pub(super) fn completed_chat(db: &Db<'_>, run: &cairn_contracts::RunState) -> Result<bool> {
     Ok(run.status == RunStatus::Succeeded
-        && run.trigger == "chat"
         && db
             .conversation_for_run(&run.id)?
             .is_some_and(|chat| chat.wakeup.is_none()))
@@ -299,7 +298,7 @@ pub(super) fn settle_retirement(
             db.event(id, &EventKind::Error, message, None)?;
             Settled::failure(RunStatus::Failed, message)
         }
-    } else if run.status == RunStatus::Succeeded && run.trigger == "chat" {
+    } else if run.status == RunStatus::Succeeded {
         if let Some(attempt) = saved.runner_id().map(str::to_owned) {
             saved.remember_native_wake(db, id, &attempt, held_deadline)?;
         }
@@ -1652,10 +1651,7 @@ mod tests {
                 let message = "New credential paths require a fresh environment.";
                 for (id, status) in [("active", "running"), ("completed", "succeeded")] {
                     let chat = format!("chat-{id}");
-                    db.add_run_fixture(
-                        &json!({"id":id, "taskId":chat, "status":status, "trigger":"chat"}),
-                        None,
-                    )?;
+                    db.add_run_fixture(&json!({"id":id, "taskId":chat, "status":status}))?;
                     db.save_conversation_boundary(&json!({"id": chat, "runId": id}))?;
                     let mut saved = RunCheckpoint::fresh(None);
                     settle_retirement(
@@ -1695,7 +1691,7 @@ mod tests {
             .await
             .unwrap();
         service.store.transaction(move |db| {
-            let record = db.add_run_fixture(&json!({"id":"observed","taskId":"observed","status":"succeeded","snapshot":{"agent":agent,"projects":[]}}),None)?;
+            let record = db.add_run_fixture(&json!({"id":"observed","taskId":"observed","status":"succeeded","snapshot":{"agent":agent,"projects":[]}}))?;
             db.save_conversation_boundary(&json!({ "id": "observed", "runId": "observed" }))?;
             let mut saved = RunCheckpoint::fresh(None);
             saved.runner_id = Some(Some("attempt".into()));

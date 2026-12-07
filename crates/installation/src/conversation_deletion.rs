@@ -456,7 +456,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(|db| {
-            db.add_run_fixture(&json!({ "id": "run", "taskId": "chat", "status": "succeeded", "createdAt": 0 }), None)?;
+            db.add_run_fixture(&json!({ "id": "run", "taskId": "chat", "status": "succeeded", "createdAt": 0 }))?;
             db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
             db.put_attempt_fixture(&json!({ "id": "unpublished", "runId": "run", "diskMaterialized": true, "released": false }))?;
             forget(db, "chat", "run")?;
@@ -473,15 +473,12 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run",
-                        "taskId": "chat",
-                        "status": "succeeded",
-                        "createdAt": 0,
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "status": "succeeded",
+                    "createdAt": 0,
+                }))?;
                 db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
                 let [_, _, used] = crate::chats::side_question_prefixes("chat");
                 for index in 0..512 {
@@ -518,7 +515,7 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(&json!({ "id": "run", "taskId": "chat", "status": "succeeded", "createdAt": 0 }), None)?;
+                db.add_run_fixture(&json!({ "id": "run", "taskId": "chat", "status": "succeeded", "createdAt": 0 }))?;
                 db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
                 let keys = [
                     "turn-speed:run",
@@ -586,7 +583,7 @@ mod retirement_tests {
             db.put_node_fixture(&json!({"id": node, "capabilities": {"backend": "native"}}))?;
             db.add_run_fixture(&json!({
                 "id": run_id, "taskId": crate::config::id(), "status": "succeeded", "createdAt": 0,
-            }), None)?;
+            }))?;
             db.put("node-volumes", &json!({
                 "id": format!("{run_id}:{node}"), "runId": run_id, "nodeId": node, "materialized": true,
             }))?;

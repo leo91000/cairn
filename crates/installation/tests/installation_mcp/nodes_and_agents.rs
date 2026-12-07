@@ -1346,7 +1346,6 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "compact_chat",
         "delete_chat",
         "resume_chat",
-        "restart_chat_session",
         "restore_chat",
         "read_chat_content",
     ]);

@@ -591,11 +591,7 @@ async fn github_monitor_only_probes_resumable_wakeups() {
     let chat = f.s.conversation_boundary(&f.chat).await.unwrap();
     let run = f.s.store.run(&f.run).await.unwrap();
 
-    for (field, value) in [
-        ("paused", json!(true)),
-        ("sessionRestartRequested", json!(true)),
-        ("lifecycle", json!("trash")),
-    ] {
+    for (field, value) in [("paused", json!(true)), ("lifecycle", json!("trash"))] {
         let mut blocked = chat.clone();
         blocked[field] = value;
         blocked["revision"] = f.s.conversation_boundary(&f.chat).await.unwrap()["revision"].clone();
@@ -640,7 +636,7 @@ async fn github_monitor_only_probes_resumable_wakeups() {
 }
 
 #[tokio::test]
-async fn github_monitor_rechecks_session_restart_after_the_probe() {
+async fn github_monitor_rechecks_a_pause_after_the_probe() {
     let f = Fixture::new().await;
     f.schedule(f.github_condition()).await;
     f.finish().await;
@@ -658,10 +654,10 @@ async fn github_monitor_rechecks_session_restart_after_the_probe() {
     )
     .await;
 
-    // Preserve the wakeup deliberately to isolate the eligibility guard from
-    // new-session's normal cancellation of the wakeup and pause of the chat.
+    // Pause the stored conversation directly, keeping its wakeup, to isolate
+    // the eligibility guard from a pause request's own wakeup handling.
     let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
-    chat["sessionRestartRequested"] = true.into();
+    chat["paused"] = true.into();
     let chat = f.s.store.save_conversation_boundary(chat).await.unwrap();
     std::fs::write(f.root.path().join("github-release"), "").unwrap();
     observer.await.unwrap().unwrap();
@@ -1130,7 +1126,7 @@ async fn watchers_share_requests_only_for_the_same_granted_project_origin() {
 
 #[tokio::test]
 async fn all_existing_cancellation_paths_also_invalidate_condition_waits() {
-    for action in ["message", "cancel", "trash", "failure", "new_session"] {
+    for action in ["message", "cancel", "trash", "failure"] {
         let f = Fixture::new().await;
         f.schedule(f.github_condition()).await;
         f.finish().await;
@@ -1157,20 +1153,6 @@ async fn all_existing_cancellation_paths_also_invalidate_condition_waits() {
                     )
                     .await
                     .unwrap();
-            }
-            "new_session" => {
-                f.s.store
-                    .change_run(
-                        &f.run,
-                        cairn_installation::runs::RunChanges {
-                            status: Some(cairn_contracts::RunStatus::Failed),
-                            boundary: Some(serde_json::json!({"restoredAt": now()})),
-                            ..Default::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                f.s.chat_new_session(&f.chat, true).await.unwrap();
             }
             _ => unreachable!(),
         }

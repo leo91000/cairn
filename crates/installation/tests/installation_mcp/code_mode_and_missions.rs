@@ -1076,7 +1076,6 @@ async fn installation_resume_selection_authorizes_target_before_catalog_discover
     let conversation = s.chat_detail(&chat_id).await.unwrap();
     let target_id = text(&conversation, "runId").to_owned();
     let queued = s.store.run(&target_id).await.unwrap();
-    assert_eq!(queued["trigger"], "chat");
     assert_eq!(queued["chatExecution"]["messageId"], turn_id);
     assert_eq!(
         queued["snapshot"]["agent"]["access"]["nodes"],

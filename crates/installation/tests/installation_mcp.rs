@@ -31,15 +31,12 @@ async fn service(root: &TempDir) -> Arc<Service> {
 async fn active_run(s: &Service, agent: &Value) -> (Value, Value) {
     let chat = cairn_installation::config::id();
     let mut run = s
-        .snapshot(
-            json!({
-                "id": chat,
-                "name": "Inspect Cairn",
-                "prompt": "Inspect runs",
-                "agentId": agent["id"],
-            }),
-            "chat",
-        )
+        .snapshot(json!({
+            "id": chat,
+            "name": "Inspect Cairn",
+            "prompt": "Inspect runs",
+            "agentId": agent["id"],
+        }))
         .await
         .unwrap();
     run["status"] = json!(RunStatus::Running);
@@ -182,10 +179,10 @@ async fn enroll_management_node(app: &axum::Router, invitation: &Value) -> Value
             "arch": "x86_64",
             "backend": backend,
             "kvm": backend == "firecracker",
-            "diskTotalMiB": 65536,
             "cpu": 8,
             "memoryMiB": 16384,
             "diskMiB": 65536,
+            "diskTotalMiB": 65536,
         },
     });
     let request = common::request("POST", "/internal/nodes/enroll")

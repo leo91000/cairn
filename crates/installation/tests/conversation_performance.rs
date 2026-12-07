@@ -26,7 +26,7 @@ async fn conversation_list_by_saved_execution_size() {
                     "sessionId": "fixture-session",
                     "finishedAt": 1, "summary": "## Completed\n\nFixture **answer**.",
                     "snapshot": { "agent": { "instructions": instructions } },
-                }), None)?;
+                }))?;
                 db.save_conversation_boundary(&json!({
                     "id": chat, "agentId": MAIN_AGENT_ID, "runId": run,
                 }))?;

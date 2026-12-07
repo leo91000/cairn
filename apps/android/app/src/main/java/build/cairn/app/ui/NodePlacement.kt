@@ -79,7 +79,6 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
         (run.nodeId != null && run.nodeId != LOCAL_NODE_ID) ||
             placement.nodes.any { !it.local } ||
             run.nodeState != null ||
-            run.restoredAt != null ||
             run.capacityWaitUntil != null ||
             run.storage?.mode == "on-demand" ||
             exclusive != null ||
@@ -191,11 +190,6 @@ fun NodePlacement(vm: CairnViewModel, run: Run) {
                     Text(
                         "${formatBytes(local)} sur cette node",
                         style = MaterialTheme.typography.bodySmall,
-                    )
-                }
-                run.restoredAt?.let {
-                    Text(
-                        "Reprise depuis un point du ${date(it)} ; le chat plus récent reste visible."
                     )
                 }
                 run.capacityWaitUntil?.let { Text("Attente de capacité jusqu’à ${date(it)}") }

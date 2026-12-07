@@ -9,5 +9,4 @@ export interface RunTaskSnapshot {
   prompt: string
   agentId: string
   projectId: string | null
-  worktree: boolean
 }

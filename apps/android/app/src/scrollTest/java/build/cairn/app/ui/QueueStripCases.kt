@@ -70,7 +70,6 @@ abstract class QueueStripCases {
                         Run(
                             id = "run",
                             status = "running",
-                            trigger = "chat",
                             taskId = "",
                         ),
                     messages = messages,

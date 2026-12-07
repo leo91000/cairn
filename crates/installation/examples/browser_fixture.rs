@@ -233,17 +233,16 @@ async fn main() -> Result<()> {
                     let run = db.add_run_fixture(&json!({
                         "id": run_id,
                         "taskId": chat_id,
-                        "trigger": "chat",
                         "status": "succeeded",
                         "createdAt": time,
                         "finishedAt": time,
                         "snapshot": { "agent": agent, "task": { "name": string(1) }, "project": null }
-                    }), None)?;
+                    }))?;
                     chat.run_id = Some(run_id);
                     db.save_conversation(&chat)?;
                     run
                 }
-                "addRun" => db.add_run_fixture(&arg(0), None)?,
+                "addRun" => db.add_run_fixture(&arg(0))?,
                 "updateRun" => run_fixture::change_run_fixture(&db, string(0), &arg(1))?,
                 "deferNativeCleanup" => {
                     let id = string(0);

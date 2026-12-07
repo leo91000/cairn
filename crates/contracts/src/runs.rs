@@ -34,8 +34,6 @@ pub struct RunState {
     )]
     pub status: RunStatus,
     #[serde(default)]
-    pub trigger: String,
-    #[serde(default)]
     #[ts(type = "number")]
     pub created_at: i64,
     #[serde(default)]
@@ -104,10 +102,6 @@ pub struct RunRequester {
     pub chat_id: Option<String>,
 }
 
-fn default_worktree() -> bool {
-    true
-}
-
 /// Frozen conversation prompt and identity metadata captured in a run snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -121,8 +115,6 @@ pub struct RunTaskSnapshot {
     pub agent_id: String,
     #[serde(default)]
     pub project_id: Option<String>,
-    #[serde(default = "default_worktree")]
-    pub worktree: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -257,10 +249,6 @@ pub struct Run {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub preferred_node_id: Option<String>,
-    #[serde(default)]
-    #[ts(type = "number | null")]
-    #[ts(optional = nullable)]
-    pub restored_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -395,7 +383,6 @@ pub struct RunPreview {
         pattern("^(queued|running|waiting|succeeded|failed|cancelled|interrupted)$")
     )]
     pub status: RunStatus,
-    pub trigger: String,
     #[ts(type = "number")]
     pub created_at: i64,
     #[ts(type = "number | null")]

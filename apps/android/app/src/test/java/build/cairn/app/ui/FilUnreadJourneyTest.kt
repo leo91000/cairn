@@ -410,7 +410,6 @@ class FilUnreadJourneyTest {
                                     id = "done-run",
                                     taskId = "a2b21257-b699-5665-82a6-6ee68c85fe62",
                                     status = "succeeded",
-                                    trigger = "chat",
                                     finishedAt = chats.first().finishedAt,
                                 )
                             return stream(LiveState(chat = chats.first().copy(run = run)))

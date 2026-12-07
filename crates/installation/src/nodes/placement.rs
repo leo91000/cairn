@@ -2430,7 +2430,6 @@ mod tests {
                         "environmentAdmissionRevision": if changed { id() } else { revision.clone() },
                         "snapshot": {"agent": {"access": {"backend": "native"}}},
                     }),
-                    None,
                 )?;
                 db.put_attempt_fixture(&json!({
                     "id": attempt, "runId": run, "nodeId": node, "released": false,
@@ -2502,7 +2501,7 @@ mod tests {
             db.add_run_fixture(&json!({
                 "id": run_id, "taskId": id(), "createdAt": now(), "status": "queued",
                 "snapshot": {"agent": {"access": {"backend": "auto", "nodes": [&native, &vm]}}},
-            }), None)?;
+            }))?;
             let run = db.run(&run_id)?.unwrap();
             let access = json!({"backend":"auto","nodes":[&native,&vm]});
             let request = Request::new(&run, &access, &Value::Null);
@@ -2637,13 +2636,10 @@ mod tests {
                     }))?;
                 }
                 let run = id();
-                db.add_run_fixture(
-                    &json!({
-                        "id": run, "taskId": id(), "createdAt": now(), "status": "queued",
-                        "snapshot": {"agent": agent}, "preferredNodeId": primary,
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": run, "taskId": id(), "createdAt": now(), "status": "queued",
+                    "snapshot": {"agent": agent}, "preferredNodeId": primary,
+                }))?;
                 let cached = db.run(&run)?.unwrap();
                 assert!(
                     check_in(
@@ -2757,9 +2753,9 @@ mod tests {
             }
             for (run, attempt, days) in [(&oldest, &old_attempt, 3), (&active, &active_attempt, 2)] {
                 let activity = at - days * crate::conversation_lifecycle::DAY;
-                db.add_run_fixture(&json!({"id":run,"taskId":id(),"trigger":"chat","status":"succeeded",
+                db.add_run_fixture(&json!({"id":run,"taskId":id(),"status":"succeeded",
                     "createdAt":activity,"finishedAt":activity,"nodeId":primary,"isolated":true,
-                }), None)?;
+                }))?;
                 db.update_run_placement(run, super::super::run_placement::PlacementChanges {
                     node_id: Some(Some(primary.clone())),
                     ..Default::default()
@@ -2768,11 +2764,11 @@ mod tests {
                 db.put_attempt_fixture(&json!({"id":attempt,"runId":run,"nodeId":primary,
                     "released":true,"diskMaterialized":true,"createdAt":activity}))?;
             }
-            let run = json!({"id":incoming,"taskId":id(),"trigger":"chat","status":"queued","createdAt":at,
+            let run = json!({"id":incoming,"taskId":id(),"status":"queued","createdAt":at,
                 "snapshot":{"agent":agent},"resources":{"diskMiB":40*1024},"preferredNodeId":primary,
                 "nativeProvenanceUnknown":false,"nativePrincipals":[principal],"nativeAuthorityNodes":[primary,fallback],
             });
-            db.add_run_fixture(&run, None)?;
+            db.add_run_fixture(&run)?;
             db.update_run_placement(&incoming, super::super::run_placement::PlacementChanges {
                 preferred_node_id: Some(Some(primary.clone())),
                 ..Default::default()
@@ -2809,10 +2805,7 @@ mod tests {
                 let unavailable = id();
                 let another = id();
                 let oldest = id();
-                db.add_run_fixture(
-                    &json!({"id": queued, "taskId": id(), "status": "queued"}),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({"id": queued, "taskId": id(), "status": "queued"}))?;
                 db.update_run_placement(
                     &queued,
                     super::super::run_placement::PlacementChanges {
@@ -3033,12 +3026,10 @@ mod tests {
                     let activity = stamp - age * crate::conversation_lifecycle::DAY;
                     db.add_run_fixture(
                         &json!({
-                            "id": victim, "taskId": id(), "trigger": "chat",
-                            "status": if queued { "queued" } else { "succeeded" },
+                            "id": victim, "taskId": id(),                             "status": if queued { "queued" } else { "succeeded" },
                             "createdAt": activity, "nodeId": primary,
                             "executionBackend": "native", "isolated": true,
                         }),
-                        None,
                     )?;
                     db.update_run_placement(
                         victim,
@@ -3074,7 +3065,7 @@ mod tests {
                     "id": queued, "taskId": id(), "status": "queued",
                     "resources": {"diskMiB":40 * 1024}, "snapshot": {"agent": {"access": {"backend": "native"}}},
                 });
-                db.add_run_fixture(&run, None)?;
+                db.add_run_fixture(&run)?;
                 let run = db.run(&queued)?.unwrap();
                 let mut snapshot = Snapshot {
                     access: json!({"backend": "native", "nodes": [&primary, &fallback, &higher_priority]}),
@@ -3162,9 +3153,9 @@ mod tests {
                 let extra = id();
                 let activity = stamp - crate::conversation_lifecycle::DAY;
                 db.add_run_fixture(&json!({
-                    "id": extra, "taskId": id(), "trigger": "chat", "status": "succeeded",
+                    "id": extra, "taskId": id(), "status": "succeeded",
                     "createdAt": activity, "finishedAt": activity, "nodeId": primary,
-                }), None)?;
+                }))?;
                 db.update_run_placement(
                     &extra,
                     super::super::run_placement::PlacementChanges {

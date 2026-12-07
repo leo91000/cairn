@@ -1357,7 +1357,7 @@ mod schema_tests {
                 "id": id, "taskId": "task", "status": "succeeded", "createdAt": created_at,
             }))
             .unwrap();
-            db.admit_run(&state, None, &json!({}), None).unwrap();
+            db.admit_run(&state, None, &json!({})).unwrap();
         }
         for full in [false, true] {
             for (status, task) in [

@@ -13,7 +13,6 @@ data class RunPreview(
     val startedAt: Long?,
     val status: String,
     val taskId: String,
-    val trigger: String,
 ) {
     init {
         require(

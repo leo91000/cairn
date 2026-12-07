@@ -17,7 +17,7 @@ async fn seeded_store(root: &std::path::Path) -> Store {
         .transaction(move |db| {
             for run in seed["runs"].as_array().unwrap() {
                 let state: cairn_contracts::RunState = serde_json::from_value(run.clone())?;
-                db.admit_run(&state, None, &serde_json::json!({}), None)?;
+                db.admit_run(&state, None, &serde_json::json!({}))?;
             }
             for event in seed["events"].as_array().unwrap() {
                 let run = event["runId"].as_str().unwrap();
@@ -663,7 +663,6 @@ async fn shared_client_corpus_matches_the_server_timeline() {
                 &state,
                 db.run_snapshot(OPENCODE)?.as_ref(),
                 &serde_json::json!({}),
-                None,
             )?;
             for (index, payload) in sample.into_iter().enumerate() {
                 let kind = EventKind::from_adapter(payload["type"].as_str().unwrap());

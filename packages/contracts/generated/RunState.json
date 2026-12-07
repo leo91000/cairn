@@ -232,10 +232,6 @@
     "taskId": {
       "type": "string"
     },
-    "trigger": {
-      "default": "",
-      "type": "string"
-    },
     "workspace": {
       "default": null,
       "type": [
@@ -257,7 +253,6 @@
     "taskId",
     "projectId",
     "status",
-    "trigger",
     "createdAt",
     "startedAt",
     "finishedAt",

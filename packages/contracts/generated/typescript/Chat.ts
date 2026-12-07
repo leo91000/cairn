@@ -43,8 +43,6 @@ export interface Chat {
    * Latest visible question or finished turn to acknowledge, independently of its status.
    */
   readAt?: number | null
-  sessionRestartRequested: boolean
-  canRequestNewSession: boolean
   /**
    * The last turn's own message went back to its author: that turn cannot be resumed,
    * and sending the message again continues the conversation (ADR-0091).

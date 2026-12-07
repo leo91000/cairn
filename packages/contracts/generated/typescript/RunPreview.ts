@@ -6,7 +6,6 @@ export interface RunPreview {
   taskId: string
   projectId: string | null
   status: RunStatus
-  trigger: string
   createdAt: number
   startedAt: number | null
   finishedAt: number | null

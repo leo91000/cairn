@@ -55,14 +55,11 @@ async fn metadata_writes_by_frozen_snapshot_size() {
         let store = Store::open(root.path()).unwrap();
         store
             .transaction(move |db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "measured", "taskId": "measured", "status": "succeeded",
-                        "storage": { "mode": "on-demand", "localBytes": 1000 },
-                        "snapshot": { "agent": { "instructions": "x".repeat(kib * 1024) } },
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "measured", "taskId": "measured", "status": "succeeded",
+                    "storage": { "mode": "on-demand", "localBytes": 1000 },
+                    "snapshot": { "agent": { "instructions": "x".repeat(kib * 1024) } },
+                }))?;
                 Ok(())
             })
             .await
@@ -193,7 +190,6 @@ async fn wire_reads_by_frozen_snapshot_size() {
                             "agent": { "name": "Measured agent", "provider": "codex", "instructions": "x".repeat(kib * 1024) },
                         },
                     }),
-                    None,
                 )?;
                 Ok(())
             })

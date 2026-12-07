@@ -1867,7 +1867,6 @@ mod tests {
                 let node = "node";
                 db.add_run_fixture(
                     &json!({ "id": "queued", "taskId": crate::config::id(), "status": "queued" }),
-                    None,
                 )?;
                 request_headroom_measurement(db, node, &["background".into()])?;
                 assert_eq!(
@@ -1909,7 +1908,7 @@ mod tests {
                 let fixture =
                     |id| json!({"id": id, "taskId": crate::config::id(), "status": "queued"});
                 for run in ["first", "second", "later", "same", "upgrade"] {
-                    db.add_run_fixture(&fixture(run), None)?;
+                    db.add_run_fixture(&fixture(run))?;
                 }
                 let expire_deadline = |run: &str| -> Result<()> {
                     let mut admission = db.run(run)?.unwrap()[MEASUREMENT_ADMISSION].clone();
@@ -2091,13 +2090,10 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run", "taskId": "chat", "status": "queued", "trigger": "chat",
-                        "resumeAvailable": true, "chatExecution": { "messageId": "saved-turn" },
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "queued",
+                    "resumeAvailable": true, "chatExecution": { "messageId": "saved-turn" },
+                }))?;
                 assert!(wait_for_measurement(
                     db,
                     "first",

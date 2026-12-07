@@ -21,13 +21,10 @@ async fn inventory_reports_disks_whose_conversation_runs_elsewhere() {
         .transaction(|db| {
             db.put_node_fixture(&json!({ "id": NODE }))?;
             for name in ["moved", "current", "executing", "unmaterialized", "unknown"] {
-                db.add_run_fixture(
-                    &json!({
-                        "id": name, "taskId": name, "status": "succeeded",
-                        "snapshot": { "agent": { "instructions": "private frozen instructions" } },
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": name, "taskId": name, "status": "succeeded",
+                    "snapshot": { "agent": { "instructions": "private frozen instructions" } },
+                }))?;
                 let checkpoint = match name {
                     "current" => json!(NODE),
                     "unknown" => json!(null),
@@ -91,7 +88,7 @@ async fn inventory_by_saved_execution_size() {
                     "id": run, "taskId": run, "status": "succeeded",
                     "nodeId": NODE,
                     "snapshot": { "agent": { "instructions": instructions } },
-                }), None)?;
+                }))?;
                 db.save_checkpoint_boundary(&run, &json!({
                     "nodeId": if index % 5 == 0 { nodes::LOCAL_NODE_ID } else { NODE },
                     "prepared": { "instructions": instructions },

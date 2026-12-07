@@ -474,7 +474,6 @@ fun RunScreen(
                                     !current.recoveryPending &&
                                     current.wakeup == null &&
                                     live.state?.workspaceCleanupBlockedByInput != true &&
-                                    current.snapshot?.task?.worktree == true &&
                                     managedWorkspaces.isNotEmpty() &&
                                     managedWorkspaces.all { it.kind == "worktree" }
                             ) {
@@ -495,7 +494,6 @@ fun RunScreen(
                             Text(
                                 "${statusLabel(runPresentationStatus(current))} · ${duration(current)}"
                             )
-                            Text("Déclenchement : ${current.trigger}")
                             Text(
                                 "Créée : ${date(current.createdAt)}\nDébut : ${date(current.startedAt)}\nFin : ${date(current.finishedAt)}"
                             )

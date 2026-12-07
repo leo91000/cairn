@@ -469,7 +469,7 @@ mod tests {
             .unwrap();
         let saved = run.clone();
         store
-            .transaction(move |db| db.add_run_fixture(&saved, None).map(|_| ()))
+            .transaction(move |db| db.add_run_fixture(&saved).map(|_| ()))
             .await
             .unwrap();
         store.put_attempt_fixture(json!({ "id": attempt_id, "runId": run_id, "nodeId": node_id, "nativeMode": mode, "released": false })).await.unwrap();

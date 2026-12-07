@@ -88,8 +88,28 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         ),
         ("SELECT environment_state FROM conversations", "expired"),
         (
-            "SELECT boundary FROM runs",
+            "SELECT boundary FROM runs WHERE id='run'",
             r#"{"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity"}"#,
+        ),
+        (
+            "SELECT snapshot FROM runs WHERE id='mission-run'",
+            r#"{"task":{"id":"mission","name":"Mission"},"agent":{"id":"agent","name":"Agent","provider":"codex"}}"#,
+        ),
+        (
+            "SELECT task_name || '/' || agent_name || '/' || provider FROM runs WHERE id='mission-run'",
+            "Mission/Agent/codex",
+        ),
+        (
+            "SELECT CAST(count(*) AS TEXT) FROM runs WHERE placement_node_state IS NOT NULL",
+            "0",
+        ),
+        (
+            "SELECT group_concat(id) FROM (SELECT id FROM runs ORDER BY id)",
+            "mission-run,run",
+        ),
+        (
+            "SELECT json_object('runs',(SELECT count(*) FROM run_views),'events',(SELECT count(*) FROM pragma_foreign_key_list('events') WHERE \"table\"='runs'))",
+            r#"{"runs":2,"events":1}"#,
         ),
         (
             "SELECT state FROM run_checkpoints",

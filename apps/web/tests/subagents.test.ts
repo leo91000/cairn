@@ -369,8 +369,6 @@ describe('delegated tasks', () => {
     revision: '',
     lifecycle: 'active',
     personParticipated: false,
-    sessionRestartRequested: false,
-    canRequestNewSession: false,
     unread: false,
 
     id,

@@ -168,10 +168,8 @@ pub(super) fn expire_in(db: &Db<'_>, id: &str) -> Result<bool> {
         .is_some_and(|saved| saved.antigravity_replay_refused(turn));
     let message = if needs_input {
         crate::antigravity::RETRY_UNCONFIRMED_MESSAGE
-    } else if run.trigger == "chat" {
-        crate::run_retry::CHAT_RECOVERY_EXPIRED
     } else {
-        "Automatic recovery reached its 10-minute limit. Your conversation and files are preserved; resume when ready."
+        crate::run_retry::CHAT_RECOVERY_EXPIRED
     };
     let mut retry = run.retry;
     if let Some(retry) = &mut retry {

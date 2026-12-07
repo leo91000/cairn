@@ -534,7 +534,7 @@
         "memberRunIds": {
           "default": [],
           "items": {
-            "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+            "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
             "format": "uuid",
             "type": "string"
           },
@@ -1389,10 +1389,6 @@
           "description": "The running reply's coding agent can answer a side question now.",
           "type": "boolean"
         },
-        "canRequestNewSession": {
-          "default": false,
-          "type": "boolean"
-        },
         "codingAgentSwitch": {
           "anyOf": [
             {
@@ -1678,10 +1674,6 @@
             "string",
             "null"
           ]
-        },
-        "sessionRestartRequested": {
-          "default": false,
-          "type": "boolean"
         },
         "sideQuestionReason": {
           "default": null,
@@ -3183,7 +3175,7 @@
       "additionalProperties": false,
       "properties": {
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         },
@@ -4915,7 +4907,7 @@
       "additionalProperties": false,
       "properties": {
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         }
@@ -4936,7 +4928,7 @@
           "type": "integer"
         },
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         }
@@ -6682,7 +6674,7 @@
           "type": "integer"
         },
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         }
@@ -8100,7 +8092,7 @@
           ]
         },
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         }
@@ -8532,7 +8524,6 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
-        "backend",
         },
         "os": {
           "type": "string"
@@ -8541,6 +8532,7 @@
       "required": [
         "os",
         "arch",
+        "backend",
         "kvm",
         "cpu",
         "memoryMiB",
@@ -11720,7 +11712,7 @@
           "type": "boolean"
         },
         "id": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         },
@@ -11773,7 +11765,7 @@
               "type": "string"
             },
             "runId": {
-              "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+              "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
               "format": "uuid",
               "type": "string"
             }
@@ -12064,7 +12056,7 @@
           "type": "integer"
         },
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         }
@@ -12146,7 +12138,7 @@
           "type": "integer"
         },
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         },
@@ -12193,7 +12185,7 @@
           "type": "string"
         },
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         }
@@ -12229,7 +12221,7 @@
           "description": "Resume the change feed from a cursor returned by this operation."
         },
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         },
@@ -12616,7 +12608,7 @@
           "type": "string"
         },
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": [
             "string",
@@ -12692,7 +12684,7 @@
       "additionalProperties": false,
       "properties": {
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         },
@@ -12724,7 +12716,7 @@
       "additionalProperties": false,
       "properties": {
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         }
@@ -14015,14 +14007,6 @@
           ],
           "default": null
         },
-        "restoredAt": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
         "resumeAvailable": {
           "default": false,
           "type": "boolean"
@@ -14102,10 +14086,6 @@
           "type": "string"
         },
         "taskName": {
-          "default": "",
-          "type": "string"
-        },
-        "trigger": {
           "default": "",
           "type": "string"
         },
@@ -14393,7 +14373,7 @@
       "additionalProperties": false,
       "properties": {
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         }
@@ -14481,9 +14461,6 @@
         },
         "taskId": {
           "type": "string"
-        },
-        "trigger": {
-          "type": "string"
         }
       },
       "required": [
@@ -14491,7 +14468,6 @@
         "taskId",
         "projectId",
         "status",
-        "trigger",
         "createdAt",
         "startedAt",
         "finishedAt"
@@ -14749,10 +14725,6 @@
         "taskId": {
           "type": "string"
         },
-        "trigger": {
-          "default": "",
-          "type": "string"
-        },
         "workspace": {
           "default": null,
           "type": [
@@ -14774,7 +14746,6 @@
         "taskId",
         "projectId",
         "status",
-        "trigger",
         "createdAt",
         "startedAt",
         "finishedAt",
@@ -14821,10 +14792,6 @@
         "prompt": {
           "default": "",
           "type": "string"
-        },
-        "worktree": {
-          "default": true,
-          "type": "boolean"
         }
       },
       "required": [
@@ -15170,7 +15137,7 @@
           "type": "string"
         },
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         },
@@ -16053,7 +16020,7 @@
           "type": "string"
         },
         "runId": {
-          "description": "Wire UUID for an existing run; distinct from a mission/task identifier.",
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
           "format": "uuid",
           "type": "string"
         },

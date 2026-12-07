@@ -110,7 +110,7 @@ async fn shutdown_drains_an_antigravity_refusal_before_retiring_the_relay() {
     let row = json!({ "id": id, "taskId": id, "status": "running" });
     service
         .store
-        .transaction(move |db| db.add_run_fixture(&row, None).map(|_| ()))
+        .transaction(move |db| db.add_run_fixture(&row).map(|_| ()))
         .await
         .unwrap();
 
@@ -194,7 +194,7 @@ async fn rpc_flood_on_service(
     let row = json!({ "id": id, "taskId": id, "status": "running" });
     service
         .store
-        .transaction(move |db| db.add_run_fixture(&row, None).map(|_| ()))
+        .transaction(move |db| db.add_run_fixture(&row).map(|_| ()))
         .await
         .unwrap();
     let checkpoint = Checkpoint::new(
@@ -561,7 +561,7 @@ async fn actual_attempt_cleanup_precedes_same_account_refresh_and_real_account_s
     let id = old.run_id.clone();
     let row = json!({ "id": id, "taskId": id, "status": "running" });
     s.store
-        .transaction(move |db| db.add_run_fixture(&row, None).map(|_| ()))
+        .transaction(move |db| db.add_run_fixture(&row).map(|_| ()))
         .await
         .unwrap();
     let mut run = s.store.run(&old.run_id).await.unwrap();

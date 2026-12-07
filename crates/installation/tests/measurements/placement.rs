@@ -39,7 +39,7 @@ fn attempt(n: u128) -> Attempt {
 fn prepare_runs(db: &Db<'_>) {
     for n in 0..1000 {
         let state:RunState=serde_json::from_value(json!({"id":identity(n),"taskId":identity(n+20000),"status":"succeeded","createdAt":1700000000000_i64})).unwrap();
-        db.admit_run(&state, None, &json!({}), None).unwrap();
+        db.admit_run(&state, None, &json!({})).unwrap();
     }
 }
 
@@ -228,7 +228,7 @@ impl StorageEntity for PlacementRun {
                 .unwrap();
         } else {
             let state: RunState = serde_json::from_value(self.0.clone()).unwrap();
-            db.admit_run(&state, None, &self.boundary(), None).unwrap();
+            db.admit_run(&state, None, &self.boundary()).unwrap();
         }
         db.audit(Self::SAVE, &json!({"id":self.id()})).unwrap();
     }

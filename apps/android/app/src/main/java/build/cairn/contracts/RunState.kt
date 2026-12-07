@@ -27,7 +27,6 @@ data class RunState(
     val status: String,
     val summary: String = "",
     val taskId: String,
-    val trigger: String = "",
     val workspace: String? = null,
     val workspaceCleanedAt: Long?,
 ) {

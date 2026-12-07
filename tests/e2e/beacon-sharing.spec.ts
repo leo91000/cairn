@@ -228,7 +228,6 @@ test('owner shares an installation and member works without management controls'
       id: requestingRunId,
       taskId: requesting.id,
       status: 'succeeded',
-      trigger: 'chat',
       createdAt: runCreatedAt,
       startedAt: runCreatedAt - 1000,
       finishedAt: runCreatedAt,
@@ -239,7 +238,6 @@ test('owner shares an installation and member works without management controls'
           name: 'Conversation demandeuse',
           prompt: 'Lancer une vérification déléguée.',
           agentId: agents[0].id,
-          worktree: false,
         },
       },
     })
@@ -264,7 +262,6 @@ test('owner shares an installation and member works without management controls'
       id: cleanupRunId,
       taskId: delegated.id,
       status: 'failed',
-      trigger: 'chat',
       createdAt: runCreatedAt,
       startedAt: runCreatedAt - 1000,
       finishedAt: runCreatedAt,
@@ -277,7 +274,6 @@ test('owner shares an installation and member works without management controls'
           name: 'Private delegated work',
           prompt: 'Review the private workspace.',
           agentId: privateAgent.id,
-          worktree: true,
         },
       },
     })

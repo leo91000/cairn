@@ -212,7 +212,6 @@ abstract class ChatJourneyCases {
                                     Run(
                                         id = "run",
                                         status = "running",
-                                        trigger = "chat",
                                         taskId = "",
                                     ),
                                 questions = if (answered) emptyList() else listOf(question),

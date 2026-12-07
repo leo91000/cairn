@@ -74,7 +74,7 @@ async fn measure_conversation_reads_by_count_and_snapshot_size() {
                         let state = serde_json::from_value(json!({
                             "id": run, "taskId": chat, "status": "running",
                         }))?;
-                        db.admit_run(&state, Some(&snapshot), &json!({}), None)?;
+                        db.admit_run(&state, Some(&snapshot), &json!({}))?;
                         db.save_conversation_boundary(&json!({
                             "id": chat, "runId": run, "title": "Measured conversation",
                             "agentId": crate::config::MAIN_AGENT_ID,
@@ -297,7 +297,7 @@ async fn a_blocked_conversation_read_does_not_block_another_tabs_events() {
         db.save_conversation_boundary(&serde_json::json!({ "id": "slow" }))?;
         db.put_message(&serde_json::json!({ "id": "message", "chatId": "slow", "text": "body", "status": "queued" }))?;
         let state = serde_json::from_value(serde_json::json!({ "id": "fast-run", "taskId": "fast", "status": "running" }))?;
-        db.admit_run(&state, None, &serde_json::json!({}), None)?;
+        db.admit_run(&state, None, &serde_json::json!({}))?;
         db.save_conversation_boundary(&serde_json::json!({ "id": "fast", "runId": "fast-run" }))?;
         db.event("fast-run", &cairn_contracts::EventKind::Output, "new output", None)?;
         Ok(())
@@ -421,7 +421,7 @@ async fn opening_window_includes_an_older_active_background_wait_once() {
             let run = serde_json::from_value(
                 json!({"id":"wait-run", "taskId":"task", "status":"running"}),
             )?;
-            db.admit_run(&run, None, &json!({}), None)?;
+            db.admit_run(&run, None, &json!({}))?;
             db.event(
                 "wait-run",
                 &EventKind::TurnWaiting,
@@ -495,7 +495,7 @@ async fn oversized_wait_reference_rehydrates_task_ids_from_the_source() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store.transaction(|db| {
         let run = serde_json::from_value(json!({"id":"large-wait", "taskId":"task", "status":"running"}))?;
-        db.admit_run(&run, None, &json!({}), None)?;
+        db.admit_run(&run, None, &json!({}))?;
         db.event("large-wait", &EventKind::TurnWaiting, "", Some(&json!({"tasks":[{"id":"y".repeat(300_000), "description":"x".repeat(300_000)}]})))?;
         Ok(())
     }).await.unwrap();
@@ -530,7 +530,7 @@ async fn oversized_plan_user_reference_restores_provenance_from_source() {
             let run = serde_json::from_value(
                 json!({"id":"large-plan", "taskId":"task", "status":"running"}),
             )?;
-            db.admit_run(&run, None, &json!({}), None)?;
+            db.admit_run(&run, None, &json!({}))?;
             db.event(
                 "large-plan",
                 &EventKind::ChatUser,

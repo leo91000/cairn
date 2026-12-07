@@ -400,14 +400,9 @@ fn gate(
         | ("POST", ["chats", id, "messages"])
         | ("PUT", ["chats", id, "messages", _])
         | ("POST", ["chats", id, "questions", _, "answer" | "cancel"])
-        | (
-            "POST",
-            [
-                "chats",
-                id,
-                "new-session" | "compact" | "coding-agent" | "resume",
-            ],
-        ) => require_chat(db, identity, id),
+        | ("POST", ["chats", id, "compact" | "coding-agent" | "resume"]) => {
+            require_chat(db, identity, id)
+        }
         ("POST", ["chats", id, "pause"]) if body["paused"] != true => {
             require_chat(db, identity, id)
         }
@@ -746,15 +741,12 @@ mod tests {
                     "agentId": reviewer_id,
                     "lifecycle": "active",
                 }))?)?;
-                db.add_run_fixture(
-                    &json!({
-                        "id": "run",
-                        "taskId": "task",
-                        "status": "succeeded",
-                        "snapshot": { "agent": { "id": reviewer_id } },
-                    }),
-                    None,
-                )?;
+                db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "task",
+                    "status": "succeeded",
+                    "snapshot": { "agent": { "id": reviewer_id } },
+                }))?;
                 assert!(matches!(
                     gate(
                         db,

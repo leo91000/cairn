@@ -788,7 +788,7 @@ mod tests {
     fn native_chat_turns_and_resumed_instructions_use_the_confirmed_mode() {
         for provider in ["codex", "claude", "opencode"] {
             let run = serde_json::json!({
-                "id": "chat", "trigger": "chat", "isolated": true,
+                "id": "chat", "isolated": true,
                 "nativeMode": { "mode": "administrator" },
                 "snapshot": { "agent": { "provider": provider, "access": { "backend": "native" } }, "task": {} },
             });

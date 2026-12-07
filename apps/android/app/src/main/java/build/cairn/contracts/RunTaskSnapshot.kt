@@ -15,8 +15,6 @@ data class RunTaskSnapshot(
     val projectId: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val prompt: String = "",
-    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val worktree: Boolean = true,
 ) {
     init {}
 }

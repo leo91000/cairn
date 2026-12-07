@@ -375,12 +375,6 @@ async fn rejected_native_mutations_do_not_become_historical_directors() {
         ),
         (
             "POST",
-            format!("/api/chats/{chat_id}/new-session"),
-            json!({ "confirm": false }),
-            StatusCode::CONFLICT,
-        ),
-        (
-            "POST",
             format!("/api/chats/{chat_id}/restore"),
             json!({}),
             StatusCode::CONFLICT,

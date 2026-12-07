@@ -106,7 +106,7 @@ async fn dispatch(s: &Arc<Service>, requests: &AtomicU64, command: &Value) -> Re
             s.store
                 .transaction({
                     let run = run.clone();
-                    move |db| db.add_run_fixture(&run, None)
+                    move |db| db.add_run_fixture(&run)
                 })
                 .await?;
             Ok(json!({ "owner": run["id"], "policy": {

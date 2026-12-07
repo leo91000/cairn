@@ -836,7 +836,7 @@ async fn queued_conversation_interrupts_portrait_and_gets_the_single_account_slo
     let (_, reply) = f.next().await;
     f.s.store
         .transaction(|db| {
-            db.add_run_fixture(&foreground_run(), None)?;
+            db.add_run_fixture(&foreground_run())?;
             Ok(())
         })
         .await
@@ -867,7 +867,7 @@ async fn foreground_queue_and_deployment_prevent_starting_a_portrait() {
         } else {
             f.s.store
                 .transaction(|db| {
-                    db.add_run_fixture(&foreground_run(), None)?;
+                    db.add_run_fixture(&foreground_run())?;
                     Ok(())
                 })
                 .await

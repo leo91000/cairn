@@ -137,7 +137,6 @@ onBeforeUnmount(() => clearInterval(timer))
           <th>Outcome</th>
           <th>Started</th>
           <th>Duration</th>
-          <th>Trigger</th>
           <th><span class="sr-only">Details</span></th>
         </tr>
       </thead>
@@ -156,9 +155,6 @@ onBeforeUnmount(() => clearInterval(timer))
           </td>
           <td data-label="Duration" class="text-muted">
             {{ duration(run.startedAt, run.finishedAt) }}
-          </td>
-          <td data-label="Trigger">
-            <span class="pill inline-flex bg-soft text-accent rounded-[5px] text-xs font-[650] whitespace-nowrap muted-pill bg-surface text-muted px-2 py-1">{{ run.trigger }}</span>
           </td>
           <td>
             <RouterLink

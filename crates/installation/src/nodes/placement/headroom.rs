@@ -353,10 +353,9 @@ mod tests {
                 let activity = at - age * crate::conversation_lifecycle::DAY;
                 db.add_run_fixture(
                     &json!({
-                        "id": run, "taskId": id(), "trigger": "chat", "status": status,
+                        "id": run, "taskId": id(), "status": status,
                         "createdAt": activity, "finishedAt": activity, "nodeId": node_id,
                     }),
-                    None,
                 )?;
                 db.update_run_placement(run, nodes::run_placement::PlacementChanges {
                     node_id: Some(Some(node_id.clone())),

@@ -17,10 +17,10 @@ fn state(id: &str, task: &str) -> RunState {
 async fn unchanged_lifecycle_assignments_do_not_wake_subscribers() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
-    let expected = state("run", "mission");
+    let expected = state("run", "chat");
     store
         .transaction(|db| {
-            db.admit_run(&state("run", "mission"), None, &json!({}), None)?;
+            db.admit_run(&state("run", "chat"), None, &json!({}))?;
             Ok(())
         })
         .await
@@ -67,10 +67,9 @@ async fn unchanged_boundary_patches_preserve_null_presence_without_notifications
     store
         .transaction(|db| {
             db.admit_run(
-                &state("run", "mission"),
+                &state("run", "chat"),
                 None,
                 &json!({ "storage": { "mode": "on-demand", "localBytes": 0 } }),
-                None,
             )?;
             Ok(())
         })
@@ -120,7 +119,7 @@ async fn domain_changes_still_commit_when_lifecycle_fields_are_unchanged() {
     let store = Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            db.admit_run(&state("run", "mission"), None, &json!({}), None)?;
+            db.admit_run(&state("run", "chat"), None, &json!({}))?;
             Ok(())
         })
         .await
@@ -136,20 +135,20 @@ async fn domain_changes_still_commit_when_lifecycle_fields_are_unchanged() {
         )
         .await
         .unwrap();
-    assert_eq!(lifecycle, state("run", "mission"));
+    assert_eq!(lifecycle, state("run", "chat"));
     assert_eq!(store.run("run").await.unwrap()["storage"]["localBytes"], 0);
     assert!(changes.has_changed().unwrap());
 
     changes.borrow_and_update();
     let placement = PlacementChanges {
-        node_state: Some(Some("saving".into())),
+        node_state: Some(Some("updating".into())),
         ..Default::default()
     };
     let placed = store
         .update_run_placement("run", placement.clone())
         .await
         .unwrap();
-    assert_eq!(placed["nodeState"], "saving");
+    assert_eq!(placed["nodeState"], "updating");
     assert!(changes.has_changed().unwrap());
     changes.borrow_and_update();
     let revision = store.revision();
@@ -170,14 +169,14 @@ async fn domain_changes_still_commit_when_lifecycle_fields_are_unchanged() {
 }
 
 #[tokio::test]
-async fn admission_uniqueness_and_dedupe_survive_terminal_transitions() {
+async fn admission_uniqueness_survives_terminal_transitions() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            db.admit_run(&state("first", "mission"), None, &json!({}), Some("one"))?;
+            db.admit_run(&state("first", "chat"), None, &json!({}))?;
             assert!(
-                db.admit_run(&state("other", "mission"), None, &json!({}), None)
+                db.admit_run(&state("other", "chat"), None, &json!({}))
                     .is_err()
             );
             db.change_run(
@@ -188,16 +187,7 @@ async fn admission_uniqueness_and_dedupe_survive_terminal_transitions() {
                     ..Default::default()
                 },
             )?;
-            assert!(
-                db.admit_run(
-                    &state("duplicate", "another"),
-                    None,
-                    &json!({}),
-                    Some("one")
-                )
-                .is_err()
-            );
-            db.admit_run(&state("next", "mission"), None, &json!({}), Some("two"))?;
+            db.admit_run(&state("next", "chat"), None, &json!({}))?;
             assert!(
                 db.change_run(
                     "first",
@@ -221,12 +211,7 @@ async fn a_caught_transition_error_cannot_commit_partial_writes() {
     let store = Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            db.admit_run(
-                &state("run", "mission"),
-                None,
-                &json!({"nodeId": "before"}),
-                None,
-            )?;
+            db.admit_run(&state("run", "chat"), None, &json!({"nodeId": "before"}))?;
             let error = db
                 .change_run(
                     "run",
@@ -259,13 +244,11 @@ async fn a_caught_transition_error_cannot_commit_partial_writes() {
 }
 
 #[tokio::test]
-async fn independent_admissions_serialize_on_the_active_mission_constraint() {
+async fn independent_admissions_serialize_on_the_active_conversation_constraint() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
-    let left =
-        store.transaction(|db| db.admit_run(&state("left", "mission"), None, &json!({}), None));
-    let right =
-        store.transaction(|db| db.admit_run(&state("right", "mission"), None, &json!({}), None));
+    let left = store.transaction(|db| db.admit_run(&state("left", "chat"), None, &json!({})));
+    let right = store.transaction(|db| db.admit_run(&state("right", "chat"), None, &json!({})));
     let (left, right) = tokio::join!(left, right);
     assert_ne!(left.is_ok(), right.is_ok());
     assert_eq!(
@@ -283,12 +266,12 @@ async fn summaries_keep_frozen_names_and_accept_runs_without_a_snapshot() {
     let store = Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            db.admit_run(&state("without", "one"), None, &json!({}), None)?;
+            db.admit_run(&state("without", "one"), None, &json!({}))?;
             let mut snapshot: cairn_contracts::RunSnapshot = serde_json::from_value(json!({
                 "task": {
                     "id": "00000000-0000-4000-8000-000000000003",
                     "agentId": "00000000-0000-4000-8000-000000000001",
-                    "name": "Frozen mission",
+                    "name": "Frozen conversation",
                     "prompt": "Inspect",
                 },
                 "agent": {
@@ -302,14 +285,14 @@ async fn summaries_keep_frozen_names_and_accept_runs_without_a_snapshot() {
                 },
                 "project": null,
             }))?;
-            db.admit_run(&state("with", "two"), Some(&snapshot), &json!({}), None)?;
+            db.admit_run(&state("with", "two"), Some(&snapshot), &json!({}))?;
             let summaries = db.runs(None, None, 20, 0, false)?;
             for summary in &summaries {
                 assert!(summary.get("snapshot").is_none());
                 serde_json::from_value::<cairn_contracts::Run>(summary.clone()).unwrap();
             }
             let summary = summaries.iter().find(|run| run["id"] == "with").unwrap();
-            assert_eq!(summary["taskName"], "Frozen mission");
+            assert_eq!(summary["taskName"], "Frozen conversation");
             assert_eq!(summary["agentName"], "Frozen agent");
             snapshot.agent.settings.name = "Replacement snapshot".into();
             db.change_run(

@@ -582,13 +582,12 @@ impl Fixture {
             "id": id,
             "taskId": chat_id,
             "status": "queued",
-            "trigger": "chat",
             "snapshot": { "task": { "id": chat_id, "prompt": "Fixture only" } },
         });
         service
             .store
             .transaction(move |db| {
-                db.add_run_fixture(&record, None)?;
+                db.add_run_fixture(&record)?;
                 db.save_conversation_boundary(&chat)
             })
             .await

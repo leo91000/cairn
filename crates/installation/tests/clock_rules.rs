@@ -720,11 +720,9 @@ async fn clock_cron_rule_catches_up_once_guards_overlap_and_runs_now() {
                     "id": run_id,
                     "taskId": first_chat_db,
                     "status": "succeeded",
-                    "trigger": "chat",
                     "createdAt": now(),
                     "finishedAt": now(),
                 }),
-                None,
             )?;
             db.0.execute(
                 "UPDATE conversations SET run_id=?1 WHERE id=?2",

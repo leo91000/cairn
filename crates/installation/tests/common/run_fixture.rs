@@ -73,14 +73,13 @@ pub fn complete_placement_fixture(value: &mut Value) {
 /// Insert a controlled conversation run and its conversation together.
 pub async fn add_conversation_run_fixture(store: &Store, record: &mut Value) {
     let chat_id = record["taskId"].as_str().unwrap().to_owned();
-    record["trigger"] = "chat".into();
     if record.get("nativeProvenanceUnknown").is_none() {
         record["nativeProvenanceUnknown"] = true.into();
     }
     let record = record.clone();
     store
         .transaction(move |db| {
-            let record = db.add_run_fixture(&record, None)?;
+            let record = db.add_run_fixture(&record)?;
             let agent = &record["snapshot"]["agent"];
             db.save_conversation_boundary(&serde_json::json!({
                 "id": chat_id,
@@ -106,7 +105,7 @@ pub trait DbRunFixture {
     /// JSON assertions in other-domain tests adapt the typed current event page.
     fn events_fixture(&self, run: &str, after: i64, limit: i64) -> Result<Vec<Value>>;
 
-    fn add_run_fixture(&self, input: &Value, dedupe: Option<&str>) -> Result<Value>;
+    fn add_run_fixture(&self, input: &Value) -> Result<Value>;
 }
 
 impl DbRunFixture for Db<'_> {
@@ -121,7 +120,7 @@ impl DbRunFixture for Db<'_> {
             .collect()
     }
 
-    fn add_run_fixture(&self, input: &Value, dedupe: Option<&str>) -> Result<Value> {
+    fn add_run_fixture(&self, input: &Value) -> Result<Value> {
         let state: RunState = serde_json::from_value(input.clone())?;
         let mut payload = input.clone();
         complete_placement_fixture(&mut payload);
@@ -135,7 +134,7 @@ impl DbRunFixture for Db<'_> {
             .unwrap()
             .remove("snapshot")
             .map(|s| complete_snapshot_fixture(&s));
-        self.admit_run(&state, None, &payload, dedupe)?;
+        self.admit_run(&state, None, &payload)?;
         if let Some(snapshot) = snapshot {
             self.0.execute(
                 "UPDATE runs SET snapshot=? WHERE id=?",
@@ -179,7 +178,6 @@ pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value>
             task_id: Some(state.task_id),
             project_id: Some(state.project_id),
             status: Some(state.status),
-            trigger: Some(state.trigger),
             created_at: Some(state.created_at),
             started_at: Some(state.started_at),
             finished_at: Some(state.finished_at),

@@ -186,11 +186,10 @@ async fn timeline_storage_layouts() {
                     db.execute_batch("DROP TABLE timeline_entries; DROP TABLE timeline_state;")
                         .unwrap();
                 }
-                let state: RunState = serde_json::from_value(
-                    json!({"id":RUN,"taskId":"task","status":"running","trigger":"chat"}),
-                )
-                .unwrap();
-                Db(&db).admit_run(&state, None, &json!({}), None).unwrap();
+                let state: RunState =
+                    serde_json::from_value(json!({"id":RUN,"taskId":"task","status":"running"}))
+                        .unwrap();
+                Db(&db).admit_run(&state, None, &json!({})).unwrap();
                 let tx = db.unchecked_transaction().unwrap();
                 let allocated_before = allocations();
                 let start_cpu = cpu();

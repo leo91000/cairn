@@ -904,8 +904,7 @@ impl StorageEntity for MeasuredRun {
             for field in cairn_installation::runs::RUN_FIELDS {
                 boundary.as_object_mut().unwrap().remove(*field);
             }
-            db.admit_run(&state, Some(&snapshot), &boundary, None)
-                .unwrap();
+            db.admit_run(&state, Some(&snapshot), &boundary).unwrap();
         }
         db.audit(Self::SAVE, &json!({"id": id})).unwrap();
     }
