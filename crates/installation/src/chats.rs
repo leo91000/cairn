@@ -288,6 +288,10 @@ fn conversation_view_with_run(
     let unfinished_wait =
         chat.wakeup.is_some() && run.is_some_and(|run| run["status"] != RunStatus::Succeeded);
     let wait_resume = match run.filter(|_| unfinished_wait) {
+        // The detail already holds the complete run; a list row holds a projection.
+        Some(run) if run["snapshot"]["agent"]["id"].is_string() => {
+            continuation::resume_state(db, &chat, Some(run), now())?
+        }
         Some(run) => {
             let full = db.run(text(run, "id"))?;
             continuation::resume_state(db, &chat, full.as_ref(), now())?

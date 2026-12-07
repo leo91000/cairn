@@ -624,9 +624,14 @@ async fn a_new_silence_after_progress_is_announced_again() {
     )
     .await;
     assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    // The tick trusts that evaluation until the run records something or time passes;
+    // here the silence is simulated by aging the records, so a fresh service looks again.
     f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
-    f.tick().await;
+    assert_eq!(f.blocked_announcements().await.len(), 1);
+    let restarted = f.restart().await;
+    restarted.chat_tick(&HashSet::new()).await.unwrap();
+    restarted.chat_tick(&HashSet::new()).await.unwrap();
     assert_eq!(f.blocked_announcements().await.len(), 2);
 }
 

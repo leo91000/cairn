@@ -146,7 +146,12 @@ internal fun waitResumeView(
                     "le même espace de travail.",
                 true,
             )
-        else -> WaitResumeView("Prêt à reprendre · fin du tour en cours attendue", "", false)
+        else ->
+            WaitResumeView(
+                "Prêt à reprendre · fin du tour en cours attendue",
+                "Si le tour ne se termine jamais, arrêtez-le pour continuer.",
+                false,
+            )
     }
 
 internal val LocalLiveWait = compositionLocalOf<LiveWait?> { null }
