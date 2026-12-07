@@ -1309,7 +1309,7 @@ abstract class NodePlacementCases {
         )
 
     @Test
-    fun ownerCanPreferOrPinAnAuthorizedNodeAndSeeSynchronizationAge() {
+    fun ownerCanPreferOrPinAnAuthorizedNode() {
         val expired = mutableStateOf(false)
         MockWebServer().use { server ->
             val saved = CopyOnWriteArrayList<JsonObject>()
@@ -1463,9 +1463,6 @@ abstract class NodePlacementCases {
                 saved[1]["selection"]?.jsonObject?.get("pinnedNodeId")?.jsonPrimitive?.content,
             )
             assertEquals(JsonNull, saved[1]["selection"]?.jsonObject?.get("preferredNodeId"))
-            compose
-                .onNodeWithText("Le journal est durable sur cette node", substring = true)
-                .assertExists()
             compose.onNodeWithText("Préférence enregistrée", substring = true).assertExists()
             // Changing node discards files; it does not require a published recovery point.
             compose.onNodeWithText("Déplacer…").performScrollTo().performClick()

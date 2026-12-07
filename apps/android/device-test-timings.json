@@ -46,7 +46,7 @@
   "build.cairn.app.ui.NativeAccountDeviceTest#passkeySignIn": 3,
   "build.cairn.app.ui.NativeAccountDeviceTest#refusedPushRenewal": 4.1,
   "build.cairn.app.ui.NodePlacementDeviceTest#ownerCanEnrollConfigureAndRevokeANode": 14.5,
-  "build.cairn.app.ui.NodePlacementDeviceTest#ownerCanPreferOrPinAnAuthorizedNodeAndSeeSynchronizationAge": 9,
+  "build.cairn.app.ui.NodePlacementDeviceTest#ownerCanPreferOrPinAnAuthorizedNode": 9,
   "build.cairn.app.ui.ParityDeviceTest#compactChatEvidenceAndSwitcher": 18.5,
   "build.cairn.app.ui.PluginsDeviceTest#serviceAccountsSendTheirTokenOnceAndAreGrantedToTheAgentsChosen": 3,
   "build.cairn.app.ui.QueueStripDeviceTest#queuedMessagesStayReadableAndOfferEveryActionFromTheSheet": 14.8,
