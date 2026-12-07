@@ -171,6 +171,9 @@ impl Service {
                     self.publish_steering(&chat, run, side_open.contains(&chat.id))
                         .await?;
                 }
+                if chat.wakeup.is_some() {
+                    self.chat_announce_blocked_wait(&chat, run).await?;
+                }
                 continue;
             }
             let busy = run.as_ref().is_some_and(|run| {
@@ -187,7 +190,24 @@ impl Service {
                 continue;
             }
             let id = chat.id.clone();
-            if let Some(run) = run.as_ref().filter(|run| needs_attention(&chat, Some(run))) {
+            // A wait resumed explicitly outlives the stop of the turn that blocked it.
+            let ended = run
+                .as_ref()
+                .filter(|run| needs_attention(&chat, Some(run)))
+                .cloned();
+            let taking_over = match ended {
+                Some(ended) => {
+                    let chat = chat.clone();
+                    self.store
+                        .read(move |db| continuation::takeover_pending(db, &chat, &ended))
+                        .await?
+                }
+                None => false,
+            };
+            if let Some(run) = run
+                .as_ref()
+                .filter(|run| !taking_over && needs_attention(&chat, Some(run)))
+            {
                 self.chat_cancel_wait(&id).await?;
                 // Read first: an idle failed conversation needs no writer on each tick.
                 let (chat_id, ended) = (id.clone(), run.clone());

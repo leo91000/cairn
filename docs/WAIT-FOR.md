@@ -319,6 +319,28 @@ périmètre de la demande initiale et des permissions courantes.
 - Les attentes redémarrent depuis les données persistées. L’expiration reste
   utilisable si la source externe est momentanément inaccessible.
 
+### Tour qui ne se termine pas
+
+Cairn ne reprend automatiquement qu’après la fin prouvée du tour qui a programmé
+l’attente (run `succeeded`). Si ce tour reste `running` alors que le résultat ou
+l’échéance est arrivé, `waitResume` de la conversation l’indique :
+`waiting_for_turn` tant que le tour a progressé depuis moins de 10 minutes ou
+qu’un outil reste ouvert, puis `blocked`. Seuls les éléments d’activité de
+l’adaptateur, les marqueurs de tour et l’horloge de progrès du worker comptent ;
+un dernier message, les heartbeats et les journaux de statut ne prouvent ni la
+fin ni l’activité. Le passage à `blocked` est annoncé une fois par un événement
+de statut et une trace qui ne contiennent que les identifiants et les durées.
+
+La reprise reste explicite : `resume_chat_wait` (web, Android, MCP public et
+`cairn_installation`, scope `run`) arrête ce tour avec le Stop ordinaire et son
+fencing, sans mettre la conversation en pause ni annuler l’attente. Une fois
+l’arrêt confirmé, la conversation reprend avec le résultat conservé, la même
+session et le même espace de travail ; le texte de reprise demande à l’agent de
+vérifier les effets de ses dernières actions plutôt que de les rejouer. Les
+messages en file attendent la reprise. La demande est refusée pour un réveil
+changé ou un tour encore actif, et sa répétition est sans effet. Stop, un nouveau
+message ou une reprise manuelle du run gardent leur sens et annulent l’attente.
+
 Les erreurs temporaires d’un plugin maintiennent l’attente jusqu’à la prochaine
 vérification ou au délai de secours. Un changement d’origine du projet, une
 identité de workflow incompatible ou le retrait de l’instance accordée à l’agent

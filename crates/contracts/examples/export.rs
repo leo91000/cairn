@@ -329,6 +329,7 @@ fn main() {
     export::<ChatInput>(root, &mut generator, Contract::Deserialize);
     export::<PlanApproval>(root, &mut generator, Contract::Deserialize);
     export::<ResumeChatInput>(root, &mut generator, Contract::Deserialize);
+    export::<ResumeChatWaitInput>(root, &mut generator, Contract::Deserialize);
     export::<ChatMessageInput>(root, &mut generator, Contract::Deserialize);
     export::<SendChatMessageInput>(root, &mut generator, Contract::Deserialize);
     export::<RenameChatInput>(root, &mut generator, Contract::Deserialize);
@@ -471,6 +472,13 @@ fn main() {
                 "output": "Run",
                 "method": "POST",
                 "path": "/chats/{chatId}/resume"
+            },
+            {
+                "name": "resumeChatWait",
+                "input": "ResumeChatWaitInput",
+                "output": "Chat",
+                "method": "POST",
+                "path": "/chats/{chatId}/wait/resume"
             },
             {
                 "name": "deleteChat",

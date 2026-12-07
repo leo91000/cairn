@@ -146,6 +146,11 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
         description: "Resume a failed or stopped chat turn using its saved session, subject to existing recovery rules. An optional selection changes only this turn's model, reasoning and speed for the same coding agent; runId and turnId are required and guard against stale selections. An empty model resolves to the current catalog default unless preserveModel is true, which requires a blank saved model and keeps it blank. For Codex, an empty selection speed inherits the saved request and standard explicitly selects Standard. A turn whose message was returned to its author (turnReturned) cannot be resumed; that message continues the conversation instead. When Antigravity asks for a new message, send one to continue the preserved conversation. Use set_chat_paused(false) to resume queued follow-ups.",
     },
     ChatOperation {
+        name: "resume_chat_wait",
+        scope: "run",
+        description: "Resume a scheduled wait whose result or deadline arrived while the turn that scheduled it never ended. Only when get_chat reports waitResume.state blocked (no progress from that turn for 10 minutes; heartbeats do not count) for this wakeupId. Cairn stops that turn with the ordinary Stop fencing, keeps the wait's result, the session and workspace, and continues the conversation with the wait's result once the stop is confirmed, telling the agent to verify the stopped turn's last actions. Queued messages stay queued behind the continuation and the conversation is not paused. Refused while the turn shows progress, runs a tool or waits for its engine's background tasks (waiting_for_turn), and for a changed wakeup. Repeated calls are safe.",
+    },
+    ChatOperation {
         name: "restore_chat",
         scope: "manage",
         description: "Restore a deleted conversation only while the existing retention rules still permit recovery. Does not replay cancelled work.",
@@ -264,6 +269,10 @@ impl ChatOperation {
             "resume_chat" => (
                 schema_for::<ResumeChatInput>(Contract::Deserialize),
                 schema_for::<Run>(Contract::Serialize),
+            ),
+            "resume_chat_wait" => (
+                schema_for::<ResumeChatWaitInput>(Contract::Deserialize),
+                schema_for::<Chat>(Contract::Serialize),
             ),
             "restore_chat" => (
                 schema_for::<ChatInput>(Contract::Deserialize),
@@ -474,6 +483,13 @@ impl ChatOperation {
                 let input: ResumeChatInput = decode(input)?;
                 serde_json::to_value(input)?
             }
+            "resume_chat_wait" => {
+                let input: ResumeChatWaitInput = decode(input)?;
+                if input.wakeup_id.is_empty() || input.wakeup_id.chars().count() > 200 {
+                    return Err(Error::bad("Invalid wakeup identifier."));
+                }
+                serde_json::to_value(input)?
+            }
             "restore_chat" => {
                 let input: ChatInput = decode(input)?;
                 serde_json::to_value(input)?
@@ -528,6 +544,7 @@ impl ChatOperation {
                 | "rename_chat"
                 | "set_chat_paused"
                 | "stop_chat"
+                | "resume_chat_wait"
                 | "compact_chat"
                 | "delete_chat"
                 | "restore_chat"

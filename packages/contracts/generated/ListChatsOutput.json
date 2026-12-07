@@ -667,6 +667,18 @@
           "minimum": 0,
           "type": "integer"
         },
+        "waitResume": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ChatWaitResume"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A wakeup whose result or deadline arrived while the turn that scheduled it still runs."
+        },
         "wakeup": {
           "anyOf": [
             {
@@ -1076,6 +1088,38 @@
         "text",
         "status",
         "createdAt"
+      ],
+      "type": "object"
+    },
+    "ChatWaitResume": {
+      "properties": {
+        "idleSince": {
+          "description": "The latest progress Cairn observed from the turn, or the wait's registration.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "requestedAt": {
+          "default": null,
+          "description": "When a person asked to resume, while Cairn stops the turn.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "state": {
+          "pattern": "^(waiting_for_turn|blocked|stopping)$",
+          "type": "string"
+        },
+        "wakeupId": {
+          "description": "The pending wakeup this state belongs to.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "wakeupId",
+        "state",
+        "idleSince"
       ],
       "type": "object"
     },

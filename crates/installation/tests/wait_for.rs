@@ -3,6 +3,8 @@ use crate::common::run_fixture::RunFixture;
 use common::AgentFixture;
 use common::ChatRunFixture;
 
+#[path = "wait_for/blocked_turn.rs"]
+mod blocked_turn;
 mod common;
 #[path = "wait_for/groups.rs"]
 mod groups;

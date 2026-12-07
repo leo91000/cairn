@@ -301,6 +301,36 @@ pub struct ChatCompaction {
     pub reason: Option<String>,
 }
 
+/// Where a scheduled wait whose result or deadline arrived stands while the turn that
+/// scheduled it has not ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatWaitResumeState {
+    // The turn showed progress recently, or runs a tool: it may still end by itself.
+    WaitingForTurn,
+    // The turn showed no progress for the bounded delay since `idleSince`: it blocks the
+    // continuation, which a person can resume explicitly.
+    Blocked,
+    // A person asked to resume: Cairn stops that turn, then continues with the wait's result.
+    Stopping,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatWaitResume {
+    /// The pending wakeup this state belongs to.
+    pub wakeup_id: String,
+    #[schemars(with = "String", pattern("^(waiting_for_turn|blocked|stopping)$"))]
+    pub state: ChatWaitResumeState,
+    /// The latest progress Cairn observed from the turn, or the wait's registration.
+    #[ts(type = "number")]
+    pub idle_since: i64,
+    /// When a person asked to resume, while Cairn stops the turn.
+    #[serde(default)]
+    #[ts(optional = nullable, type = "number | null")]
+    pub requested_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
@@ -526,6 +556,10 @@ pub struct Chat {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub wakeup: Option<ChatWakeup>,
+    /// A wakeup whose result or deadline arrived while the turn that scheduled it still runs.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub wait_resume: Option<ChatWaitResume>,
     #[serde(default)]
     pub questions: Vec<ChatQuestion>,
     /// Explanations asked beside the running reply, oldest first.
@@ -619,6 +653,15 @@ pub struct ResumeChatInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub selection: Option<crate::ResumeExecutionSelection>,
+}
+
+/// Resume a ready scheduled wait whose previous turn blocks it, guarded by the wakeup.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResumeChatWaitInput {
+    pub chat_id: ConversationId,
+    #[schemars(length(min = 1, max = 200))]
+    pub wakeup_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]

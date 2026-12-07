@@ -28,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
+import build.cairn.contracts.ChatWaitResume
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.*
 
@@ -111,7 +112,42 @@ internal data class LiveWait(
     /** Opens a run a grouped wait waits for. */
     val openRun: ((String) -> Unit)? = null,
     val openChat: ((String) -> Unit)? = null,
+    /** Its result arrived while the turn that scheduled it has not ended. */
+    val resume: ChatWaitResume? = null,
+    /** Stops the turn that blocks the wakeup with this ID and continues with its result. */
+    val resumeWait: (String) -> Unit = {},
 )
+
+/**
+ * A wait whose result or deadline arrived while the turn that scheduled it still runs: what the
+ * card says about that turn. Only a turn without progress for a while blocks the resume, and
+ * resuming it is a person's explicit choice.
+ */
+internal data class WaitResumeView(val title: String, val detail: String, val canResume: Boolean)
+
+internal fun waitResumeView(
+    resume: ChatWaitResume?,
+    now: Long = System.currentTimeMillis(),
+): WaitResumeView? =
+    when (resume?.state) {
+        null -> null
+        "stopping" ->
+            WaitResumeView(
+                "Arrêt du tour précédent pour reprendre",
+                "Le résultat est conservé : la conversation reprend avec lui dès que ce tour est arrêté.",
+                false,
+            )
+        "blocked" ->
+            WaitResumeView(
+                "Le tour précédent bloque la reprise",
+                "Le résultat est arrivé, mais le tour qui a programmé cette attente ne s’est pas " +
+                    "terminé et ne progresse plus depuis ${wakeTime(resume.idleSince, now)}. " +
+                    "Reprendre arrête ce tour et continue avec le résultat, la même session et " +
+                    "le même espace de travail.",
+                true,
+            )
+        else -> WaitResumeView("Résultat prêt · fin du tour en cours attendue", "", false)
+    }
 
 internal val LocalLiveWait = compositionLocalOf<LiveWait?> { null }
 
@@ -677,6 +713,12 @@ internal fun WaitCard(wait: ActivityWait) {
     val members =
         if (groupMode == null) emptyList()
         else waitMembers(latest ?: wakeup, if (finished) observation else null)
+    // Its result arrived while the turn that scheduled it still runs: that turn may block it.
+    val resume =
+        live
+            ?.resume
+            ?.takeIf { pending && wakeup != null && it.wakeupId == wakeup.id }
+            ?.let { waitResumeView(it, now) }
     fun duration() =
         if (wakeup != null && wait.resumedAt != null)
             "Attente de ${waited(wait.resumedAt - wakeup.createdAt)}"
@@ -746,6 +788,17 @@ internal fun WaitCard(wait: ActivityWait) {
                     CairnIcons.Pause,
                     waitTarget(latest ?: wakeup!!, now).title,
                     "",
+                )
+            resume != null ->
+                WaitView(
+                    if (resume.canResume) WaitTone.WARNING else null,
+                    false,
+                    if (resume.canResume) CairnIcons.Alert
+                    else waitIcon(waitTarget(latest ?: wakeup!!, now).kind),
+                    resume.title,
+                    listOf(waitTarget(latest ?: wakeup!!, now).short, resume.detail)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · "),
                 )
             // A run's history cannot tell whether the wait still stands: it is shown as recorded.
             else -> {
@@ -852,7 +905,7 @@ internal fun WaitCard(wait: ActivityWait) {
                                 )
                         }
                 }
-                if (pending && wakeup != null) {
+                if (pending && wakeup != null && resume == null) {
                     Spacer(Modifier.width(10.dp))
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
@@ -906,6 +959,19 @@ internal fun WaitCard(wait: ActivityWait) {
                     openChat = live?.openChat,
                     modifier = Modifier.padding(start = 58.dp, end = 12.dp, bottom = 12.dp),
                 )
+            if (resume?.canResume == true && live != null && wakeup != null)
+                Button(
+                    onClick = { live.resumeWait(wakeup.id) },
+                    enabled = !live.busy,
+                    modifier =
+                        Modifier.align(Alignment.End)
+                            .padding(end = 12.dp, bottom = 8.dp)
+                            .testTag("chat-wait-resume"),
+                ) {
+                    Icon(CairnIcons.Retry, null, Modifier.size(14.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("L’arrêter et reprendre")
+                }
             if (pausable && live != null)
                 TextButton(
                     onClick = live.pause,

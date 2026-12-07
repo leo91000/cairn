@@ -452,6 +452,15 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         ("POST", ["chats", id, "stop"]) => {
             chat_command(s, input, "stop_chat", json!({ "chatId": id })).await?
         }
+        ("POST", ["chats", id, "wait", "resume"]) => {
+            chat_command(
+                s,
+                input,
+                "resume_chat_wait",
+                json!({ "chatId": id, "wakeupId": input.body["wakeupId"] }),
+            )
+            .await?
+        }
         ("POST", ["chats"]) => chat_command(s, input, "create_chat", input.body.clone()).await?,
         ("PUT", ["chats", id]) => {
             let mut args = input.body.clone();

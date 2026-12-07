@@ -70,6 +70,7 @@ import build.cairn.contracts.EditChatMessageInput
 import build.cairn.contracts.PlanApproval
 import build.cairn.contracts.RenameChatInput
 import build.cairn.contracts.ResumeChatInput
+import build.cairn.contracts.ResumeChatWaitInput
 import build.cairn.contracts.ResumeExecutionSelection
 import build.cairn.contracts.SendChatMessageInput
 import build.cairn.contracts.SetChatPausedInput
@@ -81,6 +82,7 @@ import build.cairn.contracts.getChat
 import build.cairn.contracts.renameChat
 import build.cairn.contracts.restoreChat
 import build.cairn.contracts.resumeChat
+import build.cairn.contracts.resumeChatWait
 import build.cairn.contracts.sendChatMessage
 import build.cairn.contracts.setChatPaused
 import build.cairn.contracts.stopChat
@@ -994,6 +996,18 @@ internal fun ChatPage(
     val busy by rememberUpdatedState(state.busy)
     // Pausing, not toggling: a snapshot that turned paused meanwhile must not resume it.
     val pauseWait = remember { { if (!busy) latestChat?.let { setPaused(it, true) } } }
+    // Stops the turn that blocks a ready wait; Cairn then continues with the wait's result.
+    val resumeWait = remember {
+        { wakeupId: String ->
+            val current = latestChat
+            if (!busy && current != null)
+                vm.perform {
+                    api.resumeChatWait(
+                        ResumeChatWaitInput(chatId = current.id, wakeupId = wakeupId)
+                    )
+                }
+        }
+    }
     val followGesture = rememberHistoryFollowGesture(listState, follow) { follow = it }
     FollowHistoryTail(
         listState,
@@ -1629,6 +1643,8 @@ internal fun ChatPage(
                                                             busy = state.busy,
                                                             openRun = openRun,
                                                             openChat = openChat,
+                                                            resume = it.waitResume,
+                                                            resumeWait = resumeWait,
                                                         )
                                                     },
                                             ) {

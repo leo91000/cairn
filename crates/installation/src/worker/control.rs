@@ -95,6 +95,37 @@ impl Worker {
         Ok(chat)
     }
 
+    /// Resumes a ready scheduled wait whose previous turn blocks it: stops that turn
+    /// through the ordinary stop fencing, then the conversation tick continues.
+    pub(crate) async fn resume_chat_wait_live(
+        &self,
+        s: &Service,
+        id: &str,
+        wakeup_id: &str,
+        authorize: crate::authorization::Authorization,
+    ) -> Result<Value> {
+        authorize.recheck().await?;
+        let active = self.active.lock().await;
+        authorize.recheck().await?;
+        let executing: std::collections::HashSet<_> = active.keys().cloned().collect();
+        let (id, wakeup_id) = (id.to_owned(), wakeup_id.to_owned());
+        let (chat, stopping) = s
+            .store
+            .transaction(move |db| {
+                authorize.authorize(db)?;
+                resume_chat_wait_in(db, &id, &wakeup_id, &executing)
+            })
+            .await?;
+        if let Some(run) = stopping {
+            s.accepted_jobs.revoke_run(&run);
+            if let Some(cancel) = active.get(&run) {
+                cancel.cancel();
+            }
+        }
+        self.notify();
+        Ok(chat)
+    }
+
     pub async fn resume(&self, s: &Service, id: &str) -> Result<Value> {
         self.resume_authorized(s, id, |_| Ok(())).await
     }
@@ -428,6 +459,80 @@ pub(crate) fn stop_chat_in(
     required(db.conversation_boundary(id)?, "Chat not found")
 }
 
+/// Stops the turn that blocks a ready scheduled wait, keeping the wait, its result, the
+/// session and workspace to continue once the stop is confirmed. Returns the conversation
+/// and the run to stop, unless nothing needs stopping.
+pub(crate) fn resume_chat_wait_in(
+    db: &Db<'_>,
+    id: &str,
+    wakeup_id: &str,
+    executing: &std::collections::HashSet<String>,
+) -> Result<(Value, Option<String>)> {
+    use cairn_contracts::ChatWaitResumeState;
+    let chat = crate::chats::conversation(db, id)?;
+    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+        return Err(Error::conflict("This conversation has been deleted."));
+    }
+    if chat
+        .wakeup
+        .as_ref()
+        .is_none_or(|wakeup| wakeup.id != wakeup_id)
+    {
+        return Err(Error::conflict(
+            "This scheduled wait changed or already resumed. Refresh the conversation.",
+        ));
+    }
+    let run_id = required(chat.run_id.clone(), "Run not found")?;
+    let run = required(db.run(&run_id)?, "Run not found")?;
+    let time = now();
+    let state = crate::chats::continuation::resume_state(db, &chat, Some(&run), time)?;
+    let view = || required(db.conversation_boundary(id)?, "Chat not found");
+    match state.as_ref().map(|state| state.state) {
+        Some(ChatWaitResumeState::Blocked) => {}
+        // Repeated requests and a turn that ended meanwhile resume without another stop.
+        Some(ChatWaitResumeState::Stopping) => return Ok((view()?, None)),
+        _ if crate::chats::continuation::resumable(&chat, Some(&run)) => {
+            return Ok((view()?, None));
+        }
+        _ if chat.paused => {
+            return Err(Error::conflict(
+                "Resume the paused conversation before resuming its scheduled wait.",
+            ));
+        }
+        Some(ChatWaitResumeState::WaitingForTurn) => {
+            return Err(Error::conflict(
+                "The current turn is still active. Wait for it to end, or stop it.",
+            ));
+        }
+        None => {
+            return Err(Error::conflict(
+                "This scheduled wait has no result yet, or its turn is not blocking it.",
+            ));
+        }
+    }
+    let idle_ms = time.saturating_sub(state.as_ref().map_or(time, |state| state.idle_since));
+    crate::chats::continuation::request_takeover(db, &chat, &run, time)?;
+    request_turn_stop(db, &run_id, executing.contains(&run_id), Stop::Takeover)?;
+    db.event(
+        &run_id,
+        &EventKind::Status,
+        "Stopping the unresponsive turn to resume the scheduled wait",
+        None,
+    )?;
+    db.audit(
+        "chat.wait.takeover",
+        &json!({ "chatId": id, "runId": run_id, "wakeupId": wakeup_id, "idleMs": idle_ms }),
+    )?;
+    tracing::warn!(
+        chat_id = id,
+        run_id = %run_id,
+        wakeup_id,
+        idle_ms,
+        "Stopping a turn that blocks its ready scheduled wait"
+    );
+    Ok((view()?, Some(run_id)))
+}
+
 fn can_cancel(db: &Db<'_>, run: &cairn_contracts::RunState, executing: bool) -> Result<bool> {
     if run.status.is_active() || native_cleanup_pending_in(db, run)? {
         return Ok(true);
@@ -462,10 +567,22 @@ fn pause_conversation(db: &Db<'_>, run: &str) -> Result<()> {
 }
 
 fn request_cancel(db: &Db<'_>, id: &str, is_active: bool) -> Result<()> {
+    request_turn_stop(db, id, is_active, Stop::Cancel)
+}
+
+/// What else a stop ends: an ordinary stop cancels the scheduled wait and pauses the
+/// conversation; a takeover stops only the turn that blocks its explicitly resumed wait.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Cancel,
+    Takeover,
+}
+
+fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Result<()> {
     crate::environment_expiration::cancel_continuation_in(db, id)?;
     crate::chats::coding_agent::cancel_in(db, id)?;
     let run = required(db.run_state(id)?, "Run not found")?;
-    let waiting = crate::chats::continuation::cancel_for_run(db, id)?;
+    let waiting = stop == Stop::Cancel && crate::chats::continuation::cancel_for_run(db, id)?;
     if !can_cancel(db, &run, is_active)? {
         if waiting || crate::environment_expiration::pending(db, id)? {
             pause_conversation(db, id)?;
@@ -480,7 +597,9 @@ fn request_cancel(db: &Db<'_>, id: &str, is_active: bool) -> Result<()> {
             ..Default::default()
         },
     )?;
-    pause_conversation(db, id)?;
+    if stop == Stop::Cancel {
+        pause_conversation(db, id)?;
+    }
     let recover_managed_antigravity = !is_active
         && run.status == RunStatus::Running
         && RunCheckpoint::load_in(db, id)?

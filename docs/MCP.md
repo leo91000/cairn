@@ -254,7 +254,7 @@ freely composed ordinary messages.
 | --- | --- |
 | `read` | `list_chats`, `get_chat`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
 | `manage` | `create_chat`, `rename_chat`, `delete_chat`, `restore_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility` |
-| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `set_chat_paused`, `stop_chat`, `resume_chat`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
+| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
 `list_chats` supports agent/project filters and active/trash views. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
@@ -279,7 +279,11 @@ while that turn still holds a message: one from before it ended, or steering or 
 answer it claimed after Stop. `resume_chat` resumes a
 stopped/failed execution under the existing recovery rules, and is refused once the
 turn's message was returned (`turnReturned`)
-([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)). Chat summaries report
+([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)). When a scheduled wait's
+result arrives while the turn that registered it never ends, `waitResume` reports it;
+once that turn shows no progress for 10 minutes (`blocked`), `resume_chat_wait` stops
+it like Stop, keeps the wait's result, session and workspace, and continues with that
+result without pausing the conversation ([wait_for](WAIT-FOR.md#tour-qui-ne-se-termine-pas)). Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when
 unknown) and `compaction` (`supported`, `running`, `available`, `reason`).
 `compact_chat` compacts the Codex or Claude Code context of an idle conversation as

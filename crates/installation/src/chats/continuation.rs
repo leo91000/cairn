@@ -6,8 +6,198 @@ use crate::{
     service::Service,
     store::Db,
 };
-use cairn_contracts::{ConversationLifecycle, MessageStatus};
+use cairn_contracts::{ChatWaitResume, ChatWaitResumeState, ConversationLifecycle, MessageStatus};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+/// A turn that showed no progress for this long after its wait's result or deadline
+/// arrived blocks the continuation. Heartbeats and Cairn's own records are not progress.
+pub(crate) const BLOCKED_AFTER_MS: i64 = 10 * 60_000;
+
+/// Kept long enough to outlast a slow stop; a newer wakeup or run never matches it.
+const TAKEOVER_RETENTION_MS: i64 = 7 * 24 * 60 * 60_000;
+
+fn takeover_key(chat_id: &str) -> String {
+    format!("wait-takeover:{chat_id}")
+}
+
+/// A person asked to resume this wakeup after the turn that scheduled it blocked it.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Takeover {
+    wakeup_id: String,
+    run_id: String,
+    turn_id: Option<String>,
+    requested_at: i64,
+}
+
+/// The explicit resume requested for the conversation's current wakeup and turn, if any.
+fn takeover(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<Option<Takeover>> {
+    let Some(wakeup) = &chat.wakeup else {
+        return Ok(None);
+    };
+    let Some(takeover) = db.kv_as::<Takeover>(&takeover_key(&chat.id))? else {
+        return Ok(None);
+    };
+    let current = takeover.wakeup_id == wakeup.id
+        && Some(takeover.run_id.as_str()) == run["id"].as_str()
+        && takeover.turn_id.as_deref() == run["chatExecution"]["messageId"].as_str()
+        && takeover.turn_id == wakeup.message_id;
+    Ok(current.then_some(takeover))
+}
+
+/// Whether an explicit resume of this run's wakeup is under way: the run ending
+/// stopped is then the takeover, not a failure that cancels the wait.
+pub(crate) fn takeover_pending(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
+    Ok(chat.lifecycle == ConversationLifecycle::Active && takeover(db, chat, run)?.is_some())
+}
+
+/// The turn that blocked an explicitly resumed wakeup has ended, and Cairn released it:
+/// no execution, recovery or cleanup still owns the run.
+pub(crate) fn taken_over(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
+    let ended = RunStatus::of(run).is_some_and(|status| !status.is_active())
+        && run["recoveryPending"] != true
+        && run["workspaceCleanedAt"].is_null();
+    Ok(ended && !chat.paused && takeover_pending(db, chat, run)?)
+}
+
+pub(crate) fn clear_takeover(db: &Db<'_>, chat_id: &str) -> Result<()> {
+    db.delete(&takeover_key(chat_id))
+}
+
+/// Records a person's request to resume a blocked wakeup. The caller stops the turn.
+pub(crate) fn request_takeover(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+    time: i64,
+) -> Result<()> {
+    let wakeup = chat.wakeup.as_ref().expect("a blocked wakeup");
+    let takeover = Takeover {
+        wakeup_id: wakeup.id.clone(),
+        run_id: crate::validation::text(run, "id").to_owned(),
+        turn_id: wakeup.message_id.clone(),
+        requested_at: time,
+    };
+    db.set_as(
+        &takeover_key(&chat.id),
+        &takeover,
+        Some(time.saturating_add(TAKEOVER_RETENTION_MS)),
+    )
+}
+
+/// The latest progress of the turn that scheduled the wakeup: the wait's registration,
+/// adapter items and engine turn markers, and the worker's substantive progress clock.
+struct TurnActivity {
+    at: i64,
+    /// A tool call is still open, or Cairn is finalizing the turn.
+    busy: bool,
+}
+
+fn turn_activity(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &cairn_contracts::ChatWakeup,
+) -> Result<TurnActivity> {
+    use crate::worker::progress::{Phase, Progress};
+    let run_id = crate::validation::text(run, "id");
+    let mut activity = TurnActivity {
+        at: wakeup.created_at,
+        busy: false,
+    };
+
+    let progress: Option<String> =
+        db.0.prepare_cached("SELECT state FROM run_progress WHERE run_id=?")?
+            .query_row([run_id], |row| row.get(0))
+            .optional()?;
+    if let Some(progress) = progress
+        .map(|state| serde_json::from_str::<Progress>(&state))
+        .transpose()?
+        .filter(|progress| progress.turn_id == wakeup.message_id)
+    {
+        activity.at = activity
+            .at
+            .max(progress.advanced_at.unwrap_or(progress.started_at))
+            .max(progress.phase_at);
+        // Without complete coverage an open tool cannot be certified either way.
+        activity.busy = progress.phase == Phase::Finalizing
+            || (progress.complete && progress.phase == Phase::Tool);
+    }
+
+    // An engine waiting for its own background tasks after the wait was registered
+    // counts as progress when it says so, not as an activity that never ends.
+    let latest: Option<i64> =
+        db.0.prepare_cached(
+            "SELECT created_at FROM events WHERE run_id=? AND type IN \
+             ('item.started','item.updated','item.completed','turn.started','turn.waiting') \
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([run_id], |row| row.get(0))
+        .optional()?;
+    if let Some(at) = latest {
+        activity.at = activity.at.max(at);
+    }
+    Ok(activity)
+}
+
+/// Where a wakeup whose result or deadline arrived stands while the turn that scheduled
+/// it has not ended. Only a turn without progress for [`BLOCKED_AFTER_MS`] blocks it; a
+/// final message, heartbeats or a live process prove nothing either way.
+pub(crate) fn resume_state(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: Option<&Value>,
+    time: i64,
+) -> Result<Option<ChatWaitResume>> {
+    let (Some(wakeup), Some(run)) = (&chat.wakeup, run) else {
+        return Ok(None);
+    };
+    if chat.lifecycle != ConversationLifecycle::Active
+        || run["chatExecution"]["messageId"].as_str() != wakeup.message_id.as_deref()
+    {
+        return Ok(None);
+    }
+    if let Some(takeover) = takeover(db, chat, run)? {
+        return Ok(Some(ChatWaitResume {
+            wakeup_id: wakeup.id.clone(),
+            state: ChatWaitResumeState::Stopping,
+            idle_since: wakeup.created_at,
+            requested_at: Some(takeover.requested_at),
+        }));
+    }
+    if chat.paused
+        || run["status"] != RunStatus::Running
+        || !run["cancelRequestedAt"].is_null()
+        || run["recoveryPending"] == true
+    {
+        return Ok(None);
+    }
+    let ready = if wakeup.condition.is_some() {
+        // A view must not fail on an unreadable condition: it is simply not ready.
+        super::wait_for::observation(db, &chat.id, run, time)
+            .ok()
+            .flatten()
+            .is_some()
+    } else {
+        wakeup.wake_at <= time
+    };
+    if !ready {
+        return Ok(None);
+    }
+    let activity = turn_activity(db, run, wakeup)?;
+    let blocked = !activity.busy && time.saturating_sub(activity.at) >= BLOCKED_AFTER_MS;
+    Ok(Some(ChatWaitResume {
+        wakeup_id: wakeup.id.clone(),
+        state: if blocked {
+            ChatWaitResumeState::Blocked
+        } else {
+            ChatWaitResumeState::WaitingForTurn
+        },
+        idle_since: activity.at,
+        requested_at: None,
+    }))
+}
 
 pub(crate) fn has_pending_input(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
     Ok(db.conversation_messages(&chat.id)?.iter().any(|message| {
@@ -51,11 +241,13 @@ pub(crate) fn resumable(chat: &Conversation, run: Option<&Value>) -> bool {
 }
 
 /// Queued follow-ups start after the continuation of a wakeup that can still resume.
+/// A wakeup resumed explicitly after its turn blocked it continues once that turn ended.
 pub(super) fn holds_queue(db: &Db<'_>, chat: &Conversation, run: Option<&Value>) -> Result<bool> {
     let Some(run) = run else {
         return Ok(false);
     };
-    Ok(resumable(chat, Some(run)) && !has_unhandled_input(db, chat, run)?)
+    Ok((resumable(chat, Some(run)) || taken_over(db, chat, run)?)
+        && !has_unhandled_input(db, chat, run)?)
 }
 
 /// Rechecked in the launch transaction after async snapshot preparation.
@@ -91,9 +283,13 @@ pub(super) fn message(
     }
     let observation = super::wait_for::observation(db, &chat.id, run.unwrap(), time)?;
     let wakeup = chat.wakeup.as_ref().unwrap();
+    let mut text = resume_prompt(&wakeup.reason, observation.as_ref());
+    if taken_over(db, chat, run.unwrap())? {
+        text.push_str(TAKEOVER_NOTICE);
+    }
     Ok(Some(json!({
         "id": wakeup.id,
-        "text": resume_prompt(&wakeup.reason, observation.as_ref()),
+        "text": text,
         "attachments": [],
         "wakeup": wakeup,
         "observation": observation,
@@ -113,7 +309,92 @@ pub(crate) fn resume_prompt(reason: &str, observation: Option<&Value>) -> String
     )
 }
 
+/// Told to the agent when its previous turn was stopped to resume the wait.
+const TAKEOVER_NOTICE: &str = " The previous turn did not end after scheduling this wait and \
+    showed no progress, so Cairn stopped it at a person's request. Its last actions may be \
+    incomplete: check their effects before continuing, and do not repeat them blindly.";
+
+fn blocked_key(chat_id: &str) -> String {
+    format!("wait-blocked:{chat_id}")
+}
+
+/// Records once per wakeup that its turn blocks it, so clients learn of a state that
+/// only time changes. The trace names identities and durations, never content.
+fn announce_blocked(db: &Db<'_>, chat_id: &str, time: i64) -> Result<()> {
+    let chat = required(db.conversation(chat_id)?, "Chat not found")?;
+    let Some(run) = db.run(chat.run_id.as_deref().unwrap_or_default())? else {
+        return Ok(());
+    };
+    let Some(resume) = resume_state(db, &chat, Some(&run), time)?
+        .filter(|resume| resume.state == ChatWaitResumeState::Blocked)
+    else {
+        return Ok(());
+    };
+    if db
+        .kv(&blocked_key(chat_id))?
+        .as_ref()
+        .and_then(Value::as_str)
+        == Some(&resume.wakeup_id)
+    {
+        return Ok(());
+    }
+    db.set(
+        &blocked_key(chat_id),
+        &resume.wakeup_id.clone().into(),
+        Some(time.saturating_add(TAKEOVER_RETENTION_MS)),
+    )?;
+    let run_id = crate::validation::text(&run, "id");
+    let idle_ms = time.saturating_sub(resume.idle_since);
+    db.event(
+        run_id,
+        &cairn_contracts::EventKind::Status,
+        "The turn that scheduled this wait shows no progress and blocks its resume",
+        Some(&json!({ "waitBlocked": { "wakeupId": resume.wakeup_id, "idleSince": resume.idle_since } })),
+    )?;
+    tracing::warn!(
+        chat_id,
+        run_id,
+        wakeup_id = %resume.wakeup_id,
+        idle_ms,
+        "A turn without progress blocks its ready scheduled wait"
+    );
+    Ok(())
+}
+
 impl Service {
+    /// Announces a ready wait that the still running turn which scheduled it blocks.
+    pub(crate) async fn chat_announce_blocked_wait(
+        &self,
+        chat: &Conversation,
+        run: &Value,
+    ) -> Result<()> {
+        let (chat, run) = (chat.clone(), run.clone());
+        let blocked = self
+            .store
+            .read({
+                let (chat, run) = (chat.clone(), run.clone());
+                move |db| {
+                    let state = resume_state(db, &chat, Some(&run), crate::config::now())?;
+                    if state
+                        .as_ref()
+                        .is_none_or(|state| state.state != ChatWaitResumeState::Blocked)
+                    {
+                        return Ok(false);
+                    }
+                    let announced = db.kv(&blocked_key(&chat.id))?;
+                    Ok(announced.as_ref().and_then(Value::as_str)
+                        != state.as_ref().map(|state| state.wakeup_id.as_str()))
+                }
+            })
+            .await?;
+        if blocked {
+            self.store
+                .transaction(move |db| announce_blocked(db, &chat.id, crate::config::now()))
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn chat_cancel_wait(&self, id: &str) -> Result<()> {
         // The scheduler snapshot can predate a concurrent wakeup. Read the
         // current record before skipping the writer; cancel rechecks it there
@@ -141,7 +422,7 @@ pub(super) fn cancel(db: &Db<'_>, id: &str) -> Result<()> {
     if chat.wakeup.take().is_some() {
         db.save_conversation(&chat)?;
     }
-    Ok(())
+    clear_takeover(db, id)
 }
 
 pub(crate) fn cancel_for_run(db: &Db<'_>, run: &str) -> Result<bool> {

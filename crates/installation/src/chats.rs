@@ -284,6 +284,16 @@ fn conversation_view_with_run(
     )?;
     let compaction = Some(compaction_state(db, &chat, run)?);
     let coding_agent_switch = coding_agent::progress(db, &chat.id)?;
+    // Only a wakeup outliving its turn needs the complete run: the condition and the turn.
+    let unfinished_wait =
+        chat.wakeup.is_some() && run.is_some_and(|run| run["status"] != RunStatus::Succeeded);
+    let wait_resume = match run.filter(|_| unfinished_wait) {
+        Some(run) => {
+            let full = db.run(text(run, "id"))?;
+            continuation::resume_state(db, &chat, full.as_ref(), now())?
+        }
+        None => None,
+    };
     let failure = preparation_failure(db, &chat)?;
     let failure_at = failure.as_ref().map(|failure| failure.at);
     let error = failure.map(|failure| failure.message);
@@ -334,6 +344,7 @@ fn conversation_view_with_run(
         environment_error: chat.environment_error,
         requested_by: chat.requested_by,
         wakeup: chat.wakeup,
+        wait_resume,
         requester,
         origin_rule,
         person_participated,

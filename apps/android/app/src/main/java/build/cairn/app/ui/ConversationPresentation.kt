@@ -98,6 +98,8 @@ internal fun conversationState(
             // A turn waiting to start is the conversation's own business: its indicator explains a
             // lasting wait.
             scheduledWakeup(chat) != null -> waitStatus(chat.wakeup!!, now)
+            // The turn that scheduled a ready wait shows no progress: it blocks the resume.
+            run == "running" && chat.waitResume?.state == "blocked" -> "Attente bloquée"
             run in listOf("failed", "interrupted") ->
                 return ConversationState(statusLabel(run), working = false, failed = true)
             // The agent waits rather than works: say so.

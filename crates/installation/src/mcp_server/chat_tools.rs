@@ -58,6 +58,7 @@ fn summary(chat: &Value) -> Result<Value> {
         "snoozedUntil",
         "unread",
         "preview",
+        "waitResume",
     ] {
         result[key] = chat[key].clone();
     }
@@ -306,7 +307,7 @@ pub(crate) async fn invoke(
     let origin = crate::native::policy::origin();
     let control = matches!(
         name,
-        "restore_chat" | "resume_chat" | "switch_chat_coding_agent"
+        "restore_chat" | "resume_chat" | "resume_chat_wait" | "switch_chat_coding_agent"
     ) || (name == "set_chat_paused" && args["paused"] != true);
     if origin.known() {
         match name {
@@ -357,6 +358,7 @@ pub(crate) async fn invoke(
             | "cancel_chat_question"
             | "switch_chat_coding_agent"
             | "resume_chat"
+            | "resume_chat_wait"
             | "compact_chat" => {
                 let chat_id = text(&args, "chatId").to_owned();
                 authorize.with_guard(move |db: &Db<'_>| {
@@ -639,6 +641,17 @@ pub(crate) async fn invoke(
         return s
             .worker
             .stop_chat_live(s, text(&args, "chatId"), commit_authority)
+            .await;
+    }
+    if name == "resume_chat_wait" {
+        return s
+            .worker
+            .resume_chat_wait_live(
+                s,
+                text(&args, "chatId"),
+                text(&args, "wakeupId"),
+                commit_authority,
+            )
             .await;
     }
 

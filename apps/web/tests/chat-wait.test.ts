@@ -12,8 +12,10 @@ import {
   waitMembers,
   waitOutcome,
   waitProgress,
+  waitResumeView,
   waitStatus,
   waitTarget,
+  wakeTime,
 } from '../src/chat-wait'
 import { filOf } from '../src/signal'
 import { fixtureEntries } from './timeline-fixture'
@@ -644,4 +646,23 @@ it('does not report an interrupted job as successful when its TERM handler exits
       jobResult: { state: 'finished', receipt: { exitCode: 0, [flag]: true } },
     })).toMatchObject({ tone: 'error', title: 'Background job stopped' })
   }
+})
+
+describe('a wait blocked by the turn that scheduled it', () => {
+  const resume = (state: 'waiting_for_turn' | 'blocked' | 'stopping') => ({
+    wakeupId: 'wake',
+    state,
+    idleSince: 1_000,
+    requestedAt: null,
+  })
+
+  it('offers to stop that turn only once it shows no progress', () => {
+    expect(waitResumeView(null)).toBeNull()
+    expect(waitResumeView(resume('waiting_for_turn'), 2_000)).toEqual({ title: 'Result ready · waiting for the current turn to end', detail: '', canResume: false })
+    const blocked = waitResumeView(resume('blocked'), 2_000)!
+    expect(blocked.canResume).toBe(true)
+    expect(blocked.title).toBe('The previous turn is blocking the resume')
+    expect(blocked.detail).toContain(wakeTime(1_000, 2_000))
+    expect(waitResumeView(resume('stopping'), 2_000)!.canResume).toBe(false)
+  })
 })

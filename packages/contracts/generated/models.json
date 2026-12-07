@@ -1762,6 +1762,18 @@
           "minimum": 0,
           "type": "integer"
         },
+        "waitResume": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ChatWaitResume"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A wakeup whose result or deadline arrived while the turn that scheduled it still runs."
+        },
         "wakeup": {
           "anyOf": [
             {
@@ -2491,6 +2503,39 @@
       "required": [
         "chatId",
         "sideQuestionId"
+      ],
+      "type": "object"
+    },
+    "ChatWaitResume": {
+      "properties": {
+        "idleSince": {
+          "description": "The latest progress Cairn observed from the turn, or the wait's registration.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "requestedAt": {
+          "default": null,
+          "description": "When a person asked to resume, while Cairn stops the turn.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "state": {
+          "pattern": "^(waiting_for_turn|blocked|stopping)$",
+          "type": "string"
+        },
+        "wakeupId": {
+          "description": "The pending wakeup this state belongs to.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "wakeupId",
+        "state",
+        "idleSince",
+        "requestedAt"
       ],
       "type": "object"
     },
@@ -12636,6 +12681,26 @@
       },
       "required": [
         "chatId"
+      ],
+      "type": "object"
+    },
+    "ResumeChatWaitInput": {
+      "additionalProperties": false,
+      "description": "Resume a ready scheduled wait whose previous turn blocks it, guarded by the wakeup.",
+      "properties": {
+        "chatId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "wakeupId": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "chatId",
+        "wakeupId"
       ],
       "type": "object"
     },

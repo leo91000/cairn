@@ -919,6 +919,67 @@ async fn chat_compaction_matches_public_mcp_and_installation_tools() {
 }
 
 #[tokio::test]
+async fn blocked_wait_resume_matches_public_mcp_and_installation_tools() {
+    for internal in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        let main = enabled_main(&s).await;
+        let (_, configuration) = active_run(&s, &main).await;
+        let (target, _) = active_run(&s, &main).await;
+        let run_id = text(&target, "id").to_owned();
+        let chat_id = text(&target, "taskId").to_owned();
+        // A wait that was due long ago, while its turn still runs without any progress.
+        let mut chat = s.conversation_boundary(&chat_id).await.unwrap();
+        chat["wakeup"] = json!(crate::common::run_fixture::complete_wakeup_fixture(
+            &json!({ "id": "blocked-wait", "messageId": target["chatExecution"]["messageId"] })
+        ));
+        s.store.save_conversation_boundary(chat).await.unwrap();
+        let invoke = |name, args| {
+            let s = s.clone();
+            let configuration = configuration.clone();
+            async move {
+                if internal {
+                    call(&s, &configuration, name, args).await
+                } else {
+                    public_call(&s, &["read", "run"], name, args).await
+                }
+            }
+        };
+
+        let read = invoke("get_chat", json!({ "chatId": chat_id })).await;
+        assert_eq!(
+            result(&read)["chat"]["waitResume"]["state"],
+            "blocked",
+            "{read}"
+        );
+
+        // Resuming stops a turn: reading alone is not enough.
+        let args = json!({ "chatId": chat_id, "wakeupId": "blocked-wait" });
+        let denied = public_call(&s, &["read"], "resume_chat_wait", args.clone()).await;
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        let stale = invoke(
+            "resume_chat_wait",
+            json!({ "chatId": chat_id, "wakeupId": "another-wait" }),
+        )
+        .await;
+        assert_eq!(stale["result"]["isError"], true, "{stale}");
+        assert!(s.store.run(&run_id).await.unwrap()["cancelRequestedAt"].is_null());
+
+        let resumed = invoke("resume_chat_wait", args.clone()).await;
+        assert_eq!(
+            result(&resumed)["waitResume"]["state"],
+            "stopping",
+            "{resumed}"
+        );
+        assert_eq!(result(&resumed)["paused"], false);
+        assert_eq!(result(&resumed)["wakeup"]["id"], "blocked-wait");
+        assert!(s.store.run(&run_id).await.unwrap()["cancelRequestedAt"].is_number());
+        let again = invoke("resume_chat_wait", args).await;
+        assert_eq!(result(&again)["waitResume"]["state"], "stopping", "{again}");
+    }
+}
+
+#[tokio::test]
 async fn resume_run_is_one_capability_on_http_public_and_installation() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;

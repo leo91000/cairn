@@ -224,6 +224,12 @@ pub(super) fn turn_end(db: &Db<'_>, run: &Value) -> Result<i64> {
 /// recovery, so the agent that may have it is told to check what it already did.
 pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool> {
     let run_id = text(run, "id");
+    // An explicitly resumed wait continues instead of the turn that blocked it.
+    if let Some(chat) = db.conversation(chat_id)?
+        && continuation::takeover_pending(db, &chat, run)?
+    {
+        return Ok(true);
+    }
     if turn_returned(db, run_id)?
         || RunCheckpoint::antigravity_replay_refused_in(db, run)?
         || RunCheckpoint::native_replay_refused_in(db, run_id)?
@@ -779,6 +785,10 @@ pub(super) fn launch_turn(
             return Ok(());
         }
     }
+    let resumes_takeover = match current.as_ref().filter(|_| waking) {
+        Some(run) => continuation::taken_over(db, &chat, run)?,
+        None => false,
+    };
     crate::coding_agent_configuration::freeze_message(db, &mut snapshot, run.as_ref(), &message)?;
     let provider = Provider::of_run(&snapshot)?;
     provider
@@ -866,6 +876,7 @@ pub(super) fn launch_turn(
     chat.environment_state = None;
     chat.wakeup = None;
     db.save_conversation(&chat)?;
+    continuation::clear_takeover(db, &chat.id)?;
     db.delete(&format!("chat-error:{}", chat.id))?;
     if waking {
         let mut observed_wakeup = message["wakeup"].clone();
@@ -878,6 +889,14 @@ pub(super) fn launch_turn(
             "Resuming after scheduled wait",
             Some(&observed_wakeup),
         )?;
+        if resumes_takeover {
+            tracing::info!(
+                chat_id = %chat.id,
+                run_id = %run_id,
+                wakeup_id = text(&message["wakeup"], "id"),
+                "Resuming a wait after stopping the turn that blocked it"
+            );
+        }
         return Ok(());
     }
     message["status"] = MessageStatus::Sending.into();

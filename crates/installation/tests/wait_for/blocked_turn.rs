@@ -1,0 +1,331 @@
+//! A turn that registered wait_for(job_finished) but never ended blocks its continuation:
+//! Cairn reports it after a bounded delay without progress and resumes it only on request.
+use super::*;
+use axum::{body::Body, http::StatusCode};
+use cairn_contracts::EventKind;
+use cairn_installation::auth::{InstallationIdentity, InstallationRole};
+
+const IDLE_MS: i64 = 11 * 60_000;
+
+impl Fixture {
+    /// A managed job of the current run, finished with a receipt observed before the deadline.
+    async fn finished_job(&self) -> String {
+        let (run, job) = (self.run.clone(), id());
+        let finished = job.clone();
+        self.s
+            .store
+            .transaction(move |db| {
+                db.0.execute(
+                    "INSERT INTO background_jobs VALUES('request',?,'attempt',?,'fixture',NULL)",
+                    [run, finished],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        self.schedule(json!({ "type": "job_finished", "jobId": job }))
+            .await;
+        let finished = job.clone();
+        self.s
+            .store
+            .transaction(move |db| {
+                // Observed before the deadline that `due` later moves into the past.
+                let observed = now() - 5_000;
+                let outcome = json!({ "state": "finished", "receiptObservedAt": observed, "receipt": {
+                    "exitCode": 0, "elapsedMs": 1_860_000, "stopped": false, "timedOut": false,
+                    "logTail": "backend: 3152 tests passed", "logTruncated": false,
+                }});
+                db.0.execute(
+                    "UPDATE background_jobs SET outcome=? WHERE job_id=?",
+                    [outcome.to_string(), finished],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        // The session the turn saved before it went silent.
+        self.s
+            .store
+            .change_run(
+                &self.run,
+                cairn_installation::runs::RunChanges {
+                    session_id: Some(Some("saved-session".into())),
+                    workspace: Some(Some("/saved/workspace".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        job
+    }
+
+    /// The wait was registered `IDLE_MS` ago, and the turn showed nothing since.
+    async fn age_wait(&self) {
+        let mut chat = self.s.conversation_boundary(&self.chat).await.unwrap();
+        chat["wakeup"]["createdAt"] = (now() - IDLE_MS).into();
+        self.s.store.save_conversation_boundary(chat).await.unwrap();
+    }
+
+    async fn record(&self, kind: EventKind, payload: Value) {
+        let run = self.run.clone();
+        self.s
+            .store
+            .transaction(move |db| db.event(&run, &kind, "", Some(&payload)))
+            .await
+            .unwrap();
+    }
+
+    /// The status events announcing that the turn blocks a wait.
+    async fn blocked_announcements(&self) -> Vec<Value> {
+        let run = self.run.clone();
+        self.s
+            .store
+            .read(move |db| {
+                let mut statement = db.0.prepare(
+                    "SELECT payload FROM events WHERE run_id=? AND type='status' AND json_type(payload,'$.waitBlocked')='object'",
+                )?;
+                let rows = statement
+                    .query_map([run], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows.iter().map(|row| serde_json::from_str(row).unwrap()).collect())
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn resume_wait(&self, wakeup: &Value) -> (StatusCode, Value) {
+        let app = cairn_installation::http::router(self.s.clone())
+            .await
+            .unwrap();
+        let request = common::request("POST", &format!("/api/chats/{}/wait/resume", self.chat))
+            .extension(InstallationIdentity::trusted(
+                InstallationRole::Owner,
+                "fixture-owner",
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "wakeupId": wakeup }).to_string()))
+            .unwrap();
+        let response = common::send(&app, request).await;
+        (response.status(), common::read_json(response).await)
+    }
+}
+
+#[tokio::test]
+async fn a_silent_turn_blocking_a_finished_job_wait_resumes_on_request_with_its_receipt() {
+    let f = Fixture::new().await;
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": id(), "text": "Afterwards, tidy up", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
+    let job = f.finished_job().await;
+    let detail = f.tick().await;
+    let wakeup = detail["wakeup"]["id"].clone();
+    assert_eq!(detail["run"]["status"], "running");
+    // A turn seen recently is not blocking: the wait is ready but the turn may still end.
+    assert_eq!(
+        detail["waitResume"]["state"], "waiting_for_turn",
+        "{detail}"
+    );
+    assert_eq!(detail["waitResume"]["wakeupId"], wakeup);
+    let (status, refused) = f.resume_wait(&wakeup).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+
+    // The incident: the turn never reports an end, only heartbeats and its own logs,
+    // well after wakeAt. Without the fix the wait survives indefinitely.
+    f.age_wait().await;
+    f.due().await;
+    f.record(EventKind::Status, json!({ "heartbeat": true }))
+        .await;
+    f.record(EventKind::Diagnostic, json!({})).await;
+    let blocked = f.tick().await;
+    assert_eq!(blocked["run"]["status"], "running");
+    assert_eq!(
+        blocked["wakeup"]["id"], wakeup,
+        "The wait and its receipt are kept"
+    );
+    assert_eq!(blocked["waitResume"]["state"], "blocked", "{blocked}");
+    assert!(blocked["waitResume"]["idleSince"].as_i64().unwrap() <= now() - IDLE_MS + 1000);
+    // Announced once, with identities and times only.
+    f.tick().await;
+    let announced = f.blocked_announcements().await;
+    assert_eq!(announced.len(), 1, "{announced:?}");
+    assert_eq!(announced[0]["waitBlocked"]["wakeupId"], wakeup);
+    assert_eq!(announced[0]["waitBlocked"].as_object().unwrap().len(), 2);
+
+    let (status, stale) = f.resume_wait(&json!(id())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+
+    let (status, stopping) = f.resume_wait(&wakeup).await;
+    assert_eq!(status, StatusCode::OK, "{stopping}");
+    assert_eq!(
+        stopping["paused"], false,
+        "A takeover does not pause the queue"
+    );
+    assert_eq!(stopping["waitResume"]["state"], "stopping");
+    assert_eq!(stopping["wakeup"]["id"], wakeup);
+    // Repeating the request neither fails nor stops anything else.
+    let (status, again) = f.resume_wait(&wakeup).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    let stopped = f.s.store.run(&f.run).await.unwrap();
+    assert!(stopped["cancelRequestedAt"].is_number());
+    assert!(
+        !stopped["status"]
+            .as_str()
+            .is_some_and(|status| status == "running")
+    );
+
+    let resumed = f.tick().await;
+    assert_eq!(resumed["run"]["status"], "queued", "{resumed}");
+    assert_eq!(resumed["run"]["sessionId"], "saved-session");
+    assert_eq!(resumed["run"]["workspace"], "/saved/workspace");
+    assert!(resumed["wakeup"].is_null());
+    assert!(resumed["waitResume"].is_null());
+    assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
+    let prompt = text(&resumed["run"]["chatExecution"], "text");
+    assert!(prompt.contains(&job), "{prompt}");
+    assert!(prompt.contains("3152 tests passed"), "{prompt}");
+    assert!(prompt.contains("Cairn stopped it"), "{prompt}");
+    let messages = resumed["messages"].as_array().unwrap();
+    let follow_up = messages
+        .iter()
+        .find(|message| message["text"] == "Afterwards, tidy up")
+        .unwrap();
+    assert_eq!(
+        follow_up["status"], "queued",
+        "The follow-up waits for the continuation"
+    );
+
+    // The continuation consumed the wakeup: an old request cannot start another turn.
+    let (status, late) = f.resume_wait(&wakeup).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{late}");
+}
+
+#[tokio::test]
+async fn a_turn_that_ends_normally_resumes_with_its_receipt_without_a_request() {
+    let f = Fixture::new().await;
+    let job = f.finished_job().await;
+    f.age_wait().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+    f.finish().await;
+    let resumed = f.tick().await;
+    assert_eq!(resumed["run"]["status"], "queued");
+    assert!(text(&resumed["run"]["chatExecution"], "text").contains(&job));
+    assert!(!text(&resumed["run"]["chatExecution"], "text").contains("Cairn stopped it"));
+}
+
+#[tokio::test]
+async fn progress_open_tools_and_unfinished_jobs_never_offer_a_takeover() {
+    // Substantive progress after the wait restarts the delay.
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.record(
+        EventKind::ItemCompleted,
+        json!({ "item": { "id": "message", "type": "agent_message", "text": "Done" } }),
+    )
+    .await;
+    let detail = f.tick().await;
+    assert_eq!(detail["waitResume"]["state"], "waiting_for_turn");
+    let (status, _) = f.resume_wait(&detail["wakeup"]["id"]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // An open tool call is real activity, however long it lasts.
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let (run, turn) = (f.run.clone(), f.tick().await["wakeup"]["messageId"].clone());
+    let old = now() - IDLE_MS;
+    f.s.store
+        .transaction(move |db| {
+            let progress = json!({
+                "version": 1, "executionId": "execution", "runnerId": null, "process": null,
+                "turnId": turn, "startedAt": old, "advancedAt": old, "finalizedAt": null,
+                "phase": "tool", "phaseAt": old, "complete": true, "items": {},
+                "providerStarted": true, "persistedAt": old,
+            });
+            db.0.execute(
+                "INSERT INTO run_progress(run_id,state) VALUES(?,?)",
+                [run, progress.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+
+    // A job still running is not a ready wait, whatever the turn does.
+    let f = Fixture::new().await;
+    let (run, job) = (f.run.clone(), id());
+    let running = job.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES('request',?,'attempt',?,'fixture',NULL)",
+                [run, running],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let wait = f
+        .schedule(json!({ "type": "job_finished", "jobId": job }))
+        .await;
+    f.age_wait().await;
+    let detail = f.tick().await;
+    assert!(detail["waitResume"].is_null(), "{detail}");
+    let (status, _) = f.resume_wait(&wait["wakeup"]["id"]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn pause_stop_and_new_input_keep_their_meaning_for_a_blocked_wait() {
+    // A paused conversation holds the wait; its takeover is refused until resumed.
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.s.chat_pause(&f.chat, true).await.unwrap();
+    let paused = f.tick().await;
+    assert!(paused["waitResume"].is_null());
+    let (status, _) = f.resume_wait(&paused["wakeup"]["id"]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    f.s.chat_pause(&f.chat, false).await.unwrap();
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+
+    // Stop during a takeover still cancels the wait and pauses the conversation.
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+    let stop = common::request("POST", &format!("/api/chats/{}/stop", f.chat))
+        .extension(InstallationIdentity::trusted(
+            InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(common::send(&app, stop).await.status(), StatusCode::OK);
+    let stopped = f.tick().await;
+    assert!(stopped["wakeup"].is_null());
+    assert_eq!(stopped["paused"], true);
+    assert_ne!(stopped["run"]["status"], "queued");
+
+    // A new message replaces the wait, as before: the takeover cannot revive it.
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    let message = id();
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": message, "text": "Here is the receipt" }),
+    )
+    .await
+    .unwrap();
+    f.tick().await;
+    let next = f.tick().await;
+    assert!(next["wakeup"].is_null());
+    assert_eq!(next["run"]["chatExecution"]["messageId"], message, "{next}");
+}

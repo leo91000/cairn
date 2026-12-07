@@ -385,6 +385,33 @@ class ConversationPresentationTest {
     }
 
     @Test
+    fun `a turn blocking its ready wait is named in the header`() {
+        val running = Run(id = "run", status = "running", taskId = "")
+        val wakeup = wakeupFixture("wake", "one", "Attendre le job", 420, 1, 420001)
+        fun chat(state: String) =
+            Chat(
+                id = "chat",
+                run = running,
+                wakeup = wakeup,
+                waitResume =
+                    build.cairn.contracts.ChatWaitResume(
+                        idleSince = 1,
+                        requestedAt = null,
+                        state = state,
+                        wakeupId = "wake",
+                    ),
+            )
+        assertEquals(
+            "Attente bloquée",
+            conversationState(chat("blocked"), "Agent", null, now = 2).status,
+        )
+        assertEquals(
+            "Agent",
+            conversationState(chat("waiting_for_turn"), "Agent", null, now = 2).status,
+        )
+    }
+
+    @Test
     fun `scheduled wait names the wakeup without inventing a user message`() {
         val chat =
             Chat(

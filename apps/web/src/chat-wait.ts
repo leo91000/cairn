@@ -5,6 +5,7 @@ import type {
   WaitGroup,
   WaitObservation,
 } from '../../../packages/contracts/chats'
+import type { ChatWaitResume } from '../../../packages/contracts/generated/typescript/ChatWaitResume'
 import type { ActivityWait } from './activity'
 
 /** What a conversation waits for: a timer, a plugin's condition, another Cairn run, or several of them. */
@@ -260,9 +261,49 @@ export function waitStatus(wakeup: Pick<ChatWakeup, 'condition' | 'observation' 
   return wakeup.condition ? `Awaiting result · up to ${timeLeft(wakeup.wakeAt - now)}` : `Resumes in ${timeLeft(wakeup.wakeAt - now)}`
 }
 
+/**
+ * A wait whose result or deadline arrived while the turn that scheduled it still runs: what the
+ * card says about that turn. Only a turn without progress for a while blocks the resume, and
+ * resuming it is a person's explicit choice.
+ */
+export interface WaitResumeView {
+  title: string
+  detail: string
+  /** The card offers to stop that turn and continue with the wait's result. */
+  canResume: boolean
+}
+
+export function waitResumeView(resume: ChatWaitResume | null | undefined, now = Date.now()): WaitResumeView | null {
+  if (!resume)
+    return null
+  if (resume.state === 'stopping') {
+    return {
+      title: 'Stopping the previous turn to resume',
+      detail: 'The result is kept: the conversation continues with it once that turn has stopped.',
+      canResume: false,
+    }
+  }
+
+  if (resume.state === 'blocked') {
+    return {
+      title: 'The previous turn is blocking the resume',
+      detail: `The result arrived, but the turn that scheduled this wait has not ended and shows no progress since ${wakeTime(resume.idleSince, now)}. Resuming stops that turn and continues with the result, the same session and workspace.`,
+      canResume: true,
+    }
+  }
+
+  return {
+    title: 'Result ready · waiting for the current turn to end',
+    detail: '',
+    canResume: false,
+  }
+}
+
 /** The conversation's pending wakeup, as the conversation page knows it. */
 export interface LiveWait {
   wakeup: ChatWakeup | null
+  /** Its result arrived while the turn that scheduled it has not ended. */
+  resume?: ChatWaitResume | null
   paused: boolean
   /** The turn that scheduled it ended successfully: only then does Cairn check its condition. */
   settled: boolean

@@ -9,6 +9,26 @@ private const val IMMEDIATE_WAIT_RESULT = "Wait condition already completed"
 
 class ChatWaitTest {
     @Test
+    fun `only a blocked turn offers to stop it and resume with the result`() {
+        fun resume(state: String) =
+            build.cairn.contracts.ChatWaitResume(
+                idleSince = 1_000,
+                requestedAt = null,
+                state = state,
+                wakeupId = "wake",
+            )
+        assertNull(waitResumeView(null))
+        val waiting = waitResumeView(resume("waiting_for_turn"), 2_000)!!
+        assertFalse(waiting.canResume)
+        assertEquals("Résultat prêt · fin du tour en cours attendue", waiting.title)
+        val blocked = waitResumeView(resume("blocked"), 2_000)!!
+        assertTrue(blocked.canResume)
+        assertEquals("Le tour précédent bloque la reprise", blocked.title)
+        assertTrue(blocked.detail.contains(wakeTime(1_000, 2_000)))
+        assertFalse(waitResumeView(resume("stopping"), 2_000)!!.canResume)
+    }
+
+    @Test
     fun `an interrupted job stays unsuccessful when its TERM handler exits zero`() {
         for (flag in listOf("stopped", "timedOut")) {
             val observed = buildJsonObject {
