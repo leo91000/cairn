@@ -542,31 +542,39 @@ pub async fn restore_for_plan(imports: &[(&Path, bool)], read_only: bool) -> Res
     static_paths.sort_unstable_by_key(|path| (path.components().count(), *path));
     static_paths.dedup();
 
-    // A read-only parent bind hides existing submounts. Prepare its child
-    // placeholders while their parent is writable, then restore their views.
-    for record in &mut records {
-        if !static_paths
-            .iter()
-            .any(|parent| record.path.starts_with(parent))
-        {
-            continue;
+    let mut pending = records.as_mut_slice();
+    for path in static_paths {
+        // A static target can be inside a published project. Replay shallower
+        // records first so that the path is visible before binding it.
+        let depth = path.components().count();
+        let boundary = pending.partition_point(|record| record.path.components().count() < depth);
+        let (ready, remaining) = pending.split_at_mut(boundary);
+        for record in ready {
+            restore_record(record, imports, read_only).await?;
         }
-        if record.source.is_none() {
-            if let Some(directory) = lookup(&record.path)?
-                && mount_status(&directory)?.0
-            {
+        pending = remaining;
+
+        // A read-only bind hides existing submounts. Verify the saved child
+        // views and prepare placeholders before binding the ancestor.
+        for record in pending
+            .iter_mut()
+            .filter(|record| record.path.starts_with(path))
+        {
+            if record.source.is_none() {
+                if let Some(directory) = lookup(&record.path)?
+                    && mount_status(&directory)?.0
+                {
+                    return Err(unavailable());
+                }
+            } else if let Some(view) = private_view(record).await? {
+                authenticate_legacy_source(record, &view).await?;
+            } else if !unexposed(&record.path)? {
+                // A bind could hide a foreign target, after which replay
+                // might mistake the underlying placeholder for an idle view.
                 return Err(unavailable());
             }
-        } else if let Some(view) = private_view(record).await? {
-            authenticate_legacy_source(record, &view).await?;
-        } else if !unexposed(&record.path)? {
-            // Covering the ancestor could hide a foreign target, after which
-            // replay might mistake the underlying placeholder for an idle view.
-            return Err(unavailable());
         }
-    }
 
-    for path in static_paths {
         if !tokio::process::Command::new("mount")
             .arg("--bind")
             .arg(path)
@@ -585,38 +593,48 @@ pub async fn restore_for_plan(imports: &[(&Path, bool)], read_only: bool) -> Res
         }
     }
 
-    for mut record in records {
-        // Project publication can finish in the guest before the controller
-        // adopts it into a plan. The sandbox also covers unlisted projects.
-        let required = imports.iter().any(|(path, _)| record.path == *path);
-        let restrict_for_plan = read_only
-            || imports
-                .iter()
-                .any(|(path, restricted)| *restricted && record.path == *path);
-        if required && record.source.is_none() {
-            verify_direct_project(&record, restrict_for_plan)?;
-            continue;
-        }
-        let view = if record.source.is_some() {
-            private_view(&record).await?
-        } else {
-            None
-        };
-        let Some(view) = view else {
-            if required || (restrict_for_plan || record.read_only) && !unexposed(&record.path)? {
-                return Err(unavailable());
-            }
-            continue;
-        };
+    for record in pending {
+        restore_record(record, imports, read_only).await?;
+    }
+    Ok(())
+}
 
-        authenticate_legacy_source(&mut record, &view).await?;
-        let restricted = restrict_for_plan || record.read_only;
-        if restricted || !view.mounted {
-            view.apply(&record.path, restricted)?;
+async fn restore_record(
+    record: &mut Record,
+    imports: &[(&Path, bool)],
+    read_only: bool,
+) -> Result<()> {
+    // Project publication can finish in the guest before the controller
+    // adopts it into a plan. The sandbox also covers unlisted projects.
+    let required = imports.iter().any(|(path, _)| record.path == *path);
+    let restrict_for_plan = read_only
+        || imports
+            .iter()
+            .any(|(path, restricted)| *restricted && record.path.starts_with(path));
+    if required && record.source.is_none() {
+        verify_direct_project(record, restrict_for_plan)?;
+        return Ok(());
+    }
+
+    let view = if record.source.is_some() {
+        private_view(record).await?
+    } else {
+        None
+    };
+    let Some(view) = view else {
+        if required || (restrict_for_plan || record.read_only) && !unexposed(&record.path)? {
+            return Err(unavailable());
         }
-        if restrict_for_plan && !record.read_only {
-            restrict(&mut record).await?;
-        }
+        return Ok(());
+    };
+
+    authenticate_legacy_source(record, &view).await?;
+    let restricted = restrict_for_plan || record.read_only;
+    if restricted || !view.mounted {
+        view.apply(&record.path, restricted)?;
+    }
+    if restrict_for_plan && !record.read_only {
+        restrict(record).await?;
     }
     Ok(())
 }

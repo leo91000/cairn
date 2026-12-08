@@ -247,6 +247,8 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     // import. The project must mount its source before any generic bind.
     let static_import = path.join("static-import");
     std::fs::create_dir(&static_import).unwrap();
+    let nested_static = target.join("nested-static");
+    std::fs::create_dir(source.join("nested-static")).unwrap();
     let unlisted_source = private.join("unlisted-content");
     let unlisted_project = workspace.join("unlisted-project");
     std::fs::create_dir(&unlisted_source).unwrap();
@@ -261,18 +263,21 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
         &[
             (equivalent_target.as_path(), true),
             (static_import.as_path(), true),
+            (nested_static.as_path(), true),
             (workspace.as_path(), true),
         ],
-        true,
+        false,
     )
     .await
     .unwrap();
     assert_complete(&target);
     assert_read_only(&target);
     assert_read_only(&static_import);
+    assert_read_only(&nested_static);
     assert_complete(&unlisted_project);
     assert_read_only(&unlisted_project);
     unmount(&static_import).await;
+    unmount(&nested_static).await;
     unmount(&unlisted_project).await;
     unmount(&target).await;
     unmount(&workspace).await;

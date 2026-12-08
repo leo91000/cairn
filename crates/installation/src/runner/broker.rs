@@ -324,7 +324,7 @@ impl Broker {
         let read_only = plan.sandbox() == Some(Sandbox::ReadOnly)
             || plan
                 .imports()
-                .any(|import| Path::new(import.target) == source && import.read_only);
+                .any(|import| import.read_only && source.starts_with(import.target));
         let import = host::import_project(socket, source, &request.target, read_only);
         tokio::select! {
             () = stop.cancelled() => Err(Error::conflict("VM stopped during project import.")),
