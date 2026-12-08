@@ -1633,6 +1633,37 @@ async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
 }
 
 #[tokio::test]
+async fn plugin_stop_discards_an_accepted_wait_after_the_previous_turn_stops() {
+    let (_root, s, connection) = fixture().await;
+    let (chat, run, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;
+    s.chat_pause(&chat, true).await.unwrap();
+    let stopping = s.chat_detail(&chat).await.unwrap();
+    assert_eq!(stopping["run"]["status"], "cancelled");
+    assert_eq!(stopping["waitResume"]["state"], "stopping");
+    assert_eq!(stopping["wakeup"]["id"], wakeup);
+
+    let event = plugin_message(&connection, "501");
+    let stopped = work::cancel(
+        &s,
+        &context(&connection, &event),
+        &json!({ "conversation": chat }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stopped["stopped"], true);
+    let detail = s.chat_detail(&chat).await.unwrap();
+    assert_eq!(detail["paused"], true);
+    assert!(detail["wakeup"].is_null(), "{detail}");
+
+    s.chat_pause(&chat, false).await.unwrap();
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    let run = s.store.run(&run).await.unwrap();
+    assert_ne!(run["chatExecution"]["messageId"], wakeup);
+}
+
+#[tokio::test]
 async fn cancelling_a_queued_wait_resume_keeps_later_replies_out_of_the_plugin_delivery() {
     let (_root, s, connection) = fixture().await;
     let (chat_id, run_id, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;

@@ -708,28 +708,20 @@ impl Db<'_> {
             return Ok(result);
         }
         let (query, values) = Self::run_query(status, task, limit, offset, false);
-        let query = query.replacen(
-            "SELECT ",
-            "SELECT runs.id, coalesce(json_extract(runs.boundary,'$.environmentState')='expired',0),",
-            1,
-        );
+        let query = query.replacen("SELECT ", "SELECT runs.id,", 1);
         let mut wakeups = self.wakeups(false, None)?;
         let mut statement = self.0.prepare_cached(&query)?;
         statement
             .query_map(rusqlite::params_from_iter(values), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, bool>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .map(|row| {
-                let (id, expired, mut data) = row?;
+                let (id, mut data) = row?;
                 let wakeup = wakeups.remove(&id);
-                if expired && wakeup.is_some() {
+                if wakeup.as_ref().is_some_and(|wait| wait.condition.is_some()) {
                     let mut run: Value = serde_json::from_str(&data)?;
                     run["wakeup"] = serde_json::to_value(wakeup)?;
-                    crate::chats::continuation::project_retired_run_wait(
+                    crate::chats::continuation::project_run_wait(
                         self,
                         &mut run,
                         crate::chats::continuation::RetiredWaitRead::Summary,
@@ -963,7 +955,7 @@ impl Db<'_> {
         let mut stmt = self.0.prepare_cached(sql)?;
         let rows = stmt.query_map(params![run, after, limit], event_row)?;
         let mut events = within_budget(rows, limit, EventBudget::Raw(max_bytes), false)?.0;
-        crate::waits::revalidate_wait_registrations(self, run, &mut events)?;
+        crate::waits::revalidate_wait_events(self, run, &mut events)?;
         Ok(events)
     }
 
@@ -1030,7 +1022,7 @@ WHERE e.run_id=? AND e.id>? AND e.id<? AND (
         let (mut events, trimmed) = within_budget(&mut rows, limit, budget, true)?;
         let more = trimmed || rows.next().transpose()?.is_some();
         events.reverse();
-        crate::waits::revalidate_wait_registrations(self, run, &mut events)?;
+        crate::waits::revalidate_wait_events(self, run, &mut events)?;
         Ok((events, more))
     }
 

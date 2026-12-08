@@ -1067,6 +1067,37 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
     )
     .await
     .unwrap();
+    let pending = f.s.chat_detail(&f.chat).await.unwrap();
+    let listed = call("get_run", json!({ "runId": f.run })).await;
+    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+    let list_request = common::request("GET", "/api/runs")
+        .extension(InstallationIdentity::trusted(
+            InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let list_response = common::send(&app, list_request).await;
+    assert_eq!(list_response.status(), StatusCode::OK);
+    let list_data = common::read_json(list_response).await;
+    let entry = list_data
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["id"] == f.run)
+        .unwrap();
+    for wakeup in [
+        &pending["wakeup"],
+        &pending["run"]["wakeup"],
+        &listed["run"]["run"]["wakeup"],
+        &entry["wakeup"],
+    ] {
+        assert_eq!(
+            wakeup["members"][0]["observation"]["state"], "unavailable",
+            "{wakeup}"
+        );
+        assert!(wakeup["members"][0]["observation"]["pluginResult"].is_null());
+    }
     let run = f.s.store.run(&f.run).await.unwrap();
     f.s.store
         .change_run(
@@ -1122,7 +1153,6 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
         assert!(member["display"].is_null(), "{event}");
         assert_eq!(event["payload"]["members"].as_array().unwrap().len(), 2);
     }
-    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
     for path in [format!("/api/runs/{}", f.run), "/api/runs".into()] {
         let request = common::request("GET", &path)
             .extension(InstallationIdentity::trusted(
@@ -1141,6 +1171,115 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
         };
         assert_eq!(visible["wakeup"]["members"], *members, "{path}");
     }
+}
+
+#[tokio::test]
+async fn history_rechecks_immediate_plugin_results_without_a_pending_wait() {
+    let f = Fixture::new().await;
+    f.github_state("completed", Some("success"), 0);
+    let result = f.schedule(f.github_condition()).await;
+    assert_eq!(result["deferred"], false);
+    let read = async || {
+        let run = f.run.clone();
+        f.s.store
+            .read(move |db| {
+                let event = db
+                    .event_page(&run, 0, 100)?
+                    .into_iter()
+                    .find(|event| event.kind == EventKind::ChatWaitReady)
+                    .unwrap();
+                Ok(serde_json::from_str::<Value>(event.payload.unwrap().get())?)
+            })
+            .await
+            .unwrap()
+    };
+    let ready = read().await;
+    assert_eq!(ready["pluginResult"]["conclusion"], "success");
+    assert!(ready["waitCondition"].is_null());
+
+    connections::set_enabled(
+        &f.s,
+        "github",
+        &f.instance,
+        &cairn_contracts::PluginEnabledInput { enabled: false },
+    )
+    .await
+    .unwrap();
+    let ready = read().await;
+    assert_eq!(ready["state"], "unavailable", "{ready}");
+    assert!(ready["pluginResult"].is_null());
+    assert_eq!(ready["immediate"], true);
+    assert_eq!(ready["reason"], "Wait for result");
+}
+
+#[tokio::test]
+async fn history_rechecks_wait_results_after_the_resume_was_launched() {
+    let f = Fixture::new().await;
+    let target = f.target().await;
+    let target = text(&target, "id");
+    f.github_state("completed", Some("success"), 0);
+    let wait = wait_for::schedule(
+        &f.s,
+        &f.token,
+        &json!({
+            "conditions": [f.github_condition(), { "type": "run_finished", "runId": target }],
+            "mode": "all",
+            "timeoutSeconds": 420,
+            "reason": "Wait for results",
+        }),
+    )
+    .await
+    .unwrap();
+    f.age_wait().await;
+    f.s.store
+        .change_run(
+            target,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                finished_at: Some(Some(now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let wakeup = &wait["wakeup"]["id"];
+    assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::OK);
+    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], *wakeup);
+    let read = async || {
+        let run = f.run.clone();
+        f.s.store
+            .read(move |db| {
+                let event = db
+                    .event_page(&run, 0, 100)?
+                    .into_iter()
+                    .find(|event| event.kind == EventKind::ChatWakeup)
+                    .unwrap();
+                Ok(serde_json::from_str::<Value>(event.payload.unwrap().get())?)
+            })
+            .await
+            .unwrap()
+    };
+    let published = read().await;
+    assert_eq!(
+        published["observation"]["members"][0]["result"]["pluginResult"]["conclusion"],
+        "success"
+    );
+    connections::set_enabled(
+        &f.s,
+        "github",
+        &f.instance,
+        &cairn_contracts::PluginEnabledInput { enabled: false },
+    )
+    .await
+    .unwrap();
+    let published = read().await;
+    let result = &published["observation"]["members"][0]["result"];
+    assert_eq!(result["state"], "unavailable", "{published}");
+    assert!(result["pluginResult"].is_null());
+    assert_eq!(
+        published["observation"]["members"][1]["result"]["runId"],
+        target
+    );
 }
 
 #[tokio::test]

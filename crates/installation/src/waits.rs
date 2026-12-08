@@ -830,7 +830,8 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             slots.push(slot);
         }
 
-        let observed = if matches!(request.time, Some(TimeCondition::At { .. })) && deadline <= created {
+        let time_ready = matches!(request.time, Some(TimeCondition::At { .. })) && deadline <= created;
+        let observed = if time_ready {
             Some(time_result(deadline))
         } else if let Some(condition) = request.condition.as_ref().filter(|_| grouped) {
             settled(condition, &results).then(|| {
@@ -846,11 +847,12 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             let mut announced = serde_json::to_value(&observed)?;
             announced["reason"] = request.reason.into();
             announced["immediate"] = true.into();
-            db.event(
+            record_ready_event(
+                db,
                 text(&run, "id"),
-                &EventKind::ChatWaitReady,
                 "Wait condition already completed",
-                Some(&announced),
+                announced,
+                request.condition.as_ref().filter(|_| !time_ready),
             )?;
             return Ok(serde_json::to_value(cairn_contracts::WaitForOutput::ready(observed))?);
         }
@@ -1019,11 +1021,12 @@ pub(crate) fn record_members(db: &Db<'_>, owner: &mut Owner, run: &Value) -> Res
         include_recovering_jobs(db, run, &condition, wakeup.wake_at, &mut results);
         let observed = group_result("completed", &condition, &results);
         wakeup.progress.observation = Some(observed.clone());
-        db.event(
+        record_ready_event(
+            db,
             text(run, "id"),
-            &EventKind::ChatWaitReady,
             "Wait condition resolved",
-            Some(&serde_json::to_value(observed)?),
+            serde_json::to_value(observed)?,
+            Some(&condition),
         )?;
         changed = true;
     }
@@ -1144,7 +1147,7 @@ pub(crate) fn revalidate_wait_observations(db: &Db<'_>, run: &Value, wakeup: &mu
     let requester_error = crate::delegation::authorize_run(db, run)
         .err()
         .map(unavailable);
-    recheck_retired_progress(
+    recheck_progress(
         db,
         run,
         condition,
@@ -1155,42 +1158,108 @@ pub(crate) fn revalidate_wait_observations(db: &Db<'_>, run: &Value, wakeup: &mu
         && let Some(members) = &mut wakeup.members
     {
         for (member, condition) in members.iter_mut().zip(conditions) {
-            recheck_retired_progress(db, run, condition, member, requester_error.as_ref());
+            recheck_progress(db, run, condition, member, requester_error.as_ref());
         }
     }
 }
 
-/// Wait registration can capture results before all members are ready. History
-/// must apply the same live access checks as the pending or retired wait.
-pub(crate) fn revalidate_wait_registrations(
+/// Bind the journal snapshot to its condition so later history reads can
+/// revalidate a resolved result even after the conversation consumes the wait.
+pub(crate) fn record_ready_event(
+    db: &Db<'_>,
+    run_id: &str,
+    text: &str,
+    mut payload: Value,
+    condition: Option<&WaitCondition>,
+) -> Result<()> {
+    // Group results already include the admitted condition for each member.
+    if let Some(condition) =
+        condition.filter(|condition| !matches!(condition, WaitCondition::Group { .. }))
+    {
+        payload["waitCondition"] = serde_json::to_value(condition)?;
+    }
+    db.event(run_id, &EventKind::ChatWaitReady, text, Some(&payload))
+}
+
+/// History applies the same live access checks as the conversation's wait.
+pub(crate) fn revalidate_wait_events(
     db: &Db<'_>,
     run_id: &str,
     events: &mut [RunEvent],
 ) -> Result<()> {
-    let mut registrations = events
+    let mut waits = events
         .iter_mut()
-        .filter(|event| event.kind == EventKind::ChatWait && event.payload.is_some())
+        .filter(|event| {
+            matches!(
+                event.kind,
+                EventKind::ChatWait | EventKind::ChatWaitReady | EventKind::ChatWakeup
+            ) && event.payload.is_some()
+        })
         .peekable();
-    if registrations.peek().is_none() {
+    if waits.peek().is_none() {
         return Ok(());
     }
 
     let run = required(db.run(run_id)?, "Run not found")?;
-    for event in registrations {
+    for event in waits {
         event.payload = event
             .payload
             .as_ref()
-            .and_then(|payload| serde_json::from_str::<ChatWakeup>(payload.get()).ok())
-            .map(|mut wakeup| {
+            .map(|payload| {
+                if event.kind == EventKind::ChatWaitReady {
+                    return revalidate_ready_event(db, &run, payload.get());
+                }
+                let mut wakeup: ChatWakeup = serde_json::from_str(payload.get())?;
                 revalidate_wait_observations(db, &run, &mut wakeup);
-                serde_json::value::to_raw_value(&wakeup)
+                Ok(serde_json::value::to_raw_value(&wakeup)?)
             })
-            .transpose()?;
+            .transpose()
+            // An invalid journal payload cannot safely publish an observation.
+            .unwrap_or_default();
     }
     Ok(())
 }
 
-fn recheck_retired_progress(
+fn revalidate_ready_event(
+    db: &Db<'_>,
+    run: &Value,
+    raw: &str,
+) -> Result<Box<serde_json::value::RawValue>> {
+    let payload: Value = serde_json::from_str(raw)?;
+    let mut observation: WaitObservation = serde_json::from_value(payload.clone())?;
+    let requester_error = crate::delegation::authorize_run(db, run)
+        .err()
+        .map(unavailable);
+    if let Some(condition) = payload.get("waitCondition") {
+        let condition = serde_json::from_value(condition.clone())?;
+        recheck_observation(
+            db,
+            run,
+            &condition,
+            &mut observation,
+            requester_error.as_ref(),
+        );
+    } else if let Some(members) = &mut observation.members {
+        for member in members {
+            if let Some(result) = &mut member.result {
+                recheck_observation(db, run, &member.condition, result, requester_error.as_ref());
+            }
+        }
+    } else if observation.plugin_result.is_some() {
+        observation = unavailable(Error::forbidden(
+            "Wait result authorization could not be verified.",
+        ));
+    }
+    let mut visible = serde_json::to_value(observation)?;
+    for label in ["reason", "immediate"] {
+        if let Some(value) = payload.get(label) {
+            visible[label] = value.clone();
+        }
+    }
+    Ok(serde_json::value::to_raw_value(&visible)?)
+}
+
+fn recheck_progress(
     db: &Db<'_>,
     run: &Value,
     condition: &WaitCondition,

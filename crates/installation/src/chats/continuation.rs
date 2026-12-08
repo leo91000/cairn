@@ -245,27 +245,22 @@ pub(crate) enum RetiredWaitRead {
     FullReceipt,
 }
 
-/// Project the retired wait in run reads, leaving the durable record intact.
-pub(crate) fn project_retired_run_wait(
-    db: &Db<'_>,
-    run: &mut Value,
-    read: RetiredWaitRead,
-) -> Result<()> {
-    if run["environmentState"] != "expired" || !run["wakeup"].is_object() {
+/// Apply current wait access on run reads, leaving the durable record intact.
+pub(crate) fn project_run_wait(db: &Db<'_>, run: &mut Value, read: RetiredWaitRead) -> Result<()> {
+    if run["wakeup"]["condition"].is_null() {
         return Ok(());
     }
     let run_id = crate::validation::text(run, "id");
-    let Some(chat) = db.conversation_for_run(run_id)? else {
-        return Ok(());
-    };
+    let mut wakeup = serde_json::from_value(run["wakeup"].clone())?;
     let full = if run["snapshot"]["agent"]["id"].is_string() {
         None
     } else {
         db.run(run_id)?
     };
     let current = full.as_ref().unwrap_or(&*run);
-    if retirement_blocks_wait(db, &chat, current)?
-        && let Some(mut wakeup) = chat.wakeup
+    if current["environmentState"] == "expired"
+        && let Some(chat) = db.conversation_for_run(run_id)?
+        && retirement_blocks_wait(db, &chat, current)?
     {
         match read {
             RetiredWaitRead::Summary => {
@@ -275,8 +270,10 @@ pub(crate) fn project_retired_run_wait(
                 authorized_retired_outcomes(db, &chat.id, current, &mut wakeup);
             }
         }
-        run["wakeup"] = serde_json::to_value(wakeup)?;
+    } else {
+        super::wait_for::revalidate_wait_observations(db, current, &mut wakeup);
     }
+    run["wakeup"] = serde_json::to_value(wakeup)?;
     Ok(())
 }
 

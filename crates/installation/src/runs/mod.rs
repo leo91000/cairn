@@ -313,7 +313,7 @@ impl Db<'_> {
         let Some(mut run) = self.run(id)? else {
             return Ok(None);
         };
-        crate::chats::continuation::project_retired_run_wait(self, &mut run, read)?;
+        crate::chats::continuation::project_run_wait(self, &mut run, read)?;
         Ok(Some(run))
     }
 

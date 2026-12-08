@@ -669,24 +669,21 @@ pub async fn cancel(s: &Service, context: &Context, args: &Value) -> Result<Valu
         context.event.clone(),
         args.clone(),
     );
-    let chat = s
-        .store
-        .read(move |db| {
-            let (connection, author) = admit(db, &expected, &event)?;
-            conversation(db, &connection, &author, &input)
+    let resolve = move |db: &Db<'_>| {
+        let (connection, author) = admit(db, &expected, &event)?;
+        conversation(db, &connection, &author, &input)
+    };
+    let read = resolve.clone();
+    let chat = s.store.read(move |db| read(db)).await?;
+    let target = chat.clone();
+    s.worker
+        .stop_chat_authorized(s, &chat, move |db| {
+            if resolve(db)? != target {
+                return Err(Error::conflict("The conversation changed before Stop."));
+            }
+            Ok(())
         })
         .await?;
-    let detail = s.conversation_boundary(&chat).await?;
-    s.chat_pause(&chat, true).await?;
-    if let Some(run) = detail["runId"].as_str()
-        && crate::run_status::RunStatus::of(&s.store.run(run).await?)
-            .is_some_and(crate::run_status::RunStatus::is_active)
-        // The run may finish between the check and the request; that is still stopped.
-        && let Err(error) = s.worker.cancel(s, run).await
-        && error.status != 409
-    {
-        return Err(error);
-    }
     Ok(json!({ "stopped": true, "conversation": chat }))
 }
 

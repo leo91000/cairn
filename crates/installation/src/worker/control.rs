@@ -500,17 +500,11 @@ pub(crate) fn resume_chat_wait_in(
     let state = crate::chats::continuation::resume_state(db, &chat, Some(&run), time)?;
     // Project the acceptance against the same run and wakeup that the stop
     // transaction sees. The scheduler may consume the wakeup after commit.
-    let view = || -> Result<Value> {
-        let mut view = crate::chats::view(
+    let view = || {
+        crate::chats::view(
             db,
             required(db.conversation_boundary(id)?, "Chat not found")?,
-        )?;
-        if view["wakeup"].is_object() {
-            let mut wakeup = serde_json::from_value(view["wakeup"].clone())?;
-            crate::waits::revalidate_wait_observations(db, &run, &mut wakeup);
-            view["wakeup"] = serde_json::to_value(wakeup)?;
-        }
-        Ok(view)
+        )
     };
     match state.as_ref().map(|state| state.state) {
         Some(ChatWaitResumeState::Blocked) => {}

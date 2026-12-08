@@ -14,7 +14,7 @@ use crate::{
     store::Db,
     validation::text,
 };
-use cairn_contracts::{EventKind, PluginContributionKind as Kind};
+use cairn_contracts::PluginContributionKind as Kind;
 use futures_util::{StreamExt, stream};
 use serde_json::{Map, Value, json};
 use std::{
@@ -830,11 +830,12 @@ fn record(
         if slot.is_some() {
             crate::waits::record_members(db, &mut owner, &run)?;
         } else if let Some(result) = result {
-            db.event(
+            crate::waits::record_ready_event(
+                db,
                 text(&run, "id"),
-                &EventKind::ChatWaitReady,
                 "Wait condition resolved",
-                Some(&serde_json::to_value(result)?),
+                serde_json::to_value(result)?,
+                Some(&condition),
             )?;
         }
         owner.touch(now());

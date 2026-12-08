@@ -168,7 +168,7 @@ impl RunOperation {
                         let runs: Vec<Run> = runs
                             .into_iter()
                             .map(|mut run| {
-                                crate::chats::continuation::project_retired_run_wait(
+                                crate::chats::continuation::project_run_wait(
                                     &db,
                                     &mut run,
                                     crate::chats::continuation::RetiredWaitRead::Summary,
