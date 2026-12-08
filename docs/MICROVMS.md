@@ -337,6 +337,18 @@ Firecracker attaches each retained `data.ext4` image through its asynchronous
 virtio-blk file backend. The controller reserves the image's writable capacity
 and checks its ext4 filesystem before boot. Guest discard returns unused extents
 to the host filesystem. On restart, project mounts are reconstructed from their
-durable publication records, including the private source of a restricted project.
+durable publication records. Newly published projects keep the extracted data
+under a root-only staging directory. A trusted filesystem attribute identifies
+the backing across boots, and the guest flushes it with the files before
+recording the publication. The guest verifies that backing before mounting a read-only or writable
+view. The raw ext4 backing is root-only. A read-only sandbox narrows every
+retained project view. Older directly published projects reopen at their existing
+access when the directory and any inherited read-only policy can be verified.
+Older private projects require a matching
+live mount to establish their backing identity. After a boot without that mount,
+the guest leaves unverified data in private storage. Starting a plan that
+requires an unverified project fails. The guest syncs an authorized writable
+grant before acknowledging it. If an interruption leaves the restrictive record
+on disk, an explicit writable reopen restores write access.
 
 See [conversation storage operations](CONVERSATION-STORAGE-OPERATIONS.md).
