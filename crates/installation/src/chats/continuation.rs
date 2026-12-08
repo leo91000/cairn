@@ -616,8 +616,8 @@ pub(super) fn holds_queue(db: &Db<'_>, chat: &Conversation, run: Option<&Value>)
         return Ok(false);
     };
     Ok(!retirement_blocks_wait(db, chat, run)?
-        && (resumable(chat, Some(run)) || taken_over(db, chat, run)?)
-        && !has_unhandled_input(db, chat, run)?)
+        && (takeover_pending(db, chat, run)?
+            || (resumable(chat, Some(run)) && !has_unhandled_input(db, chat, run)?)))
 }
 
 /// Rechecked in the launch transaction after async snapshot preparation.
@@ -627,13 +627,17 @@ pub(super) fn ready(
     run: Option<&Value>,
     time: i64,
 ) -> Result<bool> {
-    if !holds_queue(db, chat, run)? {
+    let Some(run) = run else {
+        return Ok(false);
+    };
+    if retirement_blocks_wait(db, chat, run)?
+        || !(taken_over(db, chat, run)?
+            || (resumable(chat, Some(run)) && !has_unhandled_input(db, chat, run)?))
+    {
         return Ok(false);
     }
 
-    Ok(run.is_some_and(|run| {
-        effective_observation(db, chat, run, time).is_ok_and(|observation| observation.is_some())
-    }))
+    Ok(effective_observation(db, chat, run, time).is_ok_and(|observation| observation.is_some()))
 }
 
 /// Recheck the accepted observation's access without asking a target that

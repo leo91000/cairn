@@ -566,6 +566,12 @@ async fn a_stopped_child_releases_its_nested_tools() {
     f.age_events().await;
     f.progress("tool", true).await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+    f.record(
+        EventKind::ItemStarted,
+        json!({ "item": { "id": "late-command", "type": "command_execution", "parent_id": "helper" } }),
+    )
+    .await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     f.record(EventKind::ItemUpdated, child("in_progress", false))
         .await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
@@ -1781,6 +1787,45 @@ async fn steering_an_edit_during_the_stop_keeps_the_unclaimed_queue() {
 #[tokio::test]
 async fn an_accepted_resume_survives_a_long_pause() {
     let f = Fixture::new().await;
+    let question = "a".repeat(64);
+    f.s.question_receive(
+        &f.run,
+        json!({
+            "id": question,
+            "blocking": false,
+            "fields": [{
+                "id": "scope", "title": "Plan scope?", "secret": false,
+                "options": [
+                    { "id": "web", "label": "Web", "description": "" },
+                    { "id": "both", "label": "Both", "description": "" },
+                ],
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    let (chat, plan_question) = (f.chat.clone(), question.clone());
+    f.s.store
+        .transaction(move |db| {
+            // The outstanding question belongs to an earlier plan turn.
+            db.0.execute(
+                "UPDATE chat_questions SET plan=1 WHERE chat_id=? AND id=?",
+                [chat, plan_question],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let answer = id();
+    f.s.question_answer(
+        &f.chat,
+        &question,
+        json!({
+            "id": answer, "answers": { "scope": { "selected": ["web"] } },
+        }),
+    )
+    .await
+    .unwrap();
     let job = f.finished_job().await;
     f.age_wait().await;
     let wakeup = f.tick().await["wakeup"]["id"].clone();
@@ -1811,6 +1856,13 @@ async fn an_accepted_resume_survives_a_long_pause() {
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
     assert!(text(&resumed["run"]["chatExecution"], "text").contains(&job));
+    assert!(
+        resumed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| { message["id"] == answer && message["status"] == "queued" })
+    );
 }
 
 #[tokio::test]

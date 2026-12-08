@@ -17,6 +17,7 @@ CREATE TABLE wait_turn_items(
     completed INTEGER NOT NULL CHECK(completed IN (0,1)),
     open INTEGER NOT NULL CHECK(open IN (0,1)),
     reasoning_bytes INTEGER NOT NULL,
+    subagent INTEGER NOT NULL DEFAULT 0 CHECK(subagent IN (0,1)),
     PRIMARY KEY(run_id,parent,item_id)
 ) WITHOUT ROWID;
 CREATE INDEX wait_turn_open_items ON wait_turn_items(run_id) WHERE open=1;

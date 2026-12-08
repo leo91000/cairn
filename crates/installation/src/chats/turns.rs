@@ -164,6 +164,16 @@ fn cancel_uncertain_message(db: &Db<'_>, chat_id: &str, message: &mut Message) -
 /// Requeues messages left sending by an interrupted turn and returns the next one.
 pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
     let chat = conversation(db, chat_id)?;
+    let wait_run = if chat.wakeup.is_some() {
+        db.run(chat.run_id.as_deref().unwrap_or_default())?
+    } else {
+        None
+    };
+    if let Some(run) = &wait_run
+        && continuation::takeover_pending(db, &chat, run)?
+    {
+        return Ok(None);
+    }
     let guarded_success = if let Some(run_id) = &chat.run_id {
         db.run_state(run_id)?
             .is_some_and(|run| run.status == RunStatus::Succeeded)
@@ -182,11 +192,8 @@ pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
             }
         }
     }
-    if guarded_success && chat.wakeup.is_some() {
-        let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
-        if super::continuation::holds_queue(db, &chat, run.as_ref())? {
-            return Ok(None);
-        }
+    if guarded_success && continuation::holds_queue(db, &chat, wait_run.as_ref())? {
+        return Ok(None);
     }
     messages
         .into_iter()
@@ -785,6 +792,12 @@ pub(super) fn launch_turn(
         return Ok(());
     }
     let waking = message["wakeup"].is_object();
+    if !waking
+        && let Some(run) = &current
+        && continuation::takeover_pending(db, &chat, run)?
+    {
+        return Ok(());
+    }
     let unchanged = if waking {
         continuation::ready(db, &chat, current.as_ref(), now())?
             && serde_json::to_value(&chat.wakeup)? == message["wakeup"]

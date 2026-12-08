@@ -210,6 +210,7 @@ struct Item {
     completed: bool,
     open: bool,
     reasoning_bytes: i64,
+    subagent: bool,
 }
 
 fn tracked_tool(kind: &str) -> bool {
@@ -297,7 +298,7 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
 
     let previous =
         db.0.prepare_cached(
-            "SELECT fingerprint,completed,open,reasoning_bytes FROM wait_turn_items
+            "SELECT fingerprint,completed,open,reasoning_bytes,subagent FROM wait_turn_items
          WHERE run_id=? AND parent=? AND item_id=?",
         )?
         .query_row(params![run, parent, id], |row| {
@@ -306,6 +307,7 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
                 completed: row.get(1)?,
                 open: row.get(2)?,
                 reasoning_bytes: row.get(3)?,
+                subagent: row.get(4)?,
             })
         })
         .optional()?;
@@ -325,7 +327,7 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
     if previous.completed && !reopened {
         return Ok(());
     }
-    let next = Item {
+    let mut next = Item {
         fingerprint: fingerprint.or_else(|| previous.fingerprint.clone()),
         completed: ended || (previous.completed && !reopened),
         open: !ended
@@ -333,21 +335,49 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
                 || previous.open
                 || (tool && (event == "item.started" || item["status"] == "in_progress"))),
         reasoning_bytes: reasoning_bytes.max(previous.reasoning_bytes),
+        subagent: kind == "subagent",
     };
+    // A buffered start can have an ID that did not exist when the child ended.
+    // Tombstone that item without advancing the clock. A verified child restart
+    // can reopen the child itself and then record its genuine new activity.
+    let late_start = next.open
+        && !previous.open
+        && !reopened
+        && !parent.is_empty()
+        && closed_parent(db, run, parent)?;
+    if late_start {
+        next.open = false;
+        next.completed = true;
+        next.fingerprint.clone_from(&previous.fingerprint);
+        next.reasoning_bytes = previous.reasoning_bytes;
+    }
     if next == previous {
         return Ok(());
     }
 
     db.0.prepare_cached(
-        "INSERT INTO wait_turn_items(run_id,parent,item_id,fingerprint,completed,open,reasoning_bytes)
-         VALUES(?,?,?,?,?,?,?) ON CONFLICT(run_id,parent,item_id) DO UPDATE SET
+        "INSERT INTO wait_turn_items(run_id,parent,item_id,fingerprint,completed,open,reasoning_bytes,subagent)
+         VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(run_id,parent,item_id) DO UPDATE SET
          fingerprint=excluded.fingerprint,completed=excluded.completed,open=excluded.open,
-         reasoning_bytes=excluded.reasoning_bytes",
-    )?.execute(params![run, parent, id, next.fingerprint, next.completed, next.open, next.reasoning_bytes])?;
+         reasoning_bytes=excluded.reasoning_bytes,subagent=excluded.subagent",
+    )?.execute(params![run, parent, id, next.fingerprint, next.completed, next.open, next.reasoning_bytes, next.subagent])?;
+    if late_start {
+        return Ok(());
+    }
     if kind == "subagent" && ended {
         close_nested_tools(db, run, id)?;
     }
     advance(db, run, time)
+}
+
+fn closed_parent(db: &Db<'_>, run: &str, parent: &str) -> Result<bool> {
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT count(*)=1 AND coalesce(max(subagent=1 AND completed=1),0)=1
+         FROM wait_turn_items WHERE run_id=? AND item_id=?",
+        )?
+        .query_row(params![run, parent], |row| row.get(0))?)
 }
 
 fn replace_item(
@@ -368,8 +398,8 @@ fn replace_item(
         // A provisional subagent's existing tools start reporting under the
         // replacement ID. Keep any activity already recorded under that ID.
         db.0.prepare_cached(
-            "INSERT INTO wait_turn_items(run_id,parent,item_id,fingerprint,completed,open,reasoning_bytes)
-             SELECT run_id,?3,item_id,fingerprint,completed,open,reasoning_bytes
+            "INSERT INTO wait_turn_items(run_id,parent,item_id,fingerprint,completed,open,reasoning_bytes,subagent)
+             SELECT run_id,?3,item_id,fingerprint,completed,open,reasoning_bytes,subagent
              FROM wait_turn_items WHERE run_id=?1 AND parent=?2
              ON CONFLICT(run_id,parent,item_id) DO NOTHING",
         )?.execute(params![run_id, previous, replacement])?;
