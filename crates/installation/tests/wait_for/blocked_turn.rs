@@ -416,6 +416,37 @@ async fn an_open_tool_keeps_the_turn_active() {
 }
 
 #[tokio::test]
+async fn a_running_file_change_keeps_the_wait_from_stopping_its_turn() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let change = |status| {
+        json!({
+            "item": {
+                "id": "patch",
+                "type": "file_change",
+                "status": status,
+                "changes": [{ "path": "app.rs", "kind": "update", "diff": "+change" }],
+            },
+        })
+    };
+    f.record(EventKind::ItemUpdated, change("in_progress"))
+        .await;
+    f.age_events().await;
+    let waiting = f.tick().await;
+    assert_eq!(waiting["waitResume"]["state"], "waiting_for_turn");
+    assert_eq!(
+        f.resume_wait(&waiting["wakeup"]["id"]).await.0,
+        StatusCode::CONFLICT
+    );
+
+    f.record(EventKind::ItemCompleted, change("completed"))
+        .await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
 async fn a_fresh_attempt_gets_its_own_silence_window() {
     let f = Fixture::new().await;
     f.finished_job().await;
@@ -1207,6 +1238,48 @@ async fn a_run_stopped_to_resume_its_wait_is_not_finished_for_its_observers() {
         f.tick().await["wakeup"].is_object(),
         "The observer still waits"
     );
+}
+
+#[tokio::test]
+async fn resuming_before_worker_restoration_keeps_the_old_attempt_pending() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.s.store
+        .save_checkpoint_boundary(
+            &f.run,
+            json!({
+                "runnerId": "surviving-attempt",
+                "launched": true,
+                "prepared": { "backend": "firecracker", "isolated": true },
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!f.s.worker.active.lock().await.contains_key(&f.run));
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    let (status, stopping) = f.resume_wait(&wakeup).await;
+    assert_eq!(status, StatusCode::OK, "{stopping}");
+    assert_eq!(stopping["waitResume"]["state"], "stopping");
+    let run = f.s.store.run(&f.run).await.unwrap();
+    assert_eq!(run["status"], "queued");
+    assert_eq!(run["recoveryPending"], true);
+    assert!(run["cancelRequestedAt"].is_number());
+
+    // Pausing the conversation does not remove the worker's stop obligation.
+    f.s.chat_pause(&f.chat, true).await.unwrap();
+    let held = f.tick().await;
+    assert_eq!(held["wakeup"]["id"], wakeup);
+    assert_eq!(held["run"]["recoveryPending"], true);
+    let run = f.run.clone();
+    let premature_terminal_event = f.s.store.read(move |db| {
+        Ok(db.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND type='status' AND text='cancelled')",
+            [run],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }).await.unwrap();
+    assert!(!premature_terminal_event);
 }
 
 #[tokio::test]

@@ -204,6 +204,7 @@ fn tracked_tool(kind: &str) -> bool {
             | "subagent"
             | "collab_tool_call"
             | "context_compaction"
+            | "file_change"
     )
 }
 
@@ -283,7 +284,10 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
     let next = Item {
         fingerprint: fingerprint.or_else(|| previous.fingerprint.clone()),
         completed: ended || (previous.completed && !reopened),
-        open: !ended && (subagent_running || previous.open || (tool && event == "item.started")),
+        open: !ended
+            && (subagent_running
+                || previous.open
+                || (tool && (event == "item.started" || item["status"] == "in_progress"))),
         reasoning_bytes: reasoning_bytes.max(previous.reasoning_bytes),
     };
     if next == previous {

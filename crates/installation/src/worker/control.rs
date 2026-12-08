@@ -617,11 +617,13 @@ fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Resu
     if stop == Stop::Cancel {
         pause_conversation(db, id)?;
     }
-    let recover_managed_antigravity = !is_active
+    let recover_unowned_execution = !is_active
         && run.status == RunStatus::Running
-        && RunCheckpoint::load_in(db, id)?
-            .is_some_and(|saved| saved.managed() && saved.antigravity_controller_turn.is_some());
-    if recover_managed_antigravity {
+        && RunCheckpoint::load_in(db, id)?.is_some_and(|saved| {
+            (stop == Stop::Takeover && (saved.runner_id().is_some() || saved.process().is_some()))
+                || (saved.managed() && saved.antigravity_controller_turn.is_some())
+        });
+    if recover_unowned_execution {
         // A relay can accept Stop before this manager has restored its worker
         // owners. Leave fencing and settlement to recovery.
         db.change_run(
