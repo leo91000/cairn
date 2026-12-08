@@ -88,8 +88,9 @@ For direct-storage development, `ci-diagnostic=storage`, `validation-only=true`
 and `backend-only=false` run the dedicated project-quota lifecycle test and image
 persistence/admission tests on a disposable runner. The native kernel selection
 also verifies migration-copy headroom reduction and owned-copy process cleanup;
-all five original exact cases and the privileged-parent writer quota case must execute, without accepting an empty or ignored match. This does not replace the
-full native/node/VM qualifications. The original quota cases drop `CAP_SYS_RESOURCE` because Linux allows that
+every current exact case listed by the quota qualifier must execute, including
+the privileged-parent writer case. An empty or ignored match fails qualification.
+This supplements the full native, node and VM qualifications. The original quota cases drop `CAP_SYS_RESOURCE` because Linux allows that
 capability to bypass project hard limits. The additional writer case deliberately
 retains it in the parent and requires the production ingress writer to enforce
 byte and inode quotas itself; dropping it for that whole test would mask a defect.

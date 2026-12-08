@@ -330,7 +330,7 @@ test('owner shares an installation and member works without management controls'
     })
     await page.reload()
     await page.getByRole('button', { name: 'Run details', exact: true }).click()
-    await expect(page.getByRole('button', { name: 'Clean up worktree', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Clean up worktree', exact: true })).toHaveCount(0)
 
     const turnId = randomUUID()
     const wakeup = {
