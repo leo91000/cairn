@@ -233,9 +233,11 @@ fn turn_activity(
 ) -> Result<TurnActivity> {
     use crate::worker::progress::{Phase, Progress};
     let run_id = crate::validation::text(run, "id");
+    // The local checkpoint drops its process identity before finalization is
+    // settled. Terminal evidence survives until the next attempt starts.
     let mut activity = TurnActivity {
         at: wakeup.created_at,
-        busy: run["sideQuestionsCompacting"] == true,
+        busy: run["sideQuestionsCompacting"] == true || run["providerTurnTerminal"] == true,
         patience: BLOCKED_AFTER_MS,
     };
     // An attempt can end without a new turn starting (for example during recovery).
@@ -292,13 +294,13 @@ fn turn_activity(
             false
         };
     let background = &run["providerBackgroundTasks"];
-    let tool_input = &run["providerToolInput"];
-    for boundary in [background, tool_input] {
+    let unfinished_tools = &run["providerUnfinishedTools"];
+    for boundary in [background, unfinished_tools] {
         if let Some(at) = boundary["changedAt"].as_i64() {
             activity.at = activity.at.max(at);
         }
     }
-    activity.busy |= tool_input["active"] == true;
+    activity.busy |= unfinished_tools["active"] == true;
     // The provider inventory also reports that tasks ended while Claude was
     // responding, when it no longer publishes a turn.waiting snapshot.
     if background["active"].as_bool().unwrap_or(waiting_in_journal) {
@@ -537,7 +539,7 @@ pub(crate) struct WaitCheck {
     suspended: bool,
     /// The Claude control channel updates this without a journal event.
     background: Value,
-    tool_input: Value,
+    unfinished_tools: Value,
     recheck_at: i64,
 }
 
@@ -660,7 +662,7 @@ impl Service {
                             && check.suspended == held
                             && check.marker_at == marker_at
                             && check.background == run["providerBackgroundTasks"]
-                            && check.tool_input == run["providerToolInput"]
+                            && check.unfinished_tools == run["providerUnfinishedTools"]
                             && time < check.recheck_at
                             && (check.last_event == last
                                 || !wait_events_since(db, &run_id, check.last_event)?)
@@ -705,7 +707,7 @@ impl Service {
                 marker_at,
                 suspended: held,
                 background: run["providerBackgroundTasks"].clone(),
-                tool_input: run["providerToolInput"].clone(),
+                unfinished_tools: run["providerUnfinishedTools"].clone(),
                 recheck_at: if confirmed {
                     i64::MAX
                 } else {

@@ -86,6 +86,9 @@ struct Turn<'a> {
     streams: HashMap<usize, Value>,
     /// Blocks still streaming tool arguments. Only the tool IDs are retained here.
     tool_inputs: HashMap<usize, String>,
+    /// Calls that do not have an open item in the journal. Keep settled IDs so
+    /// a complete assistant frame cannot reopen a tool that settled in its stream.
+    unprojected_tools: HashMap<String, bool>,
     /// Content blocks seen per assistant message.
     blocks: HashMap<String, usize>,
     stream_message: String,
@@ -665,6 +668,7 @@ impl Turn<'_> {
     }
 
     async fn on_user(&mut self, value: &Value) -> Result<()> {
+        let was_active = self.unprojected_tool_activity();
         let id = self.chat_id(text(value, "uuid")).to_owned();
         if self.submitted.contains(&id) {
             self.consumed.insert(id.clone());
@@ -683,6 +687,12 @@ impl Turn<'_> {
                 continue;
             }
             let id = text(block, "tool_use_id");
+            if !id.is_empty() {
+                self.tool_inputs.retain(|_, tool| tool != id);
+            }
+            if let Some(active) = self.unprojected_tools.get_mut(id) {
+                *active = false;
+            }
             let Some(mut item) = self.tools.remove(id) else {
                 continue;
             };
@@ -749,7 +759,7 @@ impl Turn<'_> {
                 return Err(Error::bad_gateway(SHELL_ENVIRONMENT_ERROR));
             }
         }
-        Ok(())
+        self.report_tool_activity_change(was_active).await
     }
 
     /// The subagent a message comes from, or None for the agent's own. Claude Code names the
@@ -793,13 +803,15 @@ impl Turn<'_> {
         }
         let message = text(&value["message"], "id").to_owned();
         for block in value["message"]["content"].as_array().into_iter().flatten() {
+            let was_active = self.unprojected_tool_activity();
             let next = self.blocks.entry(message.clone()).or_insert(0);
             let index = *next;
             *next += 1;
             let planning = self.plan["planning"] == true;
             let Some(mut item) = item(block, &message, index, planning) else {
-                if block["type"] == "server_tool_use" {
-                    self.finish_tool_input(&message, text(block, "id")).await?;
+                if self.observe_server_tool(block) {
+                    self.finish_tool_input(&message, text(block, "id"));
+                    self.report_tool_activity_change(was_active).await?;
                 }
                 continue;
             };
@@ -824,6 +836,9 @@ impl Turn<'_> {
             }
             let running = block["type"] == "tool_use";
             if running {
+                if matches!(text(&item, "type"), "todo_list" | "proposed_plan") {
+                    self.track_unprojected_tool(text(&item, "id"));
+                }
                 self.tools.insert(text(&item, "id").into(), item.clone());
                 self.called
                     .insert(text(&item, "id").into(), text(block, "name").into());
@@ -840,7 +855,8 @@ impl Turn<'_> {
             // Some CLI responses deliver the complete block directly. Close
             // the partial stream after publishing the running tool itself.
             if running {
-                self.finish_tool_input(&message, text(&item, "id")).await?;
+                self.finish_tool_input(&message, text(&item, "id"));
+                self.report_tool_activity_change(was_active).await?;
             }
         }
         Ok(())
@@ -1078,18 +1094,41 @@ impl Turn<'_> {
             .await
     }
 
-    async fn finish_tool_input(&mut self, message: &str, tool_id: &str) -> Result<()> {
-        if message == self.stream_message && !self.tool_inputs.is_empty() {
+    fn finish_tool_input(&mut self, message: &str, tool_id: &str) {
+        if message == self.stream_message {
             self.tool_inputs.retain(|_, id| id != tool_id);
-            self.report_tool_input_change(true).await?;
         }
-        Ok(())
     }
 
-    async fn report_tool_input_change(&self, was_active: bool) -> Result<()> {
-        let active = !self.tool_inputs.is_empty();
+    fn track_unprojected_tool(&mut self, id: &str) {
+        if !id.is_empty() {
+            self.unprojected_tools.entry(id.to_owned()).or_insert(true);
+        }
+    }
+
+    fn observe_server_tool(&mut self, block: &Value) -> bool {
+        let kind = text(block, "type");
+        if matches!(kind, "server_tool_use" | "mcp_tool_use") {
+            self.track_unprojected_tool(text(block, "id"));
+            return true;
+        }
+        let id = text(block, "tool_use_id");
+        if kind.ends_with("_tool_result") && !id.is_empty() {
+            self.tool_inputs.retain(|_, tool| tool != id);
+            self.unprojected_tools.insert(id.to_owned(), false);
+            return true;
+        }
+        false
+    }
+
+    fn unprojected_tool_activity(&self) -> bool {
+        !self.tool_inputs.is_empty() || self.unprojected_tools.values().any(|active| *active)
+    }
+
+    async fn report_tool_activity_change(&self, was_active: bool) -> Result<()> {
+        let active = self.unprojected_tool_activity();
         if active != was_active {
-            self.emit(json!({ "type": "chat.tool_input", "active": active }))
+            self.emit(json!({ "type": "chat.unprojected_tools", "active": active }))
                 .await?;
         }
         Ok(())
@@ -1097,7 +1136,7 @@ impl Turn<'_> {
 
     async fn on_stream_event(&mut self, event: &Value) -> Result<()> {
         let index = event["index"].as_u64().unwrap_or(0) as usize;
-        let was_active = !self.tool_inputs.is_empty();
+        let was_active = self.unprojected_tool_activity();
         match text(event, "type") {
             "message_start" => {
                 self.waiting_for_background = false;
@@ -1108,9 +1147,16 @@ impl Turn<'_> {
             }
             "content_block_start" => {
                 let block = &event["content_block"];
-                if matches!(text(block, "type"), "tool_use" | "server_tool_use") {
+                let server_tool = self.observe_server_tool(block);
+                if matches!(
+                    text(block, "type"),
+                    "tool_use" | "server_tool_use" | "mcp_tool_use"
+                ) {
                     self.tool_inputs.insert(index, text(block, "id").into());
-                    return self.report_tool_input_change(was_active).await;
+                    return self.report_tool_activity_change(was_active).await;
+                }
+                if server_tool {
+                    return self.report_tool_activity_change(was_active).await;
                 }
                 let Some(item) = item(
                     block,
@@ -1148,7 +1194,7 @@ impl Turn<'_> {
             "message_stop" => self.tool_inputs.clear(),
             _ => {}
         }
-        self.report_tool_input_change(was_active).await
+        self.report_tool_activity_change(was_active).await
     }
 
     async fn on_control_request(&mut self, value: &Value) -> Result<()> {
@@ -1588,6 +1634,7 @@ pub async fn run(
         tool_notices: HashSet::new(),
         streams: HashMap::new(),
         tool_inputs: HashMap::new(),
+        unprojected_tools: HashMap::new(),
         blocks: HashMap::new(),
         stream_message: String::new(),
         last: String::new(),

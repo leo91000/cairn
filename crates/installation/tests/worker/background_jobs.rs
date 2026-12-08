@@ -1124,7 +1124,7 @@ async fn claude_without_a_terminal_frame_stops_before_resuming_its_job_wait() {
         .await
         .unwrap();
     fixture
-        .until(&run, |run| run["providerToolInput"]["active"] == true)
+        .until(&run, |run| run["providerUnfinishedTools"]["active"] == true)
         .await;
     wait_state("waiting_for_turn").await;
     let refused = resume().send().await.unwrap();
@@ -1134,9 +1134,56 @@ async fn claude_without_a_terminal_frame_stops_before_resuming_its_job_wait() {
         .await
         .unwrap();
     fixture
-        .until(&run, |run| run["providerToolInput"]["active"] == false)
+        .until(&run, |run| {
+            run["providerUnfinishedTools"]["active"] == false
+        })
         .await;
     wait_state("waiting_for_turn").await;
+
+    // Neither the internal todo tool nor a provider-side tool that already
+    // finished receiving arguments has an open item in the journal.
+    for tool in ["todo", "server-tool"] {
+        tokio::fs::write(workspace.join(format!("start-provider-{tool}")), "")
+            .await
+            .unwrap();
+        fixture
+            .until(&run, |run| run["providerUnfinishedTools"]["active"] == true)
+            .await;
+        if tool == "server-tool" {
+            eventually(
+                WORKER_FIXTURE_TIMEOUT,
+                Duration::from_millis(30),
+                async || {
+                    let run = run.clone();
+                    service
+                        .store
+                        .read(move |db| {
+                            Ok(db
+                                .event_page(&run, 0, 100)?
+                                .iter()
+                                .any(|event| event.text == "Server tool arguments sent."))
+                        })
+                        .await
+                        .unwrap()
+                        .then_some(())
+                },
+            )
+            .await;
+        }
+        fixture.clock.as_mut().unwrap().advance(11 * 60_000);
+        wait_state("waiting_for_turn").await;
+        let refused = resume().send().await.unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT, "{tool}");
+        tokio::fs::write(workspace.join(format!("stop-provider-{tool}")), "")
+            .await
+            .unwrap();
+        fixture
+            .until(&run, |run| {
+                run["providerUnfinishedTools"]["active"] == false
+            })
+            .await;
+    }
+
     fixture.clock.as_mut().unwrap().advance(11 * 60_000);
     wait_state("blocked").await;
 

@@ -542,6 +542,38 @@ else {
             out({ type: 'stream_event', event: { type: 'message_stop' } })
           })
         })
+        afterMarker('start-provider-todo', () => {
+          const tool = {
+            type: 'tool_use',
+            id: 'tool-todo-fixture',
+            name: 'TodoWrite',
+            input: { todos: [] },
+          }
+          out({ type: 'assistant', message: { id: 'todo-message', content: [tool] } })
+          afterMarker('stop-provider-todo', () => {
+            out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: tool.id, content: 'Updated' }] } })
+          })
+        })
+        afterMarker('start-provider-server-tool', () => {
+          const id = 'server-tool-message'
+          const tool = {
+            type: 'server_tool_use',
+            id: 'srvtoolu_fixture',
+            name: 'web_search',
+            input: {},
+          }
+          out({ type: 'stream_event', event: { type: 'message_start', message: { id } } })
+          out({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: tool } })
+          out({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
+          out({ type: 'assistant', message: { id: 'tool-ack', content: [{ type: 'text', text: 'Server tool arguments sent.' }] } })
+          afterMarker('stop-provider-server-tool', () => {
+            const result = { type: 'web_search_tool_result', tool_use_id: tool.id, content: [] }
+            out({ type: 'stream_event', event: { type: 'content_block_start', index: 1, content_block: result } })
+            out({ type: 'stream_event', event: { type: 'message_stop' } })
+            // The complete assistant frame repeats both blocks.
+            out({ type: 'assistant', message: { id, content: [tool, result] } })
+          })
+        })
       }
 
       afterMarker('finish-provider-reply', report)

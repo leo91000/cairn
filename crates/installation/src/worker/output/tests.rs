@@ -68,10 +68,47 @@ async fn background_work_is_observed_before_the_adapter_reports_a_turn_result() 
 }
 
 #[tokio::test]
-async fn masked_terminal_frames_still_mark_the_worker_as_finalizing() {
+async fn masked_terminal_frames_keep_a_local_turn_finalizing_after_its_process_exits() {
     for kind in ["turn.completed", "turn.failed", "runner.failed"] {
         let mut f = Fixture::new().await;
         f.bind_progress().await;
+        f.checkpoint
+            .update(|saved| {
+                let process = crate::recovery::ProcessIdentity {
+                    pid: 321,
+                    start: "fixture-start".into(),
+                    boot: "fixture-boot".into(),
+                };
+                saved.runner_id = Some(None);
+                saved.process = Some(Some(process.clone()));
+                let progress = saved.progress.as_mut().unwrap();
+                progress.runner_id = None;
+                progress.process = Some(process);
+            })
+            .await
+            .unwrap();
+        f.service
+            .store
+            .change_run(
+                &f.id,
+                crate::runs::RunChanges {
+                    status: Some(cairn_contracts::RunStatus::Running),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let time = crate::config::now();
+        let mut chat = f.service.conversation_boundary(&f.chat_id).await.unwrap();
+        chat["wakeup"] = json!({
+            "id": "wait", "messageId": "progress-turn", "reason": "Wait", "seconds": 1,
+            "createdAt": time - 11 * 60_000, "wakeAt": time - 10 * 60_000,
+        });
+        f.service
+            .store
+            .save_conversation_boundary(chat)
+            .await
+            .unwrap();
         record(
             &f.service,
             &Output::new(
@@ -102,6 +139,37 @@ async fn masked_terminal_frames_still_mark_the_worker_as_finalizing() {
                 .iter()
                 .any(|event| event.to_string().contains(kind))
         );
+        f.checkpoint
+            .update(|saved| saved.process = Some(None))
+            .await
+            .unwrap();
+        let (run_id, chat_id) = (f.id.clone(), f.chat_id.clone());
+        f.service
+            .store
+            .transaction(move |db| {
+                assert!(!progress.bound_in(db, &run_id)?);
+                let run = db.run(&run_id)?.unwrap();
+                let chat = db.conversation(&chat_id)?.unwrap();
+                let state = crate::chats::continuation::resume_state(db, &chat, Some(&run), time)?
+                    .unwrap()
+                    .state;
+                assert_eq!(
+                    state,
+                    cairn_contracts::ChatWaitResumeState::WaitingForTurn,
+                    "{kind}"
+                );
+                let error = super::super::control::resume_chat_wait_in(
+                    db,
+                    &chat_id,
+                    "wait",
+                    &std::collections::HashSet::from([run_id]),
+                )
+                .unwrap_err();
+                assert_eq!(error.status, 409);
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 }
 

@@ -482,7 +482,8 @@ impl Execution<'_> {
                 "sideQuestions": null,
                 "sideQuestionsCompacting": null,
                 "providerBackgroundTasks": null,
-                "providerToolInput": null,
+                "providerUnfinishedTools": null,
+                "providerTurnTerminal": null,
                 "sideQuestionsClosed": null,
             })),
             ..Default::default()

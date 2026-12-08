@@ -688,9 +688,9 @@ async fn handle_chat_control(
             s.side_questions_compacting(id, event["compacting"] != false)
                 .await?;
         }
-        "chat.background_tasks" | "chat.tool_input" => {
-            let field = if event["type"] == "chat.tool_input" {
-                "providerToolInput"
+        "chat.background_tasks" | "chat.unprojected_tools" => {
+            let field = if event["type"] == "chat.unprojected_tools" {
+                "providerUnfinishedTools"
             } else {
                 "providerBackgroundTasks"
             };
@@ -799,6 +799,7 @@ async fn store_event(
         // still owns a Running run. Commit closure with the terminal frame itself.
         let boundary = changes.boundary.get_or_insert_with(|| json!({}));
         boundary["sideQuestionsClosed"] = json!(true);
+        boundary["providerTurnTerminal"] = json!(true);
         changed = true;
     }
     let antigravity_unavailable_session = antigravity_adapter
