@@ -324,8 +324,13 @@ périmètre de la demande initiale et des permissions courantes.
 
 Cairn ne reprend automatiquement qu’après la fin prouvée du tour qui a programmé
 l’attente (run `succeeded`). Si ce tour reste `running` alors que le résultat ou
-l’échéance est arrivé, `waitResume` de la conversation l’indique :
-`waiting_for_turn` tant que le tour a progressé depuis moins de 10 minutes (60
+l’échéance est arrivé, `waitResume` de la conversation l’indique. Les résultats
+disponibles pendant le tour incluent les reçus de jobs gérés. Après
+l’inscription d’une condition de plugin, Cairn attend la fin du tour pour
+la vérifier de nouveau. Son échéance peut donc rendre l’attente prête
+avant son résultat.
+
+L’état reste `waiting_for_turn` tant que le tour a progressé depuis moins de 10 minutes (60
 minutes après que le moteur a annoncé attendre ses propres tâches de fond), qu’un
 outil reste ouvert, qu’un job géré du run tourne encore ou que le tour détient une
 entrée réclamée (seul Stop s’applique alors), puis `blocked`. Arrêter le

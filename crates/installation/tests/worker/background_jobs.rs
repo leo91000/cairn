@@ -980,6 +980,193 @@ async fn managed_job_wait_releases_account_and_resumes_the_same_environment() {
 }
 
 #[tokio::test]
+async fn claude_without_a_terminal_frame_stops_before_resuming_its_job_wait() {
+    let mut fixture = Fixture::new().await;
+    fixture.stop(false).await;
+    fixture.clock = Some(FixtureClock::new(fixture.root.path()));
+    let service = fixture.service.clone();
+    claude_account(&service, 1).await;
+    fixture.start().await;
+
+    let mut sent = message("fixture:blocked-wait");
+    sent["provider"] = "claude".into();
+    sent["model"] = "sonnet".into();
+    let turn = text(&sent, "id").to_owned();
+    let chat = fixture.start_chat(sent).await;
+    let run = fixture.chat_run(&chat).await;
+    let active = fixture
+        .until(&run, |run| {
+            run["status"] == RunStatus::Running
+                && run["sessionId"].is_string()
+                && run["workspace"].is_string()
+        })
+        .await;
+    fixture
+        .until_chat(&chat, async |detail| {
+            detail["messages"][0]["status"] == "delivered"
+        })
+        .await;
+
+    // The local provider fixture has no managed-job controller. Store the same
+    // durable wait and receipt that a controller would leave for this run.
+    let (wake, job) = (id(), id());
+    let created = now();
+    let wakeup = serde_json::from_value(json!({
+        "id": wake, "messageId": turn, "reason": "Await measurement", "seconds": 1_800,
+        "createdAt": created, "wakeAt": created + 1_800_000,
+        "condition": { "type": "job_finished", "jobId": job },
+    }))
+    .unwrap();
+    let waiting_chat = chat.clone();
+    service
+        .store
+        .transaction(move |db| db.save_wakeup(&waiting_chat, Some(&wakeup)))
+        .await
+        .unwrap();
+
+    tokio::fs::write(
+        Path::new(text(&active, "workspace")).join("finish-provider-reply"),
+        "",
+    )
+    .await
+    .unwrap();
+    eventually(
+        WORKER_FIXTURE_TIMEOUT,
+        Duration::from_millis(30),
+        async || {
+            let run = run.clone();
+            service
+                .store
+                .read(move |db| {
+                    let events = db.event_page(&run, 0, 100)?;
+                    assert!(!events.iter().any(|event| matches!(
+                        event.kind,
+                        cairn_contracts::EventKind::TurnCompleted
+                            | cairn_contracts::EventKind::TurnFailed
+                    )));
+                    Ok(events.iter().any(|event| {
+                        event.kind == cairn_contracts::EventKind::ItemCompleted
+                            && event.payload.as_ref().is_some_and(|payload| {
+                                payload
+                                    .get()
+                                    .contains("The measurement finished and its checks passed.")
+                            })
+                    }))
+                })
+                .await
+                .unwrap()
+                .then_some(())
+        },
+    )
+    .await;
+
+    let (receipt_run, receipt_job) = (run.clone(), job.clone());
+    service
+        .store
+        .transaction(move |db| {
+            let outcome = json!({
+                "state": "finished", "receiptObservedAt": now(),
+                "receipt": {
+                    "exitCode": 0, "elapsedMs": 500, "stopped": false, "timedOut": false,
+                    "logTail": "measurement-complete", "logTruncated": false,
+                },
+            });
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES(?,?,'fixture-attempt',?,'fixture',?)",
+                rusqlite::params![id(), receipt_run, receipt_job, outcome.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        service.chat_detail(&chat).await.unwrap()["waitResume"]["state"],
+        "waiting_for_turn"
+    );
+    fixture.clock.as_mut().unwrap().advance(11 * 60_000);
+    let relay = common::relay_fixture::context(&service).await;
+    let token = text(&relay, "value");
+    let client = reqwest::Client::new();
+    let chat_url = format!("{}/api/chats/{chat}", fixture.url);
+    eventually(
+        WORKER_FIXTURE_TIMEOUT,
+        Duration::from_millis(30),
+        async || {
+            let detail: Value = client
+                .get(&chat_url)
+                .header("x-test-relay-token", token)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (detail["waitResume"]["state"] == "blocked").then_some(())
+        },
+    )
+    .await;
+    let response = client
+        .post(format!("{chat_url}/wait/resume"))
+        .header("x-test-relay-token", token)
+        .json(&json!({ "wakeupId": wake }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let stopping: Value = response.json().await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{stopping}");
+    assert_eq!(stopping["waitResume"]["state"], "stopping");
+    let resumed = fixture
+        .until(&run, |run| {
+            run["status"] == RunStatus::Succeeded && run["chatExecution"]["messageId"] == wake
+        })
+        .await;
+    assert_eq!(resumed["sessionId"], active["sessionId"]);
+    assert_eq!(resumed["workspace"], active["workspace"]);
+    let prompt = text(&resumed["chatExecution"], "text");
+    assert!(prompt.contains(&job), "{prompt}");
+    assert!(prompt.contains("measurement-complete"), "{prompt}");
+
+    let claude_home = fixture.run_directory(&run).join("home/.claude");
+    let launches = std::fs::read_to_string(claude_home.join("invocations.jsonl")).unwrap();
+    let resumed_cli = launches.lines().any(|line| {
+        let invocation: Value = serde_json::from_str(line).unwrap();
+        invocation["args"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|args| args[0] == "--resume" && args[1] == active["sessionId"])
+    });
+    assert!(resumed_cli, "{launches}");
+    let inputs = std::fs::read_to_string(claude_home.join("inputs.jsonl")).unwrap();
+    assert_eq!(inputs.matches("fixture:blocked-wait").count(), 1);
+    assert_eq!(inputs.matches("measurement-complete").count(), 1);
+
+    let events = service
+        .store
+        .read(move |db| db.event_page(&run, 0, 100))
+        .await
+        .unwrap();
+    let stopped = events
+        .iter()
+        .find(|event| event.kind == cairn_contracts::EventKind::Status && event.text == "cancelled")
+        .unwrap();
+    let woke = events
+        .iter()
+        .find(|event| event.kind == cairn_contracts::EventKind::ChatWakeup)
+        .unwrap();
+    let completed = events
+        .iter()
+        .find(|event| event.kind == cairn_contracts::EventKind::TurnCompleted)
+        .unwrap();
+    assert!(stopped.id < woke.id && woke.id < completed.id, "{events:?}");
+    fixture.stop(false).await;
+}
+
+#[tokio::test]
 async fn managed_job_wait_survives_a_temporary_gateway_timeout() {
     verify_managed_job_wait(Some(ObservationInterruption::JobStatus), false).await;
 }

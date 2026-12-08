@@ -507,6 +507,23 @@ else {
       return
     }
 
+    if (prompt === 'fixture:blocked-wait') {
+      out(value)
+      const report = () => {
+        if (!existsSync(path.join(process.cwd(), 'finish-provider-reply'))) {
+          setTimeout(report, 20)
+          return
+        }
+
+        const id = `assistant-${process.pid}-${++serial}`
+        const text = 'The measurement finished and its checks passed.'
+        out({ type: 'assistant', message: { id, content: [{ type: 'text', text }] } })
+      }
+
+      report()
+      return
+    }
+
     if (prompt.includes('fixture:chat-hang') && !prompt.startsWith('Continue the interrupted')) {
       // Like a reply still running tools: its first message streams, and no result follows.
       working = value.uuid

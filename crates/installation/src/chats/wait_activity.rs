@@ -399,3 +399,8 @@ fn mark(db: &Db<'_>, run_id: &str, time: i64) -> Result<()> {
         .execute(params![time, run_id])?;
     Ok(())
 }
+
+/// Time a suspended turn could work again, even if the chat tick never saw it held.
+pub(crate) fn release_suspension(db: &Db<'_>, run_id: &str) -> Result<()> {
+    mark(db, run_id, crate::config::now())
+}

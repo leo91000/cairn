@@ -1543,45 +1543,53 @@ async fn a_restart_while_the_turn_stops_still_resumes_the_wait() {
 
 #[tokio::test]
 async fn a_turn_cairn_suspended_never_blocks_its_wait() {
+    use cairn_installation::nodes::run_placement::PlacementChanges;
     let f = Fixture::new().await;
     f.finished_job().await;
     f.age_wait().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     let wakeup = f.tick().await["wakeup"]["id"].clone();
-    let suspend = |column: &'static str, value: Option<String>| {
-        let (store, run) = (f.s.store.clone(), f.run.clone());
-        async move {
-            store
-                .transaction(move |db| {
-                    db.0.execute(
-                        &format!("UPDATE runs SET {column}=? WHERE id=?"),
-                        rusqlite::params![value, run],
-                    )?;
-                    Ok(())
-                })
-                .await
-                .unwrap();
-        }
+    let place = async |changes| {
+        f.s.store
+            .update_run_placement(&f.run, changes)
+            .await
+            .unwrap()
     };
     // Another conversation's exclusive reservation paused this turn's environment.
     let reservation = json!({
         "id": id(), "nodeId": "node", "ownerRunId": id(), "reason": "Benchmark",
         "state": "acquired", "expiresAt": null, "error": null,
     });
-    suspend(
-        "placement_suspended_by_exclusive",
-        Some(reservation.to_string()),
-    )
+    place(PlacementChanges {
+        suspended_by_exclusive: Some(Some(serde_json::from_value(reservation).unwrap())),
+        ..Default::default()
+    })
     .await;
-    let suspended = f.tick().await;
+    let suspended = f.s.chat_detail(&f.chat).await.unwrap();
     assert!(suspended["waitResume"].is_null(), "{suspended}");
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::CONFLICT);
-    suspend("placement_suspended_by_exclusive", None).await;
+    place(PlacementChanges {
+        suspended_by_exclusive: Some(None),
+        ..Default::default()
+    })
+    .await;
+    // The scheduler did not tick during the reservation.
+    let released = f.s.chat_detail(&f.chat).await.unwrap();
+    assert_eq!(released["waitResume"]["state"], "waiting_for_turn");
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::CONFLICT);
     // The node running it is being updated.
-    suspend("placement_node_state", Some("updating".into())).await;
+    place(PlacementChanges {
+        node_state: Some(Some("updating".into())),
+        ..Default::default()
+    })
+    .await;
     assert!(f.tick().await["waitResume"].is_null());
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::CONFLICT);
-    suspend("placement_node_state", None).await;
+    place(PlacementChanges {
+        node_state: Some(None),
+        ..Default::default()
+    })
+    .await;
     // The suspension was not the turn's silence: its delay starts again from there.
     assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
 }

@@ -220,18 +220,6 @@ struct TurnActivity {
     patience: i64,
 }
 
-fn suspended_key(run_id: &str) -> String {
-    format!("wait-suspended:{run_id}")
-}
-
-/// The latest moment the tick saw the turn of this wakeup suspended by Cairn.
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Suspension {
-    wakeup_id: String,
-    seen_at: i64,
-}
-
 /// Cairn itself holds the turn: an exclusive reservation paused it, or its node is being
 /// updated or awaited.
 fn suspended(run: &Value) -> bool {
@@ -250,13 +238,6 @@ fn turn_activity(
         busy: run["sideQuestionsCompacting"] == true,
         patience: BLOCKED_AFTER_MS,
     };
-    // Time Cairn kept the turn suspended is not its silence.
-    if let Some(suspended) = db.kv_as::<Suspension>(&suspended_key(run_id))?
-        && suspended.wakeup_id == wakeup.id
-    {
-        activity.at = activity.at.max(suspended.seen_at);
-    }
-
     // An attempt can end without a new turn starting (for example during recovery).
     // Include a turn's start marker, but never scan earlier attempts for progress.
     let boundary: Option<(i64, String, i64)> =
@@ -546,6 +527,8 @@ const RECHECK_MS: i64 = 30_000;
 pub(crate) struct WaitCheck {
     wakeup_id: String,
     last_event: i64,
+    /// Releasing a placement suspension advances the marker without a journal event.
+    marker_at: i64,
     /// A suspension starts or ends without an event.
     suspended: bool,
     /// The Claude control channel updates this without a journal event.
@@ -570,11 +553,14 @@ pub(super) fn prune_wait_checks(checks: &WaitChecks, chats: &[Conversation]) {
         .retain(|chat, check| pending.contains(&(chat.as_str(), check.wakeup_id.as_str())));
 }
 
-fn last_event(db: &Db<'_>, run_id: &str) -> Result<i64> {
+fn wait_cursor(db: &Db<'_>, run_id: &str) -> Result<(i64, i64)> {
     Ok(db
         .0
-        .prepare_cached("SELECT COALESCE(MAX(id),0) FROM events WHERE run_id=?")?
-        .query_row([run_id], |row| row.get(0))?)
+        .prepare_cached(
+            "SELECT COALESCE((SELECT MAX(id) FROM events WHERE run_id=?1),0),
+                    COALESCE((SELECT marker_at FROM wait_turn_activity WHERE run_id=?1),0)",
+        )?
+        .query_row([run_id], |row| Ok((row.get(0)?, row.get(1)?)))?)
 }
 
 fn wait_events_since(db: &Db<'_>, run_id: &str, previous: i64) -> Result<bool> {
@@ -640,8 +626,7 @@ fn announce_blocked(db: &Db<'_>, chat_id: &str, wakeup_id: &str, time: i64) -> R
 }
 
 impl Service {
-    /// Announces a ready wait that the still running turn which scheduled it blocks, and
-    /// remembers when Cairn itself suspended that turn.
+    /// Announces a ready wait that the still running turn which scheduled it blocks.
     pub(crate) async fn chat_announce_blocked_wait(
         &self,
         chat: &Conversation,
@@ -660,7 +645,7 @@ impl Service {
                 let (chat, run, run_id, wakeup_id) =
                     (chat.clone(), run.clone(), run_id.clone(), wakeup_id.clone());
                 move |db| {
-                    let last = last_event(db, &run_id)?;
+                    let (last, marker_at) = wait_cursor(db, &run_id)?;
                     // Skip diagnostic-only tails. Advance the cursor so the same tail
                     // never needs to be scanned again on behalf of this wait.
                     {
@@ -668,6 +653,7 @@ impl Service {
                         if let Some(check) = checks.get_mut(&chat.id)
                             && check.wakeup_id == wakeup_id
                             && check.suspended == held
+                            && check.marker_at == marker_at
                             && check.background == run["providerBackgroundTasks"]
                             && time < check.recheck_at
                             && (check.last_event == last
@@ -688,28 +674,13 @@ impl Service {
                                     || previous.idle_since != state.idle_since
                             })
                     });
-                    Ok(Some((last, state.is_some(), unannounced)))
+                    Ok(Some((last, marker_at, state.is_some(), unannounced)))
                 }
             })
             .await?;
-        let Some((last, blocked, unannounced)) = evaluation else {
+        let Some((last, marker_at, blocked, unannounced)) = evaluation else {
             return Ok(());
         };
-        if held {
-            let (key, wakeup) = (suspended_key(&run_id), wakeup_id.clone());
-            self.store
-                .transaction(move |db| {
-                    db.set_as(
-                        &key,
-                        &Suspension {
-                            wakeup_id: wakeup,
-                            seen_at: time,
-                        },
-                        Some(time.saturating_add(ACTIVITY_RETENTION_MS)),
-                    )
-                })
-                .await?;
-        }
         let confirmed = if unannounced {
             let chat_id = chat.id.clone();
             let wakeup = wakeup_id.clone();
@@ -725,6 +696,7 @@ impl Service {
             WaitCheck {
                 wakeup_id,
                 last_event: last,
+                marker_at,
                 suspended: held,
                 background: run["providerBackgroundTasks"].clone(),
                 recheck_at: if confirmed {

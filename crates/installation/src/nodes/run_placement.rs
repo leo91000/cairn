@@ -39,6 +39,10 @@ pub struct PlacementChanges {
 }
 
 impl RunPlacement {
+    fn suspends_turn(&self) -> bool {
+        self.node_state.is_some() || self.suspended_by_exclusive.is_some()
+    }
+
     pub fn replacement(self) -> PlacementChanges {
         PlacementChanges {
             node_id: Some(self.node_id),
@@ -169,6 +173,9 @@ impl Db<'_> {
         changes.apply(&mut placement);
         if placement != previous {
             self.save_run_placement(id, &placement)?;
+            if previous.suspends_turn() && !placement.suspends_turn() {
+                crate::chats::wait_activity::release_suspension(self, id)?;
+            }
         }
         Ok(())
     }
