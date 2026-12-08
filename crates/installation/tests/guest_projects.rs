@@ -266,9 +266,33 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     projects::publish(&nested_source, &nested_project, false)
         .await
         .unwrap();
+    projects::restore_for_plan(
+        &[(target.as_path(), true), (nested_project.as_path(), false)],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_read_only(&target);
+    assert_read_only(&nested_project);
+    // The live parent's persisted policy also applies to an explicit reopen.
+    assert!(projects::reopen(&nested_project, false).await.unwrap());
+    assert_read_only(&nested_project);
+
+    let new_source = private.join("new-child");
+    let new_project = target.join("new-project");
+    std::fs::create_dir(&new_source).unwrap();
+    std::fs::write(new_source.join("sentinel"), "complete data").unwrap();
+    projects::publish(&new_source, &new_project, false)
+        .await
+        .unwrap();
+    assert_complete(&new_project);
+    assert_read_only(&new_project);
+    unmount(&new_project).await;
+    std::fs::remove_file(record_path(&new_project)).unwrap();
+
     unmount(&nested_project).await;
     // The record may have reached disk before its placeholder did.
-    std::fs::remove_dir(&nested_project).unwrap();
+    std::fs::remove_dir(source.join("nested-project")).unwrap();
     unmount(&target).await;
 
     let equivalent_target = target.join(".");
@@ -513,7 +537,11 @@ async fn policy_persistence_failed_initial_commit_keeps_staged_data_recoverable(
         std::fs::write(source.join("sentinel"), "complete data").unwrap();
 
         std::fs::set_permissions(records, std::fs::Permissions::from_mode(0o311)).unwrap();
-        assert!(projects::publish(&source, &target, false).await.is_err());
+        assert!(
+            projects::publish(&source, &target, restricted)
+                .await
+                .is_err()
+        );
         assert!(!target.exists());
         assert_complete(&source);
         assert!(record_path(&target).exists());

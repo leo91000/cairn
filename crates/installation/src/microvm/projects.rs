@@ -130,6 +130,23 @@ fn mount_status(directory: &File) -> Result<(bool, u64)> {
     ))
 }
 
+fn is_read_only(directory: &File) -> Result<bool> {
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    check_syscall(unsafe { libc::fstatvfs(directory.as_raw_fd(), stats.as_mut_ptr()).into() })?;
+    Ok(unsafe { stats.assume_init() }.f_flag & libc::ST_RDONLY != 0)
+}
+
+fn has_read_only_parent(path: &Path) -> Result<bool> {
+    for parent in path.ancestors().skip(1) {
+        if let Some(directory) = lookup(parent)?
+            && is_read_only(&directory)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn verify_mount(target: &Path, mount: &File) -> Result<()> {
     let visible = lookup(target)?.ok_or_else(unavailable)?;
     let (mounted, id) = mount_status(mount)?;
@@ -384,6 +401,7 @@ async fn sync_source(directory: File) -> Result<()> {
 pub async fn publish(source: &Path, target: &Path, restricted: bool) -> Result<()> {
     validate_target(target)?;
     pin(target.parent().ok_or_else(unavailable)?)?;
+    let restricted = restricted || has_read_only_parent(target)?;
     match tokio::fs::symlink_metadata(target).await {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -457,6 +475,7 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
     if record.path != target {
         return Err(unavailable());
     }
+    let restricted = restricted || has_read_only_parent(target)?;
 
     if record.source.is_none() {
         // Older direct publications have no trusted backing data to remount.
@@ -542,6 +561,17 @@ async fn read_records() -> Result<Vec<Record>> {
 /// placeholder. The caller serializes this with lazy project publication.
 pub async fn restore_for_plan(imports: &[(&Path, bool)], read_only: bool) -> Result<()> {
     let mut records = read_records().await?;
+    // A verified, live child must narrow before its parent can narrow.
+    // Missing mounts follow the opposite order so their paths are visible.
+    for record in records.iter_mut().rev() {
+        if record.source.is_some()
+            && (record.read_only || restricts_path(&record.path, imports, read_only)?)
+            && let Some(target) = lookup(&record.path)?
+            && mount_status(&target)?.0
+        {
+            restore_record(record, imports, read_only).await?;
+        }
+    }
     let mut static_paths: Vec<_> = imports
         .iter()
         .filter_map(|(path, restricted)| restricted.then_some(*path))
@@ -611,6 +641,14 @@ async fn prepare_static_children(records: &mut [Record], path: &Path) -> Result<
     Ok(())
 }
 
+fn restricts_path(path: &Path, imports: &[(&Path, bool)], read_only: bool) -> Result<bool> {
+    Ok(read_only
+        || imports
+            .iter()
+            .any(|(target, restricted)| *restricted && path.starts_with(target))
+        || has_read_only_parent(path)?)
+}
+
 async fn restore_record(
     record: &mut Record,
     imports: &[(&Path, bool)],
@@ -619,12 +657,9 @@ async fn restore_record(
     // Project publication can finish in the guest before the controller
     // adopts it into a plan. The sandbox also covers unlisted projects.
     let required = imports.iter().any(|(path, _)| record.path == *path);
-    let restrict_for_plan = read_only
-        || imports
-            .iter()
-            .any(|(path, restricted)| *restricted && record.path.starts_with(path));
+    let restrict_view = restricts_path(&record.path, imports, read_only)?;
     if required && record.source.is_none() {
-        verify_direct_project(record, restrict_for_plan)?;
+        verify_direct_project(record, restrict_view)?;
         return Ok(());
     }
 
@@ -634,18 +669,18 @@ async fn restore_record(
         None
     };
     let Some(view) = view else {
-        if required || (restrict_for_plan || record.read_only) && !unexposed(&record.path)? {
+        if required || (restrict_view || record.read_only) && !unexposed(&record.path)? {
             return Err(unavailable());
         }
         return Ok(());
     };
 
     authenticate_legacy_source(record, &view).await?;
-    let restricted = restrict_for_plan || record.read_only;
+    let restricted = restrict_view || record.read_only;
     if restricted || !view.mounted {
         view.apply(&record.path, restricted)?;
     }
-    if restrict_for_plan && !record.read_only {
+    if restrict_view && !record.read_only {
         restrict(record).await?;
     }
     Ok(())
@@ -668,14 +703,7 @@ impl View {
     }
 
     fn requires_writable_mount(&self) -> Result<bool> {
-        if !self.mounted {
-            return Ok(true);
-        }
-        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        check_syscall(unsafe {
-            libc::fstatvfs(self.target.as_raw_fd(), stats.as_mut_ptr()).into()
-        })?;
-        Ok(unsafe { stats.assume_init() }.f_flag & libc::ST_RDONLY != 0)
+        Ok(!self.mounted || is_read_only(&self.target)?)
     }
 
     fn apply(self, path: &Path, read_only: bool) -> Result<File> {
