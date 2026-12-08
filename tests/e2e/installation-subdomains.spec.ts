@@ -986,7 +986,12 @@ async function runInstallationSubdomainJourney(
     await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()
     await page.goto(accountUrl)
     await expect(page.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
-    await page.evaluate(({ accountId, id, chatId }) => sessionStorage.setItem(`cairn-chat-draft:account:${accountId}:-:${id}:${chatId}`, 'Keep this draft across origins'), { accountId: session.account.id, id: installation.id, chatId: chat.id })
+    await page.evaluate(({ accountId, id, chatId }) => {
+      const generation = localStorage.getItem(`cairn-draft-generation:${accountId}`) ?? '-'
+      const key = `cairn-chat-draft:account:${accountId}:${generation}:${id}:${chatId}`
+      sessionStorage.setItem(key, 'Keep this draft across origins')
+      sessionStorage.setItem(`${key}:plan`, 'false')
+    }, { accountId: session.account.id, id: installation.id, chatId: chat.id })
     await page.goto(legacy)
     await expect(page).toHaveURL(`${hostedOrigin}/chats/${chat.id}?bookmark=yes#reply`)
     await expect(page.getByLabel('Message', { exact: true })).toHaveValue('Keep this draft across origins')
@@ -1039,7 +1044,12 @@ async function runInstallationSubdomainJourney(
       id,
       chatId,
       draft,
-    }) => sessionStorage.setItem(`cairn-chat-draft:account:${accountId}:-:${id}:${chatId}`, draft), {
+    }) => {
+      const generation = localStorage.getItem(`cairn-draft-generation:${accountId}`) ?? '-'
+      const key = `cairn-chat-draft:account:${accountId}:${generation}:${id}:${chatId}`
+      sessionStorage.setItem(key, draft)
+      sessionStorage.setItem(`${key}:plan`, 'false')
+    }, {
       accountId: session.account.id,
       id: installation.id,
       chatId: chat.id,
