@@ -5,6 +5,7 @@ import http.server
 from contextlib import redirect_stderr
 import importlib.util
 import io
+import json
 import subprocess
 from pathlib import Path
 import sys
@@ -229,6 +230,23 @@ class ControllerResultTest(unittest.TestCase):
         self.exit_file.write_text('70')
         with self.assertRaises(AssertionError):
             runtime.require_finalization_failure(self.exit_file, {'StatusCode': 70})
+
+    def test_short_turn_close_accepts_normal_exit_and_fencing_with_finalization(self):
+        for code in (0, 143):
+            proof = {'StatusCode': code, 'PhysicalFinalized': True}
+            self.exit_file.write_text(json.dumps(proof))
+            runtime.require_clean_short_close(self.exit_file, proof)
+
+    def test_short_turn_close_requires_successful_physical_finalization(self):
+        for proof in (
+            {'StatusCode': 143},
+            {'StatusCode': 0, 'PhysicalFinalized': False},
+            {'StatusCode': 70, 'FinalizationFailed': True},
+            {'StatusCode': 137, 'PhysicalFinalized': True},
+        ):
+            self.exit_file.write_text(json.dumps(proof))
+            with self.subTest(proof=proof), self.assertRaises(AssertionError):
+                runtime.require_clean_short_close(self.exit_file, proof)
 
     def test_only_true_flag_with_code_seventy_is_authenticated(self):
         for content, expected in [
