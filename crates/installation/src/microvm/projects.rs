@@ -77,8 +77,11 @@ fn record_file(target: &Path) -> PathBuf {
 
 async fn save(record: &Record) -> Result<()> {
     let path = record_file(&record.path);
-    tokio::fs::create_dir_all(path.parent().unwrap()).await?;
-    atomic_write(&path, &serde_json::to_vec(record)?).await
+    let parent = path.parent().unwrap();
+    tokio::fs::create_dir_all(parent).await?;
+    atomic_write(&path, &serde_json::to_vec(record)?).await?;
+    tokio::fs::File::open(parent).await?.sync_all().await?;
+    Ok(())
 }
 
 /// `source` is complete data inside a root-owned 0700 parent. The guest cannot
@@ -122,11 +125,26 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
     if record.source.is_none() {
         let policy_changes = record.read_only != restricted;
         record.read_only = restricted;
-        if policy_changes || restricted || record.direct_identity.is_some() {
-            // Validate and apply before recording a policy for the next boot.
-            apply_direct_policy(&record).await?;
+        if policy_changes && !restricted {
+            // Keep the verified mount read-only until write access is recorded.
+            let directory = pin_retained_directory(&record)?;
+            let mounted = directory_is_mounted(&directory).await?;
+            save(&record).await?;
+            if mounted {
+                set_direct_read_only(&directory, false)?;
+            }
+            return Ok(true);
         }
-        if policy_changes {
+        if policy_changes || restricted || record.direct_identity.is_some() {
+            apply_direct_policy(&record).await?;
+        } else {
+            // An older writable publication has no saved directory identity.
+            // Reuse it as writable only while there is a real directory at its path.
+            pin_directory(target)
+                .map_err(|_| Error::conflict("Retained project directory is unavailable."))?;
+        }
+        if policy_changes && restricted {
+            // A failed restriction must leave the prior record replayable.
             save(&record).await?;
         }
     } else {
@@ -144,6 +162,12 @@ pub async fn restore() -> Result<()> {
     }
     let mut entries = tokio::fs::read_dir(directory).await?;
     while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        // Atomic writes that failed before publication can leave temporary files.
+        if name.len() != 64 || !name.iter().all(u8::is_ascii_hexdigit) {
+            continue;
+        }
         let record: Record = serde_json::from_slice(&tokio::fs::read(entry.path()).await?)?;
         apply(&record).await?;
     }
@@ -159,7 +183,9 @@ async fn mounted(target: &Path) -> Result<bool> {
     match status.code() {
         Some(0) => Ok(true),
         Some(32) => Ok(false),
-        _ => Err(Error::unavailable("Could not verify the guest project mount.")),
+        _ => Err(Error::unavailable(
+            "Could not verify the guest project mount.",
+        )),
     }
 }
 
@@ -266,7 +292,11 @@ fn set_direct_read_only(directory: &File, read_only: bool) -> Result<()> {
 }
 
 async fn apply_direct_policy(record: &Record) -> Result<()> {
-    let mut directory = pin_retained_directory(record)?;
+    let directory = pin_retained_directory(record)?;
+    set_project_mount_policy(record, directory).await
+}
+
+async fn set_project_mount_policy(record: &Record, mut directory: File) -> Result<()> {
     if !directory_is_mounted(&directory).await? {
         if !record.read_only {
             return Ok(());
@@ -315,6 +345,10 @@ async fn apply(record: &Record) -> Result<()> {
         }
     } else if restricted {
         apply_direct_policy(record).await?;
+    } else if let Ok(directory) = pin_retained_directory(record) {
+        // Reconcile an existing mount after a recorded widening. A missing
+        // writable directory needs no mount on boot; reopening it still checks.
+        set_project_mount_policy(record, directory).await?;
     }
     Ok(())
 }

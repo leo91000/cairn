@@ -180,7 +180,49 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     unmount(&target).await;
     assert_read_only(&writable);
 
+    let records = "/var/lib/cairn/projects";
+    assert!(
+        Command::new("mount")
+            .args(["--bind", records, records])
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("mount")
+            .args(["-o", "remount,bind,ro", records])
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    assert!(projects::reopen(&writable, false).await.is_err());
+    assert_read_only(&writable);
+    unmount(Path::new(records)).await;
+
+    // An incomplete write must never be treated as a saved record.
+    std::fs::write(Path::new(records).join(".incomplete.tmp"), "{").unwrap();
+    projects::restore().await.unwrap();
+    unmount(&target).await;
+    assert_read_only(&writable);
+
     assert!(projects::reopen(&writable, false).await.unwrap());
     std::fs::write(writable.join("changed"), "authorized").unwrap();
     unmount(&writable).await;
+
+    // Earlier publications had the same writable data and no directory identity.
+    let record_path = Path::new("/var/lib/cairn/projects").join(
+        cairn_installation::auth::hex_digest(&writable.to_string_lossy()),
+    );
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record.as_object_mut().unwrap().remove("directIdentity");
+    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(projects::reopen(&writable, false).await.unwrap());
+    std::fs::rename(&writable, &moved).unwrap();
+    assert!(projects::reopen(&writable, false).await.is_err());
+    projects::restore().await.unwrap();
+    unmount(&target).await;
+    std::fs::rename(&moved, &writable).unwrap();
 }
