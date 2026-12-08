@@ -648,11 +648,10 @@ async fn record_failure_for_revision(
             db.change_run(&id, patch)?;
             db.event(&id, &kind, message, None)?;
             // Managed executions publish this boundary when their fence settles.
-            if cancelled && !needs_fence
-                && let Some(run) = db.run(&id)?
-                && let Some(payload) = crate::chats::continuation::stop_event_payload(db, &run)?
-            {
-                db.event(&id, &EventKind::Status, RunStatus::Cancelled.as_str(), Some(&payload))?;
+            if cancelled && !needs_fence {
+                let run = crate::error::required(db.run(&id)?, "Run not found")?;
+                let payload = crate::chats::continuation::stop_event_payload(db, &run)?;
+                db.event(&id, &EventKind::Status, RunStatus::Cancelled.as_str(), payload.as_ref())?;
             }
             Ok(None)
         })

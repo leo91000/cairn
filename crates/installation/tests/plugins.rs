@@ -1631,6 +1631,22 @@ async fn a_queued_plugin_delivery_survives_replacing_the_stopped_turns_wait() {
     let detail = s.chat_detail(&chat_id).await.unwrap();
     assert!(detail["wakeup"].is_null());
     assert_eq!(detail["run"]["status"], "cancelled");
+    let stopped_message = text(&detail["run"]["chatExecution"], "messageId");
+    let stopped_delivery = common::plugin_deliveries(&s.store)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|delivery| delivery["id"] == stopped_message)
+        .unwrap();
+    s.store
+        .event(&run_id, &EventKind::TurnCompleted, "", None)
+        .await
+        .unwrap();
+    let stopped_reply = common::plugin_reply(&s, &connection, &stopped_delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped_reply.status, "cancelled");
     assert!(
         common::plugin_reply(&s, &connection, &delivery)
             .await

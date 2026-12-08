@@ -9,7 +9,7 @@ use common::ProjectFixture;
 
 use cairn_installation::{
     chats::wait_for,
-    config::{MAIN_AGENT_ID, id},
+    config::{MAIN_AGENT_ID, id, now},
     delegation, project_workspaces,
     service::Service,
     validation::text,
@@ -748,6 +748,61 @@ async fn a_plan_turn_reads_delegated_tasks_without_delegating_or_cancelling() {
     assert_eq!(listed["tasks"].as_array().unwrap().len(), 1);
     let task = f.s.chat_detail(&child).await.unwrap();
     assert_ne!(task["paused"], true);
+}
+
+#[tokio::test]
+async fn retirement_completes_the_requesters_wait_without_discarding_the_childs_wait() {
+    let f = Fixture::new(true).await;
+    let requester = f.conversation(MAIN_AGENT_ID).await;
+    let delegated = f
+        .delegate(&requester, json!({ "task": "Check the job" }))
+        .await
+        .unwrap();
+    let child = text(&delegated, "chatId");
+    let turn = f.running(child).await;
+    let run = f.s.store.run(&turn.run).await.unwrap();
+    let mut saved = f.s.conversation_boundary(child).await.unwrap();
+    saved["environmentState"] = "expired".into();
+    let time = now();
+    saved["wakeup"] = json!({
+        "id": "retained", "messageId": run["chatExecution"]["messageId"],
+        "reason": "Wait", "seconds": 1, "createdAt": time - 2_000, "wakeAt": time - 1_000,
+    });
+    f.s.store.save_conversation_boundary(saved).await.unwrap();
+    f.s.store
+        .change_run(
+            &turn.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Cancelled),
+                finished_at: Some(Some(time)),
+                boundary: Some(json!({ "environmentState": "expired" })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    assert_eq!(
+        f.s.chat_detail(child).await.unwrap()["wakeup"]["id"],
+        "retained"
+    );
+    let status = delegation::status(&f.s, &requester.token, &json!({ "chatId": child }))
+        .await
+        .unwrap();
+    assert_eq!(status["tasks"][0]["finished"], true);
+    let wait = wait_for::schedule(
+        &f.s,
+        &requester.token,
+        &json!({
+            "conditions": [{ "type": "task_finished", "chatId": child }],
+            "reason": "Observe the stopped task", "timeoutSeconds": 60,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wait["deferred"], false);
+    assert_eq!(wait["observation"]["status"], "cancelled");
 }
 
 #[tokio::test]

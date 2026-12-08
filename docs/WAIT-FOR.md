@@ -363,6 +363,7 @@ message ou une reprise manuelle du run gardent leur sens et annulent l’attente
 Si Cairn retire l’environnement avant la fin confirmée du tour ou avant le
 lancement de la reprise demandée, `environment_lost` signale la perte de la session et de
 l’espace de travail. L’attente et les résultats enregistrés sont conservés.
+La carte affiche l’issue du job et le reçu complet reste associé au run.
 Un nouveau message démarre un nouvel environnement.
 
 Les erreurs temporaires d’un plugin maintiennent l’attente jusqu’à la prochaine

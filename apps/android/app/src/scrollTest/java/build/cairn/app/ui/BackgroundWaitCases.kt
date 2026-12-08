@@ -1102,17 +1102,30 @@ abstract class BackgroundWaitCases {
             wakeup.withWaitProgress(
                 observation =
                     buildJsonObject {
-                        put("type", "run_finished")
+                        put("type", "job_finished")
                         put("state", "completed")
-                        put("runId", "target")
-                        put("status", "succeeded")
+                        put("jobId", "target")
+                        put(
+                            "jobResult",
+                            buildJsonObject {
+                                put("state", "finished")
+                                put(
+                                    "receipt",
+                                    buildJsonObject {
+                                        put("exitCode", 0)
+                                        put("elapsedMs", 2000)
+                                    },
+                                )
+                            },
+                        )
                     }
             )
         compose.runOnIdle {
             live = live.copy(wakeup = observed, paused = true, resume = resume("environment_lost"))
         }
         compose.onNodeWithText("L’environnement précédent est indisponible").assertExists()
-        compose.onNodeWithText("L’exécution est terminée", substring = true).assertExists()
+        compose.onNodeWithText("Le travail de fond est terminé", substring = true).assertExists()
+        compose.onNodeWithText("Code 0", substring = true).assertExists()
         compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
     }
 

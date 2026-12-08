@@ -787,6 +787,28 @@ impl Db<'_> {
         self.0.execute_batch("SAVEPOINT event_record")?;
         let before = self.0.total_changes();
         let result = (|| {
+            let provider_end = matches!(kind, EventKind::TurnCompleted | EventKind::TurnFailed);
+            let cancelled = *kind == EventKind::Status && text == "cancelled";
+            let stopped = if provider_end || cancelled {
+                self.run_record(run)?
+                    .filter(|record| record.state.cancel_requested_at.is_some())
+            } else {
+                None
+            };
+            let stop_payload = stopped.map(|record| {
+                let mut payload = payload.cloned().unwrap_or_else(|| json!({}));
+                if payload.is_object() {
+                    if provider_end {
+                        payload["afterStop"] = true.into();
+                    } else if let Some(turn) =
+                        record.boundary["chatExecution"]["messageId"].as_str()
+                    {
+                        payload["stoppedTurnId"] = turn.into();
+                    }
+                }
+                payload
+            });
+            let payload = stop_payload.as_ref().or(payload);
             self.0
                 .prepare_cached(
                     "INSERT INTO events(run_id,created_at,type,text,payload) VALUES(?,?,?,?,?)",

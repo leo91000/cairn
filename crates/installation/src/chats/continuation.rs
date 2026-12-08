@@ -78,7 +78,7 @@ pub(crate) fn takeover_pending(db: &Db<'_>, chat: &Conversation, run: &Value) ->
 
 /// Retirement cannot finish a turn or silently substitute a new environment
 /// for an accepted recovery. Hold the wakeup until the person acts again.
-pub(super) fn retirement_blocks_wait(
+pub(crate) fn retirement_blocks_wait(
     db: &Db<'_>,
     chat: &Conversation,
     run: &Value,
@@ -89,6 +89,61 @@ pub(super) fn retirement_blocks_wait(
     Ok(run["environmentState"] == "expired"
         && run["chatExecution"]["messageId"].as_str() == wakeup.message_id.as_deref()
         && (run["status"] != RunStatus::Succeeded || takeover(db, chat, run)?.is_some()))
+}
+
+/// Draw the outcome beside a retired wait without exposing the worker's log
+/// tail on conversation read surfaces. The stored job receipt is untouched.
+pub(super) fn retired_job_outcomes(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &mut cairn_contracts::ChatWakeup,
+) {
+    use cairn_contracts::{PluginWaitData, WaitCondition, WaitObservation};
+    let display = |job: &str| {
+        let recorded = crate::worker::jobs::result(db, run, job, false)
+            .ok()
+            .flatten()?;
+        let data = recorded.job_result?;
+        let mut public = std::collections::BTreeMap::new();
+        if let Some(state) = data.0.get("state") {
+            public.insert("state".to_owned(), state.clone());
+        }
+        if let Some(receipt) = data.0.get("receipt").and_then(Value::as_object) {
+            let summary = ["exitCode", "signal", "elapsedMs", "stopped", "timedOut"]
+                .into_iter()
+                .filter_map(|field| {
+                    receipt
+                        .get(field)
+                        .map(|value| (field.to_owned(), value.clone()))
+                })
+                .collect::<serde_json::Map<_, _>>();
+            public.insert("receipt".to_owned(), Value::Object(summary));
+        }
+        Some(WaitObservation {
+            state: recorded.state,
+            kind: recorded.kind,
+            job_id: recorded.job_id,
+            job_result: Some(PluginWaitData(public)),
+            ..Default::default()
+        })
+    };
+    match &wakeup.condition {
+        Some(WaitCondition::JobFinished { job_id }) if wakeup.progress.observation.is_none() => {
+            wakeup.progress.observation = display(job_id);
+        }
+        Some(WaitCondition::Group { conditions, .. }) => {
+            if let Some(members) = &mut wakeup.members {
+                for (condition, member) in conditions.iter().zip(members) {
+                    if let WaitCondition::JobFinished { job_id } = condition
+                        && member.observation.is_none()
+                    {
+                        member.observation = display(job_id);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The stopped turn never claimed the queued follow-ups. They remain queued even if

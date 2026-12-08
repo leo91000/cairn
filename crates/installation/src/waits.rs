@@ -692,6 +692,7 @@ fn native_result(
             // wait continues too.
             if !status.is_active()
                 && let Some(chat) = db.conversation_for_run(run_id)?
+                && !continuation::retirement_blocks_wait(db, &chat, &target)?
                 && ((status == RunStatus::Succeeded && chat.wakeup.is_some())
                     || continuation::takeover_pending(db, &chat, &target)?
                     || ((status == RunStatus::Succeeded || !chat.paused)

@@ -527,7 +527,7 @@ async fn the_http_wait_resume_checks_the_body_and_path() {
 #[tokio::test]
 async fn an_accepted_resume_stays_pending_if_the_saved_environment_is_lost() {
     let f = Fixture::new().await;
-    f.finished_job().await;
+    let job = f.finished_job().await;
     f.age_wait().await;
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
@@ -549,6 +549,21 @@ async fn an_accepted_resume_stays_pending_if_the_saved_environment_is_lost() {
     assert_eq!(detail["run"]["status"], "cancelled");
     assert_eq!(detail["wakeup"]["id"], wakeup);
     assert_eq!(detail["waitResume"]["state"], "environment_lost");
+    let receipt = &detail["wakeup"]["observation"]["jobResult"]["receipt"];
+    assert_eq!(receipt["exitCode"], 0);
+    assert!(receipt.get("logTail").is_none());
+    let log_tail: String =
+        f.s.store
+            .read(move |db| {
+                Ok(db.0.query_row(
+            "SELECT json_extract(outcome,'$.receipt.logTail') FROM background_jobs WHERE job_id=?",
+            [job],
+            |row| row.get(0),
+        )?)
+            })
+            .await
+            .unwrap();
+    assert_eq!(log_tail, "backend: 3152 tests passed");
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::CONFLICT);
 }
 

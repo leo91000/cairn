@@ -761,7 +761,8 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     let mut statement = db.0.prepare_cached(
         "SELECT e.id, CASE WHEN e.type<>'status' THEN e.type WHEN e.text='cancelled' THEN 'cancelled' ELSE 'stopped' END,
             CASE WHEN e.type='chat.wakeup' THEN json_extract(e.payload,'$.id') END,
-            CASE WHEN e.type='chat.wakeup' THEN json_extract(e.payload,'$.messageId') END
+            CASE WHEN e.type='chat.wakeup' THEN json_extract(e.payload,'$.messageId') END,
+            CASE WHEN e.type='status' AND e.text='cancelled' THEN json_extract(e.payload,'$.stoppedTurnId') END
          FROM events e WHERE e.run_id=?1 AND e.id>?2
          AND (e.type IN ('turn.started','turn.completed','turn.failed','retry.scheduled')
               OR (e.type='status' AND e.text IN ('failed','cancelled','interrupted'))
@@ -777,6 +778,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
                    AND w.type='chat.wakeup'
                    AND json_extract(w.payload,'$.id')=json_extract(e.payload,'$.waitTakeoverWakeupId')
              )))
+         AND NOT (e.type IN ('turn.completed','turn.failed') AND json_type(e.payload,'$.afterStop') IS 'true')
          ORDER BY e.id",
     )?;
     let history = statement
@@ -788,6 +790,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?
                         .zip(row.get::<_, Option<String>>(3)?),
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )?
@@ -797,12 +800,16 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     // attempt may have failed before an account switch or controller recovery.
     let mut message = delivery.id.as_str();
     let mut resumed_at = delivered;
-    for (event, _, wakeup) in &history {
+    let mut cancelled_at = None;
+    for (event, _, wakeup, stopped_turn) in &history {
         if let Some((id, previous)) = wakeup
             && previous == message
         {
             message = id;
             resumed_at = *event;
+        }
+        if stopped_turn.as_deref() == Some(message) {
+            cancelled_at = Some(*event);
         }
     }
 
@@ -847,7 +854,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         "stopped" => Some("failed"),
         _ => None,
     };
-    for (index, (end, kind, _)) in history.iter().enumerate() {
+    for (index, (end, kind, _, _)) in history.iter().enumerate() {
         // A turn Cairn stops reports no failure: the run's status ends this message.
         if let Some(status) = stopped(kind) {
             return Ok(Turn::Done {
@@ -866,14 +873,17 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
             continue;
         }
         let failed = kind == "turn.failed";
+        if failed && cancelled_at.is_some_and(|cancelled| *end < cancelled) {
+            continue;
+        }
         let mut rest = history[index + 1..].iter();
         let retried = rest
             .next()
-            .is_some_and(|(_, next, _)| next == "retry.scheduled");
+            .is_some_and(|(_, next, _, _)| next == "retry.scheduled");
         let stop = retried
-            .then(|| rest.find(|(_, next, _)| stopped(next).is_some() || turn_end(next)))
+            .then(|| rest.find(|(_, next, _, _)| stopped(next).is_some() || turn_end(next)))
             .flatten()
-            .and_then(|(stop, next, _)| stopped(next).map(|status| (*stop, status)));
+            .and_then(|(stop, next, _, _)| stopped(next).map(|status| (*stop, status)));
         // The run stopped during the retried attempt: the message ends there, with what that
         // attempt said.
         if failed && let Some((stop, status)) = stop {
@@ -886,7 +896,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         }
         let later = history[index + 1..]
             .iter()
-            .any(|(_, next, _)| turn_end(next));
+            .any(|(_, next, _, _)| turn_end(next));
         // While the run waits for an account on this message, its failure answers.
         let waiting = waiting_for_account && current && !later;
         let continued = failed && !waiting && (retried || (current && (later || active)));

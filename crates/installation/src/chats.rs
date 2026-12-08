@@ -286,8 +286,10 @@ fn conversation_view_with_run(
     let compaction = Some(compaction_state(db, &chat, run)?);
     let coding_agent_switch = coding_agent::progress(db, &chat.id)?;
     // Only a wakeup outliving its turn needs the complete run: the condition and the turn.
-    let unfinished_wait =
-        chat.wakeup.is_some() && run.is_some_and(|run| run["status"] != RunStatus::Succeeded);
+    let unfinished_wait = chat.wakeup.is_some()
+        && run.is_some_and(|run| {
+            run["status"] != RunStatus::Succeeded || chat.environment_state.is_some()
+        });
     let wait_resume = match run.filter(|_| unfinished_wait) {
         // The detail already holds the complete run; a list row holds a projection.
         Some(run) if run["snapshot"]["agent"]["id"].is_string() => {
@@ -313,6 +315,15 @@ fn conversation_view_with_run(
         .and_then(|run| Provider::of_run(run).ok())
         .map(|provider| serde_json::from_value(Value::from(provider.as_str())))
         .transpose()?;
+    let mut wakeup = chat.wakeup;
+    if let Some(wakeup) = &mut wakeup
+        && let Some(run) = run
+        && wait_resume.as_ref().is_some_and(|resume| {
+            resume.state == cairn_contracts::ChatWaitResumeState::EnvironmentLost
+        })
+    {
+        continuation::retired_job_outcomes(db, run, wakeup);
+    }
     let mut view = Chat {
         next_selection: None,
         turn_returned: run
@@ -352,7 +363,7 @@ fn conversation_view_with_run(
         .unwrap_or_default(),
         environment_error: chat.environment_error,
         requested_by: chat.requested_by,
-        wakeup: chat.wakeup,
+        wakeup,
         wait_resume,
         requester,
         origin_rule,
