@@ -10,7 +10,7 @@ use cairn_installation::{
     validation::text,
 };
 use serde_json::{Value, json};
-use std::sync::atomic::Ordering;
+use std::{sync::atomic::Ordering, time::Duration};
 
 #[path = "fixtures/plugin_grants.rs"]
 mod fixture;
@@ -1580,23 +1580,9 @@ async fn a_continuous_flow_of_completions_does_not_postpone_reading_the_queues()
         200,
     )
     .await;
-    let late = rule(
-        &f,
-        OWNER,
-        json!([{
-            "type": "if",
-            "id": "late",
-            "condition": { "type": "formula", "expression": "author == \"late\"" },
-            "then": [remember_seen()],
-            "otherwise": [],
-        }]),
-        200,
-    )
-    .await;
     // Every post waits for the test to release it, one completion at a time.
     f.hold_posts.store(true, Ordering::SeqCst);
     let flow = 20;
-    // No wakeup is left for the late event to ride on: the pass reads every queue first.
     for index in 0..flow {
         queue_on(
             &f,
@@ -1606,35 +1592,69 @@ async fn a_continuous_flow_of_completions_does_not_postpone_reading_the_queues()
         )
         .await;
     }
+    // Keep Tokio from advancing time on its own while the fixture waits for real
+    // I/O. The same blocking task puts a wall-clock bound on the paused section.
+    let (release_clock, hold_clock) = std::sync::mpsc::channel::<()>();
+    let mut watchdog = tokio::task::spawn_blocking(move || {
+        let _ = hold_clock.recv_timeout(Duration::from_secs(90));
+    });
+    tokio::time::pause();
+
     let service = f.s.clone();
     let worker = tokio::spawn(async move { engine::tick(&service).await });
-    tokio::time::timeout(std::time::Duration::from_secs(10), f.entered.notified())
-        .await
-        .unwrap();
-    queue_on(
-        &f,
-        &f.instance,
-        "late",
-        json!({ "channel": "support", "author": "late" }),
-    )
-    .await;
-    let mut released = 0;
-    while released < flow && !has_seen(&f, &late).await {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        f.release.notify_one();
-        released += 1;
-    }
-    let seen_during_flow = has_seen(&f, &late).await;
+    let observe_flow = async {
+        f.entered.notified().await;
+
+        // The first post proves intake already read this instance. Queue
+        // the late event without a wakeup so it depends on polling.
+        queue_on(
+            &f,
+            &f.instance,
+            "late",
+            json!({ "channel": "support", "author": "late" }),
+        )
+        .await;
+
+        for _ in 1..flow {
+            tokio::time::advance(Duration::from_millis(300)).await;
+            f.release.notify_one();
+            f.entered.notified().await;
+
+            // Intake acknowledges the transport event before per-rule
+            // resolution and execution of the earlier events can finish.
+            let queued =
+                f.s.store
+                    .read(|db| {
+                        Ok(db.0.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM plugin_hook_events WHERE id='queued-late')",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                    })
+                    .await
+                    .unwrap();
+            if !queued {
+                return true;
+            }
+        }
+        false
+    };
+    let read_during_flow = tokio::select! {
+        biased;
+        _ = &mut watchdog => panic!("The completion flow timed out."),
+        read = observe_flow => read,
+    };
+
+    tokio::time::resume();
+    drop(release_clock);
+    watchdog.await.unwrap();
     f.hold_posts.store(false, Ordering::SeqCst);
-    while f.posts.load(Ordering::SeqCst) > released {
-        f.release.notify_one();
-        released += 1;
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    f.release.notify_one();
     worker.await.unwrap().unwrap();
+    assert_eq!(f.posts.load(Ordering::SeqCst), flow);
     assert!(
-        seen_during_flow,
-        "Completions every 300 ms postponed reading the queue past the flow."
+        read_during_flow,
+        "The late event was still queued after all but the last tool call had completed."
     );
 }
 
