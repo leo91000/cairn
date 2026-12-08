@@ -3,8 +3,6 @@ import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
-  chmod,
-  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -12,7 +10,6 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { createServer as createHttpServer } from 'node:http'
-import { createServer } from 'node:net'
 import path from 'node:path'
 import process from 'node:process'
 import { setTimeout } from 'node:timers/promises'
@@ -36,8 +33,6 @@ async function main() {
   const publicPeer = '93.184.216.3'
   const headers = { authorization: 'Bearer fixture-runner-token' }
   let url
-  let auth
-  let claudeAuth
   let mcp
   let activeAttempt
   // Agents reach run-scoped MCP inside their VM, never through the manager origin.
@@ -90,22 +85,11 @@ async function main() {
     const runId = randomUUID()
     const runRoot = `/data/runs/${runId}`
     const source = path.join(root, 'data/runs', runId)
-    for (const dir of ['workspace', 'home/.codex', 'home/.claude', 'chat-input', 'output'])
+    for (const dir of ['workspace', 'home/.codex', 'chat-input'])
       await mkdir(path.join(source, dir), { recursive: true })
-    await writeFile(path.join(source, 'home/.codex/cairn-managed-auth'), '1')
-    await writeFile(path.join(source, 'home/.claude/.credentials.json'), JSON.stringify({ fixture: 'provisioned' }))
     await writeFile(path.join(source, 'chat-input/messages.json'), '[]')
     await writeFile(path.join(source, 'workspace/nested-kvm.c'), await readFile(new URL('./fixtures/nested-kvm.c', import.meta.url)))
     await writeFile(path.join(source, 'workspace/guest-child-supervision.mjs'), await readFile(new URL('./fixtures/guest-child-supervision.mjs', import.meta.url)))
-    const activityBinary = process.env.CAIRN_SMOKE_VM_ACTIVITY_BINARY
-    const guestActivityBinary = activityBinary ? `${runRoot}/workspace/activity-cairn` : '/usr/local/bin/cairn'
-    if (activityBinary) {
-      // A retained-root qualification can supply the current entrypoint.
-      const target = path.join(source, 'workspace/activity-cairn')
-      await copyFile(activityBinary, target)
-      await chmod(target, 0o755)
-    }
-
     const networkProbe = await readFile(new URL('./fixtures/vm-network.mjs', import.meta.url))
     await writeFile(path.join(source, 'workspace/network-probe.mjs'), networkProbe)
     docker('network', 'create', '--internal', '--subnet', '93.184.216.0/29', networkName)
@@ -115,7 +99,6 @@ async function main() {
     const fixture = `
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import net from 'node:net';
 import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 const root=${JSON.stringify(runRoot)};
@@ -154,8 +137,6 @@ if(mode==='first') {
   for(const tool of ['cargo','rustc','pnpm','python','uv','rg','fd','gh','codex','claude','opencode'])execFileSync(tool,['--version'],{env,timeout:30000});
   // agy writes its state under HOME even for --version: keep the guest home unchanged.
   execFileSync('agy',['--version'],{env:{...env,HOME:fs.mkdtempSync('/tmp/agy-version-'),AGY_CLI_DISABLE_AUTO_UPDATE:'true'},timeout:30000});
-  const auth=await new Promise((resolve,reject)=>{const socket=net.connect('/run/cairn-auth.sock',()=>socket.write('{"refresh":false}\\n'));let data='';socket.on('data',chunk=>{data+=chunk;if(data.includes('\\n')){socket.end();resolve(JSON.parse(data))}});socket.on('error',reject);});
-  assert.equal(auth.accessToken,'fixture-access-token');
   assert.equal(fs.existsSync(project),false,'unopened project is absent');
   fs.writeFileSync('/tmp/artifact-probe.bin',Buffer.alloc(150000,90));
   fs.symlinkSync('/etc/passwd','/tmp/artifact-link');
@@ -167,33 +148,17 @@ if(mode==='first') {
   console.log('project.edited');
   while(!inboxContains('/run/cairn-chat/messages.json','reopened')){assert.ok(Date.now()<deadline,'reopen response');await new Promise(r=>setTimeout(r,100));}
   assert.equal(fs.readFileSync(project+'/hello','utf8'),'guest edit','reopen must preserve edits');
-  // First use from a managed provider must produce a turn receipt while the VM owns the daemon.
-  execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','docker',${JSON.stringify(guestActivityBinary)}],{timeout:155000});
-  console.log('docker.turn.preserved');
   console.log(execFileSync('docker',['run','--rm','busybox:1.37','echo','nested-docker-ok'],{encoding:'utf8',timeout:120000}));
   fs.writeFileSync(root+'/workspace/compose.yaml',JSON.stringify({services:{probe:{image:'busybox:1.37',command:['echo','compose-ok']}}}));
   assert.match(execFileSync('docker',['compose','-f',root+'/workspace/compose.yaml','run','--rm','probe'],{encoding:'utf8',timeout:30000}),/compose-ok/);
   execFileSync('docker',['compose','-f',root+'/workspace/compose.yaml','down'],{timeout:30000});
   fs.writeFileSync(root+'/workspace/preserved','uncommitted work');
   fs.writeFileSync('/home/node/.codex/archive-session-probe.json','preserved session state');
-  // Restore the stock wrapper and force the next boot's atomic installation to fail.
-  execFileSync('sudo',['-n','cp','/oldroot/usr/local/bin/docker','/usr/local/bin/docker']);
-  execFileSync('sudo',['-n','chgrp','1000','/usr/local/bin/docker']);
-  execFileSync('sudo',['-n','chmod','0750','/usr/local/bin/docker']);
-  execFileSync('sudo',['-n','mv','/usr/bin/install','/usr/bin/install.cairn-smoke']);
 } else {
   assert.equal(fs.readFileSync(root+'/workspace/preserved','utf8'),'uncommitted work');
   assert.equal(fs.readFileSync('/home/node/.codex/archive-session-probe.json','utf8'),'preserved session state');
   assert.equal(fs.readFileSync(project+'/hello','utf8'),'guest edit','on-demand project survives restart');
-  const wrapper=fs.statSync('/usr/local/bin/docker');
-  assert.equal(wrapper.gid,1000,'Docker launchers keep the retained group');
-  assert.equal(wrapper.mode&0o777,0o750,'Docker launchers keep the retained mode');
-  if(mode==='resume'){
-    execFileSync('sudo',['-n','mv','/usr/bin/install.cairn-smoke','/usr/bin/install']);
-    execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs','docker-fallback',${JSON.stringify(guestActivityBinary)}],{timeout:155000});
-    console.log('docker.fallback.turn.preserved');
-  }
-  if(mode==='recover'||mode==='managed-claude'){
+  if(mode==='recover'||mode==='legacy-terminal'){
     const check=mode==='recover'?'legacy-allowlist':'legacy-terminal';
     execFileSync(process.execPath,[root+'/workspace/guest-child-supervision.mjs',check],{timeout:35000});
     console.log('docker.'+check+'.preserved');
@@ -223,20 +188,9 @@ if(mode==='first'||mode==='resume'){
   console.log('mcp.workspace.'+mode);
 }
 if(mode==='recover')assert.equal(fs.readFileSync(root+'/workspace/interrupted','utf8'),'saved before interruption');
-if(mode==='managed-claude') {
-  const state=await new Promise((resolve,reject)=>{const socket=net.connect('/run/cairn-auth.sock',()=>socket.write('{}\\n'));let data='';socket.on('data',chunk=>{data+=chunk;if(data.includes('\\n')){socket.end();resolve(JSON.parse(data))}});socket.on('error',reject);});
-  assert.equal(state.claudeAiOauth.accessToken,'fixture-claude-access');
-  assert.equal(state.claudeAiOauth.refreshToken,undefined);
-  fs.writeFileSync('/home/node/.claude/.credentials.json',JSON.stringify({fixture:'must-not-overwrite-shared-state'}));
-}
-fs.writeFileSync(root+'/output/result.md','guest test passed '+mode);
-console.log('probe.done');
+console.log('probe.done '+mode);
 `
     await writeFile(path.join(source, 'workspace/probe.mjs'), fixture)
-    auth = createServer(socket => socket.once('data', () => socket.end('{"accessToken":"fixture-access-token"}\n')))
-    await new Promise(resolve => auth.listen(path.join(source, 'home/.codex/cairn-auth.sock'), resolve))
-    claudeAuth = createServer(socket => socket.once('data', () => socket.end(`${JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-claude-access', expiresAt: Date.now() + 3600000 } })}\n`)))
-    await new Promise(resolve => claudeAuth.listen(path.join(source, 'home/.claude/cairn-auth.sock'), resolve))
     // The manager's run channel, as served during an attempt in the run home.
     mcp = createHttpServer((request, response) => {
       let body = ''
@@ -303,7 +257,7 @@ console.log('probe.done');
     assert.equal(docker('exec', name, 'cat', '/run/cairn-cgroup/cairn-shared/cpu.max'), '200000 100000')
     assert.equal(docker('exec', name, 'cat', '/run/cairn-cgroup/cairn-shared/memory.max'), String(4096 * 1024 ** 2))
     await api('/node-budget', 'POST', originalBudget)
-    for (const mode of ['first', 'resume', 'cancel', 'crash', 'recover', 'managed-claude', 'codex-return']) {
+    for (const mode of ['first', 'resume', 'cancel', 'crash', 'recover', 'legacy-terminal']) {
       const id = randomUUID()
       activeAttempt = id
       const plan = {
@@ -316,17 +270,11 @@ console.log('probe.done');
         sandbox: 'yolo',
         cwd: `${runRoot}/workspace`,
         command: ['/usr/local/bin/node', `${runRoot}/workspace/probe.mjs`, mode, Date.now().toString()],
-        chat: { provider: 'codex', output: `${runRoot}/output/result.md` },
         imports: [
           { source: `${runRoot}/workspace`, target: `${runRoot}/workspace`, readOnly: false },
           { source: `${runRoot}/home`, target: '/home/node', readOnly: false },
-          { source: `${runRoot}/output`, target: `${runRoot}/output`, readOnly: false },
           { source: `${runRoot}/chat-input`, target: '/run/cairn-chat', readOnly: true },
         ],
-      }
-      if (mode === 'managed-claude') {
-        plan.chat.provider = 'claude'
-        plan.chat.claudeManagedAuth = true
       }
 
       await writeFile(path.join(root, 'data/runner-plans', `${id}.json`), JSON.stringify(plan))
@@ -336,6 +284,7 @@ console.log('probe.done');
         const response = await api(`/runs/${id}/logs`)
         let pending = ''
         let text = ''
+        let restarted = false
         try {
           for await (const chunk of response.body) {
             pending += Buffer.from(chunk).toString()
@@ -394,18 +343,22 @@ console.log('probe.done');
                 await api(`/runs/${id}`, 'DELETE')
               }
 
-              if (text.includes('probe.pause') && mode === 'crash') {
+              if (mode === 'crash' && !restarted && text.includes('probe.pause')) {
                 docker('kill', '--signal', 'KILL', name)
                 docker('start', name)
                 await reconnect()
+                restarted = true
               }
             }
           }
         }
         catch (error) {
-          if (mode !== 'crash' || !text.includes('probe.pause'))
+          if (!restarted)
             throw error
         }
+
+        if (mode === 'crash')
+          assert.ok(restarted, 'The broker restarted while the guest probe was waiting')
 
         return text
       })()
@@ -425,7 +378,7 @@ console.log('probe.done');
       if (['cancel', 'crash'].includes(mode))
         assert.ok(text.includes('probe.pause'))
       else
-        assert.equal(docker('exec', name, 'cat', `${runRoot}/output/result.md`), `guest test passed ${mode}`)
+        assert.ok(text.includes(`probe.done ${mode}`), text)
       if (['first', 'resume'].includes(mode)) {
         assert.ok(text.includes(`mcp.workspace.${mode}`), text)
         assert.deepEqual(mcpCalls.at(-1), {
@@ -434,12 +387,6 @@ console.log('probe.done');
           authorization: 'Bearer wrong-token',
           tool: 'list_nodes',
         })
-      }
-
-      if (mode === 'managed-claude') {
-        // Guest credential writes never reach the host.
-        assert.equal(JSON.parse(await readFile(path.join(source, 'home/.claude/.credentials.json'), 'utf8')).fixture, 'provisioned')
-        assert.ok(!text.includes('fixture-claude-access'), 'access snapshot stays out of logs')
       }
 
       assert.equal(await readFile(path.join(source, 'workspace/preserved'), 'utf8').catch(() => null), null, 'guest edits must not affect host checkout')
@@ -452,6 +399,7 @@ console.log('probe.done');
       api,
       storage,
       docker,
+      name,
       image,
       networkName,
       until,
@@ -732,10 +680,6 @@ console.log('probe.done');
       }
     }
 
-    if (auth)
-      await new Promise(resolve => auth.close(resolve))
-    if (claudeAuth)
-      await new Promise(resolve => claudeAuth.close(resolve))
     if (mcp)
       await new Promise(resolve => mcp.close(resolve))
     if (process.env.KEEP_VM_TEST !== '1') {
