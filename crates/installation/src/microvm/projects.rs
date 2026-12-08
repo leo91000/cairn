@@ -372,7 +372,8 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
 
     if record.source.is_none() {
         // Older direct publications have no trusted backing data to remount.
-        if restricted || record.read_only || lookup(target)?.is_none() {
+        let directory = lookup(target)?.ok_or_else(unavailable)?;
+        if restricted || record.read_only || mount_status(&directory)?.0 {
             return Err(unavailable());
         }
         return Ok(true);
@@ -407,6 +408,9 @@ pub async fn restore() -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    // This also runs between attempts on a retained guest. A visible
+    // initial record may belong to a publication whose sync failed.
+    sync_records().await?;
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name();
         let name = name.as_encoded_bytes();
@@ -424,6 +428,42 @@ pub async fn restore() -> Result<()> {
             && (record.read_only || !view.mounted)
         {
             view.apply(&record.path, record.read_only)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reapply project policy before generic binds can cover a saved placeholder.
+/// The caller serializes this with lazy project publication.
+pub async fn restore_with_read_only_paths<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Result<()> {
+    let mut static_paths = Vec::new();
+    for path in paths {
+        if tokio::fs::try_exists(record_file(path)).await? {
+            reopen(path, true).await?;
+        } else {
+            static_paths.push(path);
+        }
+    }
+
+    restore().await?;
+    for path in static_paths {
+        if !tokio::process::Command::new("mount")
+            .arg("--bind")
+            .arg(path)
+            .arg(path)
+            .status()
+            .await?
+            .success()
+            || !tokio::process::Command::new("mount")
+                .args(["-o", "remount,bind,ro"])
+                .arg(path)
+                .status()
+                .await?
+                .success()
+        {
+            return Err(Error::bad("Could not apply guest read-only policy."));
         }
     }
     Ok(())

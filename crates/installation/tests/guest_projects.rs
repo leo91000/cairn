@@ -193,8 +193,11 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     let moved = path.join("moved");
     unmount(&target).await;
     std::fs::rename(&target, &moved).unwrap();
-    assert!(projects::reopen(&target, false).await.is_err());
-    assert!(projects::reopen(&target, true).await.is_err());
+    // Healthy source-backed data can recreate a lost mountpoint.
+    assert!(projects::reopen(&target, false).await.unwrap());
+    assert_complete(&target);
+    unmount(&target).await;
+    std::fs::remove_dir(&target).unwrap();
     std::fs::create_dir(&target).unwrap();
     assert!(projects::reopen(&target, true).await.is_err());
     assert!(projects::reopen(&target, false).await.is_err());
@@ -215,7 +218,16 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
 
     let records = Path::new(RECORDS);
     let policy = record_path(&target);
-    assert!(projects::reopen(&target, true).await.unwrap());
+    // A resumed read-only plan also carries the existing project as an
+    // import. The project must mount its source before any generic bind.
+    let static_import = path.join("static-import");
+    std::fs::create_dir(&static_import).unwrap();
+    projects::restore_with_read_only_paths([target.as_path(), static_import.as_path()])
+        .await
+        .unwrap();
+    assert_complete(&target);
+    assert_read_only(&static_import);
+    unmount(&static_import).await;
     let restrictive_record = std::fs::read(&policy).unwrap();
     assert_read_only(&target);
 
@@ -300,6 +312,18 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     std::fs::create_dir(&legacy_target).unwrap();
     assert!(projects::reopen(&legacy_target, false).await.unwrap());
     assert!(projects::reopen(&legacy_target, true).await.is_err());
+    assert!(
+        Command::new("mount")
+            .arg("--bind")
+            .arg(&foreign)
+            .arg(&legacy_target)
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    assert!(projects::reopen(&legacy_target, false).await.is_err());
+    unmount(&legacy_target).await;
     std::fs::rename(&legacy_target, &moved).unwrap();
     assert!(projects::reopen(&legacy_target, false).await.is_err());
     std::fs::write(&legacy_target, "not a directory").unwrap();
@@ -384,7 +408,17 @@ async fn policy_persistence_failed_initial_commit_keeps_staged_data_recoverable(
         assert!(!target.exists());
         assert_complete(&source);
 
+        // A retained guest can read the policy again before reboot. A
+        // readable record alone must not publish the view if sync still fails.
         std::fs::set_permissions(records, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let parent = records.parent().unwrap();
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o311)).unwrap();
+        assert!(std::fs::read_dir(records).is_ok());
+        let reply = projects::restore().await;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(reply.is_err());
+        assert!(!target.exists());
+
         assert!(projects::reopen(&target, restricted).await.unwrap());
         assert_complete(&target);
         if restricted {
