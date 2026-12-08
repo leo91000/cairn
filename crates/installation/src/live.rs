@@ -428,7 +428,7 @@ fn scoped_run(db: &Db<'_>, scope: &Scope, chat: &Value) -> Result<Value> {
     if crate::conversation_lifecycle::require_active_run(db, &scope.id).is_err() {
         return Ok(Value::Null);
     }
-    crate::error::required(db.run(&scope.id)?, "Run not found")
+    crate::error::required(db.public_run(&scope.id)?, "Run not found")
 }
 
 fn read_page(

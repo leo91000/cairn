@@ -288,7 +288,9 @@ it like Stop, keeps the wait's result, session and workspace, and continues with
 result without pausing the conversation. If the saved environment is retired
 before the continuation can start, `environment_lost` reports the loss and retains
 the recorded observation. Chat and run reads report that outcome subject to the
-current wait permissions. A managed job's full receipt stays with the run.
+current wait permissions. Chat tools show bounded outcome previews. Read the
+complete authorized observation through `get_run` or `read_run_content` when it
+requires chunking. A managed job's full receipt stays with the run.
 [Scheduled waits](WAIT-FOR.md#tour-qui-ne-se-termine-pas)
 
 Chat summaries report

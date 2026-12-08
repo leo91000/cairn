@@ -286,13 +286,27 @@ impl Db<'_> {
     /// The public run view crosses the named unconverted node/chat boundary
     /// once here. History readers never inspect a generic run document.
     pub fn run_view(&self, id: &str) -> Result<Option<cairn_contracts::Run>> {
-        self.run_record(id)?
-            .map(|record| {
-                let mut run = record.wire()?;
-                crate::chats::continuation::project_retired_run_wait(self, &mut run)?;
-                Ok(serde_json::from_value(run)?)
-            })
-            .transpose()
+        Ok(self
+            .public_run(id)?
+            .map(serde_json::from_value)
+            .transpose()?)
+    }
+
+    pub(crate) fn public_run(&self, id: &str) -> Result<Option<Value>> {
+        if self.0.is_autocommit() {
+            let tx = rusqlite::Transaction::new_unchecked(
+                self.0,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            let result = Db(&tx).public_run(id)?;
+            tx.commit()?;
+            return Ok(result);
+        }
+        let Some(mut run) = self.run(id)? else {
+            return Ok(None);
+        };
+        crate::chats::continuation::project_retired_run_wait(self, &mut run)?;
+        Ok(Some(run))
     }
 
     pub fn run_state(&self, id: &str) -> Result<Option<RunState>> {

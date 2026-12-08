@@ -877,15 +877,22 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
             let response = common::read_json(response).await;
             assert_ne!(response["result"]["isError"], true, "{response}");
             let output = &response["result"]["structuredContent"]["result"];
-            let wakeup = if command == "get_chat" {
-                &output["chat"]["wakeup"]
+            if command == "get_chat" {
+                let wakeup = &output["chat"]["wakeup"];
+                assert_eq!(wakeup["observation"]["state"], result["state"]);
+                assert!(wakeup["observation"]["members"].is_null());
+                for index in 0..2 {
+                    assert_eq!(
+                        wakeup["members"][index]["observation"], result["members"][index]["result"],
+                        "{endpoint} {command}: {response}"
+                    );
+                }
             } else {
-                &output["run"]["run"]["wakeup"]
-            };
-            assert_eq!(
-                wakeup["observation"], *result,
-                "{endpoint} {command}: {response}"
-            );
+                assert_eq!(
+                    output["run"]["run"]["wakeup"]["observation"], *result,
+                    "{endpoint} {command}: {response}"
+                );
+            }
         }
     }
 }
@@ -985,6 +992,25 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
             .find(|chat| chat["id"] == f.chat)
             .unwrap();
     assert_eq!(listed["wakeup"]["members"], *members);
+    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+    for path in [format!("/api/runs/{}", f.run), "/api/runs".into()] {
+        let request = common::request("GET", &path)
+            .extension(InstallationIdentity::trusted(
+                InstallationRole::Owner,
+                "fixture-owner",
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let response = common::send(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let response = common::read_json(response).await;
+        let visible = if let Some(runs) = response.as_array() {
+            runs.iter().find(|run| run["id"] == f.run).unwrap()
+        } else {
+            &response
+        };
+        assert_eq!(visible["wakeup"]["members"], *members, "{path}");
+    }
 }
 
 #[tokio::test]

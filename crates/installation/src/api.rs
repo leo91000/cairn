@@ -241,7 +241,11 @@ async fn run_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result
             let task = input.query.get("taskId").cloned();
             s.store
                 .read(move |db| {
-                    let runs = db.runs(status.as_deref(), task.as_deref(), limit, offset, false)?;
+                    let mut runs =
+                        db.runs(status.as_deref(), task.as_deref(), limit, offset, false)?;
+                    for run in &mut runs {
+                        crate::chats::continuation::project_retired_run_wait(db, run)?;
+                    }
                     Ok(runs.into())
                 })
                 .await?
@@ -255,7 +259,12 @@ async fn run_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result
         ("POST", [kind @ ("chats" | "runs"), id, "timeline-content"]) => {
             crate::live::content(s, kind, id, input).await?
         }
-        ("GET", ["runs", id]) => s.store.run(id).await?,
+        ("GET", ["runs", id]) => {
+            let id = (*id).to_owned();
+            s.store
+                .read(move |db| crate::error::required(db.public_run(&id)?, "Run not found"))
+                .await?
+        }
         ("GET", ["runs", id, "events"]) => {
             s.store.run(id).await?;
             let after = input.number("after", 0, 0, i64::MAX)?;

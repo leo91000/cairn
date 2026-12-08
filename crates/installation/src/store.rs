@@ -708,20 +708,35 @@ impl Db<'_> {
             return Ok(result);
         }
         let (query, values) = Self::run_query(status, task, limit, offset, false);
-        let query = query.replacen("SELECT ", "SELECT runs.id,", 1);
+        let query = query.replacen(
+            "SELECT ",
+            "SELECT runs.id, coalesce(json_extract(runs.boundary,'$.environmentState')='expired',0),",
+            1,
+        );
         let mut wakeups = self.wakeups(false, None)?;
         let mut statement = self.0.prepare_cached(&query)?;
         statement
             .query_map(rusqlite::params_from_iter(values), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?
             .map(|row| {
-                let (id, mut data) = row?;
+                let (id, expired, mut data) = row?;
+                let wakeup = wakeups.remove(&id);
+                if expired && wakeup.is_some() {
+                    let mut run: Value = serde_json::from_str(&data)?;
+                    run["wakeup"] = serde_json::to_value(wakeup)?;
+                    crate::chats::continuation::project_retired_run_wait(self, &mut run)?;
+                    return Ok(serde_json::value::to_raw_value(&run)?);
+                }
                 // The SQL projection is an object. Append its typed continuation
                 // without decoding/re-encoding the unrelated run boundary.
                 data.pop();
                 data.push_str(",\"wakeup\":");
-                data.push_str(&serde_json::to_string(&wakeups.remove(&id))?);
+                data.push_str(&serde_json::to_string(&wakeup)?);
                 data.push('}');
                 Ok(serde_json::value::RawValue::from_string(data)?)
             })
