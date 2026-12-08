@@ -19,7 +19,7 @@ const hasManagedWorktrees = computed(() => {
       <span>Project<strong>{{ run.snapshot.projects?.map(project => project.name).join(', ') || run.snapshot.project?.name || 'Agent workspace' }}</strong></span><span>Duration<strong>{{ duration(run.startedAt, run.finishedAt) }}</strong></span><span>Model<strong>{{ run.snapshot.agent.model || 'Codex default' }}</strong></span>
     </div>
     <h3>Original instructions</h3>
-    <pre class="brief-text whitespace-pre-wrap text-xs leading-[1.9] text-muted">{{ run.snapshot.chat.prompt }}</pre>
+    <pre class="brief-text whitespace-pre-wrap text-xs leading-[1.9] text-muted">{{ run.snapshot.task.prompt }}</pre>
     <h3>Workspace</h3>
     <code>{{
       run.workspace

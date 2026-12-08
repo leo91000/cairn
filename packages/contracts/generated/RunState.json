@@ -140,10 +140,6 @@
         "null"
       ]
     },
-    "chatId": {
-      "description": "The conversation this run is a turn of.",
-      "type": "string"
-    },
     "createdAt": {
       "default": 0,
       "format": "int64",
@@ -233,6 +229,9 @@
       "default": "",
       "type": "string"
     },
+    "taskId": {
+      "type": "string"
+    },
     "workspace": {
       "default": null,
       "type": [
@@ -251,7 +250,7 @@
   },
   "required": [
     "id",
-    "chatId",
+    "taskId",
     "projectId",
     "status",
     "createdAt",

@@ -1528,7 +1528,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
         if let Some(marker) = run.get("delegatedProject") {
             assert_eq!(marker, &json!({ "project": project }));
             assert!(!run.to_string().contains("fixture ' chosen"));
-            let chat = text(&run, "chatId");
+            let chat = text(&run, "taskId");
             run["delegatedProject"] =
                 f.s.store
                     .kv(&format!("delegated-project:{chat}"))

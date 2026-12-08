@@ -246,7 +246,7 @@ fn require_run(db: &Db<'_>, identity: &InstallationIdentity, id: &str) -> Result
     }
     let run = required(db.run(id)?, "Run not found")?;
     // An earlier run of a conversation still follows the conversation.
-    if let Some(chat) = db.conversation(text(&run, "chatId"))? {
+    if let Some(chat) = db.conversation(text(&run, "taskId"))? {
         return Ok(require(uses_chat(db, identity, &chat)?, member(identity)));
     }
     require_agent(db, identity, crate::nodes::run_agent(&run))
@@ -743,7 +743,7 @@ mod tests {
                 }))?)?;
                 db.add_run_fixture(&json!({
                     "id": "run",
-                    "chatId": "task",
+                    "taskId": "task",
                     "status": "succeeded",
                     "snapshot": { "agent": { "id": reviewer_id } },
                 }))?;

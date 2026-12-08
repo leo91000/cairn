@@ -190,7 +190,7 @@ async fn historical_rotation_fixture(aggregate: bool) {
             .is_ready()
     );
     let id = crate::config::id();
-    let row = json!({ "id": id, "chatId": id, "status": "running" });
+    let row = json!({ "id": id, "taskId": id, "status": "running" });
     let lease = Lease {
         account_id: account.id.clone(),
         provider: Provider::Codex,

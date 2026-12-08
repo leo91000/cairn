@@ -41,7 +41,7 @@ fn summarized_run(index: usize, run: &str) -> Value {
     };
     json!({
         "id": run,
-        "chatId": id(),
+        "taskId": id(),
         "projectId": null,
         "status": status,
         "createdAt": 1,
@@ -319,7 +319,7 @@ async fn run_transitions_from_two_connections_preserve_each_others_fields() {
     let run_id = id();
     let run = json!({
         "id": run_id,
-        "chatId": id(),
+        "taskId": id(),
         "status": RunStatus::Queued,
         "createdAt": now(),
     });
@@ -437,7 +437,7 @@ async fn concurrent_messages_and_answers_are_idempotent_and_survive_restart() {
     let run_id = id();
     let run = json!({
         "id": run_id,
-        "chatId": chat_id,
+        "taskId": chat_id,
         "projectId": null,
         "status": RunStatus::Running,
         "createdAt": now(),

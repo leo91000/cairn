@@ -24,15 +24,15 @@ async fn preparation_fixture(root: &Path) -> (Arc<Service>, Value) {
         .unwrap();
     let id = crate::config::id();
     let record = json!({
-        "id": id, "chatId": id, "status": "running",
-        "snapshot": { "agent": agent, "chat": { "id": id }, "projects": [] },
+        "id": id, "taskId": id, "status": "running",
+        "snapshot": { "agent": agent, "task": { "id": id }, "projects": [] },
     });
     let run = service
         .store
         .transaction(move |db| {
             let run = db.add_run_fixture(&record)?;
             db.save_conversation_boundary(
-                &json!({ "id": record["chatId"], "runId": record["id"] }),
+                &json!({ "id": record["taskId"], "runId": record["id"] }),
             )?;
             Ok(run)
         })
@@ -1882,7 +1882,7 @@ async fn initial_preparation_rechecks_revocation_between_remote_lookup_and_clone
         );
     }
     let project = crate::config::id();
-    run["snapshot"]["chat"]["projectId"] = project.clone().into();
+    run["snapshot"]["task"]["projectId"] = project.clone().into();
     run["snapshot"]["projects"] = json!([{
         "id": project, "name": "Revoked project", "path": source,
         "sourceMode": "remote", "baseBranch": "main",
@@ -2217,7 +2217,7 @@ async fn active_clean_exit_requires_managed_provider_completion() {
     for backend in ["native", "firecracker", "shared"] {
         for completed in [false, true] {
             let id = crate::config::id();
-            let run_fixture = json!({ "id": id, "chatId": id, "status": "running" });
+            let run_fixture = json!({ "id": id, "taskId": id, "status": "running" });
             service
                 .store
                 .transaction(move |db| db.add_run_fixture(&run_fixture).map(|_| ()))

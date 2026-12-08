@@ -65,8 +65,7 @@ function valid(value: CachedHistory): boolean {
 const DATABASE = 'cairn-history-v3'
 // Raise when the saved run, conversation or list shapes change: upgrading drops every
 // entry, list included, which pages rendered from before the change cannot read.
-// 2: runs name their conversation chat, deletion has no trash, and an expired
-// environment is a flag.
+// 2: deletion has no trash, and an expired environment is a flag.
 const SHAPE = 2
 
 function db() {

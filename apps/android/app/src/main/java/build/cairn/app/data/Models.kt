@@ -61,7 +61,7 @@ val Run.stoppable
     get() = active || (status == "succeeded" && recoveryPending && nativeCleanupPending == true)
 
 val Run.title
-    get() = chatTitle.ifBlank { snapshot?.chat?.title.orEmpty() }.ifBlank { "Exécution" }
+    get() = taskName.ifBlank { snapshot?.task?.name.orEmpty() }.ifBlank { "Exécution" }
 
 typealias RunEvent = build.cairn.contracts.RunEvent
 

@@ -37,7 +37,7 @@ abstract class SavedConversationCases {
                     id = "run",
                     status = "succeeded",
                     finishedAt = 20,
-                    chatId = "",
+                    taskId = "",
                 )
             val chat =
                 Chat(

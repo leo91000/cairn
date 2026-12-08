@@ -6674,14 +6674,6 @@
     "ListRunsInput": {
       "additionalProperties": false,
       "properties": {
-        "chatId": {
-          "default": null,
-          "format": "uuid",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "limit": {
           "default": 20,
           "format": "uint16",
@@ -6703,13 +6695,21 @@
             "string",
             "null"
           ]
+        },
+        "taskId": {
+          "default": null,
+          "format": "uuid",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
         "limit",
         "offset",
         "status",
-        "chatId"
+        "taskId"
       ],
       "type": "object"
     },
@@ -13785,14 +13785,6 @@
           ],
           "default": null
         },
-        "chatId": {
-          "description": "The conversation this run is a turn of.",
-          "type": "string"
-        },
-        "chatTitle": {
-          "default": "",
-          "type": "string"
-        },
         "contextUsage": {
           "anyOf": [
             {
@@ -14038,6 +14030,13 @@
           ],
           "default": null
         },
+        "taskId": {
+          "type": "string"
+        },
+        "taskName": {
+          "default": "",
+          "type": "string"
+        },
         "unread": {
           "default": false,
           "type": "boolean"
@@ -14087,39 +14086,8 @@
       },
       "required": [
         "id",
-        "chatId",
+        "taskId",
         "status"
-      ],
-      "type": "object"
-    },
-    "RunChatSnapshot": {
-      "description": "Frozen conversation prompt and identity metadata captured in a run snapshot.",
-      "properties": {
-        "agentId": {
-          "default": "",
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "projectId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "prompt": {
-          "default": "",
-          "type": "string"
-        },
-        "title": {
-          "default": "",
-          "type": "string"
-        }
-      },
-      "required": [
-        "id"
       ],
       "type": "object"
     },
@@ -14408,9 +14376,6 @@
     },
     "RunPreview": {
       "properties": {
-        "chatId": {
-          "type": "string"
-        },
         "createdAt": {
           "format": "int64",
           "type": "integer"
@@ -14441,11 +14406,14 @@
         "status": {
           "pattern": "^(queued|running|waiting|succeeded|failed|cancelled|interrupted)$",
           "type": "string"
+        },
+        "taskId": {
+          "type": "string"
         }
       },
       "required": [
         "id",
-        "chatId",
+        "taskId",
         "projectId",
         "status",
         "createdAt",
@@ -14514,9 +14482,6 @@
           },
           "type": "array"
         },
-        "chat": {
-          "$ref": "#/definitions/RunChatSnapshot"
-        },
         "delegation": {
           "default": null,
           "type": [
@@ -14557,10 +14522,13 @@
             "$ref": "#/definitions/RunSkill"
           },
           "type": "array"
+        },
+        "task": {
+          "$ref": "#/definitions/RunTaskSnapshot"
         }
       },
       "required": [
-        "chat",
+        "task",
         "agent"
       ],
       "type": "object"
@@ -14612,10 +14580,6 @@
             "integer",
             "null"
           ]
-        },
-        "chatId": {
-          "description": "The conversation this run is a turn of.",
-          "type": "string"
         },
         "createdAt": {
           "default": 0,
@@ -14706,6 +14670,9 @@
           "default": "",
           "type": "string"
         },
+        "taskId": {
+          "type": "string"
+        },
         "workspace": {
           "default": null,
           "type": [
@@ -14724,7 +14691,7 @@
       },
       "required": [
         "id",
-        "chatId",
+        "taskId",
         "projectId",
         "status",
         "createdAt",
@@ -14746,6 +14713,37 @@
         "capacityWaitUntil",
         "retry",
         "requestedBy"
+      ],
+      "type": "object"
+    },
+    "RunTaskSnapshot": {
+      "description": "Frozen conversation prompt and identity metadata captured in a run snapshot.",
+      "properties": {
+        "agentId": {
+          "default": "",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "default": "",
+          "type": "string"
+        },
+        "projectId": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
       ],
       "type": "object"
     },

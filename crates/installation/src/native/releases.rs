@@ -24,7 +24,7 @@ const TOOLS_SIZE: u64 = 768 * 1024 * 1024;
 const NATIVE_HOST_PROTOCOL: u64 = 3;
 /// Recorded as the node's update error while its supervisor asks for releases
 /// without naming the current host protocol.
-pub(crate) const OUTDATED_SUPERVISOR: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command once to refresh it.";
+pub(crate) const OUTDATED_SUPERVISOR: &str = "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle.";
 
 async fn artifact_digest(path: &str, maximum: u64) -> Result<(String, u64)> {
     let mut file = tokio::fs::File::open(path).await?;

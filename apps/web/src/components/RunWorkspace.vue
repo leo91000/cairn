@@ -149,7 +149,7 @@ async function copy() {
         <Icon :name="ArrowLeft" :size="16" />{{ back.label }}
       </RouterLink>
       <div v-if="run" class="flex flex-wrap items-center justify-end gap-2">
-        <RouterLink :to="`/chats/${run.chatId}`" class="text-sm text-accent">
+        <RouterLink :to="`/chats/${run.taskId}`" class="text-sm text-accent">
           Open chat
         </RouterLink>
         <UiButton v-if="canStopRun(run) || waiting" variant="danger-outline" @click="confirm = true">
@@ -166,8 +166,8 @@ async function copy() {
     <template v-if="run">
       <div class="page-heading flex items-center justify-between gap-5 mb-[27px] phone:gap-2.5 phone:flex-wrap phone:mb-[21px]">
         <div>
-          <h1 :title="run.snapshot.chat.title">
-            {{ run.snapshot.chat.title }}
+          <h1 :title="run.snapshot.task.name">
+            {{ run.snapshot.task.name }}
           </h1>
           <div class="run-title-meta flex items-center gap-3 mt-3.5 text-subtle text-xs phone:flex-wrap phone:text-xs">
             <Status :status="runDisplayStatus(run)" /><Outcome :outcome="run.outcome" :status="run.status" /><span v-if="run.accountName">{{ run.accountName }}</span><span>{{ run.snapshot.agent.name }} · {{ date(run.createdAt) }}</span>
@@ -235,7 +235,7 @@ async function copy() {
           :suspended="suspended"
           :agent-id="run.snapshot.agent.id"
           :agent="run.snapshot.agent.name"
-          :chat-title="run.snapshot.chat.title"
+          :task="run.snapshot.task.name"
           :more="live.hasOlder.value"
           :loading-older="live.loadingOlder.value"
           :older-error="live.olderError.value"

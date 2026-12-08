@@ -208,7 +208,7 @@ class SignalPresentationTest {
                             id = "r1",
                             status = "running",
                             startedAt = 100,
-                            chatId = "",
+                            taskId = "",
                         ),
                     updatedAt = 4,
                 ),
@@ -248,7 +248,7 @@ class SignalPresentationTest {
                             accountWaitReason =
                                 "Connect a Claude Code account in Connections before running this agent.",
                             accountRequired = "claude",
-                            chatId = "",
+                            taskId = "",
                         ),
                 ),
                 Chat(

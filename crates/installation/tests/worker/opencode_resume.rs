@@ -279,7 +279,7 @@ async fn vm_agents_call_workspace_tools_through_their_run_channel_without_a_publ
         hold: std::sync::atomic::AtomicBool::new(false),
     });
     // A token granted to another run of the same installation.
-    let other_run = json!({ "id": id(), "chatId": id(), "status": "succeeded", "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } } });
+    let other_run = json!({ "id": id(), "taskId": id(), "status": "succeeded", "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } } });
     let admitted = other_run.clone();
     fixture
         .service

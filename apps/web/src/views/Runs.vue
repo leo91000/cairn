@@ -144,7 +144,7 @@ onBeforeUnmount(() => clearInterval(timer))
         <tr v-for="run in runs" :key="run.id">
           <td>
             <RouterLink :to="`/runs/${run.id}`" class="table-name font-[550] text-ink">
-              {{ run.chatTitle }}
+              {{ run.taskName }}
             </RouterLink><small>{{ run.agentName }}</small>
           </td>
           <td data-label="Outcome">
@@ -160,7 +160,7 @@ onBeforeUnmount(() => clearInterval(timer))
             <RouterLink
               :to="`/runs/${run.id}`"
               :class="twMerge(iconButton, 'icon-button')"
-              :aria-label="`View ${run.chatTitle}`"
+              :aria-label="`View ${run.taskName}`"
             >
               <Icon :name="ArrowUpRight" :size="18" />
             </RouterLink>

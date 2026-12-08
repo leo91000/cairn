@@ -2039,7 +2039,7 @@ function key(event: KeyboardEvent) {
             :suspended="suspended"
             :agent-id="detail?.agentId || selectedAgent?.id"
             :agent="detail?.agentName || selectedAgent?.name || 'Main agent'"
-            :chat-title="detail?.title || 'New conversation'"
+            :task="detail?.title || 'New conversation'"
             :more="live.hasOlder.value"
             :loading-older="live.loadingOlder.value"
             :older-error="live.olderError.value"

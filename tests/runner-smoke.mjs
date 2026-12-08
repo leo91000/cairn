@@ -288,6 +288,8 @@ console.log('probe.done');
     if (process.env.CAIRN_UDP_ONLY === '1')
       return
     const initialHealth = await (await api('/health')).json()
+    // An installed protocol-2 host checks this before it replaces itself.
+    assert.equal(initialHealth.nodeProtocol, 2)
     assert.equal(initialHealth.sharedResources, true)
     assert.equal(initialHealth.budget.slots, 5)
     const originalBudget = initialHealth.budget

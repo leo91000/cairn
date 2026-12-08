@@ -87,7 +87,7 @@ impl App {
         let run = id();
         let record = json!({
             "id": run,
-            "chatId": task,
+            "taskId": task,
             "status": status,
             "createdAt": now(),
             "finishedAt": now(),
@@ -344,7 +344,7 @@ async fn marking_as_read_accepts_only_conversations() {
     for items in [
         json!([]),
         json!([{ "target": { "kind": "agent", "agentId": id() }, "finishedAt": at }]),
-        json!([{ "target": { "kind": "mission", "chatId": id() }, "finishedAt": at }]),
+        json!([{ "target": { "kind": "mission", "taskId": id() }, "finishedAt": at }]),
         json!([chat_read("not-a-uuid", &at)]),
         json!([format!("chat:{}", id())]),
         json!([chat_read(&id(), &json!(0))]),

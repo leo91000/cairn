@@ -116,6 +116,10 @@ internal fun savedIsCurrent(saved: CachedHistory, chats: List<Chat>?): Boolean {
         known.updatedAt <= chat.updatedAt
 }
 
+internal fun chatDeletionConfirmed(chat: Chat?, live: LiveSnapshot): Boolean =
+    chat?.lifecycle in listOf("deleted", "purging") ||
+        (live.httpStatus == 404 && live.error == "Chat not found")
+
 @Composable
 internal fun ChatPage(
     vm: CairnViewModel,
@@ -257,10 +261,11 @@ internal fun ChatPage(
             rise.animateTo(0f, tween(520, easing = FastOutSlowInEasing))
         } else rise.snapTo(0f)
     }
+    var deletionObserved by rememberSaveable(draftKey) { mutableStateOf(false) }
     fun persistDraft() {
         // As on the web, a conversation observed deleted, by anyone, takes its draft along.
-        if (id != null && chat != null && chat.lifecycle != "active") {
-            vm.chatDrafts.remove(id)
+        if (deletionObserved) {
+            vm.chatDrafts.remove(draftKey)?.let { vm.files.discard(it.attachments) }
             return
         }
         if (vm.state.value.session.authenticated && !vm.state.value.signingOut)
@@ -279,7 +284,10 @@ internal fun ChatPage(
                     speed,
                 )
     }
-    SideEffect { persistDraft() }
+    SideEffect {
+        if (id != null && chatDeletionConfirmed(chat, live)) deletionObserved = true
+        persistDraft()
+    }
     DisposableEffect(draftKey) { onDispose { persistDraft() } }
     LaunchedEffect(chat?.messages, live.entries) {
         outgoing?.let { pending ->

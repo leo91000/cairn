@@ -210,7 +210,7 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
     for run in [&chat_run, &earlier_run] {
         let record = json!({
             "id": run,
-            "chatId": chat,
+            "taskId": chat,
             "createdAt": 0,
             "status": "failed",
             "nativeProvenanceUnknown": true,
@@ -418,7 +418,7 @@ async fn a_delegated_task_follows_its_requesting_conversation_until_it_is_delete
     let delegated_run = cairn_installation::config::id();
     let run = json!({
         "id": delegated_run,
-        "chatId": delegated["id"],
+        "taskId": delegated["id"],
         "createdAt": 0,
         "status": "failed",
         "snapshot": { "agent": { "id": MAIN_AGENT_ID } },

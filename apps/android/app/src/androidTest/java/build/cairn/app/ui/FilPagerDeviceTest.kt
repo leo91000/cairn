@@ -68,7 +68,7 @@ class FilPagerDeviceTest {
                         id = "live-run",
                         status = "running",
                         startedAt = now - 14 * 60_000,
-                        chatId = "",
+                        taskId = "",
                     ),
                 updatedAt = now - 120_000,
             ),

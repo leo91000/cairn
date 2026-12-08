@@ -11,7 +11,7 @@ class SavedConversationTest {
             id = "run",
             status = "succeeded",
             finishedAt = 20,
-            chatId = "",
+            taskId = "",
         )
     private val chat = Chat(id = "chat", runId = "run", updatedAt = 10, status = "succeeded")
 
@@ -40,6 +40,22 @@ class SavedConversationTest {
     @Test
     fun `a conversation the Fil no longer lists may be deleted and is outdated`() {
         assertFalse(savedIsCurrent(saved(), listOf(chat.copy(id = "other"))))
+    }
+
+    @Test
+    fun `deletion is confirmed by lifecycle or the conversation not found response`() {
+        assertTrue(chatDeletionConfirmed(chat.copy(lifecycle = "deleted"), LiveSnapshot()))
+        assertTrue(chatDeletionConfirmed(chat.copy(lifecycle = "purging"), LiveSnapshot()))
+        assertTrue(
+            chatDeletionConfirmed(null, LiveSnapshot(httpStatus = 404, error = "Chat not found"))
+        )
+        assertFalse(chatDeletionConfirmed(chat, LiveSnapshot()))
+        assertFalse(
+            chatDeletionConfirmed(null, LiveSnapshot(httpStatus = 404, error = "Not found"))
+        )
+        assertFalse(
+            chatDeletionConfirmed(null, LiveSnapshot(httpStatus = 403, error = "Chat not found"))
+        )
     }
 
     @Test

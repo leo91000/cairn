@@ -344,7 +344,7 @@ fn agent_run(run: &str, agent: &str) -> Value {
 fn run_record(run: &str, status: RunStatus) -> Value {
     json!({
         "id": run,
-        "chatId": "fixture",
+        "taskId": "fixture",
         "createdAt": 0,
         "status": status,
         "nativeProvenanceUnknown": true,
@@ -545,7 +545,7 @@ async fn component_version_mismatches_are_explicitly_rejected() {
         );
         let (run_id, attempt) = (id(), id());
         let mut run = run_record(&run_id, RunStatus::Queued);
-        run["chatId"] = run_id.clone().into();
+        run["taskId"] = run_id.clone().into();
         run["snapshot"] = json!({ "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } });
         run["isolated"] = true.into();
         run["resources"] = limits(1, 512, 1024);
@@ -1269,7 +1269,7 @@ async fn workspace_seed_omits_projects_only_for_an_explicit_vm_resume() {
     ] {
         let (run, attempt) = (id(), id());
         let mut record = run_record(&run, RunStatus::Running);
-        record["chatId"] = run.clone().into();
+        record["taskId"] = run.clone().into();
         record["snapshot"] = json!({"agent":{"id":MAIN_AGENT_ID}});
         owner.add_run_fixture(&record).await;
         owner
@@ -1531,7 +1531,7 @@ async fn node_preparations_isolate_conversations_and_coalesce_duplicate_attempts
     for _ in 0..2 {
         let (run, attempt) = (id(), id());
         let mut record = run_record(&run, RunStatus::Running);
-        record["chatId"] = run.clone().into();
+        record["taskId"] = run.clone().into();
         record["snapshot"] = json!({"agent":{"id":MAIN_AGENT_ID}});
         owner.add_run_fixture(&record).await;
         owner
@@ -2339,7 +2339,7 @@ async fn a_remote_only_agent_prepares_a_private_vm_without_a_local_controller() 
             },
             "projects": [],
             "skills": [],
-            "chat": {},
+            "task": {},
         },
     });
     owner.put("agents", run["snapshot"]["agent"].clone()).await;
@@ -2639,7 +2639,7 @@ async fn remote_vm_agents_reach_workspace_tools_only_through_their_node_session(
     let snapshot = json!({ "agent": { "id": MAIN_AGENT_ID, "provider": "codex", "access": { "nodes": [node] } } });
     let mut record = run_record(&run, RunStatus::Running);
     record["snapshot"] = snapshot.clone();
-    record["chatId"] = id().into();
+    record["taskId"] = id().into();
     common::run_fixture::add_conversation_run_fixture(&owner.service.store, &mut record).await;
     owner
         .set_checkpoint(&run, json!({ "nodeId": node, "runnerId": attempt }))
@@ -2707,7 +2707,7 @@ async fn remote_vm_agents_reach_workspace_tools_only_through_their_node_session(
     }
     // Another run in progress on the same installation.
     let mut other_run = run_record(&id(), RunStatus::Running);
-    other_run["chatId"] = id().into();
+    other_run["taskId"] = id().into();
     other_run["snapshot"] = snapshot;
     common::run_fixture::add_conversation_run_fixture(&owner.service.store, &mut other_run).await;
     let other = owner

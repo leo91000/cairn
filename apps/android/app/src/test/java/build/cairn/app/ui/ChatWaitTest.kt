@@ -344,7 +344,7 @@ class ChatWaitTest {
                 .Run(
                     id = "mission",
                     status = "waiting",
-                    chatId = "",
+                    taskId = "",
                 )
                 .active
         )
@@ -722,7 +722,7 @@ class ChatWaitTest {
                     Run(
                         id = "run",
                         status = "succeeded",
-                        chatId = "",
+                        taskId = "",
                     ),
                 wakeup = wakeup(),
             )
@@ -734,7 +734,7 @@ class ChatWaitTest {
                         Run(
                             id = "run",
                             status = "failed",
-                            chatId = "",
+                            taskId = "",
                         )
                 )
             )
@@ -771,7 +771,7 @@ class ChatWaitTest {
             Run(
                 id = "run",
                 status = "succeeded",
-                chatId = "",
+                taskId = "",
             )
         val answered =
             wakeup(checks, 9000)
@@ -873,7 +873,7 @@ class ChatWaitTest {
             Run(
                 id = "run",
                 status = "succeeded",
-                chatId = "",
+                taskId = "",
             )
         val feed =
             buildFeed(

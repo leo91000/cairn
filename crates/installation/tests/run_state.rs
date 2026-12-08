@@ -6,7 +6,7 @@ use serde_json::json;
 fn state(id: &str, task: &str) -> RunState {
     serde_json::from_value(json!({
         "id": id,
-        "chatId": task,
+        "taskId": task,
         "status": "queued",
         "createdAt": 1,
     }))
@@ -268,10 +268,10 @@ async fn summaries_keep_frozen_names_and_accept_runs_without_a_snapshot() {
         .transaction(|db| {
             db.admit_run(&state("without", "one"), None, &json!({}))?;
             let mut snapshot: cairn_contracts::RunSnapshot = serde_json::from_value(json!({
-                "chat": {
+                "task": {
                     "id": "00000000-0000-4000-8000-000000000003",
                     "agentId": "00000000-0000-4000-8000-000000000001",
-                    "title": "Frozen conversation",
+                    "name": "Frozen conversation",
                     "prompt": "Inspect",
                 },
                 "agent": {
@@ -292,7 +292,7 @@ async fn summaries_keep_frozen_names_and_accept_runs_without_a_snapshot() {
                 serde_json::from_value::<cairn_contracts::Run>(summary.clone()).unwrap();
             }
             let summary = summaries.iter().find(|run| run["id"] == "with").unwrap();
-            assert_eq!(summary["chatTitle"], "Frozen conversation");
+            assert_eq!(summary["taskName"], "Frozen conversation");
             assert_eq!(summary["agentName"], "Frozen agent");
             snapshot.agent.settings.name = "Replacement snapshot".into();
             db.change_run(

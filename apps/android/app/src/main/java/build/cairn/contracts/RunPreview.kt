@@ -6,13 +6,13 @@ import kotlinx.serialization.Serializable
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class RunPreview(
-    val chatId: String,
     val createdAt: Long,
     val finishedAt: Long?,
     val id: String,
     val projectId: String?,
     val startedAt: Long?,
     val status: String,
+    val taskId: String,
 ) {
     init {
         require(

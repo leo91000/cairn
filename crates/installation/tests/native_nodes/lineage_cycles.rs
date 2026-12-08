@@ -703,7 +703,7 @@ async fn a_child_cannot_create_a_cycle_when_resuming_its_conversation_origin() {
     let origin = Actor {
         chat: f
             .service
-            .conversation_boundary(text(&run, "chatId"))
+            .conversation_boundary(text(&run, "taskId"))
             .await
             .unwrap(),
         run,

@@ -89,12 +89,12 @@ const V42_REWRITES: &[(&str, &str)] = &[
         r#"mission-run={"storage":{"mode":"native"}} run={"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","storage":{"mode":"vm-image","localBytes":4096},"environmentExpired":true}"#,
     ),
     (
-        "SELECT group_concat(id || ':' || chat_id || ':' || chat_title, ' ') FROM (SELECT * FROM runs ORDER BY id)",
+        "SELECT group_concat(id || ':' || chat_id || ':' || chat_title) FROM (SELECT * FROM runs ORDER BY id)",
         "mission-run:mission:Mission run:00000000-0000-4000-8000-000000000001:",
     ),
     (
-        "SELECT json_object('chatId',data ->> '$.chatId','chatTitle',summary_data ->> '$.chatTitle','title',data ->> '$.snapshot.chat.title') FROM run_views WHERE id='mission-run'",
-        r#"{"chatId":"mission","chatTitle":"Mission","title":"Mission"}"#,
+        "SELECT json_object('taskId',data ->> '$.taskId','taskName',summary_data ->> '$.taskName','name',data ->> '$.snapshot.task.name') FROM run_views WHERE id='mission-run'",
+        r#"{"taskId":"mission","taskName":"Mission","name":"Mission"}"#,
     ),
 ];
 
@@ -163,7 +163,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         ),
         (
             "SELECT snapshot FROM runs WHERE id='mission-run'",
-            r#"{"agent":{"id":"agent","name":"Agent","provider":"codex"},"chat":{"id":"mission","title":"Mission"}}"#,
+            r#"{"task":{"id":"mission","name":"Mission"},"agent":{"id":"agent","name":"Agent","provider":"codex"}}"#,
         ),
         (
             "SELECT chat_title || '/' || agent_name || '/' || provider FROM runs WHERE id='mission-run'",
@@ -257,6 +257,61 @@ fn every_supported_version_upgrades_to_the_fresh_schema() {
             assert_eq!(read(&migrated, sql), expected, "from v{version}: {sql}");
         }
     }
+}
+
+#[test]
+fn upgrade_preserves_background_job_receipts_and_recovery_notices() {
+    use cairn_installation::background_jobs::{DiskRecovery, Outcome};
+
+    let directory = database_at(41);
+    let path = directory.path().join("manager.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        r#"
+        INSERT INTO background_jobs(request_id,run_id,attempt_id,job_id,payload_hash,outcome)
+        VALUES('request','run','attempt','job','hash','{
+            "state":"finished",
+            "receipt":{"exitCode":28,"signal":null,"elapsedMs":500,"stopped":false,
+                       "timedOut":false,"logTail":"No space left on device","logTruncated":false},
+            "diskError":true,"diskRecovery":{"state":"unsupported"},"receiptObservedAt":123
+        }');
+        INSERT INTO events(run_id,created_at,type,text,payload)
+        VALUES('run',123,'engine.notice','Disk notice',
+               '{"diskRecovery":{"state":"unsupported"},"diskRecoveryId":"notice"}');
+        "#,
+    )
+    .unwrap();
+    drop(db);
+
+    store_migration::upgrade_copy(directory.path()).unwrap();
+    let db = Connection::open(&path).unwrap();
+    let outcome = read(&db, "SELECT outcome FROM background_jobs");
+    match serde_json::from_str::<Outcome>(&outcome).unwrap() {
+        Outcome::Finished {
+            disk_error: Some(true),
+            disk_recovery: Some(DiskRecovery::CapacityUnavailable),
+            receipt,
+        } => {
+            assert_eq!(receipt.exit_code, Some(28));
+            assert_eq!(receipt.log_tail, "No space left on device");
+        }
+        other => panic!("unexpected recovered outcome: {other:?}"),
+    }
+    assert_eq!(
+        read(
+            &db,
+            "SELECT outcome -> '$.receiptObservedAt' FROM background_jobs"
+        ),
+        "123"
+    );
+    let notice = read(
+        &db,
+        "SELECT payload -> '$.diskRecovery' FROM events WHERE type='engine.notice'",
+    );
+    assert_eq!(
+        serde_json::from_str::<DiskRecovery>(&notice).unwrap(),
+        DiskRecovery::CapacityUnavailable
+    );
 }
 
 #[test]

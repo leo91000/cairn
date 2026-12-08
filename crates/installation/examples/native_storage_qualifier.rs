@@ -98,7 +98,7 @@ async fn dispatch(s: &Arc<Service>, requests: &AtomicU64, command: &Value) -> Re
             agent["access"]["nodes"] = json!([nodes::LOCAL_NODE_ID]);
             s.store.put_agent_fixture(agent.clone()).await?;
             let run = json!({
-                "id": run_id, "chatId": id(), "projectId": "", "status": "succeeded", "createdAt": now(),
+                "id": run_id, "taskId": id(), "projectId": "", "status": "succeeded", "createdAt": now(),
                 "isolated": true, "nodeId": nodes::LOCAL_NODE_ID, "executionBackend": "native",
                 "nativePrincipals": [TRUSTED], "nativeAuthorityNodes": [nodes::LOCAL_NODE_ID],
                 "nativeProvenanceUnknown": false, "snapshot": { "agent": agent }, "storage": { "mode": "native" }

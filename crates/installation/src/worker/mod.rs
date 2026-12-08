@@ -563,7 +563,7 @@ mod tests {
                     ("attempt-bound", false, true),
                 ] {
                     db.add_run_fixture(&json!({
-                        "id": id, "chatId": id, "status": "queued", "sessionId": "session",
+                        "id": id, "taskId": id, "status": "queued", "sessionId": "session",
                         "retry": retry, "recoveryPending": recovery_pending,
                     }))?;
                     let mut saved = checkpoint::RunCheckpoint::from_value(json!({
@@ -625,7 +625,7 @@ mod tests {
                 let agent_snapshot = db.agent_snapshot(&agent.id.to_string())?.unwrap();
                 let run = db.add_run_fixture(
                     &json!({
-                        "id": "run", "chatId": "chat", "status": "succeeded",
+                        "id": "run", "taskId": "chat", "status": "succeeded",
                         "sessionId": "saved-session", "snapshot": {"agent": agent_snapshot},
                         "chatExecution": {"messageId": "previous-turn", "text": "Wait", "attachments": []},
                     }),
@@ -637,7 +637,7 @@ mod tests {
                 if expired {
                     let target = crate::config::id();
                     db.add_run_fixture(&json!({
-                        "id": target, "chatId": "target", "status": "succeeded", "finishedAt": at,
+                        "id": target, "taskId": "target", "status": "succeeded", "finishedAt": at,
                     }))?;
                     wakeup["condition"] = json!({"type": "run_finished", "runId": target});
                     wakeup["createdAt"] = (deadline - 100).into();
@@ -687,7 +687,7 @@ mod tests {
                 let deadline = now() + 60_000;
                 for (id, session) in [("held", Some("saved-session")), ("fresh", None)] {
                     db.add_run_fixture(
-                        &json!({"id":id, "chatId":id, "status":"queued", "sessionId":session}),
+                        &json!({"id":id, "taskId":id, "status":"queued", "sessionId":session}),
                     )?;
                     let mut saved = checkpoint::RunCheckpoint::fresh(None);
                     saved.runner_id = Some(Some(format!("{id}-attempt")));
@@ -741,7 +741,7 @@ mod tests {
                 ] {
                     let chat_id = format!("chat-{id}");
                     db.add_run_fixture(&json!({
-                    "id": id, "chatId": chat_id, "status": "running",
+                    "id": id, "taskId": chat_id, "status": "running",
                     "chatExecution": {"messageId": "current", "text": "Work", "attachments": []},
                 }))?;
                     db.save_conversation_boundary(&json!({"id": chat_id, "runId": id}))?;
@@ -791,7 +791,7 @@ mod tests {
         store
             .transaction(|db| {
                 db.add_run_fixture(
-                &json!({"id":"held", "chatId":"task", "status":"queued", "recoveryPending":true}),
+                &json!({"id":"held", "taskId":"task", "status":"queued", "recoveryPending":true}),
             )?;
                 let mut saved = checkpoint::RunCheckpoint::fresh(None);
                 saved.runner_id = Some(Some("attempt".into()));
@@ -828,7 +828,7 @@ mod tests {
             .transaction(|db| {
                 let finished_at = now() - 2_000;
                 db.add_run_fixture(&json!({
-                "id": "closing", "chatId": "chat", "status": "succeeded", "finishedAt": finished_at,
+                "id": "closing", "taskId": "chat", "status": "succeeded", "finishedAt": finished_at,
                 "chatExecution": {"messageId": "previous", "text": "Work", "attachments": []},
             }))?;
                 db.save_conversation_boundary(&json!({"id": "chat", "runId": "closing"}))?;
@@ -876,7 +876,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
         store.transaction(|db| {
-            db.add_run_fixture(&json!({ "id": "run", "chatId": "task", "status": "succeeded", "createdAt": 0, "environmentExpiredAt": 1 }))?;
+            db.add_run_fixture(&json!({ "id": "run", "taskId": "task", "status": "succeeded", "createdAt": 0, "environmentExpiredAt": 1 }))?;
             checkpoint::RunCheckpoint { runner_id: Some(Some("bound".into())), ..Default::default() }.store_in(db, "run")?;
             for (attempt, leased) in [("unclaimed", false), ("bound", false), ("leased", true)] {
                 db.put_attempt_fixture(&json!({ "id": attempt, "runId": "run", "released": false, "leaseRequired": leased, "diskMaterialized": false }))?;
@@ -929,7 +929,7 @@ mod tests {
                 let run = run.clone();
                 move |db| {
                     db.add_run_fixture(&json!({
-                        "id": run, "chatId": run, "status": "succeeded", "createdAt": now(),
+                        "id": run, "taskId": run, "status": "succeeded", "createdAt": now(),
                         "isolated": true, "nodeId": crate::nodes::LOCAL_NODE_ID,
                         "storage": { "mode": "vm-image" }
                     }))?;

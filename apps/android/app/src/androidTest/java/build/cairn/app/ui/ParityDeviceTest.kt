@@ -31,10 +31,10 @@ import org.junit.runner.RunWith
 /** Actual Android rendering with a local test-only API; never touches a user's server. */
 internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
     private val timestamp = System.currentTimeMillis()
-    private val chatSnapshot =
-        build.cairn.contracts.RunChatSnapshot(
+    private val task =
+        build.cairn.contracts.RunTaskSnapshot(
             id = "85aac3c3-27f5-5b76-a34d-d59120d410eb",
-            title = "Revue hebdomadaire du projet",
+            name = "Revue hebdomadaire du projet",
             prompt = "Examiner les changements.",
             agentId = MAIN_AGENT_ID,
         )
@@ -52,14 +52,14 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
     private val run =
         Run(
             id = "run",
-            chatId = "85aac3c3-27f5-5b76-a34d-d59120d410eb",
+            taskId = "85aac3c3-27f5-5b76-a34d-d59120d410eb",
             status = "succeeded",
-            chatTitle = chatSnapshot.title,
+            taskName = task.name,
             summary =
                 "## Revue terminée\n\nLes changements sont prêts. La navigation est plus claire et la conversation reste au centre de l’écran.",
             snapshot =
                 Snapshot(
-                    chat = chatSnapshot,
+                    task = task,
                     agent =
                         Agent(
                             exclusiveNodes = emptyList(),

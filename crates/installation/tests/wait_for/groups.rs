@@ -43,7 +43,7 @@ impl Fixture {
     async fn save_dependency(&self, run: &Value, condition: Value) {
         let mut chat = self
             .s
-            .conversation_boundary(text(run, "chatId"))
+            .conversation_boundary(text(run, "taskId"))
             .await
             .unwrap();
         chat["wakeup"] = json!(complete_wakeup_fixture(&json!({

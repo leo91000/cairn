@@ -45,11 +45,11 @@ abstract class ChatProviderCases {
                     snapshot =
                         Snapshot(
                             agent = agent,
-                            chat =
-                                build.cairn.contracts.RunChatSnapshot(
+                            task =
+                                build.cairn.contracts.RunTaskSnapshot(
                                     agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                     id = "00000000-0000-4000-8000-000000000003",
-                                    title = "Fixture",
+                                    name = "Fixture",
                                     prompt = "Fixture",
                                 ),
                         ),
@@ -57,7 +57,7 @@ abstract class ChatProviderCases {
                         "Reconnect your Claude Code account in Connections to continue.",
                     accountRequired = "claude",
                     chatExecution = ChatExecution(messageId = "message"),
-                    chatId = "",
+                    taskId = "",
                 )
             val chat =
                 Chat(
@@ -205,15 +205,15 @@ abstract class ChatProviderCases {
                     snapshot =
                         Snapshot(
                             agent = agent,
-                            chat =
-                                build.cairn.contracts.RunChatSnapshot(
+                            task =
+                                build.cairn.contracts.RunTaskSnapshot(
                                     agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                     id = "00000000-0000-4000-8000-000000000003",
-                                    title = "Fixture",
+                                    name = "Fixture",
                                     prompt = "Fixture",
                                 ),
                         ),
-                    chatId = "",
+                    taskId = "",
                 )
             val chat =
                 Chat(
@@ -514,15 +514,15 @@ abstract class ChatProviderCases {
                                     model = "auto/deepseek-v4-1-flash",
                                     reasoning = "high",
                                 ),
-                            chat =
-                                build.cairn.contracts.RunChatSnapshot(
+                            task =
+                                build.cairn.contracts.RunTaskSnapshot(
                                     agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                     id = "00000000-0000-4000-8000-000000000003",
-                                    title = "Fixture",
+                                    name = "Fixture",
                                     prompt = "Fixture",
                                 ),
                         ),
-                    chatId = "",
+                    taskId = "",
                 )
             val chat =
                 Chat(

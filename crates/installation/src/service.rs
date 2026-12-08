@@ -521,7 +521,7 @@ impl Service {
         let project_id = project.as_ref().map(|p| p.id);
         let snapshot = cairn_contracts::RunSnapshot {
             native_configuration: None,
-            chat: serde_json::from_value(chat)?,
+            task: serde_json::from_value(chat)?,
             agent: serde_json::from_value(agent)?,
             project,
             projects,
@@ -531,7 +531,7 @@ impl Service {
         };
         let run = json!({
             "id": id(),
-            "chatId": chat_id,
+            "taskId": chat_id,
             "projectId": project_id,
             "status": RunStatus::Queued,
             "createdAt": now(),

@@ -28,7 +28,7 @@ pub(crate) const RUN_OPERATIONS: &[RunOperation] = &[
     RunOperation {
         name: "list_runs",
         scope: "read",
-        description: "List recent run summaries with pagination, optionally for one status or one conversation (chatId), without bulky snapshots or logs.",
+        description: "List recent run summaries with pagination, without bulky snapshots or logs.",
     },
     RunOperation {
         name: "get_run",
@@ -157,10 +157,10 @@ impl RunOperation {
                         )?;
                         let db = Db(&tx);
                         authorize.authorize(&db)?;
-                        let chat = input.chat_id.map(|id| id.to_string());
+                        let task = input.chat_id.map(|id| id.to_string());
                         let runs = db.runs(
                             input.status.map(RunStatus::as_str),
-                            chat.as_deref(),
+                            task.as_deref(),
                             i64::from(input.limit),
                             input.offset,
                             false,

@@ -195,6 +195,9 @@ describe('application image tool versions', () => {
     engines.opencode.channel = '1.19.3'
     try {
       expect((await buildVersions({ request: fixture({ 'https://registry.npmjs.org/opencode-ai/1.19.3': { version: '1.19.3' } }) })).opencode).toBe('1.19.3')
+      await expect(buildVersions({
+        request: fixture({ 'https://registry.npmjs.org/opencode-ai/1.19.3': { version: '1.19.4' } }),
+      })).rejects.toThrow('resolved 1.19.4 instead of pinned version 1.19.3')
     }
     finally {
       engines.opencode.channel = channel

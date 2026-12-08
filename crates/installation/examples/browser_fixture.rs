@@ -232,11 +232,11 @@ async fn main() -> Result<()> {
                     let time = cairn_installation::config::now();
                     let run = db.add_run_fixture(&json!({
                         "id": run_id,
-                        "chatId": chat_id,
+                        "taskId": chat_id,
                         "status": "succeeded",
                         "createdAt": time,
                         "finishedAt": time,
-                        "snapshot": { "agent": agent, "chat": { "title": string(1) }, "project": null }
+                        "snapshot": { "agent": agent, "task": { "name": string(1) }, "project": null }
                     }))?;
                     chat.run_id = Some(run_id);
                     db.save_conversation(&chat)?;

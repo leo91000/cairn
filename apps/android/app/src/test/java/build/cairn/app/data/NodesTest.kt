@@ -461,7 +461,7 @@ class NodesTest {
                 id = "neighbor",
                 status = "running",
                 suspendedByExclusive = reservation,
-                chatId = "",
+                taskId = "",
             )
         assertEquals(
             reservation,

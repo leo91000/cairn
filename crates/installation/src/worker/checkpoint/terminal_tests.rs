@@ -56,7 +56,7 @@ async fn native_cleanup_cause_survives_checkpoint_roundtrip_without_claiming_phy
     let store = Store::open(root.path()).unwrap();
     let message = "Native disk is held by valkey pid 42; ownership retained.";
     let saved = store.transaction(move |db| {
-        db.add_run_fixture(&json!({"id":"cleanup-run", "chatId":"cleanup-run", "status":"running"}))?;
+        db.add_run_fixture(&json!({"id":"cleanup-run", "taskId":"cleanup-run", "status":"running"}))?;
         let mut saved = RunCheckpoint::from_value(json!({
             "runnerId":"cleanup-attempt", "prepared":{"backend":"native", "isolated":true}, "remainingMs":null,
         }))?;
@@ -91,7 +91,7 @@ async fn accepted_cancellation_blocks_publication_of_deferred_cleanup() {
     store
         .transaction(|db| {
             db.add_run_fixture(
-                &json!({"id":"cancelled-cleanup", "chatId":"task", "status":"running"}),
+                &json!({"id":"cancelled-cleanup", "taskId":"task", "status":"running"}),
             )?;
             let mut saved = RunCheckpoint::from_value(json!({
                 "runnerId":"attempt", "prepared":{"backend":"native", "isolated":true},
@@ -142,7 +142,7 @@ async fn unrelated_provider_error_does_not_replace_vm_flush_failure() {
     let store = Store::open(root.path()).unwrap();
     let saved = store
         .transaction(|db| {
-            db.add_run_fixture(&json!({"id":"vm-flush", "chatId":"vm-flush", "status":"running"}))?;
+            db.add_run_fixture(&json!({"id":"vm-flush", "taskId":"vm-flush", "status":"running"}))?;
             let mut saved = RunCheckpoint::from_value(json!({
                 "runnerId":"attempt", "prepared":{"backend":"firecracker", "isolated":true},
                 "remainingMs":null, "lastError":"Provider unavailable",
@@ -298,7 +298,7 @@ async fn controller_reason_preserves_provider_finalization_completion_and_cancel
             .transaction(move |db| {
                 db.add_run_fixture(&json!({
                     "id": name,
-                    "chatId": name,
+                    "taskId": name,
                     "status": "running",
                     "cancelRequestedAt": cancelled.then_some(1),
                 }))?;
@@ -389,7 +389,7 @@ async fn native_output_limit_survives_guard_authenticated_wait_and_checkpoint_re
     .unwrap();
     store
         .transaction(move |db| {
-            db.add_run_fixture(&json!({ "id": run_id, "chatId": "task", "status": "running" }))?;
+            db.add_run_fixture(&json!({ "id": run_id, "taskId": "task", "status": "running" }))?;
             Ok(())
         })
         .await

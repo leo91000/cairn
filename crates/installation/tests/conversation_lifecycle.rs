@@ -112,7 +112,7 @@ impl App {
         let payload = request_id.map(|request_id| json!({ "messageId": request_id }));
         let mut record = json!({
             "id": run,
-            "chatId": run,
+            "taskId": run,
             "createdAt": 0,
             "status": status,
             "nativeProvenanceUnknown": true,

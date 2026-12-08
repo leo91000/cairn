@@ -28,7 +28,7 @@ impl Change {
             .await;
         let message = id();
         let mut record = run_record(&run, status);
-        record["chatId"] = chat.clone().into();
+        record["taskId"] = chat.clone().into();
         record["snapshot"] = agent_run(&run, &agent)["snapshot"].clone();
         record["nodeId"] = source.clone().into();
         record["pinnedNodeId"] = source.clone().into();

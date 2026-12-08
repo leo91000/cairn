@@ -983,7 +983,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(|db| {
-            db.add_run_fixture(&json!({ "id": "r", "chatId": "r", "createdAt": 0, "status": "running" }))?;
+            db.add_run_fixture(&json!({ "id": "r", "taskId": "r", "createdAt": 0, "status": "running" }))?;
             for (id, text) in [(11, "First draft"), (12, "First reply"), (14, "Later reply")] {
                 db.0.execute(
                     "INSERT INTO events(id,run_id,created_at,type,text,payload) VALUES(?1,'r',0,'item.completed','',?2)",
@@ -1016,7 +1016,7 @@ mod tests {
             .transaction(|db| {
                 db.add_run_fixture(&json!({
                     "id": "r",
-                    "chatId": "r",
+                    "taskId": "r",
                     "createdAt": 0,
                     "status": "running",
                 }))
@@ -1265,7 +1265,7 @@ mod tests {
             .transaction(move |db| {
                 db.add_run_fixture(
                     &json!({
-                        "id": "r", "chatId": "r", "createdAt": 0, "status": "running",
+                        "id": "r", "taskId": "r", "createdAt": 0, "status": "running",
                         "snapshot": { "agent": { "provider": "claude" } },
                         "chatExecution": { "messageId": "same-turn" }, "sideQuestions": true, "sideQuestionsCompacting": false,
                     }),

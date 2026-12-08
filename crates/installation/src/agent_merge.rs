@@ -179,8 +179,8 @@ pub(crate) fn merge(
     for run in &runs {
         let mut snapshot = required(db.run_snapshot(text(run, "id"))?, "Run snapshot not found")?;
         snapshot.agent.id = target.id;
-        if snapshot.chat.agent_id == source_id {
-            snapshot.chat.agent_id = target_id.to_owned();
+        if snapshot.task.agent_id == source_id {
+            snapshot.task.agent_id = target_id.to_owned();
         }
         db.change_run(
             text(run, "id"),

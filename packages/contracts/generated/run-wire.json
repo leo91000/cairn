@@ -1,16 +1,16 @@
 {
   "lists": [
     {
-      "chatId": null,
       "limit": 20,
       "offset": 0,
-      "status": null
+      "status": null,
+      "taskId": null
     },
     {
-      "chatId": null,
       "limit": 100,
       "offset": 9007199254740991,
-      "status": "waiting"
+      "status": "waiting",
+      "taskId": null
     }
   ],
   "retries": [
@@ -47,7 +47,6 @@
       "accountWaitReason": null,
       "cancelRequestedAt": null,
       "capacityWaitUntil": null,
-      "chatId": "conversation",
       "createdAt": 0,
       "error": null,
       "finishedAt": null,
@@ -62,6 +61,7 @@
       "startedAt": null,
       "status": "queued",
       "summary": "",
+      "taskId": "mission",
       "workspace": null,
       "workspaceCleanedAt": null
     },
@@ -72,7 +72,6 @@
       "accountWaitReason": null,
       "cancelRequestedAt": null,
       "capacityWaitUntil": null,
-      "chatId": "conversation",
       "createdAt": 0,
       "error": null,
       "finishedAt": null,
@@ -90,6 +89,7 @@
       "startedAt": null,
       "status": "interrupted",
       "summary": "",
+      "taskId": "mission",
       "workspace": null,
       "workspaceCleanedAt": null
     }

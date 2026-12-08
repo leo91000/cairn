@@ -268,5 +268,5 @@ test('reviews fresh project sources and explicit blocked outcomes', async ({ pag
 
   await page.goto(workspacePath('/'))
   await showWholeFil(page)
-  await expect(page.locator(`[data-fil-key="chat:${run.chatId}"]`)).toContainText('Blocked')
+  await expect(page.locator(`[data-fil-key="chat:${run.taskId}"]`)).toContainText('Blocked')
 })

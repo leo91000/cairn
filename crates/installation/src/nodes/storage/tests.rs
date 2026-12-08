@@ -110,7 +110,7 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
         .transaction(move |db| {
             db.add_run_fixture(&json!({
                 "id": saved_run,
-                "chatId": id(),
+                "taskId": id(),
                 "status": "cancelled",
                 "createdAt": 0,
                 "nodeId": saved_node,
@@ -213,7 +213,7 @@ async fn concurrent_native_storage_refreshes_preserve_observation_order() {
         .transaction(move |db| {
             db.add_run_fixture(&json!({
                 "id": saved_run,
-                "chatId": id(),
+                "taskId": id(),
                 "status": "cancelled",
                 "createdAt": 0,
                 "nodeId": node_id,

@@ -152,7 +152,7 @@ async fn a_vm_coordinator_directed_by_unrelated_parents_loses_native_delegation(
         .unwrap();
     let mut parent_b = parent_a.clone();
     parent_b["id"] = id().into();
-    parent_b["chatId"] = id().into();
+    parent_b["taskId"] = id().into();
     parent_b["snapshot"]["agent"] = parent_b_agent.clone();
     add_conversation_run_fixture(&f.service.store, &mut parent_b).await;
     let coordinator = f

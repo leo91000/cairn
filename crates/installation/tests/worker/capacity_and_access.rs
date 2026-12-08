@@ -226,7 +226,7 @@ async fn chat_resume_selection_resolves_opencode_catalog_default_before_adapter_
     let completed = fixture.until_finished(&run_id).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["snapshot"], expected_snapshot);
-    for field in ["id", "chatId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(completed[field], cancelled[field], "{field}");
     }
     assert_eq!(completed["id"], run_id);
@@ -568,7 +568,7 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
     expected_snapshot["agent"]["speed"] = "".into();
     assert_eq!(queued["status"], RunStatus::Queued);
     assert_eq!(queued["snapshot"], expected_snapshot);
-    for field in ["id", "chatId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(queued[field], cancelled[field], "{field}");
     }
 
@@ -580,7 +580,7 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
     let completed = fixture.until_finished(&run_id).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["snapshot"], expected_snapshot);
-    for field in ["id", "chatId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(completed[field], cancelled[field], "{field}");
     }
     assert_eq!(
@@ -1032,7 +1032,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     expected_snapshot["agent"]["reasoning"] = "xhigh".into();
     expected_snapshot["agent"]["speed"] = "priority".into();
     assert_eq!(completed["snapshot"], expected_snapshot);
-    for field in ["id", "chatId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(completed[field], before[field], "{field}");
     }
     assert_eq!(completed["chatExecution"]["messageId"], turn_id);
@@ -1165,7 +1165,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     let standard_completed = fixture.until_finished(&run_id).await;
     assert_eq!(standard_completed["status"], RunStatus::Succeeded);
     assert_eq!(standard_completed["snapshot"], standard_snapshot);
-    for field in ["id", "chatId", "workspace", "sessionId"] {
+    for field in ["id", "taskId", "workspace", "sessionId"] {
         assert_eq!(
             standard_completed[field], later_turn_stopped[field],
             "{field}"
@@ -1567,7 +1567,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert_eq!(preserved_queued["snapshot"]["agent"]["model"], "");
     assert_eq!(preserved_queued["snapshot"]["agent"]["reasoning"], "high");
     assert_eq!(preserved_queued["snapshot"]["agent"]["speed"], "standard");
-    for field in ["id", "chatId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(
             preserved_queued[field], preserved_model_before[field],
             "{field}"
@@ -1783,7 +1783,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert_eq!(alias_queued["snapshot"]["agent"]["model"], "my-alias");
     assert_eq!(alias_queued["snapshot"]["agent"]["reasoning"], "high");
     assert_eq!(alias_queued["snapshot"]["agent"]["speed"], "standard");
-    for field in ["id", "chatId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(alias_queued[field], alias_before[field], "{field}");
     }
     assert_eq!(alias_queued["chatExecution"]["messageId"], alias_turn_id);
@@ -1798,7 +1798,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert_eq!(alias_completed["snapshot"]["agent"]["reasoning"], "high");
     assert_eq!(alias_completed["snapshot"]["agent"]["speed"], "standard");
     assert_eq!(alias_completed["chatExecution"]["messageId"], alias_turn_id);
-    for field in ["id", "chatId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(alias_completed[field], alias_before[field], "{field}");
     }
     assert_eq!(

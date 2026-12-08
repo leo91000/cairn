@@ -187,7 +187,7 @@ async fn timeline_storage_layouts() {
                         .unwrap();
                 }
                 let state: RunState =
-                    serde_json::from_value(json!({"id":RUN,"chatId":"task","status":"running"}))
+                    serde_json::from_value(json!({"id":RUN,"taskId":"task","status":"running"}))
                         .unwrap();
                 Db(&db).admit_run(&state, None, &json!({})).unwrap();
                 let tx = db.unchecked_transaction().unwrap();

@@ -553,13 +553,14 @@ async fn skill_bundle_storage_measurements() {
             "cpuMs": cpu / 20.0,
         });
     }
-    let chat = json!({
+    let task = json!({
         "id": cairn_installation::config::id(),
-        "title": "Storage measurement",
+        "name": "Storage measurement",
         "agentId": MAIN_AGENT_ID,
         "prompt": "Measure skill delivery",
+        "worktree": false,
     });
-    let run = api.service.snapshot(chat).await.unwrap();
+    let run = api.service.snapshot(task).await.unwrap();
     let (mut wall, mut cpu) = (0.0, 0.0);
     for _ in 0..20 {
         let started_cpu = cpu_ms();
@@ -979,13 +980,14 @@ async fn runs_install_the_files_frozen_when_they_were_created() {
         })),
     )
     .await;
-    let chat = json!({
+    let task = json!({
         "id": cairn_installation::config::id(),
-        "title": "Review",
+        "name": "Review",
         "agentId": MAIN_AGENT_ID,
         "prompt": "Review",
+        "worktree": false,
     });
-    let run = s.snapshot(chat.clone()).await.unwrap();
+    let run = s.snapshot(task.clone()).await.unwrap();
     let selected = &run["snapshot"]["skills"][0];
     assert_eq!(selected["content"], SKILL);
     assert_eq!(selected["description"], "Review the current changes");
@@ -1009,7 +1011,7 @@ async fn runs_install_the_files_frozen_when_they_were_created() {
         })),
     )
     .await;
-    let next = s.snapshot(chat).await.unwrap();
+    let next = s.snapshot(task).await.unwrap();
     assert_ne!(next["snapshot"]["skills"][0]["bundle"], revision);
     assert_eq!(
         std::fs::read_to_string(frozen.join("scripts/check.sh")).unwrap(),
@@ -1135,11 +1137,12 @@ async fn snapshots_describe_the_manifest_version_that_was_frozen() {
             })),
         )
         .await;
-    let chat = json!({
+    let task = json!({
         "id": cairn_installation::config::id(),
-        "title": "Review",
+        "name": "Review",
         "agentId": MAIN_AGENT_ID,
         "prompt": "Review",
+        "worktree": false,
     });
     let project = api._root.path().join("project");
     let gate = project.join(".agents/skills/listing-gate/SKILL.md");
@@ -1151,7 +1154,7 @@ async fn snapshots_describe_the_manifest_version_that_was_frozen() {
         .await
         .unwrap();
     let service = api.service.clone();
-    let mut snapshot = tokio::spawn(async move { service.snapshot(chat).await.unwrap() });
+    let mut snapshot = tokio::spawn(async move { service.snapshot(task).await.unwrap() });
     // Hold the project listing inside its read lock after the global listing.
     // A nonblocking writer succeeds once the listing has opened the FIFO.
     let opened = async {

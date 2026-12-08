@@ -93,7 +93,7 @@ async fn stale_chat_preparation_preserves_the_new_backend_and_the_queued_message
     let store = crate::store::Store::open(root.path()).unwrap();
     store.transaction(|db| {
         db.add_run_fixture(&json!({
-            "id": "run", "chatId": "chat", "createdAt": 0, "status": "succeeded",
+            "id": "run", "taskId": "chat", "createdAt": 0, "status": "succeeded",
             "environmentExpired": true, "environmentAdmissionRevision": "old",
             "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex", "access": { "backend": "firecracker" } } },
         }))?;
@@ -125,7 +125,7 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
             ..Default::default()
         })?;
         db.add_run_fixture(&json!({
-            "id": "run", "chatId": "chat", "status": "succeeded",
+            "id": "run", "taskId": "chat", "status": "succeeded",
             "chatExecution": { "messageId": "previous", "text": "Done", "attachments": [], "recovery": false },
             "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } },
         }))?;
@@ -377,7 +377,7 @@ async fn chats_and_run_summaries_show_the_coding_agent_of_the_latest_turn() {
             ] {
                 let run = json!({
                     "id": id,
-                    "chatId": id,
+                    "taskId": id,
                     "createdAt": 0,
                     "status": "succeeded",
                     "snapshot": { "agent": agent },
@@ -421,7 +421,7 @@ async fn a_failed_turn_returns_what_it_never_delivered() {
             let run = db.add_run_fixture(
                 &json!({
                     "id": "run",
-                    "chatId": "chat",
+                    "taskId": "chat",
                     "createdAt": 0,
                     "status": "cancelled",
                     "cancelRequestedAt": 500,
@@ -560,7 +560,7 @@ async fn a_failed_compaction_returns_nothing_and_holds_rule_messages() {
             let run = db.add_run_fixture(
                 &json!({
                     "id": "run",
-                    "chatId": "chat",
+                    "taskId": "chat",
                     "createdAt": 0,
                     "status": "failed",
                     "finishedAt": 900,
@@ -618,7 +618,7 @@ async fn uncertain_launches_and_answers_are_held_not_returned() {
                 let run = db.add_run_fixture(
                     &json!({
                         "id": "run",
-                        "chatId": "chat",
+                        "taskId": "chat",
                         "createdAt": 0,
                         "startedAt": 1,
                         "status": "failed",
@@ -702,7 +702,7 @@ async fn launches_without_a_message_are_not_this_turns() {
                 }
                 let run = db.add_run_fixture(&json!({
                     "id": "run",
-                    "chatId": "chat",
+                    "taskId": "chat",
                     "createdAt": 0,
                     "startedAt": 1,
                     "status": "cancelled",
@@ -776,7 +776,7 @@ async fn an_answer_claimed_after_stop_replays_the_stopped_turn() {
             let run = db.add_run_fixture(
                 &json!({
                     "id": "run",
-                    "chatId": "chat",
+                    "taskId": "chat",
                     "createdAt": 0,
                     "startedAt": 1,
                     "status": "cancelled",
@@ -842,7 +842,7 @@ async fn antigravity_follow_up_refusal_keeps_the_queue_available_without_replay(
         .transaction(|db| {
             let run = db.add_run_fixture(
                 &json!({
-                    "id": "run", "chatId": "chat", "status": "failed",
+                    "id": "run", "taskId": "chat", "status": "failed",
                     "startedAt": 1, "finishedAt": 900,
                     "chatExecution": {"messageId":"initial","text":"Initial","attachments":[]},
                     "snapshot": {"agent":{"provider":"antigravity"}},
@@ -905,7 +905,7 @@ async fn an_unknown_paid_retry_cannot_switch_engines_while_waiting_for_an_accoun
     store
         .transaction(|db| {
             let run = db.add_run_fixture(&json!({
-                "id": "run", "chatId": "chat", "status": "queued",
+                "id": "run", "taskId": "chat", "status": "queued",
                 "accountWaitReason": "Waiting for a Antigravity account with available usage.",
                 "chatExecution": {"messageId":"input","text":"Continue","attachments":[]},
                 "snapshot": {"agent":{"provider":"antigravity"}},
@@ -940,7 +940,7 @@ async fn steering_waits_until_a_retained_native_provider_is_admitted() {
         .transaction(|db| {
             let run = db.add_run_fixture(
                 &json!({
-                    "id": "run", "chatId": "chat", "status": "running",
+                    "id": "run", "taskId": "chat", "status": "running",
                     "chatExecution": { "messageId": "wake", "text": "Wake", "attachments": [] },
                 }),
             )?;
@@ -968,7 +968,7 @@ async fn a_new_message_supersedes_an_uncertain_native_wakeup() {
         .transaction(|db| {
             let run = db.add_run_fixture(
                 &json!({
-                    "id": "run", "chatId": "chat", "status": "failed",
+                    "id": "run", "taskId": "chat", "status": "failed",
                     "sessionId": "same-session", "startedAt": 1, "finishedAt": 900,
                     "chatExecution": { "messageId": "wake", "text": "Wake", "attachments": [] },
                     "snapshot": { "agent": { "provider": "claude" } },
@@ -1035,7 +1035,7 @@ async fn steering_waits_for_the_recovered_native_turn_to_acknowledge_input() {
     store
         .transaction(|db| {
             let run = db.add_run_fixture(&json!({
-                "id": "run", "chatId": "chat", "status": "running",
+                "id": "run", "taskId": "chat", "status": "running",
                 "sessionId": "saved-session", "startedAt": 1,
                 "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
                 "snapshot": {"agent": {"provider": "claude"}},
@@ -1112,7 +1112,7 @@ async fn stopped_native_wake_keeps_the_steering_omitted_from_its_inbox() {
     let run = store
         .transaction(|db| {
             let run = db.add_run_fixture(&json!({
-                "id": "run", "chatId": "chat", "status": "running",
+                "id": "run", "taskId": "chat", "status": "running",
                 "sessionId": "saved-session", "startedAt": 1,
                 "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
                 "snapshot": {"agent": {"provider": "claude"}},
@@ -1216,7 +1216,7 @@ async fn successful_native_wake_keeps_ambiguous_steering_out_of_the_next_turn() 
     store
         .transaction(|db| {
             let run = db.add_run_fixture(&json!({
-                "id": "run", "chatId": "chat", "status": "succeeded",
+                "id": "run", "taskId": "chat", "status": "succeeded",
                 "sessionId": "saved-session",
                 "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
                 "snapshot": {"agent": {"provider": "claude"}},
@@ -1287,7 +1287,7 @@ async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adop
                 let id = crate::config::id();
                 let run = db.add_run_fixture(
                     &json!({
-                        "id": id, "chatId": id, "status": "succeeded",
+                        "id": id, "taskId": id, "status": "succeeded",
                         "sessionId": "saved-session",
                         "snapshot": {"agent": {"provider": "codex"}},
                     }),
@@ -1352,7 +1352,7 @@ async fn a_new_message_can_start_when_antigravity_has_no_verified_session() {
         .transaction(|db| {
             let run = db.add_run_fixture(
                 &json!({
-                    "id": "run", "chatId": "chat", "status": "failed",
+                    "id": "run", "taskId": "chat", "status": "failed",
                     "startedAt": 1, "finishedAt": 900,
                     "chatExecution": {"messageId":"initial","text":"Initial","attachments":[]},
                     "snapshot": {"agent":{"provider":"antigravity"}},
@@ -1398,7 +1398,7 @@ async fn later_turns_and_steering_return_only_what_never_left() {
             let run = db.add_run_fixture(
                 &json!({
                     "id": "run",
-                    "chatId": "chat",
+                    "taskId": "chat",
                     "createdAt": 0,
                     "startedAt": 1,
                     "status": "cancelled",
@@ -1467,7 +1467,7 @@ async fn a_turn_after_a_failure_gives_up_the_retained_environment() {
             let run = db.add_run_fixture(
                 &json!({
                     "id": "run",
-                    "chatId": "chat",
+                    "taskId": "chat",
                     "createdAt": 0,
                     "startedAt": 1,
                     "status": "failed",
@@ -1525,7 +1525,7 @@ async fn compaction_runs_only_between_turns_and_keeps_the_last_reply() {
             let outcome = json!({ "status": "completed", "reason": "Done", "messageId": "first" });
             let run = json!({
                 "id": "run",
-                "chatId": "chat",
+                "taskId": "chat",
                 "createdAt": 0,
                 "status": "succeeded",
                 "sessionId": "native-session",
@@ -1635,7 +1635,7 @@ async fn compaction_explains_why_it_is_unavailable() {
                 db.add_run_fixture(
                     &json!({
                         "id": id,
-                        "chatId": id,
+                        "taskId": id,
                         "createdAt": 0,
                         "status": status,
                         "sessionId": session,
@@ -1667,7 +1667,7 @@ async fn compaction_explains_why_it_is_unavailable() {
 
             // A run that names no coding agent still shows its conversation.
             db.add_run_fixture(
-                &json!({ "id": "unnamed", "chatId": "unnamed", "createdAt": 0, "status": "succeeded" }),
+                &json!({ "id": "unnamed", "taskId": "unnamed", "createdAt": 0, "status": "succeeded" }),
             )?;
             db.save_conversation_boundary(&json!({
                     "id": "unnamed",
@@ -1735,7 +1735,7 @@ fn provider_changes_must_wait_for_the_next_turn_and_model_aliases_are_valid() {
     let db = Db(&connection);
     let mut run = run;
     run["id"] = "run".into();
-    run["chatId"] = "chat".into();
+    run["taskId"] = "chat".into();
     db.add_run_fixture(&run).unwrap();
     let chat = json!({ "runId": "run" });
     let mut message = parse_message(json!({
@@ -1810,7 +1810,7 @@ async fn plan_requests_cannot_steer_a_working_turn_or_run_on_opencode() {
             ] {
                 db.add_run_fixture(&json!({
                     "id": id,
-                    "chatId": id,
+                    "taskId": id,
                     "createdAt": 0,
                     "status": status,
                     "snapshot": { "agent": { "provider": provider } },
@@ -2012,7 +2012,7 @@ async fn a_speed_is_refused_for_turns_another_coding_agent_runs() {
             }
             let run = json!({
                 "id": "claude-run",
-                "chatId": "switched",
+                "taskId": "switched",
                 "createdAt": 0,
                 "status": "succeeded",
                 "snapshot": { "agent": { "provider": "claude" } },
@@ -2058,7 +2058,7 @@ async fn a_speed_is_refused_for_turns_another_coding_agent_runs() {
             // A steering message joins the running turn, whatever the queue switches to next.
             let running = json!({
                 "id": "codex-run",
-                "chatId": "steering",
+                "taskId": "steering",
                 "createdAt": 0,
                 "status": "running",
                 "snapshot": { "agent": { "provider": "codex", "speed": "priority" } },

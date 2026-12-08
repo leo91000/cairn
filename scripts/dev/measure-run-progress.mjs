@@ -27,7 +27,7 @@ try {
   db.exec('CREATE INDEX events_run ON events(run_id,id)')
   const writer = readFileSync(join(repo, 'crates/installation/src/worker/progress.rs'), 'utf8')
   db.exec(writer.match(/SCHEMA: &str = "([^"]+)"/)[1])
-  db.prepare('INSERT INTO runs(id,chat_id,status,created_at,recovery_pending,resume_available,resume_count,boundary) VALUES(\'run\',\'chat\',\'running\',1,0,1,0,?)').run(JSON.stringify({ chatExecution: { messageId: 'turn' } }))
+  db.prepare('INSERT INTO runs(id,task_id,status,created_at,recovery_pending,resume_available,resume_count,boundary) VALUES(\'run\',\'task\',\'running\',1,0,1,0,?)').run(JSON.stringify({ chatExecution: { messageId: 'turn' } }))
   const checkpoint = JSON.stringify({ runnerId: 'attempt', process: null, prepared: { fixture: 'x'.repeat(256 * 1024) } })
   const item = { fingerprint: 'a'.repeat(64), completed: true, tool: true }
   const progress = JSON.stringify({

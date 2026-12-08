@@ -699,7 +699,7 @@ abstract class NodePlacementCases {
         val run =
             Run(
                 id = "00000000-0000-4000-8000-000000000099",
-                chatId = delegatedChatId,
+                taskId = delegatedChatId,
                 status = if (wakeup == null) "failed" else "succeeded",
                 createdAt = 1,
                 startedAt = 1,
@@ -713,10 +713,10 @@ abstract class NodePlacementCases {
                     ),
                 snapshot =
                     Snapshot(
-                        chat =
-                            build.cairn.contracts.RunChatSnapshot(
+                        task =
+                            build.cairn.contracts.RunTaskSnapshot(
                                 id = delegatedChatId,
-                                title = "Travail délégué privé",
+                                name = "Travail délégué privé",
                                 prompt = "Inspecter l’espace de travail privé.",
                                 agentId = privateAgentId,
                             ),
@@ -837,9 +837,9 @@ abstract class NodePlacementCases {
                 Run(
                     id = "00000000-0000-4000-8000-000000000095",
                     status = "running",
-                    chatTitle = "Exécution voisine",
+                    taskName = "Exécution voisine",
                     suspendedByExclusive = reservation,
-                    chatId = "",
+                    taskId = "",
                 )
             val chat =
                 Chat(
@@ -1114,7 +1114,7 @@ abstract class NodePlacementCases {
                                 state = "acquired",
                                 expiresAt = 4102444800000,
                             ),
-                        chatId = "",
+                        taskId = "",
                     )
                 )
             compose.setContent {
@@ -1203,7 +1203,7 @@ abstract class NodePlacementCases {
                         nodeId = "aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503",
                         executionBackend = "native",
                         storage = RunStorage(mode = "native"),
-                        chatId = "",
+                        taskId = "",
                     )
                 )
             compose.setContent {
@@ -1376,7 +1376,7 @@ abstract class NodePlacementCases {
                                             mode = "vm-image",
                                             localBytes = 191392768,
                                         ),
-                                    chatId = "",
+                                    taskId = "",
                                 ),
                             )
                         }

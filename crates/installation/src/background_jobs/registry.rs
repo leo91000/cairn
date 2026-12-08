@@ -80,7 +80,7 @@ impl DiskRecovery {
             Self::Unconfirmed => "Cairn could not confirm that the workspace quota or the node's shared work volume caused the error. Check which path the command was writing to.".into(),
             Self::TaskLimit => "The workspace has reached the installation's quota limit. Free confirmed regenerable build output or obsolete temporary files before retrying.".into(),
             Self::ExecutionEnded => "The workspace reached its quota and the execution has ended. Check current space and partial output before retrying.".into(),
-            Self::CapacityUnavailable => "Cairn did not verify extra usable quota before recovery timed out. Check available space and free confirmed regenerable output if needed.".into(),
+            Self::CapacityUnavailable => "Cairn did not verify extra usable quota. Check available space and free confirmed regenerable output if needed.".into(),
             Self::GrantNotApplied => "Additional quota was reserved but the node has not confirmed that it is usable. Check the workspace's current capacity before retrying.".into(),
             Self::ObservationTimedOut => "Cairn did not verify recovery in time. Check available space before retrying.".into(),
         };

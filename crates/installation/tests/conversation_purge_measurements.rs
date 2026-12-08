@@ -73,7 +73,7 @@ async fn populate(service: &Service, count: usize) -> Value {
                 let run = chat["runId"].as_str().unwrap();
                 db.add_run_fixture(&json!({
                     "id": run,
-                    "chatId": cid,
+                    "taskId": cid,
                     "status": "succeeded",
                     "createdAt": 0,
                 }))?;

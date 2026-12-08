@@ -21,7 +21,7 @@ async fn remote_codex_close_recovery_caps_the_lease_even_with_a_held_generation(
             }))?;
             db.save_agent(&agent)?;
             db.add_run_fixture(&json!({
-                "id": run, "status": "queued", "recoveryPending": true, "chatId": id(),
+                "id": run, "status": "queued", "recoveryPending": true, "taskId": id(),
                 "snapshot": { "agent": agent },
             }))?;
             db.put_attempt_fixture(&json!({ "id": attempt, "runId": run, "nodeId": node }))?;
@@ -93,7 +93,7 @@ async fn native_lease_uses_the_proof_captured_before_refresh_published() {
             db.add_run_fixture(
                 &json!({
                     "id": run_id,
-                    "chatId": id(),
+                    "taskId": id(),
                     "status": "running",
                     "snapshot": { "agent": agent },
                     "nativePrincipals": [account],

@@ -14,7 +14,7 @@ pub use change::RunChanges;
 #[doc(hidden)]
 pub const RUN_FIELDS: &[&str] = &[
     "id",
-    "chatId",
+    "taskId",
     "projectId",
     "status",
     "createdAt",
@@ -56,7 +56,7 @@ macro_rules! wire_fields {
   '$.executionBackend',placement_execution_backend,
   '$.suspendedByExclusive',json(placement_suspended_by_exclusive),
   '$.id',id,
-  '$.chatId',chat_id,
+  '$.taskId',chat_id,
   '$.projectId',project_id,
   '$.status',status,
   '$.createdAt',created_at,
@@ -95,7 +95,7 @@ macro_rules! projection_schema {
   json_set(boundary,
 "#,
             wire_fields!(),
-            r#",'$.chatTitle',chat_title,'$.agentName',agent_name,'$.provider',provider) AS summary_data
+            r#",'$.taskName',chat_title,'$.agentName',agent_name,'$.provider',provider) AS summary_data
 FROM runs;"#
         )
     };
@@ -136,7 +136,7 @@ pub(crate) const SCHEMA: &str = concat!(
   requested_by TEXT CHECK(requested_by IS NULL OR json_valid(requested_by)),
   -- Stored display fields avoid loading frozen input pages for lists. SQLite
   -- still recomputes these small projections when a row is written.
-  chat_title TEXT GENERATED ALWAYS AS (coalesce(json_extract(snapshot,'$.chat.title'),'')) STORED,
+  chat_title TEXT GENERATED ALWAYS AS (coalesce(json_extract(snapshot,'$.task.name'),'')) STORED,
   agent_name TEXT GENERATED ALWAYS AS (coalesce(json_extract(snapshot,'$.agent.name'),'')) STORED,
   provider TEXT GENERATED ALWAYS AS (json_extract(snapshot,'$.agent.provider')) STORED,
   snapshot TEXT CHECK(snapshot IS NULL OR json_valid(snapshot)),

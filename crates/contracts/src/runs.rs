@@ -25,7 +25,7 @@ pub struct CleanupRunOutput {
 #[serde(rename_all = "camelCase")]
 pub struct RunState {
     pub id: String,
-    /// The conversation this run is a turn of.
+    #[serde(rename = "taskId")]
     pub chat_id: String,
     #[serde(default)]
     pub project_id: Option<String>,
@@ -106,10 +106,10 @@ pub struct RunRequester {
 /// Frozen conversation prompt and identity metadata captured in a run snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct RunChatSnapshot {
+pub struct RunTaskSnapshot {
     pub id: String,
     #[serde(default)]
-    pub title: String,
+    pub name: String,
     #[serde(default)]
     pub prompt: String,
     #[serde(default)]
@@ -124,7 +124,7 @@ pub struct RunSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub native_configuration: Option<NativeConfigurationSnapshot>,
-    pub chat: RunChatSnapshot,
+    pub task: RunTaskSnapshot,
     pub agent: Agent,
     pub project: Option<Project>,
     #[serde(default)]
@@ -169,6 +169,7 @@ pub struct Run {
     #[serde(default)]
     pub workspaces: Vec<RunWorkspace>,
     #[serde(default)]
+    #[serde(rename = "taskName")]
     pub chat_title: String,
     #[serde(default)]
     pub agent_name: String,
@@ -282,6 +283,7 @@ pub struct ListRunsInput {
     )]
     pub status: Option<RunStatus>,
     #[serde(default)]
+    #[serde(rename = "taskId")]
     pub chat_id: Option<ConversationId>,
 }
 
@@ -379,6 +381,7 @@ pub enum RunMetadataPage {
 #[serde(rename_all = "camelCase")]
 pub struct RunPreview {
     pub id: String,
+    #[serde(rename = "taskId")]
     pub chat_id: String,
     pub project_id: Option<String>,
     #[schemars(

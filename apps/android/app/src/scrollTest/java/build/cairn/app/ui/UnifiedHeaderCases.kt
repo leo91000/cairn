@@ -57,7 +57,7 @@ abstract class UnifiedHeaderCases {
                     id = "run",
                     status = "succeeded",
                     startedAt = now - 60_000,
-                    chatId = "",
+                    taskId = "",
                 ),
             updatedAt = now,
             provider = "claude",

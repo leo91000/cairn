@@ -329,7 +329,7 @@ async fn reconciles_a_rolled_back_publication_without_removing_inflight_files() 
     assert!(other_download.path().exists());
 
     let visible = serde_json::json!({
-        "chatId": retained,
+        "taskId": retained,
         "delegatedProject": { "project": "project" },
     });
     let preparation = super::snapshot::preparation_run(&store, &visible)

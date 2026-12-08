@@ -503,7 +503,7 @@ async fn both_mcp_endpoints_bind_approval_to_the_latest_root_lifecycle() {
                 let (c, r) = (chat_id.clone(), run.clone());
                 let original = s.store.transaction(move |db| {
                     db.add_run_fixture(&json!({
-                        "id": r, "chatId": r, "createdAt": 0, "status": "cancelled",
+                        "id": r, "taskId": r, "createdAt": 0, "status": "cancelled",
                         "nativeProvenanceUnknown": true, "nativePrincipals": [], "nativeAuthorityNodes": [],
                         "snapshot": { "agent": { "provider": "codex" } }
                     }))?;
@@ -1971,7 +1971,7 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         let (caller, configuration) = active_run(&s, &main).await;
         let (target, _) = active_run(&s, &main).await;
         let run = text(&target, "id");
-        let chat_id = text(&target, "chatId");
+        let chat_id = text(&target, "taskId");
         assert_eq!(s.chat_detail(chat_id).await.unwrap()["runId"], run);
         let id = uuid::Uuid::new_v4().to_string();
         let bytes = (0..220_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();

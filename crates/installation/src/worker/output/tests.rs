@@ -580,9 +580,9 @@ impl Fixture {
         chat["runId"] = id.clone().into();
         let record = json!({
             "id": id,
-            "chatId": chat_id,
+            "taskId": chat_id,
             "status": "queued",
-            "snapshot": { "chat": { "id": chat_id, "prompt": "Fixture only" } },
+            "snapshot": { "task": { "id": chat_id, "prompt": "Fixture only" } },
         });
         service
             .store

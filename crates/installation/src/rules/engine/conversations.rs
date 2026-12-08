@@ -1238,7 +1238,7 @@ mod tests {
         service.store.transaction(|db| {
             let (run, chat, rule) = (id(), id(), id());
             db.add_run_fixture(&json!({
-                "id": run, "chatId": chat, "status": "cancelled",
+                "id": run, "taskId": chat, "status": "cancelled",
                 "createdAt": 1, "finishedAt": 2,
             }))?;
             db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;

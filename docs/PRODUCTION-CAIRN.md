@@ -65,6 +65,12 @@ manager and keep a consistent database/WAL backup together with its installation
 identity, configuration, data roots and node state. Restore that backup with
 the manager of its schema version to roll back.
 
+If native hosts already loaded the combined-tool-bundle supervisor, rerun their
+install commands against the restored manager and restart each idle
+`cairn-native-node` service. The supervisor must match the release layout
+served by the restored manager. Check that the nodes report that manager's
+runtime before admitting work.
+
 Beacon has its own Postgres migration ledger. The installation schema upgrade
 leaves Beacon data intact. Validate ledger compatibility before promotion.
 A historical incompatible ledger requires a separately prepared data-preserving

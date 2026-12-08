@@ -353,7 +353,7 @@ mod tests {
                 let activity = at - age * crate::conversation_lifecycle::DAY;
                 db.add_run_fixture(
                     &json!({
-                        "id": run, "chatId": id(), "status": status,
+                        "id": run, "taskId": id(), "status": status,
                         "createdAt": activity, "finishedAt": activity, "nodeId": node_id,
                     }),
                 )?;

@@ -23,7 +23,7 @@ async fn seed_retained_environments(service: &Service, kib: usize, count: u32) {
                 let attempt = format!("attempt-{index}");
                 db.add_run_fixture(
                     &json!({
-                        "id": run, "chatId": run, "status": "succeeded", "finishedAt": finished,
+                        "id": run, "taskId": run, "status": "succeeded", "finishedAt": finished,
                         "nodeId": NODE, "storage": { "mode": "native" },
                         "snapshot": { "agent": { "instructions": instructions } },
                     }),

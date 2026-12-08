@@ -73,20 +73,20 @@ class SignalJourneyTest {
     private val manager = Project("bac8fd52-058a-52cd-8904-a2d40746b051", "Cairn")
     private val site = Project("e11e98cf-45bf-5364-83b7-7606435a2154", "Site vitrine")
     private val daily =
-        build.cairn.contracts.RunChatSnapshot(
+        build.cairn.contracts.RunTaskSnapshot(
             id = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
-            title = "Revue quotidienne",
+            name = "Revue quotidienne",
             prompt = "Relire les changements du jour.",
             agentId = MAIN_AGENT_ID,
         )
     private val failed =
         Run(
             id = "failed-run",
-            chatId = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
+            taskId = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
             status = "failed",
             startedAt = now - 7_200_000,
             finishedAt = now - 7_000_000,
-            snapshot = Snapshot(chat = daily, agent = main),
+            snapshot = Snapshot(task = daily, agent = main),
         )
     private val chats =
         listOf(
@@ -110,7 +110,7 @@ class SignalJourneyTest {
                         id = "live-run",
                         status = "running",
                         startedAt = now - 14 * 60_000,
-                        chatId = "",
+                        taskId = "",
                     ),
                 updatedAt = now - 120_000,
             ),
@@ -251,11 +251,11 @@ class SignalJourneyTest {
                                                             "/api/installations/fixture/api/runs/"
                                                         )
                                                         .removeSuffix("/stream"),
-                                                chatId = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
+                                                taskId = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
                                                 status = "running",
                                                 snapshot =
                                                     Snapshot(
-                                                        chat = daily,
+                                                        task = daily,
                                                         agent = main,
                                                     ),
                                             )

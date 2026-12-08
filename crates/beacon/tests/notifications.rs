@@ -482,7 +482,7 @@ async fn chat_run(relay: &common::RelayedInstallation) -> (String, String) {
     // The execution adapter supplies a running turn; assertions cross the beacon API or push provider.
     let run = json!({
         "id": run_id,
-        "chatId": chat_id,
+        "taskId": chat_id,
         "status": "running",
         "createdAt": cairn_installation::config::now(),
     });

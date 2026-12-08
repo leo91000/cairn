@@ -279,7 +279,7 @@ async fn health_and_deployment_lease_report_live_worker_ownership() {
     let (_root, app, service) = app().await;
     let saved = json!({
         "id": "saved-run",
-        "chatId": "task",
+        "taskId": "task",
         "projectId": "project",
         "status": "running",
         "createdAt": 1,

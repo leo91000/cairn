@@ -51,15 +51,15 @@ abstract class ImagePasteCases {
                     snapshot =
                         Snapshot(
                             agent = agent,
-                            chat =
-                                build.cairn.contracts.RunChatSnapshot(
+                            task =
+                                build.cairn.contracts.RunTaskSnapshot(
                                     agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                     id = "00000000-0000-4000-8000-000000000003",
-                                    title = "Fixture",
+                                    name = "Fixture",
                                     prompt = "Fixture",
                                 ),
                         ),
-                    chatId = "",
+                    taskId = "",
                 )
             val chat =
                 Chat(

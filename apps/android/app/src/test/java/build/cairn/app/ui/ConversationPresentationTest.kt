@@ -36,15 +36,15 @@ class ConversationPresentationTest {
                                     ),
                                 provider = "codex",
                             ),
-                        chat =
-                            build.cairn.contracts.RunChatSnapshot(
+                        task =
+                            build.cairn.contracts.RunTaskSnapshot(
                                 agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                 id = "00000000-0000-4000-8000-000000000003",
-                                title = "Fixture",
+                                name = "Fixture",
                                 prompt = "Fixture",
                             ),
                     ),
-                chatId = "",
+                taskId = "",
             )
         val quota = chatQuota(admission, recovered)!!
         assertEquals("Codex", quota.provider)
@@ -75,7 +75,7 @@ class ConversationPresentationTest {
                 status = "running",
                 accountWaitReason =
                     "Usage exhausted. Waiting for an available Claude Code account to resume.",
-                chatId = "",
+                taskId = "",
             )
         val chat = Chat(id = "chat", run = run)
         assertEquals(
@@ -101,7 +101,7 @@ class ConversationPresentationTest {
         val run =
             Run(
                 id = "run",
-                chatId = "",
+                taskId = "",
                 status = "failed",
                 provider = "antigravity",
                 error =
@@ -125,7 +125,7 @@ class ConversationPresentationTest {
         val run =
             Run(
                 id = "run",
-                chatId = "",
+                taskId = "",
                 status = "failed",
                 provider = "antigravity",
                 error = followUp,
@@ -152,7 +152,7 @@ class ConversationPresentationTest {
                         id = "run",
                         status = "failed",
                         error = capacity,
-                        chatId = "",
+                        taskId = "",
                     ),
             )
         assertTrue(failureShown(chat, listOf(failure)))
@@ -228,7 +228,7 @@ class ConversationPresentationTest {
                             message = "Temporary timeout",
                         ),
                 ),
-            chatId = "",
+            taskId = "",
         )
 
     @Test
@@ -276,7 +276,7 @@ class ConversationPresentationTest {
     fun `retry shared contract decodes nullable and absent records and deadlines`() {
         val decoded =
             wireJson.decodeFromString<Run>(
-                """{"id":"retry","status":"queued","retry":{"attempt":2,"limit":5,"nextAttemptAt":31000,"cause":{"kind":"timeout","message":"Temporary timeout"}},"chatId":"fixture-chat"}"""
+                """{"id":"retry","status":"queued","retry":{"attempt":2,"limit":5,"nextAttemptAt":31000,"cause":{"kind":"timeout","message":"Temporary timeout"}},"taskId":"fixture-task"}"""
             )
         assertEquals(31_000L, decoded.retry!!.nextAttemptAt)
         assertEquals("timeout", decoded.retry.cause.kind)
@@ -284,14 +284,14 @@ class ConversationPresentationTest {
         assertEquals(
             null,
             wireJson
-                .decodeFromString<Run>("""{"id":"r","status":"queued","chatId":"fixture-chat"}""")
+                .decodeFromString<Run>("""{"id":"r","status":"queued","taskId":"fixture-task"}""")
                 .retry,
         )
         assertEquals(
             null,
             wireJson
                 .decodeFromString<Run>(
-                    """{"id":"r","status":"queued","retry":null,"chatId":"fixture-chat"}"""
+                    """{"id":"r","status":"queued","retry":null,"taskId":"fixture-task"}"""
                 )
                 .retry,
         )
@@ -299,7 +299,7 @@ class ConversationPresentationTest {
             null,
             wireJson
                 .decodeFromString<Run>(
-                    """{"id":"r","status":"queued","retry":{"attempt":1,"limit":5,"nextAttemptAt":null,"cause":{"kind":"server","message":"Busy"}},"chatId":"fixture-chat"}"""
+                    """{"id":"r","status":"queued","retry":{"attempt":1,"limit":5,"nextAttemptAt":null,"cause":{"kind":"server","message":"Busy"}},"taskId":"fixture-task"}"""
                 )
                 .retry!!
                 .nextAttemptAt,
@@ -321,7 +321,7 @@ class ConversationPresentationTest {
                 id = "run",
                 status = "running",
                 suspendedByExclusive = reservation,
-                chatId = "",
+                taskId = "",
             )
         val chat = Chat(id = "chat", status = "running", run = running)
         assertEquals(
@@ -362,7 +362,7 @@ class ConversationPresentationTest {
                     Run(
                         id = "run",
                         status = "succeeded",
-                        chatId = "",
+                        taskId = "",
                     ),
                 wakeup =
                     wakeupFixture(
@@ -393,7 +393,7 @@ class ConversationPresentationTest {
                     Run(
                         id = "run",
                         status = "succeeded",
-                        chatId = "",
+                        taskId = "",
                     ),
                 wakeup = wakeupFixture("wake", "one", "Attendre la CI", 420, 1, 420001),
             )
@@ -413,7 +413,7 @@ class ConversationPresentationTest {
                         Run(
                             id = "run",
                             status = "running",
-                            chatId = "",
+                            taskId = "",
                         )
                 )
             )
@@ -430,7 +430,7 @@ class ConversationPresentationTest {
                     Run(
                         id = "run",
                         status = "succeeded",
-                        chatId = "",
+                        taskId = "",
                     ),
                 messages = listOf(second),
                 wakeup = wakeupFixture("wake", "one", "Attendre la CI", 420, 1, 420001),
@@ -452,7 +452,7 @@ class ConversationPresentationTest {
                 accountWaitReason =
                     "Reconnect your Claude Code account in Connections to continue.",
                 accountRequired = "claude",
-                chatId = "",
+                taskId = "",
             )
         val chat = Chat(id = "chat", run = run, messages = listOf(first))
         assertEquals("Claude Code", chatWaitNotice(run)!!.account)
@@ -478,7 +478,7 @@ class ConversationPresentationTest {
                 status = "queued",
                 accountWaitReason = reason,
                 chatExecution = ChatExecution(messageId = "one"),
-                chatId = "",
+                taskId = "",
             )
         assertEquals(ChatWaitNotice(reason), chatWaitNotice(run))
         // The conversation's notice explains the wait; the message itself says nothing.
@@ -507,7 +507,7 @@ class ConversationPresentationTest {
                 id = "run",
                 status = "running",
                 chatExecution = ChatExecution(messageId = "one"),
-                chatId = "",
+                taskId = "",
             )
         val delivery =
             chatDelivery(
@@ -590,7 +590,7 @@ class ConversationPresentationTest {
             Run(
                 id = "r",
                 status = "failed",
-                chatId = "",
+                taskId = "",
                 error = "Process exited with status 1.",
             )
         val held = Chat(id = "chat", paused = true, run = run, messages = listOf(first))
@@ -618,19 +618,19 @@ class ConversationPresentationTest {
     fun `the next message resumes only an empty queue paused by a stop or failure`() {
         listOf("failed", "interrupted", "cancelled").forEach {
             val chat =
-                Chat(id = "chat", paused = true, run = Run(id = "r", status = it, chatId = ""))
+                Chat(id = "chat", paused = true, run = Run(id = "r", status = it, taskId = ""))
             assertTrue(resumesOnSend(chat, 0))
             assertFalse(resumesOnSend(chat, 1))
         }
         val succeeded =
-            Chat(id = "chat", paused = true, run = Run(id = "r", status = "succeeded", chatId = ""))
+            Chat(id = "chat", paused = true, run = Run(id = "r", status = "succeeded", taskId = ""))
         assertFalse(resumesOnSend(succeeded, 0))
         // A Stop still settling: the run has not ended yet.
         val stopping =
             Chat(
                 id = "chat",
                 paused = true,
-                run = Run(id = "r", status = "running", chatId = "", cancelRequestedAt = 1),
+                run = Run(id = "r", status = "running", taskId = "", cancelRequestedAt = 1),
             )
         assertTrue(resumesOnSend(stopping, 0))
         // Its own message still starting, or steering it already claimed, may be held: Resume
@@ -662,7 +662,7 @@ class ConversationPresentationTest {
     @Test
     fun `a message written after a failed or stopped turn starts the next one`() {
         listOf("failed", "interrupted", "cancelled").forEach {
-            val run = Run(id = "r", status = it, chatId = "")
+            val run = Run(id = "r", status = it, taskId = "")
             val chat = Chat(id = "chat", run = run, messages = listOf(first))
             assertEquals(first, chatDelivery(chat, emptyList()).sending.single().message)
         }
@@ -674,7 +674,7 @@ class ConversationPresentationTest {
             Run(
                 id = "run",
                 status = "running",
-                chatId = "",
+                taskId = "",
             )
         val privateAnswer =
             first.copy(id = "private", questionId = "question", mode = "steer", text = "secret")
@@ -722,7 +722,7 @@ class ConversationPresentationTest {
                 id = "run",
                 status = "running",
                 startedAt = 1,
-                chatId = "",
+                taskId = "",
             )
         val chat = Chat(id = "chat", agentName = "Cairn", projectName = "Site", run = run)
         assertEquals(
@@ -797,7 +797,7 @@ class ConversationPresentationTest {
             Run(
                 id = "run",
                 status = "failed",
-                chatId = "",
+                taskId = "",
             )
         assertEquals(
             "La réponse s’est arrêtée avant la fin. Envoyez un message pour continuer.",

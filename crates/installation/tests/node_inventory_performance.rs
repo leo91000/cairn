@@ -22,7 +22,7 @@ async fn inventory_reports_disks_whose_conversation_runs_elsewhere() {
             db.put_node_fixture(&json!({ "id": NODE }))?;
             for name in ["moved", "current", "executing", "unmaterialized", "unknown"] {
                 db.add_run_fixture(&json!({
-                    "id": name, "chatId": name, "status": "succeeded",
+                    "id": name, "taskId": name, "status": "succeeded",
                     "snapshot": { "agent": { "instructions": "private frozen instructions" } },
                 }))?;
                 let checkpoint = match name {
@@ -85,7 +85,7 @@ async fn inventory_by_saved_execution_size() {
             for index in 0..300 {
                 let run = format!("run-{index}");
                 db.add_run_fixture(&json!({
-                    "id": run, "chatId": run, "status": "succeeded",
+                    "id": run, "taskId": run, "status": "succeeded",
                     "nodeId": NODE,
                     "snapshot": { "agent": { "instructions": instructions } },
                 }))?;

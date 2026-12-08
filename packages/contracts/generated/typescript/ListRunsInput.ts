@@ -6,5 +6,5 @@ export interface ListRunsInput {
   limit: number
   offset: number
   status: RunStatus | null
-  chatId: ConversationId | null
+  taskId: ConversationId | null
 }

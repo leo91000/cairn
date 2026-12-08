@@ -368,7 +368,7 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(|db| {
             let state = serde_json::from_value(serde_json::json!({
-                "id": "run", "chatId": "task", "status": "succeeded", "summary": "## Finished\n\nSaved **answer**.",
+                "id": "run", "taskId": "task", "status": "succeeded", "summary": "## Finished\n\nSaved **answer**.",
             }))?;
             db.admit_run(&state, None, &serde_json::json!({}))?;
             Ok(())
