@@ -23,6 +23,18 @@ spec.loader.exec_module(runtime)
 
 
 class InstalledNodeMasterTest(unittest.TestCase):
+    def test_connector_comparison_uses_the_node_daemon_for_the_reference_binary(self):
+        identity = Path('/fixture/node')
+        daemon = ['node-daemon', str(identity)]
+        for reference, connector, expected in (
+            (False, False, daemon),
+            (True, False, ['native-controller']),
+            (True, True, daemon),
+        ):
+            with self.subTest(reference=reference, connector=connector):
+                self.assertEqual(runtime.fixture_entrypoint(identity,
+                    reference_fixture=reference, connector_reference=connector), expected)
+
     def test_offline_master_observes_heartbeat_without_applying_configuration(self):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), runtime.OfflineFixtureMaster)
         server.heartbeat_seen = threading.Event()
