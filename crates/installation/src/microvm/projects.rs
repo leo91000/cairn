@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::CString,
+    ffi::{CStr, CString},
     fs::File,
     io,
     os::{
@@ -13,11 +13,11 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt},
     },
     path::{Path, PathBuf},
-    time::SystemTime,
 };
 
 const RECORDS: &str = "/var/lib/cairn/projects";
 const STAGING: &str = "/var/lib/cairn/project-staging";
+const SOURCE_ID: &CStr = c"trusted.cairn.project-id";
 
 /// Persisted mount of a published project, replayed after every guest boot.
 #[derive(Serialize, Deserialize)]
@@ -28,25 +28,8 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    source_identity: Option<DirectoryIdentity>,
+    source_id: Option<uuid::Uuid>,
     read_only: bool,
-}
-
-/// Both fields persist with the retained filesystem across guest boots.
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
-struct DirectoryIdentity {
-    inode: u64,
-    created: SystemTime,
-}
-
-impl DirectoryIdentity {
-    fn of(directory: &File) -> io::Result<Self> {
-        let metadata = directory.metadata()?;
-        Ok(Self {
-            inode: metadata.ino(),
-            created: metadata.created()?,
-        })
-    }
 }
 
 /// Keep each mount operation bound to a verified directory. In particular, a
@@ -187,8 +170,45 @@ fn set_read_only(mount: &File, read_only: bool) -> Result<()> {
     Ok(())
 }
 
+fn require_read_only_children(mount: &File) -> Result<()> {
+    let (_, root_id) = mount_status(mount)?;
+    let mut children = std::collections::HashMap::<u64, Vec<(u64, bool)>>::new();
+    let invalid = || Error::unavailable("Could not verify nested guest mounts.");
+    for line in std::fs::read_to_string("/proc/self/mountinfo")?.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let id = fields
+            .next()
+            .and_then(|id| id.parse().ok())
+            .ok_or_else(invalid)?;
+        let parent = fields
+            .next()
+            .and_then(|id| id.parse().ok())
+            .ok_or_else(invalid)?;
+        let options = fields.nth(3).ok_or_else(invalid)?;
+        let read_only = options.split(',').any(|option| option == "ro");
+        if id != parent {
+            children.entry(parent).or_default().push((id, read_only));
+        }
+    }
+
+    // Use kernel parent IDs so an alias or pathname escape cannot hide a child.
+    let mut pending = vec![root_id];
+    while let Some(parent) = pending.pop() {
+        for (id, read_only) in children.remove(&parent).into_iter().flatten() {
+            if !read_only {
+                return Err(Error::conflict("A nested project mount is writable."));
+            }
+            pending.push(id);
+        }
+    }
+    Ok(())
+}
+
 fn apply_verified_policy(path: &Path, mount: &File, read_only: bool) -> Result<()> {
     verify_mount(path, mount)?;
+    if read_only {
+        require_read_only_children(mount)?;
+    }
     set_read_only(mount, read_only)?;
     if let Err(error) = verify_mount(path, mount) {
         if !read_only {
@@ -296,6 +316,49 @@ fn source_directory(path: &Path) -> Result<Option<File>> {
     Ok(Some(unsafe { File::from_raw_fd(fd) }))
 }
 
+fn source_id(directory: &File) -> Result<Option<uuid::Uuid>> {
+    let path = CString::new(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+        .map_err(Error::internal)?;
+    let mut bytes = [0; 16];
+    let length = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            SOURCE_ID.as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+        )
+    };
+    if length < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENODATA | libc::ERANGE) => Ok(None),
+            _ => Err(error.into()),
+        };
+    }
+    Ok((length as usize == bytes.len()).then(|| uuid::Uuid::from_bytes(bytes)))
+}
+
+async fn establish_source_id(directory: &File) -> Result<uuid::Uuid> {
+    // With separate lower and upper devices, OverlayFS inode numbers can
+    // change across boots. The trusted attribute persists on the actual
+    // backing directory and only guest root can set it, even on a writable view.
+    let id = uuid::Uuid::new_v4();
+    let path = CString::new(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+        .map_err(Error::internal)?;
+    check_syscall(unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            SOURCE_ID.as_ptr(),
+            id.as_bytes().as_ptr().cast(),
+            id.as_bytes().len(),
+            0,
+        )
+        .into()
+    })?;
+    sync_source(directory.try_clone()?).await?;
+    Ok(id)
+}
+
 /// Flush the complete extracted tree before publishing a record that can be
 /// replayed after reboot. Directory fsync alone does not flush its children.
 async fn sync_source(directory: File) -> Result<()> {
@@ -319,14 +382,13 @@ pub async fn publish(source: &Path, target: &Path, restricted: bool) -> Result<(
         Ok(_) => return Err(unavailable()),
     }
     let directory = source_directory(source)?.ok_or_else(unavailable)?;
-    let identity = DirectoryIdentity::of(&directory)?;
-    sync_source(directory).await?;
+    let id = establish_source_id(&directory).await?;
     tokio::fs::create_dir_all(RECORDS).await?;
 
     let record = Record {
         path: target.to_owned(),
         source: Some(source.to_owned()),
-        source_identity: Some(identity),
+        source_id: Some(id),
         read_only: restricted,
     };
     save(&record).await?;
@@ -422,10 +484,10 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
 }
 
 async fn authenticate_legacy_source(record: &mut Record, view: &View) -> Result<()> {
-    if record.source_identity.is_none() {
+    if record.source_id.is_none() {
         // The live bind is the only available proof for an older publication.
         verify_mount(&record.path, &view.target)?;
-        record.source_identity = Some(DirectoryIdentity::of(&view.source)?);
+        record.source_id = Some(establish_source_id(&view.source).await?);
         save(record).await?;
     }
     Ok(())
@@ -478,13 +540,24 @@ pub async fn restore_with_read_only_paths(paths: &[&Path], read_only: bool) -> R
     // A read-only parent bind hides existing submounts. Prepare its child
     // placeholders while their parent is writable, then restore their views.
     for record in &mut records {
-        if record.source.is_some()
-            && static_paths
-                .iter()
-                .any(|parent| record.path.starts_with(parent))
-            && let Some(view) = private_view(record).await?
+        if !static_paths
+            .iter()
+            .any(|parent| record.path.starts_with(parent))
         {
+            continue;
+        }
+        if record.source.is_none() {
+            if let Some(directory) = lookup(&record.path)?
+                && mount_status(&directory)?.0
+            {
+                return Err(unavailable());
+            }
+        } else if let Some(view) = private_view(record).await? {
             authenticate_legacy_source(record, &view).await?;
+        } else if !unexposed(&record.path)? {
+            // Covering the ancestor could hide a foreign target, after which
+            // replay might mistake the underlying placeholder for an idle view.
+            return Err(unavailable());
         }
     }
 
@@ -583,8 +656,8 @@ async fn private_view(record: &Record) -> Result<Option<View>> {
     let Some(source) = source_directory(path)? else {
         return Ok(None);
     };
-    if let Some(expected) = &record.source_identity {
-        if &DirectoryIdentity::of(&source)? != expected {
+    if let Some(expected) = record.source_id {
+        if source_id(&source)? != Some(expected) {
             return Ok(None);
         }
     } else {
@@ -600,9 +673,7 @@ async fn private_view(record: &Record) -> Result<Option<View>> {
     }
 
     match tokio::fs::symlink_metadata(&record.path).await {
-        Err(error)
-            if error.kind() == io::ErrorKind::NotFound && record.source_identity.is_none() =>
-        {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && record.source_id.is_none() => {
             return Ok(None);
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -626,7 +697,7 @@ async fn private_view(record: &Record) -> Result<Option<View>> {
     let view = View::new(target, source)?;
     let matching = if view.mounted {
         matches_directory(&view.target, &view.source)?
-    } else if record.source_identity.is_none() {
+    } else if record.source_id.is_none() {
         // The legacy staging name did not establish its backing identity.
         false
     } else {

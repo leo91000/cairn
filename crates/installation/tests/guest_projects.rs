@@ -44,12 +44,11 @@ async fn unmount(target: &Path) {
     );
 }
 
-async fn mount_overlay(root: &Path) {
-    let lower = root.join("lower");
+async fn mount_overlay(root: &Path, lower: &Path) {
     let upper = root.join("upper");
     let work = root.join("work");
     let options = format!(
-        "lowerdir={},upperdir={},workdir={}",
+        "lowerdir={},upperdir={},workdir={},xino=off",
         lower.display(),
         upper.display(),
         work.display()
@@ -151,7 +150,7 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     let policy = record_path(&target);
     let mut legacy: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&policy).unwrap()).unwrap();
-    legacy.as_object_mut().unwrap().remove("sourceIdentity");
+    legacy.as_object_mut().unwrap().remove("sourceId");
     let legacy = serde_json::to_vec(&legacy).unwrap();
     std::fs::write(&policy, &legacy).unwrap();
     projects::restore().await.unwrap();
@@ -192,10 +191,12 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
 async fn writable_publication_preserves_data_and_replays_committed_restrictions() {
     assert_private_namespace();
     let root = tempfile::tempdir().unwrap();
-    for subdir in ["lower", "upper", "work", "overlay"] {
+    let lower = tempfile::tempdir_in("/var/lib").unwrap();
+    // The guest uses different devices for the base and retained overlay.
+    for subdir in ["upper", "work", "overlay"] {
         std::fs::create_dir(root.path().join(subdir)).unwrap();
     }
-    mount_overlay(root.path()).await;
+    mount_overlay(root.path(), lower.path()).await;
     let overlay = root.path().join("overlay");
     let path = overlay.as_path();
     let private = path.join("private");
@@ -283,7 +284,7 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     // Recreate the guest's data overlay and replay the restrictive record.
     unmount(&target).await;
     unmount(&overlay).await;
-    mount_overlay(root.path()).await;
+    mount_overlay(root.path(), lower.path()).await;
     std::fs::write(records.join(".incomplete.tmp"), "{").unwrap();
     projects::restore().await.unwrap();
     assert_read_only(&target);
@@ -317,11 +318,28 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     projects::restore().await.unwrap();
     std::fs::write(target.join("changed"), "still writable").unwrap();
 
+    let foreign = path.join("foreign");
+    std::fs::create_dir(&foreign).unwrap();
+    let nested = target.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    assert!(
+        Command::new("mount")
+            .arg("--bind")
+            .arg(&foreign)
+            .arg(&nested)
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    let error = projects::reopen(&target, true).await.unwrap_err();
+    assert!(error.message.contains("nested project mount"));
+    std::fs::write(nested.join("kept-writable"), "foreign data").unwrap();
+    unmount(&nested).await;
+
     // A foreign mount must never be remounted writable, even if the record
     // names a project that was previously published at this same pathname.
     unmount(&target).await;
-    let foreign = path.join("foreign");
-    std::fs::create_dir(&foreign).unwrap();
     assert!(
         Command::new("mount")
             .arg("--bind")
@@ -337,7 +355,16 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
             .await
             .is_err()
     );
-    std::fs::write(foreign.join("untouched"), "foreign mount").unwrap();
+    assert!(
+        projects::restore_with_read_only_paths(&[workspace.as_path()], false)
+            .await
+            .is_err()
+    );
+    std::fs::write(target.join("untouched"), "foreign mount").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(foreign.join("untouched")).unwrap(),
+        "foreign mount"
+    );
     assert!(
         Command::new("mount")
             .args(["-o", "remount,bind,ro"])
