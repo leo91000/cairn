@@ -187,8 +187,8 @@ container stores are not converted or transferred.
 
 The native supervisor installs each release the manager approves, as long as it
 speaks the release's native host protocol. It names that protocol when it asks for
-the release. A supervisor installed before Antigravity joined the single tool bundle
-(native host protocol 3) cannot install later releases: the node keeps its previous
+the release. The combined tool bundle requires native host protocol 3. A supervisor
+installed before that change cannot install this release. The node keeps its previous
 runtime, takes no new work and shows “The native supervisor on this node cannot
 install this Cairn release”. Rerun the node's install command once on its host to
 refresh the supervisor, then restart `cairn-native-node` when idle; the next

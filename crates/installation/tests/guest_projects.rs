@@ -169,17 +169,6 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     assert!(projects::reopen(&writable, true).await.unwrap());
     assert_read_only(&writable);
 
-    // An unavailable mount observation must leave the saved policy read-only.
-    let failed_probe = path.join("bin/mountpoint");
-    std::fs::write(&failed_probe, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&failed_probe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(projects::reopen(&writable, false).await.is_err());
-    std::fs::remove_file(failed_probe).unwrap();
-    unmount(&writable).await;
-    projects::restore().await.unwrap();
-    unmount(&target).await;
-    assert_read_only(&writable);
-
     let records = Path::new("/var/lib/cairn/projects");
     let records_text = records.to_str().unwrap();
     let record_path = records.join(cairn_installation::auth::hex_digest(
@@ -211,8 +200,8 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     unmount(&target).await;
     assert_read_only(&writable);
 
-    // A rename can become visible before its directory sync succeeds. Replay
-    // must keep the existing mount read-only until an explicit writable reopen.
+    // A grant can be recorded before the live mount changes. Replay keeps
+    // the existing mount read-only until an explicit writable reopen.
     let mut record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
     record["readOnly"] = false.into();

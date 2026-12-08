@@ -89,7 +89,7 @@ const V42_REWRITES: &[(&str, &str)] = &[
         r#"mission-run={"storage":{"mode":"native"},"environmentExpired":false} run={"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","storage":{"mode":"vm-image","localBytes":4096},"environmentExpired":true}"#,
     ),
     (
-        "SELECT group_concat(id || ':' || chat_id || ':' || chat_title) FROM (SELECT * FROM runs ORDER BY id)",
+        "SELECT group_concat(id || ':' || chat_id || ':' || chat_title, ' ') FROM (SELECT * FROM runs ORDER BY id)",
         "mission-run:mission:Mission run:00000000-0000-4000-8000-000000000001:",
     ),
     (

@@ -132,12 +132,16 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
             }
         } else if policy_changes || record.direct_identity.is_some() {
             let directory = pin_retained_directory(&record)?;
-            let mounted = directory_is_mounted(&directory).await?;
-            // An earlier attempt may have left a restrictive mount and a
-            // visible record whose publication was not confirmed. Only reopen
-            // may grant write access, after checking publication again.
+            let mounted = directory_is_mounted(&directory)?;
             if policy_changes || mounted {
+                // Commit a durable restrictive fallback before granting access.
+                // The second rename publishes the grant. If it is lost on
+                // reboot, the saved fallback restores the read-only mount.
+                record.read_only = true;
                 save(&record).await?;
+                record.read_only = false;
+                let path = record_file(&record.path);
+                atomic_write(&path, &serde_json::to_vec(&record)?).await?;
             }
             if mounted {
                 set_direct_read_only(&directory, false)?;
@@ -157,11 +161,11 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
 }
 
 pub async fn restore() -> Result<()> {
-    let directory = Path::new(RECORDS);
-    if !directory.exists() {
-        return Ok(());
-    }
-    let mut entries = tokio::fs::read_dir(directory).await?;
+    let mut entries = match tokio::fs::read_dir(RECORDS).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name();
         let name = name.as_encoded_bytes();
@@ -175,19 +179,8 @@ pub async fn restore() -> Result<()> {
     Ok(())
 }
 
-async fn mounted(target: &Path) -> Result<bool> {
-    let status = Command::new("mountpoint")
-        .arg("-q")
-        .arg(target)
-        .status()
-        .await?;
-    match status.code() {
-        Some(0) => Ok(true),
-        Some(32) => Ok(false),
-        _ => Err(Error::unavailable(
-            "Could not verify the guest project mount.",
-        )),
-    }
+fn mounted(target: &Path) -> Result<bool> {
+    directory_is_mounted(&pin_directory(target)?)
 }
 
 async fn policy(target: &Path, restricted: bool) -> Result<()> {
@@ -236,9 +229,30 @@ fn pin_retained_directory(record: &Record) -> Result<File> {
     Ok(directory)
 }
 
-async fn directory_is_mounted(directory: &File) -> Result<bool> {
-    let path = format!("/proc/{}/fd/{}", std::process::id(), directory.as_raw_fd());
-    mounted(Path::new(&path)).await
+fn directory_is_mounted(directory: &File) -> Result<bool> {
+    // Use the kernel's mount-root observation on the pinned inode. Path-based
+    // device checks cannot distinguish a self-bind from its source directory.
+    let mut metadata = std::mem::MaybeUninit::<libc::statx>::zeroed();
+    if unsafe {
+        libc::statx(
+            directory.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_BASIC_STATS,
+            metadata.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let metadata = unsafe { metadata.assume_init() };
+    let mount_root = libc::STATX_ATTR_MOUNT_ROOT as u64;
+    if metadata.stx_attributes_mask & mount_root == 0 {
+        return Err(Error::unavailable(
+            "Could not verify the guest project mount.",
+        ));
+    }
+    Ok(metadata.stx_attributes & mount_root != 0)
 }
 
 fn bind_direct_directory(directory: &File) -> Result<()> {
@@ -294,11 +308,11 @@ fn set_direct_read_only(directory: &File, read_only: bool) -> Result<()> {
 
 async fn restrict_direct_project(record: &Record) -> Result<()> {
     let mut directory = pin_retained_directory(record)?;
-    if !directory_is_mounted(&directory).await? {
+    if !directory_is_mounted(&directory)? {
         bind_direct_directory(&directory)?;
         // Open the new bind mount. The backing directory must still match.
         directory = pin_retained_directory(record)?;
-        if !directory_is_mounted(&directory).await? {
+        if !directory_is_mounted(&directory)? {
             return Err(Error::conflict("Retained project mount has changed."));
         }
     }
@@ -315,14 +329,14 @@ async fn apply(record: &Record) -> Result<()> {
         if !target.exists() {
             std::fs::DirBuilder::new().mode(0o555).create(target)?;
         }
-        if mounted(target).await? {
+        if mounted(target)? {
             return policy(target, restricted).await;
         }
         let view = source.with_file_name("view");
         if !view.exists() {
             std::fs::DirBuilder::new().mode(0o700).create(&view)?;
         }
-        if !mounted(&view).await? {
+        if !mounted(&view)? {
             bind(source, &view).await?;
         }
         policy(&view, restricted).await?;
