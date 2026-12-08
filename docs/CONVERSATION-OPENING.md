@@ -117,6 +117,10 @@ is updating under the freshness rule above. Resumption uses the validated cursor
 when a saved snapshot exists. Revalidation preserves the earliest loaded page;
 a history reset replaces that boundary.
 
+The schema 42 release clears the previous local history copies and their saved
+reading positions once on web and Android. Reopening while online rebuilds
+the saved history for offline use.
+
 The cache remains session-scoped, expires after seven days, and holds at most
 60 conversations / 20 MiB. A saved conversation holds its own history only: neither
 the conversation list nor the chat's duplicated run. The web saves the list once,

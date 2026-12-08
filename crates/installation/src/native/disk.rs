@@ -444,9 +444,9 @@ fn measure_usage(
                 if !conversation.file_type()?.is_dir() {
                     continue;
                 }
-                // Control files only: the retained directory itself is
-                // charged with the native data pool.
-                used = used.saturating_add(size(&conversation.path(), false, &mut seen)?);
+                // Charge allocated blocks for the control files. The retained
+                // working directory is accounted for in the native data pool.
+                used = used.saturating_add(size(&conversation.path(), true, &mut seen)?);
             }
         } else if name == "native-preparations" {
             continue;
@@ -1258,6 +1258,24 @@ async fn staging_sample_from(client: &reqwest::Client, origin: &str) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_control_files_are_charged_by_allocated_blocks() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path();
+        let control = state.join("native").join(crate::config::id());
+        std::fs::create_dir_all(&control).unwrap();
+        let marker = control.join("block-initialized");
+        std::fs::write(&marker, b"1").unwrap();
+
+        let allocated = std::fs::metadata(marker).unwrap().blocks() * 512;
+        assert_eq!(
+            actual_usage_sync(&state.join("manager-data"), state).unwrap(),
+            allocated
+        );
+    }
 
     #[tokio::test]
     async fn independent_storage_observation_requires_a_quiescent_generation() {
