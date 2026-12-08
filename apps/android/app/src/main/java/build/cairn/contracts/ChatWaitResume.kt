@@ -12,6 +12,8 @@ data class ChatWaitResume(
     val wakeupId: String,
 ) {
     init {
-        require(Regex("^(waiting_for_turn|blocked|stopping)\$").containsMatchIn(state))
+        require(
+            Regex("^(waiting_for_turn|blocked|stopping|environment_lost)\$").containsMatchIn(state)
+        )
     }
 }

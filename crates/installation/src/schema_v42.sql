@@ -18,3 +18,4 @@ CREATE TABLE wait_turn_items(
     PRIMARY KEY(run_id,parent,item_id)
 ) WITHOUT ROWID;
 CREATE INDEX wait_turn_open_items ON wait_turn_items(run_id) WHERE open=1;
+CREATE INDEX wait_turn_item_identity ON wait_turn_items(run_id,item_id);

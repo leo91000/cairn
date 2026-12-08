@@ -315,6 +315,9 @@ pub enum ChatWaitResumeState {
     /// A resume was requested: Cairn stops that turn, then continues with the wait's result
     /// once the turn has stopped and the conversation is not paused.
     Stopping,
+    /// The turn's environment was retired before this wait could continue.
+    /// The result is retained for the conversation.
+    EnvironmentLost,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -322,7 +325,10 @@ pub enum ChatWaitResumeState {
 pub struct ChatWaitResume {
     /// The pending wakeup this state belongs to.
     pub wakeup_id: String,
-    #[schemars(with = "String", pattern("^(waiting_for_turn|blocked|stopping)$"))]
+    #[schemars(
+        with = "String",
+        pattern("^(waiting_for_turn|blocked|stopping|environment_lost)$")
+    )]
     pub state: ChatWaitResumeState,
     /// The latest progress Cairn observed from the turn, or the wait's registration.
     #[ts(type = "number")]

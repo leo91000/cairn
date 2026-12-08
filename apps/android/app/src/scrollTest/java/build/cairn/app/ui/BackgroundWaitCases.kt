@@ -1098,6 +1098,9 @@ abstract class BackgroundWaitCases {
         compose.runOnIdle { live = live.copy(resume = resume("stopping")) }
         compose.onNodeWithText("Arrêt du tour précédent pour reprendre").assertExists()
         compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
+        compose.runOnIdle { live = live.copy(resume = resume("environment_lost")) }
+        compose.onNodeWithText("L’environnement précédent est indisponible").assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
     }
 
     @Test

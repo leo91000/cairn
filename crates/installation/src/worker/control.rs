@@ -503,6 +503,11 @@ pub(crate) fn resume_chat_wait_in(
         Some(ChatWaitResumeState::Blocked) => {}
         // A repeat may re-signal the same live turn without writing a new stop.
         Some(ChatWaitResumeState::Stopping) => return Ok((view()?, Some(run_id))),
+        Some(ChatWaitResumeState::EnvironmentLost) => {
+            return Err(Error::conflict(
+                "The saved environment is unavailable. The scheduled wait's result is retained.",
+            ));
+        }
         _ if crate::chats::continuation::resumable(&chat, Some(&run)) => {
             return Ok((view()?, None));
         }

@@ -285,7 +285,9 @@ once that turn shows no progress for 10 minutes (60 after its engine announced
 background tasks), has no open tool or claimed input and no managed job still runs
 (`blocked`), `resume_chat_wait` stops
 it like Stop, keeps the wait's result, session and workspace, and continues with that
-result without pausing the conversation ([wait_for](WAIT-FOR.md#tour-qui-ne-se-termine-pas)). Chat summaries report
+result without pausing the conversation. If the saved environment is retired
+before the continuation can start, `environment_lost` reports the loss and retains
+the recorded observation ([wait_for](WAIT-FOR.md#tour-qui-ne-se-termine-pas)). Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when
 unknown) and `compaction` (`supported`, `running`, `available`, `reason`).
 `compact_chat` compacts the Codex or Claude Code context of an idle conversation as

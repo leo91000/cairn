@@ -981,9 +981,11 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
     let mut expiration = pending.expiration;
     if pending.cancelled {
         expiration.continue_turn = false;
-    } else if db
-        .conversation_for_run(run_id)?
-        .is_some_and(|chat| chat.wakeup.is_some())
+    } else if (pending.environment["status"] == RunStatus::Succeeded
+        || current["status"] == RunStatus::Succeeded)
+        && db
+            .conversation_for_run(run_id)?
+            .is_some_and(|chat| chat.wakeup.is_some())
     {
         db.change_run(
             run_id,
@@ -1139,6 +1141,7 @@ fn detach_environment_in(
         );
     let resume = expiration.continue_turn
         && chat_ready
+        && !waiting
         && !replay_refused
         && !native_replay_refused
         && !native_storage_wait
@@ -1213,10 +1216,6 @@ fn detach_environment_in(
         changes.error = Some(None);
         changes.finished_at = Some(None);
         changes.retry = Some(None);
-    } else if interrupted && waiting {
-        // The turn already ended with a scheduled wait, which keeps its continuation.
-        changes.status = Some(RunStatus::Succeeded);
-        changes.cancel_requested_at = Some(None);
     } else if interrupted {
         changes.status = Some(RunStatus::Cancelled);
         changes.finished_at = Some(Some(now()));
@@ -1658,6 +1657,66 @@ fn save_progress(
 mod tests {
     use super::*;
     use crate::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn retiring_an_unfinished_turn_never_turns_its_wait_into_a_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                for live in [false, true] {
+                    let (run, chat) = (id(), id());
+                    db.add_run_fixture(&json!({
+                        "id": run, "taskId": chat, "status": "running",
+                        "sessionId": "saved", "workspace": "/saved",
+                        "chatExecution": { "messageId": "turn", "text": "Finish the job" },
+                    }))?;
+                    let time = now();
+                    db.save_conversation_boundary(&json!({
+                        "id": chat, "runId": run,
+                        "wakeup": {
+                            "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                            "createdAt": time - 2_000, "wakeAt": time - 1_000,
+                        },
+                    }))?;
+                    request_in(
+                        db,
+                        &run,
+                        &Expiration {
+                            cause: Cause::NodeRevocation,
+                            destination: None,
+                            continue_turn: true,
+                            preserve_pins: false,
+                        },
+                        live,
+                    )?;
+                    if live {
+                        db.change_run(
+                            &run,
+                            crate::runs::RunChanges {
+                                status: Some(RunStatus::Cancelled),
+                                ..Default::default()
+                            },
+                        )?;
+                        detach_pending_in(db, &run)?;
+                    }
+                    let retired = db.run(&run)?.unwrap();
+                    let chat = db.conversation(&chat)?.unwrap();
+                    assert_eq!(retired["status"], RunStatus::Cancelled);
+                    assert!(retired["sessionId"].is_null());
+                    assert_eq!(chat.wakeup.as_ref().unwrap().id, "wait");
+                    assert_eq!(
+                        crate::chats::continuation::resume_state(db, &chat, Some(&retired), now())?
+                            .unwrap()
+                            .state,
+                        cairn_contracts::ChatWaitResumeState::EnvironmentLost,
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn permanent_purge_settles_only_the_acknowledged_runs_deletions_on_that_node() {

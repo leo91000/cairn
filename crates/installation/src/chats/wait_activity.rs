@@ -206,7 +206,7 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
             | "collab_tool_call"
             | "context_compaction"
     );
-    let fingerprint = (item["details_truncated"] != true)
+    let fingerprint = (kind != "reasoning" && item["details_truncated"] != true)
         .then(|| item_fingerprint(item))
         .flatten();
     let reasoning_bytes = if kind == "reasoning" {
@@ -268,7 +268,26 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
          fingerprint=excluded.fingerprint,completed=excluded.completed,open=excluded.open,
          reasoning_bytes=excluded.reasoning_bytes",
     )?.execute(params![run, parent, id, next.fingerprint, next.completed, next.open, next.reasoning_bytes])?;
+    if kind == "subagent" && ended {
+        close_nested_tools(db, run, id)?;
+    }
     advance(db, run, time)
+}
+
+fn close_nested_tools(db: &Db<'_>, run_id: &str, subagent: &str) -> Result<()> {
+    // A terminal child owns no more activity. A provider ID reused under
+    // several parents cannot identify a subtree, so leave that branch alone.
+    db.0.prepare_cached(
+        "WITH RECURSIVE ended(item_id) AS (
+           SELECT ?2 WHERE (SELECT COUNT(*) FROM wait_turn_items WHERE run_id=?1 AND item_id=?2)=1
+           UNION
+           SELECT child.item_id FROM wait_turn_items child JOIN ended ON child.parent=ended.item_id
+           WHERE child.run_id=?1
+           AND (SELECT COUNT(*) FROM wait_turn_items peer WHERE peer.run_id=?1 AND peer.item_id=child.item_id)=1
+         )
+         UPDATE wait_turn_items SET open=0,completed=1 WHERE run_id=?1 AND parent IN ended AND open=1",
+    )?.execute(params![run_id, subagent])?;
+    Ok(())
 }
 
 fn advance(db: &Db<'_>, run_id: &str, time: i64) -> Result<()> {

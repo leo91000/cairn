@@ -406,6 +406,12 @@ async fn an_open_tool_keeps_the_turn_active() {
     f.finished_job().await;
     f.age_wait().await;
     f.progress("tool", true).await;
+    f.record(
+        EventKind::ItemStarted,
+        json!({ "item": { "id": "tool", "type": "command_execution" } }),
+    )
+    .await;
+    f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
 }
 
@@ -436,7 +442,7 @@ async fn a_retired_attempt_cannot_keep_a_replacement_busy() {
     let f = Fixture::new().await;
     f.finished_job().await;
     f.age_wait().await;
-    f.progress("tool", true).await;
+    f.progress("finalizing", true).await;
     assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
     f.s.store
         .save_checkpoint_boundary(
@@ -447,6 +453,103 @@ async fn a_retired_attempt_cannot_keep_a_replacement_busy() {
         .unwrap();
 
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
+async fn replayed_reasoning_prefixes_do_not_extend_the_silence_window() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let reasoning =
+        |text| json!({ "item": { "id": "thinking", "type": "reasoning", "text": text } });
+    f.record(EventKind::ItemUpdated, reasoning("a")).await;
+    f.record(EventKind::ItemUpdated, reasoning("ab")).await;
+    f.age_events().await;
+    // The health clock considers changed snapshots. The wait's projection
+    // uses growth of the cumulative stream to recognize the replay.
+    f.progress("provider", true).await;
+    let run = f.run.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "UPDATE run_progress SET state=json_set(state,'$.advancedAt',?1) WHERE run_id=?2",
+                rusqlite::params![now(), run],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f.record(EventKind::ItemUpdated, reasoning("a")).await;
+    f.record(EventKind::ItemUpdated, reasoning("ab")).await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
+async fn a_stopped_child_releases_its_nested_tools() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let subagent =
+        |status| json!({ "item": { "id": "helper", "type": "subagent", "status": status } });
+    f.record(EventKind::ItemStarted, subagent("in_progress"))
+        .await;
+    f.record(
+        EventKind::ItemStarted,
+        json!({ "item": { "id": "build", "type": "command_execution", "parent_id": "helper" } }),
+    )
+    .await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.record(EventKind::ItemUpdated, subagent("stopped")).await;
+    f.age_events().await;
+    f.progress("tool", true).await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
+async fn the_http_wait_resume_checks_the_body_and_path() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    let path = format!("/api/chats/{}/wait/resume", f.chat);
+    let (status, _) = f
+        .post(&path, json!({ "chatId": id(), "wakeupId": wakeup }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = f
+        .post(&path, json!({ "wakeupId": wakeup, "unexpected": true }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(f.s.store.run(&f.run).await.unwrap()["status"], "running");
+}
+
+#[tokio::test]
+async fn an_accepted_resume_stays_pending_if_the_saved_environment_is_lost() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                session_id: Some(None),
+                workspace: Some(None),
+                workspace_cleaned_at: Some(None),
+                boundary: Some(json!({ "environmentState": "expired" })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let detail = f.tick().await;
+    assert_eq!(detail["run"]["status"], "cancelled");
+    assert_eq!(detail["wakeup"]["id"], wakeup);
+    assert_eq!(detail["waitResume"]["state"], "environment_lost");
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::CONFLICT);
 }
 
 #[tokio::test]

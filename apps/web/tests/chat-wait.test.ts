@@ -658,7 +658,7 @@ it('does not report an interrupted job as successful when its TERM handler exits
 })
 
 describe('a wait blocked by the turn that scheduled it', () => {
-  const resume = (state: 'waiting_for_turn' | 'blocked' | 'stopping') => ({
+  const resume = (state: 'waiting_for_turn' | 'blocked' | 'stopping' | 'environment_lost') => ({
     wakeupId: 'wake',
     state,
     idleSince: 1_000,
@@ -673,5 +673,9 @@ describe('a wait blocked by the turn that scheduled it', () => {
     expect(blocked.title).toBe('The previous turn is blocking the resume')
     expect(blocked.detail).toContain(wakeTime(1_000, 2_000))
     expect(waitResumeView(resume('stopping'), 2_000)!.canResume).toBe(false)
+    expect(waitResumeView(resume('environment_lost'), 2_000)).toMatchObject({
+      title: 'The saved environment is unavailable',
+      canResume: false,
+    })
   })
 })

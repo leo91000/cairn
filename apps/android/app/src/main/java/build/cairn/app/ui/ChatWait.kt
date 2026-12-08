@@ -137,6 +137,12 @@ internal fun waitResumeView(
                 "Le résultat est conservé : la conversation reprend avec lui dès que ce tour est arrêté.",
                 false,
             )
+        "environment_lost" ->
+            WaitResumeView(
+                "L’environnement précédent est indisponible",
+                "Cairn conserve l’attente et les résultats enregistrés. Un nouveau message démarre un nouvel environnement.",
+                false,
+            )
         "blocked" ->
             WaitResumeView(
                 "Le tour précédent bloque la reprise",

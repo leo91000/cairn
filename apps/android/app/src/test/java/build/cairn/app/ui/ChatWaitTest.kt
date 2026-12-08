@@ -26,6 +26,9 @@ class ChatWaitTest {
         assertEquals("Le tour précédent bloque la reprise", blocked.title)
         assertTrue(blocked.detail.contains(wakeTime(1_000, 2_000)))
         assertFalse(waitResumeView(resume("stopping"), 2_000)!!.canResume)
+        val lost = waitResumeView(resume("environment_lost"), 2_000)!!
+        assertEquals("L’environnement précédent est indisponible", lost.title)
+        assertFalse(lost.canResume)
     }
 
     @Test

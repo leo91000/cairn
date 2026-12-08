@@ -360,6 +360,10 @@ refusée pour un réveil changé ou un tour encore actif ; sa répétition penda
 après la reprise l’ancien réveil est refusé. Si le tour arrêté détenait une entrée
 déjà réclamée, l’arrêt suit la règle ordinaire de Stop. Stop, un nouveau
 message ou une reprise manuelle du run gardent leur sens et annulent l’attente.
+Si Cairn retire l’environnement avant la fin confirmée du tour ou avant le
+lancement de la reprise demandée, `environment_lost` signale la perte de la session et de
+l’espace de travail. L’attente et les résultats enregistrés sont conservés.
+Un nouveau message démarre un nouvel environnement.
 
 Les erreurs temporaires d’un plugin maintiennent l’attente jusqu’à la prochaine
 vérification ou au délai de secours. Un changement d’origine du projet, une

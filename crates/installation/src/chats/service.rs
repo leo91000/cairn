@@ -195,6 +195,20 @@ impl Service {
                 continue;
             }
             let id = chat.id.clone();
+            if chat.wakeup.is_some()
+                && let Some(previous) = run
+                    .as_ref()
+                    .filter(|run| run["environmentState"] == "expired")
+            {
+                let (waiting, previous) = (chat.clone(), previous.clone());
+                if self
+                    .store
+                    .read(move |db| continuation::retirement_blocks_wait(db, &waiting, &previous))
+                    .await?
+                {
+                    continue;
+                }
+            }
             // Stopping a turn to resume its wait preserves the unclaimed queue.
             let ended = run
                 .as_ref()

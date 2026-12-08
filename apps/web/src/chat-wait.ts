@@ -290,6 +290,14 @@ export function waitResumeView(resume: ChatWaitResume | null | undefined, now = 
     }
   }
 
+  if (resume.state === 'environment_lost') {
+    return {
+      title: 'The saved environment is unavailable',
+      detail: 'Cairn keeps the wait and any recorded result. A new message starts a fresh environment.',
+      canResume: false,
+    }
+  }
+
   if (resume.state === 'blocked') {
     return {
       title: 'The previous turn is blocking the resume',

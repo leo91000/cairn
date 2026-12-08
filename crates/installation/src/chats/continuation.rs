@@ -71,8 +71,24 @@ fn claimed_input(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
 /// turn claimed keeps an ordinary Stop's handling instead: it is never replayed implicitly.
 pub(crate) fn takeover_pending(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
     Ok(chat.lifecycle == ConversationLifecycle::Active
+        && run["environmentState"] != "expired"
         && takeover(db, chat, run)?.is_some()
         && !claimed_input(db, chat)?)
+}
+
+/// Retirement cannot finish a turn or silently substitute a new environment
+/// for an accepted recovery. Hold the wakeup until the person acts again.
+pub(super) fn retirement_blocks_wait(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+) -> Result<bool> {
+    let Some(wakeup) = &chat.wakeup else {
+        return Ok(false);
+    };
+    Ok(run["environmentState"] == "expired"
+        && run["chatExecution"]["messageId"].as_str() == wakeup.message_id.as_deref()
+        && (run["status"] != RunStatus::Succeeded || takeover(db, chat, run)?.is_some()))
 }
 
 /// The stopped turn never claimed the queued follow-ups. They remain queued even if
@@ -215,26 +231,21 @@ fn turn_activity(
         _ => None,
     };
     if let Some(progress) = &progress {
-        activity.at = activity
-            .at
-            .max(progress.advanced_at.unwrap_or(progress.started_at))
-            .max(progress.phase_at);
-        activity.busy |= progress.phase == Phase::Finalizing
-            || (progress.complete && progress.phase == Phase::Tool);
+        activity.at = activity.at.max(progress.started_at);
+        activity.busy |= progress.phase == Phase::Finalizing;
     }
 
-    let covered = progress.as_ref().is_some_and(|progress| progress.complete);
     if let Some(recorded) = super::wait_activity::activity(db, run_id, &wakeup.id)? {
-        activity.at = activity.at.max(recorded.marker_at);
+        activity.at = activity
+            .at
+            .max(recorded.marker_at)
+            .max(recorded.advanced_at);
+        activity.busy |= recorded.open_tool;
         if recorded.background {
             activity.patience = BACKGROUND_BLOCKED_AFTER_MS;
         }
-        if !covered {
-            activity.at = activity.at.max(recorded.advanced_at);
-            activity.busy |= recorded.open_tool;
-        }
-    } else if !covered {
-        // Until the scheduler can seed the projection, open tools are unknown.
+    } else {
+        // Until the projection is available, open tools are unknown.
         activity.busy = true;
     }
     Ok(activity)
@@ -258,6 +269,14 @@ pub(crate) fn resume_state(
         || run["chatExecution"]["messageId"].as_str() != wakeup.message_id.as_deref()
     {
         return Ok(None);
+    }
+    if retirement_blocks_wait(db, chat, run)? {
+        return Ok(Some(ChatWaitResume {
+            wakeup_id: wakeup.id.clone(),
+            state: ChatWaitResumeState::EnvironmentLost,
+            idle_since: turn_activity(db, run, wakeup)?.at,
+            requested_at: takeover(db, chat, run)?.map(|takeover| takeover.requested_at),
+        }));
     }
     if let Some(takeover) = takeover(db, chat, run)? {
         return Ok(Some(ChatWaitResume {
@@ -355,7 +374,8 @@ pub(super) fn holds_queue(db: &Db<'_>, chat: &Conversation, run: Option<&Value>)
     let Some(run) = run else {
         return Ok(false);
     };
-    Ok((resumable(chat, Some(run)) || taken_over(db, chat, run)?)
+    Ok(!retirement_blocks_wait(db, chat, run)?
+        && (resumable(chat, Some(run)) || taken_over(db, chat, run)?)
         && !has_unhandled_input(db, chat, run)?)
 }
 

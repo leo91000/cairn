@@ -396,6 +396,27 @@ async fn chat_command(s: &Arc<Service>, input: &Input, name: &str, args: Value) 
         .await
 }
 
+fn guarded_resume_input(input: &Value, id: &str) -> Result<Value> {
+    let mut args = if input.is_null() {
+        json!({})
+    } else {
+        input.clone()
+    };
+    let Some(fields) = args.as_object_mut() else {
+        return Err(Error::bad("Resume input must be an object."));
+    };
+    if fields
+        .get("chatId")
+        .is_some_and(|requested| requested.as_str() != Some(id))
+    {
+        return Err(Error::conflict(
+            "Resume chatId must match the conversation in the request path.",
+        ));
+    }
+    fields.insert("chatId".into(), id.into());
+    Ok(args)
+}
+
 async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result<Option<Value>> {
     let confirmed = input.body["confirm"] == true;
     let result = match route {
@@ -415,24 +436,13 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             .await?
         }
         ("POST", ["chats", id, "resume"]) => {
-            let mut args = if input.body.is_null() {
-                json!({})
-            } else {
-                input.body.clone()
-            };
-            let Some(fields) = args.as_object_mut() else {
-                return Err(Error::bad("Resume input must be an object."));
-            };
-            if fields
-                .get("chatId")
-                .is_some_and(|requested| requested.as_str() != Some(id))
-            {
-                return Err(Error::conflict(
-                    "Resume chatId must match the conversation in the request path.",
-                ));
-            }
-            fields.insert("chatId".into(), (*id).into());
-            chat_command(s, input, "resume_chat", args).await?
+            chat_command(
+                s,
+                input,
+                "resume_chat",
+                guarded_resume_input(&input.body, id)?,
+            )
+            .await?
         }
         ("POST", ["chats", id, "compact"]) => {
             chat_command(s, input, "compact_chat", json!({ "chatId": id })).await?
@@ -457,7 +467,7 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
                 s,
                 input,
                 "resume_chat_wait",
-                json!({ "chatId": id, "wakeupId": input.body["wakeupId"] }),
+                guarded_resume_input(&input.body, id)?,
             )
             .await?
         }

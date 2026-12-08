@@ -183,6 +183,32 @@ test('a turn that never ends after its wait shows it blocks the resume and resum
   await expect(card.getByRole('button', { name: 'Stop it and resume' })).toHaveCount(0)
 })
 
+test('a wait with a retired environment stays visible without a resume action', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const run = workspace.service.chatRun(chat.id, 'Finish the previous job')
+  workspace.service.store.updateRun(run.id, { status: 'cancelled', finishedAt: Date.now(), environmentState: 'expired' })
+  const wakeup = {
+    id: randomUUID(),
+    messageId: null,
+    seconds: 60,
+    reason: 'Wait for the previous job',
+    createdAt: Date.now() - 11 * 60_000,
+    wakeAt: Date.now() - 10 * 60_000,
+  }
+  workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id), wakeup, environmentState: 'expired' })
+  workspace.service.store.event(run.id, 'chat.sleep', wakeup.reason, wakeup)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('environment_lost')
+
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const card = page.locator('.chat-wait')
+  await expect(card).toContainText('The saved environment is unavailable')
+  await expect(card.getByRole('button', { name: 'Stop it and resume' })).toHaveCount(0)
+  const retained = await workspace.api(`/api/chats/${chat.id}`)
+  expect(retained.run.status).toBe('cancelled')
+  expect(retained.wakeup.id).toBe(wakeup.id)
+})
+
 test('a durable condition wait follows a dependency across restart and queue pause', async ({ page, workspace }) => {
   test.setTimeout(90000)
   const agent = workspace.service.store.get('agents', '00000000-0000-4000-8000-000000000001')!

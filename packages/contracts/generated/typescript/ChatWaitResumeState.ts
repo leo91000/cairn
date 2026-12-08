@@ -4,4 +4,4 @@
  * Where a scheduled wait whose result or deadline arrived stands while the turn that
  * scheduled it has not ended.
  */
-export type ChatWaitResumeState = 'waiting_for_turn' | 'blocked' | 'stopping'
+export type ChatWaitResumeState = 'waiting_for_turn' | 'blocked' | 'stopping' | 'environment_lost'
