@@ -727,6 +727,7 @@ pub(super) fn continue_run(
             // The next turn's adapter announces again whether it can answer side questions.
             "sideQuestions": null,
             "sideQuestionsCompacting": null,
+            "providerBackgroundTasks": null,
             "sideQuestionsClosed": null,
         })),
         ..Default::default()

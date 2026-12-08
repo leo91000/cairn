@@ -125,6 +125,15 @@ impl Progress {
         }
     }
 
+    pub(super) fn mark_finalizing(&mut self, at: i64) -> bool {
+        if self.phase == Phase::Finalizing {
+            return false;
+        }
+        self.phase = Phase::Finalizing;
+        self.phase_at = at;
+        true
+    }
+
     /// Only canonical adapter frames from this worker's execution enter here.
     /// Unknown frames and replayed/unchanged snapshots cannot refresh the clock.
     pub fn observe(&mut self, event: &Value, at: i64) -> bool {
@@ -144,12 +153,7 @@ impl Progress {
             return false;
         }
         if matches!(kind, "turn.completed" | "turn.failed" | "runner.failed") {
-            if self.phase == Phase::Finalizing {
-                return false;
-            }
-            self.phase = Phase::Finalizing;
-            self.phase_at = at;
-            return true;
+            return self.mark_finalizing(at);
         }
         // Provider ending is sticky for this execution. A late item/turn marker
         // cannot make controller/storage finalization appear healthy again.

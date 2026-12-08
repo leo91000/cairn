@@ -1398,6 +1398,23 @@ mod schema_tests {
                         "createdAt": 1, "wakeAt": 1001,
                     },
                 }))?;
+                db.add_run_fixture(&json!({
+                    "id": "masked-run", "taskId": "masked-chat", "status": "running",
+                    "chatExecution": { "messageId": "turn", "text": "Finish" },
+                }))?;
+                db.event(
+                    "masked-run",
+                    &EventKind::ItemStarted,
+                    "",
+                    Some(&json!({ "item": { "id": "tool", "type": "[redacted]" } })),
+                )?;
+                db.save_conversation_boundary(&json!({
+                    "id": "masked-chat", "runId": "masked-run",
+                    "wakeup": {
+                        "id": "masked-wait", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                        "createdAt": 1, "wakeAt": 1001,
+                    },
+                }))?;
                 Ok(())
             })
             .await
@@ -1416,6 +1433,9 @@ mod schema_tests {
                 assert_eq!(db.wakeup(true, "chat")?.unwrap().id, "wait");
                 assert!(db.0.prepare(
                     "SELECT 1 FROM wait_turn_items WHERE run_id='run' AND item_id='tool' AND open=1",
+                )?.exists([])?);
+                assert!(db.0.prepare(
+                    "SELECT 1 FROM wait_turn_activity WHERE run_id='masked-run' AND tool_structure_lost=1",
                 )?.exists([])?);
                 Ok(())
             })

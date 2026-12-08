@@ -1787,10 +1787,13 @@ impl Checkpoint {
             && (refusal_id.is_none() || refusal_id != state.antigravity_account_refusal);
         let mut progress = state.progress.clone();
         let progress_changed = progress.as_mut().is_some_and(|progress| {
+            // This completion came from the original adapter frame. A
+            // redacted journal must not hide that the worker is finalizing.
+            let finalizing = changes.completed && progress.mark_finalizing(now());
             if !changes.progress_complete {
-                return progress.mark_incomplete();
+                return progress.mark_incomplete() || finalizing;
             }
-            progress.observe(&payload, now())
+            progress.observe(&payload, now()) || finalizing
         });
         let publish_progress = progress_changed
             && progress.as_ref().is_some_and(|next| {

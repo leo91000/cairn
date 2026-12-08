@@ -96,7 +96,8 @@ pub(crate) fn bind(db: &Db<'_>, chat_id: &str, wakeup: Option<&ChatWakeup>) -> R
     let mut statement = db.0.prepare_cached(
         "SELECT type,payload,created_at FROM events WHERE run_id=? AND id>?
          AND (type IN ('item.started','item.updated','item.completed','turn.waiting','engine.retry','provider.limit')
-              OR json_type(payload,'$.waitToolStructureLost')='true')
+              OR json_type(payload,'$.waitToolStructureLost')='true'
+              OR (instr(type,'[redacted]')>0 AND json_type(payload,'$.item')='object'))
          ORDER BY id",
     )?;
     let mut rows = statement.query(params![run, start])?;
@@ -120,7 +121,7 @@ pub(crate) fn record(
     time: i64,
 ) -> Result<()> {
     let kind = kind.as_str();
-    let opaque_tool = payload.is_some_and(|value| value["waitToolStructureLost"] == true);
+    let opaque_tool = payload.is_some_and(|value| opaque_tool_structure(kind, value));
     if !opaque_tool
         && !matches!(
             kind,
@@ -149,7 +150,7 @@ pub(crate) fn record(
 }
 
 fn apply(db: &Db<'_>, run_id: &str, kind: &str, payload: Option<&Value>, time: i64) -> Result<()> {
-    if payload.is_some_and(|value| value["waitToolStructureLost"] == true) {
+    if payload.is_some_and(|value| opaque_tool_structure(kind, value)) {
         db.0.prepare_cached(
             "UPDATE wait_turn_activity SET tool_structure_lost=1 WHERE run_id=? AND tool_structure_lost=0",
         )?.execute([run_id])?;
@@ -206,6 +207,26 @@ fn tracked_tool(kind: &str) -> bool {
             | "context_compaction"
             | "file_change"
     )
+}
+
+fn opaque_tool_structure(kind: &str, payload: &Value) -> bool {
+    if payload["waitToolStructureLost"] == true {
+        return true;
+    }
+
+    // v41 journal entries did not carry the writer's uncertainty marker.
+    // Recognize redaction in protocol fields when seeding an existing wait.
+    let item = &payload["item"];
+    if !item.is_object() || (!kind.starts_with("item.") && !kind.contains("[redacted]")) {
+        return false;
+    }
+    let tool = crate::validation::text(item, "type");
+    tool.contains("[redacted]")
+        || (tracked_tool(tool)
+            && (kind.contains("[redacted]")
+                || ["id", "parent_id", "replaces_id", "status"]
+                    .iter()
+                    .any(|field| crate::validation::text(item, field).contains("[redacted]"))))
 }
 
 /// The journal can lose a tool's identity through secret redaction. Its

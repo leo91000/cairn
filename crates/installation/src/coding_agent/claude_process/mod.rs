@@ -636,8 +636,15 @@ impl Turn<'_> {
             self.awaiting_background.remove(text(task, "task_id"));
         }
 
-        if self.waiting_for_background && changed {
-            self.announce_waiting().await?;
+        if changed {
+            self.emit(json!({
+                "type": "chat.background_tasks",
+                "active": !self.background.is_empty(),
+            }))
+            .await?;
+            if self.waiting_for_background {
+                self.announce_waiting().await?;
+            }
         }
         Ok(())
     }

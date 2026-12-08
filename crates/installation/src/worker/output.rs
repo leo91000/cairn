@@ -688,6 +688,19 @@ async fn handle_chat_control(
             s.side_questions_compacting(id, event["compacting"] != false)
                 .await?;
         }
+        "chat.background_tasks" => {
+            s.store
+                .update_run_boundary(
+                    id,
+                    json!({
+                        "providerBackgroundTasks": {
+                            "active": event["active"] == true,
+                            "changedAt": now(),
+                        },
+                    }),
+                )
+                .await?;
+        }
         // Answers come from the live context, which can hold output Cairn masks elsewhere.
         "chat.side.answered" | "chat.side.failed" => {
             // Keep protocol identity intact when a secret overlaps its type or UUID.

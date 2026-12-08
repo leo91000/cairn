@@ -303,6 +303,13 @@ fn turn_activity(
         // Until the projection is available, open tools are unknown.
         activity.busy = true;
     }
+    let background = &run["providerBackgroundTasks"];
+    if let Some(at) = background["changedAt"].as_i64() {
+        activity.at = activity.at.max(at);
+    }
+    if background["active"] == true {
+        activity.patience = BACKGROUND_BLOCKED_AFTER_MS;
+    }
     Ok(activity)
 }
 

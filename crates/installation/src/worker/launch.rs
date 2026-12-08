@@ -481,6 +481,7 @@ impl Execution<'_> {
             boundary: Some(json!({
                 "sideQuestions": null,
                 "sideQuestionsCompacting": null,
+                "providerBackgroundTasks": null,
                 "sideQuestionsClosed": null,
             })),
             ..Default::default()

@@ -2212,6 +2212,9 @@ async fn background_work_and_its_followup_finish_before_the_run_completes() {
     let root = TempDir::new().unwrap();
     let c = setup(&root);
     let events = run_events(&c, plan(&root, "fixture:background")).await;
+    let task_signal = position(&events, "chat.background_tasks");
+    assert_eq!(events[task_signal]["active"], true);
+    assert!(task_signal < position(&events, "turn.waiting"));
     let waits: Vec<_> = events
         .iter()
         .filter(|e| e["type"] == "turn.waiting")
