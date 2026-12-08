@@ -347,6 +347,8 @@ conversation consulte cet état actualisé à chaque événement. Une pensée
 tronquée ne compte comme progrès que si sa taille augmente. Chaque passage à
 `blocked`, une fois par période sans progrès, est annoncé par un événement de
 statut et une trace qui ne contiennent que les identifiants et les durées.
+Cairn garde l’attente si le masquage d’un secret l’empêche de vérifier la fin
+d’un outil du tour.
 
 La reprise reste explicite : `resume_chat_wait` (web, Android, MCP public et
 `cairn_installation`, scope `run`) arrête ce tour avec le Stop ordinaire et son

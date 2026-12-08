@@ -4,7 +4,8 @@ CREATE TABLE wait_turn_activity(
     wakeup_id TEXT NOT NULL,
     advanced_at INTEGER NOT NULL DEFAULT 0,
     marker_at INTEGER NOT NULL DEFAULT 0,
-    background INTEGER NOT NULL DEFAULT 0 CHECK(background IN (0,1))
+    background INTEGER NOT NULL DEFAULT 0 CHECK(background IN (0,1)),
+    tool_structure_lost INTEGER NOT NULL DEFAULT 0 CHECK(tool_structure_lost IN (0,1))
 ) WITHOUT ROWID;
 
 CREATE TABLE wait_turn_items(

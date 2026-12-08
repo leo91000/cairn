@@ -576,6 +576,13 @@ pub(super) async fn record(
         } else {
             run_output::payload(&event, secrets)
         };
+        let tool_structure_lost = crate::chats::wait_activity::tool_structure_lost(&event, &stored);
+        if let Some(fields) = stored.as_object_mut() {
+            fields.remove("waitToolStructureLost");
+            if tool_structure_lost {
+                fields.insert("waitToolStructureLost".into(), true.into());
+            }
+        }
         // Cut once redacted, so a cut cannot expose part of a secret.
         if let Some(message) = stored["message"]
             .as_str()

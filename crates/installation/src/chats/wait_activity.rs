@@ -30,8 +30,9 @@ pub(super) fn activity(db: &Db<'_>, run_id: &str, wakeup_id: &str) -> Result<Opt
     Ok(db
         .0
         .prepare_cached(
-            "SELECT advanced_at,marker_at,background,EXISTS(SELECT 1 FROM wait_turn_items
-             WHERE run_id=?1 AND open=1) FROM wait_turn_activity WHERE run_id=?1 AND wakeup_id=?2",
+            "SELECT advanced_at,marker_at,background,tool_structure_lost OR
+             EXISTS(SELECT 1 FROM wait_turn_items WHERE run_id=?1 AND open=1)
+             FROM wait_turn_activity WHERE run_id=?1 AND wakeup_id=?2",
         )?
         .query_row(params![run_id, wakeup_id], |row| {
             Ok(Activity {
@@ -94,7 +95,8 @@ pub(crate) fn bind(db: &Db<'_>, chat_id: &str, wakeup: Option<&ChatWakeup>) -> R
 
     let mut statement = db.0.prepare_cached(
         "SELECT type,payload,created_at FROM events WHERE run_id=? AND id>?
-         AND type IN ('item.started','item.updated','item.completed','turn.waiting','engine.retry','provider.limit')
+         AND (type IN ('item.started','item.updated','item.completed','turn.waiting','engine.retry','provider.limit')
+              OR json_type(payload,'$.waitToolStructureLost')='true')
          ORDER BY id",
     )?;
     let mut rows = statement.query(params![run, start])?;
@@ -118,18 +120,21 @@ pub(crate) fn record(
     time: i64,
 ) -> Result<()> {
     let kind = kind.as_str();
-    if !matches!(
-        kind,
-        "item.started"
-            | "item.updated"
-            | "item.completed"
-            | "turn.waiting"
-            | "engine.retry"
-            | "provider.limit"
-            | "turn.started"
-            | "turn.completed"
-            | "turn.failed"
-    ) && !(kind == "status" && payload.is_some_and(|value| value["attempt"] == true))
+    let opaque_tool = payload.is_some_and(|value| value["waitToolStructureLost"] == true);
+    if !opaque_tool
+        && !matches!(
+            kind,
+            "item.started"
+                | "item.updated"
+                | "item.completed"
+                | "turn.waiting"
+                | "engine.retry"
+                | "provider.limit"
+                | "turn.started"
+                | "turn.completed"
+                | "turn.failed"
+        )
+        && !(kind == "status" && payload.is_some_and(|value| value["attempt"] == true))
     {
         return Ok(());
     }
@@ -144,6 +149,13 @@ pub(crate) fn record(
 }
 
 fn apply(db: &Db<'_>, run_id: &str, kind: &str, payload: Option<&Value>, time: i64) -> Result<()> {
+    if payload.is_some_and(|value| value["waitToolStructureLost"] == true) {
+        db.0.prepare_cached(
+            "UPDATE wait_turn_activity SET tool_structure_lost=1 WHERE run_id=? AND tool_structure_lost=0",
+        )?.execute([run_id])?;
+        return Ok(());
+    }
+
     match kind {
         "status" | "turn.started" | "turn.completed" | "turn.failed" => {
             db.0.prepare_cached("DELETE FROM wait_turn_items WHERE run_id=?")?
@@ -154,7 +166,7 @@ fn apply(db: &Db<'_>, run_id: &str, kind: &str, payload: Option<&Value>, time: i
                 0
             };
             db.0.prepare_cached(
-                "UPDATE wait_turn_activity SET advanced_at=0,marker_at=?,background=0 WHERE run_id=?",
+                "UPDATE wait_turn_activity SET advanced_at=0,marker_at=?,background=0,tool_structure_lost=0 WHERE run_id=?",
             )?.execute(params![at, run_id])?;
         }
         "turn.waiting" => {
@@ -183,6 +195,32 @@ struct Item {
     reasoning_bytes: i64,
 }
 
+fn tracked_tool(kind: &str) -> bool {
+    matches!(
+        kind,
+        "command_execution"
+            | "mcp_tool_call"
+            | "web_search"
+            | "subagent"
+            | "collab_tool_call"
+            | "context_compaction"
+    )
+}
+
+/// The journal can lose a tool's identity through secret redaction. Its
+/// resulting absence cannot establish that the tool has settled.
+pub(crate) fn tool_structure_lost(source: &Value, stored: &Value) -> bool {
+    let item = &source["item"];
+    matches!(
+        source["type"].as_str(),
+        Some("item.started" | "item.updated" | "item.completed")
+    ) && tracked_tool(crate::validation::text(item, "type"))
+        && (source["type"] != stored["type"]
+            || ["id", "parent_id", "replaces_id", "type", "status"]
+                .iter()
+                .any(|field| item[*field] != stored["item"][*field]))
+}
+
 fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> Result<()> {
     let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
         return Ok(());
@@ -195,15 +233,7 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
         replace_item(db, run, parent, replaced, id)?;
     }
     let kind = item["type"].as_str().unwrap_or_default();
-    let tool = matches!(
-        kind,
-        "command_execution"
-            | "mcp_tool_call"
-            | "web_search"
-            | "subagent"
-            | "collab_tool_call"
-            | "context_compaction"
-    );
+    let tool = tracked_tool(kind);
     let fingerprint = (kind != "reasoning" && item["details_truncated"] != true)
         .then(|| item_fingerprint(item))
         .flatten();

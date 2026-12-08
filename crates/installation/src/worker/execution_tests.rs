@@ -86,9 +86,9 @@ async fn an_unmanaged_execution_error_leaves_a_takeover_boundary_after_resume() 
         .store
         .transaction(|db| {
             db.add_run_fixture(&json!({
-            "id": "run", "taskId": "chat", "status": "running", "cancelRequestedAt": now(),
-            "chatExecution": { "messageId": "turn", "text": "Finish the job", "attachments": [] },
-        }))?;
+                "id": "run", "taskId": "chat", "status": "running", "cancelRequestedAt": now(),
+                "chatExecution": { "messageId": "turn", "text": "Finish the job", "attachments": [] },
+            }))?;
             let idle = now() - 11 * 60_000;
             db.save_conversation_boundary(&json!({
                 "id": "chat", "runId": "run",

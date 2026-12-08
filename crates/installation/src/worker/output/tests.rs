@@ -12,6 +12,86 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
+async fn redacting_a_tool_type_does_not_make_its_turn_safe_to_stop() {
+    let mut f = Fixture::new().await;
+    f.bind_progress().await;
+    f.service
+        .store
+        .change_run(
+            &f.id,
+            crate::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    record(
+        &f.service,
+        &Output::new(
+            false,
+            json!({
+                "type": "item.started",
+                "item": { "id": "tool", "type": "mcp_tool_call", "status": "in_progress" },
+            })
+            .to_string(),
+        ),
+        &f.checkpoint,
+        Attempt::default(),
+        &["mcp_tool_call".into()],
+        &mut f.log_total,
+        &mut f.activity,
+    )
+    .await
+    .unwrap();
+    let events = f.events().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event["payload"]["waitToolStructureLost"] == true)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.to_string().contains("mcp_tool_call"))
+    );
+
+    // The redacted tool was already open when the turn scheduled its wait.
+    // Its structural uncertainty survives seeding from the journal.
+    let mut chat = f.service.conversation_boundary(&f.chat_id).await.unwrap();
+    let time = crate::config::now();
+    chat["wakeup"] = json!({
+        "id": "wait", "messageId": "progress-turn", "reason": "Wait", "seconds": 1,
+        "createdAt": time - 2_000, "wakeAt": time - 1_000,
+    });
+    f.service
+        .store
+        .save_conversation_boundary(chat)
+        .await
+        .unwrap();
+    let (run, chat) = (f.id.clone(), f.chat_id.clone());
+    let state =
+        f.service
+            .store
+            .read(move |db| {
+                let run = db.run(&run)?.unwrap();
+                let chat = db.conversation(&chat)?.unwrap();
+                Ok(crate::chats::continuation::resume_state(
+                    db,
+                    &chat,
+                    Some(&run),
+                    time + 11 * 60_000,
+                )?
+                .unwrap()
+                .state)
+            })
+            .await
+            .unwrap();
+    assert_eq!(state, cairn_contracts::ChatWaitResumeState::WaitingForTurn);
+}
+
+#[tokio::test]
 async fn antigravity_probe_retry_only_survives_a_proven_capacity_rejection() {
     for capacity_rejection in [false, true] {
         check_antigravity_probe_rejection(capacity_rejection).await;
