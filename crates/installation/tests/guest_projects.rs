@@ -44,6 +44,27 @@ async fn unmount(target: &Path) {
     );
 }
 
+async fn mount_overlay(root: &Path) {
+    let lower = root.join("lower");
+    let upper = root.join("upper");
+    let work = root.join("work");
+    let options = format!(
+        "lowerdir={},upperdir={},workdir={}",
+        lower.display(),
+        upper.display(),
+        work.display()
+    );
+    assert!(
+        Command::new("mount")
+            .args(["-t", "overlay", "overlay", "-o", &options])
+            .arg(root.join("overlay"))
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+}
+
 fn assert_read_only(directory: &Path) {
     assert_eq!(
         std::fs::write(directory.join("changed"), "no")
@@ -60,32 +81,26 @@ fn assert_complete(target: &Path) {
     );
 }
 
-/// Puts a `mount` first in `PATH` that waits before mounting, so that an
-/// incorrectly published directory is observably writable, independent of
-/// scheduler timing.
-fn slow_down_mount(bin: &Path) {
-    std::fs::create_dir(bin).unwrap();
-    std::fs::write(
-        bin.join("mount"),
-        "#!/bin/sh\nsleep 0.1\nexec /usr/bin/mount \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(bin.join("mount"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    let prior = std::env::var("PATH").unwrap();
-    // This test is invoked alone with --test-threads=1 in a disposable process.
-    unsafe {
-        std::env::set_var("PATH", format!("{}:{prior}", bin.display()));
-    }
+const RECORDS: &str = "/var/lib/cairn/projects";
+
+fn record_path(target: &Path) -> std::path::PathBuf {
+    Path::new(RECORDS).join(cairn_installation::auth::hex_digest(
+        &target.to_string_lossy(),
+    ))
 }
 
-#[tokio::test]
-#[ignore = "requires root and a private mount namespace with isolated /var/lib"]
-async fn read_only_publication_never_exposes_writable_data_and_recovers_after_restart() {
+fn assert_private_namespace() {
     assert_eq!(unsafe { libc::geteuid() }, 0);
     assert_eq!(
         std::env::var("CAIRN_PROJECT_MOUNT_TEST").as_deref(),
         Ok("1")
     );
+}
+
+#[tokio::test]
+#[ignore = "requires root and a private mount namespace with isolated /var/lib"]
+async fn read_only_publication_never_exposes_writable_data_and_recovers_after_restart() {
+    assert_private_namespace();
     let root = tempfile::tempdir().unwrap();
     let path = root.path();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -99,7 +114,6 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     std::fs::write(source.join("sentinel"), "complete data").unwrap();
     std::os::unix::fs::chown(&source, Some(1000), Some(1000)).unwrap();
     let target = path.join("project");
-    slow_down_mount(&path.join("bin"));
     let mut child = Command::new("setpriv")
         .args([
             "--reuid=1000",
@@ -148,16 +162,228 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
         "authorized"
     );
     unmount(&target).await;
-    // Legacy disks store data directly at the public path and have no source map.
-    let legacy_source = private.join("legacy");
-    std::fs::create_dir(&legacy_source).unwrap();
-    let legacy = path.join("legacy");
-    projects::publish(&legacy_source, &legacy, false)
-        .await
+    std::fs::remove_file(record_path(&target)).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires root and a private mount namespace with isolated /var/lib"]
+async fn direct_publication_preserves_data_and_replays_committed_restrictions() {
+    assert_private_namespace();
+    let root = tempfile::tempdir().unwrap();
+    for subdir in ["lower", "upper", "work", "overlay"] {
+        std::fs::create_dir(root.path().join(subdir)).unwrap();
+    }
+    mount_overlay(root.path()).await;
+    let overlay = root.path().join("overlay");
+    let path = overlay.as_path();
+    let private = path.join("private");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&private)
         .unwrap();
-    assert!(projects::reopen(&legacy, true).await.unwrap());
-    assert_read_only(&legacy);
-    assert!(projects::reopen(&legacy, false).await.unwrap());
-    std::fs::write(legacy.join("changed"), "authorized").unwrap();
-    unmount(&legacy).await;
+    let source = private.join("content");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("sentinel"), "complete data").unwrap();
+    let target = path.join("project");
+
+    projects::publish(&source, &target, false).await.unwrap();
+    assert_complete(&target);
+    std::fs::write(target.join("before-narrow"), "retained").unwrap();
+
+    let moved = path.join("moved");
+    std::fs::rename(&target, &moved).unwrap();
+    assert!(projects::reopen(&target, false).await.is_err());
+    assert!(projects::reopen(&target, true).await.is_err());
+    std::fs::create_dir(&target).unwrap();
+    assert!(projects::reopen(&target, true).await.is_err());
+    assert!(projects::reopen(&target, false).await.is_err());
+    std::fs::remove_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&moved, &target).unwrap();
+    assert!(projects::reopen(&target, true).await.is_err());
+    std::fs::remove_file(&target).unwrap();
+    std::fs::rename(&moved, &target).unwrap();
+
+    let records = Path::new(RECORDS);
+    let policy = record_path(&target);
+    assert!(projects::reopen(&target, true).await.unwrap());
+    let restrictive_record = std::fs::read(&policy).unwrap();
+    assert_read_only(&target);
+
+    // Recreate the guest's data overlay and replay the restrictive record.
+    unmount(&target).await;
+    unmount(&overlay).await;
+    mount_overlay(root.path()).await;
+    std::fs::write(records.join(".incomplete.tmp"), "{").unwrap();
+    projects::restore().await.unwrap();
+    assert_read_only(&target);
+    assert_complete(&target);
+    assert_eq!(
+        std::fs::read_to_string(target.join("before-narrow")).unwrap(),
+        "retained"
+    );
+
+    assert!(projects::reopen(&target, false).await.unwrap());
+    let mut writer = std::fs::File::create(target.join("changed")).unwrap();
+    assert!(projects::reopen(&target, false).await.unwrap());
+    std::io::Write::write_all(&mut writer, b"authorized").unwrap();
+    drop(writer);
+    let writable_record = std::fs::read(&policy).unwrap();
+
+    // A boot can see the durable restrictive fallback if the grant's final
+    // rename was lost. When the grant survives, replay leaves the data writable.
+    unmount(&target).await;
+    std::fs::write(&policy, &restrictive_record).unwrap();
+    projects::restore().await.unwrap();
+    assert_read_only(&target);
+    assert_eq!(
+        std::fs::read_to_string(target.join("changed")).unwrap(),
+        "authorized"
+    );
+    std::fs::write(&policy, &writable_record).unwrap();
+    projects::restore().await.unwrap();
+    assert_read_only(&target);
+    unmount(&target).await;
+    projects::restore().await.unwrap();
+    std::fs::write(target.join("changed"), "still writable").unwrap();
+
+    // A foreign mount must never be remounted writable, even if the record
+    // names a project that was previously published at this same pathname.
+    let foreign = path.join("foreign");
+    std::fs::create_dir(&foreign).unwrap();
+    assert!(
+        Command::new("mount")
+            .arg("--bind")
+            .arg(&foreign)
+            .arg(&target)
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("mount")
+            .args(["-o", "remount,bind,ro"])
+            .arg(&target)
+            .status()
+            .await
+            .unwrap()
+            .success()
+    );
+    assert!(projects::reopen(&target, false).await.is_err());
+    assert_read_only(&target);
+    unmount(&target).await;
+
+    // A missing restrictive project must not block unrelated work on reboot.
+    std::fs::write(&policy, &restrictive_record).unwrap();
+    std::fs::rename(&target, &moved).unwrap();
+    projects::restore().await.unwrap();
+    assert!(!target.exists());
+    std::fs::rename(&moved, &target).unwrap();
+
+    // Older writable records lack verified directory identity.
+    let mut legacy: serde_json::Value = serde_json::from_slice(&writable_record).unwrap();
+    legacy.as_object_mut().unwrap().remove("directIdentity");
+    legacy.as_object_mut().unwrap().remove("staging");
+    std::fs::write(&policy, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert!(projects::reopen(&target, false).await.unwrap());
+    assert!(projects::reopen(&target, true).await.is_err());
+    std::fs::rename(&target, &moved).unwrap();
+    assert!(projects::reopen(&target, false).await.is_err());
+    std::fs::write(&target, "not a directory").unwrap();
+    assert!(projects::reopen(&target, false).await.is_err());
+    std::fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(&moved, &target).unwrap();
+    assert!(projects::reopen(&target, false).await.is_err());
+    std::fs::remove_file(&target).unwrap();
+    std::fs::remove_file(&policy).unwrap();
+    unmount(&overlay).await;
+}
+
+#[tokio::test]
+#[ignore = "requires root and a private mount namespace with isolated /var/lib"]
+async fn policy_persistence_restrictive_retry_requires_durability() {
+    assert_private_namespace();
+    let root = tempfile::tempdir().unwrap();
+    let private = root.path().join("private");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&private)
+        .unwrap();
+    let source = private.join("content");
+    std::fs::create_dir(&source).unwrap();
+    let target = root.path().join("project");
+    projects::publish(&source, &target, false).await.unwrap();
+
+    // Allow create and rename but refuse the read open used to fsync the
+    // policy directory. The launcher drops root's DAC bypass capabilities.
+    let records = Path::new(RECORDS);
+    let policy = record_path(&target);
+    std::fs::set_permissions(records, std::fs::Permissions::from_mode(0o311)).unwrap();
+    assert_eq!(
+        std::fs::File::open(records).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert!(projects::reopen(&target, true).await.is_err());
+    let restrictive_record = std::fs::read(&policy).unwrap();
+    let decoded: serde_json::Value = serde_json::from_slice(&restrictive_record).unwrap();
+    assert_eq!(decoded["readOnly"], true);
+    assert_read_only(&target);
+    assert!(projects::reopen(&target, true).await.is_err());
+    assert!(projects::reopen(&target, false).await.is_err());
+    assert_read_only(&target);
+    assert_eq!(std::fs::read(&policy).unwrap(), restrictive_record);
+
+    std::fs::set_permissions(records, std::fs::Permissions::from_mode(0o511)).unwrap();
+    assert!(projects::reopen(&target, false).await.is_err());
+    assert_read_only(&target);
+
+    std::fs::set_permissions(records, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(projects::reopen(&target, true).await.unwrap());
+    assert_read_only(&target);
+    assert!(projects::reopen(&target, false).await.unwrap());
+    std::fs::write(target.join("changed"), "authorized").unwrap();
+    unmount(&target).await;
+    std::fs::remove_file(policy).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires root and a private mount namespace with isolated /var/lib"]
+async fn policy_persistence_failed_initial_commit_keeps_staged_data_recoverable() {
+    assert_private_namespace();
+    let root = tempfile::tempdir().unwrap();
+    let private = root.path().join("private");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&private)
+        .unwrap();
+    let records = Path::new(RECORDS);
+    std::fs::create_dir_all(records).unwrap();
+
+    for restricted in [false, true] {
+        let source = private.join(format!("source-{restricted}"));
+        let target = root.path().join(format!("target-{restricted}"));
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("sentinel"), "complete data").unwrap();
+
+        std::fs::set_permissions(records, std::fs::Permissions::from_mode(0o311)).unwrap();
+        assert!(projects::publish(&source, &target, false).await.is_err());
+        assert!(!target.exists());
+        assert_complete(&source);
+        assert!(record_path(&target).exists());
+        assert!(projects::reopen(&target, restricted).await.is_err());
+        assert!(!target.exists());
+        assert_complete(&source);
+
+        std::fs::set_permissions(records, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(projects::reopen(&target, restricted).await.unwrap());
+        assert_complete(&target);
+        if restricted {
+            assert_read_only(&target);
+            unmount(&target).await;
+        } else {
+            std::fs::write(target.join("changed"), "authorized").unwrap();
+            assert!(!source.exists());
+        }
+        std::fs::remove_file(record_path(&target)).unwrap();
+    }
 }
