@@ -112,6 +112,21 @@ pub(crate) fn retirement_blocks_wait(
 /// Display the accepted result even if a dependency started another turn while
 /// the old environment was being retired. Job output stays in the full receipt.
 pub(super) fn retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: &mut ChatWakeup) {
+    authorized_retired_outcomes(db, chat_id, run, wakeup);
+    if let Some(observation) = &mut wakeup.progress.observation {
+        summarize_retired_outcome(observation);
+    }
+    if let Some(members) = &mut wakeup.members {
+        for observation in members
+            .iter_mut()
+            .filter_map(|member| member.observation.as_mut())
+        {
+            summarize_retired_outcome(observation);
+        }
+    }
+}
+
+fn authorized_retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: &mut ChatWakeup) {
     let accepted = takeover_for_wakeup(db, chat_id, run, wakeup)
         .ok()
         .flatten()
@@ -132,17 +147,6 @@ pub(super) fn retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: 
         fill_retired_job_outcomes(db, run, wakeup);
     }
     super::wait_for::revalidate_retired_observations(db, run, wakeup);
-    if let Some(observation) = &mut wakeup.progress.observation {
-        summarize_retired_outcome(observation);
-    }
-    if let Some(members) = &mut wakeup.members {
-        for observation in members
-            .iter_mut()
-            .filter_map(|member| member.observation.as_mut())
-        {
-            summarize_retired_outcome(observation);
-        }
-    }
 }
 
 fn fill_retired_job_outcomes(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) {
@@ -170,8 +174,18 @@ fn fill_retired_job_outcomes(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) 
     }
 }
 
-/// Project the same retired wait in run reads, leaving the durable record intact.
-pub(crate) fn project_retired_run_wait(db: &Db<'_>, run: &mut Value) -> Result<()> {
+#[derive(Clone, Copy)]
+pub(crate) enum RetiredWaitRead {
+    Summary,
+    FullReceipt,
+}
+
+/// Project the retired wait in run reads, leaving the durable record intact.
+pub(crate) fn project_retired_run_wait(
+    db: &Db<'_>,
+    run: &mut Value,
+    read: RetiredWaitRead,
+) -> Result<()> {
     if run["environmentState"] != "expired" || !run["wakeup"].is_object() {
         return Ok(());
     }
@@ -188,7 +202,14 @@ pub(crate) fn project_retired_run_wait(db: &Db<'_>, run: &mut Value) -> Result<(
     if retirement_blocks_wait(db, &chat, current)?
         && let Some(mut wakeup) = chat.wakeup
     {
-        retired_outcomes(db, &chat.id, current, &mut wakeup);
+        match read {
+            RetiredWaitRead::Summary => {
+                retired_outcomes(db, &chat.id, current, &mut wakeup);
+            }
+            RetiredWaitRead::FullReceipt => {
+                authorized_retired_outcomes(db, &chat.id, current, &mut wakeup);
+            }
+        }
         run["wakeup"] = serde_json::to_value(wakeup)?;
     }
     Ok(())

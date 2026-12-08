@@ -1585,6 +1585,30 @@ async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
             .is_none()
     );
 
+    let question = "d".repeat(64);
+    s.question_receive(
+        &run_id,
+        json!({
+            "id": question,
+            "blocking": true,
+            "fields": [{
+                "id": "result", "title": "Use the result?", "secret": false,
+                "options": [
+                    { "id": "yes", "label": "Yes", "description": "" },
+                    { "id": "no", "label": "No", "description": "" },
+                ],
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    let pending = common::plugin_questions(&s, &connection, &delivery)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["id"], question);
+    s.question_complete(&run_id).await.unwrap();
+
     s.store
         .event(
             &run_id,

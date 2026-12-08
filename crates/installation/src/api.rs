@@ -244,7 +244,11 @@ async fn run_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result
                     let mut runs =
                         db.runs(status.as_deref(), task.as_deref(), limit, offset, false)?;
                     for run in &mut runs {
-                        crate::chats::continuation::project_retired_run_wait(db, run)?;
+                        crate::chats::continuation::project_retired_run_wait(
+                            db,
+                            run,
+                            crate::chats::continuation::RetiredWaitRead::Summary,
+                        )?;
                     }
                     Ok(runs.into())
                 })

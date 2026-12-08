@@ -696,6 +696,8 @@ enum Turn {
     Working {
         delivered: i64,
         run: String,
+        question_turn: Option<String>,
+        wakeup_event: Option<i64>,
     },
     /// The turn ended at `end`: `completed`, `failed`, or `cancelled` when Cairn stopped it.
     Done {
@@ -713,6 +715,7 @@ enum Turn {
 const ACCOUNT_WAIT_REPLY_MS: i64 = 2 * 60_000;
 
 fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Turn> {
+    debug_assert!(!db.0.is_autocommit());
     if delivery.revision != connection.revision || !connection.allows(&delivery.user_id) {
         return Err(Error::forbidden("Reply authorization was revoked."));
     }
@@ -802,6 +805,9 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
 
     // Follow this message across its own explicitly resumed waits. An earlier
     // attempt may have failed before an account switch or controller recovery.
+    let owns_turn = delivered_turn
+        .as_deref()
+        .is_none_or(|turn| turn == delivery.id);
     let mut message = delivered_turn.unwrap_or_else(|| delivery.id.clone());
     let mut resumed_at = delivered;
     let mut cancelled_at = None;
@@ -938,10 +944,26 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         Some("failed" | "interrupted") => Ok(Turn::Stopped { failed: true }),
         Some("cancelled") => Ok(Turn::Stopped { failed: false }),
         _ => Ok(Turn::Working {
-            delivered,
+            delivered: resumed_at,
             run: run_id,
+            question_turn: owns_turn.then_some(message),
+            wakeup_event: (resumed_at != delivered).then_some(resumed_at),
         }),
     }
+}
+
+/// Read authorization, run state, wakeups and their event history together.
+fn read_turn<T>(
+    db: &Db<'_>,
+    expected: &Connection,
+    delivery: &Delivery,
+    project: impl FnOnce(&Db<'_>, &Connection, Turn) -> Result<T>,
+) -> Result<T> {
+    let tx = rusqlite::Transaction::new_unchecked(db.0, rusqlite::TransactionBehavior::Deferred)?;
+    let snapshot = Db(&tx);
+    let connection = authorize(&snapshot, expected)?;
+    let phase = turn(&snapshot, &connection, delivery)?;
+    project(&snapshot, &connection, phase)
 }
 
 /// The agent's final answer for the admitted message, with deliverables published
@@ -961,9 +983,8 @@ pub async fn reply(
     ensure_owner(s, expected).await?;
     let expected = expected.clone();
     let delivery = delivery.clone();
-    s.store.read(move |db| {
-        let connection = authorize(db, &expected)?;
-        match turn(db, &connection, &delivery)? {
+    s.store.read(move |db| read_turn(db, &expected, &delivery, |db, _, phase| {
+        match phase {
             Turn::Waiting | Turn::Working { .. } => Ok(None),
             Turn::Stopped { failed: false } => Ok(Some(Reply { text: "Stopped. Write again to continue.".into(), status: "cancelled", files: Vec::new() })),
             Turn::Stopped { failed: true } => Ok(Some(Reply { text: "The agent could not finish this request. Review the conversation in Cairn.".into(), status: "failed", files: Vec::new() })),
@@ -1001,7 +1022,7 @@ pub async fn reply(
                 Ok(Some(Reply { text, status, files }))
             }
         }
-    }).await
+    })).await
 }
 
 /// What the agent is doing for this message right now, if it is still working.
@@ -1013,11 +1034,10 @@ pub async fn progress(
     let expected = expected.clone();
     let delivery = delivery.clone();
     s.store
-        .read(move |db| {
-            let connection = authorize(db, &expected)?;
-            let (delivered, run) = match turn(db, &connection, &delivery)? {
+        .read(move |db| read_turn(db, &expected, &delivery, |db, _, phase| {
+            let (delivered, run) = match phase {
                 Turn::Waiting => return Ok(Some(json!({ "state": "queued" }))),
-                Turn::Working { delivered, run } => (delivered, run),
+                Turn::Working { delivered, run, .. } => (delivered, run),
                 _ => return Ok(None),
             };
             let latest: Option<String> = db.0.query_row(
@@ -1026,7 +1046,7 @@ pub async fn progress(
             ).optional()?;
             let item = latest.and_then(|payload| serde_json::from_str::<Value>(&payload).ok()).unwrap_or(Value::Null);
             Ok(Some(json!({ "state": "working", "step": step(&item["item"]) })))
-        })
+        }))
         .await
 }
 
@@ -1053,41 +1073,59 @@ pub async fn questions(
     let delivery = delivery.clone();
     s.store
         .read(move |db| {
-            let connection = authorize(db, &expected)?;
-            let Turn::Working { run, .. } = turn(db, &connection, &delivery)? else {
-                return Ok(Vec::new());
-            };
-            let execution = db.run(&run)?.unwrap_or(Value::Null);
-            if execution["chatExecution"]["messageId"] != delivery.id {
-                return Ok(Vec::new());
-            }
-            Ok(db
-                .questions(&delivery.chat_id)?
-                .into_iter()
-                .filter(|question| {
-                    question.status == cairn_contracts::QuestionStatus::Pending
-                        && question.run_id == run
-                })
-                .filter_map(|question| {
-                    match db.kv(&format!(
-                        "plugin-question-seen:{}:{}",
-                        connection.id, question.id
-                    )) {
-                        Ok(None) => Some(Ok(question)),
-                        Ok(Some(_)) => None,
-                        Err(error) => Some(Err(error)),
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?
-                .into_iter()
-                .map(|question| {
-                    json!({
-                        "id": question.id,
-                        "blocking": question.blocking,
-                        "fields": question.fields,
+            read_turn(db, &expected, &delivery, |db, connection, phase| {
+                let Turn::Working {
+                    run,
+                    question_turn: Some(message_id),
+                    wakeup_event,
+                    ..
+                } = phase
+                else {
+                    return Ok(Vec::new());
+                };
+                let execution = db.run(&run)?.unwrap_or(Value::Null);
+                if execution["chatExecution"]["messageId"] != message_id {
+                    return Ok(Vec::new());
+                }
+                let resumed_at = wakeup_event
+                    .map(|id| {
+                        db.0.prepare_cached(
+                            "SELECT created_at FROM events WHERE run_id=? AND id=?",
+                        )?
+                        .query_row(rusqlite::params![run, id], |row| row.get::<_, i64>(0))
                     })
-                })
-                .collect())
+                    .transpose()?;
+                Ok(db
+                    .questions(&delivery.chat_id)?
+                    .into_iter()
+                    .filter(|question| {
+                        question.status == cairn_contracts::QuestionStatus::Pending
+                            && question.run_id == run
+                            && resumed_at.is_none_or(|at| {
+                                question.created_at.is_some_and(|created| created >= at)
+                            })
+                    })
+                    .filter_map(|question| {
+                        match db.kv(&format!(
+                            "plugin-question-seen:{}:{}",
+                            connection.id, question.id
+                        )) {
+                            Ok(None) => Some(Ok(question)),
+                            Ok(Some(_)) => None,
+                            Err(error) => Some(Err(error)),
+                        }
+                    })
+                    .collect::<Result<Vec<_>>>()?
+                    .into_iter()
+                    .map(|question| {
+                        json!({
+                            "id": question.id,
+                            "blocking": question.blocking,
+                            "fields": question.fields,
+                        })
+                    })
+                    .collect())
+            })
         })
         .await
 }

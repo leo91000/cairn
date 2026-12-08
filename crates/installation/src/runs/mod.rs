@@ -287,25 +287,33 @@ impl Db<'_> {
     /// once here. History readers never inspect a generic run document.
     pub fn run_view(&self, id: &str) -> Result<Option<cairn_contracts::Run>> {
         Ok(self
-            .public_run(id)?
+            .run_for_read(id, crate::chats::continuation::RetiredWaitRead::FullReceipt)?
             .map(serde_json::from_value)
             .transpose()?)
     }
 
     pub(crate) fn public_run(&self, id: &str) -> Result<Option<Value>> {
+        self.run_for_read(id, crate::chats::continuation::RetiredWaitRead::Summary)
+    }
+
+    fn run_for_read(
+        &self,
+        id: &str,
+        read: crate::chats::continuation::RetiredWaitRead,
+    ) -> Result<Option<Value>> {
         if self.0.is_autocommit() {
             let tx = rusqlite::Transaction::new_unchecked(
                 self.0,
                 rusqlite::TransactionBehavior::Deferred,
             )?;
-            let result = Db(&tx).public_run(id)?;
+            let result = Db(&tx).run_for_read(id, read)?;
             tx.commit()?;
             return Ok(result);
         }
         let Some(mut run) = self.run(id)? else {
             return Ok(None);
         };
-        crate::chats::continuation::project_retired_run_wait(self, &mut run)?;
+        crate::chats::continuation::project_retired_run_wait(self, &mut run, read)?;
         Ok(Some(run))
     }
 

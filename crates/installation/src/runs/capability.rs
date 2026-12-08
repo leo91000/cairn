@@ -169,7 +169,9 @@ impl RunOperation {
                             .into_iter()
                             .map(|mut run| {
                                 crate::chats::continuation::project_retired_run_wait(
-                                    &db, &mut run,
+                                    &db,
+                                    &mut run,
+                                    crate::chats::continuation::RetiredWaitRead::Summary,
                                 )?;
                                 Ok(serde_json::from_value(run)?)
                             })

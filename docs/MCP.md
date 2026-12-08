@@ -290,7 +290,7 @@ before the continuation can start, `environment_lost` reports the loss and retai
 the recorded observation. Chat and run reads report that outcome subject to the
 current wait permissions. Chat tools show bounded outcome previews. Read the
 complete authorized observation through `get_run` or `read_run_content` when it
-requires chunking. A managed job's full receipt stays with the run.
+requires chunking. Those run reads include the authorized managed-job receipt.
 [Scheduled waits](WAIT-FOR.md#tour-qui-ne-se-termine-pas)
 
 Chat summaries report

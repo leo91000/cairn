@@ -729,7 +729,11 @@ impl Db<'_> {
                 if expired && wakeup.is_some() {
                     let mut run: Value = serde_json::from_str(&data)?;
                     run["wakeup"] = serde_json::to_value(wakeup)?;
-                    crate::chats::continuation::project_retired_run_wait(self, &mut run)?;
+                    crate::chats::continuation::project_retired_run_wait(
+                        self,
+                        &mut run,
+                        crate::chats::continuation::RetiredWaitRead::Summary,
+                    )?;
                     return Ok(serde_json::value::to_raw_value(&run)?);
                 }
                 // The SQL projection is an object. Append its typed continuation
