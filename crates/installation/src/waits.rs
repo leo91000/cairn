@@ -4,14 +4,14 @@
 use crate::chats::continuation;
 use crate::{
     config::{id, now},
-    error::{Error, Result},
+    error::{Error, Result, required},
     plugins::conditions,
     run_status::RunStatus,
     service::{Service, covers, policy},
     store::Db,
     validation::{text, uuid},
 };
-use cairn_contracts::EventKind;
+use cairn_contracts::{EventKind, RunEvent};
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
@@ -1158,6 +1158,36 @@ pub(crate) fn revalidate_wait_observations(db: &Db<'_>, run: &Value, wakeup: &mu
             recheck_retired_progress(db, run, condition, member, requester_error.as_ref());
         }
     }
+}
+
+/// Wait registration can capture results before all members are ready. History
+/// must apply the same live access checks as the pending or retired wait.
+pub(crate) fn revalidate_wait_registrations(
+    db: &Db<'_>,
+    run_id: &str,
+    events: &mut [RunEvent],
+) -> Result<()> {
+    let mut registrations = events
+        .iter_mut()
+        .filter(|event| event.kind == EventKind::ChatWait && event.payload.is_some())
+        .peekable();
+    if registrations.peek().is_none() {
+        return Ok(());
+    }
+
+    let run = required(db.run(run_id)?, "Run not found")?;
+    for event in registrations {
+        event.payload = event
+            .payload
+            .as_ref()
+            .and_then(|payload| serde_json::from_str::<ChatWakeup>(payload.get()).ok())
+            .map(|mut wakeup| {
+                revalidate_wait_observations(db, &run, &mut wakeup);
+                serde_json::value::to_raw_value(&wakeup)
+            })
+            .transpose()?;
+    }
+    Ok(())
 }
 
 fn recheck_retired_progress(

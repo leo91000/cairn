@@ -114,10 +114,17 @@ async fn execute_inner(
         let mut resume = execution.resume_session(&workspace).await?;
         timing.finish();
         let mut log_total = 0;
+        let mut replacing_account = false;
         loop {
-            match Box::pin(execution.attempt(&mut workspace, resume.as_deref(), &mut log_total))
-                .await?
-            {
+            let next = Box::pin(execution.attempt(
+                &mut workspace,
+                resume.as_deref(),
+                &mut log_total,
+                replacing_account,
+            ))
+            .await?;
+            replacing_account = matches!(next, Attempt::Resume(_));
+            match next {
                 Attempt::Finished => return Ok(()),
                 Attempt::Held => {
                     if !Box::pin(execution.wait_for_next_turn(&mut workspace)).await? {
@@ -951,6 +958,7 @@ impl Execution<'_> {
         workspace: &mut Workspace,
         resume: Option<&str>,
         log_total: &mut usize,
+        replacing_account: bool,
     ) -> Result<Attempt> {
         let s = self.s;
         self.attempt_id = crate::config::id();
@@ -1056,6 +1064,7 @@ impl Execution<'_> {
                 log_total,
                 paid_retry,
                 manual_antigravity_resume,
+                replacing_account,
             ))
             .await?;
             let receipt =

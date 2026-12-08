@@ -906,6 +906,33 @@ else {
       compacted = true
     }
 
+    const rotation = path.join(process.cwd(), 'fixture-account-rotation')
+    if (args.includes('--resume') && existsSync(rotation)) {
+      out(value)
+      out({ type: 'assistant', message: { id: 'replacement-reply', content: [{ type: 'text', text: 'Replacement account is working' }] } })
+      return
+    }
+
+    if (prompt === 'fixture:wait-through-account-rotation') {
+      out(value)
+      const exhaustAccount = () => {
+        if (!existsSync(rotation)) {
+          setTimeout(exhaustAccount, 20)
+          return
+        }
+
+        out({
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+          result: 'You\'ve hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)',
+        })
+      }
+
+      exhaustAccount()
+      return
+    }
+
     if (prompt.includes('fixture:spend-limit') || prompt.includes('Corrige le dialogue de révocation.')) {
       const message = 'You\'ve hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)'
       out(value)

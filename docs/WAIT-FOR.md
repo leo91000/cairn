@@ -354,7 +354,8 @@ tronquée ne compte comme progrès que si sa taille augmente. Chaque passage à
 `blocked`, une fois par période sans progrès, est annoncé par un événement de
 statut et une trace qui ne contiennent que les identifiants et les durées.
 Cairn garde l’attente si le masquage d’un secret l’empêche de vérifier la fin
-d’un outil du tour.
+d’un outil du tour. Une nouvelle tentative après un changement de compte
+repart avec sa propre horloge d’activité.
 
 La reprise reste explicite : `resume_chat_wait` (web, Android, MCP public et
 `cairn_installation`, scope `run`) arrête ce tour avec le Stop ordinaire et son
@@ -372,6 +373,8 @@ Si Cairn retire l’environnement avant la fin confirmée du tour ou avant le
 lancement de la reprise demandée, `environment_lost` signale la perte de la session et de
 l’espace de travail. L’attente et les résultats enregistrés sont conservés.
 La carte affiche l’issue du job et le reçu complet reste associé au run.
+La lecture de l’historique vérifie aussi les accès actuels aux résultats
+enregistrés lors de l’inscription de l’attente.
 Un nouveau message démarre un nouvel environnement.
 
 Les erreurs temporaires d’un plugin maintiennent l’attente jusqu’à la prochaine

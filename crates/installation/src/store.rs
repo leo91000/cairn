@@ -962,7 +962,8 @@ impl Db<'_> {
             AND id>? ORDER BY id LIMIT ?";
         let mut stmt = self.0.prepare_cached(sql)?;
         let rows = stmt.query_map(params![run, after, limit], event_row)?;
-        let events = within_budget(rows, limit, EventBudget::Raw(max_bytes), false)?.0;
+        let mut events = within_budget(rows, limit, EventBudget::Raw(max_bytes), false)?.0;
+        crate::waits::revalidate_wait_registrations(self, run, &mut events)?;
         Ok(events)
     }
 
@@ -1029,6 +1030,7 @@ WHERE e.run_id=? AND e.id>? AND e.id<? AND (
         let (mut events, trimmed) = within_budget(&mut rows, limit, budget, true)?;
         let more = trimmed || rows.next().transpose()?.is_some();
         events.reverse();
+        crate::waits::revalidate_wait_registrations(self, run, &mut events)?;
         Ok((events, more))
     }
 

@@ -1017,6 +1017,97 @@ async fn usage_exhaustion_switches_accounts_and_preserves_the_conversation() {
 }
 
 #[tokio::test]
+async fn ready_wait_tracks_the_replacement_account_attempt() {
+    let mut fixture = Fixture::new().await;
+    fixture.stop(false).await;
+    fixture.clock = Some(FixtureClock::new(fixture.root.path()));
+    let service = fixture.service.clone();
+    let original_account = claude_account(&service, 1).await;
+    fixture.start().await;
+
+    let mut sent = message("fixture:wait-through-account-rotation");
+    sent["provider"] = "claude".into();
+    let turn = text(&sent, "id").to_owned();
+    let chat = fixture.start_chat(sent).await;
+    let run = fixture.chat_run(&chat).await;
+    let active = fixture
+        .until(&run, |run| {
+            run["accountId"] == original_account
+                && run["sessionId"].is_string()
+                && run["workspace"].is_string()
+        })
+        .await;
+    fixture
+        .until_chat(&chat, async |detail| {
+            detail["messages"][0]["status"] == "delivered"
+        })
+        .await;
+    let created = fixture.clock.as_ref().unwrap().millis;
+    let wakeup = serde_json::from_value(json!({
+        "id": id(), "messageId": turn, "reason": "Wait during account rotation", "seconds": 1,
+        "createdAt": created, "wakeAt": created + 1_000,
+    }))
+    .unwrap();
+    let waiting_chat = chat.clone();
+    service
+        .store
+        .transaction(move |db| db.save_wakeup(&waiting_chat, Some(&wakeup)))
+        .await
+        .unwrap();
+    tokio::fs::write(
+        Path::new(text(&active, "workspace")).join("fixture-account-rotation"),
+        "",
+    )
+    .await
+    .unwrap();
+    fixture
+        .until(&run, |run| {
+            run["providerTurnTerminal"] == true && run["accountWaitReason"].is_string()
+        })
+        .await;
+
+    // Let the expired wait be older than the ordinary idle bound before a
+    // replacement account is acquired. This wait must get a fresh quiet period.
+    fixture.clock.as_mut().unwrap().advance(11 * 60_000);
+    let backup = claude_account(&service, 1).await;
+    let replacement = fixture.until(&run, |run| run["accountId"] == backup).await;
+    assert_eq!(replacement["status"], RunStatus::Running);
+    assert_eq!(replacement["sessionId"], active["sessionId"]);
+    assert_eq!(replacement["workspace"], active["workspace"]);
+    eventually(
+        WORKER_FIXTURE_TIMEOUT,
+        Duration::from_millis(30),
+        async || {
+            (fixture.checkpoint(&run).await["lastMessage"] == "Replacement account is working")
+                .then_some(())
+        },
+    )
+    .await;
+
+    let relay = common::relay_fixture::context(&service).await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/api/chats/{chat}", fixture.url);
+    let read = async || {
+        client
+            .get(&url)
+            .header("x-test-relay-token", text(&relay, "value"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(read().await["waitResume"]["state"], "waiting_for_turn");
+    fixture.clock.as_mut().unwrap().advance(11 * 60_000);
+    let detail = read().await;
+    assert_eq!(detail["waitResume"]["state"], "blocked", "{detail}");
+    fixture.stop(false).await;
+}
+
+#[tokio::test]
 async fn claude_individual_spend_limit_waits_for_capacity_and_remains_cancellable() {
     let mut fixture = Fixture::new().await;
     let s = fixture.service.clone();

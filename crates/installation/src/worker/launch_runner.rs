@@ -891,6 +891,7 @@ impl Execution<'_> {
         log_total: &mut usize,
         paid_retry: bool,
         manual_antigravity_resume: bool,
+        replacing_account: bool,
     ) -> Result<Exit> {
         let attempt = output::Attempt {
             previously_launched: self.checkpoint.read(RunCheckpoint::launched).await,
@@ -975,6 +976,7 @@ impl Execution<'_> {
             json!({ "chatExecution": self.run["chatExecution"] })
         });
         let run_id = self.id.clone();
+        let launched_at = now();
         self.checkpoint
             .update_and_publish(
                 |c| {
@@ -983,7 +985,7 @@ impl Execution<'_> {
                         c.runner_id().map(str::to_owned),
                         identity.clone(),
                         observed_turn,
-                        now(),
+                        launched_at,
                     ));
                     c.process = Some(identity);
                     c.retained_completion = None;
@@ -1010,6 +1012,25 @@ impl Execution<'_> {
                 move |db| {
                     if let Some(patch) = execution_patch {
                         db.update_run_boundary(&run_id, &patch)?;
+                    }
+                    if replacing_account {
+                        // Account rotation keeps the run and turn. The new
+                        // adapter owns a fresh activity window and inventory.
+                        db.update_run_boundary(
+                            &run_id,
+                            &json!({
+                                "providerBackgroundTasks": null,
+                                "providerUnfinishedTools": null,
+                                "providerTurnTerminal": null,
+                            }),
+                        )?;
+                        db.event_at(
+                            &run_id,
+                            &EventKind::Status,
+                            "Starting the replacement provider attempt",
+                            Some(&json!({ "attempt": true })),
+                            launched_at,
+                        )?;
                     }
                     Ok(())
                 },

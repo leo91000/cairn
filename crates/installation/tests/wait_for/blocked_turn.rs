@@ -1001,6 +1001,45 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
         wait["wakeup"]["members"][0]["observation"]["pluginResult"]["conclusion"],
         "success"
     );
+    let token = common::relay_fixture::grant(&f.s, &["read"]).await;
+    let mcp = common::relay_fixture::router(f.s.clone()).await.unwrap();
+    let call = async |command: &str, args: Value| {
+        let request = common::request("POST", "/mcp")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": common::mcp_arguments(command, &args),
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = common::send(&mcp, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = common::read_json(response).await;
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        response["result"]["structuredContent"]["result"].clone()
+    };
+    let wait_event = |output: &Value| {
+        output["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| &entry["event"])
+            .find(|event| {
+                event["type"] == "chat.wait" && event["payload"]["id"] == wait["wakeup"]["id"]
+            })
+            .unwrap_or_else(|| panic!("Wait event missing: {output}"))
+            .clone()
+    };
+    let authorized = call("get_run", json!({ "runId": f.run })).await;
+    let event = wait_event(&authorized);
+    let event_id = event["id"].as_i64().unwrap();
+    assert_eq!(
+        event["payload"]["members"][0]["observation"]["pluginResult"]["conclusion"],
+        "success"
+    );
 
     let stored_job = job.clone();
     f.s.store
@@ -1064,6 +1103,25 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
             .find(|chat| chat["id"] == f.chat)
             .unwrap();
     assert_eq!(listed["wakeup"]["members"], *members);
+    let remaining = call("get_run", json!({ "runId": f.run })).await;
+    let historical = call(
+        "read_run_history",
+        json!({ "runId": f.run, "before": event_id + 1, "history": remaining["history"] }),
+    )
+    .await;
+    let content = call(
+        "read_run_content",
+        json!({ "runId": f.run, "eventId": event_id }),
+    )
+    .await;
+    let chunk: Value = serde_json::from_str(content["data"].as_str().unwrap()).unwrap();
+    for event in [wait_event(&remaining), wait_event(&historical), chunk] {
+        let member = &event["payload"]["members"][0];
+        assert_eq!(member["observation"]["state"], "unavailable", "{event}");
+        assert!(member["observation"]["pluginResult"].is_null(), "{event}");
+        assert!(member["display"].is_null(), "{event}");
+        assert_eq!(event["payload"]["members"].as_array().unwrap().len(), 2);
+    }
     let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
     for path in [format!("/api/runs/{}", f.run), "/api/runs".into()] {
         let request = common::request("GET", &path)
