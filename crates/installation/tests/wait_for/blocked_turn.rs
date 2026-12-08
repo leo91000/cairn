@@ -1035,6 +1035,90 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
 }
 
 #[tokio::test]
+async fn resume_does_not_publish_revoked_member_results_in_the_response_or_event() {
+    let f = Fixture::new().await;
+    let target = f.target().await;
+    let target = text(&target, "id");
+    f.github_state("completed", Some("success"), 0);
+    let wait = wait_for::schedule(
+        &f.s,
+        &f.token,
+        &json!({
+            "conditions": [f.github_condition(), { "type": "run_finished", "runId": target }],
+            "mode": "all",
+            "timeoutSeconds": 420,
+            "reason": "Wait for results",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        wait["wakeup"]["members"][0]["observation"]["pluginResult"]["conclusion"],
+        "success"
+    );
+    f.age_wait().await;
+    f.s.store
+        .change_run(
+            target,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                finished_at: Some(Some(now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    connections::set_enabled(
+        &f.s,
+        "github",
+        &f.instance,
+        &cairn_contracts::PluginEnabledInput { enabled: false },
+    )
+    .await
+    .unwrap();
+
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    let token = common::relay_fixture::grant(&f.s, &["run"]).await;
+    let app = common::relay_fixture::router(f.s.clone()).await.unwrap();
+    let request = common::request("POST", "/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": common::mcp_arguments("resume_chat_wait", &json!({ "chatId": f.chat, "wakeupId": wakeup })),
+        }).to_string()))
+        .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = common::read_json(response).await;
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    let accepted = &response["result"]["structuredContent"]["result"];
+    assert_eq!(accepted["waitResume"]["state"], "stopping");
+    assert_eq!(accepted["wakeup"]["id"], wakeup);
+    assert!(accepted["wakeup"]["members"].is_null());
+
+    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
+    let run = f.run.clone();
+    let published: Value = f.s.store.read(move |db| {
+        let payload: String = db.0.query_row(
+            "SELECT payload FROM events WHERE run_id=? AND type='chat.wakeup' ORDER BY id DESC LIMIT 1",
+            [run],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str(&payload)?)
+    }).await.unwrap();
+    assert_eq!(
+        published["members"][0]["observation"]["state"],
+        "unavailable"
+    );
+    assert!(published["members"][0]["observation"]["pluginResult"].is_null());
+    assert_eq!(
+        published["observation"]["members"][1]["result"]["status"],
+        "succeeded"
+    );
+}
+
+#[tokio::test]
 async fn confirmed_context_compaction_keeps_the_turn_active() {
     let f = Fixture::new().await;
     f.finished_job().await;

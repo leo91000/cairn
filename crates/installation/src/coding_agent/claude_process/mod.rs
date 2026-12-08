@@ -36,6 +36,11 @@ use protocol::*;
 pub use protocol::{args, item};
 use tools::*;
 
+struct UnprojectedTool {
+    owner: Option<String>,
+    active: bool,
+}
+
 /// One execution: the messages submitted to Claude Code and what it reported back.
 struct Turn<'a> {
     plan: &'a Value,
@@ -88,7 +93,7 @@ struct Turn<'a> {
     tool_inputs: HashMap<usize, String>,
     /// Calls that do not have an open item in the journal. Keep settled IDs so
     /// a complete assistant frame cannot reopen a tool that settled in its stream.
-    unprojected_tools: HashMap<String, bool>,
+    unprojected_tools: HashMap<String, UnprojectedTool>,
     /// Content blocks seen per assistant message.
     blocks: HashMap<String, usize>,
     stream_message: String,
@@ -690,8 +695,8 @@ impl Turn<'_> {
             if !id.is_empty() {
                 self.tool_inputs.retain(|_, tool| tool != id);
             }
-            if let Some(active) = self.unprojected_tools.get_mut(id) {
-                *active = false;
+            if let Some(tool) = self.unprojected_tools.get_mut(id) {
+                tool.active = false;
             }
             let Some(mut item) = self.tools.remove(id) else {
                 continue;
@@ -809,7 +814,7 @@ impl Turn<'_> {
             *next += 1;
             let planning = self.plan["planning"] == true;
             let Some(mut item) = item(block, &message, index, planning) else {
-                if self.observe_server_tool(block) {
+                if self.observe_server_tool(block, parent.as_deref()) {
                     self.finish_tool_input(&message, text(block, "id"));
                     self.report_tool_activity_change(was_active).await?;
                 }
@@ -837,7 +842,7 @@ impl Turn<'_> {
             let running = block["type"] == "tool_use";
             if running {
                 if matches!(text(&item, "type"), "todo_list" | "proposed_plan") {
-                    self.track_unprojected_tool(text(&item, "id"));
+                    self.track_unprojected_tool(text(&item, "id"), parent.as_deref());
                 }
                 self.tools.insert(text(&item, "id").into(), item.clone());
                 self.called
@@ -912,13 +917,18 @@ impl Turn<'_> {
         }
         // A background subagent reports through its task notification. Until then, the tool
         // call is complete but the subagent is still working.
-        if launched && item["status"] == "in_progress" {
-            self.subagents.insert(id, item.clone());
+        let finished = !launched || item["status"] != "in_progress";
+        if finished {
+            self.settled.insert(id.clone(), item.clone());
         } else {
-            self.settled.insert(id, item.clone());
+            self.subagents.insert(id.clone(), item.clone());
         }
         self.emit(json!({ "type": "item.completed", "item": item }))
-            .await
+            .await?;
+        if finished {
+            self.finish_subagent_tools(&id).await?;
+        }
+        Ok(())
     }
 
     /// Progress and completion that Claude Code reports for a subagent while it works. A resumed
@@ -1026,13 +1036,18 @@ impl Turn<'_> {
             return Ok(());
         }
         let item = item.clone();
+        let finished = item["status"] != "in_progress";
         // A foreground subagent's tool result follows its notification and completes it.
-        if item["status"] != "in_progress" && !self.tools.contains_key(&id) {
+        if finished && !self.tools.contains_key(&id) {
             self.subagents.remove(&id);
-            self.settled.insert(id, item.clone());
+            self.settled.insert(id.clone(), item.clone());
         }
         self.emit(json!({ "type": "item.updated", "item": item }))
-            .await
+            .await?;
+        if finished {
+            self.finish_subagent_tools(&id).await?;
+        }
+        Ok(())
     }
 
     /// A subagent an earlier execution started, resumed in this one: by a SendMessage call, or
@@ -1100,29 +1115,78 @@ impl Turn<'_> {
         }
     }
 
-    fn track_unprojected_tool(&mut self, id: &str) {
+    async fn finish_subagent_tools(&mut self, agent: &str) -> Result<()> {
+        let was_active = self.unprojected_tool_activity();
+        let mut finished = HashSet::from([agent.to_owned()]);
+        let mut children = vec![agent.to_owned()];
+        while let Some(parent) = children.pop() {
+            for (id, item) in self.subagents.iter().chain(&self.settled) {
+                if text(item, "parent_id") == parent && finished.insert(id.clone()) {
+                    children.push(id.clone());
+                }
+            }
+        }
+        for tool in self.unprojected_tools.values_mut() {
+            if let Some(owner) = &tool.owner {
+                let owner = self
+                    .tasks
+                    .get(owner)
+                    .or_else(|| self.resumed_by.get(owner))
+                    .unwrap_or(owner);
+                if finished.contains(owner) {
+                    tool.active = false;
+                }
+            }
+        }
+        self.report_tool_activity_change(was_active).await
+    }
+
+    fn track_unprojected_tool(&mut self, id: &str, owner: Option<&str>) {
         if !id.is_empty() {
-            self.unprojected_tools.entry(id.to_owned()).or_insert(true);
+            let active = owner
+                .and_then(|owner| {
+                    self.subagents
+                        .get(owner)
+                        .or_else(|| self.settled.get(owner))
+                })
+                .is_none_or(|agent| agent["status"] == "in_progress");
+            let tool = self
+                .unprojected_tools
+                .entry(id.to_owned())
+                .or_insert_with(|| UnprojectedTool {
+                    owner: owner.map(str::to_owned),
+                    active,
+                });
+            if tool.owner.is_none() {
+                tool.owner = owner.map(str::to_owned);
+                tool.active &= active;
+            }
         }
     }
 
-    fn observe_server_tool(&mut self, block: &Value) -> bool {
+    fn observe_server_tool(&mut self, block: &Value, owner: Option<&str>) -> bool {
         let kind = text(block, "type");
         if matches!(kind, "server_tool_use" | "mcp_tool_use") {
-            self.track_unprojected_tool(text(block, "id"));
+            self.track_unprojected_tool(text(block, "id"), owner);
             return true;
         }
         let id = text(block, "tool_use_id");
         if kind.ends_with("_tool_result") && !id.is_empty() {
             self.tool_inputs.retain(|_, tool| tool != id);
-            self.unprojected_tools.insert(id.to_owned(), false);
+            self.unprojected_tools.insert(
+                id.to_owned(),
+                UnprojectedTool {
+                    owner: owner.map(str::to_owned),
+                    active: false,
+                },
+            );
             return true;
         }
         false
     }
 
     fn unprojected_tool_activity(&self) -> bool {
-        !self.tool_inputs.is_empty() || self.unprojected_tools.values().any(|active| *active)
+        !self.tool_inputs.is_empty() || self.unprojected_tools.values().any(|tool| tool.active)
     }
 
     async fn report_tool_activity_change(&self, was_active: bool) -> Result<()> {
@@ -1147,7 +1211,7 @@ impl Turn<'_> {
             }
             "content_block_start" => {
                 let block = &event["content_block"];
-                let server_tool = self.observe_server_tool(block);
+                let server_tool = self.observe_server_tool(block, None);
                 if matches!(
                     text(block, "type"),
                     "tool_use" | "server_tool_use" | "mcp_tool_use"

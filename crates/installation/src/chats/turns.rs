@@ -823,6 +823,19 @@ pub(super) fn launch_turn(
         Some(run) => continuation::taken_over(db, &chat, run)?,
         None => false,
     };
+    let observed_wakeup = if waking {
+        let mut wakeup = serde_json::from_value(message["wakeup"].clone())?;
+        if let Some(run) = &current {
+            wait_for::revalidate_wait_observations(db, run, &mut wakeup);
+        }
+        let mut wakeup = serde_json::to_value(wakeup)?;
+        if message["observation"].is_object() {
+            wakeup["observation"] = message["observation"].clone();
+        }
+        Some(wakeup)
+    } else {
+        None
+    };
     crate::coding_agent_configuration::freeze_message(db, &mut snapshot, run.as_ref(), &message)?;
     let provider = Provider::of_run(&snapshot)?;
     provider
@@ -912,11 +925,7 @@ pub(super) fn launch_turn(
     db.save_conversation(&chat)?;
     continuation::clear_takeover(db, &chat.id)?;
     db.delete(&format!("chat-error:{}", chat.id))?;
-    if waking {
-        let mut observed_wakeup = message["wakeup"].clone();
-        if message["observation"].is_object() {
-            observed_wakeup["observation"] = message["observation"].clone();
-        }
+    if let Some(observed_wakeup) = observed_wakeup {
         db.event(
             chat.run_id.as_deref().unwrap_or(""),
             &EventKind::ChatWakeup,

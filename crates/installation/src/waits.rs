@@ -1120,9 +1120,8 @@ pub(crate) fn validate_frozen_observation(
     Ok(serde_json::to_value(observation)?)
 }
 
-/// A retired wait can still hold observations recorded before anyone requested
-/// recovery. Apply the same live access checks to those results.
-pub(crate) fn revalidate_retired_observations(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) {
+/// Apply live wait permissions to an observation and its member previews before publishing it.
+pub(crate) fn revalidate_wait_observations(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) {
     let Some(condition) = &wakeup.condition else {
         return;
     };

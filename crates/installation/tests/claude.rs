@@ -2192,6 +2192,38 @@ async fn stopped_background_tasks_do_not_wait_for_a_notification_that_never_arri
 }
 
 #[tokio::test]
+async fn stopped_children_release_only_their_own_unprojected_tools() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:subagent-unprojected-tools")).await;
+    let activity: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event["type"] == "chat.unprojected_tools")
+        .map(|(index, event)| (index, event["active"].as_bool().unwrap()))
+        .collect();
+    let closed: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            event["type"] == "item.updated"
+                && event["item"]["type"] == "subagent"
+                && event["item"]["status"] == "stopped"
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        activity
+            .iter()
+            .map(|(_, active)| *active)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+    assert_eq!(closed.len(), 2);
+    assert!(activity[0].0 < closed[0] && closed[1] < activity[1].0);
+}
+
+#[tokio::test]
 async fn failed_stops_and_unrelated_results_still_wait_for_background_followups() {
     for prompt in [
         "fixture:stopped-background failed-stop",

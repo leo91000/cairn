@@ -723,7 +723,7 @@ pub(crate) async fn invoke(
             .await;
     }
     if name == "resume_chat_wait" {
-        return s
+        let mut accepted = s
             .worker
             .resume_chat_wait_live(
                 s,
@@ -731,7 +731,9 @@ pub(crate) async fn invoke(
                 text(&args, "wakeupId"),
                 commit_authority,
             )
-            .await;
+            .await?;
+        accepted["wakeup"] = wakeup_summary(&accepted).unwrap_or(Value::Null);
+        return Ok(accepted);
     }
 
     if origin.known() {

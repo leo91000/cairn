@@ -146,7 +146,7 @@ fn authorized_retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: 
     } else {
         fill_retired_job_outcomes(db, run, wakeup);
     }
-    super::wait_for::revalidate_retired_observations(db, run, wakeup);
+    super::wait_for::revalidate_wait_observations(db, run, wakeup);
 }
 
 fn fill_retired_job_outcomes(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) {

@@ -507,6 +507,56 @@ else {
       return
     }
 
+    if (prompt === 'fixture:subagent-unprojected-tools') {
+      out(value)
+      const child = (id, content) => {
+        out({
+          type: 'assistant',
+          message: {
+            id: `agent-${id}`,
+            content: [{
+              type: 'tool_use',
+              id,
+              name: 'Agent',
+              input: { description: id },
+            }],
+          },
+        })
+        out({
+          type: 'system',
+          subtype: 'task_started',
+          task_id: `task-${id}`,
+          tool_use_id: id,
+        })
+        out({ type: 'assistant', parent_tool_use_id: id, message: { id: `work-${id}`, content: [content] } })
+      }
+
+      child('search-child', {
+        type: 'server_tool_use',
+        id: 'srvtoolu_child',
+        name: 'web_search',
+        input: {},
+      })
+      child('todo-child', {
+        type: 'tool_use',
+        id: 'todo-call',
+        name: 'TodoWrite',
+        input: { todos: [] },
+      })
+      for (const id of ['search-child', 'todo-child']) {
+        out({
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: `task-${id}`,
+          tool_use_id: id,
+          status: 'stopped',
+        })
+      }
+
+      complete('The children stopped', false, correlation)
+      return
+    }
+
     if (prompt === 'fixture:blocked-wait') {
       out(value)
       const afterMarker = (marker, callback) => {
