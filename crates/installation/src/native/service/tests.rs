@@ -3078,45 +3078,68 @@ fn delayed_artifact_control_child() {
 
 #[tokio::test]
 async fn native_disk_pool_charges_retained_conversations_archives_and_staging() {
+    use std::os::unix::fs::MetadataExt;
+
     let (fixture, controller) = fixture().await;
-    controller.budget.lock().await["limits"]["diskMiB"] = 32768.into();
     let first = crate::config::id();
     let second = crate::config::id();
-    let gib = 1024 * disk::MIB;
-    let retained = workspace::directory(&controller.state, &first)
+    let retained = directory::view(&controller.state, &first)
         .unwrap()
-        .join("data/workspaces/model");
-    sparse(&retained, 20 * gib).await;
+        .workspace
+        .join("model");
+    let retained_bytes = 20 * disk::MIB;
+    private_dir(retained.parent().unwrap()).await.unwrap();
+    let mut model = tokio::fs::File::create(&retained).await.unwrap();
+    // The native data pool charges allocated blocks, so a sparse file would
+    // reserve no space in this fixture.
+    model
+        .write_all(&vec![0x5a; retained_bytes as usize])
+        .await
+        .unwrap();
+    model.sync_all().await.unwrap();
+    drop(model);
+    let retained_allocated = tokio::fs::metadata(&retained).await.unwrap().blocks() * 512;
+    assert!(retained_allocated > 0);
+
     let archive = controller.state.join("snapshots").join(crate::config::id());
-    sparse(&archive.join("disk"), gib).await;
+    sparse(&archive.join("disk"), disk::MIB).await;
     atomic_write(&archive.join("run"), first.as_bytes())
         .await
         .unwrap();
     sparse(
         &controller.data.join("runs").join(&second).join("staging"),
-        2 * gib,
+        2 * disk::MIB,
     )
     .await;
+    let fixture_control_bytes = tokio::fs::metadata(controller.data.join("runner-secret"))
+        .await
+        .unwrap()
+        .len()
+        + first.len() as u64;
+    let expected_bytes = retained_allocated + 3 * disk::MIB + fixture_control_bytes;
+    let expected_mib = expected_bytes.div_ceil(disk::MIB);
     let usage = controller.usage().await.unwrap();
-    assert!(usage["diskBytes"].as_u64().unwrap() > 23 * gib);
-    assert_eq!(usage["diskMiB"], 23 * 1024 + 1);
+    assert_eq!(usage["diskBytes"], expected_bytes);
+    assert_eq!(usage["diskMiB"], expected_mib);
+    controller.budget.lock().await["limits"]["diskMiB"] = (expected_mib + 8).into();
 
-    // A second 20 GiB conversation cannot consume the remaining shared pool.
+    // A second 20 MiB conversation cannot consume the remaining shared pool.
     // The transfer checks the size frame before reading/writing its contents.
     let incoming = fixture.path().join("remote-source");
-    sparse(&incoming.join("model"), 20 * gib).await;
+    sparse(&incoming.join("model"), retained_bytes).await;
     let receiving = tempfile::tempdir_in(controller.data.join("runs")).unwrap();
     let _owner = disk::lock(&controller.state).await.unwrap();
-    let error = workspace::copy(
-        &incoming,
-        receiving.path(),
-        controller.disk_growth().await.unwrap(),
-    )
-    .await
-    .unwrap_err();
+    let remaining = controller.disk_growth().await.unwrap();
+    assert!(remaining > 0 && remaining < retained_bytes);
+    let error = workspace::copy(&incoming, receiving.path(), remaining)
+        .await
+        .unwrap_err();
     assert!(error.message.contains("disk budget"), "{}", error.message);
     assert!(!receiving.path().join("model").exists());
-    assert_eq!(tokio::fs::metadata(retained).await.unwrap().len(), 20 * gib);
+    assert_eq!(
+        tokio::fs::metadata(retained).await.unwrap().len(),
+        retained_bytes
+    );
     assert_eq!(controller.usage().await.unwrap(), usage);
 }
 
