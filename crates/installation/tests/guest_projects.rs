@@ -167,7 +167,7 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
 
 #[tokio::test]
 #[ignore = "requires root and a private mount namespace with isolated /var/lib"]
-async fn direct_publication_preserves_data_and_replays_committed_restrictions() {
+async fn writable_publication_preserves_data_and_replays_committed_restrictions() {
     assert_private_namespace();
     let root = tempfile::tempdir().unwrap();
     for subdir in ["lower", "upper", "work", "overlay"] {
@@ -191,6 +191,7 @@ async fn direct_publication_preserves_data_and_replays_committed_restrictions() 
     std::fs::write(target.join("before-narrow"), "retained").unwrap();
 
     let moved = path.join("moved");
+    unmount(&target).await;
     std::fs::rename(&target, &moved).unwrap();
     assert!(projects::reopen(&target, false).await.is_err());
     assert!(projects::reopen(&target, true).await.is_err());
@@ -202,6 +203,15 @@ async fn direct_publication_preserves_data_and_replays_committed_restrictions() 
     assert!(projects::reopen(&target, true).await.is_err());
     std::fs::remove_file(&target).unwrap();
     std::fs::rename(&moved, &target).unwrap();
+
+    // A real directory with the same pathname cannot replace the saved backing.
+    let saved_source = private.join("saved-content");
+    std::fs::rename(&source, &saved_source).unwrap();
+    std::fs::create_dir(&source).unwrap();
+    assert!(projects::reopen(&target, false).await.is_err());
+    assert!(projects::reopen(&target, true).await.is_err());
+    std::fs::remove_dir(&source).unwrap();
+    std::fs::rename(&saved_source, &source).unwrap();
 
     let records = Path::new(RECORDS);
     let policy = record_path(&target);
@@ -248,6 +258,7 @@ async fn direct_publication_preserves_data_and_replays_committed_restrictions() 
 
     // A foreign mount must never be remounted writable, even if the record
     // names a project that was previously published at this same pathname.
+    unmount(&target).await;
     let foreign = path.join("foreign");
     std::fs::create_dir(&foreign).unwrap();
     assert!(
@@ -273,29 +284,28 @@ async fn direct_publication_preserves_data_and_replays_committed_restrictions() 
     assert_read_only(&target);
     unmount(&target).await;
 
-    // A missing restrictive project must not block unrelated work on reboot.
+    // A missing restrictive backing directory must not block unrelated work.
     std::fs::write(&policy, &restrictive_record).unwrap();
-    std::fs::rename(&target, &moved).unwrap();
+    std::fs::rename(&source, &saved_source).unwrap();
     projects::restore().await.unwrap();
-    assert!(!target.exists());
-    std::fs::rename(&moved, &target).unwrap();
-
-    // Older writable records lack verified directory identity.
-    let mut legacy: serde_json::Value = serde_json::from_slice(&writable_record).unwrap();
-    legacy.as_object_mut().unwrap().remove("directIdentity");
-    legacy.as_object_mut().unwrap().remove("staging");
-    std::fs::write(&policy, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    assert!(projects::reopen(&target, false).await.unwrap());
-    assert!(projects::reopen(&target, true).await.is_err());
-    std::fs::rename(&target, &moved).unwrap();
-    assert!(projects::reopen(&target, false).await.is_err());
-    std::fs::write(&target, "not a directory").unwrap();
-    assert!(projects::reopen(&target, false).await.is_err());
-    std::fs::remove_file(&target).unwrap();
-    std::os::unix::fs::symlink(&moved, &target).unwrap();
-    assert!(projects::reopen(&target, false).await.is_err());
-    std::fs::remove_file(&target).unwrap();
+    assert!(!target.join("sentinel").exists());
+    std::fs::rename(&saved_source, &source).unwrap();
     std::fs::remove_file(&policy).unwrap();
+
+    // Older direct publications keep working writable without a mount change.
+    let legacy_target = path.join("legacy-project");
+    let legacy_record = record_path(&legacy_target);
+    let legacy = serde_json::json!({"path": legacy_target, "readOnly": false});
+    std::fs::write(&legacy_record, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    std::fs::create_dir(&legacy_target).unwrap();
+    assert!(projects::reopen(&legacy_target, false).await.unwrap());
+    assert!(projects::reopen(&legacy_target, true).await.is_err());
+    std::fs::rename(&legacy_target, &moved).unwrap();
+    assert!(projects::reopen(&legacy_target, false).await.is_err());
+    std::fs::write(&legacy_target, "not a directory").unwrap();
+    assert!(projects::reopen(&legacy_target, false).await.is_err());
+    std::fs::remove_file(&legacy_target).unwrap();
+    std::fs::remove_file(&legacy_record).unwrap();
     unmount(&overlay).await;
 }
 
@@ -379,11 +389,14 @@ async fn policy_persistence_failed_initial_commit_keeps_staged_data_recoverable(
         assert_complete(&target);
         if restricted {
             assert_read_only(&target);
-            unmount(&target).await;
         } else {
             std::fs::write(target.join("changed"), "authorized").unwrap();
-            assert!(!source.exists());
+            assert_eq!(
+                std::fs::read_to_string(source.join("changed")).unwrap(),
+                "authorized"
+            );
         }
+        unmount(&target).await;
         std::fs::remove_file(record_path(&target)).unwrap();
     }
 }

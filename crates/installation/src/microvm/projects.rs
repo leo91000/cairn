@@ -10,27 +10,25 @@ use std::{
     io,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::MetadataExt,
+        unix::fs::{DirBuilderExt, MetadataExt},
     },
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
 const RECORDS: &str = "/var/lib/cairn/projects";
+const STAGING: &str = "/var/lib/cairn/project-staging";
 
 /// Persisted mount of a published project, replayed after every guest boot.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Record {
     path: PathBuf,
-    /// Private backing data for a project published read-only.
+    /// Private backing data. Older writable publications have no source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    direct_identity: Option<DirectoryIdentity>,
-    /// Where a direct publication can resume if interrupted before the data rename.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    staging: Option<PathBuf>,
+    source_identity: Option<DirectoryIdentity>,
     read_only: bool,
 }
 
@@ -218,25 +216,6 @@ fn attach(source: &File, target: &File, read_only: bool) -> Result<File> {
     Ok(tree)
 }
 
-fn direct_directory(record: &Record, path: &Path) -> Result<Option<File>> {
-    let Some(directory) = lookup(path)? else {
-        return Ok(None);
-    };
-    let Some(parent) = lookup(path.parent().ok_or_else(unavailable)?)? else {
-        return Ok(None);
-    };
-    if directory.metadata()?.dev() != parent.metadata()?.dev() {
-        return Ok(None);
-    }
-
-    match DirectoryIdentity::of(&directory) {
-        Ok(identity) if record.direct_identity.as_ref() == Some(&identity) => Ok(Some(directory)),
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn name(path: &Path) -> Result<CString> {
     CString::new(path.file_name().ok_or_else(unavailable)?.as_encoded_bytes())
         .map_err(Error::internal)
@@ -254,64 +233,64 @@ fn validate_target(path: &Path) -> Result<()> {
     Ok(())
 }
 
-struct StagedDirectory {
-    parent: File,
-    directory: File,
-    name: CString,
+/// Keep project backing data under a root-owned namespace. A workspace user
+/// must not be able to move the private staging entry to another pathname.
+pub(super) fn staging_path(target: &Path) -> Result<PathBuf> {
+    validate_target(target)?;
+    std::fs::create_dir_all(Path::new(STAGING).parent().unwrap())?;
+    match std::fs::DirBuilder::new().mode(0o700).create(STAGING) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    open_private_directory(Path::new(STAGING))?.ok_or_else(unavailable)?;
+    Ok(Path::new(STAGING).join(crate::auth::hex_digest(&target.to_string_lossy())))
 }
 
-impl StagedDirectory {
-    fn open(path: &Path) -> Result<Option<Self>> {
-        let Some(parent) = lookup(path.parent().ok_or_else(unavailable)?)? else {
-            return Ok(None);
-        };
-        let metadata = parent.metadata()?;
-        if metadata.uid() != 0 || metadata.mode() & 0o777 != 0o700 {
-            return Ok(None);
-        }
-
-        let name = name(path)?;
-        let fd = unsafe {
-            libc::openat(
-                parent.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_DIRECTORY | libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let error = io::Error::last_os_error();
-            return match error.raw_os_error() {
-                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => Ok(None),
-                _ => Err(error.into()),
-            };
-        }
-        let directory = unsafe { File::from_raw_fd(fd) };
-        Ok(Some(Self {
-            parent,
-            directory,
-            name,
-        }))
-    }
-
-    fn publish(&self, target: &Path) -> Result<()> {
-        let target_parent = pin(target.parent().ok_or_else(unavailable)?)?;
-        let target_name = name(target)?;
-        check_syscall(unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                self.parent.as_raw_fd(),
-                self.name.as_ptr(),
-                target_parent.as_raw_fd(),
-                target_name.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        })?;
-        Ok(())
-    }
+fn open_private_directory(path: &Path) -> Result<Option<File>> {
+    let Some(directory) = lookup(path)? else {
+        return Ok(None);
+    };
+    let metadata = directory.metadata()?;
+    Ok((metadata.uid() == 0 && metadata.mode() & 0o777 == 0o700).then_some(directory))
 }
 
-/// `source` is complete data inside a root-owned 0700 parent. The guest cannot
-/// reach it while extraction, ownership changes or mount preparation happen.
+fn source_directory(path: &Path) -> Result<Option<File>> {
+    let Some(parent) = open_private_directory(path.parent().ok_or_else(unavailable)?)? else {
+        return Ok(None);
+    };
+    let name = name(path)?;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_DIRECTORY | libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => Ok(None),
+            _ => Err(error.into()),
+        };
+    }
+    Ok(Some(unsafe { File::from_raw_fd(fd) }))
+}
+
+/// Flush the complete extracted tree before publishing a record that can be
+/// replayed after reboot. Directory fsync alone does not flush its children.
+async fn sync_source(directory: File) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        let directory = File::open(format!("/proc/self/fd/{}", directory.as_raw_fd()))?;
+        check_syscall(unsafe { libc::syncfs(directory.as_raw_fd()).into() })
+    })
+    .await
+    .map_err(Error::internal)??;
+    Ok(())
+}
+
+/// Publish both access modes from private backing storage. The existing
+/// source-backed record also lets an older bridge replay read-only policy.
 pub async fn publish(source: &Path, target: &Path, restricted: bool) -> Result<()> {
     validate_target(target)?;
     pin(target.parent().ok_or_else(unavailable)?)?;
@@ -320,61 +299,19 @@ pub async fn publish(source: &Path, target: &Path, restricted: bool) -> Result<(
         Err(error) => return Err(error.into()),
         Ok(_) => return Err(unavailable()),
     }
-    let staging = StagedDirectory::open(source)?.ok_or_else(unavailable)?;
+    let directory = source_directory(source)?.ok_or_else(unavailable)?;
+    let identity = DirectoryIdentity::of(&directory)?;
+    sync_source(directory).await?;
     tokio::fs::create_dir_all(RECORDS).await?;
 
-    let mut record = Record {
+    let record = Record {
         path: target.to_owned(),
-        source: None,
-        direct_identity: None,
-        staging: None,
+        source: Some(source.to_owned()),
+        source_identity: Some(identity),
         read_only: restricted,
     };
-    if restricted {
-        record.source = Some(source.to_owned());
-        save(&record).await?;
-        return apply_private(&record).await;
-    }
-
-    record.direct_identity = Some(DirectoryIdentity::of(&staging.directory)?);
-    record.staging = Some(source.to_owned());
-    // A failed policy write must leave the complete data in private staging.
     save(&record).await?;
-    staging.publish(target)
-}
-
-async fn reopen_staged(record: &mut Record, restricted: bool) -> Result<()> {
-    // A path that exists but cannot be opened is a conflict, not an interrupted
-    // publication. In particular, symlinks are never replaced during recovery.
-    let Err(error) = tokio::fs::symlink_metadata(&record.path).await else {
-        return Err(unavailable());
-    };
-    if error.kind() != io::ErrorKind::NotFound || record.read_only {
-        return Err(unavailable());
-    }
-    let staging_path = record.staging.as_ref().ok_or_else(unavailable)?;
-    let staging = StagedDirectory::open(staging_path)?.ok_or_else(unavailable)?;
-    if record.direct_identity.as_ref() != Some(&DirectoryIdentity::of(&staging.directory)?) {
-        return Err(unavailable());
-    }
-
-    if restricted {
-        record.source = record.staging.take();
-        record.direct_identity = None;
-        record.read_only = true;
-        save(record).await?;
-        apply_private(record).await?;
-    } else {
-        sync_records().await?;
-        staging.publish(&record.path)?;
-        for parent in [staging_path.parent(), record.path.parent()] {
-            tokio::fs::File::open(parent.ok_or_else(unavailable)?)
-                .await?
-                .sync_all()
-                .await?;
-        }
-    }
-    Ok(())
+    apply_private(&record).await
 }
 
 async fn restrict(record: &mut Record) -> Result<()> {
@@ -433,30 +370,32 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
         return Err(unavailable());
     }
 
-    if record.source.is_none() && record.direct_identity.is_none() {
-        // An older writable publication can be reused without any mount change.
+    if record.source.is_none() {
+        // Older direct publications have no trusted backing data to remount.
         if restricted || record.read_only || lookup(target)?.is_none() {
             return Err(unavailable());
         }
         return Ok(true);
     }
 
-    let view = if record.source.is_some() {
-        private_view(&record).await?.ok_or_else(unavailable)?
-    } else if let Some(directory) = direct_directory(&record, target)? {
-        View::new(directory, None)?
-    } else {
-        reopen_staged(&mut record, restricted).await?;
-        return Ok(true);
+    let already_mounted = match lookup(target)? {
+        Some(directory) => mount_status(&directory)?.0,
+        None => false,
     };
-
+    if !already_mounted {
+        // A visible initial record can still have failed its directory sync.
+        // Confirm it before publishing a view for the first time.
+        sync_records().await?;
+    }
+    let view = private_view(&record).await?.ok_or_else(unavailable)?;
     if restricted {
-        view.apply(true)?;
+        view.apply(target, true)?;
         restrict(&mut record).await?;
     } else if record.read_only || view.requires_writable_mount()? {
-        let mount = view.apply(true)?;
+        let mount = view.apply(target, true)?;
         widen(&mut record, &mount).await?;
     } else {
+        verify_mount(target, &view.target)?;
         sync_records().await?;
     }
     Ok(true)
@@ -480,21 +419,11 @@ pub async fn restore() -> Result<()> {
         if entry.path() != record_file(&record.path) {
             return Err(unavailable());
         }
-        if record.source.is_some() {
-            if let Some(view) = private_view(&record).await?
-                && (record.read_only || !view.mounted)
-            {
-                view.apply(record.read_only)?;
-            }
-        } else if record.read_only {
-            if record.direct_identity.is_none() {
-                return Err(unavailable());
-            }
-            // An absent or changed directory is refused on reopen. Continue
-            // restoring other projects without operating on the replacement.
-            if let Some(directory) = direct_directory(&record, &record.path)? {
-                View::new(directory, None)?.apply(true)?;
-            }
+        if record.source.is_some()
+            && let Some(view) = private_view(&record).await?
+            && (record.read_only || !view.mounted)
+        {
+            view.apply(&record.path, record.read_only)?;
         }
     }
     Ok(())
@@ -502,12 +431,12 @@ pub async fn restore() -> Result<()> {
 
 struct View {
     target: File,
-    source: Option<File>,
+    source: File,
     mounted: bool,
 }
 
 impl View {
-    fn new(target: File, source: Option<File>) -> Result<Self> {
+    fn new(target: File, source: File) -> Result<Self> {
         let (mounted, _) = mount_status(&target)?;
         Ok(Self {
             target,
@@ -518,7 +447,7 @@ impl View {
 
     fn requires_writable_mount(&self) -> Result<bool> {
         if !self.mounted {
-            return Ok(self.source.is_some());
+            return Ok(true);
         }
         let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
         check_syscall(unsafe {
@@ -527,22 +456,39 @@ impl View {
         Ok(unsafe { stats.assume_init() }.f_flag & libc::ST_RDONLY != 0)
     }
 
-    fn apply(self, read_only: bool) -> Result<File> {
-        if self.mounted {
+    fn apply(self, path: &Path, read_only: bool) -> Result<File> {
+        let mount = if self.mounted {
+            verify_mount(path, &self.target)?;
             set_read_only(&self.target, read_only)?;
-            Ok(self.target)
+            self.target
         } else {
-            let source = self.source.as_ref().unwrap_or(&self.target);
-            attach(source, &self.target, read_only)
-        }
+            attach(&self.source, &self.target, read_only)?
+        };
+        verify_mount(path, &mount)?;
+        Ok(mount)
     }
 }
 
 async fn private_view(record: &Record) -> Result<Option<View>> {
-    let Some(staging) = StagedDirectory::open(record.source.as_ref().ok_or_else(unavailable)?)?
-    else {
+    let path = record.source.as_ref().ok_or_else(unavailable)?;
+    let Some(source) = source_directory(path)? else {
         return Ok(None);
     };
+    if let Some(expected) = &record.source_identity {
+        if &DirectoryIdentity::of(&source)? != expected {
+            return Ok(None);
+        }
+    } else {
+        // Older source-backed records used one deterministic sibling staging
+        // directory. Preserve that existing policy only at its recorded path.
+        let legacy = record.path.with_file_name(format!(
+            ".cairn-import-{}",
+            crate::auth::hex_digest(&record.path.to_string_lossy())
+        ));
+        if path != &legacy.join("content") {
+            return Ok(None);
+        }
+    }
 
     match tokio::fs::symlink_metadata(&record.path).await {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -563,9 +509,9 @@ async fn private_view(record: &Record) -> Result<Option<View>> {
     let Some(target) = lookup(&record.path)? else {
         return Ok(None);
     };
-    let view = View::new(target, Some(staging.directory))?;
+    let view = View::new(target, source)?;
     let matching = if view.mounted {
-        matches_directory(&view.target, view.source.as_ref().unwrap())?
+        matches_directory(&view.target, &view.source)?
     } else {
         let metadata = view.target.metadata()?;
         // A mount may cover only the empty placeholder opened by Cairn.
@@ -582,6 +528,6 @@ async fn apply_private(record: &Record) -> Result<()> {
     private_view(record)
         .await?
         .ok_or_else(unavailable)?
-        .apply(record.read_only)?;
+        .apply(&record.path, record.read_only)?;
     Ok(())
 }

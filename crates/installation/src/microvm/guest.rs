@@ -379,14 +379,11 @@ async fn import_project(
         return Ok(());
     }
     timing.next("prepare_staging");
-    let staging = destination.with_file_name(format!(
-        ".cairn-import-{}",
-        crate::auth::hex_digest(import.target)
-    ));
+    let staging = super::projects::staging_path(destination)?;
     if staging.exists() {
         tokio::fs::remove_dir_all(&staging).await?;
     }
-    std::fs::create_dir_all(staging.parent().unwrap())?;
+    std::fs::create_dir_all(destination.parent().unwrap())?;
     std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
     timing.next("send_ready");
     wire::write(write, &Reply::ready()).await?;
@@ -395,11 +392,6 @@ async fn import_project(
     // Publish only complete data with its access policy already applied.
     timing.next("publish");
     super::projects::publish(&content, destination, import.read_only).await?;
-    if !import.read_only {
-        tokio::fs::remove_dir(&staging).await?;
-    }
-    timing.next("sync");
-    Command::new("sync").status().await?;
     timing.next("send_reply");
     wire::write(write, &Reply::ok(true)).await?;
     timing.finish();
