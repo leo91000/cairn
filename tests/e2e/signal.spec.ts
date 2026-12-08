@@ -1074,6 +1074,84 @@ isolatedWorkspaceTest('a scrolled-away Fil row menu returns keyboard focus insid
   })).toBe(true)
 })
 
+isolatedWorkspaceTest('a live Fil update preserves the wheel scroll while a row menu dismisses', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 720, height: 320 })
+  const originalTitle = 'Conversation 18'
+  const updatedTitle = 'Renamed during wheel scrolling'
+  const menuLabel = `More actions for “${originalTitle}”`
+  const chatIds: string[] = []
+  for (let index = 0; index < 18; index++) {
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    chatIds.push(chat.id)
+    workspace.service.store.put('chats', { id: chat.id, title: `Conversation ${index + 1}` })
+  }
+
+  const originalId = chatIds.at(-1)!
+  const { revision } = await workspace.api(`/api/chats/${originalId}`)
+
+  // Let the real wheel and live update run before delivering the browser's anchor-exit notification.
+  await page.addInitScript((label) => {
+    let pending: (() => void) | undefined
+    Object.assign(window, {
+      filMenuAnchorExited: () => Boolean(pending),
+      deliverFilMenuAnchorExit: () => {
+        const notify = pending
+        pending = undefined
+        notify?.()
+      },
+    })
+
+    const NativeIntersectionObserver = window.IntersectionObserver
+    window.IntersectionObserver = class extends NativeIntersectionObserver {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        super((entries, observer) => {
+          if (entries.some(entry => !entry.isIntersecting && entry.target.getAttribute('aria-label') === label))
+            pending = () => callback(entries, observer)
+          else
+            callback(entries, observer)
+        }, options)
+      }
+    }
+  }, menuLabel)
+
+  await signIn(page)
+  const trigger = filList(page).getByRole('button', { name: menuLabel, exact: true })
+  await trigger.scrollIntoViewIfNeeded()
+  await trigger.press('Enter')
+  const menu = page.getByRole('menu', { name: /^More actions for/ })
+  await expect(menu.getByRole('menuitem').first()).toBeFocused()
+
+  const scrollport = page.locator('[data-fil-scroller]')
+  const filter = sidebar(page).getByRole('button', { name: 'Filter the Fil', exact: true })
+  const bounds = (await scrollport.boundingBox())!
+  await expect(filter).toBeInViewport()
+  await page.mouse.move(bounds.x + 14, bounds.y + bounds.height - 14)
+  await page.mouse.wheel(0, 500)
+  await page.waitForFunction(() => (window as unknown as { filMenuAnchorExited: () => boolean }).filMenuAnchorExited())
+  await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+
+  await workspace.api(`/api/chats/${originalId}`, 'PUT', { title: updatedTitle, revision })
+  const originalRowAfterUpdate = filList(page).getByRole('button', { name: `Open “${updatedTitle}”`, exact: true })
+  await expect(originalRowAfterUpdate).toBeAttached()
+  await expect(menu.getByRole('menuitem').first()).toBeFocused()
+  await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+
+  await page.evaluate(() => (window as unknown as { deliverFilMenuAnchorExit: () => void }).deliverFilMenuAnchorExit())
+  await expect(menu).toBeHidden()
+  await expect(originalRowAfterUpdate).not.toBeInViewport()
+  await expect(filter).not.toBeInViewport()
+  await expect.poll(() => scrollport.evaluate((element) => {
+    const active = element.ownerDocument.activeElement
+    if (!active?.matches('button[data-fil-control="open"]') || !element.contains(active))
+      return false
+
+    const viewport = element.getBoundingClientRect()
+    const focus = active.getBoundingClientRect()
+    return focus.top >= viewport.top && focus.bottom <= viewport.bottom
+      && focus.left >= viewport.left && focus.right <= viewport.right
+  })).toBe(true)
+})
+
 isolatedWorkspaceTest('a later live update still reveals a settled scrolled-away Fil menu fallback', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 720, height: 320 })
   await page.emulateMedia({ reducedMotion: 'reduce' })

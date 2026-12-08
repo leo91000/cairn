@@ -51,7 +51,9 @@ replace le focus sur cette section dans la liste.
 Sur le web, le raccourci **E** agit sur la ligne du Fil qui a le focus ou sur
 la conversation ouverte quand le focus se trouve dans son contenu. Cliquer dans
 la barre latérale hors d’une ligne quitte la conversation pour ce raccourci.
-Les mises à jour du Fil gardent la ligne focalisée à l’écran. Quand un aperçu d’éditeur
+Les mises à jour du Fil gardent la ligne focalisée à l’écran. Sur le web, si le
+bouton d’un menu ouvert sort de la zone visible pendant le défilement, le menu se
+ferme et le focus revient à une conversation visible. Quand un aperçu d’éditeur
 d’agent ou de MCP devient compact, son titre prend le focus si le contrôle
 focalisé disparaît. Réactiver une destination au clavier dans la barre latérale
 place le focus dans la page, sur l’onglet actif pour **Integrations**. La liste

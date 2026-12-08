@@ -156,13 +156,13 @@ export function revealFocusedFilControl(fil: HTMLElement, list: HTMLElement, scr
   if (!(active instanceof HTMLElement) || !fil.contains(active) || !active.getClientRects().length)
     return
 
-  const viewport = list.contains(active) ? scroller : host
-  if (!viewport?.contains(active))
+  // An open menu tracks its own anchor and hands off focus if the anchor scrolls away.
+  if (active.closest('[popover]:popover-open'))
     return
 
-  // An open popover is outside the scrolling layout; reveal its row instead.
-  const row = active.closest<HTMLElement>('[data-fil-key]')
-  revealFilFocus(row && active.closest('[popover]:popover-open') ? row : active, viewport)
+  const viewport = list.contains(active) ? scroller : host
+  if (viewport?.contains(active))
+    revealFilFocus(active, viewport)
 }
 
 export function revealFilFocus(target: HTMLElement, scroller: HTMLElement) {
