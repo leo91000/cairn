@@ -808,6 +808,9 @@ impl Turn<'_> {
         }
         let message = text(&value["message"], "id").to_owned();
         for block in value["message"]["content"].as_array().into_iter().flatten() {
+            if block["type"] == "tool_use" && !self.subagent_can_work(parent.as_deref()) {
+                continue;
+            }
             let was_active = self.unprojected_tool_activity();
             let next = self.blocks.entry(message.clone()).or_insert(0);
             let index = *next;
@@ -871,7 +874,11 @@ impl Turn<'_> {
     /// background.
     async fn subagent_result(&mut self, item: Value, block: &Value, outcome: &Value) -> Result<()> {
         let id = text(&item, "id").to_owned();
-        let mut item = self.subagents.remove(&id).unwrap_or(item);
+        let mut item = self
+            .subagents
+            .remove(&id)
+            .or_else(|| self.settled.get(&id).cloned())
+            .unwrap_or(item);
         if let Some(agent) = outcome["agentId"]
             .as_str()
             .filter(|agent| !agent.is_empty())
@@ -982,6 +989,7 @@ impl Turn<'_> {
             item["run_id"] = run.into();
         }
         let usage = &value["usage"];
+        let mut run_started = false;
         match text(value, "subtype") {
             "task_started" => {
                 // A start naming another run is a resumption, even before the earlier run's tool
@@ -993,6 +1001,7 @@ impl Turn<'_> {
                     before["status"] != "in_progress"
                 };
                 if resumed {
+                    run_started = true;
                     item["status"] = "in_progress".into();
                     item["resumed"] = true.into();
                     // Its new run reports again; until then the earlier report stays shown.
@@ -1035,12 +1044,15 @@ impl Turn<'_> {
         if *item == before {
             return Ok(());
         }
-        let item = item.clone();
+        let mut item = item.clone();
         let finished = item["status"] != "in_progress";
         // A foreground subagent's tool result follows its notification and completes it.
         if finished && !self.tools.contains_key(&id) {
             self.subagents.remove(&id);
             self.settled.insert(id.clone(), item.clone());
+        }
+        if run_started {
+            item["run_started"] = true.into();
         }
         self.emit(json!({ "type": "item.updated", "item": item }))
             .await?;
@@ -1105,6 +1117,7 @@ impl Turn<'_> {
             self.resumed_by.insert(tool_use.to_owned(), row.clone());
         }
         self.subagents.insert(row, item.clone());
+        item["run_started"] = true.into();
         self.emit(json!({ "type": "item.started", "item": item }))
             .await
     }
@@ -1138,18 +1151,30 @@ impl Turn<'_> {
                 }
             }
         }
+        for id in finished {
+            if id != agent
+                && let Some(mut item) = self.subagents.remove(&id)
+            {
+                item["status"] = "stopped".into();
+                self.settled.insert(id, item);
+            }
+        }
         self.report_tool_activity_change(was_active).await
+    }
+
+    fn subagent_can_work(&self, owner: Option<&str>) -> bool {
+        owner
+            .and_then(|owner| {
+                self.settled
+                    .get(owner)
+                    .or_else(|| self.subagents.get(owner))
+            })
+            .is_none_or(|agent| agent["status"] == "in_progress")
     }
 
     fn track_unprojected_tool(&mut self, id: &str, owner: Option<&str>) {
         if !id.is_empty() {
-            let active = owner
-                .and_then(|owner| {
-                    self.subagents
-                        .get(owner)
-                        .or_else(|| self.settled.get(owner))
-                })
-                .is_none_or(|agent| agent["status"] == "in_progress");
+            let active = self.subagent_can_work(owner);
             let tool = self
                 .unprojected_tools
                 .entry(id.to_owned())

@@ -2221,6 +2221,11 @@ async fn stopped_children_release_only_their_own_unprojected_tools() {
     );
     assert_eq!(closed.len(), 2);
     assert!(activity[0].0 < closed[0] && closed[1] < activity[1].0);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["item"]["activity"] == "Late nested progress")
+    );
 }
 
 #[tokio::test]

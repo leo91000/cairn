@@ -552,11 +552,30 @@ async fn a_stopped_child_releases_its_nested_tools() {
         json!({ "item": { "id": "build", "type": "command_execution", "parent_id": "helper" } }),
     )
     .await;
+    let child = |status, started| {
+        json!({
+            "item": { "id": "nested-child", "type": "subagent", "parent_id": "helper",
+                "status": status, "run_started": started },
+        })
+    };
+    f.record(EventKind::ItemStarted, child("in_progress", true))
+        .await;
     f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
     f.record(EventKind::ItemUpdated, subagent("stopped")).await;
     f.age_events().await;
     f.progress("tool", true).await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+    f.record(EventKind::ItemUpdated, child("in_progress", false))
+        .await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+    f.record(EventKind::ItemUpdated, child("in_progress", true))
+        .await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.record(EventKind::ItemCompleted, child("completed", false))
+        .await;
+    f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
 }
 
@@ -1302,7 +1321,7 @@ async fn a_resumed_subagent_stays_open_until_its_new_run_ends() {
         json!({
             "item": {
                 "id": "helper", "parent_id": "parent", "type": "subagent", "status": status,
-                "run_id": run, "resumed": resumed,
+                "run_id": run, "resumed": resumed, "run_started": resumed && status == "in_progress",
             },
         })
     };
@@ -1357,8 +1376,10 @@ async fn codex_spawn_and_restart_frames_keep_an_active_child_open() {
     f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
 
-    // Codex does not add Claude's resumed flag to the restart.
-    f.record(EventKind::ItemUpdated, child("in_progress")).await;
+    // Codex identifies the restart from the new child turn.
+    let mut restarted = child("in_progress");
+    restarted["item"]["run_started"] = true.into();
+    f.record(EventKind::ItemUpdated, restarted).await;
     f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
     f.record(EventKind::ItemUpdated, child("completed")).await;

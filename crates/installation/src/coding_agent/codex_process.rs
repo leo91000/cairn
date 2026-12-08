@@ -484,7 +484,7 @@ impl Chat<'_> {
             let path = text(&item, "agentPath");
             if thread.is_empty() || self.children.contains_key(thread) {
                 return self
-                    .update_subagent(thread, |subagent| {
+                    .update_subagent(thread, text(&item, "kind") == "started", |subagent| {
                         // An interaction can message an already finished agent without
                         // starting another turn; only a started activity reopens it.
                         if text(&item, "kind") == "started"
@@ -523,11 +523,15 @@ impl Chat<'_> {
             .unwrap_or_default();
         for (thread, state) in &states {
             let status = subagent_status(text(state, "status"));
-            self.update_subagent(thread, |subagent| {
+            let started = kind == "item.completed" && matches!(tool, "resumeAgent" | "sendInput");
+            self.update_subagent(thread, started, |subagent| {
                 // Closing a finished subagent does not undo its completion.
                 let finished =
                     matches!(text(subagent, "status"), "completed" | "failed" | "stopped");
-                if !finished || status != "stopped" {
+                if !finished
+                    || (status == "in_progress" && started)
+                    || matches!(status, "completed" | "failed")
+                {
                     subagent["status"] = status.into();
                 }
                 if !text(state, "message").is_empty() {
@@ -550,26 +554,48 @@ impl Chat<'_> {
     async fn update_subagent(
         &mut self,
         thread: &str,
+        started: bool,
         change: impl FnOnce(&mut Value),
     ) -> Result<()> {
-        let Some(subagent) = self
-            .children
-            .get(thread)
-            .and_then(|id| self.subagents.get_mut(id))
-        else {
+        let Some(id) = self.children.get(thread).cloned() else {
+            return Ok(());
+        };
+        let Some(subagent) = self.subagents.get_mut(&id) else {
             return Ok(());
         };
         let before = subagent.clone();
         change(subagent);
-        if before["status"] != "in_progress" && subagent["status"] == "in_progress" {
+        let reopened = before["status"] != "in_progress" && subagent["status"] == "in_progress";
+        if reopened {
             subagent["result"] = "".into();
         }
         if *subagent == before {
             return Ok(());
         }
-        let subagent = subagent.clone();
+        let mut subagent = subagent.clone();
+        if reopened && started {
+            subagent["run_started"] = true.into();
+        }
+        if before["status"] == "in_progress" && subagent["status"] != "in_progress" {
+            self.settle_subagent_children(&id);
+        }
         self.emit(json!({ "type": "item.updated", "item": subagent }))
             .await
+    }
+
+    fn settle_subagent_children(&mut self, parent: &str) {
+        let mut settled = std::collections::HashSet::from([parent.to_owned()]);
+        let mut parents = vec![parent.to_owned()];
+        while let Some(parent) = parents.pop() {
+            for (id, child) in &mut self.subagents {
+                if text(child, "parent_id") == parent && settled.insert(id.clone()) {
+                    if child["status"] == "in_progress" {
+                        child["status"] = "stopped".into();
+                    }
+                    parents.push(id.clone());
+                }
+            }
+        }
     }
 
     /// Activity of a subagent's own thread, shown as its steps. Its messages never become the
@@ -646,8 +672,10 @@ impl Chat<'_> {
                     }
                 };
                 let thread = text(params, "threadId");
-                self.update_subagent(thread, |subagent| subagent["status"] = status.into())
-                    .await
+                self.update_subagent(thread, method == "turn/started", |subagent| {
+                    subagent["status"] = status.into();
+                })
+                .await
             }
             _ => Ok(()),
         }

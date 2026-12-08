@@ -254,9 +254,16 @@ pub(crate) fn tool_structure_lost(source: &Value, stored: &Value) -> bool {
         Some("item.started" | "item.updated" | "item.completed")
     ) && tracked_tool(crate::validation::text(item, "type"))
         && (source["type"] != stored["type"]
-            || ["id", "parent_id", "replaces_id", "type", "status"]
-                .iter()
-                .any(|field| item[*field] != stored["item"][*field]))
+            || [
+                "id",
+                "parent_id",
+                "replaces_id",
+                "type",
+                "status",
+                "run_started",
+            ]
+            .iter()
+            .any(|field| item[*field] != stored["item"][*field]))
 }
 
 fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> Result<()> {
@@ -312,9 +319,9 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
     let ended = item_completed(event, item)
         || matches!(item["status"].as_str(), Some("stopped" | "cancelled"));
     // Codex can report the child as running in the spawn tool's completion.
-    // A later running update can also reopen that child in either adapter.
+    // Only an adapter-confirmed new run can reopen an already settled child.
     let subagent_running = kind == "subagent" && item["status"] == "in_progress";
-    let reopened = subagent_running && event == "item.updated";
+    let reopened = subagent_running && item["run_started"] == true;
     if previous.completed && !reopened {
         return Ok(());
     }

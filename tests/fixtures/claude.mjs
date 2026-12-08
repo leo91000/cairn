@@ -509,9 +509,10 @@ else {
 
     if (prompt === 'fixture:subagent-unprojected-tools') {
       out(value)
-      const child = (id, content) => {
+      const child = (id, content, parent) => {
         out({
           type: 'assistant',
+          parent_tool_use_id: parent,
           message: {
             id: `agent-${id}`,
             content: [{
@@ -527,6 +528,7 @@ else {
           subtype: 'task_started',
           task_id: `task-${id}`,
           tool_use_id: id,
+          run_id: '001',
         })
         out({ type: 'assistant', parent_tool_use_id: id, message: { id: `work-${id}`, content: [content] } })
       }
@@ -537,6 +539,12 @@ else {
         name: 'web_search',
         input: {},
       })
+      child('nested-child', {
+        type: 'tool_use',
+        id: 'nested-todo',
+        name: 'TodoWrite',
+        input: { todos: [] },
+      }, 'search-child')
       child('todo-child', {
         type: 'tool_use',
         id: 'todo-call',
@@ -549,8 +557,19 @@ else {
           subtype: 'task_notification',
           task_id: `task-${id}`,
           tool_use_id: id,
+          run_id: '001',
           status: 'stopped',
         })
+        if (id === 'search-child') {
+          out({
+            type: 'system',
+            subtype: 'task_progress',
+            task_id: 'task-nested-child',
+            tool_use_id: 'nested-child',
+            run_id: '001',
+            description: 'Late nested progress',
+          })
+        }
       }
 
       complete('The children stopped', false, correlation)
