@@ -287,7 +287,11 @@ background tasks), has no open tool or claimed input and no managed job still ru
 it like Stop, keeps the wait's result, session and workspace, and continues with that
 result without pausing the conversation. If the saved environment is retired
 before the continuation can start, `environment_lost` reports the loss and retains
-the recorded observation ([wait_for](WAIT-FOR.md#tour-qui-ne-se-termine-pas)). Chat summaries report
+the recorded observation. Chat and run reads report that outcome subject to the
+current wait permissions. A managed job's full receipt stays with the run.
+[Scheduled waits](WAIT-FOR.md#tour-qui-ne-se-termine-pas)
+
+Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when
 unknown) and `compaction` (`supported`, `running`, `available`, `reason`).
 `compact_chat` compacts the Codex or Claude Code context of an idle conversation as

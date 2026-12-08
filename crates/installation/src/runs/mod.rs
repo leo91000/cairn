@@ -287,7 +287,11 @@ impl Db<'_> {
     /// once here. History readers never inspect a generic run document.
     pub fn run_view(&self, id: &str) -> Result<Option<cairn_contracts::Run>> {
         self.run_record(id)?
-            .map(|record| Ok(serde_json::from_value(record.wire()?)?))
+            .map(|record| {
+                let mut run = record.wire()?;
+                crate::chats::continuation::project_retired_run_wait(self, &mut run)?;
+                Ok(serde_json::from_value(run)?)
+            })
             .transpose()
     }
 

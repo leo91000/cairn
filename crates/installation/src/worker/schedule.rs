@@ -1734,6 +1734,7 @@ fn cancel_recovery(
         .transpose()?
         .flatten();
     if payload.is_some()
+        || crate::chats::continuation::launched_wakeup(db, id)?
         || run
             .retry
             .as_ref()

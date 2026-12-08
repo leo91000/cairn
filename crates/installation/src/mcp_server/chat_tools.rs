@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 const PAGE_BYTES: usize = 256 * 1024;
 
-/// Stable, small metadata: never include the run snapshot, wakeup payload or answers.
+/// Conversation metadata with a revalidated outcome for a retired wait.
 fn summary(chat: &Value) -> Result<Value> {
     let mut result = json!({});
     for key in [
@@ -62,9 +62,34 @@ fn summary(chat: &Value) -> Result<Value> {
     ] {
         result[key] = chat[key].clone();
     }
+    if chat["waitResume"]["state"] == "environment_lost"
+        && let Some(wakeup) = wakeup_summary(chat)
+    {
+        result["wakeup"] = wakeup;
+    }
     Ok(serde_json::to_value(serde_json::from_value::<
         cairn_contracts::Chat,
     >(result)?)?)
+}
+
+fn wakeup_summary(chat: &Value) -> Option<Value> {
+    let wakeup = &chat["wakeup"];
+    if !wakeup.is_object() {
+        return None;
+    }
+    let mut result = json!({
+        "id": wakeup["id"],
+        "messageId": wakeup["messageId"],
+        "reason": text(wakeup, "reason").chars().take(300).collect::<String>(),
+        "seconds": wakeup["seconds"],
+        "createdAt": wakeup["createdAt"],
+        "wakeAt": wakeup["wakeAt"],
+    });
+    if chat["waitResume"]["state"] == "environment_lost" {
+        result["observation"] = wakeup["observation"].clone();
+        result["members"] = wakeup["members"].clone();
+    }
+    Some(result)
 }
 
 /// Unread state and previews describe `reader`, the account that authorized the call.
@@ -102,18 +127,8 @@ fn list(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
 fn readable(db: &Db<'_>, id: &str) -> Result<Value> {
     let detail = chats::public_detail(db, id)?;
     let mut chat = summary(&detail)?;
-    let wakeup = &detail["wakeup"];
-    if wakeup.is_object() {
-        // The id and deadline support cancellation and the conversation display.
-        // Full condition inputs and observations belong to run detail.
-        chat["wakeup"] = json!({
-            "id": wakeup["id"],
-            "messageId": wakeup["messageId"],
-            "reason": text(wakeup, "reason").chars().take(300).collect::<String>(),
-            "seconds": wakeup["seconds"],
-            "createdAt": wakeup["createdAt"],
-            "wakeAt": wakeup["wakeAt"],
-        });
+    if let Some(wakeup) = wakeup_summary(&detail) {
+        chat["wakeup"] = wakeup;
     }
     Ok(json!({
         "chat": chat,

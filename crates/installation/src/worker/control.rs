@@ -663,6 +663,7 @@ fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Resu
         // own card already shows its cancellation. A takeover ends the stopped turn as the
         // worker would, so every observer sees that turn end the same way.
         if stop == Stop::Takeover
+            || crate::chats::continuation::launched_wakeup(db, id)?
             || run
                 .retry
                 .as_ref()

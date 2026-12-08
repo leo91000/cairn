@@ -290,21 +290,27 @@ fn conversation_view_with_run(
         && run.is_some_and(|run| {
             run["status"] != RunStatus::Succeeded || chat.environment_state.is_some()
         });
-    let wait_resume = match run.filter(|_| unfinished_wait) {
-        // The detail already holds the complete run; a list row holds a projection.
-        Some(run) if run["snapshot"]["agent"]["id"].is_string() => {
-            continuation::resume_state(db, &chat, Some(run), now())
+    let wait_run_owned = match run {
+        Some(run) if unfinished_wait && !run["snapshot"]["agent"]["id"].is_string() => {
+            db.run(text(run, "id")).unwrap_or_else(|error| {
+                tracing::warn!(chat_id = %chat.id, error = %error, "Wait run unavailable");
+                None
+            })
         }
-        Some(run) => db
-            .run(text(run, "id"))
-            .and_then(|full| continuation::resume_state(db, &chat, full.as_ref(), now())),
-        None => Ok(None),
-    }
-    // One unreadable record must not hide the conversation: it shows no resume state.
-    .unwrap_or_else(|error| {
-        tracing::warn!(chat_id = %chat.id, error = %error, "Wait resume state unavailable");
-        None
+        _ => None,
+    };
+    // Both the state and the retained result need the same complete turn.
+    let wait_run = wait_run_owned.as_ref().or_else(|| {
+        run.filter(|run| unfinished_wait && run["snapshot"]["agent"]["id"].is_string())
     });
+    let wait_resume = wait_run
+        .map(|run| continuation::resume_state(db, &chat, Some(run), now()))
+        .transpose()
+        .unwrap_or_else(|error| {
+            tracing::warn!(chat_id = %chat.id, error = %error, "Wait resume state unavailable");
+            None
+        })
+        .flatten();
     let failure = preparation_failure(db, &chat)?;
     let failure_at = failure.as_ref().map(|failure| failure.at);
     let error = failure.map(|failure| failure.message);
@@ -317,7 +323,7 @@ fn conversation_view_with_run(
         .transpose()?;
     let mut wakeup = chat.wakeup;
     if let Some(wakeup) = &mut wakeup
-        && let Some(run) = run
+        && let Some(run) = wait_run
         && wait_resume.as_ref().is_some_and(|resume| {
             resume.state == cairn_contracts::ChatWaitResumeState::EnvironmentLost
         })
@@ -589,6 +595,9 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
     }
     .into();
     result["run"] = run.unwrap_or(Value::Null);
+    if result["waitResume"]["state"] == "environment_lost" && result["run"].is_object() {
+        result["run"]["wakeup"] = result["wakeup"].clone();
+    }
     Ok(result)
 }
 

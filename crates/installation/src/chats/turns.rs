@@ -30,7 +30,7 @@ pub(super) fn acknowledge(db: &Db<'_>, run_id: &str, message_id: &str) -> Result
     } else {
         &message.text
     };
-    let payload = serde_json::to_value(UserMessageEvent {
+    let mut payload = serde_json::to_value(UserMessageEvent {
         message_id,
         question_id: message.question_id.as_deref(),
         text,
@@ -38,6 +38,16 @@ pub(super) fn acknowledge(db: &Db<'_>, run_id: &str, message_id: &str) -> Result
         created_at: message.created_at,
         plan: message.plan,
     })?;
+    let turn: Option<String> =
+        db.0.prepare_cached(
+            "SELECT json_extract(boundary,'$.chatExecution.messageId') FROM runs WHERE id=?",
+        )?
+        .query_row([run_id], |row| row.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten();
+    if let Some(turn) = turn {
+        payload["turnMessageId"] = turn.into();
+    }
     db.event(run_id, &EventKind::ChatUser, text, Some(&payload))?;
     touch(&mut chat);
     db.save_conversation(&chat)?;

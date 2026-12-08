@@ -1609,6 +1609,109 @@ async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
 }
 
 #[tokio::test]
+async fn cancelling_a_queued_wait_resume_keeps_later_replies_out_of_the_plugin_delivery() {
+    let (_root, s, connection) = fixture().await;
+    let (chat_id, run_id, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;
+    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.store.run(&run_id).await.unwrap()["chatExecution"]["messageId"],
+        wakeup
+    );
+
+    let app = cairn_installation::http::router(s.clone()).await.unwrap();
+    let stop = common::request("POST", &format!("/api/chats/{chat_id}/stop"))
+        .extension(cairn_installation::auth::InstallationIdentity::trusted(
+            cairn_installation::auth::InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let response = common::send(&app, stop).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        common::read_json(response).await
+    );
+    s.worker.tick(&s).await.unwrap();
+    assert_eq!(s.store.run(&run_id).await.unwrap()["status"], "cancelled");
+
+    let later = cairn_installation::config::id();
+    s.chat_send(
+        &chat_id,
+        json!({ "id": later, "text": "A separate request", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
+    s.chat_pause(&chat_id, false).await.unwrap();
+    // The tick first settles any unsent input and then dispatches the next turn.
+    for _ in 0..2 {
+        s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        s.store.run(&run_id).await.unwrap()["chatExecution"]["messageId"],
+        later
+    );
+    s.chat_acknowledge(&run_id, &later).await.unwrap();
+    s.store
+        .event(
+            &run_id,
+            &EventKind::ItemCompleted,
+            "Private later reply",
+            Some(json!({ "item": { "type": "agent_message", "text": "Private later reply" } })),
+        )
+        .await
+        .unwrap();
+    s.store
+        .event(
+            &run_id,
+            &EventKind::Artifact,
+            "Private later file",
+            Some(json!({ "id": "later-file", "name": "private.txt" })),
+        )
+        .await
+        .unwrap();
+    s.store
+        .event(&run_id, &EventKind::TurnCompleted, "", None)
+        .await
+        .unwrap();
+
+    let reply = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.status, "cancelled");
+    assert!(!reply.text.contains("Private later reply"), "{reply:?}");
+    assert!(reply.files.is_empty(), "{reply:?}");
+
+    // The following turn still bounds the reply search if the stop event is absent.
+    let stopped_run = run_id.clone();
+    let stopped_wakeup = wakeup.clone();
+    s.store.transaction(move |db| {
+        let changed = db.0.execute(
+            "UPDATE events SET text='Unrecorded stop' WHERE run_id=? AND type='status' AND text='cancelled'
+             AND json_extract(payload,'$.stoppedTurnId')=?",
+            rusqlite::params![stopped_run, stopped_wakeup],
+        )?;
+        assert_eq!(changed, 1);
+        Ok(())
+    }).await.unwrap();
+    let reply = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.status, "cancelled");
+    assert!(!reply.text.contains("Private later reply"), "{reply:?}");
+    assert!(reply.files.is_empty(), "{reply:?}");
+}
+
+#[tokio::test]
 async fn a_queued_plugin_delivery_survives_replacing_the_stopped_turns_wait() {
     let (_root, s, connection) = fixture().await;
     let (chat_id, run_id, _) = stop_plugin_turn_for_wait(&s, &connection).await;

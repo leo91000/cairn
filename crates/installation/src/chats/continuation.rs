@@ -165,6 +165,30 @@ pub(super) fn retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: 
     }
 }
 
+/// Project the same retired wait in run reads, leaving the durable record intact.
+pub(crate) fn project_retired_run_wait(db: &Db<'_>, run: &mut Value) -> Result<()> {
+    if run["environmentState"] != "expired" || !run["wakeup"].is_object() {
+        return Ok(());
+    }
+    let run_id = crate::validation::text(run, "id");
+    let Some(chat) = db.conversation_for_run(run_id)? else {
+        return Ok(());
+    };
+    let full = if run["snapshot"]["agent"]["id"].is_string() {
+        None
+    } else {
+        db.run(run_id)?
+    };
+    let current = full.as_ref().unwrap_or(&*run);
+    if retirement_blocks_wait(db, &chat, current)?
+        && let Some(mut wakeup) = chat.wakeup
+    {
+        retired_outcomes(db, &chat.id, current, &mut wakeup);
+        run["wakeup"] = serde_json::to_value(wakeup)?;
+    }
+    Ok(())
+}
+
 fn summarize_retired_outcome(observation: &mut WaitObservation) {
     if let Some(data) = observation.job_result.take() {
         let mut public = std::collections::BTreeMap::new();
@@ -227,6 +251,18 @@ pub(crate) fn stop_event_payload(db: &Db<'_>, run: &Value) -> Result<Option<Valu
     };
     Ok(takeover_for_turn(db, &chat.id, run)?
         .map(|takeover| json!({ "waitTakeoverWakeupId": takeover.wakeup_id })))
+}
+
+/// Whether the scheduler dispatched the current turn as a wakeup.
+pub(crate) fn launched_wakeup(db: &Db<'_>, run_id: &str) -> Result<bool> {
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM runs r JOIN events e ON e.run_id=r.id
+         WHERE r.id=? AND e.type='chat.wakeup'
+         AND json_extract(e.payload,'$.id')=json_extract(r.boundary,'$.chatExecution.messageId'))",
+        )?
+        .query_row([run_id], |row| row.get(0))?)
 }
 
 /// The turn that blocked an explicitly resumed wakeup has ended, and Cairn released it:

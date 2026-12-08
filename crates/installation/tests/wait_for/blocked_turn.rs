@@ -838,6 +838,56 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
         detail["wakeup"]["members"][1]["observation"],
         result["members"][1]["result"]
     );
+    assert_eq!(detail["run"]["wakeup"]["observation"], *result);
+    let listed =
+        f.s.chat_list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|chat| chat["id"] == f.chat)
+            .unwrap();
+    assert_eq!(listed["wakeup"]["observation"], *result);
+
+    let active = f.s.store.run(target).await.unwrap();
+    let config = f.s.mcps.run_configuration(&f.s, &active).await.unwrap();
+    let agent_token = text(&config["env"], "CAIRN_MCP_RUN_TOKEN");
+    let public_token = common::relay_fixture::grant(&f.s, &["read"]).await;
+    let app = common::relay_fixture::router(f.s.clone()).await.unwrap();
+    for (endpoint, token) in [
+        ("/mcp", public_token.as_str()),
+        ("/mcp-installation", agent_token),
+    ] {
+        for (command, args) in [
+            ("get_chat", json!({ "chatId": f.chat })),
+            ("get_run", json!({ "runId": f.run })),
+        ] {
+            let request = common::request("POST", endpoint)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": common::mcp_arguments(command, &args),
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let response = common::send(&app, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let response = common::read_json(response).await;
+            assert_ne!(response["result"]["isError"], true, "{response}");
+            let output = &response["result"]["structuredContent"]["result"];
+            let wakeup = if command == "get_chat" {
+                &output["chat"]["wakeup"]
+            } else {
+                &output["run"]["run"]["wakeup"]
+            };
+            assert_eq!(
+                wakeup["observation"], *result,
+                "{endpoint} {command}: {response}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

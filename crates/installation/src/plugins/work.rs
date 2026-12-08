@@ -735,11 +735,12 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     {
         pending_wakeup = Some(wakeup);
     }
-    let delivered: Option<i64> = db.0.query_row(
-        "SELECT id FROM events WHERE run_id=?1 AND type='chat.user' AND json_extract(payload,'$.messageId')=?2 ORDER BY id LIMIT 1",
-        rusqlite::params![run_id, delivery.id.as_str()], |row| row.get(0),
+    let delivered: Option<(i64, Option<String>)> = db.0.query_row(
+        "SELECT id,json_extract(payload,'$.turnMessageId') FROM events
+         WHERE run_id=?1 AND type='chat.user' AND json_extract(payload,'$.messageId')=?2 ORDER BY id LIMIT 1",
+        rusqlite::params![run_id, delivery.id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
-    let Some(delivered) = delivered else {
+    let Some((delivered, delivered_turn)) = delivered else {
         if let Some(run) = &run
             && let Some(chat) = db.conversation(&delivery.chat_id)?
             && crate::chats::continuation::preserves_queue(db, &chat, run)?
@@ -762,9 +763,11 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         "SELECT e.id, CASE WHEN e.type<>'status' THEN e.type WHEN e.text='cancelled' THEN 'cancelled' ELSE 'stopped' END,
             CASE WHEN e.type='chat.wakeup' THEN json_extract(e.payload,'$.id') END,
             CASE WHEN e.type='chat.wakeup' THEN json_extract(e.payload,'$.messageId') END,
-            CASE WHEN e.type='status' AND e.text='cancelled' THEN json_extract(e.payload,'$.stoppedTurnId') END
+            CASE WHEN e.type='status' AND e.text='cancelled' THEN json_extract(e.payload,'$.stoppedTurnId') END,
+            CASE WHEN e.type='chat.user' THEN json_extract(e.payload,'$.turnMessageId') END
          FROM events e WHERE e.run_id=?1 AND e.id>?2
          AND (e.type IN ('turn.started','turn.completed','turn.failed','retry.scheduled')
+              OR (e.type='chat.user' AND json_type(e.payload,'$.turnMessageId')='text')
               OR (e.type='status' AND e.text IN ('failed','cancelled','interrupted'))
               OR (e.type='chat.wakeup' AND EXISTS (
                   SELECT 1 FROM events stop WHERE stop.run_id=e.run_id AND stop.id<e.id
@@ -781,7 +784,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
          AND NOT (e.type IN ('turn.completed','turn.failed') AND json_type(e.payload,'$.afterStop') IS 'true')
          ORDER BY e.id",
     )?;
-    let history = statement
+    let mut history = statement
         .query_map(
             rusqlite::params![run_id, delivered, pending_wakeup],
             |row| {
@@ -791,6 +794,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
                     row.get::<_, Option<String>>(2)?
                         .zip(row.get::<_, Option<String>>(3)?),
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             },
         )?
@@ -798,20 +802,34 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
 
     // Follow this message across its own explicitly resumed waits. An earlier
     // attempt may have failed before an account switch or controller recovery.
-    let mut message = delivery.id.as_str();
+    let mut message = delivered_turn.unwrap_or_else(|| delivery.id.clone());
     let mut resumed_at = delivered;
     let mut cancelled_at = None;
-    for (event, _, wakeup, stopped_turn) in &history {
-        if let Some((id, previous)) = wakeup
-            && previous == message
+    let mut next_turn = None;
+    for (index, (event, _, wakeup, stopped_turn, user_turn)) in history.iter().enumerate() {
+        // Steering still belongs to this turn. A new message starting its own
+        // turn ends the search, even if the old stop did not publish an event.
+        if user_turn
+            .as_deref()
+            .is_some_and(|turn| turn != message.as_str())
         {
-            message = id;
+            next_turn = Some(index);
+            break;
+        }
+        if let Some((id, previous)) = wakeup
+            && previous == &message
+        {
+            message.clone_from(id);
             resumed_at = *event;
         }
-        if stopped_turn.as_deref() == Some(message) {
+        if stopped_turn.as_deref() == Some(message.as_str()) {
             cancelled_at = Some(*event);
         }
     }
+    if let Some(index) = next_turn {
+        history.truncate(index);
+    }
+    history.retain(|(_, _, _, _, user_turn)| user_turn.is_none());
 
     // A failed turn is final only once Cairn stops working on its message: an automatic
     // retry, another account or a recovered controller continues it, and a later turn answers.
@@ -819,7 +837,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     // message.
     let current = run
         .as_ref()
-        .is_some_and(|run| run["chatExecution"]["messageId"] == message);
+        .is_some_and(|run| run["chatExecution"]["messageId"] == message.as_str());
     let pending_resume = current && pending_wakeup.is_some();
     let active = run
         .as_ref()
@@ -854,7 +872,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         "stopped" => Some("failed"),
         _ => None,
     };
-    for (index, (end, kind, _, _)) in history.iter().enumerate() {
+    for (index, (end, kind, _, _, _)) in history.iter().enumerate() {
         // A turn Cairn stops reports no failure: the run's status ends this message.
         if let Some(status) = stopped(kind) {
             return Ok(Turn::Done {
@@ -879,11 +897,11 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         let mut rest = history[index + 1..].iter();
         let retried = rest
             .next()
-            .is_some_and(|(_, next, _, _)| next == "retry.scheduled");
+            .is_some_and(|(_, next, _, _, _)| next == "retry.scheduled");
         let stop = retried
-            .then(|| rest.find(|(_, next, _, _)| stopped(next).is_some() || turn_end(next)))
+            .then(|| rest.find(|(_, next, _, _, _)| stopped(next).is_some() || turn_end(next)))
             .flatten()
-            .and_then(|(stop, next, _, _)| stopped(next).map(|status| (*stop, status)));
+            .and_then(|(stop, next, _, _, _)| stopped(next).map(|status| (*stop, status)));
         // The run stopped during the retried attempt: the message ends there, with what that
         // attempt said.
         if failed && let Some((stop, status)) = stop {
@@ -896,7 +914,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         }
         let later = history[index + 1..]
             .iter()
-            .any(|(_, next, _, _)| turn_end(next));
+            .any(|(_, next, _, _, _)| turn_end(next));
         // While the run waits for an account on this message, its failure answers.
         let waiting = waiting_for_account && current && !later;
         let continued = failed && !waiting && (retried || (current && (later || active)));
@@ -910,7 +928,10 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         }
     }
 
-    if pending_wakeup.is_some() {
+    if next_turn.is_some() {
+        return Ok(Turn::Stopped { failed: false });
+    }
+    if pending_resume {
         return Ok(Turn::Waiting);
     }
     match run.as_ref().and_then(|run| run["status"].as_str()) {
