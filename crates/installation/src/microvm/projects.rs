@@ -509,8 +509,14 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
 
 fn verify_direct_project(record: &Record, restricted: bool) -> Result<()> {
     let directory = lookup(&record.path)?.ok_or_else(unavailable)?;
-    if restricted || record.read_only || mount_status(&directory)?.0 {
+    if mount_status(&directory)?.0 {
         return Err(unavailable());
+    }
+    if restricted || record.read_only {
+        if !is_read_only(&directory)? {
+            return Err(unavailable());
+        }
+        require_read_only_children(&directory)?;
     }
     Ok(())
 }
@@ -658,17 +664,14 @@ async fn restore_record(
     // adopts it into a plan. The sandbox also covers unlisted projects.
     let required = imports.iter().any(|(path, _)| record.path == *path);
     let restrict_view = restricts_path(&record.path, imports, read_only)?;
-    if required && record.source.is_none() {
-        verify_direct_project(record, restrict_view)?;
+    if record.source.is_none() {
+        if required || (restrict_view || record.read_only) && !unexposed(&record.path)? {
+            verify_direct_project(record, restrict_view)?;
+        }
         return Ok(());
     }
 
-    let view = if record.source.is_some() {
-        private_view(record).await?
-    } else {
-        None
-    };
-    let Some(view) = view else {
+    let Some(view) = private_view(record).await? else {
         if required || (restrict_view || record.read_only) && !unexposed(&record.path)? {
             return Err(unavailable());
         }

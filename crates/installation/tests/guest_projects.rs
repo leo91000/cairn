@@ -439,7 +439,9 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     std::fs::remove_file(&policy).unwrap();
 
     // Older direct publications keep working writable without a mount change.
-    let legacy_target = path.join("legacy-project");
+    let legacy_workspace = path.join("legacy-workspace");
+    std::fs::create_dir(&legacy_workspace).unwrap();
+    let legacy_target = legacy_workspace.join("legacy-project");
     let legacy_record = record_path(&legacy_target);
     let legacy = serde_json::json!({"path": legacy_target, "readOnly": false});
     std::fs::write(&legacy_record, serde_json::to_vec(&legacy).unwrap()).unwrap();
@@ -449,6 +451,23 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
         .await
         .unwrap();
     assert!(projects::reopen(&legacy_target, true).await.is_err());
+    std::fs::write(legacy_target.join("sentinel"), "complete data").unwrap();
+    projects::restore_for_plan(
+        &[(legacy_workspace.as_path(), true), (&legacy_target, false)],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_complete(&legacy_target);
+    assert_read_only(&legacy_target);
+    assert!(projects::reopen(&legacy_target, true).await.unwrap());
+    unmount(&legacy_workspace).await;
+    projects::restore_for_plan(&[(legacy_workspace.as_path(), true)], false)
+        .await
+        .unwrap();
+    assert_read_only(&legacy_target);
+    unmount(&legacy_workspace).await;
+
     assert!(
         Command::new("mount")
             .arg("--bind")
