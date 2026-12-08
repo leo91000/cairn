@@ -91,7 +91,12 @@ impl Fixture {
             .transaction(move |db| {
                 db.0.execute(
                     "UPDATE events SET created_at=? WHERE run_id=?",
-                    rusqlite::params![now() - age, run],
+                    rusqlite::params![now() - age, &run],
+                )?;
+                db.0.execute(
+                    "UPDATE wait_turn_activity SET advanced_at=min(advanced_at,?1), marker_at=min(marker_at,?1)
+                     WHERE run_id=?2",
+                    rusqlite::params![now() - age, &run],
                 )?;
                 Ok(())
             })
@@ -378,7 +383,7 @@ async fn shortened_reasoning_snapshots_count_only_when_the_stream_grows() {
 }
 
 #[tokio::test]
-async fn a_dense_prefix_of_unknown_progress_is_held_until_it_ages_out() {
+async fn repeated_snapshots_do_not_move_the_clock_past_history_limits() {
     let f = Fixture::new().await;
     f.finished_job().await;
     f.age_wait().await;
@@ -386,11 +391,11 @@ async fn a_dense_prefix_of_unknown_progress_is_held_until_it_ages_out() {
     let unchanged = json!({
         "item": { "id": "build", "type": "command_execution", "status": "completed", "exit_code": 0 },
     });
+    f.record(EventKind::ItemCompleted, unchanged.clone()).await;
+    f.age_events().await;
     for _ in 0..40 {
         f.record(EventKind::ItemUpdated, unchanged.clone()).await;
     }
-    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
-    f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
 }
 

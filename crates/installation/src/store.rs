@@ -36,7 +36,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-pub(crate) const DATABASE_VERSION: i64 = 41;
+pub(crate) const DATABASE_VERSION: i64 = 42;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -106,7 +106,7 @@ impl Store {
         let fresh = !file.exists();
         let mut writer = Connection::open(&file)?;
         let version: i64 = writer.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !matches!(version, 39 | 40 | DATABASE_VERSION) && !(fresh && version == 0) {
+        if !matches!(version, 39 | 40 | 41 | DATABASE_VERSION) && !(fresh && version == 0) {
             return Err(Error::bad("Unsupported installation database version."));
         }
         writer.set_prepared_statement_cache_capacity(128);
@@ -183,8 +183,13 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
                         "Installation database upgrade failed its foreign key check.",
                     ));
                 }
-            } else if version != DATABASE_VERSION {
+            } else if !matches!(version, 41 | DATABASE_VERSION) {
                 return Err(Error::bad("Unsupported installation database version."));
+            }
+            if version < DATABASE_VERSION {
+                tx.execute_batch(include_str!("schema_v42.sql"))?;
+                crate::chats::wait_activity::backfill(&Db(&tx))?;
+                tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             }
             tx.commit()?;
         }
@@ -805,6 +810,7 @@ impl Db<'_> {
                     payload,
                 },
             )?;
+            crate::chats::wait_activity::record(self, run, kind, payload, created_at)?;
             Ok(())
         })();
         match result {
@@ -1344,6 +1350,55 @@ mod schema_tests {
                 .unwrap();
             assert!(plan.contains("events_turn_boundaries"), "{plan}");
         }
+    }
+
+    #[tokio::test]
+    async fn v41_upgrade_preserves_waits_and_indexes_their_open_tools() {
+        use crate::run_fixture::DbRunFixture;
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "running",
+                    "chatExecution": { "messageId": "turn", "text": "Finish" },
+                }))?;
+                db.event(
+                    "run",
+                    &EventKind::ItemStarted,
+                    "",
+                    Some(&json!({ "item": { "id": "tool", "type": "command_execution" } })),
+                )?;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run",
+                    "wakeup": {
+                        "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                        "createdAt": 1, "wakeAt": 1001,
+                    },
+                }))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+
+        let old = Connection::open(root.path().join("manager.db")).unwrap();
+        old.execute_batch(
+            "DROP TABLE wait_turn_items; DROP TABLE wait_turn_activity; PRAGMA user_version=41;",
+        )
+        .unwrap();
+        drop(old);
+        let upgraded = Store::open(root.path()).unwrap();
+        upgraded
+            .read(|db| {
+                assert_eq!(db.wakeup(true, "chat")?.unwrap().id, "wait");
+                assert!(db.0.prepare(
+                    "SELECT 1 FROM wait_turn_items WHERE run_id='run' AND item_id='tool' AND open=1",
+                )?.exists([])?);
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[test]

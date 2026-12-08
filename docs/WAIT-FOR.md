@@ -341,9 +341,9 @@ a transmis le message attend la réponse du tour de reprise.
 Seuls les éléments d’activité de l’adaptateur, les marqueurs de tour, les nouvelles
 tentatives et limites signalées par le moteur et l’horloge de progrès du worker
 comptent ; un dernier message, les heartbeats et les journaux de statut ne prouvent
-ni la fin ni l’activité. Si le suivi du worker est incomplet, Cairn décode au
-plus 32 éléments récents et 256 Kio de données pour dater le dernier progrès.
-Le délai couvre aussi les éléments laissés hors de cette lecture. Une pensée
+ni la fin ni l’activité. Si le suivi du worker est incomplet, Cairn conserve
+le dernier état de chaque élément du tour avec l’attente. La lecture de la
+conversation consulte cet état actualisé à chaque événement. Une pensée
 tronquée ne compte comme progrès que si sa taille augmente. Chaque passage à
 `blocked`, une fois par période sans progrès, est annoncé par un événement de
 statut et une trace qui ne contiennent que les identifiants et les durées.

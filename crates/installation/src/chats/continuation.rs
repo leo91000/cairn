@@ -160,94 +160,10 @@ fn suspended(run: &Value) -> bool {
     !run["suspendedByExclusive"].is_null() || !run["nodeState"].is_null()
 }
 
-/// Tool items whose completion the turn still owes.
-const TOOL_ITEMS: &str = "('command_execution','mcp_tool_call','web_search','subagent','collab_tool_call','context_compaction')";
-
-const ITEM_PROGRESS_FRAMES: usize = 32;
-const ITEM_PROGRESS_BYTES: usize = 256 * 1024;
-
-/// Examines recent frames if the worker has incomplete coverage. An omitted
-/// prefix provides a lower bound for recency until it ages out. This keeps
-/// live reads bounded and gives ambiguous activity the full silence window.
-fn recorded_item_progress(db: &Db<'_>, run_id: &str, start: i64, mut at: i64) -> Result<i64> {
-    use crate::worker::progress::{item_completed, item_fingerprint};
-    let mut statement = db.0.prepare_cached(
-        "SELECT type, payload, created_at FROM events WHERE run_id=?1 AND id>?2
-         AND type IN ('item.started','item.updated','item.completed') ORDER BY id DESC LIMIT ?3",
-    )?;
-    let lookback_with_boundary = ITEM_PROGRESS_FRAMES as i64 + 1;
-    let mut rows = statement.query(rusqlite::params![run_id, start, lookback_with_boundary])?;
-    let mut remaining = ITEM_PROGRESS_BYTES;
-    let mut frames = Vec::new();
-    while let Some(row) = rows.next()? {
-        let time: i64 = row.get(2)?;
-        let rusqlite::types::ValueRef::Text(payload) = row.get_ref(1)? else {
-            continue;
-        };
-        if frames.len() == ITEM_PROGRESS_FRAMES || payload.len() > remaining {
-            at = at.max(time);
-            break;
-        }
-        remaining -= payload.len();
-        if let Ok(event) = serde_json::from_slice::<Value>(payload) {
-            frames.push((row.get::<_, String>(0)?, event, time));
-        }
-    }
-
-    let mut items = std::collections::HashMap::<_, (String, bool)>::new();
-    let mut reasoning_sizes = std::collections::HashMap::<_, u64>::new();
-    for (kind, event, time) in frames.into_iter().rev() {
-        let item = &event["item"];
-        let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
-            continue;
-        };
-        let key = (item["parent_id"].as_str().map(str::to_owned), id.to_owned());
-        if item["type"] == "reasoning" {
-            let bytes = if item["details_truncated"] == true {
-                item["reasoning_bytes"].as_u64()
-            } else {
-                item["text"].as_str().map(|text| text.len() as u64)
-            };
-            if let Some(bytes) = bytes {
-                let maximum = reasoning_sizes.entry(key.clone()).or_default();
-                if bytes > *maximum {
-                    if item["details_truncated"] == true {
-                        at = at.max(time);
-                    }
-                    *maximum = bytes;
-                }
-            }
-        }
-        if item["details_truncated"] == true {
-            continue;
-        }
-        let Some(fingerprint) = item_fingerprint(item) else {
-            continue;
-        };
-        let previous = items.get(&key);
-        if item["type"] == "todo_list"
-            && item["items"].as_array().is_some_and(Vec::is_empty)
-            && previous.is_none()
-        {
-            continue;
-        }
-        let completed = item_completed(&kind, item);
-        if previous
-            .is_some_and(|(previous, closed)| *previous == fingerprint && (*closed || !completed))
-        {
-            continue;
-        }
-        items.insert(key, (fingerprint, completed));
-        at = at.max(time);
-    }
-    Ok(at)
-}
-
 fn turn_activity(
     db: &Db<'_>,
     run: &Value,
     wakeup: &cairn_contracts::ChatWakeup,
-    time: i64,
 ) -> Result<TurnActivity> {
     use crate::worker::progress::{Phase, Progress};
     let run_id = crate::validation::text(run, "id");
@@ -274,7 +190,6 @@ fn turn_activity(
         )?
         .query_row([run_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
-    let start = boundary.as_ref().map_or(0, |(id, _, _)| *id);
     if let Some((_, kind, at)) = &boundary
         && matches!(kind.as_str(), "turn.started" | "status")
     {
@@ -309,80 +224,18 @@ fn turn_activity(
     }
 
     let covered = progress.as_ref().is_some_and(|progress| progress.complete);
-    let latest: Option<i64> =
-        db.0.prepare_cached(
-            "SELECT created_at FROM events WHERE run_id=?1 AND id>?2 \
-             AND type IN ('turn.waiting','engine.retry','provider.limit') \
-             ORDER BY id DESC LIMIT 1",
-        )?
-        .query_row(rusqlite::params![run_id, start], |row| row.get(0))
-        .optional()?;
-    if let Some(at) = latest {
-        activity.at = activity.at.max(at);
-    }
-    // Check recent frames only when the worker or a turn marker has not
-    // already established that the turn is active.
-    if !covered && !activity.busy && time.saturating_sub(activity.at) >= BLOCKED_AFTER_MS {
-        activity.at = recorded_item_progress(db, run_id, start, activity.at)?;
-    }
-    // Recent progress settles it: the longer patience and open tools only matter later.
-    if activity.busy || time.saturating_sub(activity.at) < BLOCKED_AFTER_MS {
-        return Ok(activity);
-    }
-
-    // The engine's latest word in this turn is that it waits for its own background tasks.
-    let waiting: Option<Option<String>> =
-        db.0.prepare_cached(
-            "SELECT payload FROM events WHERE run_id=? AND id>? AND type='turn.waiting' \
-             ORDER BY id DESC LIMIT 1",
-        )?
-        .query_row(rusqlite::params![run_id, start], |row| row.get(0))
-        .optional()?;
-    let background = waiting
-        .flatten()
-        .and_then(|payload| serde_json::from_str::<Value>(&payload).ok())
-        .is_some_and(|payload| {
-            payload["tasks"]
-                .as_array()
-                .is_some_and(|tasks| !tasks.is_empty())
-        });
-    if background {
-        activity.patience = BACKGROUND_BLOCKED_AFTER_MS;
-    }
-
-    // Without complete progress coverage, read an open tool from the recorded items, but
-    // only when the turn would otherwise block. A subagent ends only with its own status,
-    // as in the worker's progress record; a provisional row ends when another replaces it.
-    // Items are identified within their parent, as the worker does.
-    if !covered && time.saturating_sub(activity.at) >= activity.patience {
-        // One pass over the turn's items: an item is open when a tool started and nothing
-        // closed or replaced it since.
-        activity.busy = db
-            .0
-            .prepare_cached(&format!(
-                "WITH items AS (SELECT id, type, \
-                   coalesce(json_extract(payload,'$.item.parent_id'),'') AS parent, \
-                   json_extract(payload,'$.item.id') AS item, \
-                   json_extract(payload,'$.item.type') AS kind, \
-                   json_extract(payload,'$.item.status') AS status, \
-                   json_extract(payload,'$.item.resumed') AS resumed, \
-                   json_extract(payload,'$.item.replaces_id') AS replaces \
-                   FROM events WHERE run_id=?1 AND id>?2 \
-                   AND type IN ('item.started','item.updated','item.completed')), \
-                 marks AS (SELECT parent, item, \
-                   CASE WHEN type='item.started' AND kind IN {TOOL_ITEMS} \
-                     AND coalesce(status,'in_progress') NOT IN ('completed','failed','stopped','cancelled') \
-                     THEN 1 ELSE 0 END AS opened, \
-                   CASE WHEN type='item.updated' AND kind='subagent' \
-                     AND resumed=1 AND status='in_progress' THEN id ELSE 0 END AS reopened, \
-                   CASE WHEN coalesce(status IN ('completed','failed','stopped','cancelled'),0) \
-                     OR (kind<>'subagent' AND type='item.completed') THEN id ELSE 0 END AS closed \
-                   FROM items \
-                   UNION ALL SELECT parent, replaces, 0, 0, id FROM items WHERE replaces IS NOT NULL) \
-                 SELECT EXISTS(SELECT 1 FROM marks GROUP BY parent, item \
-                   HAVING max(reopened)>max(closed) OR (max(opened)=1 AND max(closed)=0))"
-            ))?
-            .query_row(rusqlite::params![run_id, start], |row| row.get(0))?;
+    if let Some(recorded) = super::wait_activity::activity(db, run_id, &wakeup.id)? {
+        activity.at = activity.at.max(recorded.marker_at);
+        if recorded.background {
+            activity.patience = BACKGROUND_BLOCKED_AFTER_MS;
+        }
+        if !covered {
+            activity.at = activity.at.max(recorded.advanced_at);
+            activity.busy |= recorded.open_tool;
+        }
+    } else if !covered {
+        // Until the scheduler can seed the projection, open tools are unknown.
+        activity.busy = true;
     }
     Ok(activity)
 }
@@ -410,7 +263,7 @@ pub(crate) fn resume_state(
         return Ok(Some(ChatWaitResume {
             wakeup_id: wakeup.id.clone(),
             state: ChatWaitResumeState::Stopping,
-            idle_since: turn_activity(db, run, wakeup, time)?.at,
+            idle_since: turn_activity(db, run, wakeup)?.at,
             requested_at: Some(takeover.requested_at),
         }));
     }
@@ -436,7 +289,7 @@ pub(crate) fn resume_state(
     if !ready {
         return Ok(None);
     }
-    let activity = turn_activity(db, run, wakeup, time)?;
+    let activity = turn_activity(db, run, wakeup)?;
     // Stopping the turn would also stop managed jobs that still run, and a resume would end
     // as an ordinary Stop while the turn holds claimed input.
     let blocked = !activity.busy

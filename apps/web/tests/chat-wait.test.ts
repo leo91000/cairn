@@ -667,7 +667,7 @@ describe('a wait blocked by the turn that scheduled it', () => {
 
   it('offers to stop that turn only once it shows no progress', () => {
     expect(waitResumeView(null)).toBeNull()
-    expect(waitResumeView(resume('waiting_for_turn'), 2_000)).toEqual({ title: 'Ready to resume · waiting for the current turn to end', detail: 'If the turn never ends, stop it to continue.', canResume: false })
+    expect(waitResumeView(resume('waiting_for_turn'), 2_000)).toEqual({ title: 'Ready to resume · waiting for the current turn to end', detail: 'Cairn keeps the result for the continuation.', canResume: false })
     const blocked = waitResumeView(resume('blocked'), 2_000)!
     expect(blocked.canResume).toBe(true)
     expect(blocked.title).toBe('The previous turn is blocking the resume')

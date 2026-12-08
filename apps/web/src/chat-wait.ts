@@ -300,7 +300,7 @@ export function waitResumeView(resume: ChatWaitResume | null | undefined, now = 
 
   return {
     title: 'Ready to resume · waiting for the current turn to end',
-    detail: 'If the turn never ends, stop it to continue.',
+    detail: 'Cairn keeps the result for the continuation.',
     canResume: false,
   }
 }

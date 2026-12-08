@@ -1,5 +1,6 @@
 pub(crate) mod coding_agent;
 pub(crate) mod continuation;
+pub(crate) mod wait_activity;
 
 use crate::worker::checkpoint::RunCheckpoint;
 use cairn_contracts::EventKind;

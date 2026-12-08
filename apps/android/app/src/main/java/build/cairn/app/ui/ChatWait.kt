@@ -149,7 +149,7 @@ internal fun waitResumeView(
         else ->
             WaitResumeView(
                 "Prêt à reprendre · fin du tour en cours attendue",
-                "Si le tour ne se termine jamais, arrêtez-le pour continuer.",
+                "Cairn conserve le résultat pour la reprise.",
                 false,
             )
     }

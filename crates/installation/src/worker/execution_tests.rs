@@ -76,6 +76,86 @@ async fn committed_stop_survives_interrupted_output_settlement() {
 }
 
 #[tokio::test]
+async fn an_unmanaged_execution_error_leaves_a_takeover_boundary_after_resume() {
+    let root = tempfile::tempdir().unwrap();
+    let service = Service::new(crate::common::config(root.path()))
+        .await
+        .unwrap();
+    let run_id = "run".to_owned();
+    service
+        .store
+        .transaction(|db| {
+            db.add_run_fixture(&json!({
+            "id": "run", "taskId": "chat", "status": "running", "cancelRequestedAt": now(),
+            "chatExecution": { "messageId": "turn", "text": "Finish the job", "attachments": [] },
+        }))?;
+            let idle = now() - 11 * 60_000;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run",
+                "wakeup": {
+                    "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 60,
+                    "createdAt": idle, "wakeAt": idle + 60_000,
+                },
+            }))?;
+            crate::chats::continuation::request_takeover(
+                db,
+                &db.conversation("chat")?.unwrap(),
+                &db.run("run")?.unwrap(),
+                now(),
+            )
+        })
+        .await
+        .unwrap();
+
+    let checkpoint = Checkpoint::new(
+        service.store.clone(),
+        run_id.clone(),
+        RunCheckpoint::fresh(None),
+    );
+    checkpoint.persist().await.unwrap();
+    record_failure_fixture(
+        &service,
+        &checkpoint,
+        &CancellationToken::new(),
+        &Error::unavailable("Output disconnected."),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        service.store.run_state(&run_id).await.unwrap().status,
+        RunStatus::Cancelled
+    );
+    // Observe the event history only after the conversation consumed the wakeup.
+    service
+        .store
+        .transaction(|db| {
+            db.save_wakeup("chat", None)?;
+            crate::chats::continuation::clear_takeover(db, "chat")?;
+            db.event(
+                "run",
+                &EventKind::ChatWakeup,
+                "Resuming after scheduled wait",
+                Some(&json!({ "id": "wait" })),
+            )
+        })
+        .await
+        .unwrap();
+
+    let ordered_boundary = service.store.read(move |db| {
+        Ok(db.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events stop JOIN events wake ON wake.run_id=stop.run_id
+             WHERE stop.run_id=? AND stop.type='status' AND stop.text='cancelled'
+             AND wake.type='chat.wakeup' AND stop.id<wake.id
+             AND json_extract(stop.payload,'$.waitTakeoverWakeupId')=json_extract(wake.payload,'$.id'))",
+            [run_id],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }).await.unwrap();
+    assert!(ordered_boundary);
+}
+
+#[tokio::test]
 async fn live_fencing_returns_confirmed_no_start_to_bounded_capacity_wait() {
     use axum::{Router, extract::Request, response::IntoResponse, routing::any};
     use std::sync::atomic::{AtomicBool, Ordering};

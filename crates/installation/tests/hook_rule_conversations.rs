@@ -3783,7 +3783,6 @@ async fn a_turn_stopped_to_resume_its_wait_does_not_end_the_conversation() {
         "id": wakeup, "messageId": turn, "reason": "Wait for the job", "seconds": 60,
         "createdAt": now - 11 * 60_000, "wakeAt": now - 10 * 60_000,
     });
-    f.s.store.save_conversation_boundary(record).await.unwrap();
     let silent = run.clone();
     f.s.store
         .transaction(move |db| {
@@ -3795,6 +3794,7 @@ async fn a_turn_stopped_to_resume_its_wait_does_not_end_the_conversation() {
         })
         .await
         .unwrap();
+    f.s.store.save_conversation_boundary(record).await.unwrap();
     let (status, resumed) = call(
         &f,
         OWNER,

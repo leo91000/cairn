@@ -1,0 +1,289 @@
+//! Activity projected only while a conversation has a scheduled wait.
+use crate::{
+    error::Result,
+    store::Db,
+    worker::progress::{item_completed, item_fingerprint},
+};
+use cairn_contracts::{ChatWakeup, EventKind};
+use rusqlite::{OptionalExtension, params};
+use serde_json::Value;
+
+pub(super) struct Activity {
+    pub advanced_at: i64,
+    pub marker_at: i64,
+    pub background: bool,
+    pub open_tool: bool,
+}
+
+pub(crate) fn backfill(db: &Db<'_>) -> Result<()> {
+    let chats =
+        db.0.prepare("SELECT chat_id FROM durable_wakeups")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+    for chat in chats {
+        bind(db, &chat, db.wakeup(true, &chat)?.as_ref())?;
+    }
+    Ok(())
+}
+
+pub(super) fn activity(db: &Db<'_>, run_id: &str, wakeup_id: &str) -> Result<Option<Activity>> {
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT advanced_at,marker_at,background,EXISTS(SELECT 1 FROM wait_turn_items
+             WHERE run_id=?1 AND open=1) FROM wait_turn_activity WHERE run_id=?1 AND wakeup_id=?2",
+        )?
+        .query_row(params![run_id, wakeup_id], |row| {
+            Ok(Activity {
+                advanced_at: row.get(0)?,
+                marker_at: row.get(1)?,
+                background: row.get(2)?,
+                open_tool: row.get(3)?,
+            })
+        })
+        .optional()?)
+}
+
+pub(crate) fn bind(db: &Db<'_>, chat_id: &str, wakeup: Option<&ChatWakeup>) -> Result<()> {
+    let Some(wakeup) = wakeup else {
+        db.0.prepare_cached("DELETE FROM wait_turn_activity WHERE chat_id=?")?
+            .execute([chat_id])?;
+        return Ok(());
+    };
+    let run: Option<String> =
+        db.0.prepare_cached("SELECT run_id FROM conversations WHERE id=?")?
+            .query_row([chat_id], |row| row.get::<_, Option<String>>(0))
+            .optional()?
+            .flatten();
+    let Some(run) = run else {
+        db.0.prepare_cached("DELETE FROM wait_turn_activity WHERE chat_id=?")?
+            .execute([chat_id])?;
+        return Ok(());
+    };
+
+    let current =
+        db.0.prepare_cached(
+            "SELECT 1 FROM wait_turn_activity WHERE chat_id=? AND run_id=? AND wakeup_id=?",
+        )?
+        .exists(params![chat_id, run, wakeup.id])?;
+    if current {
+        return Ok(());
+    }
+
+    db.0.prepare_cached("DELETE FROM wait_turn_activity WHERE chat_id=?")?
+        .execute([chat_id])?;
+    db.0.prepare_cached("INSERT INTO wait_turn_activity(run_id,chat_id,wakeup_id) VALUES(?,?,?)")?
+        .execute(params![run, chat_id, wakeup.id])?;
+    // A tool can already be open when the wait is scheduled. Seed its state
+    // from this attempt once; subsequent reads use the projection.
+    let boundary: Option<(i64, String, i64)> =
+        db.0.prepare_cached(
+            "SELECT id,type,created_at FROM events WHERE run_id=?
+             AND (type IN ('turn.started','turn.completed','turn.failed')
+             OR (type='status' AND json_type(payload,'$.attempt')='true'))
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([&run], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    let start = boundary.as_ref().map_or(0, |(id, _, _)| *id);
+    if let Some((_, kind, at)) = boundary
+        && matches!(kind.as_str(), "turn.started" | "status")
+    {
+        mark(db, &run, at)?;
+    }
+
+    let mut statement = db.0.prepare_cached(
+        "SELECT type,payload,created_at FROM events WHERE run_id=? AND id>?
+         AND type IN ('item.started','item.updated','item.completed','turn.waiting','engine.retry','provider.limit')
+         ORDER BY id",
+    )?;
+    let mut rows = statement.query(params![run, start])?;
+    while let Some(row) = rows.next()? {
+        let kind: String = row.get(0)?;
+        let payload = row.get::<_, Option<String>>(1)?;
+        let payload = payload
+            .as_deref()
+            .map(serde_json::from_str::<Value>)
+            .transpose()?;
+        apply(db, &run, &kind, payload.as_ref(), row.get(2)?)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn record(
+    db: &Db<'_>,
+    run_id: &str,
+    kind: &EventKind,
+    payload: Option<&Value>,
+    time: i64,
+) -> Result<()> {
+    let kind = kind.as_str();
+    if !matches!(
+        kind,
+        "item.started"
+            | "item.updated"
+            | "item.completed"
+            | "turn.waiting"
+            | "engine.retry"
+            | "provider.limit"
+            | "turn.started"
+            | "turn.completed"
+            | "turn.failed"
+    ) && !(kind == "status" && payload.is_some_and(|value| value["attempt"] == true))
+    {
+        return Ok(());
+    }
+    if db
+        .0
+        .prepare_cached("SELECT 1 FROM wait_turn_activity WHERE run_id=?")?
+        .exists([run_id])?
+    {
+        apply(db, run_id, kind, payload, time)?;
+    }
+    Ok(())
+}
+
+fn apply(db: &Db<'_>, run_id: &str, kind: &str, payload: Option<&Value>, time: i64) -> Result<()> {
+    match kind {
+        "status" | "turn.started" | "turn.completed" | "turn.failed" => {
+            db.0.prepare_cached("DELETE FROM wait_turn_items WHERE run_id=?")?
+                .execute([run_id])?;
+            let at = if matches!(kind, "status" | "turn.started") {
+                time
+            } else {
+                0
+            };
+            db.0.prepare_cached(
+                "UPDATE wait_turn_activity SET advanced_at=0,marker_at=?,background=0 WHERE run_id=?",
+            )?.execute(params![at, run_id])?;
+        }
+        "turn.waiting" => {
+            let background = payload
+                .and_then(|value| value["tasks"].as_array())
+                .is_some_and(|tasks| !tasks.is_empty());
+            db.0.prepare_cached(
+                "UPDATE wait_turn_activity SET marker_at=max(marker_at,?),background=? WHERE run_id=?",
+            )?.execute(params![time, background, run_id])?;
+        }
+        "engine.retry" | "provider.limit" => mark(db, run_id, time)?,
+        _ => {
+            if let Some(payload) = payload {
+                record_item(db, run_id, kind, &payload["item"], time)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default, PartialEq)]
+struct Item {
+    fingerprint: Option<String>,
+    completed: bool,
+    open: bool,
+    reasoning_bytes: i64,
+}
+
+fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> Result<()> {
+    let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    let parent = item["parent_id"].as_str().unwrap_or_default();
+    if let Some(replaced) = item["replaces_id"]
+        .as_str()
+        .filter(|replaced| *replaced != id)
+    {
+        db.0.prepare_cached(
+            "UPDATE wait_turn_items SET open=0,completed=1 WHERE run_id=? AND parent=? AND item_id=?",
+        )?.execute(params![run, parent, replaced])?;
+    }
+    let kind = item["type"].as_str().unwrap_or_default();
+    let tool = matches!(
+        kind,
+        "command_execution"
+            | "mcp_tool_call"
+            | "web_search"
+            | "subagent"
+            | "collab_tool_call"
+            | "context_compaction"
+    );
+    let fingerprint = (item["details_truncated"] != true)
+        .then(|| item_fingerprint(item))
+        .flatten();
+    let reasoning_bytes = if kind == "reasoning" {
+        if item["details_truncated"] == true {
+            item["reasoning_bytes"].as_i64().unwrap_or_default()
+        } else {
+            crate::validation::text(item, "text").len() as i64
+        }
+    } else {
+        0
+    };
+    if !tool && fingerprint.is_none() && reasoning_bytes == 0 {
+        return Ok(());
+    }
+
+    let previous =
+        db.0.prepare_cached(
+            "SELECT fingerprint,completed,open,reasoning_bytes FROM wait_turn_items
+         WHERE run_id=? AND parent=? AND item_id=?",
+        )?
+        .query_row(params![run, parent, id], |row| {
+            Ok(Item {
+                fingerprint: row.get(0)?,
+                completed: row.get(1)?,
+                open: row.get(2)?,
+                reasoning_bytes: row.get(3)?,
+            })
+        })
+        .optional()?;
+    if previous.is_none()
+        && kind == "todo_list"
+        && item["items"].as_array().is_some_and(Vec::is_empty)
+    {
+        return Ok(());
+    }
+    let previous = previous.unwrap_or_default();
+    let ended = item_completed(event, item)
+        || matches!(item["status"].as_str(), Some("stopped" | "cancelled"));
+    let reopened = kind == "subagent"
+        && event == "item.updated"
+        && item["resumed"] == true
+        && item["status"] == "in_progress";
+    if previous.completed && !reopened {
+        return Ok(());
+    }
+    let next = Item {
+        fingerprint: fingerprint.or_else(|| previous.fingerprint.clone()),
+        completed: ended || (previous.completed && !reopened),
+        open: !ended
+            && (reopened
+                || previous.open
+                || (tool && event == "item.started" && !previous.completed)),
+        reasoning_bytes: reasoning_bytes.max(previous.reasoning_bytes),
+    };
+    if next == previous {
+        return Ok(());
+    }
+
+    db.0.prepare_cached(
+        "INSERT INTO wait_turn_items(run_id,parent,item_id,fingerprint,completed,open,reasoning_bytes)
+         VALUES(?,?,?,?,?,?,?) ON CONFLICT(run_id,parent,item_id) DO UPDATE SET
+         fingerprint=excluded.fingerprint,completed=excluded.completed,open=excluded.open,
+         reasoning_bytes=excluded.reasoning_bytes",
+    )?.execute(params![run, parent, id, next.fingerprint, next.completed, next.open, next.reasoning_bytes])?;
+    advance(db, run, time)
+}
+
+fn advance(db: &Db<'_>, run_id: &str, time: i64) -> Result<()> {
+    db.0.prepare_cached(
+        "UPDATE wait_turn_activity SET advanced_at=max(advanced_at,?) WHERE run_id=?",
+    )?
+    .execute(params![time, run_id])?;
+    Ok(())
+}
+
+fn mark(db: &Db<'_>, run_id: &str, time: i64) -> Result<()> {
+    db.0.prepare_cached("UPDATE wait_turn_activity SET marker_at=max(marker_at,?) WHERE run_id=?")?
+        .execute(params![time, run_id])?;
+    Ok(())
+}
