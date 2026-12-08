@@ -79,10 +79,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - source: 97dd1ca8018ab86fdbb3e79afa28d9d6b33eeee7
-            subject: combined
           - source: 970bdc5149c04b0cb1550c80c26653937e892993
-            subject: main
+            subject: main-trace-a
+          - source: 970bdc5149c04b0cb1550c80c26653937e892993
+            subject: main-trace-b
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -178,11 +178,21 @@ jobs:
         run: |
           node tests/container-smoke.mjs "$SMOKE_IMAGE"
           node tests/runner-smoke.mjs "$SMOKE_IMAGE"
+      - name: Prepare the bounded syscall observer
+        if: "!cancelled() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure')"
+        timeout-minutes: 3
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          if ! command -v strace > /dev/null; then
+            sudo apt-get -o Acquire::Retries=1 update -qq
+            sudo apt-get -o Acquire::Retries=1 install -y --no-install-recommends strace
+          fi
       - name: Qualify exclusive pause, private memory paging and live nested KVM
         if: "!cancelled() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure')"
         timeout-minutes: 27
         env:
           CAIRN_EXCLUSIVE_REQUIRE_RECLAIM: 'true'
+          CAIRN_EXCLUSIVE_TRACE_PAGING: 'true'
           # Hosted AMD nested Android remains unqualified.
           # Keep the same-emulator mode available for explicit qualification.
           CAIRN_EXCLUSIVE_ANDROID: 'false'

@@ -2,12 +2,13 @@
 // Run on a disposable host with compressed or encrypted swap for RAM qualification.
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
   copyFile,
   mkdir,
   mkdtemp,
+  readFile,
   writeFile,
 } from 'node:fs/promises'
 import path from 'node:path'
@@ -26,6 +27,7 @@ async function main() {
   const envelopeMiB = android ? 12288 : 4096
   let url
   let pagingObservation
+  let traceDone
   const entries = []
 
   async function until(operation, timeout = 180000) {
@@ -230,6 +232,25 @@ console.log('exclusive-live-ok '+mode+' pid='+process.pid);
     assert.equal(snapshot(victim).pid, before.pid, 'The same live VMM resumes')
     assert.ok(logs(victim).includes(`tick victim pid=${guestPid}`))
 
+    if (process.env.CAIRN_EXCLUSIVE_TRACE_PAGING === 'true') {
+      assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted')
+      const hostPid = Number(docker('inspect', '--format', '{{.State.Pid}}', name))
+      assert.ok(Number.isSafeInteger(hostPid) && hostPid > 1)
+      const tracer = spawn('sudo', [
+        '-n', 'prlimit', '--fsize=2097152', '--',
+        'timeout', '--signal=INT', '--kill-after=3s', '12s',
+        'strace', '-f', '-qq', '-ttt', '-s', '256', '-y',
+        '-e', 'status=failed',
+        '-e', 'trace=openat,openat2,newfstatat,statx,readlink,readlinkat,read,rename,renameat,renameat2,statfs,fsync',
+        '-o', path.join(root, 'paging-private.trace'), '-p', String(hostPid),
+      ], { stdio: 'ignore' })
+      traceDone = new Promise((resolve) => {
+        tracer.once('error', () => resolve('launch-error'))
+        tracer.once('exit', (code, signal) => resolve(code ?? signal))
+      })
+      await until(async () => /^TracerPid:\s+[1-9]\d*$/m.test(await readFile(`/proc/${hostPid}/status`, 'utf8')), 2000)
+    }
+
     const health = await (await api('/health')).json()
     const hostMemoryBefore = hostAvailableMemoryMiB()
     const headroom = Math.min(health.budget.limits.memoryMiB - health.usage.memoryMiB, hostMemoryBefore)
@@ -350,6 +371,35 @@ console.log('exclusive-live-ok '+mode+' pid='+process.pid);
       docker('rm', '-f', name)
     }
     catch {}
+
+    if (traceDone) {
+      const traceExit = await traceDone
+      const events = []
+      const displayPath = raw => raw
+        .replace(/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/gi, '<id>')
+        .replace(/(\/proc\/)\d+\//g, '$1<pid>/')
+      const safePath = /^(?:\/proc\/(?:<pid>\/(?:root|exe|comm|status|smaps)|meminfo|swaps)|\/sys\/(?:class\/block|dev\/block)(?:\/(?:zram\d+|backing_dev|[0-9]+:[0-9]+))*|\/run\/cairn-cgroup(?:\/cairn-shared)?(?:\/memory\.(?:current|stat))?|\/runner-state(?:\/(?:<id>(?:\.(?:vm|suspension)\.json)?|\.<id>\.tmp|images|disks|jails|firecracker|root|image\.json|image\.partial|data\.ext4|node-budget\.json|native-accounting\.json|storage-policy\.json|image-reservation(?:-epoch)?\.json|suspension-owner\.json|exclusive(?:-reservation)?\.json))*|\/data\/runner-secret)$/
+      if (pagingObservation?.status !== 200 && pagingObservation) {
+        const trace = spawnSync('sudo', ['-n', 'head', '-c', '2097152', '--', path.join(root, 'paging-private.trace')], { encoding: 'utf8', timeout: 5000, maxBuffer: 2200000 })
+        const candidates = new Map()
+        let matched = 0
+        for (const line of (trace.stdout || '').split('\n')) {
+          const result = line.match(/^\s*(\d+)\s+(\d+\.\d+)\s+(\w+)\(.*\s= -1 (ENOENT|ESRCH|EIO|EACCES)\b/)
+          if (!result)
+            continue
+          const relativeMs = Math.round(Number(result[2]) * 1000 - pagingObservation.startedAt)
+          if (relativeMs < -10 || relativeMs > pagingObservation.elapsedMs + 10)
+            continue
+          matched += 1
+          const paths = [...line.matchAll(/"([^"]+)"|<(\/[^>]*)>/g)].map(value => displayPath(value[1] || value[2]))
+          const observedPath = paths.find(value => safePath.test(value)) || '<other>'
+          const key = `${result[3]}:${result[4]}:${observedPath}`
+          candidates.set(key, { relativeMs, operation: result[3], errno: result[4], path: observedPath })
+        }
+        events.push(...[...candidates.values()].sort((a, b) => b.relativeMs - a.relativeMs).slice(0, 24))
+        console.error(JSON.stringify({ marker: '[DEBUG-exclusive-syscall]', traceExit, matched, events }))
+      }
+    }
 
     console.error(JSON.stringify({ fixtureRoot: root }))
   }
