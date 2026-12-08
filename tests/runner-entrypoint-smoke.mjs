@@ -1,12 +1,19 @@
 // Prove that a retained guest's obsolete runner cannot shadow the controller's
-// current chat adapter. The guest OS, provider CLI and writable disk stay intact.
+// current chat adapter. Switch providers on the same writable guest disk.
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { copyFile, mkdir, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  copyFile,
+  mkdir,
+  readFile,
+  writeFile,
+} from 'node:fs/promises'
 import { createServer } from 'node:net'
 import path from 'node:path'
 import process from 'node:process'
+import { attemptOutput, finishProviderTurn } from './runner-probe.mjs'
 import { inspectLocalDisk } from './runner-storage-smoke.mjs'
 
 export async function entrypointSmoke({
@@ -14,6 +21,7 @@ export async function entrypointSmoke({
   api,
   storage,
   docker,
+  name,
   image,
   networkName,
   until,
@@ -23,28 +31,75 @@ export async function entrypointSmoke({
   const workspace = `${runRoot}/workspace`
   const source = path.join(root, 'data/runs', runId)
   const endpoint = 'http://93.184.216.4:8080'
+  const codexConfig = {
+    chatgpt_base_url: endpoint,
+    model_provider: 'fixture',
+    model_providers: {
+      fixture: {
+        name: 'Fixture',
+        base_url: endpoint,
+        wire_api: 'responses',
+        requires_openai_auth: false,
+      },
+    },
+    mcp_servers: {},
+  }
   const peer = `cairn-entrypoint-peer-${runId}`
-  for (const directory of ['workspace', 'home/.codex', 'chat-input', 'output'])
+  for (const directory of ['workspace', 'home/.codex', 'home/.claude', 'chat-input', 'output'])
     await mkdir(path.join(source, directory), { recursive: true })
   await writeFile(path.join(source, 'chat-input/messages.json'), '[]')
   await copyFile(new URL('./fixtures/codex-response-server.cjs', import.meta.url), path.join(root, 'entrypoint-peer.cjs'))
   const home = path.join(source, 'home/.codex')
+  const claudeHome = path.join(source, 'home/.claude')
+  const claudeCredentials = path.join(claudeHome, '.credentials.json')
   await writeFile(path.join(home, 'config.toml'), `cli_auth_credentials_store = "file"\nchatgpt_base_url = "${endpoint}"\nmodel_provider = "fixture"\n[model_providers.fixture]\nname = "Fixture"\nbase_url = "${endpoint}"\nwire_api = "responses"\nrequires_openai_auth = false\n`)
   await writeFile(path.join(home, 'cairn-managed-auth'), '1')
+  await writeFile(claudeCredentials, JSON.stringify({ fixture: 'provisioned' }))
+  for (const fixture of ['vm-claude-auth.mjs', 'guest-child-supervision.mjs'])
+    await copyFile(new URL(`./fixtures/${fixture}`, import.meta.url), path.join(source, 'workspace', fixture))
+  const activityBinary = process.env.CAIRN_SMOKE_VM_ACTIVITY_BINARY
+  if (activityBinary) {
+    const target = path.join(source, 'workspace/activity-cairn')
+    await copyFile(activityBinary, target)
+    await chmod(target, 0o755)
+  }
+
+  let codexRequests = 0
+  let claudeRequests = 0
   const broker = createServer(client => client.once('data', () => {
+    codexRequests++
     const claims = Buffer.from(JSON.stringify({ 'sub': 'synthetic-entrypoint', 'exp': Math.floor(Date.now() / 1000) + 3600, 'https://api.openai.com/auth': { chatgpt_account_id: 'synthetic-entrypoint', chatgpt_plan_type: 'plus' } })).toString('base64url')
     client.end(`${JSON.stringify({ accessToken: `eyJhbGciOiJub25lIn0.${claims}.synthetic`, chatgptAccountId: 'synthetic-entrypoint', chatgptPlanType: 'plus' })}\n`)
   }))
-  await new Promise(resolve => broker.listen(path.join(home, 'cairn-auth.sock'), resolve))
+  const claudeBroker = createServer(client => client.once('data', () => {
+    claudeRequests++
+    client.end(`${JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-claude-access', refreshToken: 'fixture-claude-refresh', expiresAt: Date.now() + 3600000 } })}\n`)
+  }))
   const stale = `#!/bin/sh\nif [ "$1" = guest ]; then exec /usr/local/bin/cairn-retained "$@"; fi\necho OBSOLETE_RUNNER\nexit 97\n`
   const prepare = `
     const fs=require('node:fs'),cp=require('node:child_process');
     cp.execFileSync('sudo',['/usr/local/bin/node','-e',
       'require("node:fs").renameSync("/usr/local/bin/cairn","/usr/local/bin/cairn-retained");'+
       'require("node:fs").writeFileSync("/usr/local/bin/cairn",'+${JSON.stringify(JSON.stringify(stale))}+',{mode:0o755});']);
+    cp.execFileSync('sudo',['install','-m','0755',${JSON.stringify(`${workspace}/vm-claude-auth.mjs`)},'/usr/local/bin/claude']);
     fs.writeFileSync(${JSON.stringify(`${workspace}/sentinel`)},'preserved');
   `
+  const verify = `
+    const assert=require('node:assert/strict'),fs=require('node:fs'),cp=require('node:child_process');
+    assert.equal(fs.readFileSync(${JSON.stringify(`${workspace}/sentinel`)},'utf8'),'preserved');
+    assert.equal(fs.existsSync('/home/node/.claude/.credentials.json'),false,'The guest clears the access snapshot after the turn');
+    const docker='/usr/local/bin/docker';
+    const wrapper=fs.statSync(docker);
+    assert.equal(wrapper.gid,1000,'The persistent dispatcher keeps the retained group');
+    assert.equal(wrapper.mode&0o777,0o750,'The persistent dispatcher keeps the retained mode');
+    assert.ok(fs.readFileSync('/proc/self/mountinfo','utf8').split('\\n').every(line=>line.split(' ')[4]!==docker),'The restored installer writes the dispatcher to the overlay');
+    cp.execFileSync('sudo',['-n','cmp','/oldroot/mnt/docker-dispatch',docker]);
+  `
   try {
+    await Promise.all([
+      new Promise(resolve => broker.listen(path.join(home, 'cairn-auth.sock'), resolve)),
+      new Promise(resolve => claudeBroker.listen(path.join(claudeHome, 'cairn-auth.sock'), resolve)),
+    ])
     docker('run', '-d', '--name', peer, '--network', networkName, '--ip', '93.184.216.4', '-v', `${root}/entrypoint-peer.cjs:/peer.cjs:ro`, '--entrypoint', 'node', image, '/peer.cjs')
     await until(() => {
       try {
@@ -52,13 +107,23 @@ export async function entrypointSmoke({
       }
       catch { return false }
     }, 10000)
-    for (const retained of [false, true]) {
+    let sessionId
+    for (const mode of ['prepare', 'codex', 'claude', 'claude-fallback', 'verify', 'codex-return']) {
       const id = randomUUID()
+      const claude = mode === 'claude' || mode === 'claude-fallback'
+      const managed = claude || mode === 'codex' || mode === 'codex-return'
+      const expected = {
+        'claude': 'MANAGED_CLAUDE_OK',
+        'claude-fallback': 'MANAGED_CLAUDE_FALLBACK_OK',
+      }[mode] ?? 'RETENTION_NATIVE_OK'
+      const turnId = randomUUID()
+      const outputPath = `${runRoot}/output/result.md`
       const plan = {
         id,
         runId,
+        backend: 'firecracker',
         storage: { ...storage, owner: runId },
-        expires: Date.now() + 180000,
+        expires: Date.now() + (claude ? 300000 : 180000),
         sandbox: 'yolo',
         cwd: workspace,
         resources: { cpu: 2, memoryMiB: 2048, diskMiB: 1024 },
@@ -68,65 +133,72 @@ export async function entrypointSmoke({
           { source: `${runRoot}/output`, target: `${runRoot}/output` },
           { source: `${runRoot}/chat-input`, target: '/run/cairn-chat' },
         ],
-        ...(retained
+        ...(managed
           ? {
+              turnId,
               chat: {
-                provider: 'codex',
+                provider: claude ? 'claude' : 'codex',
                 runId,
                 attemptId: id,
-                execution: { messageId: randomUUID(), text: 'Reply RETENTION_NATIVE_OK.', recovery: false },
+                execution: { messageId: turnId, text: `Reply ${expected}.`, recovery: false },
                 instructions: 'Reply with the requested marker.',
                 inputDirectory: '/run/cairn-chat',
-                output: `${runRoot}/output/result.md`,
+                output: outputPath,
                 cwd: workspace,
-                model: 'gpt-5.4',
+                model: claude ? 'sonnet' : 'gpt-5.4',
                 reasoning: 'low',
                 sandbox: 'yolo',
                 writableRoots: [workspace],
-                codexConfig: {
-                  chatgpt_base_url: endpoint,
-                  model_provider: 'fixture',
-                  model_providers: {
-                    fixture: {
-                      name: 'Fixture',
-                      base_url: endpoint,
-                      wire_api: 'responses',
-                      requires_openai_auth: false,
-                    },
-                  },
-                  mcp_servers: {},
-                },
+                ...(claude ? { claudeManagedAuth: true } : { sessionId, codexConfig }),
               },
             }
-          : { command: ['/usr/local/bin/node', '-e', prepare] }),
+          : { command: ['/usr/local/bin/node', '-e', mode === 'prepare' ? prepare : verify] }),
       }
       await writeFile(path.join(root, 'data/runner-plans', `${id}.json`), JSON.stringify(plan))
+      const before = claude ? claudeRequests : codexRequests
       await api(`/runs/${id}`, 'POST')
-      const logs = (async () => {
-        const response = await api(`/runs/${id}/logs`)
-        let pending = ''
-        let output = ''
-        for await (const chunk of response.body) {
-          pending += Buffer.from(chunk).toString('utf8')
-          const lines = pending.split('\n')
-          pending = lines.pop()
-          for (const line of lines) {
-            if (!line)
-              continue
-            const event = JSON.parse(line)
-            if (event.type === 'output')
-              output += Buffer.from(event.data, 'base64').toString('utf8')
-          }
+      const readOutput = async () => {
+        const logs = await (await api(`/runs/${id}/logs`)).text()
+        return attemptOutput(logs.split('\n').filter(Boolean).map(line => JSON.parse(line)))
+      }
+
+      let output
+      if (managed) {
+        try {
+          await finishProviderTurn(api, until, plan)
+        }
+        catch (error) {
+          await api(`/runs/${id}`, 'DELETE')
+          throw new Error(`${mode} provider output:\n${await readOutput()}`, { cause: error })
         }
 
-        return output
-      })()
-      const result = await (await api(`/runs/${id}/wait`, 'POST')).json()
-      const output = await logs
-      assert.equal(result.StatusCode, 0, output)
-      if (retained) {
-        assert.match(output, /RETENTION_NATIVE_OK/)
-        assert.ok(!output.includes('OBSOLETE_RUNNER'))
+        output = await readOutput()
+      }
+      else {
+        const result = await (await api(`/runs/${id}/wait`, 'POST')).json()
+        output = await readOutput()
+        assert.equal(result.StatusCode, 0, output)
+      }
+
+      if (managed) {
+        assert.ok(output.includes(expected), output)
+        assert.equal(docker('exec', name, 'cat', outputPath), expected)
+        assert.ok(!output.includes('OBSOLETE_RUNNER'), 'The controller stages the current entrypoint')
+        assert.ok((claude ? claudeRequests : codexRequests) > before, `${mode} uses its own account broker`)
+      }
+
+      if (claude) {
+        assert.deepEqual(JSON.parse(await readFile(claudeCredentials, 'utf8')), { fixture: 'provisioned' })
+        assert.ok(!output.includes('fixture-claude-access'), 'The access snapshot stays out of logs')
+        assert.ok(!output.includes('fixture-claude-refresh'), 'The refresh token stays out of logs')
+      }
+
+      if (mode === 'codex' || mode === 'codex-return') {
+        const thread = output.match(/"thread_id":"([\da-f-]{36})"/)?.[1]
+        assert.ok(thread, output)
+        if (mode === 'codex-return')
+          assert.equal(thread, sessionId, 'Codex resumes its saved thread after the provider switch')
+        sessionId = thread
       }
 
       await api(`/runs/${id}`, 'DELETE')
@@ -144,6 +216,6 @@ export async function entrypointSmoke({
     }
     catch {}
 
-    await new Promise(resolve => broker.close(resolve))
+    await Promise.all([broker, claudeBroker].map(server => new Promise(resolve => server.close(resolve))))
   }
 }
