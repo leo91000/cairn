@@ -544,7 +544,6 @@ impl ChatOperation {
                 | "rename_chat"
                 | "set_chat_paused"
                 | "stop_chat"
-                | "resume_chat_wait"
                 | "compact_chat"
                 | "delete_chat"
                 | "restore_chat"

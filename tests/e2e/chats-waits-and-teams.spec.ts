@@ -188,10 +188,22 @@ test('a wait with a retired environment stays visible without a resume action', 
   const run = workspace.service.chatRun(chat.id, 'Finish the previous job')
   const completedChat = await workspace.api('/api/chats', 'POST', {})
   const completedRun = workspace.service.chatRun(completedChat.id, 'Completed work')
-  workspace.service.store.updateRun(run.id, { status: 'cancelled', finishedAt: Date.now(), environmentState: 'expired' })
+  const messageId = randomUUID()
+  workspace.service.store.updateRun(run.id, {
+    status: 'cancelled',
+    finishedAt: Date.now(),
+    environmentState: 'expired',
+    chatExecution: {
+      messageId,
+      text: 'Finish the previous job',
+      attachments: [],
+      recovery: false,
+    },
+    retiredWait: { messageId },
+  })
   const wakeup = {
     id: randomUUID(),
-    messageId: null,
+    messageId,
     seconds: 60,
     reason: 'Wait for the previous job',
     createdAt: Date.now() - 11 * 60_000,

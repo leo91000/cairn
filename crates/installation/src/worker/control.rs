@@ -498,7 +498,14 @@ pub(crate) fn resume_chat_wait_in(
     let run = required(db.run(&run_id)?, "Run not found")?;
     let time = now();
     let state = crate::chats::continuation::resume_state(db, &chat, Some(&run), time)?;
-    let view = || required(db.conversation_boundary(id)?, "Chat not found");
+    // Project the acceptance against the same run and wakeup that the stop
+    // transaction sees. The scheduler may consume the wakeup after commit.
+    let view = || {
+        crate::chats::view(
+            db,
+            required(db.conversation_boundary(id)?, "Chat not found")?,
+        )
+    };
     match state.as_ref().map(|state| state.state) {
         Some(ChatWaitResumeState::Blocked) => {}
         // A repeat may re-signal the same live turn without writing a new stop.
@@ -1501,6 +1508,55 @@ use crate::run_fixture::DbRunFixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_resume_response_keeps_the_accepted_stop_snapshot_after_the_wait_is_consumed() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        let accepted = store
+            .transaction(|db| {
+                db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "running",
+                    "chatExecution": { "messageId": "turn", "text": "Check the job", "attachments": [] },
+                }))?;
+                let idle = now() - 11 * 60_000;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run",
+                    "wakeup": {
+                        "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 60,
+                        "createdAt": idle, "wakeAt": idle + 60_000,
+                    },
+                }))?;
+                let (accepted, stopping) =
+                    resume_chat_wait_in(db, "chat", "wake", &std::collections::HashSet::new())?;
+                assert_eq!(stopping.as_deref(), Some("run"));
+                Ok(accepted)
+            })
+            .await
+            .unwrap();
+        let continued = store
+            .transaction(|db| {
+                db.save_wakeup("chat", None)?;
+                db.change_run("run", crate::runs::RunChanges {
+                    status: Some(RunStatus::Queued),
+                    cancel_requested_at: Some(None),
+                    boundary: Some(json!({
+                        "chatExecution": { "messageId": "wake", "text": "Continue", "attachments": [] },
+                    })),
+                    ..Default::default()
+                })?;
+                crate::chats::view(db, db.conversation_boundary("chat")?.unwrap())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(accepted["status"], "cancelled");
+        assert_eq!(accepted["wakeup"]["id"], "wake");
+        assert_eq!(accepted["waitResume"]["state"], "stopping");
+        assert_eq!(continued["status"], "queued");
+        assert!(continued["wakeup"].is_null());
+        assert!(continued["waitResume"].is_null());
+    }
 
     #[tokio::test]
     async fn a_disconnected_resume_request_still_signals_its_committed_stop() {

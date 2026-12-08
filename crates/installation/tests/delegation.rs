@@ -775,7 +775,10 @@ async fn retirement_completes_the_requesters_wait_without_discarding_the_childs_
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Cancelled),
                 finished_at: Some(Some(time)),
-                boundary: Some(json!({ "environmentState": "expired" })),
+                boundary: Some(json!({
+                    "environmentState": "expired",
+                    "retiredWait": { "messageId": run["chatExecution"]["messageId"] },
+                })),
                 ..Default::default()
             },
         )
