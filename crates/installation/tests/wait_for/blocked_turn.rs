@@ -891,6 +891,103 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
 }
 
 #[tokio::test]
+async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() {
+    let f = Fixture::new().await;
+    let job = id();
+    let (run, pending_job) = (f.run.clone(), job.clone());
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES('request',?,'attempt',?,'fixture',NULL)",
+                [run, pending_job],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f.github_state("completed", Some("success"), 0);
+    let wait = wait_for::schedule(
+        &f.s,
+        &f.token,
+        &json!({
+            "conditions": [f.github_condition(), { "type": "job_finished", "jobId": job }],
+            "mode": "all",
+            "timeoutSeconds": 420,
+            "reason": "Wait for results",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        wait["wakeup"]["members"][0]["observation"]["pluginResult"]["conclusion"],
+        "success"
+    );
+
+    let stored_job = job.clone();
+    f.s.store
+        .transaction(move |db| {
+            let outcome = json!({
+                "state": "finished", "receiptObservedAt": now(),
+                "receipt": {
+                    "exitCode": 0, "elapsedMs": 5_000, "stopped": false, "timedOut": false,
+                    "logTail": "measurement output", "logTruncated": false,
+                },
+            });
+            db.0.execute(
+                "UPDATE background_jobs SET outcome=? WHERE job_id=?",
+                [outcome.to_string(), stored_job],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    connections::set_enabled(
+        &f.s,
+        "github",
+        &f.instance,
+        &cairn_contracts::PluginEnabledInput { enabled: false },
+    )
+    .await
+    .unwrap();
+    let run = f.s.store.run(&f.run).await.unwrap();
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Cancelled),
+                finished_at: Some(Some(now())),
+                boundary: Some(json!({
+                    "environmentState": "expired",
+                    "retiredWait": { "messageId": run["chatExecution"]["messageId"] },
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let detail = f.tick().await;
+    assert_eq!(detail["waitResume"]["state"], "environment_lost");
+    assert!(detail["waitResume"]["requestedAt"].is_null());
+    let members = &detail["wakeup"]["members"];
+    assert_eq!(members[0]["observation"]["state"], "unavailable");
+    assert!(members[0]["observation"]["pluginResult"].is_null());
+    assert!(members[0]["display"].is_null());
+    assert_eq!(members[1]["observation"]["jobId"], job);
+    let receipt = &members[1]["observation"]["jobResult"]["receipt"];
+    assert_eq!(receipt["exitCode"], 0);
+    assert!(receipt.get("logTail").is_none());
+    let listed =
+        f.s.chat_list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|chat| chat["id"] == f.chat)
+            .unwrap();
+    assert_eq!(listed["wakeup"]["members"], *members);
+}
+
+#[tokio::test]
 async fn confirmed_context_compaction_keeps_the_turn_active() {
     let f = Fixture::new().await;
     f.finished_job().await;

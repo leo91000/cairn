@@ -1106,38 +1106,103 @@ pub(crate) fn validate_frozen_observation(
     let Some(condition) = &wakeup.condition else {
         return Ok(observed);
     };
-    if let Err(error) = crate::delegation::authorize_run(db, run) {
-        return Ok(serde_json::to_value(unavailable(error))?);
-    }
-    let update = |condition: &WaitCondition| {
-        if let Err(error) = access_typed(db, run, condition) {
-            return Some(unavailable(error));
-        }
-        if let WaitCondition::TaskFinished { chat_id } = condition {
-            match crate::delegation::wait_result(db, chat_id) {
-                Ok(Some(value)) if value.status.as_deref() == Some("deleted") => {
-                    return Some(value);
-                }
-                Err(error) => return Some(unavailable(error)),
-                _ => {}
-            }
-        }
-        None
+    let mut observation = serde_json::from_value(observed)?;
+    let requester_error = crate::delegation::authorize_run(db, run)
+        .err()
+        .map(unavailable);
+    recheck_observation(
+        db,
+        run,
+        condition,
+        &mut observation,
+        requester_error.as_ref(),
+    );
+    Ok(serde_json::to_value(observation)?)
+}
+
+/// A retired wait can still hold observations recorded before anyone requested
+/// recovery. Apply the same live access checks to those results.
+pub(crate) fn revalidate_retired_observations(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) {
+    let Some(condition) = &wakeup.condition else {
+        return;
     };
-    if matches!(condition, WaitCondition::Group { .. }) {
-        let mut observed: WaitObservation = serde_json::from_value(observed)?;
-        if let Some(members) = &mut observed.members {
-            for (member, condition) in members.iter_mut().zip(sources(condition)) {
-                if member.result.is_some()
-                    && let Some(result) = update(condition)
-                {
-                    member.result = Some(Box::new(result));
+    let requester_error = crate::delegation::authorize_run(db, run)
+        .err()
+        .map(unavailable);
+    recheck_retired_progress(
+        db,
+        run,
+        condition,
+        &mut wakeup.progress,
+        requester_error.as_ref(),
+    );
+    if let WaitCondition::Group { conditions, .. } = condition
+        && let Some(members) = &mut wakeup.members
+    {
+        for (member, condition) in members.iter_mut().zip(conditions) {
+            recheck_retired_progress(db, run, condition, member, requester_error.as_ref());
+        }
+    }
+}
+
+fn recheck_retired_progress(
+    db: &Db<'_>,
+    run: &Value,
+    condition: &WaitCondition,
+    progress: &mut WaitMemberProgress,
+    requester_error: Option<&WaitObservation>,
+) {
+    let has_result = progress.observation.is_some();
+    if !has_result && progress.display.is_none() && progress.last_error.is_none() {
+        return;
+    }
+    let observation = progress
+        .observation
+        .get_or_insert_with(WaitObservation::default);
+    recheck_observation(db, run, condition, observation, requester_error);
+    if observation.state == "unavailable" {
+        progress.display = None;
+        progress.last_error = None;
+    }
+    if !has_result {
+        progress.observation = None;
+    }
+}
+
+fn recheck_observation(
+    db: &Db<'_>,
+    run: &Value,
+    condition: &WaitCondition,
+    observation: &mut WaitObservation,
+    requester_error: Option<&WaitObservation>,
+) {
+    if let Some(error) = requester_error {
+        *observation = error.clone();
+        return;
+    }
+    if let WaitCondition::Group { conditions, .. } = condition {
+        if let Some(members) = &mut observation.members {
+            for (member, condition) in members.iter_mut().zip(conditions) {
+                if let Some(result) = member.result.as_deref_mut() {
+                    recheck_observation(db, run, condition, result, None);
                 }
             }
         }
-        return Ok(serde_json::to_value(observed)?);
+    } else if let Err(error) = access_typed(db, run, condition) {
+        *observation = unavailable(error);
+    } else if let WaitCondition::TaskFinished { chat_id } = condition {
+        match db.conversation(chat_id) {
+            Ok(Some(chat)) if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active => {}
+            Ok(_) => match crate::delegation::wait_result(db, chat_id) {
+                Ok(Some(value)) if value.status.as_deref() == Some("deleted") => {
+                    *observation = value;
+                }
+                Err(error) => *observation = unavailable(error),
+                _ => {}
+            },
+            Err(error) => *observation = unavailable(error),
+        }
     }
-    update(condition).map_or(Ok(observed), |result| Ok(serde_json::to_value(result)?))
 }
 
 pub(crate) fn execution_id(run: &Value) -> &Value {

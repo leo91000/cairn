@@ -115,12 +115,8 @@ pub(super) fn retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: 
     let accepted = takeover_for_wakeup(db, chat_id, run, wakeup)
         .ok()
         .flatten()
-        .and_then(|takeover| {
-            super::wait_for::validate_frozen_observation(db, run, wakeup, takeover.observation).ok()
-        })
-        .and_then(|value| serde_json::from_value::<WaitObservation>(value).ok());
-    if let Some(mut accepted) = accepted {
-        summarize_retired_outcome(&mut accepted);
+        .and_then(|takeover| serde_json::from_value::<WaitObservation>(takeover.observation).ok());
+    if let Some(accepted) = accepted {
         if let Some(members) = &mut wakeup.members {
             for (index, member) in members.iter_mut().enumerate() {
                 member.observation = accepted
@@ -132,9 +128,24 @@ pub(super) fn retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: 
             }
         }
         wakeup.progress.observation = Some(accepted);
-        return;
+    } else {
+        fill_retired_job_outcomes(db, run, wakeup);
     }
+    super::wait_for::revalidate_retired_observations(db, run, wakeup);
+    if let Some(observation) = &mut wakeup.progress.observation {
+        summarize_retired_outcome(observation);
+    }
+    if let Some(members) = &mut wakeup.members {
+        for observation in members
+            .iter_mut()
+            .filter_map(|member| member.observation.as_mut())
+        {
+            summarize_retired_outcome(observation);
+        }
+    }
+}
 
+fn fill_retired_job_outcomes(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) {
     let job_outcome = |job: &str| {
         crate::worker::jobs::result(db, run, job, false)
             .ok()
@@ -152,16 +163,10 @@ pub(super) fn retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: 
                     {
                         member.observation = job_outcome(job_id);
                     }
-                    if let Some(observation) = &mut member.observation {
-                        summarize_retired_outcome(observation);
-                    }
                 }
             }
         }
         _ => {}
-    }
-    if let Some(observation) = &mut wakeup.progress.observation {
-        summarize_retired_outcome(observation);
     }
 }
 
