@@ -297,24 +297,26 @@ fn turn_activity(
         activity.busy |= progress.phase == Phase::Finalizing;
     }
 
-    if let Some(recorded) = super::wait_activity::activity(db, run_id, &wakeup.id)? {
-        activity.at = activity
-            .at
-            .max(recorded.marker_at)
-            .max(recorded.advanced_at);
-        activity.busy |= recorded.open_tool;
-        if recorded.background {
-            activity.patience = BACKGROUND_BLOCKED_AFTER_MS;
-        }
-    } else {
-        // Until the projection is available, open tools are unknown.
-        activity.busy = true;
-    }
+    let waiting_in_journal =
+        if let Some(recorded) = super::wait_activity::activity(db, run_id, &wakeup.id)? {
+            activity.at = activity
+                .at
+                .max(recorded.marker_at)
+                .max(recorded.advanced_at);
+            activity.busy |= recorded.open_tool;
+            recorded.background
+        } else {
+            // Until the projection is available, open tools are unknown.
+            activity.busy = true;
+            false
+        };
     let background = &run["providerBackgroundTasks"];
     if let Some(at) = background["changedAt"].as_i64() {
         activity.at = activity.at.max(at);
     }
-    if background["active"] == true {
+    // The provider inventory also reports that tasks ended while Claude was
+    // responding, when it no longer publishes a turn.waiting snapshot.
+    if background["active"].as_bool().unwrap_or(waiting_in_journal) {
         activity.patience = BACKGROUND_BLOCKED_AFTER_MS;
     }
     Ok(activity)

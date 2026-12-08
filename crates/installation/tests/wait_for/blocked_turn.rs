@@ -825,6 +825,36 @@ async fn repeated_background_wait_snapshots_do_not_extend_the_delay() {
 }
 
 #[tokio::test]
+async fn the_provider_reports_finished_background_work_even_without_an_empty_wait_frame() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait_by(2 * IDLE_MS).await;
+    f.record(
+        EventKind::TurnWaiting,
+        json!({ "tasks": [{ "id": "test", "description": "Test suite" }] }),
+    )
+    .await;
+    f.age_events_by(2 * IDLE_MS).await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.s.store
+        .update_run_boundary(
+            &f.run,
+            json!({ "providerBackgroundTasks": { "active": false, "changedAt": now() } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.s.store
+        .update_run_boundary(
+            &f.run,
+            json!({ "providerBackgroundTasks": { "active": false, "changedAt": now() - IDLE_MS } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
 async fn a_background_control_update_allows_a_second_blocked_announcement() {
     let f = Fixture::new().await;
     f.finished_job().await;

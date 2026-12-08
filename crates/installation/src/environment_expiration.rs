@@ -894,26 +894,34 @@ pub(crate) fn request_in(
     }
     let expired_at = now();
     crate::chats::questions::close_open(db, run_id)?;
+    let mut unfinished_wait = false;
     if let Some(mut chat) = db.conversation_for_run(run_id)? {
+        unfinished_wait = run["status"] != RunStatus::Succeeded
+            && chat.wakeup.as_ref().is_some_and(|wakeup| {
+                wakeup.message_id.as_deref() == run["chatExecution"]["messageId"].as_str()
+            });
         chat.environment_state = Some(ConversationEnvironmentState::Expired);
         chat.environment_expired_at = Some(expired_at);
         chat.environment_error = None;
         chat.environment_retry_after = None;
         db.save_conversation(&chat)?;
     }
-    db.update_run_boundary(
-        run_id,
-        &json!({
-            "environmentState": "expired",
-            "environmentExpiredAt": expired_at,
-            "environmentExpirationCause": expiration.cause,
-            "environmentAdmissionRevision": id(),
-        }),
-    )?;
+    let mut boundary = json!({
+        "environmentState": "expired",
+        "environmentExpiredAt": expired_at,
+        "environmentExpirationCause": expiration.cause,
+        "environmentAdmissionRevision": id(),
+    });
+    // A message can replace the wakeup before the interrupted worker stops.
+    // Preserve the turn's boundary now so the new environment cannot replay it.
+    if unfinished_wait {
+        boundary["retiredWait"] = json!({ "messageId": run["chatExecution"]["messageId"] });
+    }
+    db.update_run_boundary(run_id, &boundary)?;
     db.revoke_mcp_run(run_id)?;
     let stopped = !run["cancelRequestedAt"].is_null();
     let mut expiration = expiration.clone();
-    expiration.continue_turn &= !stopped;
+    expiration.continue_turn &= !stopped && !unfinished_wait;
     if !live {
         detach_in(db, run_id, &expiration, expired_at)?;
         return Ok(false);
@@ -1166,9 +1174,6 @@ fn detach_environment_in(
         "workspaces": [],
         "contextUsage": null,
     });
-    if waiting && run["status"] != RunStatus::Succeeded {
-        boundary["retiredWait"] = json!({ "messageId": run["chatExecution"]["messageId"] });
-    }
     let mut changes = crate::runs::RunChanges {
         session_id: Some(None),
         resume_available: Some(false),
@@ -1716,6 +1721,73 @@ mod tests {
                         cairn_contracts::ChatWaitResumeState::EnvironmentLost,
                     );
                 }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_message_during_a_self_move_does_not_replay_the_waiting_turn() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (run, chat, turn, next, destination) = (id(), id(), id(), id(), id());
+                db.add_run_fixture(&json!({
+                    "id": run, "taskId": chat, "status": "running",
+                    "sessionId": "saved", "workspace": "/saved",
+                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
+                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
+                }))?;
+                let saved = db.run(&run)?.unwrap();
+                db.save_agent(&serde_json::from_value(saved["snapshot"]["agent"].clone())?)?;
+                let time = now();
+                db.save_conversation_boundary(&json!({
+                    "id": chat, "runId": run,
+                    "agentId": crate::config::MAIN_AGENT_ID,
+                    "nativeProvenanceUnknown": false,
+                    "wakeup": {
+                        "id": id(), "messageId": turn, "reason": "Wait", "seconds": 1,
+                        "createdAt": time - 2_000, "wakeAt": time - 1_000,
+                    },
+                }))?;
+                assert!(request_in(
+                    db,
+                    &run,
+                    &Expiration {
+                        cause: Cause::NodeChange,
+                        destination: Some(destination.clone()),
+                        continue_turn: true,
+                        preserve_pins: false,
+                    },
+                    true,
+                )?);
+                let message = crate::chats::send_as_in(
+                    db,
+                    &chat,
+                    json!({ "id": next, "text": "Continue from the saved result", "mode": "queue" }),
+                    &crate::native::policy::Origin::default(),
+                )?;
+                assert_eq!(message["status"], "queued");
+                let chat = db.conversation(&chat)?.unwrap();
+                assert!(chat.wakeup.is_none());
+
+                db.change_run(
+                    &run,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Cancelled),
+                        finished_at: Some(Some(now())),
+                        ..Default::default()
+                    },
+                )?;
+                detach_pending_in(db, &run)?;
+                let retired = db.run(&run)?.unwrap();
+                assert_eq!(retired["status"], RunStatus::Cancelled);
+                assert_eq!(retired["retiredWait"]["messageId"], turn);
+                assert_eq!(retired["targetNodeId"], destination);
+                assert!(crate::chats::continuation::preserves_queue(db, &chat, &retired)?);
+                assert_eq!(db.messages(&chat.id)?[0]["id"], next);
                 Ok(())
             })
             .await
