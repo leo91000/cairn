@@ -435,12 +435,15 @@ async fn restrict(record: &mut Record) -> Result<()> {
 async fn widen(record: &mut Record, mount: &File) -> Result<()> {
     // A durable restrictive record is the fallback if the grant rename is lost.
     restrict(record).await?;
-    verify_mount(&record.path, mount)?;
-    record.read_only = false;
-    write_record(record).await?;
+    apply_verified_policy(&record.path, mount, false)?;
 
-    if let Err(error) = apply_verified_policy(&record.path, mount, false) {
+    record.read_only = false;
+    let committed = save(record)
+        .await
+        .and_then(|()| verify_mount(&record.path, mount));
+    if let Err(error) = committed {
         record.read_only = true;
+        set_read_only(mount, true)?;
         save(record).await?;
         return Err(error);
     }

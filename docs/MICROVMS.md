@@ -347,8 +347,8 @@ access when the directory and any inherited read-only policy can be verified.
 Older private projects require a matching
 live mount to establish their backing identity. After a boot without that mount,
 the guest leaves unverified data in private storage. Starting a plan that
-requires an unverified project fails. If an interrupted writable grant leaves
-the restrictive record on disk, an explicit writable reopen restores write
-access.
+requires an unverified project fails. The guest syncs an authorized writable
+grant before acknowledging it. If an interruption leaves the restrictive record
+on disk, an explicit writable reopen restores write access.
 
 See [conversation storage operations](CONVERSATION-STORAGE-OPERATIONS.md).
