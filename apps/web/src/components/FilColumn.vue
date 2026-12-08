@@ -480,6 +480,18 @@ function activeScroller() {
   return list.closest<HTMLElement>('[data-fil-scroller]') ?? list
 }
 
+let rowMenuScroll: { key: string, scroller: HTMLElement, top: number } | undefined
+
+function rememberRowMenuScroll(key: string) {
+  const scroller = activeScroller()
+  rowMenuScroll = scroller ? { key, scroller, top: scroller.scrollTop } : undefined
+}
+
+function clearRowMenuScroll(key: string) {
+  if (rowMenuScroll?.key === key)
+    rowMenuScroll = undefined
+}
+
 function restoreScroll() {
   if (!props.active)
     return
@@ -611,12 +623,32 @@ watch(sections, async () => {
   const control = active.dataset.filControl
     ?? (active.getAttribute('aria-haspopup') === 'menu' || active.closest('[role="menu"]') ? 'more' : undefined)
   const headerAction = active === markAllButton.value || active === atWorkButton.value
+  const trackedMenu = rowMenuScroll
+  const menuScroll = trackedMenu
+    && active.closest('[popover]:popover-open')
+    && row?.dataset.filKey === trackedMenu.key
+    && activeScroller() === trackedMenu.scroller
+    ? trackedMenu
+    : undefined
+  const menuScrolled = menuScroll && menuScroll.scroller.scrollTop !== menuScroll.top
 
   await nextTick()
   const current = document.activeElement
+  if (menuScrolled) {
+    // Keep the new scroll position. The menu handles anchor exit unless regrouping unmounted it.
+    if (current !== active && focusIsUnclaimed(document))
+      filMenuReturnFocus()?.focus({ preventScroll: true })
+    return
+  }
+
   if (current === active) {
-    if (menuReturnTarget !== active)
+    if (menuReturnTarget !== active) {
       revealCurrentFilFocus()
+      // The DOM update can move scrollTop through browser scroll anchoring.
+      if (menuScroll && rowMenuScroll === menuScroll)
+        menuScroll.top = menuScroll.scroller.scrollTop
+    }
+
     return
   }
 
@@ -1088,6 +1120,8 @@ onBeforeUnmount(() => {
               :clipped-trigger-focus="filMenuReturnFocus"
               trigger-class="absolute right-1 top-1.5 grid size-7 shrink-0 place-items-center rounded-md bg-hover text-muted opacity-0 group-hover:opacity-100 focus:opacity-100 hover:text-ink aria-expanded:opacity-100 phone:static phone:mr-1 phone:bg-transparent phone:opacity-100"
               :width="210"
+              @open="rememberRowMenuScroll(item.key)"
+              @close="clearRowMenuScroll(item.key)"
             >
               <template #trigger>
                 <Icon :name="MoreHorizontal" :size="15" />
