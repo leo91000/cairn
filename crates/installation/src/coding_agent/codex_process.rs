@@ -253,6 +253,7 @@ struct Chat<'a> {
     /// The model Codex reports for the thread, which a plan without one runs.
     thread_model: String,
     turn: String,
+    started_turns: HashSet<String>,
     completed: Option<Value>,
     last_message: String,
     seen: HashSet<String>,
@@ -774,8 +775,11 @@ impl Chat<'_> {
         match incoming.method.as_str() {
             "serverRequest/resolved" => {}
             "turn/started" => {
-                self.turn = text(&params["turn"], "id").to_owned();
-                self.emit(json!({ "type": "turn.started" })).await?;
+                let turn = text(&params["turn"], "id");
+                if !turn.is_empty() && self.started_turns.insert(turn.to_owned()) {
+                    self.turn = turn.to_owned();
+                    self.emit(json!({ "type": "turn.started" })).await?;
+                }
             }
             "item/started" | "item/completed" => {
                 if incoming.method == "item/completed" && params["item"]["type"] == "userMessage" {
@@ -1645,6 +1649,7 @@ async fn run_session(
         thread: String::new(),
         thread_model: String::new(),
         turn: String::new(),
+        started_turns: HashSet::new(),
         completed: None,
         last_message: String::new(),
         seen: HashSet::new(),

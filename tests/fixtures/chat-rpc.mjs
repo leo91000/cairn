@@ -348,6 +348,20 @@ export function chatFixture() {
 
       const text = params.input[0].text
 
+      if (text === 'fixture:replayed-turn-start') {
+        const command = {
+          id: 'tool-after-start',
+          type: 'commandExecution',
+          command: 'list files',
+          status: 'inProgress',
+        }
+        notify('item/started', { threadId: thread.id, turnId: active.id, item: command })
+        notify('turn/started', { threadId: thread.id, turn: active })
+        notify('item/completed', { threadId: thread.id, turnId: active.id, item: { ...command, status: 'completed', exitCode: 0 } })
+        finish()
+        return true
+      }
+
       if (text === 'fixture:bounded-text-stream') {
         const control = JSON.parse(readFileSync(path.join(process.env.CODEX_HOME, 'fixture-text-stream.json'), 'utf8'))
         const id = `reply-${thread.fixtureGeneration || 'legacy'}-${active.id}`

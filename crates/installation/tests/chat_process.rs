@@ -41,6 +41,36 @@ fn prepare(root: &TempDir) -> PathBuf {
 }
 
 #[tokio::test]
+async fn replaying_a_turn_start_does_not_open_a_new_activity_boundary() {
+    let root = TempDir::new().unwrap();
+    let home = prepare(&root);
+    let config = config(&root);
+    let turn = plan(&root, "fixture:replayed-turn-start");
+    let (tx, mut rx) = mpsc::channel(64);
+    let task = tokio::spawn(async move {
+        chat_process::run(&config, &home, turn, tx, CancellationToken::new()).await
+    });
+    let events = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    })
+    .await
+    .unwrap();
+    task.await.unwrap().unwrap();
+    let activity: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "turn.started" || event["item"]["id"] == "tool-after-start"
+        })
+        .map(|event| text(event, "type"))
+        .collect();
+    assert_eq!(activity, ["turn.started", "item.started", "item.completed"]);
+}
+
+#[tokio::test]
 async fn fine_text_deltas_do_not_exhaust_the_native_output_budget() {
     check_text_stream_output_budget(false).await;
 }

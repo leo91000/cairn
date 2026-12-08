@@ -1930,6 +1930,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_input_prevents_retirement_from_restoring_an_accepted_wait_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store.transaction(|db| {
+            for restore_immediately in [true, false] {
+                let (run, chat_id, turn, wakeup, next) = (id(), id(), id(), id(), id());
+                let time = now();
+                let initial = db.add_run_fixture(&json!({
+                    "id": run, "taskId": chat_id, "status": "running",
+                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
+                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
+                }))?;
+                db.save_agent(&serde_json::from_value(initial["snapshot"]["agent"].clone())?)?;
+                db.save_conversation_boundary(&json!({
+                    "id": chat_id, "runId": run, "agentId": crate::config::MAIN_AGENT_ID,
+                    "nativeProvenanceUnknown": false,
+                    "wakeup": {
+                        "id": wakeup, "messageId": turn, "reason": "Wait", "seconds": 1,
+                        "createdAt": time - 2_000, "wakeAt": time - 1_000,
+                    },
+                }))?;
+                let mut chat = db.conversation(&chat_id)?.unwrap();
+                crate::chats::continuation::request_takeover(db, &chat, &initial, time)?;
+                let mut scheduled = serde_json::to_value(chat.wakeup.take().unwrap())?;
+                scheduled["observation"] = json!({ "state": "completed", "type": "time" });
+                db.save_conversation(&chat)?;
+                db.update_run_boundary(&run, &json!({
+                    "chatExecution": { "messageId": wakeup, "text": "Resume the wait" },
+                    "waitInputId": wakeup,
+                }))?;
+                db.event(
+                    &run, &cairn_contracts::EventKind::ChatWakeup,
+                    "Resuming after scheduled wait", Some(&scheduled),
+                )?;
+                let mut checkpoint = RunCheckpoint {
+                    launched_turn: Some(if restore_immediately { turn.clone() } else { wakeup.clone() }),
+                    ..Default::default()
+                };
+                checkpoint.store_in(db, &run)?;
+                assert!(request_in(db, &run, &Expiration::new(Cause::NodeRevocation), true)?);
+                assert_eq!(
+                    db.conversation(&chat_id)?.unwrap().wakeup.is_some(),
+                    restore_immediately,
+                );
+                let queued = crate::chats::send_as_in(
+                    db, &chat_id, json!({ "id": next, "text": "Continue from the saved result", "mode": "queue" }),
+                    &crate::native::policy::Origin::default(),
+                )?;
+                assert_eq!(queued["status"], "queued");
+
+                // In the second case the worker only later proves the start
+                // never reached its supervisor.
+                checkpoint.launched_turn = Some(turn);
+                checkpoint.store_in(db, &run)?;
+                db.change_run(&run, crate::runs::RunChanges {
+                    status: Some(RunStatus::Cancelled), finished_at: Some(Some(time)),
+                    ..Default::default()
+                })?;
+                detach_pending_in(db, &run)?;
+                let chat = db.conversation(&chat_id)?.unwrap();
+                assert!(chat.wakeup.is_none());
+                let messages = db.messages(&chat_id)?;
+                assert_eq!(messages[0]["id"], next);
+                assert_eq!(messages[0]["status"], "queued");
+            }
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn permanent_purge_settles_only_the_acknowledged_runs_deletions_on_that_node() {
         use crate::node_fixture::DbNodeFixture;
         let directory = tempfile::tempdir().unwrap();

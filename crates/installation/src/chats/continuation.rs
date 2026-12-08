@@ -111,37 +111,51 @@ pub(crate) fn retirement_blocks_wait(
 
 const RETIRED_JOB_EVENT: &str = "Saved receipts for a retired wait";
 
-/// Leave an ordered receipt reference when another message replaces the wait.
-pub(crate) fn record_retired_receipts(db: &Db<'_>, chat: &Conversation) -> Result<()> {
-    let (Some(wakeup), Some(run_id)) = (&chat.wakeup, chat.run_id.as_deref()) else {
+/// Leave an ordered receipt reference and invalidate the accepted recovery
+/// when new input supersedes a wait during retirement.
+pub(crate) fn supersede_retired_wait(db: &Db<'_>, chat: &Conversation) -> Result<()> {
+    if chat.wakeup.is_none()
+        && chat.environment_state != Some(cairn_contracts::ConversationEnvironmentState::Expired)
+    {
+        return Ok(());
+    }
+    let Some(run_id) = chat.run_id.as_deref() else {
         return Ok(());
     };
-    let conditions = match &wakeup.condition {
-        Some(WaitCondition::Group { conditions, .. }) => conditions.as_slice(),
-        Some(condition) => std::slice::from_ref(condition),
-        None => return Ok(()),
+    let Some(run) = db.run(run_id)? else {
+        return Ok(());
     };
-    let jobs: Vec<_> = conditions
-        .iter()
-        .filter_map(|condition| match condition {
-            WaitCondition::JobFinished { job_id } => Some(job_id),
-            _ => None,
-        })
-        .collect();
-    if !jobs.is_empty()
-        && let Some(run) = db.run(run_id)?
+    if run["environmentState"] != "expired" {
+        return Ok(());
+    }
+
+    if let Some(wakeup) = &chat.wakeup
         && retirement_blocks_wait(db, chat, &run)?
     {
-        db.event(
-            run_id,
-            &cairn_contracts::EventKind::Status,
-            RETIRED_JOB_EVENT,
-            Some(&json!({
-                "retiredWaitReceipts": { "wakeupId": wakeup.id, "jobIds": jobs },
-            })),
-        )?;
+        let conditions = match &wakeup.condition {
+            Some(WaitCondition::Group { conditions, .. }) => conditions.as_slice(),
+            Some(condition) => std::slice::from_ref(condition),
+            None => &[],
+        };
+        let jobs: Vec<_> = conditions
+            .iter()
+            .filter_map(|condition| match condition {
+                WaitCondition::JobFinished { job_id } => Some(job_id),
+                _ => None,
+            })
+            .collect();
+        if !jobs.is_empty() {
+            db.event(
+                run_id,
+                &cairn_contracts::EventKind::Status,
+                RETIRED_JOB_EVENT,
+                Some(&json!({
+                    "retiredWaitReceipts": { "wakeupId": wakeup.id, "jobIds": jobs },
+                })),
+            )?;
+        }
     }
-    Ok(())
+    clear_takeover(db, &chat.id)
 }
 
 /// Resolve the receipt reference on demand, subject to current wait access.
@@ -1059,8 +1073,8 @@ pub(super) fn cancel(db: &Db<'_>, id: &str) -> Result<()> {
 /// New input replaces the wait. An accepted stop still protects its unclaimed queue.
 pub(super) fn supersede_wakeup(db: &Db<'_>, id: &str) -> Result<()> {
     let mut chat = required(db.conversation(id)?, "Chat not found")?;
+    supersede_retired_wait(db, &chat)?;
     if chat.wakeup.is_some() {
-        record_retired_receipts(db, &chat)?;
         chat.wakeup = None;
         db.save_conversation(&chat)?;
     }

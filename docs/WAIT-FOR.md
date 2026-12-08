@@ -345,8 +345,8 @@ fin du tour arrêté avec le statut `cancelled`, y compris si l’arrêt se term
 après un redémarrage. Les hooks observent cette fin. Le relais d’un plugin qui
 a transmis le message attend la réponse du tour de reprise.
 Une nouvelle sortie de l’adaptateur, même un message qui semble final,
-rafraîchit le délai de silence sans prouver la fin du tour. Les sorties déjà
-vues, les heartbeats et les journaux de statut ne rafraîchissent pas le délai.
+rafraîchit le délai de silence sans prouver la fin du tour. Les rejeux
+identifiés, les heartbeats et les journaux de statut ne rafraîchissent pas le délai.
 Cairn tient aussi compte des marqueurs de tour, des nouvelles tentatives, des
 limites signalées par le moteur et de l’horloge de progrès du worker.
 Si le suivi du worker est incomplet, Cairn conserve
