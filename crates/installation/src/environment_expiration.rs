@@ -682,6 +682,20 @@ struct Pending {
     wait_input_turn: Option<String>,
 }
 
+impl Pending {
+    fn unlaunched_wait_input(&self, db: &Db<'_>, run: &Value) -> Result<Option<&str>> {
+        let Some(turn) = self.wait_input_turn.as_deref() else {
+            return Ok(None);
+        };
+        if self.cancelled || run["chatExecution"]["messageId"] != turn {
+            return Ok(None);
+        }
+        let launched = RunCheckpoint::load_in(db, &self.run_id)?
+            .and_then(|checkpoint| checkpoint.launched_turn);
+        Ok((launched.as_deref() != Some(turn)).then_some(turn))
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RetiredAttempt {
@@ -1009,15 +1023,11 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
     };
     let pending: Pending = serde_json::from_value(pending)?;
     let current = crate::error::required(db.run(run_id)?, "Run not found")?;
+    let unlaunched = pending
+        .unlaunched_wait_input(db, &current)?
+        .map(str::to_owned);
     let mut expiration = pending.expiration;
-    if !pending.cancelled
-        && let Some(turn) = pending.wait_input_turn.as_deref()
-        && current["chatExecution"]["messageId"] == turn
-        && RunCheckpoint::load_in(db, run_id)?
-            .and_then(|checkpoint| checkpoint.launched_turn)
-            .as_deref()
-            != Some(turn)
-    {
+    if let Some(turn) = unlaunched {
         expiration.continue_turn = false;
         db.update_run_boundary(run_id, &json!({ "retiredWait": { "messageId": turn } }))?;
     }
@@ -1073,6 +1083,19 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
         pending.expired_at,
         Some(pending.environment),
     )
+}
+
+/// Readers may observe the stopped run while its retirement record still
+/// owns the queue boundary, before detachment publishes the durable marker.
+pub(crate) fn pending_keeps_wait_queue(db: &Db<'_>, run: &Value) -> Result<bool> {
+    if run["environmentState"] != "expired" {
+        return Ok(false);
+    }
+    let Some(pending) = db.get(PENDING, crate::validation::text(run, "id"))? else {
+        return Ok(false);
+    };
+    let pending: Pending = serde_json::from_value(pending)?;
+    Ok(pending.unlaunched_wait_input(db, run)?.is_some())
 }
 
 /// Releases the old environment from the run and queues its physical retirement.
@@ -2022,7 +2045,6 @@ mod tests {
                     status: Some(RunStatus::Cancelled), finished_at: Some(Some(time)),
                     ..Default::default()
                 })?;
-                detach_pending_in(db, &run)?;
                 let chat = db.conversation(&chat_id)?.unwrap();
                 assert!(chat.wakeup.is_none());
                 let messages = db.messages(&chat_id)?;
@@ -2034,15 +2056,33 @@ mod tests {
                     "userId": "person", "reply": {}, "attempts": 0,
                     "createdAt": time, "nextAttemptAt": time,
                 }))?;
-                deliveries.push(delivery);
+                deliveries.push((run, delivery));
             }
             Ok((connection, deliveries))
         }).await.unwrap();
-        for delivery in deliveries {
+        for (run, delivery) in deliveries {
             let reply = work::reply(&service, &connection, &delivery).await.unwrap();
             assert!(
                 reply.is_none(),
-                "A queued plugin message should still await its own reply: {reply:?}"
+                "The queued plugin delivery should remain pending before detachment: {reply:?}"
+            );
+            let chat_id = delivery.chat_id.clone();
+            let message_id = delivery.id.clone();
+            service
+                .store
+                .transaction(move |db| {
+                    detach_pending_in(db, &run)?;
+                    assert!(db.conversation(&chat_id)?.unwrap().wakeup.is_none());
+                    let message = db.conversation_message(&chat_id, &message_id)?.unwrap();
+                    assert_eq!(message.status, cairn_contracts::MessageStatus::Queued);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let reply = work::reply(&service, &connection, &delivery).await.unwrap();
+            assert!(
+                reply.is_none(),
+                "The queued plugin delivery should remain pending after detachment: {reply:?}"
             );
         }
     }

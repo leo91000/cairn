@@ -355,7 +355,9 @@ fn retired_wait(run: &Value) -> bool {
 /// a new message supersedes its wakeup.
 pub(crate) fn preserves_queue(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
     Ok(chat.lifecycle == ConversationLifecycle::Active
-        && (retired_wait(run) || stopping_for_wait(db, chat, run)?)
+        && (retired_wait(run)
+            || stopping_for_wait(db, chat, run)?
+            || crate::environment_expiration::pending_keeps_wait_queue(db, run)?)
         && !claimed_input(db, chat)?)
 }
 
