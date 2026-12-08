@@ -24,9 +24,10 @@ cleanup has not claimed.
 
 The trash lifecycle and its timestamps (`trashedAt`, `purgeAt`, `restoredAt`) and
 the previous lifecycle a restore returned to are removed from the conversation
-contract and the database. There is no trash list (`view=trash`), no « Conversation
-trash » command and no restore action on web or Android, and no restore route or
-`restore_chat` tool in the public MCP and `cairn_installation`.
+contract and the database. Listing conversations returns active conversations,
+and the `view` selector is removed from HTTP, public MCP and `cairn_installation`.
+Web and Android remove the trash list, its command and the restore action.
+HTTP removes the restore route, and both tool interfaces remove `restore_chat`.
 
 The v42 upgrade rewrites any remaining trashed conversation as deleted, so the next
 cleanup pass purges it; no restore deadline is kept.

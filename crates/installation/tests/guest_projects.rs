@@ -156,6 +156,16 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     projects::publish(&writable_source, &writable, false)
         .await
         .unwrap();
+    let moved = path.join("retained-writable");
+    std::fs::rename(&writable, &moved).unwrap();
+    assert!(projects::reopen(&writable, true).await.is_err());
+    // A failed transition must leave the writable policy replayable.
+    projects::restore().await.unwrap();
+    unmount(&target).await;
+    std::fs::create_dir(&writable).unwrap();
+    assert!(projects::reopen(&writable, true).await.is_err());
+    std::fs::remove_dir(&writable).unwrap();
+    std::fs::rename(&moved, &writable).unwrap();
     assert!(projects::reopen(&writable, true).await.unwrap());
     assert_read_only(&writable);
     assert!(projects::reopen(&writable, false).await.unwrap());

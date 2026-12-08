@@ -489,12 +489,16 @@ fun nodeDiagnostics(
     if (node.capabilities.backend != "native" && !node.capabilities.kvm)
         reasons +=
             "KVM indisponible : activez la virtualisation dans le BIOS et chargez le module kvm."
-    if (node.status != "offline" && !node.executionReady)
-        reasons +=
+    if (node.status != "offline" && !node.executionReady) {
+        val readiness =
             privilegeReason(node)
                 ?: node.budgetError?.let { "Le budget partagé n’a pas pu être appliqué : $it" }
-                ?: node.updateError?.let { "Le runtime n’est pas prêt : $it" }
-                ?: "Le runtime n’est pas encore prêt ou ne correspond pas à la version approuvée par le master."
+        readiness?.let { reasons += it }
+        if (node.updateError != null) reasons += "Le runtime n’est pas prêt : ${node.updateError}"
+        else if (readiness == null)
+            reasons +=
+                "Le runtime n’est pas encore prêt ou ne correspond pas à la version approuvée par le master."
+    }
     if (node.maintenance != null)
         reasons += "Maintenance en cours : les nouveaux travaux attendent la fin de la mise à jour."
     if (node.pressure != null)

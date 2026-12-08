@@ -5,8 +5,14 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    os::unix::fs::DirBuilderExt,
+    ffi::CString,
+    fs::File,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::{DirBuilderExt, MetadataExt},
+    },
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 use tokio::process::Command;
 
@@ -20,7 +26,49 @@ struct Record {
     /// Private data directory behind a restricted project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct_identity: Option<DirectoryIdentity>,
     read_only: bool,
+}
+
+/// Inode identity persists with the retained filesystem across guest boots.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct DirectoryIdentity {
+    inode: u64,
+    created: SystemTime,
+}
+
+impl DirectoryIdentity {
+    fn of(directory: &File) -> std::io::Result<Self> {
+        let metadata = directory.metadata()?;
+        Ok(Self {
+            inode: metadata.ino(),
+            created: metadata.created()?,
+        })
+    }
+}
+
+/// Open an actual directory without resolving an alias in any path component.
+fn pin_directory(path: &Path) -> std::io::Result<File> {
+    let path = CString::new(path.as_os_str().as_encoded_bytes())?;
+    // SAFETY: open_how is a C structure of integer fields.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            &raw const how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a successful openat2 transfers ownership of a new descriptor.
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
 }
 
 fn record_file(target: &Path) -> PathBuf {
@@ -37,10 +85,12 @@ async fn save(record: &Record) -> Result<()> {
 /// reach it while extraction, ownership changes or mount preparation happen.
 pub async fn publish(source: &Path, target: &Path, restricted: bool) -> Result<()> {
     if !restricted {
+        let direct_identity = DirectoryIdentity::of(&pin_directory(source)?)?;
         tokio::fs::rename(source, target).await?;
         let record = Record {
             path: target.to_owned(),
             source: None,
+            direct_identity: Some(direct_identity),
             read_only: false,
         };
         return save(&record).await;
@@ -48,6 +98,7 @@ pub async fn publish(source: &Path, target: &Path, restricted: bool) -> Result<(
     let record = Record {
         path: target.to_owned(),
         source: Some(source.to_owned()),
+        direct_identity: None,
         read_only: true,
     };
     // A reboot at any subsequent point can reconstruct the published mount.
@@ -68,9 +119,21 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
         }
         Err(error) => return Err(error.into()),
     };
-    record.read_only = restricted;
-    save(&record).await?;
-    apply(&record).await?;
+    if record.source.is_none() {
+        let policy_changes = record.read_only != restricted;
+        record.read_only = restricted;
+        if policy_changes || restricted || record.direct_identity.is_some() {
+            // Validate and apply before recording a policy for the next boot.
+            apply_direct_policy(&record).await?;
+        }
+        if policy_changes {
+            save(&record).await?;
+        }
+    } else {
+        record.read_only = restricted;
+        save(&record).await?;
+        apply(&record).await?;
+    }
     Ok(true)
 }
 
@@ -128,6 +191,92 @@ async fn bind(source: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+fn pin_retained_directory(record: &Record) -> Result<File> {
+    let Some(identity) = &record.direct_identity else {
+        return Err(Error::conflict(
+            "Restricted project needs a verified directory.",
+        ));
+    };
+    let directory = pin_directory(&record.path)
+        .map_err(|_| Error::conflict("Retained project directory is unavailable."))?;
+    if &DirectoryIdentity::of(&directory)? != identity {
+        return Err(Error::conflict("Retained project directory has changed."));
+    }
+    Ok(directory)
+}
+
+async fn directory_is_mounted(directory: &File) -> Result<bool> {
+    let path = format!("/proc/{}/fd/{}", std::process::id(), directory.as_raw_fd());
+    mounted(Path::new(&path)).await
+}
+
+fn bind_direct_directory(directory: &File) -> Result<()> {
+    // Resolve the pinned descriptor directly in mount(2), bypassing path
+    // canonicalization by the mount command.
+    let path = CString::new(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+        .map_err(Error::internal)?;
+    if unsafe {
+        libc::mount(
+            path.as_ptr(),
+            path.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+fn set_direct_read_only(directory: &File, read_only: bool) -> Result<()> {
+    const MOUNT_ATTR_RDONLY: u64 = 1;
+    #[repr(C)]
+    struct MountAttributes {
+        set: u64,
+        clear: u64,
+        propagation: u64,
+        user_namespace: u64,
+    }
+    let attributes = MountAttributes {
+        set: if read_only { MOUNT_ATTR_RDONLY } else { 0 },
+        clear: if read_only { 0 } else { MOUNT_ATTR_RDONLY },
+        propagation: 0,
+        user_namespace: 0,
+    };
+    if unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            directory.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            &raw const attributes,
+            std::mem::size_of::<MountAttributes>(),
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+async fn apply_direct_policy(record: &Record) -> Result<()> {
+    let mut directory = pin_retained_directory(record)?;
+    if !directory_is_mounted(&directory).await? {
+        if !record.read_only {
+            return Ok(());
+        }
+        bind_direct_directory(&directory)?;
+        // Open the new bind mount. The backing directory must still match.
+        directory = pin_retained_directory(record)?;
+        if !directory_is_mounted(&directory).await? {
+            return Err(Error::conflict("Retained project mount has changed."));
+        }
+    }
+    set_direct_read_only(&directory, record.read_only)
+}
+
 async fn apply(record: &Record) -> Result<()> {
     let target = record.path.as_path();
     let restricted = record.read_only;
@@ -161,14 +310,7 @@ async fn apply(record: &Record) -> Result<()> {
             return Err(Error::bad("Could not publish guest project."));
         }
     } else if restricted {
-        // A project first published writable lives at its public path. A bind
-        // onto itself lets the same data become read-only when access narrows.
-        if !mounted(target).await? {
-            bind(target, target).await?;
-        }
-        policy(target, true).await?;
-    } else if mounted(target).await? {
-        policy(target, false).await?;
+        apply_direct_policy(record).await?;
     }
     Ok(())
 }

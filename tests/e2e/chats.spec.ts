@@ -134,8 +134,9 @@ test('expired environments retain the conversation and explain fresh resumption 
     environmentError: 'Node unavailable',
   })
   await page.reload()
-  await expect(notice).toContainText('Please wait before sending another message')
+  await expect(notice).toContainText('Your next message starts a fresh environment')
   await expect(notice).toContainText('Cleanup will retry: Node unavailable')
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible()
 })
 
 test('a lost message acknowledgement retries the same submission without duplicating it', async ({ page, workspace }) => {

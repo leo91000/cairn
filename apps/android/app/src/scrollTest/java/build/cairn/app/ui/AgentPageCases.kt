@@ -1082,17 +1082,27 @@ abstract class AgentPageCases {
                 .assertIsEnabled()
                 .performClick()
                 .assertIsOn()
-            // A machine whose runtime cannot reserve stays unavailable even when it runs here.
+            // Every authorized node supports reservations. Removing execution also removes its
+            // grant.
             compose
                 .onNodeWithContentDescription("Exécuter ses conversations sur mac-mini")
                 .performScrollTo()
                 .performClick()
             compose
                 .onNodeWithContentDescription("Réserver mac-mini en exclusivité")
-                .assertIsNotEnabled()
+                .performScrollTo()
+                .assertIsEnabled()
+                .performClick()
+                .assertIsOn()
             compose
                 .onNodeWithContentDescription("Exécuter ses conversations sur mac-mini")
+                .performScrollTo()
                 .performClick()
+            compose
+                .onNodeWithContentDescription("Réserver mac-mini en exclusivité")
+                .performScrollTo()
+                .assertIsNotEnabled()
+                .assertIsOff()
             compose
                 .onNodeWithContentDescription("Réserver gpu-box en exclusivité")
                 .performScrollTo()

@@ -1109,7 +1109,8 @@ Native Linux conversations keep local directories. VM conversations keep local e
 VM nodes no longer expose a FUSE capability or diagnostic. Web removes its stale
 FUSE message; Android already has no FUSE field or message. Both use the existing
 execution-readiness, KVM and storage diagnostics, and the same node capability
-payload is returned by public MCP and `cairn_installation`.
+payload is returned by public MCP and `cairn_installation`. Both apps show the
+supervisor update instruction alongside any remaining privilege or budget warning.
 
 ## Refactor campaign: current clients and protocols (2026-10-25)
 

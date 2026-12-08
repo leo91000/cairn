@@ -304,8 +304,16 @@ export function nodeDiagnostics(node: ExecutionNode, now = Date.now(), clock: nu
     reasons.push(node.lastSeen != null ? `No contact since ${offlineAge(node.lastSeen, reference)}: check that the machine is on, online and that the ${node.capabilities.backend === 'native' ? 'cairn-native-node' : 'cairn-node'} service is running.` : 'The machine has never connected: run the installation command on it.')
   if (node.capabilities.backend !== 'native' && !node.capabilities.kvm)
     reasons.push('KVM is unavailable: enable virtualization in the BIOS and load the kvm module.')
-  if ((node.local || node.status === 'online') && !node.executionReady)
-    reasons.push(privilegeReason(node) ?? (node.budgetError != null ? `The shared budget could not be applied: ${node.budgetError}` : node.updateError != null ? `The runtime is not ready: ${node.updateError}` : 'The runtime is not ready yet or does not match the version approved by the master.'))
+  if ((node.local || node.status === 'online') && !node.executionReady) {
+    const readiness = privilegeReason(node) ?? (node.budgetError != null ? `The shared budget could not be applied: ${node.budgetError}` : null)
+    if (readiness != null)
+      reasons.push(readiness)
+    if (node.updateError != null)
+      reasons.push(`The runtime is not ready: ${node.updateError}`)
+    else if (readiness == null)
+      reasons.push('The runtime is not ready yet or does not match the version approved by the master.')
+  }
+
   if (node.maintenance != null)
     reasons.push('Maintenance in progress: new work waits until the update finishes.')
   if (node.exclusiveReservation)
