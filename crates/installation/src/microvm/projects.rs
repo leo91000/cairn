@@ -226,7 +226,7 @@ fn detach_mount(mount: &File) -> Result<()> {
     Ok(())
 }
 
-fn attach(source: &File, target: &File) -> Result<File> {
+fn attach(path: &Path, source: &File, target: &File) -> Result<File> {
     const OPEN_TREE_CLONE: i32 = 1;
     const MOVE_MOUNT_F_EMPTY_PATH: u32 = 0x04;
     const MOVE_MOUNT_T_EMPTY_PATH: u32 = 0x40;
@@ -252,6 +252,10 @@ fn attach(source: &File, target: &File) -> Result<File> {
             MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH,
         )
     })?;
+    if let Err(error) = verify_mount(path, &tree) {
+        detach_mount(&tree)?;
+        return Err(error);
+    }
     Ok(tree)
 }
 
@@ -554,6 +558,7 @@ pub async fn restore_for_plan(imports: &[(&Path, bool)], read_only: bool) -> Res
         }
         pending = remaining;
 
+        let target = pin(path)?;
         // A read-only bind hides existing submounts. Verify the saved child
         // views and prepare placeholders before binding the ancestor.
         for record in pending
@@ -575,22 +580,7 @@ pub async fn restore_for_plan(imports: &[(&Path, bool)], read_only: bool) -> Res
             }
         }
 
-        if !tokio::process::Command::new("mount")
-            .arg("--bind")
-            .arg(path)
-            .arg(path)
-            .status()
-            .await?
-            .success()
-            || !tokio::process::Command::new("mount")
-                .args(["-o", "remount,bind,ro"])
-                .arg(path)
-                .status()
-                .await?
-                .success()
-        {
-            return Err(Error::bad("Could not apply guest read-only policy."));
-        }
+        attach(path, &target, &target)?;
     }
 
     for record in pending {
@@ -672,8 +662,8 @@ impl View {
             return Ok(self.target);
         }
 
-        let mount = attach(&self.source, &self.target)?;
-        if let Err(error) = apply_verified_policy(path, &mount, read_only) {
+        let mount = attach(path, &self.source, &self.target)?;
+        if !read_only && let Err(error) = apply_verified_policy(path, &mount, false) {
             detach_mount(&mount)?;
             return Err(error);
         }
