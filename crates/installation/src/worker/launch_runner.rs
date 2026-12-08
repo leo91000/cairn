@@ -1684,7 +1684,9 @@ impl Execution<'_> {
                     crate::chats::keep_reply_after_compaction(&current, &mut patch)?;
                 }
                 db.change_run(&id, patch)?;
-                let details = if status == RunStatus::Failed && expired {
+                let details = if status == RunStatus::Cancelled {
+                    crate::chats::continuation::stop_event_payload(db, &current)?
+                } else if status == RunStatus::Failed && expired {
                     Some(json!({ "error": { "message": "Run exceeded its time limit." } }))
                 } else {
                     details.filter(|_| status == RunStatus::Failed)

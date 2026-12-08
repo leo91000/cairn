@@ -1460,6 +1460,104 @@ async fn rate_limits_and_changed_agent_access_stop_admission() {
 }
 
 #[tokio::test]
+async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
+    let (_root, s, connection) = fixture().await;
+    let event = json!({
+        "name": "message",
+        "revision": connection.revision,
+        "authorId": "300",
+        "payload": { "id": "500", "author": { "id": "300", "name": "Sarah" } },
+    });
+    let receipt = work::submit(
+        &s,
+        &context(&connection, &event),
+        &json!({ "text": "Check the job" }),
+    )
+    .await
+    .unwrap();
+    let active = std::collections::HashSet::new();
+    s.chat_tick(&active).await.unwrap();
+    let chat_id = text(&receipt, "chatId");
+    let run_id = text(&s.conversation_boundary(chat_id).await.unwrap(), "runId").to_owned();
+    let turn = text(&receipt, "messageId");
+    s.chat_acknowledge(&run_id, turn).await.unwrap();
+    s.store
+        .change_run(
+            &run_id,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let idle = now() - 11 * 60_000;
+    let wakeup = cairn_installation::config::id();
+    let mut chat = s.conversation_boundary(chat_id).await.unwrap();
+    chat["wakeup"] = json!({
+        "id": wakeup, "messageId": turn, "reason": "Wait for the job", "seconds": 60,
+        "createdAt": idle, "wakeAt": idle + 60_000,
+    });
+    s.store.save_conversation_boundary(chat).await.unwrap();
+
+    let app = cairn_installation::http::router(s.clone()).await.unwrap();
+    let request = common::request("POST", &format!("/api/chats/{chat_id}/wait/resume"))
+        .extension(cairn_installation::auth::InstallationIdentity::trusted(
+            cairn_installation::auth::InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "wakeupId": wakeup }).to_string()))
+        .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "{}",
+        common::read_json(response).await
+    );
+
+    let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    assert!(
+        common::plugin_reply(&s, &connection, &delivery)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    s.chat_tick(&active).await.unwrap();
+    let continued = s.store.run(&run_id).await.unwrap();
+    assert_eq!(continued["chatExecution"]["messageId"], wakeup);
+    assert!(
+        common::plugin_reply(&s, &connection, &delivery)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    s.store
+        .event(
+            &run_id,
+            &EventKind::ItemCompleted,
+            "The job passed",
+            Some(json!({ "item": { "type": "agent_message", "text": "The job passed" } })),
+        )
+        .await
+        .unwrap();
+    s.store
+        .event(&run_id, &EventKind::TurnCompleted, "", None)
+        .await
+        .unwrap();
+    let reply = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (reply.text.as_str(), reply.status),
+        ("The job passed", "completed")
+    );
+}
+
+#[tokio::test]
 async fn replies_export_only_the_correlated_completed_turn_and_revoke_immediately() {
     let (_root, s, connection) = fixture().await;
     let event = json!({

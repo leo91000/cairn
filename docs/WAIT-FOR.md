@@ -334,10 +334,10 @@ Une pause de la conversation retient la reprise demandée (`stopping`) jusqu’�
 Un tour que Cairn suspend lui-même (réservation exclusive, nœud en mise à jour ou
 attendu) n’est jamais déclaré `blocked`, et ce temps ne compte pas comme silence.
 Un outil ou un sous-agent encore ouvert et la finalisation du tour par Cairn n’ont pas
-de limite : seul Stop les interrompt, et il annule l’attente. Le tour arrêté se termine
-`cancelled` pour tous ses observateurs (hooks de Cairn compris), puis la reprise
-rouvre la conversation comme tout réveil ; le relais des plugins n’invite pas à
-réécrire tant que cette reprise est en attente.
+de limite : seul Stop les interrompt, et il annule l’attente. Cairn enregistre la
+fin du tour arrêté avec le statut `cancelled`, y compris si l’arrêt se termine
+après un redémarrage. Les hooks observent cette fin. Le relais d’un plugin qui
+a transmis le message attend la réponse du tour de reprise.
 Seuls les éléments d’activité de l’adaptateur, les marqueurs de tour, les nouvelles
 tentatives et limites signalées par le moteur et l’horloge de progrès du worker
 comptent ; un dernier message, les heartbeats et les journaux de statut ne prouvent
@@ -351,8 +351,9 @@ fencing, sans mettre la conversation en pause ni annuler l’attente. Une fois
 l’arrêt confirmé, la conversation reprend avec le résultat conservé, la même
 session et le même espace de travail ; le texte de reprise demande à l’agent de
 vérifier les effets de ses dernières actions plutôt que de les rejouer. Les
-messages en file attendent la reprise. La demande est refusée pour un réveil
-changé ou un tour encore actif ; sa répétition pendant l’arrêt ne refait rien, et
+messages en file attendent la reprise. Si un nouveau message remplace l’attente
+pendant l’arrêt, les messages déjà en file gardent leur place. La demande est
+refusée pour un réveil changé ou un tour encore actif ; sa répétition pendant l’arrêt ne refait rien, et
 après la reprise l’ancien réveil est refusé. Si le tour arrêté détenait une entrée
 déjà réclamée, l’arrêt suit la règle ordinaire de Stop. Stop, un nouveau
 message ou une reprise manuelle du run gardent leur sens et annulent l’attente.

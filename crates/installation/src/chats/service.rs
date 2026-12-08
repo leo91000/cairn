@@ -193,23 +193,23 @@ impl Service {
                 continue;
             }
             let id = chat.id.clone();
-            // A wait resumed explicitly outlives the stop of the turn that blocked it.
+            // Stopping a turn to resume its wait preserves the unclaimed queue.
             let ended = run
                 .as_ref()
-                .filter(|run| chat.wakeup.is_some() && needs_attention(&chat, Some(run)))
+                .filter(|run| needs_attention(&chat, Some(run)))
                 .cloned();
-            let taking_over = match ended {
+            let keeps_queue = match ended {
                 Some(ended) => {
                     let chat = chat.clone();
                     self.store
-                        .read(move |db| continuation::takeover_pending(db, &chat, &ended))
+                        .read(move |db| continuation::preserves_queue(db, &chat, &ended))
                         .await?
                 }
                 None => false,
             };
             if let Some(run) = run
                 .as_ref()
-                .filter(|run| !taking_over && needs_attention(&chat, Some(run)))
+                .filter(|run| !keeps_queue && needs_attention(&chat, Some(run)))
             {
                 self.chat_cancel_wait(&id).await?;
                 // Read first: an idle failed conversation needs no writer on each tick.

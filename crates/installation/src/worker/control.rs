@@ -642,7 +642,20 @@ fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Resu
                 .as_ref()
                 .is_some_and(|r| r.next_attempt_at.is_some())
         {
-            db.event(id, &EventKind::Status, RunStatus::Cancelled.as_str(), None)?;
+            let payload = if stop == Stop::Takeover {
+                crate::chats::continuation::stop_event_payload(
+                    db,
+                    &required(db.run(id)?, "Run not found")?,
+                )?
+            } else {
+                None
+            };
+            db.event(
+                id,
+                &EventKind::Status,
+                RunStatus::Cancelled.as_str(),
+                payload.as_ref(),
+            )?;
         }
     }
     db.audit("run.cancelled", &json!({ "id": id }))

@@ -233,9 +233,9 @@ pub(super) fn turn_end(db: &Db<'_>, run: &Value) -> Result<i64> {
 /// recovery, so the agent that may have it is told to check what it already did.
 pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool> {
     let run_id = text(run, "id");
-    // An explicitly resumed wait continues instead of the turn that blocked it.
+    // A stopped turn gives the session to its wakeup or the next unclaimed message.
     if let Some(chat) = db.conversation(chat_id)?
-        && continuation::takeover_pending(db, &chat, run)?
+        && continuation::preserves_queue(db, &chat, run)?
     {
         return Ok(true);
     }
@@ -261,9 +261,9 @@ pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bo
 /// held for a person. Resuming replays the turn first, as a recovery that tells the agent to
 /// check what it did, and held messages follow it.
 pub(crate) fn turn_held(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool> {
-    // A turn stopped to resume its wait holds nothing to replay: the wait continues.
+    // The turn holds nothing to replay, including when a new message replaced its wakeup.
     if let Some(chat) = db.conversation(chat_id)?
-        && continuation::takeover_pending(db, &chat, run)?
+        && continuation::preserves_queue(db, &chat, run)?
     {
         return Ok(false);
     }

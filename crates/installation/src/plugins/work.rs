@@ -726,19 +726,23 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     if run_id.is_empty() {
         return Ok(Turn::Waiting);
     }
-    // A turn stopped to resume its wait is not over for the person: Cairn continues it.
-    if let Some(conversation) = db.conversation(&delivery.chat_id)?
-        && let Some(run) = db.run(&run_id)?
-        && crate::chats::continuation::takeover_pending(db, &conversation, &run)?
+    let run = db.run(&run_id)?;
+    let mut pending_wakeup = None;
+    if let Some(wakeup) = chat["wakeup"]["id"].as_str()
+        && let Some(conversation) = db.conversation(&delivery.chat_id)?
+        && let Some(run) = &run
+        && crate::chats::continuation::takeover_pending(db, &conversation, run)?
     {
-        return Ok(Turn::Waiting);
+        pending_wakeup = Some(wakeup);
     }
     let delivered: Option<i64> = db.0.query_row(
         "SELECT id FROM events WHERE run_id=?1 AND type='chat.user' AND json_extract(payload,'$.messageId')=?2 ORDER BY id LIMIT 1",
         rusqlite::params![run_id, delivery.id.as_str()], |row| row.get(0),
     ).optional()?;
     let Some(delivered) = delivered else {
-        let run = db.run(&run_id)?;
+        if pending_wakeup.is_some() {
+            return Ok(Turn::Waiting);
+        }
         // Queued requests can fail before their message reaches the agent.
         return Ok(match run.as_ref().and_then(|run| run["status"].as_str()) {
             Some("failed" | "interrupted") => Turn::Stopped { failed: true },
@@ -746,15 +750,28 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
             _ => Turn::Waiting,
         });
     };
-    let mut statement = db.0.prepare(
-        "SELECT id, CASE WHEN type<>'status' THEN type WHEN text='cancelled' THEN 'cancelled' ELSE 'stopped' END FROM events WHERE run_id=?1 AND id>?2 AND (type IN ('turn.started','turn.completed','turn.failed','retry.scheduled') OR (type='status' AND text IN ('failed','cancelled','interrupted'))) ORDER BY id",
+    // A stopped attempt does not end this delivery if the matching wakeup is pending
+    // or actually launched. A later unrelated turn cannot suppress an ordinary Stop.
+    let mut statement = db.0.prepare_cached(
+        "SELECT e.id, CASE WHEN e.type<>'status' THEN e.type WHEN e.text='cancelled' THEN 'cancelled' ELSE 'stopped' END
+         FROM events e WHERE e.run_id=?1 AND e.id>?2
+         AND (e.type IN ('turn.started','turn.completed','turn.failed','retry.scheduled')
+              OR (e.type='status' AND e.text IN ('failed','cancelled','interrupted')))
+         AND NOT (e.type='status' AND e.text='cancelled'
+             AND json_type(e.payload,'$.waitTakeoverWakeupId') IS 'text'
+             AND (json_extract(e.payload,'$.waitTakeoverWakeupId') IS ?3 OR EXISTS (
+                 SELECT 1 FROM events w WHERE w.run_id=e.run_id AND w.id>e.id
+                   AND w.type='chat.wakeup'
+                   AND json_extract(w.payload,'$.id')=json_extract(e.payload,'$.waitTakeoverWakeupId')
+             )))
+         ORDER BY e.id",
     )?;
     let history = statement
-        .query_map(rusqlite::params![run_id, delivered], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?
+        .query_map(
+            rusqlite::params![run_id, delivered, pending_wakeup],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let run = db.run(&run_id)?;
 
     // A failed turn is final only once Cairn stops working on its message: an automatic
     // retry, another account or a recovered controller continues it, and a later turn answers.
@@ -842,6 +859,9 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         }
     }
 
+    if pending_wakeup.is_some() {
+        return Ok(Turn::Waiting);
+    }
     match run.as_ref().and_then(|run| run["status"].as_str()) {
         Some("failed" | "interrupted") => Ok(Turn::Stopped { failed: true }),
         Some("cancelled") => Ok(Turn::Stopped { failed: false }),
@@ -876,9 +896,9 @@ pub async fn reply(
             Turn::Stopped { failed: false } => Ok(Some(Reply { text: "Stopped. Write again to continue.".into(), status: "cancelled", files: Vec::new() })),
             Turn::Stopped { failed: true } => Ok(Some(Reply { text: "The agent could not finish this request. Review the conversation in Cairn.".into(), status: "failed", files: Vec::new() })),
             Turn::Done { delivered, end, run, status } => {
-                // A retried turn answers with its last attempt, not with what a failed one said.
+                // A retried or resumed turn answers with its last attempt.
                 let answered: i64 = db.0.query_row(
-                    "SELECT COALESCE(MAX(id), ?2) FROM events WHERE run_id=?1 AND type='retry.scheduled' AND id>?2 AND id<?3",
+                    "SELECT COALESCE(MAX(id), ?2) FROM events WHERE run_id=?1 AND type IN ('retry.scheduled','chat.wakeup') AND id>?2 AND id<?3",
                     rusqlite::params![run, delivered, end], |row| row.get(0),
                 )?;
                 let final_text: Option<String> = db.0.query_row(

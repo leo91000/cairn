@@ -36,19 +36,24 @@ struct Takeover {
     requested_at: i64,
 }
 
+/// The request that stopped this turn can outlive its wakeup if a message replaces the wait.
+fn takeover_for_turn(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Option<Takeover>> {
+    let Some(takeover) = db.kv_as::<Takeover>(&takeover_key(chat_id))? else {
+        return Ok(None);
+    };
+    let current = Some(takeover.run_id.as_str()) == run["id"].as_str()
+        && takeover.turn_id.as_deref() == run["chatExecution"]["messageId"].as_str();
+    Ok(current.then_some(takeover))
+}
+
 /// The explicit resume requested for the conversation's current wakeup and turn, if any.
 fn takeover(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<Option<Takeover>> {
     let Some(wakeup) = &chat.wakeup else {
         return Ok(None);
     };
-    let Some(takeover) = db.kv_as::<Takeover>(&takeover_key(&chat.id))? else {
-        return Ok(None);
-    };
-    let current = takeover.wakeup_id == wakeup.id
-        && Some(takeover.run_id.as_str()) == run["id"].as_str()
-        && takeover.turn_id.as_deref() == run["chatExecution"]["messageId"].as_str()
-        && takeover.turn_id == wakeup.message_id;
-    Ok(current.then_some(takeover))
+    Ok(takeover_for_turn(db, &chat.id, run)?.filter(|takeover| {
+        takeover.wakeup_id == wakeup.id && takeover.turn_id == wakeup.message_id
+    }))
 }
 
 /// Input the turn claimed, which the agent may have read.
@@ -68,6 +73,25 @@ pub(crate) fn takeover_pending(db: &Db<'_>, chat: &Conversation, run: &Value) ->
     Ok(chat.lifecycle == ConversationLifecycle::Active
         && takeover(db, chat, run)?.is_some()
         && !claimed_input(db, chat)?)
+}
+
+/// The stopped turn never claimed the queued follow-ups. They remain queued even if
+/// a new message supersedes the wakeup while the worker is stopping.
+pub(crate) fn preserves_queue(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
+    Ok(chat.lifecycle == ConversationLifecycle::Active
+        && takeover_for_turn(db, &chat.id, run)?.is_some()
+        && !claimed_input(db, chat)?)
+}
+
+/// Links the terminal event to this wakeup, so a plugin can follow the continuation
+/// once it launches. If Stop or new input replaced the wait, it reports cancellation.
+pub(crate) fn stop_event_payload(db: &Db<'_>, run: &Value) -> Result<Option<Value>> {
+    let run_id = crate::validation::text(run, "id");
+    let Some(chat) = db.conversation_for_run(run_id)? else {
+        return Ok(None);
+    };
+    Ok(takeover_for_turn(db, &chat.id, run)?
+        .map(|takeover| json!({ "waitTakeoverWakeupId": takeover.wakeup_id })))
 }
 
 /// The turn that blocked an explicitly resumed wakeup has ended, and Cairn released it:
@@ -176,13 +200,35 @@ fn turn_activity(
             || (progress.complete && progress.phase == Phase::Tool);
     }
 
+    // An attempt can end without a new turn starting (for example during recovery).
+    // Include a turn's start marker, but never scan earlier attempts for progress.
+    let boundary: Option<(i64, String, i64)> =
+        db.0.prepare_cached(
+            "SELECT id,type,created_at FROM events WHERE run_id=? \
+             AND (type IN ('turn.started','turn.completed','turn.failed') \
+             OR (type='status' AND json_type(payload,'$.attempt')='true')) \
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([run_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    let start = boundary.as_ref().map_or(0, |(id, _, _)| *id);
+    if let Some((_, kind, at)) = boundary
+        && kind == "turn.started"
+    {
+        activity.at = activity.at.max(at);
+    }
+
+    // A fully covered progress clock already ignores duplicate and transport-only item
+    // frames. Fall back to the recorded items only when that coverage is incomplete.
+    let covered = progress.as_ref().is_some_and(|progress| progress.complete);
     let latest: Option<i64> =
         db.0.prepare_cached(
-            "SELECT created_at FROM events WHERE run_id=? AND type IN \
-             ('item.started','item.updated','item.completed','turn.started','turn.waiting',\
-             'engine.retry','provider.limit') ORDER BY id DESC LIMIT 1",
+            "SELECT created_at FROM events WHERE run_id=?1 AND id>?2 \
+             AND (type IN ('turn.waiting','engine.retry','provider.limit') \
+               OR (NOT ?3 AND type IN ('item.started','item.updated','item.completed'))) \
+             ORDER BY id DESC LIMIT 1",
         )?
-        .query_row([run_id], |row| row.get(0))
+        .query_row(rusqlite::params![run_id, start, covered], |row| row.get(0))
         .optional()?;
     if let Some(at) = latest {
         activity.at = activity.at.max(at);
@@ -191,15 +237,6 @@ fn turn_activity(
     if activity.busy || time.saturating_sub(activity.at) < BLOCKED_AFTER_MS {
         return Ok(activity);
     }
-
-    // Only the current turn's records: its start is the latest turn boundary.
-    let start: i64 =
-        db.0.prepare_cached(
-            "SELECT COALESCE(MAX(id),0) FROM events WHERE run_id=? \
-             AND (type IN ('turn.started','turn.completed','turn.failed') \
-             OR (type='status' AND json_type(payload,'$.attempt')='true'))",
-        )?
-        .query_row([run_id], |row| row.get(0))?;
 
     // The engine's latest word in this turn is that it waits for its own background tasks.
     let waiting: Option<Option<String>> =
@@ -225,32 +262,33 @@ fn turn_activity(
     // only when the turn would otherwise block. A subagent ends only with its own status,
     // as in the worker's progress record; a provisional row ends when another replaces it.
     // Items are identified within their parent, as the worker does.
-    let covered = progress.as_ref().is_some_and(|progress| progress.complete);
     if !covered && time.saturating_sub(activity.at) >= activity.patience {
         // One pass over the turn's items: an item is open when a tool started and nothing
         // closed or replaced it since.
         activity.busy = db
             .0
             .prepare_cached(&format!(
-                "WITH items AS (SELECT type, \
+                "WITH items AS (SELECT id, type, \
                    coalesce(json_extract(payload,'$.item.parent_id'),'') AS parent, \
                    json_extract(payload,'$.item.id') AS item, \
                    json_extract(payload,'$.item.type') AS kind, \
                    json_extract(payload,'$.item.status') AS status, \
+                   json_extract(payload,'$.item.resumed') AS resumed, \
                    json_extract(payload,'$.item.replaces_id') AS replaces \
                    FROM events WHERE run_id=?1 AND id>?2 \
                    AND type IN ('item.started','item.updated','item.completed')), \
                  marks AS (SELECT parent, item, \
-                   type='item.started' AND kind IN {TOOL_ITEMS} \
-                     AND coalesce(status,'in_progress') \
-                       NOT IN ('completed','failed','stopped','cancelled') AS opened, \
-                   CASE WHEN kind='subagent' THEN coalesce(status IN ('completed','failed','stopped'),0) \
-                     ELSE type='item.completed' \
-                       OR coalesce(status IN ('completed','failed','stopped','cancelled'),0) END AS closed \
+                   CASE WHEN type='item.started' AND kind IN {TOOL_ITEMS} \
+                     AND coalesce(status,'in_progress') NOT IN ('completed','failed','stopped','cancelled') \
+                     THEN 1 ELSE 0 END AS opened, \
+                   CASE WHEN type='item.updated' AND kind='subagent' \
+                     AND resumed=1 AND status='in_progress' THEN id ELSE 0 END AS reopened, \
+                   CASE WHEN coalesce(status IN ('completed','failed','stopped','cancelled'),0) \
+                     OR (kind<>'subagent' AND type='item.completed') THEN id ELSE 0 END AS closed \
                    FROM items \
-                   UNION ALL SELECT parent, replaces, 0, 1 FROM items WHERE replaces IS NOT NULL) \
+                   UNION ALL SELECT parent, replaces, 0, 0, id FROM items WHERE replaces IS NOT NULL) \
                  SELECT EXISTS(SELECT 1 FROM marks GROUP BY parent, item \
-                   HAVING max(opened)=1 AND max(closed)=0)"
+                   HAVING max(reopened)>max(closed) OR (max(opened)=1 AND max(closed)=0))"
             ))?
             .query_row(rusqlite::params![run_id, start], |row| row.get(0))?;
     }
@@ -475,6 +513,16 @@ fn last_event(db: &Db<'_>, run_id: &str) -> Result<i64> {
         .query_row([run_id], |row| row.get(0))?)
 }
 
+fn wait_events_since(db: &Db<'_>, run_id: &str, previous: i64) -> Result<bool> {
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND id>? \
+             AND type NOT IN ('diagnostic','heartbeat','output','context.usage','engine.notice'))",
+        )?
+        .query_row(rusqlite::params![run_id, previous], |row| row.get(0))?)
+}
+
 fn announced(db: &Db<'_>, chat_id: &str) -> Result<Option<Announcement>> {
     db.kv_as::<Announcement>(&blocked_key(chat_id))
 }
@@ -548,15 +596,20 @@ impl Service {
                     (chat.clone(), run.clone(), run_id.clone(), wakeup_id.clone());
                 move |db| {
                     let last = last_event(db, &run_id)?;
-                    // Nothing happened in the run since an evaluation that is still current.
-                    let current = checks.lock().unwrap().get(&chat.id).is_some_and(|check| {
-                        check.wakeup_id == wakeup_id
-                            && check.last_event == last
+                    // Skip diagnostic-only tails. Advance the cursor so the same tail
+                    // never needs to be scanned again on behalf of this wait.
+                    {
+                        let mut checks = checks.lock().unwrap();
+                        if let Some(check) = checks.get_mut(&chat.id)
+                            && check.wakeup_id == wakeup_id
                             && check.suspended == held
                             && time < check.recheck_at
-                    });
-                    if current {
-                        return Ok(None);
+                            && (check.last_event == last
+                                || !wait_events_since(db, &run_id, check.last_event)?)
+                        {
+                            check.last_event = last;
+                            return Ok(None);
+                        }
                     }
                     let state = resume_state(db, &chat, Some(&run), time)?
                         .filter(|state| state.state == ChatWaitResumeState::Blocked);

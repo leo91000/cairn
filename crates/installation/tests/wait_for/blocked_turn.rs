@@ -299,6 +299,24 @@ async fn recent_progress_restarts_the_delay() {
 }
 
 #[tokio::test]
+async fn replayed_item_snapshots_do_not_reset_the_worker_progress_clock() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let item = json!({
+        "item": { "id": "build", "type": "command_execution", "status": "completed", "exit_code": 0 },
+    });
+    f.record(EventKind::ItemCompleted, item.clone()).await;
+    f.age_events().await;
+    f.progress("provider", true).await;
+
+    // The adapter replayed the same snapshot. The worker did not record progress.
+    f.record(EventKind::ItemUpdated, item).await;
+    let detail = f.tick().await;
+    assert_eq!(detail["waitResume"]["state"], "blocked", "{detail}");
+}
+
+#[tokio::test]
 async fn an_open_tool_keeps_the_turn_active() {
     // An open tool call is real activity, however long it lasts.
     let f = Fixture::new().await;
@@ -379,6 +397,49 @@ async fn a_background_subagent_stays_open_until_its_final_status() {
         .await;
     f.age_events_by(61 * 60_000).await;
     f.progress_by("provider", false, 61 * 60_000).await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
+async fn a_resumed_subagent_stays_open_until_its_new_run_ends() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.progress("provider", false).await;
+    let subagent = |status: &str, run: &str, resumed: bool| {
+        json!({
+            "item": {
+                "id": "helper", "parent_id": "parent", "type": "subagent", "status": status,
+                "run_id": run, "resumed": resumed,
+            },
+        })
+    };
+    f.record(
+        EventKind::ItemStarted,
+        subagent("in_progress", "001", false),
+    )
+    .await;
+    f.record(
+        EventKind::ItemCompleted,
+        subagent("completed", "001", false),
+    )
+    .await;
+    f.record(EventKind::ItemUpdated, subagent("in_progress", "002", true))
+        .await;
+    f.age_events().await;
+    let detail = f.tick().await;
+    assert_eq!(
+        detail["waitResume"]["state"], "waiting_for_turn",
+        "{detail}"
+    );
+    assert_eq!(
+        f.resume_wait(&detail["wakeup"]["id"]).await.0,
+        StatusCode::CONFLICT
+    );
+
+    f.record(EventKind::ItemUpdated, subagent("completed", "002", true))
+        .await;
+    f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
 }
 
@@ -765,6 +826,19 @@ async fn a_restart_while_the_turn_stops_still_resumes_the_wait() {
     assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
     assert!(text(&resumed["run"]["chatExecution"], "text").contains(&job));
     assert_eq!(resumed["paused"], false);
+    // Observers which poll only after the continuation still see the stop boundary.
+    let run = f.run.clone();
+    let stopped_before_resume = restarted.store.read(move |db| {
+        Ok(db.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events stop JOIN events wake ON wake.run_id=stop.run_id
+             WHERE stop.run_id=? AND stop.type='status' AND stop.text='cancelled'
+             AND wake.type='chat.wakeup' AND stop.id<wake.id
+             AND json_extract(stop.payload,'$.waitTakeoverWakeupId')=json_extract(wake.payload,'$.id'))",
+            [run],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }).await.unwrap();
+    assert!(stopped_before_resume);
 }
 
 #[tokio::test]
@@ -815,6 +889,13 @@ async fn a_turn_cairn_suspended_never_blocks_its_wait() {
 #[tokio::test]
 async fn a_message_sent_while_the_turn_stops_starts_the_next_turn_without_replay() {
     let f = Fixture::new().await;
+    let follow_up = id();
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": follow_up, "text": "Also check the logs", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
     f.finished_job().await;
     f.age_wait().await;
     let wakeup = f.tick().await["wakeup"]["id"].clone();
@@ -862,6 +943,13 @@ async fn a_message_sent_while_the_turn_stops_starts_the_next_turn_without_replay
     let next = f.tick().await;
     assert_eq!(next["paused"], false, "{next}");
     assert_eq!(next["run"]["status"], "queued");
-    assert_eq!(next["run"]["chatExecution"]["messageId"], message);
+    assert_eq!(next["run"]["chatExecution"]["messageId"], follow_up);
     assert_eq!(next["run"]["chatExecution"]["recovery"], false);
+    assert!(
+        next["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["id"] == message && entry["status"] == "queued" })
+    );
 }

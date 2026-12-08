@@ -1727,13 +1727,25 @@ fn cancel_recovery(
             ..Default::default()
         },
     )?;
-    if run
-        .retry
+    let payload = db
+        .run(id)?
         .as_ref()
-        .and_then(|retry| retry.next_attempt_at)
-        .is_some()
+        .map(|run| crate::chats::continuation::stop_event_payload(db, run))
+        .transpose()?
+        .flatten();
+    if payload.is_some()
+        || run
+            .retry
+            .as_ref()
+            .and_then(|retry| retry.next_attempt_at)
+            .is_some()
     {
-        db.event(id, &EventKind::Status, RunStatus::Cancelled.as_str(), None)?;
+        db.event(
+            id,
+            &EventKind::Status,
+            RunStatus::Cancelled.as_str(),
+            payload.as_ref(),
+        )?;
     }
     Ok(())
 }
