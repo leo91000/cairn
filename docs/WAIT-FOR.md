@@ -332,7 +332,8 @@ avant son résultat.
 
 L’état reste `waiting_for_turn` tant que le tour a progressé depuis moins de 10 minutes (60
 minutes après que le moteur a annoncé attendre ses propres tâches de fond), qu’un
-outil reste ouvert, qu’un job géré du run tourne encore ou que le tour détient une
+outil reste ouvert ou que ses arguments arrivent encore, qu’un job géré du run
+tourne encore ou que le tour détient une
 entrée réclamée (seul Stop s’applique alors), puis `blocked`. Arrêter le
 tour arrêterait aussi ce job : la reprise n’est donc pas proposée tant qu’il tourne.
 Une pause de la conversation retient la reprise demandée (`stopping`) jusqu’à sa levée.

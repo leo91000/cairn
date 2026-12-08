@@ -509,18 +509,42 @@ else {
 
     if (prompt === 'fixture:blocked-wait') {
       out(value)
-      const report = () => {
-        if (!existsSync(path.join(process.cwd(), 'finish-provider-reply'))) {
-          setTimeout(report, 20)
-          return
-        }
+      const afterMarker = (marker, callback) => {
+        if (existsSync(path.join(process.cwd(), marker)))
+          callback()
+        else
+          setTimeout(afterMarker, 20, marker, callback)
+      }
 
+      const report = () => {
         const id = `assistant-${process.pid}-${++serial}`
         const text = 'The measurement finished and its checks passed.'
         out({ type: 'assistant', message: { id, content: [{ type: 'text', text }] } })
+        afterMarker('start-provider-tool-input', () => {
+          const id = `assistant-${process.pid}-${++serial}`
+          out({ type: 'stream_event', event: { type: 'message_start', message: { id } } })
+          out({
+            type: 'stream_event',
+            event: {
+              type: 'content_block_start',
+              index: 0,
+              content_block: {
+                type: 'tool_use',
+                id: 'tool-fixture',
+                name: 'Bash',
+                input: {},
+              },
+            },
+          })
+          out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"command":"partial-argument-fixture' } } })
+          afterMarker('stop-provider-tool-input', () => {
+            out({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
+            out({ type: 'stream_event', event: { type: 'message_stop' } })
+          })
+        })
       }
 
-      report()
+      afterMarker('finish-provider-reply', report)
       return
     }
 

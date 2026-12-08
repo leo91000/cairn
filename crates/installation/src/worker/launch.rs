@@ -482,6 +482,7 @@ impl Execution<'_> {
                 "sideQuestions": null,
                 "sideQuestionsCompacting": null,
                 "providerBackgroundTasks": null,
+                "providerToolInput": null,
                 "sideQuestionsClosed": null,
             })),
             ..Default::default()

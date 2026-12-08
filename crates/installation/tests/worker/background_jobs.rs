@@ -1089,32 +1089,58 @@ async fn claude_without_a_terminal_frame_stops_before_resuming_its_job_wait() {
     let token = text(&relay, "value");
     let client = reqwest::Client::new();
     let chat_url = format!("{}/api/chats/{chat}", fixture.url);
-    eventually(
-        WORKER_FIXTURE_TIMEOUT,
-        Duration::from_millis(30),
-        async || {
-            let detail: Value = client
-                .get(&chat_url)
-                .header("x-test-relay-token", token)
-                .send()
-                .await
-                .unwrap()
-                .error_for_status()
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
-            (detail["waitResume"]["state"] == "blocked").then_some(())
-        },
-    )
-    .await;
-    let response = client
-        .post(format!("{chat_url}/wait/resume"))
-        .header("x-test-relay-token", token)
-        .json(&json!({ "wakeupId": wake }))
-        .send()
+    let wait_state = async |expected: &str| {
+        eventually(
+            WORKER_FIXTURE_TIMEOUT,
+            Duration::from_millis(30),
+            async || {
+                let detail: Value = client
+                    .get(&chat_url)
+                    .header("x-test-relay-token", token)
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                (detail["waitResume"]["state"] == expected).then_some(())
+            },
+        )
+        .await;
+    };
+    let resume = || {
+        client
+            .post(format!("{chat_url}/wait/resume"))
+            .header("x-test-relay-token", token)
+            .json(&json!({ "wakeupId": wake }))
+    };
+    wait_state("blocked").await;
+
+    // A real partial input stream can begin after the client reads "blocked".
+    let workspace = Path::new(text(&active, "workspace"));
+    tokio::fs::write(workspace.join("start-provider-tool-input"), "")
         .await
         .unwrap();
+    fixture
+        .until(&run, |run| run["providerToolInput"]["active"] == true)
+        .await;
+    wait_state("waiting_for_turn").await;
+    let refused = resume().send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(service.store.run(&run).await.unwrap()["cancelRequestedAt"].is_null());
+    tokio::fs::write(workspace.join("stop-provider-tool-input"), "")
+        .await
+        .unwrap();
+    fixture
+        .until(&run, |run| run["providerToolInput"]["active"] == false)
+        .await;
+    wait_state("waiting_for_turn").await;
+    fixture.clock.as_mut().unwrap().advance(11 * 60_000);
+    wait_state("blocked").await;
+
+    let response = resume().send().await.unwrap();
     let status = response.status();
     let stopping: Value = response.json().await.unwrap();
     assert_eq!(status, StatusCode::OK, "{stopping}");
@@ -1163,6 +1189,12 @@ async fn claude_without_a_terminal_frame_stops_before_resuming_its_job_wait() {
         .find(|event| event.kind == cairn_contracts::EventKind::TurnCompleted)
         .unwrap();
     assert!(stopped.id < woke.id && woke.id < completed.id, "{events:?}");
+    assert!(!events.iter().any(|event| {
+        event
+            .payload
+            .as_ref()
+            .is_some_and(|payload| payload.get().contains("partial-argument-fixture"))
+    }));
     fixture.stop(false).await;
 }
 

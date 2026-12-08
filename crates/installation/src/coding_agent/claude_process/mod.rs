@@ -84,6 +84,8 @@ struct Turn<'a> {
     tool_notices: HashSet<String>,
     /// Streamed blocks of the current message, by index.
     streams: HashMap<usize, Value>,
+    /// Blocks still streaming tool arguments. Only the tool IDs are retained here.
+    tool_inputs: HashMap<usize, String>,
     /// Content blocks seen per assistant message.
     blocks: HashMap<String, usize>,
     stream_message: String,
@@ -796,6 +798,9 @@ impl Turn<'_> {
             *next += 1;
             let planning = self.plan["planning"] == true;
             let Some(mut item) = item(block, &message, index, planning) else {
+                if block["type"] == "server_tool_use" {
+                    self.finish_tool_input(&message, text(block, "id")).await?;
+                }
                 continue;
             };
             if item["type"] == "proposed_plan" {
@@ -824,15 +829,19 @@ impl Turn<'_> {
                     .insert(text(&item, "id").into(), text(block, "name").into());
             }
             // The plan counts once Claude Code accepts it, with the call's result.
-            if item["type"] == "todo_list" {
-                continue;
+            if item["type"] != "todo_list" {
+                let kind = if running {
+                    "item.started"
+                } else {
+                    "item.completed"
+                };
+                self.emit(json!({ "type": kind, "item": item })).await?;
             }
-            let kind = if running {
-                "item.started"
-            } else {
-                "item.completed"
-            };
-            self.emit(json!({ "type": kind, "item": item })).await?;
+            // Some CLI responses deliver the complete block directly. Close
+            // the partial stream after publishing the running tool itself.
+            if running {
+                self.finish_tool_input(&message, text(&item, "id")).await?;
+            }
         }
         Ok(())
     }
@@ -1069,18 +1078,42 @@ impl Turn<'_> {
             .await
     }
 
+    async fn finish_tool_input(&mut self, message: &str, tool_id: &str) -> Result<()> {
+        if message == self.stream_message && !self.tool_inputs.is_empty() {
+            self.tool_inputs.retain(|_, id| id != tool_id);
+            self.report_tool_input_change(true).await?;
+        }
+        Ok(())
+    }
+
+    async fn report_tool_input_change(&self, was_active: bool) -> Result<()> {
+        let active = !self.tool_inputs.is_empty();
+        if active != was_active {
+            self.emit(json!({ "type": "chat.tool_input", "active": active }))
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn on_stream_event(&mut self, event: &Value) -> Result<()> {
         let index = event["index"].as_u64().unwrap_or(0) as usize;
+        let was_active = !self.tool_inputs.is_empty();
         match text(event, "type") {
             "message_start" => {
                 self.waiting_for_background = false;
                 self.answered = true;
                 self.stream_message = text(&event["message"], "id").into();
                 self.streams.clear();
+                self.tool_inputs.clear();
             }
             "content_block_start" => {
+                let block = &event["content_block"];
+                if matches!(text(block, "type"), "tool_use" | "server_tool_use") {
+                    self.tool_inputs.insert(index, text(block, "id").into());
+                    return self.report_tool_input_change(was_active).await;
+                }
                 let Some(item) = item(
-                    &event["content_block"],
+                    block,
                     &self.stream_message,
                     index,
                     self.plan["planning"] == true,
@@ -1109,9 +1142,13 @@ impl Turn<'_> {
                 self.emit(json!({ "type": "item.updated", "item": item }))
                     .await?;
             }
+            "content_block_stop" => {
+                self.tool_inputs.remove(&index);
+            }
+            "message_stop" => self.tool_inputs.clear(),
             _ => {}
         }
-        Ok(())
+        self.report_tool_input_change(was_active).await
     }
 
     async fn on_control_request(&mut self, value: &Value) -> Result<()> {
@@ -1550,6 +1587,7 @@ pub async fn run(
         api_error: String::new(),
         tool_notices: HashSet::new(),
         streams: HashMap::new(),
+        tool_inputs: HashMap::new(),
         blocks: HashMap::new(),
         stream_message: String::new(),
         last: String::new(),

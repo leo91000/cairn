@@ -688,18 +688,15 @@ async fn handle_chat_control(
             s.side_questions_compacting(id, event["compacting"] != false)
                 .await?;
         }
-        "chat.background_tasks" => {
-            s.store
-                .update_run_boundary(
-                    id,
-                    json!({
-                        "providerBackgroundTasks": {
-                            "active": event["active"] == true,
-                            "changedAt": now(),
-                        },
-                    }),
-                )
-                .await?;
+        "chat.background_tasks" | "chat.tool_input" => {
+            let field = if event["type"] == "chat.tool_input" {
+                "providerToolInput"
+            } else {
+                "providerBackgroundTasks"
+            };
+            let mut boundary = json!({});
+            boundary[field] = json!({ "active": event["active"] == true, "changedAt": now() });
+            s.store.update_run_boundary(id, boundary).await?;
         }
         // Answers come from the live context, which can hold output Cairn masks elsewhere.
         "chat.side.answered" | "chat.side.failed" => {

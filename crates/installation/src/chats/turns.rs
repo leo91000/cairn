@@ -729,6 +729,7 @@ pub(super) fn continue_run(
             "sideQuestions": null,
             "sideQuestionsCompacting": null,
             "providerBackgroundTasks": null,
+            "providerToolInput": null,
             "sideQuestionsClosed": null,
         })),
         ..Default::default()
