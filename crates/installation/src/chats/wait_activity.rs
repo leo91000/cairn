@@ -96,6 +96,7 @@ pub(crate) fn bind(db: &Db<'_>, chat_id: &str, wakeup: Option<&ChatWakeup>) -> R
     let mut statement = db.0.prepare_cached(
         "SELECT type,payload,created_at FROM events WHERE run_id=? AND id>?
          AND (type IN ('item.started','item.updated','item.completed','turn.waiting','engine.retry','provider.limit')
+              OR (type='error' AND json_type(payload,'$.willRetry')='true')
               OR json_type(payload,'$.waitToolStructureLost')='true'
               OR (instr(type,'[redacted]')>0 AND json_type(payload,'$.item')='object'))
          ORDER BY id",
@@ -123,6 +124,7 @@ pub(crate) fn record(
     let kind = kind.as_str();
     let opaque_tool = payload.is_some_and(|value| opaque_tool_structure(kind, value));
     if !opaque_tool
+        && !codex_retry(kind, payload)
         && !matches!(
             kind,
             "item.started"
@@ -188,6 +190,7 @@ fn apply(db: &Db<'_>, run_id: &str, kind: &str, payload: Option<&Value>, time: i
             )?.execute(params![time, !tasks.is_empty(), fingerprint, run_id])?;
         }
         "engine.retry" | "provider.limit" => mark(db, run_id, time)?,
+        "error" if codex_retry(kind, payload) => mark(db, run_id, time)?,
         _ => {
             if let Some(payload) = payload {
                 record_item(db, run_id, kind, &payload["item"], time)?;
@@ -195,6 +198,10 @@ fn apply(db: &Db<'_>, run_id: &str, kind: &str, payload: Option<&Value>, time: i
         }
     }
     Ok(())
+}
+
+fn codex_retry(kind: &str, payload: Option<&Value>) -> bool {
+    kind == "error" && payload.is_some_and(|value| value["willRetry"] == true)
 }
 
 #[derive(Default, PartialEq)]

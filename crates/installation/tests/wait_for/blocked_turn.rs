@@ -304,6 +304,29 @@ async fn recent_progress_restarts_the_delay() {
 }
 
 #[tokio::test]
+async fn a_codex_reconnect_counts_as_progress_for_a_live_or_seeded_wait() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let error = EventKind::from_adapter("error");
+    f.record(error.clone(), json!({ "willRetry": false })).await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+
+    f.record(error, json!({ "willRetry": true })).await;
+    let waiting = f.tick().await;
+    assert_eq!(waiting["waitResume"]["state"], "waiting_for_turn");
+    assert_eq!(
+        f.resume_wait(&waiting["wakeup"]["id"]).await.0,
+        StatusCode::CONFLICT
+    );
+
+    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
+    chat["wakeup"]["id"] = id().into();
+    f.s.store.save_conversation_boundary(chat).await.unwrap();
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+}
+
+#[tokio::test]
 async fn replayed_item_snapshots_do_not_reset_the_worker_progress_clock() {
     let f = Fixture::new().await;
     f.finished_job().await;
@@ -737,6 +760,84 @@ async fn an_accepted_resume_stays_pending_if_the_saved_environment_is_lost() {
             .unwrap();
     assert_eq!(log_tail, "backend: 3152 tests passed");
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn retirement_displays_the_frozen_group_result_with_current_access() {
+    let f = Fixture::new().await;
+    let target = f.target().await;
+    let target = text(&target, "id");
+    f.github_state("completed", Some("success"), 0);
+    wait_for::schedule(
+        &f.s,
+        &f.token,
+        &json!({
+            "conditions": [f.github_condition(), { "type": "run_finished", "runId": target }],
+            "mode": "all",
+            "timeoutSeconds": 420,
+            "reason": "Wait for results",
+        }),
+    )
+    .await
+    .unwrap();
+    f.age_wait().await;
+    f.s.store
+        .change_run(
+            target,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                finished_at: Some(Some(now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+
+    f.s.store
+        .change_run(
+            target,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                finished_at: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                session_id: Some(None),
+                workspace: Some(None),
+                boundary: Some(json!({ "environmentState": "expired" })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    connections::set_enabled(
+        &f.s,
+        "github",
+        &f.instance,
+        &cairn_contracts::PluginEnabledInput { enabled: false },
+    )
+    .await
+    .unwrap();
+
+    let detail = f.tick().await;
+    assert_eq!(detail["waitResume"]["state"], "environment_lost");
+    let result = &detail["wakeup"]["observation"];
+    assert_eq!(result["members"][0]["result"]["state"], "unavailable");
+    assert!(result["members"][0]["result"]["pluginResult"].is_null());
+    assert_eq!(result["members"][1]["result"]["runId"], target);
+    assert_eq!(result["members"][1]["result"]["status"], "succeeded");
+    assert_eq!(
+        detail["wakeup"]["members"][1]["observation"],
+        result["members"][1]["result"]
+    );
 }
 
 #[tokio::test]

@@ -6,7 +6,10 @@ use crate::{
     service::Service,
     store::Db,
 };
-use cairn_contracts::{ChatWaitResume, ChatWaitResumeState, ConversationLifecycle, MessageStatus};
+use cairn_contracts::{
+    ChatWaitResume, ChatWaitResumeState, ChatWakeup, ConversationLifecycle, MessageStatus,
+    PluginWaitData, WaitCondition, WaitObservation,
+};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -52,7 +55,16 @@ fn takeover(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<Option<Take
     let Some(wakeup) = &chat.wakeup else {
         return Ok(None);
     };
-    Ok(takeover_for_turn(db, &chat.id, run)?.filter(|takeover| {
+    takeover_for_wakeup(db, &chat.id, run, wakeup)
+}
+
+fn takeover_for_wakeup(
+    db: &Db<'_>,
+    chat_id: &str,
+    run: &Value,
+    wakeup: &ChatWakeup,
+) -> Result<Option<Takeover>> {
+    Ok(takeover_for_turn(db, chat_id, run)?.filter(|takeover| {
         takeover.wakeup_id == wakeup.id && takeover.turn_id == wakeup.message_id
     }))
 }
@@ -97,19 +109,64 @@ pub(crate) fn retirement_blocks_wait(
             || accepted_resume(db, chat, run)?))
 }
 
-/// Draw the outcome beside a retired wait without exposing the worker's log
-/// tail on conversation read surfaces. The stored job receipt is untouched.
-pub(super) fn retired_job_outcomes(
-    db: &Db<'_>,
-    run: &Value,
-    wakeup: &mut cairn_contracts::ChatWakeup,
-) {
-    use cairn_contracts::{PluginWaitData, WaitCondition, WaitObservation};
-    let display = |job: &str| {
-        let recorded = crate::worker::jobs::result(db, run, job, false)
+/// Display the accepted result even if a dependency started another turn while
+/// the old environment was being retired. Job output stays in the full receipt.
+pub(super) fn retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: &mut ChatWakeup) {
+    let accepted = takeover_for_wakeup(db, chat_id, run, wakeup)
+        .ok()
+        .flatten()
+        .and_then(|takeover| {
+            super::wait_for::validate_frozen_observation(db, run, wakeup, takeover.observation).ok()
+        })
+        .and_then(|value| serde_json::from_value::<WaitObservation>(value).ok());
+    if let Some(mut accepted) = accepted {
+        summarize_retired_outcome(&mut accepted);
+        if let Some(members) = &mut wakeup.members {
+            for (index, member) in members.iter_mut().enumerate() {
+                member.observation = accepted
+                    .members
+                    .as_ref()
+                    .and_then(|members| members.get(index))
+                    .and_then(|member| member.result.as_deref())
+                    .cloned();
+            }
+        }
+        wakeup.progress.observation = Some(accepted);
+        return;
+    }
+
+    let job_outcome = |job: &str| {
+        crate::worker::jobs::result(db, run, job, false)
             .ok()
-            .flatten()?;
-        let data = recorded.job_result?;
+            .flatten()
+    };
+    match &wakeup.condition {
+        Some(WaitCondition::JobFinished { job_id }) if wakeup.progress.observation.is_none() => {
+            wakeup.progress.observation = job_outcome(job_id);
+        }
+        Some(WaitCondition::Group { conditions, .. }) => {
+            if let Some(members) = &mut wakeup.members {
+                for (condition, member) in conditions.iter().zip(members) {
+                    if let WaitCondition::JobFinished { job_id } = condition
+                        && member.observation.is_none()
+                    {
+                        member.observation = job_outcome(job_id);
+                    }
+                    if let Some(observation) = &mut member.observation {
+                        summarize_retired_outcome(observation);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if let Some(observation) = &mut wakeup.progress.observation {
+        summarize_retired_outcome(observation);
+    }
+}
+
+fn summarize_retired_outcome(observation: &mut WaitObservation) {
+    if let Some(data) = observation.job_result.take() {
         let mut public = std::collections::BTreeMap::new();
         if let Some(state) = data.0.get("state") {
             public.insert("state".to_owned(), state.clone());
@@ -125,30 +182,21 @@ pub(super) fn retired_job_outcomes(
                 .collect::<serde_json::Map<_, _>>();
             public.insert("receipt".to_owned(), Value::Object(summary));
         }
-        Some(WaitObservation {
-            state: recorded.state,
-            kind: recorded.kind,
-            job_id: recorded.job_id,
+        *observation = WaitObservation {
+            state: std::mem::take(&mut observation.state),
+            kind: observation.kind.take(),
+            job_id: observation.job_id.take(),
             job_result: Some(PluginWaitData(public)),
             ..Default::default()
-        })
-    };
-    match &wakeup.condition {
-        Some(WaitCondition::JobFinished { job_id }) if wakeup.progress.observation.is_none() => {
-            wakeup.progress.observation = display(job_id);
+        };
+    }
+    if let Some(members) = &mut observation.members {
+        for result in members
+            .iter_mut()
+            .filter_map(|member| member.result.as_deref_mut())
+        {
+            summarize_retired_outcome(result);
         }
-        Some(WaitCondition::Group { conditions, .. }) => {
-            if let Some(members) = &mut wakeup.members {
-                for (condition, member) in conditions.iter().zip(members) {
-                    if let WaitCondition::JobFinished { job_id } = condition
-                        && member.observation.is_none()
-                    {
-                        member.observation = display(job_id);
-                    }
-                }
-            }
-        }
-        _ => {}
     }
 }
 

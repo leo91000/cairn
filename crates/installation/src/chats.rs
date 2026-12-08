@@ -322,7 +322,7 @@ fn conversation_view_with_run(
             resume.state == cairn_contracts::ChatWaitResumeState::EnvironmentLost
         })
     {
-        continuation::retired_job_outcomes(db, run, wakeup);
+        continuation::retired_outcomes(db, &chat.id, run, wakeup);
     }
     let mut view = Chat {
         next_selection: None,
