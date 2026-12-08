@@ -167,16 +167,25 @@ fn apply(db: &Db<'_>, run_id: &str, kind: &str, payload: Option<&Value>, time: i
                 0
             };
             db.0.prepare_cached(
-                "UPDATE wait_turn_activity SET advanced_at=0,marker_at=?,background=0,tool_structure_lost=0 WHERE run_id=?",
-            )?.execute(params![at, run_id])?;
+                "UPDATE wait_turn_activity SET advanced_at=0,marker_at=?,background=0,
+                 background_fingerprint=NULL,tool_structure_lost=0 WHERE run_id=?",
+            )?
+            .execute(params![at, run_id])?;
         }
         "turn.waiting" => {
-            let background = payload
+            let mut tasks: Vec<_> = payload
                 .and_then(|value| value["tasks"].as_array())
-                .is_some_and(|tasks| !tasks.is_empty());
+                .into_iter()
+                .flatten()
+                .map(Value::to_string)
+                .collect();
+            tasks.sort_unstable();
+            tasks.dedup();
+            let fingerprint = crate::auth::hex_digest(&serde_json::to_string(&tasks)?);
             db.0.prepare_cached(
-                "UPDATE wait_turn_activity SET marker_at=max(marker_at,?),background=? WHERE run_id=?",
-            )?.execute(params![time, background, run_id])?;
+                "UPDATE wait_turn_activity SET marker_at=max(marker_at,?1),background=?2,background_fingerprint=?3
+                 WHERE run_id=?4 AND background_fingerprint IS NOT ?3",
+            )?.execute(params![time, !tasks.is_empty(), fingerprint, run_id])?;
         }
         "engine.retry" | "provider.limit" => mark(db, run_id, time)?,
         _ => {

@@ -2259,6 +2259,7 @@ mod tests {
                     antigravity_paid_outcome: false,
                     antigravity_probe_failed: false,
                     completed: false,
+                    finalizing: true,
                     progress_complete: true,
                     last_message: None,
                 },
@@ -2337,6 +2338,7 @@ mod tests {
                         ..Default::default()
                     }),
                     completed: false,
+                    finalizing: false,
                     failure: None,
                     antigravity_quota_refusal: false,
                     antigravity_retry: None,

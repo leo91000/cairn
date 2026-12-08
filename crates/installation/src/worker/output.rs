@@ -839,6 +839,7 @@ async fn store_event(
                         || event["error"]["code"] == crate::antigravity::PREFLIGHT_FAILED_CODE),
                 antigravity_probe_failed,
                 completed,
+                finalizing: completed || provider_failure || controller_failure,
                 progress_complete: super::progress::same_semantics(event, stored),
                 last_message: message,
             },

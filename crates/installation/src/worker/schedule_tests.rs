@@ -3262,6 +3262,7 @@ async fn intact_provider_failure_is_paid_after_restart_without_controller_charge
                     antigravity_paid_outcome: false,
                     antigravity_probe_failed: false,
                     completed: false,
+                    finalizing: true,
                     progress_complete: true,
                     last_message: None,
                 },

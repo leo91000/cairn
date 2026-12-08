@@ -1546,6 +1546,7 @@ pub struct EventChanges {
     pub antigravity_paid_outcome: bool,
     pub antigravity_probe_failed: bool,
     pub completed: bool,
+    pub finalizing: bool,
     pub progress_complete: bool,
     pub last_message: Option<String>,
 }
@@ -1787,9 +1788,9 @@ impl Checkpoint {
             && (refusal_id.is_none() || refusal_id != state.antigravity_account_refusal);
         let mut progress = state.progress.clone();
         let progress_changed = progress.as_mut().is_some_and(|progress| {
-            // This completion came from the original adapter frame. A
+            // This terminal evidence came from the original adapter frame. A
             // redacted journal must not hide that the worker is finalizing.
-            let finalizing = changes.completed && progress.mark_finalizing(now());
+            let finalizing = changes.finalizing && progress.mark_finalizing(now());
             if !changes.progress_complete {
                 return progress.mark_incomplete() || finalizing;
             }

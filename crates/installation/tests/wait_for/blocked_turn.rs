@@ -665,6 +665,48 @@ async fn announced_background_tasks_get_a_longer_bounded_delay() {
 }
 
 #[tokio::test]
+async fn repeated_background_wait_snapshots_do_not_extend_the_delay() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    let unchanged = json!({ "tasks": [{ "id": "build", "description": "Build" }] });
+    f.record(EventKind::TurnWaiting, unchanged.clone()).await;
+    f.age_wait_by(61 * 60_000).await;
+    f.age_events_by(61 * 60_000).await;
+    f.record(EventKind::TurnWaiting, unchanged).await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+
+    f.record(
+        EventKind::TurnWaiting,
+        json!({ "tasks": [{ "id": "test", "description": "Tests" }] }),
+    )
+    .await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+}
+
+#[tokio::test]
+async fn a_background_control_update_allows_a_second_blocked_announcement() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait_by(2 * IDLE_MS).await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+    f.tick().await;
+    assert_eq!(f.blocked_announcements().await.len(), 1);
+
+    let update = |at| json!({ "providerBackgroundTasks": { "active": false, "changedAt": at } });
+    f.s.store
+        .update_run_boundary(&f.run, update(now()))
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.s.store
+        .update_run_boundary(&f.run, update(now() - IDLE_MS))
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+    assert_eq!(f.blocked_announcements().await.len(), 2);
+}
+
+#[tokio::test]
 async fn a_background_subagent_stays_open_until_its_final_status() {
     // A background subagent's progress after the engine's announcement keeps that patience,
     // and its completion frame without a final status does not close it.

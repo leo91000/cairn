@@ -528,6 +528,8 @@ pub(crate) struct WaitCheck {
     last_event: i64,
     /// A suspension starts or ends without an event.
     suspended: bool,
+    /// The Claude control channel updates this without a journal event.
+    background: Value,
     recheck_at: i64,
 }
 
@@ -646,6 +648,7 @@ impl Service {
                         if let Some(check) = checks.get_mut(&chat.id)
                             && check.wakeup_id == wakeup_id
                             && check.suspended == held
+                            && check.background == run["providerBackgroundTasks"]
                             && time < check.recheck_at
                             && (check.last_event == last
                                 || !wait_events_since(db, &run_id, check.last_event)?)
@@ -703,6 +706,7 @@ impl Service {
                 wakeup_id,
                 last_event: last,
                 suspended: held,
+                background: run["providerBackgroundTasks"].clone(),
                 recheck_at: if confirmed {
                     i64::MAX
                 } else {

@@ -68,28 +68,41 @@ async fn background_work_is_observed_before_the_adapter_reports_a_turn_result() 
 }
 
 #[tokio::test]
-async fn a_masked_completion_still_marks_the_worker_as_finalizing() {
-    let mut f = Fixture::new().await;
-    f.bind_progress().await;
-    record(
-        &f.service,
-        &Output::new(false, json!({ "type": "turn.completed" }).to_string()),
-        &f.checkpoint,
-        Attempt::default(),
-        &["turn.completed".into()],
-        &mut f.log_total,
-        &mut f.activity,
-    )
-    .await
-    .unwrap();
-    let progress = f.checkpoint.snapshot().await.progress.unwrap();
-    assert_eq!(progress.phase, crate::worker::progress::Phase::Finalizing);
-    assert!(
-        !f.events()
-            .await
-            .iter()
-            .any(|event| event.to_string().contains("turn.completed"))
-    );
+async fn masked_terminal_frames_still_mark_the_worker_as_finalizing() {
+    for kind in ["turn.completed", "turn.failed", "runner.failed"] {
+        let mut f = Fixture::new().await;
+        f.bind_progress().await;
+        record(
+            &f.service,
+            &Output::new(
+                false,
+                json!({
+                    "type": kind,
+                    "error": { "message": "Fixture terminal frame" },
+                })
+                .to_string(),
+            ),
+            &f.checkpoint,
+            Attempt::default(),
+            &[kind.into()],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+        let progress = f.checkpoint.snapshot().await.progress.unwrap();
+        assert_eq!(
+            progress.phase,
+            crate::worker::progress::Phase::Finalizing,
+            "{kind}"
+        );
+        assert!(
+            !f.events()
+                .await
+                .iter()
+                .any(|event| event.to_string().contains(kind))
+        );
+    }
 }
 
 #[tokio::test]
