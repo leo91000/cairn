@@ -459,6 +459,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             binary: String::new(),
             args: Vec::new(),
             prompt: String::new(),
+            wait_input: None,
         };
         let stop = async {
             if shutdown_while_waiting {
@@ -2178,6 +2179,7 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
             binary: "/nonexistent-revoked-agent".into(),
             args: vec![],
             prompt: String::new(),
+            wait_input: None,
         };
         let error = execution
             .supervise(&workspace, launch, &mut 0, false, false, false)

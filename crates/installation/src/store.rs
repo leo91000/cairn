@@ -1447,7 +1447,8 @@ mod schema_tests {
 
         let old = Connection::open(root.path().join("manager.db")).unwrap();
         old.execute_batch(
-            "DROP TABLE wait_turn_items; DROP TABLE wait_turn_activity; PRAGMA user_version=41;",
+            "DROP TABLE wait_turn_items; DROP TABLE wait_turn_activity;
+             DROP TABLE wait_observation_sources; PRAGMA user_version=41;",
         )
         .unwrap();
         drop(old);

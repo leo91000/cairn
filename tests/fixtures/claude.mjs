@@ -638,6 +638,19 @@ else {
       }
 
       stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: ' continues' } })
+      const tool = {
+        type: 'tool_use',
+        id: 'replayed-tool',
+        name: 'Bash',
+        input: {},
+      }
+      for (let attempt = 0; attempt < 3; attempt++) {
+        stream({ type: 'message_start', message: { id: 'replayed-tool-message' } })
+        stream({ type: 'content_block_start', index: 0, content_block: tool })
+        stream({ type: 'content_block_stop', index: 0 })
+        stream({ type: 'message_stop' })
+      }
+
       complete('This different reply completes the turn', false, correlation)
       return
     }

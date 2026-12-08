@@ -232,6 +232,7 @@ struct Launch {
     binary: String,
     args: Vec<String>,
     prompt: String,
+    wait_input: Option<crate::chats::continuation::WaitInputAuthorization>,
 }
 
 #[derive(Default)]
@@ -1002,6 +1003,7 @@ impl Execution<'_> {
             binary: adapter.binary(&s.config).to_owned(),
             args: Vec::new(),
             prompt: self.prompt(resume).await?,
+            wait_input: None,
         };
         self.observation = match self.account.as_ref() {
             Some(account) => {

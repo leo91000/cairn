@@ -1213,7 +1213,14 @@ mod tests {
                 let mut profile = crate::agent_fixture::profile(json!({ "id": agent }))?;
                 profile.settings.plugins = vec![id.clone()];
                 db.save_agent(&profile)?;
-                let run = json!({ "snapshot": { "agent": { "id": agent } } });
+                let run = db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "status": "running",
+                    "snapshot": { "agent": { "id": agent } },
+                    "chatExecution": { "messageId": "wake", "text": "Resume the wait" },
+                    "waitInputId": "wake",
+                }))?;
                 let condition = json!({ "type": "fixture_ready", "pluginId": "fixture" });
                 let source = ObservationSource {
                     agent: agent.clone(),
@@ -1229,15 +1236,65 @@ mod tests {
                     }),
                 };
                 source.authorize(db, &run, &condition)?;
+                let source_condition = crate::waits::condition_from_wire(&condition)?;
+                let observed = Observed {
+                    result: Some(json!({
+                        "type": "fixture_ready", "pluginId": "fixture", "state": "completed",
+                        "data": "private fixture result",
+                    })),
+                    display: None,
+                    check_after: None,
+                    source: Some(source),
+                };
+                crate::waits::record_observation_source(
+                    db,
+                    &run,
+                    "wake",
+                    &source_condition,
+                    &observed,
+                )?;
+                let observation =
+                    crate::waits::observed_from_wire(observed.result.as_ref().unwrap())?;
+                db.event(
+                    "run",
+                    &cairn_contracts::EventKind::ChatWakeup,
+                    "",
+                    Some(&json!({
+                        "id": "wake", "messageId": "previous", "reason": "Wait", "seconds": 1,
+                        "createdAt": 1, "wakeAt": 1001, "condition": source_condition,
+                        "observation": observation,
+                    })),
+                )?;
+                let mut prepared = run.clone();
+                let authorization =
+                    crate::chats::continuation::append_wait_input(db, &mut prepared)?.unwrap();
+                assert!(
+                    text(&prepared["chatExecution"], "text").contains("private fixture result")
+                );
+                authorization.authorize(db, &run)?;
                 db.activate_plugin_version("fixture", "2", &"2".repeat(64), true)?;
                 assert!(
                     access(db, &run, &condition).is_ok(),
                     "full instance grant remains"
                 );
                 assert_eq!(
-                    source.authorize(db, &run, &condition).unwrap_err().status,
+                    observed
+                        .source
+                        .as_ref()
+                        .unwrap()
+                        .authorize(db, &run, &condition)
+                        .unwrap_err()
+                        .status,
                     403
                 );
+                assert_eq!(authorization.authorize(db, &run).unwrap_err().status, 409);
+                let mut refreshed = run.clone();
+                let current =
+                    crate::chats::continuation::append_wait_input(db, &mut refreshed)?.unwrap();
+                assert!(
+                    !text(&refreshed["chatExecution"], "text").contains("private fixture result")
+                );
+                current.authorize(db, &run)?;
                 Ok(())
             })
             .await

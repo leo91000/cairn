@@ -41,6 +41,11 @@ struct UnprojectedTool {
     active: bool,
 }
 
+struct ToolInput {
+    id: String,
+    active: bool,
+}
+
 /// One execution: the messages submitted to Claude Code and what it reported back.
 struct Turn<'a> {
     plan: &'a Value,
@@ -91,8 +96,9 @@ struct Turn<'a> {
     streams: HashMap<usize, Value>,
     /// Published byte counts by message and block index survive a stream replay.
     streamed_bytes: HashMap<String, HashMap<usize, usize>>,
-    /// Blocks still streaming tool arguments. Only the tool IDs are retained here.
-    tool_inputs: HashMap<usize, String>,
+    /// Argument streams by message and block index. Settled slots prevent a
+    /// replayed provider block from appearing to open new work.
+    tool_inputs: HashMap<String, HashMap<usize, ToolInput>>,
     /// Calls that do not have an open item in the journal. Keep settled IDs so
     /// a complete assistant frame cannot reopen a tool that settled in its stream.
     unprojected_tools: HashMap<String, UnprojectedTool>,
@@ -697,7 +703,7 @@ impl Turn<'_> {
             }
             let id = text(block, "tool_use_id");
             if !id.is_empty() {
-                self.tool_inputs.retain(|_, tool| tool != id);
+                self.settle_tool_inputs(id);
             }
             if let Some(tool) = self.unprojected_tools.get_mut(id) {
                 tool.active = false;
@@ -1192,8 +1198,18 @@ impl Turn<'_> {
     }
 
     fn finish_tool_input(&mut self, message: &str, tool_id: &str) {
-        if message == self.stream_message {
-            self.tool_inputs.retain(|_, id| id != tool_id);
+        if let Some(inputs) = self.tool_inputs.get_mut(message) {
+            for input in inputs.values_mut().filter(|input| input.id == tool_id) {
+                input.active = false;
+            }
+        }
+    }
+
+    fn settle_tool_inputs(&mut self, tool_id: &str) {
+        for inputs in self.tool_inputs.values_mut() {
+            for input in inputs.values_mut().filter(|input| input.id == tool_id) {
+                input.active = false;
+            }
         }
     }
 
@@ -1266,7 +1282,7 @@ impl Turn<'_> {
         }
         let id = text(block, "tool_use_id");
         if kind.ends_with("_tool_result") && !id.is_empty() {
-            self.tool_inputs.retain(|_, tool| tool != id);
+            self.settle_tool_inputs(id);
             self.unprojected_tools.insert(
                 id.to_owned(),
                 UnprojectedTool {
@@ -1280,7 +1296,10 @@ impl Turn<'_> {
     }
 
     fn unprojected_tool_activity(&self) -> bool {
-        !self.tool_inputs.is_empty() || self.unprojected_tools.values().any(|tool| tool.active)
+        self.tool_inputs
+            .values()
+            .any(|inputs| inputs.values().any(|input| input.active))
+            || self.unprojected_tools.values().any(|tool| tool.active)
     }
 
     async fn report_tool_activity_change(&self, was_active: bool) -> Result<()> {
@@ -1304,21 +1323,34 @@ impl Turn<'_> {
                     message.insert(HashMap::new());
                     self.waiting_for_background = false;
                     self.answered = true;
+                    for inputs in self.tool_inputs.values_mut() {
+                        for input in inputs.values_mut() {
+                            input.active = false;
+                        }
+                    }
                 }
                 self.streams.clear();
-                self.tool_inputs.clear();
             }
             "content_block_start" => {
                 let block = &event["content_block"];
-                let server_tool = self.observe_server_tool(block, None);
                 if matches!(
                     text(block, "type"),
                     "tool_use" | "server_tool_use" | "mcp_tool_use"
                 ) {
-                    self.tool_inputs.insert(index, text(block, "id").into());
+                    let inputs = self
+                        .tool_inputs
+                        .entry(self.stream_message.clone())
+                        .or_default();
+                    if let std::collections::hash_map::Entry::Vacant(input) = inputs.entry(index) {
+                        input.insert(ToolInput {
+                            id: text(block, "id").into(),
+                            active: true,
+                        });
+                        self.observe_server_tool(block, None);
+                    }
                     return self.report_tool_activity_change(was_active).await;
                 }
-                if server_tool {
+                if self.observe_server_tool(block, None) {
                     return self.report_tool_activity_change(was_active).await;
                 }
                 let Some(item) = item(
@@ -1369,9 +1401,21 @@ impl Turn<'_> {
                 }
             }
             "content_block_stop" => {
-                self.tool_inputs.remove(&index);
+                if let Some(input) = self
+                    .tool_inputs
+                    .get_mut(&self.stream_message)
+                    .and_then(|inputs| inputs.get_mut(&index))
+                {
+                    input.active = false;
+                }
             }
-            "message_stop" => self.tool_inputs.clear(),
+            "message_stop" => {
+                if let Some(inputs) = self.tool_inputs.get_mut(&self.stream_message) {
+                    for input in inputs.values_mut() {
+                        input.active = false;
+                    }
+                }
+            }
             _ => {}
         }
         self.report_tool_activity_change(was_active).await

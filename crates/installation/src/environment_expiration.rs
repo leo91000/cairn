@@ -999,6 +999,30 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
     let pending: Pending = serde_json::from_value(pending)?;
     let current = crate::error::required(db.run(run_id)?, "Run not found")?;
     let mut expiration = pending.expiration;
+    if !pending.cancelled
+        && current["chatExecution"]["messageId"]
+            == pending.environment["chatExecution"]["messageId"]
+        && let Some(mut chat) = db.conversation_for_run(run_id)?
+        && chat.wakeup.is_none()
+    {
+        // The retiring worker may have proved that its supervisor never
+        // received start after this retirement took its first snapshot.
+        crate::chats::continuation::restore_unlaunched_takeover(
+            db,
+            &mut chat,
+            &pending.environment,
+        )?;
+        if chat.wakeup.is_some() {
+            expiration.continue_turn = false;
+            db.save_conversation(&chat)?;
+            db.update_run_boundary(
+                run_id,
+                &json!({
+                    "retiredWait": { "messageId": current["chatExecution"]["messageId"] },
+                }),
+            )?;
+        }
+    }
     if pending.cancelled {
         expiration.continue_turn = false;
     } else if (pending.environment["status"] == RunStatus::Succeeded

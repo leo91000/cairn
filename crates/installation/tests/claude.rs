@@ -2269,6 +2269,12 @@ async fn replayed_completed_replies_keep_the_original_item_identity() {
             ("item.updated", "Partial reply continues"),
         ]
     );
+    let active: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "chat.unprojected_tools")
+        .map(|event| event["active"].as_bool().unwrap())
+        .collect();
+    assert_eq!(active, [true, false]);
     assert!(events.iter().any(|event| event["type"] == "turn.completed"));
 }
 

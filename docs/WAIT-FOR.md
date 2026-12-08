@@ -380,7 +380,8 @@ Un nouveau message démarre un nouvel environnement.
 à chaque résultat enregistré. Pour un plugin, la vérification porte sur les
 instances autorisées à produire ce résultat et sur l’origine observée du projet.
 Cairn charge l’observation autorisée pour l’agent au lancement. Les métadonnées
-du run gardent le motif de reprise.
+du run gardent le motif de reprise. Un changement d’accès pendant la préparation
+bloque le plan avant son envoi.
 
 Les erreurs temporaires d’un plugin maintiennent l’attente jusqu’à la prochaine
 vérification ou au délai de secours. Un changement d’origine du projet, une
