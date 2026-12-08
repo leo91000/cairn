@@ -967,7 +967,7 @@ async fn kernel_prepared_base_admission_and_recovery() {
         )
         .await
         .unwrap();
-        let peer_temporary = state.join("foreign-tmp");
+        let peer_temporary = state.join("native-data/foreign-tmp");
         private_dir(&peer_temporary).await.unwrap();
         tokio::fs::write(peer_temporary.join("peer-work"), b"foreign temporary")
             .await
