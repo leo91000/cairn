@@ -19,6 +19,9 @@ import urllib.request
 import uuid
 
 
+ACTIVATION_SOCKET = Path("/run/cairn-docker/activate/docker.sock")
+
+
 def bind_directory(descriptor, target):
     # util-linux otherwise resolves /proc/self/fd back to its old pathname,
     # which may now refer to the empty tmpfs hiding the retained directory.
@@ -49,6 +52,36 @@ def live_thread_roots(pid):
     if not roots:
         raise AssertionError("Managed Docker has no observable live thread roots: " + str(pid))
     return roots
+
+
+def start_administrator_docker(binary, log):
+    # This fixture starts the network supervisor directly, without the
+    # environment process that normally owns the activation listener.
+    ACTIVATION_SOCKET.parent.mkdir(mode=0o700)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(ACTIVATION_SOCKET))
+        listener.listen(1)
+        listener.settimeout(10)
+        ready = subprocess.Popen(
+            [binary, "native-administrator-docker-ready"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            request, _ = listener.accept()
+            request.close()
+            helper = subprocess.Popen(
+                [binary, "native-administrator-docker"], stdout=log, stderr=log
+            )
+            parent, diagnostics = ready.communicate(timeout=40)
+            if ready.returncode != 0:
+                raise AssertionError("Administrator Docker readiness failed: " + diagnostics[-2000:])
+            return helper, parent.strip()
+        finally:
+            if ready.poll() is None:
+                ready.kill()
+                ready.wait()
 
 
 def inside(arguments):
@@ -125,10 +158,9 @@ def inside(arguments):
     command("ip", "link", "set", "lo", "up")
     firewall = command("iptables-save")
     links = command("ip", "-json", "link", "show")
-    log = Path("/tmp/supervisor.log").open("w")
-    helper = subprocess.Popen([binary, "native-administrator-docker"], stdout=log, stderr=log)
     try:
-        parent = command(binary, "native-administrator-docker-ready")
+        with Path("/tmp/supervisor.log").open("w") as log:
+            helper, parent = start_administrator_docker(binary, log)
         assert resolver.read_bytes() == resolver_before, "Docker changed the outer resolver"
         assert (foreign / "mounted").exists(), "A managed helper unmounted the parent's filesystem"
         daemon_pid = int(Path("/run/cairn-docker/dockerd.pid").read_text())
