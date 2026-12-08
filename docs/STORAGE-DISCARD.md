@@ -46,13 +46,13 @@ consumes CPU and I/O and can temporarily increase foreground latency. See
 
 ## Guest maintenance
 
-Retained conversation images deliberately keep their existing guest bridge and
-tools. Updating only the node backend would not schedule guest FITRIM.
-Each boot therefore attaches a small, read-only SquashFS control disk containing
-the current init, a standard-library Python maintenance script and static BusyBox.
-The bootstrap mounts it before the overlay pivot. The retained guest bridge still
-runs from its original root image; maintenance runs from the immutable control
-disk. The control disk is local to the node and separate from the conversation disk. The guest kernel already enables SquashFS/XZ; the build asserts it.
+A retained conversation boots the current guest root image over its existing
+data disk. Each boot also attaches a small, read-only SquashFS control disk
+containing the current init, a standard-library Python maintenance script and
+static BusyBox. The bootstrap mounts this disk before the overlay pivot, and
+maintenance runs from it. The control disk is local to the node and separate
+from the conversation disk. The guest kernel already enables SquashFS/XZ; the
+build asserts it.
 
 The conversation filesystem stays on `/dev/vdb`;
 the read-only control disk uses `/dev/vdc`. The root image remains read-only. An interrupted

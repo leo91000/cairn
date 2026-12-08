@@ -379,14 +379,11 @@ async fn import_project(
         return Ok(());
     }
     timing.next("prepare_staging");
-    let staging = destination.with_file_name(format!(
-        ".cairn-import-{}",
-        crate::auth::hex_digest(import.target)
-    ));
+    let staging = super::projects::staging_path(destination)?;
     if staging.exists() {
         tokio::fs::remove_dir_all(&staging).await?;
     }
-    std::fs::create_dir_all(staging.parent().unwrap())?;
+    std::fs::create_dir_all(destination.parent().unwrap())?;
     std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
     timing.next("send_ready");
     wire::write(write, &Reply::ready()).await?;
@@ -395,11 +392,6 @@ async fn import_project(
     // Publish only complete data with its access policy already applied.
     timing.next("publish");
     super::projects::publish(&content, destination, import.read_only).await?;
-    if !import.read_only {
-        tokio::fs::remove_dir(&staging).await?;
-    }
-    timing.next("sync");
-    Command::new("sync").status().await?;
     timing.next("send_reply");
     wire::write(write, &Reply::ok(true)).await?;
     timing.finish();
@@ -592,22 +584,13 @@ async fn prepare_run(plan: &Plan) -> Result<()> {
         // Absent on disks where sudo was already revoked.
         let _ = tokio::fs::remove_file("/etc/sudoers.d/cairn").await;
     }
-    let read_only = plan
+    let imports = plan
         .imports()
-        .filter(|import| import.read_only && import.target != CHAT_INBOX);
-    for import in read_only {
-        let target = import.target;
-        for args in [
-            ["--bind", target, target],
-            ["-o", "remount,bind,ro", target],
-        ] {
-            if !Command::new("mount").args(args).status().await?.success() {
-                return Err(Error::bad("Could not apply guest read-only policy."));
-            }
-        }
-    }
+        .filter(|import| import.target != CHAT_INBOX)
+        .map(|import| (Path::new(import.target), import.read_only))
+        .collect::<Vec<_>>();
     let _guard = PROJECT_IMPORT_CONTROL.lock().await;
-    super::projects::restore().await
+    super::projects::restore_for_plan(&imports, plan.sandbox() == Some(Sandbox::ReadOnly)).await
 }
 
 async fn seed_codex() -> Result<usize> {
