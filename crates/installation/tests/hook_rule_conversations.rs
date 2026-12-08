@@ -3766,6 +3766,14 @@ async fn a_turn_stopped_to_resume_its_wait_does_not_end_the_conversation() {
         limits(),
     )
     .await;
+    let reply = rule_on(
+        &f,
+        OWNER,
+        cairn("replyReady"),
+        json!([remember("text", "reply", "text")]),
+        limits(),
+    )
+    .await;
     emit(&f, "first", message("alice", "hello")).await;
     engine::tick(&f.s).await.unwrap();
     let chat = bound(&f, OWNER, "chat:alice").await.unwrap();
@@ -3795,6 +3803,11 @@ async fn a_turn_stopped_to_resume_its_wait_does_not_end_the_conversation() {
         .await
         .unwrap();
     f.s.store.save_conversation_boundary(record).await.unwrap();
+    f.s.worker
+        .active
+        .lock()
+        .await
+        .insert(run.clone(), tokio_util::sync::CancellationToken::new());
     let (status, resumed) = call(
         &f,
         OWNER,
@@ -3806,12 +3819,53 @@ async fn a_turn_stopped_to_resume_its_wait_does_not_end_the_conversation() {
     assert_eq!(status, StatusCode::OK, "{resumed}");
     assert_eq!(resumed["waitResume"]["state"], "stopping");
 
-    // The stopped turn ends as any stopped turn does, then the wait continues the
-    // conversation instead of pausing it.
-    assert_eq!(f.s.store.run(&run).await.unwrap()["status"], "cancelled");
+    // The provider finally reports success while its old worker still owns the
+    // stopping turn. The journal marks it as late, before the stop settles.
+    let late = json!({ "item": { "id": "late", "type": "agent_message", "text": "Late reply" } });
+    event(&f, &run, "item.completed", "Late reply", Some(late)).await;
+    event(&f, &run, "turn.completed", "", None).await;
     engine::tick(&f.s).await.unwrap();
+    assert!(triggerings(&f, &reply).await.is_empty());
+    assert!(triggerings(&f, &ended).await.is_empty());
+
+    f.s.worker.active.lock().await.remove(&run);
+    f.s.store
+        .change_run(
+            &run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Cancelled),
+                finished_at: Some(Some(cairn_installation::config::now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    event(&f, &run, "status", "cancelled", None).await;
+    engine::tick(&f.s).await.unwrap();
+    assert!(triggerings(&f, &reply).await.is_empty());
     assert_eq!(values(&f, &ended).await["outcome"], "cancelled");
     let detail = f.s.chat_detail(&chat).await.unwrap();
     assert_eq!(detail["paused"], false);
     assert_eq!(detail["wakeup"]["id"], wakeup);
+
+    f.s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        f.s.store.run(&run).await.unwrap()["chatExecution"]["messageId"],
+        wakeup
+    );
+    let continuation = json!({ "item": { "id": "continued", "type": "agent_message", "text": "Continued reply" } });
+    event(
+        &f,
+        &run,
+        "item.completed",
+        "Continued reply",
+        Some(continuation),
+    )
+    .await;
+    event(&f, &run, "turn.completed", "", None).await;
+    engine::tick(&f.s).await.unwrap();
+    assert_eq!(values(&f, &reply).await["reply"], "Continued reply");
+    assert_eq!(triggerings(&f, &reply).await.len(), 1);
 }

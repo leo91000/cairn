@@ -392,6 +392,11 @@ pub(crate) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
     {
         return Ok(());
     }
+    if let Some(chat) = db.conversation(chat_id)?
+        && continuation::preserves_queue(db, &chat, &run)?
+    {
+        return Ok(());
+    }
     db.set(&settled_key(&run), &run["finishedAt"], None)?;
     let turn = run["chatExecution"]["messageId"].as_str();
     let unsent = unsent(db, chat_id, &run)?;

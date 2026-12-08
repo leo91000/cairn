@@ -57,6 +57,10 @@ fn takeover(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<Option<Take
     }))
 }
 
+pub(crate) fn accepted_resume(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
+    Ok(takeover(db, chat, run)?.is_some())
+}
+
 /// Input the turn claimed, which the agent may have read.
 fn claimed_input(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
     Ok(db
@@ -73,7 +77,7 @@ fn claimed_input(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
 pub(crate) fn takeover_pending(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
     Ok(chat.lifecycle == ConversationLifecycle::Active
         && run["environmentState"] != "expired"
-        && takeover(db, chat, run)?.is_some()
+        && accepted_resume(db, chat, run)?
         && !claimed_input(db, chat)?)
 }
 
@@ -89,7 +93,8 @@ pub(crate) fn retirement_blocks_wait(
     };
     Ok(run["environmentState"] == "expired"
         && run["chatExecution"]["messageId"].as_str() == wakeup.message_id.as_deref()
-        && (run["status"] != RunStatus::Succeeded || takeover(db, chat, run)?.is_some()))
+        && ((retired_wait(run) && run["status"] != RunStatus::Succeeded)
+            || accepted_resume(db, chat, run)?))
 }
 
 /// Draw the outcome beside a retired wait without exposing the worker's log
@@ -147,14 +152,17 @@ pub(super) fn retired_job_outcomes(
     }
 }
 
+fn retired_wait(run: &Value) -> bool {
+    run["environmentState"] == "expired"
+        && run["retiredWait"].is_object()
+        && run["retiredWait"]["messageId"] == run["chatExecution"]["messageId"]
+}
+
 /// A stopped or retired wait leaves unclaimed follow-ups queued, including after
 /// a new message supersedes its wakeup.
 pub(crate) fn preserves_queue(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
-    let retired_wait = run["environmentState"] == "expired"
-        && run["retiredWait"].is_object()
-        && run["retiredWait"]["messageId"] == run["chatExecution"]["messageId"];
     Ok(chat.lifecycle == ConversationLifecycle::Active
-        && (retired_wait || stopping_for_wait(db, chat, run)?)
+        && (retired_wait(run) || stopping_for_wait(db, chat, run)?)
         && !claimed_input(db, chat)?)
 }
 

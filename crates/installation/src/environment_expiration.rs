@@ -894,12 +894,23 @@ pub(crate) fn request_in(
     }
     let expired_at = now();
     crate::chats::questions::close_open(db, run_id)?;
+    let active = RunStatus::of(&run).is_some_and(RunStatus::is_active);
+    let mut had_wait = false;
     let mut unfinished_wait = false;
     if let Some(mut chat) = db.conversation_for_run(run_id)? {
-        unfinished_wait = run["status"] != RunStatus::Succeeded
+        had_wait = chat.wakeup.is_some();
+        unfinished_wait = active
             && chat.wakeup.as_ref().is_some_and(|wakeup| {
                 wakeup.message_id.as_deref() == run["chatExecution"]["messageId"].as_str()
             });
+        if had_wait
+            && !active
+            && run["status"] != RunStatus::Succeeded
+            && !crate::chats::continuation::accepted_resume(db, &chat, &run)?
+        {
+            // Retirement can run before the chat tick observes a terminal failure.
+            chat.wakeup = None;
+        }
         chat.environment_state = Some(ConversationEnvironmentState::Expired);
         chat.environment_expired_at = Some(expired_at);
         chat.environment_error = None;
@@ -921,7 +932,7 @@ pub(crate) fn request_in(
     db.revoke_mcp_run(run_id)?;
     let stopped = !run["cancelRequestedAt"].is_null();
     let mut expiration = expiration.clone();
-    expiration.continue_turn &= !stopped && !unfinished_wait;
+    expiration.continue_turn &= !stopped && !had_wait;
     if !live {
         detach_in(db, run_id, &expiration, expired_at)?;
         return Ok(false);
@@ -1721,6 +1732,105 @@ mod tests {
                         cairn_contracts::ChatWaitResumeState::EnvironmentLost,
                     );
                 }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retiring_an_environment_does_not_keep_a_failed_turns_wait() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (run, chat, turn) = (id(), id(), id());
+                let time = now();
+                db.add_run_fixture(&json!({
+                    "id": run, "taskId": chat, "status": "failed", "finishedAt": time,
+                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
+                }))?;
+                db.save_conversation_boundary(&json!({
+                    "id": chat, "runId": run,
+                    "wakeup": {
+                        "id": id(), "messageId": turn, "reason": "Wait", "seconds": 1,
+                        "createdAt": time - 2_000, "wakeAt": time - 1_000,
+                    },
+                }))?;
+                request_in(
+                    db,
+                    &run,
+                    &Expiration {
+                        cause: Cause::NodeChange,
+                        destination: Some(id()),
+                        continue_turn: true,
+                        preserve_pins: false,
+                    },
+                    false,
+                )?;
+
+                let retired = db.run(&run)?.unwrap();
+                let chat = db.conversation(&chat)?.unwrap();
+                assert_eq!(retired["status"], RunStatus::Failed);
+                assert!(retired["retiredWait"].is_null());
+                assert!(chat.wakeup.is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retiring_a_native_wait_keeps_the_unclaimed_followups_in_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (run, chat, turn, first, second) = (id(), id(), id(), id(), id());
+                let time = now();
+                db.add_run_fixture(&json!({
+                    "id": run, "taskId": chat, "status": "running", "startedAt": time - 5_000,
+                    "executionBackend": "native", "sessionId": "saved",
+                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
+                }))?;
+                db.save_conversation_boundary(&json!({
+                    "id": chat, "runId": run,
+                    "wakeup": {
+                        "id": id(), "messageId": turn, "reason": "Wait", "seconds": 1,
+                        "createdAt": time - 2_000, "wakeAt": time - 1_000,
+                    },
+                }))?;
+                db.save_checkpoint_boundary(&run, &json!({
+                    "launched": true, "launchedTurn": turn, "runnerId": id(),
+                    "prepared": { "backend": "native", "isolated": true },
+                    "nativeResume": { "state": "dispatched", "deadline": time + 60_000 },
+                    "nativeSteeringReady": true,
+                }))?;
+                for (id, status, created_at) in [
+                    (&turn, "delivered", time - 5_000),
+                    (&first, "queued", time - 4_000),
+                    (&second, "queued", time - 3_000),
+                ] {
+                    db.put_message(&json!({
+                        "id": id, "chatId": chat, "text": id, "status": status, "createdAt": created_at,
+                    }))?;
+                    crate::conversation_writers::record_message(
+                        db, &chat, id, &crate::conversation_writers::EntryWriter::Person("fixture-owner".into()),
+                    )?;
+                }
+                request_in(db, &run, &Expiration::new(Cause::NodeRevocation), false)?;
+
+                let retired = db.run(&run)?.unwrap();
+                let chat = db.conversation(&chat)?.unwrap();
+                assert_eq!(retired["status"], RunStatus::Cancelled);
+                assert!(crate::chats::continuation::retirement_blocks_wait(db, &chat, &retired)?);
+                assert!(!chat.paused);
+                let queued: Vec<_> = db.conversation_messages(&chat.id)?
+                    .into_iter()
+                    .filter(|message| message.status == cairn_contracts::MessageStatus::Queued)
+                    .map(|message| message.id.clone())
+                    .collect();
+                assert_eq!(queued, [first, second]);
                 Ok(())
             })
             .await
