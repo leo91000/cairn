@@ -1098,6 +1098,10 @@ abstract class BackgroundWaitCases {
         compose.runOnIdle { live = live.copy(resume = resume("stopping")) }
         compose.onNodeWithText("Arrêt du tour précédent pour reprendre").assertExists()
         compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
+        compose.runOnIdle { live = live.copy(paused = true) }
+        compose.onNodeWithText("Reprise demandée").assertExists()
+        compose.onNodeWithText("Cairn conserve le résultat.", substring = true).assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
         val observed =
             wakeup.withWaitProgress(
                 observation =

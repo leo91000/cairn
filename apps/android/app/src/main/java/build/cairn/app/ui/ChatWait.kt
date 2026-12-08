@@ -128,13 +128,17 @@ internal data class WaitResumeView(val title: String, val detail: String, val ca
 internal fun waitResumeView(
     resume: ChatWaitResume?,
     now: Long = System.currentTimeMillis(),
+    paused: Boolean = false,
 ): WaitResumeView? =
     when (resume?.state) {
         null -> null
         "stopping" ->
             WaitResumeView(
-                "Arrêt du tour précédent pour reprendre",
-                "Le résultat est conservé : la conversation reprend avec lui dès que ce tour est arrêté.",
+                if (paused) "Reprise demandée" else "Arrêt du tour précédent pour reprendre",
+                if (paused)
+                    "Cairn conserve le résultat. L’attente reprend quand vous relancez la conversation."
+                else
+                    "Le résultat est conservé : la conversation reprend avec lui dès que ce tour est arrêté.",
                 false,
             )
         "environment_lost" ->
@@ -728,11 +732,16 @@ internal fun WaitCard(wait: ActivityWait) {
         else waitMembers(latest ?: wakeup, if (finished) observation else null)
     // Its result arrived while the turn that scheduled it still runs: that turn may block it.
     val environmentLost = current && live?.resume?.state == "environment_lost"
+    val accepted = current && live?.resume?.state == "stopping"
     val resume =
         live
             ?.resume
-            ?.takeIf { (pending || environmentLost) && wakeup != null && it.wakeupId == wakeup.id }
-            ?.let { waitResumeView(it, now) }
+            ?.takeIf {
+                (pending || environmentLost || accepted) &&
+                    wakeup != null &&
+                    it.wakeupId == wakeup.id
+            }
+            ?.let { waitResumeView(it, now, paused) }
     fun duration() =
         if (wakeup != null && wait.resumedAt != null)
             "Attente de ${waited(wait.resumedAt - wakeup.createdAt)}"
@@ -756,6 +765,15 @@ internal fun WaitCard(wait: ActivityWait) {
                         .joinToString(" · "),
                 )
             }
+            accepted && resume != null ->
+                WaitView(
+                    null,
+                    paused,
+                    if (paused) CairnIcons.Pause
+                    else waitIcon(waitTarget(latest ?: wakeup!!, now).kind),
+                    resume.title,
+                    resume.detail,
+                )
             finished && wakeup?.condition == null && observation == null ->
                 WaitView(
                     WaitTone.NEUTRAL,

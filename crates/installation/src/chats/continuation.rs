@@ -109,6 +109,71 @@ pub(crate) fn retirement_blocks_wait(
             || accepted_resume(db, chat, run)?))
 }
 
+const RETIRED_JOB_EVENT: &str = "Saved receipts for a retired wait";
+
+/// Leave an ordered receipt reference when another message replaces the wait.
+pub(crate) fn record_retired_receipts(db: &Db<'_>, chat: &Conversation) -> Result<()> {
+    let (Some(wakeup), Some(run_id)) = (&chat.wakeup, chat.run_id.as_deref()) else {
+        return Ok(());
+    };
+    let conditions = match &wakeup.condition {
+        Some(WaitCondition::Group { conditions, .. }) => conditions.as_slice(),
+        Some(condition) => std::slice::from_ref(condition),
+        None => return Ok(()),
+    };
+    let jobs: Vec<_> = conditions
+        .iter()
+        .filter_map(|condition| match condition {
+            WaitCondition::JobFinished { job_id } => Some(job_id),
+            _ => None,
+        })
+        .collect();
+    if !jobs.is_empty()
+        && let Some(run) = db.run(run_id)?
+        && retirement_blocks_wait(db, chat, &run)?
+    {
+        db.event(
+            run_id,
+            &cairn_contracts::EventKind::Status,
+            RETIRED_JOB_EVENT,
+            Some(&json!({
+                "retiredWaitReceipts": { "wakeupId": wakeup.id, "jobIds": jobs },
+            })),
+        )?;
+    }
+    Ok(())
+}
+
+/// Resolve the receipt reference on demand, subject to current wait access.
+pub(crate) fn read_retired_receipts(
+    db: &Db<'_>,
+    run_id: &str,
+    event: &cairn_contracts::RunEvent,
+) -> Result<Option<Value>> {
+    if event.kind != cairn_contracts::EventKind::Status || event.text != RETIRED_JOB_EVENT {
+        return Ok(None);
+    }
+    let Some(payload) = &event.payload else {
+        return Ok(None);
+    };
+    let payload: Value = serde_json::from_str(payload.get())?;
+    let Some(jobs) = payload["retiredWaitReceipts"]["jobIds"].as_array() else {
+        return Ok(None);
+    };
+    let run = required(db.run(run_id)?, "Run not found")?;
+    let results: Vec<_> = jobs
+        .iter()
+        .filter_map(|job| {
+            super::wait_for::authorized_job_outcome(db, &run, job.as_str()?)
+                .ok()
+                .flatten()
+        })
+        .collect();
+    let mut event = serde_json::to_value(event)?;
+    event["payload"]["retiredWaitReceipts"]["results"] = serde_json::to_value(results)?;
+    Ok(Some(event))
+}
+
 /// Display the accepted result even if a dependency started another turn while
 /// the old environment was being retired. Job output stays in the full receipt.
 pub(super) fn retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: &mut ChatWakeup) {
@@ -866,7 +931,9 @@ pub(super) fn cancel(db: &Db<'_>, id: &str) -> Result<()> {
 /// New input replaces the wait. An accepted stop still protects its unclaimed queue.
 pub(super) fn supersede_wakeup(db: &Db<'_>, id: &str) -> Result<()> {
     let mut chat = required(db.conversation(id)?, "Chat not found")?;
-    if chat.wakeup.take().is_some() {
+    if chat.wakeup.is_some() {
+        record_retired_receipts(db, &chat)?;
+        chat.wakeup = None;
         db.save_conversation(&chat)?;
     }
     Ok(())

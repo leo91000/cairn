@@ -1120,6 +1120,22 @@ pub(crate) fn validate_frozen_observation(
     Ok(serde_json::to_value(observation)?)
 }
 
+pub(crate) fn authorized_job_outcome(
+    db: &Db<'_>,
+    run: &Value,
+    job_id: &str,
+) -> Result<Option<WaitObservation>> {
+    crate::delegation::authorize_run(db, run)?;
+    access_typed(
+        db,
+        run,
+        &WaitCondition::JobFinished {
+            job_id: job_id.to_owned(),
+        },
+    )?;
+    crate::worker::jobs::result_before(db, run, job_id, true, None)
+}
+
 /// Apply live wait permissions to an observation and its member previews before publishing it.
 pub(crate) fn revalidate_wait_observations(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) {
     let Some(condition) = &wakeup.condition else {

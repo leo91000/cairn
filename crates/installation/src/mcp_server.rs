@@ -1095,7 +1095,12 @@ pub(crate) fn read_run_content(
             .find(|event| event.id == event_id);
         // Keep the stored payload as RawValue: reading every chunk must not rebuild
         // a potentially huge nested JSON object just to serialize it again.
-        serde_json::to_string(&required(event, "Event not found in this run")?)?
+        let event = required(event, "Event not found in this run")?;
+        if let Some(retired) = crate::chats::continuation::read_retired_receipts(db, id, &event)? {
+            serde_json::to_string(&retired)?
+        } else {
+            serde_json::to_string(&event)?
+        }
     } else {
         serde_json::to_string(&required(db.run_view(id)?, "Run not found")?)?
     };

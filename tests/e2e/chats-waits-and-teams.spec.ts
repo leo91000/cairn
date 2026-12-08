@@ -183,6 +183,51 @@ test('a turn that never ends after its wait shows it blocks the resume and resum
   await expect(card.getByRole('button', { name: 'Stop it and resume' })).toHaveCount(0)
 })
 
+test('a paused queue still shows its accepted wait resume', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const run = workspace.service.chatRun(chat.id, 'Finish the previous job')
+  const messageId = randomUUID()
+  workspace.service.store.updateRun(run.id, {
+    status: 'cancelled',
+    finishedAt: Date.now(),
+    chatExecution: {
+      messageId,
+      text: 'Finish the previous job',
+      attachments: [],
+      recovery: false,
+    },
+  })
+  const wakeup = {
+    id: randomUUID(),
+    messageId,
+    seconds: 60,
+    reason: 'Wait for the previous job',
+    createdAt: Date.now() - 11 * 60_000,
+    wakeAt: Date.now() - 10 * 60_000,
+  }
+  workspace.service.store.put('chats', {
+    ...workspace.service.store.get('chats', chat.id),
+    wakeup,
+    paused: true,
+  })
+  workspace.service.store.set(`wait-takeover:${chat.id}`, {
+    wakeupId: wakeup.id,
+    runId: run.id,
+    turnId: messageId,
+    requestedAt: Date.now(),
+    observation: { state: 'completed', type: 'time', wakeAt: wakeup.wakeAt },
+  })
+  workspace.service.store.event(run.id, 'chat.sleep', wakeup.reason, wakeup)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('stopping')
+
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const card = page.locator('.chat-wait')
+  await expect(card).toContainText('Resume requested')
+  await expect(card).toContainText('The wait continues when you resume the conversation.')
+  await expect(card.getByRole('button', { name: 'Stop it and resume' })).toHaveCount(0)
+})
+
 test('a wait with a retired environment stays visible without a resume action', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   const run = workspace.service.chatRun(chat.id, 'Finish the previous job')

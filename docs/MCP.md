@@ -291,6 +291,9 @@ the recorded observation. Chat and run reads report that outcome subject to the
 current wait permissions. Chat tools show bounded outcome previews. Read the
 complete authorized observation through `get_run` or `read_run_content` when it
 requires chunking. Those run reads include the authorized managed-job receipt.
+When a new message replaces a retired wait, the run history records a
+`Saved receipts for a retired wait` event. Use its event ID with
+`read_run_content` to read the receipts under current permissions.
 [Scheduled waits](WAIT-FOR.md#tour-qui-ne-se-termine-pas)
 
 Chat summaries report

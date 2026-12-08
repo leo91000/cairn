@@ -782,22 +782,48 @@ async fn an_accepted_resume_stays_pending_if_the_saved_environment_is_lost() {
 
     let token = common::relay_fixture::grant(&f.s, &["read"]).await;
     let app = common::relay_fixture::router(f.s.clone()).await.unwrap();
-    let request = common::request("POST", "/mcp")
-        .header("authorization", format!("Bearer {token}"))
-        .header("content-type", "application/json")
-        .body(Body::from(json!({
-            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": common::mcp_arguments("read_run_content", &json!({ "runId": f.run, "offset": 0 })),
-        }).to_string()))
-        .unwrap();
-    let response = common::send(&app, request).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let response = common::read_json(response).await;
-    assert_ne!(response["result"]["isError"], true, "{response}");
-    let chunk = &response["result"]["structuredContent"]["result"];
-    let metadata: Value = serde_json::from_str(text(chunk, "data")).unwrap();
+    let read = async |args| {
+        let request = common::request("POST", "/mcp")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": common::mcp_arguments("read_run_content", &args),
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = common::send(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = common::read_json(response).await;
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        let chunk = &response["result"]["structuredContent"]["result"];
+        serde_json::from_str::<Value>(text(chunk, "data")).unwrap()
+    };
+    let metadata = read(json!({ "runId": f.run, "offset": 0 })).await;
     assert_eq!(
         metadata["wakeup"]["observation"]["jobResult"]["receipt"]["logTail"],
+        "backend: 3152 tests passed"
+    );
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": id(), "text": "Continue from the saved result", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
+    assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
+    let (run, original_wait) = (f.run.clone(), wakeup.as_str().unwrap().to_owned());
+    let event_id = f.s.store.read(move |db| {
+        Ok(db.0.query_row(
+            "SELECT id FROM events WHERE run_id=? AND json_extract(payload,'$.retiredWaitReceipts.wakeupId')=?",
+            [run, original_wait],
+            |row| row.get::<_, i64>(0),
+        )?)
+    }).await.unwrap();
+    let archived = read(json!({ "runId": f.run, "eventId": event_id, "offset": 0 })).await;
+    assert_eq!(
+        archived["payload"]["retiredWaitReceipts"]["results"][0]["jobResult"]["receipt"]["logTail"],
         "backend: 3152 tests passed"
     );
 }

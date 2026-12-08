@@ -81,10 +81,11 @@ const icons: Record<string, IconName> = {
 
 // Its result arrived while the turn that scheduled it still runs: that turn may block it.
 const environmentLost = computed(() => current.value && props.live?.resume?.state === 'environment_lost')
+const accepted = computed(() => current.value && props.live?.resume?.state === 'stopping')
 const resume = computed(() => {
   const live = props.live?.resume
-  return (pending.value || environmentLost.value) && live && live.wakeupId === wakeup.value?.id
-    ? waitResumeView(live, now.value)
+  return (pending.value || environmentLost.value || accepted.value) && live && live.wakeupId === wakeup.value?.id
+    ? waitResumeView(live, now.value, paused.value)
     : null
 })
 
@@ -128,6 +129,15 @@ const view = computed<{
       icon: TriangleAlert,
       title: resume.value.title,
       detail: [target.value?.short, outcome?.title, outcome?.detail, resume.value.detail].filter(Boolean).join(' · '),
+    }
+  }
+
+  if (accepted.value && resume.value) {
+    return {
+      tone: paused.value ? 'paused' : 'live',
+      icon: paused.value ? Pause : icons[target.value!.kind]!,
+      title: resume.value.title,
+      detail: resume.value.detail,
     }
   }
 

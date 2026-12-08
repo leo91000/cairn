@@ -2229,6 +2229,36 @@ async fn stopped_children_release_only_their_own_unprojected_tools() {
 }
 
 #[tokio::test]
+async fn a_foreground_childs_terminal_notification_does_not_finish_the_call() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:foreground-child-tool-result")).await;
+    let opened = events
+        .iter()
+        .position(|event| event["type"] == "chat.unprojected_tools" && event["active"] == true)
+        .unwrap();
+    let child_stopped = events
+        .iter()
+        .position(|event| {
+            event["type"] == "item.updated"
+                && event["item"]["id"] == "foreground-child"
+                && event["item"]["status"] == "stopped"
+        })
+        .unwrap();
+    let result = events
+        .iter()
+        .position(|event| {
+            event["type"] == "item.completed" && event["item"]["id"] == "foreground-child"
+        })
+        .unwrap();
+    let settled = events
+        .iter()
+        .position(|event| event["type"] == "chat.unprojected_tools" && event["active"] == false)
+        .unwrap();
+    assert!(opened < child_stopped && child_stopped < result && result < settled);
+}
+
+#[tokio::test]
 async fn failed_stops_and_unrelated_results_still_wait_for_background_followups() {
     for prompt in [
         "fixture:stopped-background failed-stop",

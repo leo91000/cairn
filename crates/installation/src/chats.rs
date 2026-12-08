@@ -1018,6 +1018,7 @@ pub(crate) fn send(
         _ => false,
     };
     if !expiry_owns_wait {
+        continuation::record_retired_receipts(db, &chat)?;
         chat.wakeup = None;
     }
     db.save_conversation(&chat)?;

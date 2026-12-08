@@ -279,13 +279,15 @@ export interface WaitResumeView {
   canResume: boolean
 }
 
-export function waitResumeView(resume: ChatWaitResume | null | undefined, now = Date.now()): WaitResumeView | null {
+export function waitResumeView(resume: ChatWaitResume | null | undefined, now = Date.now(), paused = false): WaitResumeView | null {
   if (!resume)
     return null
   if (resume.state === 'stopping') {
     return {
-      title: 'Stopping the previous turn to resume',
-      detail: 'The result is kept: the conversation continues with it once that turn has stopped.',
+      title: paused ? 'Resume requested' : 'Stopping the previous turn to resume',
+      detail: paused
+        ? 'Cairn keeps the result. The wait continues when you resume the conversation.'
+        : 'The result is kept: the conversation continues with it once that turn has stopped.',
       canResume: false,
     }
   }

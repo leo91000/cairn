@@ -1047,9 +1047,17 @@ impl Turn<'_> {
         let mut item = item.clone();
         let finished = item["status"] != "in_progress";
         // A foreground subagent's tool result follows its notification and completes it.
-        if finished && !self.tools.contains_key(&id) {
-            self.subagents.remove(&id);
-            self.settled.insert(id.clone(), item.clone());
+        if finished {
+            if self.tools.contains_key(&id) {
+                // The child has stopped, but its foreground tool call still
+                // belongs to the caller until Claude delivers the result.
+                let was_active = self.unprojected_tool_activity();
+                self.track_unprojected_tool(&id, item["parent_id"].as_str());
+                self.report_tool_activity_change(was_active).await?;
+            } else {
+                self.subagents.remove(&id);
+                self.settled.insert(id.clone(), item.clone());
+            }
         }
         if run_started {
             item["run_started"] = true.into();

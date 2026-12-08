@@ -530,6 +530,11 @@ else {
           tool_use_id: id,
           run_id: '001',
         })
+        out({
+          type: 'user',
+          message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'Launched' }] },
+          tool_use_result: { status: 'async_launched' },
+        })
         out({ type: 'assistant', parent_tool_use_id: id, message: { id: `work-${id}`, content: [content] } })
       }
 
@@ -573,6 +578,33 @@ else {
       }
 
       complete('The children stopped', false, correlation)
+      return
+    }
+
+    if (prompt === 'fixture:foreground-child-tool-result') {
+      out(value)
+      const id = 'foreground-child'
+      out({
+        type: 'assistant',
+        message: {
+          id: 'foreground-start',
+          content: [{
+            type: 'tool_use',
+            id,
+            name: 'Agent',
+            input: { description: 'Foreground child' },
+          }],
+        },
+      })
+      out({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'foreground-task',
+        tool_use_id: id,
+        status: 'stopped',
+      })
+      out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'Stopped' }] } })
+      complete('The foreground call settled', false, correlation)
       return
     }
 
