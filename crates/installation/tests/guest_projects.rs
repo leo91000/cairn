@@ -258,12 +258,24 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
         .unwrap();
     unmount(&unlisted_project).await;
     std::fs::remove_dir(&unlisted_project).unwrap();
+    let nested_source = private.join("nested-content");
+    let nested_project = target.join("nested-project");
+    std::fs::create_dir(&nested_source).unwrap();
+    std::fs::write(nested_source.join("sentinel"), "complete data").unwrap();
+    assert!(projects::reopen(&target, false).await.unwrap());
+    projects::publish(&nested_source, &nested_project, false)
+        .await
+        .unwrap();
+    unmount(&nested_project).await;
+    unmount(&target).await;
+
     let equivalent_target = target.join(".");
     projects::restore_for_plan(
         &[
             (equivalent_target.as_path(), true),
             (static_import.as_path(), true),
             (nested_static.as_path(), true),
+            (nested_project.as_path(), false),
             (workspace.as_path(), true),
         ],
         false,
@@ -274,14 +286,18 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     assert_read_only(&target);
     assert_read_only(&static_import);
     assert_read_only(&nested_static);
+    assert_complete(&nested_project);
+    assert_read_only(&nested_project);
     assert_complete(&unlisted_project);
     assert_read_only(&unlisted_project);
     unmount(&static_import).await;
     unmount(&nested_static).await;
+    unmount(&nested_project).await;
     unmount(&unlisted_project).await;
     unmount(&target).await;
     unmount(&workspace).await;
     std::fs::remove_file(record_path(&unlisted_project)).unwrap();
+    std::fs::remove_file(record_path(&nested_project)).unwrap();
     projects::restore().await.unwrap();
     let restrictive_record = std::fs::read(&policy).unwrap();
     assert_read_only(&target);

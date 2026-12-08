@@ -559,32 +559,50 @@ pub async fn restore_for_plan(imports: &[(&Path, bool)], read_only: bool) -> Res
         pending = remaining;
 
         let target = pin(path)?;
-        // A read-only bind hides existing submounts. Verify the saved child
-        // views and prepare placeholders before binding the ancestor.
-        for record in pending
-            .iter_mut()
-            .filter(|record| record.path.starts_with(path))
-        {
-            if record.source.is_none() {
-                if let Some(directory) = lookup(&record.path)?
-                    && mount_status(&directory)?.0
-                {
-                    return Err(unavailable());
-                }
-            } else if let Some(view) = private_view(record).await? {
-                authenticate_legacy_source(record, &view).await?;
-            } else if !unexposed(&record.path)? {
-                // A bind could hide a foreign target, after which replay
-                // might mistake the underlying placeholder for an idle view.
-                return Err(unavailable());
-            }
-        }
-
+        prepare_static_children(pending, path).await?;
         attach(path, &target, &target)?;
     }
 
     for record in pending {
         restore_record(record, imports, read_only).await?;
+    }
+    Ok(())
+}
+
+async fn prepare_static_children(records: &mut [Record], path: &Path) -> Result<()> {
+    // A read-only bind hides existing submounts. Verify the visible children
+    // and prepare their placeholders while the ancestor is still writable.
+    let mut hidden_parents: Vec<PathBuf> = Vec::new();
+    for record in records
+        .iter_mut()
+        .filter(|record| record.path.starts_with(path))
+    {
+        if hidden_parents
+            .iter()
+            .any(|parent| record.path.starts_with(parent))
+        {
+            // This child lives inside its parent's backing, which replay
+            // has yet to mount. Its outer placeholder must stay empty.
+            continue;
+        }
+        if record.source.is_none() {
+            if let Some(directory) = lookup(&record.path)?
+                && mount_status(&directory)?.0
+            {
+                return Err(unavailable());
+            }
+        } else if let Some(view) = private_view(record).await? {
+            if view.mounted {
+                authenticate_legacy_source(record, &view).await?;
+            } else {
+                hidden_parents.push(record.path.clone());
+            }
+        } else if unexposed(&record.path)? {
+            hidden_parents.push(record.path.clone());
+        } else {
+            // Binding the ancestor must not hide an unverified child mount.
+            return Err(unavailable());
+        }
     }
     Ok(())
 }
