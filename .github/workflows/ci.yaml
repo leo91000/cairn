@@ -81,7 +81,7 @@ jobs:
         include:
           - source: 97dd1ca8018ab86fdbb3e79afa28d9d6b33eeee7
             subject: combined
-          - source: f4bfd261be3648a1982999754629880a430bdf4c
+          - source: 970bdc5149c04b0cb1550c80c26653937e892993
             subject: main
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -166,6 +166,7 @@ jobs:
       - name: Smoke-test the exact image
         id: smoke
         env:
+          SMOKE_COMMIT: ${{ matrix.source }}
           GITHUB_TOKEN: ${{ github.token }}
           CODEX_VERSION: ${{ needs.resolve.outputs.codex }}
           GH_VERSION: ${{ needs.resolve.outputs.gh }}
@@ -179,6 +180,7 @@ jobs:
           node tests/runner-smoke.mjs "$SMOKE_IMAGE"
       - name: Qualify exclusive pause, private memory paging and live nested KVM
         if: "!cancelled() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure')"
+        timeout-minutes: 27
         env:
           CAIRN_EXCLUSIVE_REQUIRE_RECLAIM: 'true'
           # Hosted AMD nested Android remains unqualified.
@@ -202,7 +204,19 @@ jobs:
             echo 'Positive private RAM reclamation requires zram on this disposable job.'
             exit 1
           fi
-          node tests/runner-exclusive-smoke.mjs "$SMOKE_IMAGE"
+          for observation in {1..8}; do
+            echo "Exclusive paging observation $observation of 8"
+            awk '$1 == "oom_kill" || $1 == "pswpin" || $1 == "pswpout"' /proc/vmstat
+            fixture_root=$(mktemp -d /var/tmp/cairn-paging-observer.XXXXXXXX)
+            status=0
+            VM_TEST_ROOT="$fixture_root" timeout -k 10s 240s node tests/runner-exclusive-smoke.mjs "$SMOKE_IMAGE" || status=$?
+            awk '$1 == "oom_kill" || $1 == "pswpin" || $1 == "pswpout"' /proc/vmstat
+            if ((status != 0)); then
+              echo "Exclusive paging observation $observation failed with exit $status"
+              exit "$status"
+            fi
+            sudo rm -rf --one-file-system -- "$fixture_root"
+          done
       - name: Remove the disposable beacon database
         if: always()
         run: docker rm --force cairn-beacon-smoke-db
