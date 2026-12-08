@@ -70,10 +70,13 @@ def require_finalization_failure(path, wait_result):
 
 
 def require_clean_short_close(path, wait_result):
-    proof = match_controller_result(path, wait_result)
+    recorded = json.loads(path.read_text())
+    for result in (recorded, wait_result):
+        assert (isinstance(result, dict) and result.get('PhysicalFinalized') is True
+                and result.get('FinalizationFailed') is not True), 'Missing clean physical finalization.'
+    proof = controller_result(recorded)
+    assert proof == controller_result(wait_result), 'Wait result differs from the saved controller result.'
     assert proof['StatusCode'] in (0, 143), 'Unexpected exit after the acknowledged environment close.'
-    assert (not proof['FinalizationFailed'] and isinstance(wait_result, dict)
-            and wait_result.get('PhysicalFinalized') is True), 'Missing clean physical finalization.'
 
 
 def owned_namespace_pid(group, namespace_pid, proc=Path('/proc')):
