@@ -267,6 +267,8 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
         .await
         .unwrap();
     unmount(&nested_project).await;
+    // The record may have reached disk before its placeholder did.
+    std::fs::remove_dir(&nested_project).unwrap();
     unmount(&target).await;
 
     let equivalent_target = target.join(".");

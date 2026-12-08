@@ -35,14 +35,18 @@ struct Record {
 /// Keep each mount operation bound to a verified directory. In particular, a
 /// symlink anywhere in the path must not redirect a privileged remount.
 fn pin(path: &Path) -> io::Result<File> {
+    pin_at(libc::AT_FDCWD, path, 0)
+}
+
+fn pin_at(base: libc::c_int, path: &Path, resolve: u64) -> io::Result<File> {
     let path = CString::new(path.as_os_str().as_encoded_bytes())?;
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS | resolve;
     let fd = unsafe {
         libc::syscall(
             libc::SYS_openat2,
-            libc::AT_FDCWD,
+            base,
             path.as_ptr(),
             &raw const how,
             std::mem::size_of::<libc::open_how>(),
@@ -689,6 +693,74 @@ impl View {
     }
 }
 
+async fn writable_backing_parent(parent: &Path, visible: &File) -> Result<Option<File>> {
+    for ancestor in parent.ancestors() {
+        let bytes = match tokio::fs::read(record_file(ancestor)).await {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let record: Record = serde_json::from_slice(&bytes)?;
+        if record.path != ancestor {
+            return Err(unavailable());
+        }
+        let (Some(source), Some(id)) = (record.source.as_ref(), record.source_id) else {
+            continue;
+        };
+        let Some(backing) = source_directory(source)? else {
+            continue;
+        };
+        let Some(target) = lookup(ancestor)? else {
+            continue;
+        };
+        if source_id(&backing)? != Some(id)
+            || !mount_status(&target)?.0
+            || !matches_directory(&target, &backing)?
+        {
+            continue;
+        }
+
+        // The parent view can be read-only even though its private backing
+        // is writable. Do not follow a symlink or cross into another view.
+        let relative = parent.strip_prefix(ancestor).map_err(Error::internal)?;
+        let directory = if relative.as_os_str().is_empty() {
+            backing
+        } else {
+            pin_at(
+                backing.as_raw_fd(),
+                relative,
+                libc::RESOLVE_BENEATH | libc::RESOLVE_NO_XDEV,
+            )?
+        };
+        if !matches_directory(visible, &directory)? {
+            return Err(unavailable());
+        }
+        return Ok(Some(directory));
+    }
+    Ok(None)
+}
+
+async fn create_placeholder(path: &Path) -> Result<bool> {
+    let parent = path.parent().ok_or_else(unavailable)?;
+    let Some(visible) = lookup(parent)? else {
+        return Ok(false);
+    };
+    let name = name(path)?;
+    let create = |directory: &File| {
+        check_syscall(unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o555).into() })
+    };
+    if let Err(error) = create(&visible) {
+        if error.raw_os_error() != Some(libc::EROFS) {
+            return Err(error.into());
+        }
+        let directory = writable_backing_parent(parent, &visible)
+            .await?
+            .ok_or(error)?;
+        create(&directory)?;
+    }
+    Ok(true)
+}
+
 async fn private_view(record: &Record) -> Result<Option<View>> {
     let path = record.source.as_ref().ok_or_else(unavailable)?;
     let Some(source) = source_directory(path)? else {
@@ -715,13 +787,9 @@ async fn private_view(record: &Record) -> Result<Option<View>> {
             return Ok(None);
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let Some(parent) = lookup(record.path.parent().ok_or_else(unavailable)?)? else {
+            if !create_placeholder(&record.path).await? {
                 return Ok(None);
-            };
-            let name = name(&record.path)?;
-            check_syscall(unsafe {
-                libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o555).into()
-            })?;
+            }
         }
         Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
             return Ok(None);
