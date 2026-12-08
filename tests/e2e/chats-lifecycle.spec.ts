@@ -1217,32 +1217,44 @@ test('a plugin condition wait reads in its plugin\'s words, with generic fallbac
     createdAt: Date.now() - 600000,
     wakeAt: Date.now() + 1200000,
     condition: {
-      type: 'github_pr_checks',
+      type: 'plugin',
       pluginId: 'github',
-      projectId: 'project',
-      prNumber: 7,
-      headSha: 'a'.repeat(40),
+      conditionType: 'github_pr_checks',
+      input: { prNumber: 7, headSha: 'a'.repeat(40) },
     },
     display: { title: 'Waiting for required checks on PR #7', short: 'PR #7 checks', details: ['aaaaaaa'] },
   }
+  workspace.service.store.waitObservationSource(detail.run.id, wakeup.id, wakeup.condition, wakeup.display)
   workspace.service.store.event(detail.run.id, 'chat.wait', wakeup.reason, wakeup)
   const observation = {
     state: 'completed',
     type: 'github_pr_checks',
-    pluginId: 'github',
-    conclusion: 'success',
+    pluginResult: { pluginId: 'github', conclusion: 'success' },
     display: { tone: 'ok', title: 'Required checks passed', detail: '4 checks' },
   }
-  workspace.service.store.event(detail.run.id, 'chat.wait_ready', 'Wait condition resolved', observation)
+  workspace.service.store.waitObservationSource(detail.run.id, wakeup.id, wakeup.condition, observation)
+  workspace.service.store.event(detail.run.id, 'chat.wait_ready', 'Wait condition resolved', {
+    ...observation,
+    waitSourceId: wakeup.id,
+    waitCondition: wakeup.condition,
+  })
   workspace.service.store.event(detail.run.id, 'chat.wakeup', wakeup.reason, { ...wakeup, observation })
   // A plugin result without its own words, already available when the agent asked.
+  const nightly = {
+    type: 'plugin',
+    pluginId: 'github',
+    conditionType: 'github_nightly',
+    input: {},
+  }
+  const nightlyResult = { state: 'completed', type: 'github_nightly', pluginResult: { pluginId: 'github', conclusion: 'action_required' } }
+  const nightlyId = randomUUID()
+  workspace.service.store.waitObservationSource(detail.run.id, nightlyId, nightly, nightlyResult)
   workspace.service.store.event(detail.run.id, 'chat.wait_ready', 'Wait condition already completed', {
+    ...nightlyResult,
     immediate: true,
     reason: 'Check the nightly build',
-    state: 'completed',
-    type: 'nightly',
-    pluginId: 'ci',
-    conclusion: 'action_required',
+    waitSourceId: nightlyId,
+    waitCondition: nightly,
   })
   await workspace.restart()
   await page.goto(workspacePath(`/chats/${chat.id}`))

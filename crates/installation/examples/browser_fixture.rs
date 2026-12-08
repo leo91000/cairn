@@ -298,6 +298,61 @@ async fn main() -> Result<()> {
                     )?;
                     Value::Null
                 }
+                "waitObservationSource" => {
+                    let run = db
+                        .run(string(0))?
+                        .ok_or_else(|| Error::not_found("Run not found"))?;
+                    let agent = text(&run["snapshot"]["agent"], "id");
+                    let condition: cairn_contracts::WaitCondition = serde_json::from_value(arg(2))?;
+                    let cairn_contracts::WaitCondition::Plugin {
+                        plugin_id,
+                        condition_type,
+                        ..
+                    } = &condition
+                    else {
+                        return Err(Error::bad("Expected a plugin condition"));
+                    };
+                    let name = condition_type
+                        .strip_prefix(&format!("{plugin_id}_"))
+                        .ok_or_else(|| Error::bad("Invalid condition type"))?;
+                    let instance_id = cairn_installation::config::id();
+                    let mut instance = cairn_installation::plugins::connections::Connection::draft(
+                        &instance_id,
+                        plugin_id,
+                        json!({}),
+                        Vec::new(),
+                    );
+                    instance.name = "Wait observation fixture".into();
+                    instance.enabled = true;
+                    instance.revision = cairn_installation::config::id();
+                    db.save_plugin_instance(&instance)?;
+                    db.0.execute(
+                        "INSERT INTO instance_grants(agent_id,instance_id,position)
+                         SELECT ?1,?2,coalesce(max(position),-1)+1 FROM instance_grants WHERE agent_id=?1",
+                        [agent, &instance_id],
+                    )?;
+                    let grant = cairn_contracts::PluginContributionGrant {
+                        kind: cairn_contracts::PluginContributionKind::Condition,
+                        name: name.to_owned(),
+                        resources: Vec::new(),
+                    };
+                    let digest = cairn_installation::auth::hex_digest(&serde_json::to_string(&(
+                        condition,
+                        arg(3),
+                    ))?);
+                    let source = json!({
+                        "agent": agent, "project_origin": null,
+                        "instances": [{
+                            "id": instance_id, "revision": instance.revision,
+                            "grant": cairn_installation::auth::hex_digest(&serde_json::to_string(&grant)?),
+                        }],
+                    });
+                    db.0.execute(
+                        "INSERT INTO wait_observation_sources(run_id,wakeup_id,observation_digest,source) VALUES(?,?,?,?)",
+                        rusqlite::params![string(0), string(1), digest, source.to_string()],
+                    )?;
+                    Value::Null
+                }
                 "seedEvents" => {
                     let events = arg(1);
                     let events = events

@@ -1200,8 +1200,8 @@ async fn claude_without_a_terminal_frame_stops_before_resuming_its_job_wait() {
     assert_eq!(resumed["sessionId"], active["sessionId"]);
     assert_eq!(resumed["workspace"], active["workspace"]);
     let prompt = text(&resumed["chatExecution"], "text");
-    assert!(prompt.contains(&job), "{prompt}");
-    assert!(prompt.contains("measurement-complete"), "{prompt}");
+    assert!(!prompt.contains("measurement-complete"), "{prompt}");
+    assert!(!text(&resumed["snapshot"]["task"], "prompt").contains("measurement-complete"));
 
     let claude_home = fixture.run_directory(&run).join("home/.claude");
     let launches = std::fs::read_to_string(claude_home.join("invocations.jsonl")).unwrap();
@@ -1217,6 +1217,7 @@ async fn claude_without_a_terminal_frame_stops_before_resuming_its_job_wait() {
     let inputs = std::fs::read_to_string(claude_home.join("inputs.jsonl")).unwrap();
     assert_eq!(inputs.matches("fixture:blocked-wait").count(), 1);
     assert_eq!(inputs.matches("measurement-complete").count(), 1);
+    assert!(inputs.contains(&job), "{inputs}");
 
     let events = service
         .store

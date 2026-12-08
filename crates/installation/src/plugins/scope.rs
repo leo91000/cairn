@@ -40,6 +40,19 @@ impl Scope {
             Scope::Agent { instances, .. } => instances.iter().map(summary).collect(),
         }
     }
+
+    pub(crate) fn instance_versions(&self) -> Vec<(String, String)> {
+        match self {
+            Scope::Managed(scope, _) | Scope::Contributions(scope, _) => scope.instance_versions(),
+            Scope::Instance(connection) | Scope::Draft(connection, _) => {
+                vec![(connection.id.clone(), connection.revision.clone())]
+            }
+            Scope::Agent { instances, .. } => instances
+                .iter()
+                .map(|connection| (connection.id.clone(), connection.revision.clone()))
+                .collect(),
+        }
+    }
 }
 
 fn inner<'a>(

@@ -278,6 +278,68 @@ pub struct Observed {
     pub result: Option<Value>,
     pub display: Option<Value>,
     pub check_after: Option<i64>,
+    pub(crate) source: Option<ObservationSource>,
+}
+
+/// All instances that the handler could read, with the exact grants and project
+/// origin used for the observation. This is Cairn-owned, installation-private data.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ObservationSource {
+    agent: String,
+    project_origin: Option<String>,
+    instances: Vec<InstanceSource>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InstanceSource {
+    id: String,
+    revision: String,
+    grant: String,
+}
+
+fn source_changed() -> Error {
+    Error::forbidden("The source permissions of this wait result changed.")
+}
+
+fn condition_grant(db: &Db<'_>, agent: &str, instance: &str, name: &str) -> Result<String> {
+    let grant = db
+        .plugin_contribution(agent, instance, Kind::Condition, name)?
+        .ok_or_else(source_changed)?;
+    Ok(crate::auth::hex_digest(&serde_json::to_string(&grant)?))
+}
+
+impl ObservationSource {
+    pub(crate) fn authorize(&self, db: &Db<'_>, run: &Value, condition: &Value) -> Result<()> {
+        if self.agent != text(&run["snapshot"]["agent"], "id") || self.instances.is_empty() {
+            return Err(source_changed());
+        }
+        let project_origin = if condition.get("projectId").is_some() {
+            let project = project(db, run, condition)?;
+            Some(crate::auth::hex_digest(text(&project, "origin")))
+        } else {
+            None
+        };
+        if project_origin != self.project_origin {
+            return Err(source_changed());
+        }
+        let plugin = text(condition, "pluginId");
+        let name = text(condition, "type")
+            .strip_prefix(&format!("{plugin}_"))
+            .ok_or_else(source_changed)?;
+        for expected in &self.instances {
+            let instance = db
+                .plugin_instance(&expected.id)?
+                .ok_or_else(source_changed)?;
+            if !instance.enabled
+                || instance.plugin_id != plugin
+                || instance.revision != expected.revision
+                || condition_grant(db, &self.agent, &expected.id, name)? != expected.grant
+            {
+                return Err(source_changed());
+            }
+        }
+        Ok(())
+    }
 }
 
 pub async fn observe(s: &Service, run: &Value, condition: &Value) -> Result<Observed> {
@@ -341,6 +403,35 @@ async fn observe_with(
     )
     .await?;
     let scope = Arc::new(scope);
+    let versions = scope.instance_versions();
+    let source_agent = agent_id.clone();
+    let name = declared.name.clone();
+    let project_origin = project
+        .as_ref()
+        .map(|project| crate::auth::hex_digest(text(project, "origin")));
+    let source_scope = scope.clone();
+    let observation_source = s
+        .store
+        .read(move |db| {
+            scope::authorize_in(db, &source_scope)?;
+            let instances = versions
+                .into_iter()
+                .map(|(id, revision)| {
+                    let grant = condition_grant(db, &source_agent, &id, &name)?;
+                    Ok(InstanceSource {
+                        id,
+                        revision,
+                        grant,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(ObservationSource {
+                agent: source_agent,
+                project_origin,
+                instances,
+            })
+        })
+        .await?;
     let local = scope.clone();
     let asynchronous = scope.clone();
     let publication = crate::capabilities::plugin_packages::Authority::default()
@@ -385,6 +476,7 @@ async fn observe_with(
                 result: None,
                 display: waiting_display(&value["display"]),
                 check_after,
+                source: Some(observation_source),
             },
             publication,
         ));
@@ -408,6 +500,7 @@ async fn observe_with(
             result: Some(Value::Object(result)),
             display: None,
             check_after,
+            source: Some(observation_source),
         },
         publication,
     ))
@@ -795,6 +888,15 @@ fn record(
             .unwrap()
             .clone();
         let authorized = crate::waits::access(db, &run, &crate::waits::condition_wire(&condition));
+        let wakeup_id = owner.wakeup.as_ref().unwrap().id.clone();
+        let authorized = authorized.and_then(|()| {
+            if let Ok(observed) = &observed {
+                crate::waits::record_observation_source(
+                    db, &run, &wakeup_id, &condition, observed,
+                )?;
+            }
+            Ok(())
+        });
         let result = match (&authorized, observed) {
             (Err(error), _) => Some(json!({"state":"unavailable","message":error.message})),
             (Ok(()), Ok(value)) => value.result.clone(),
@@ -820,10 +922,12 @@ fn record(
         } else {
             progress.last_error = None;
         }
-        if let Ok(observed) = observed {
-            if let Some(display) = &observed.display {
-                progress.display = Some(serde_json::from_value(display.clone())?);
-            }
+        if let (Ok(()), Ok(observed)) = (&authorized, observed) {
+            progress.display = observed
+                .display
+                .clone()
+                .map(serde_json::from_value)
+                .transpose()?;
             delay = observed.check_after.unwrap_or(POLL_MS);
         }
         progress.next_check_at = Some(now() + delay);
@@ -833,6 +937,7 @@ fn record(
             crate::waits::record_ready_event(
                 db,
                 text(&run, "id"),
+                &wakeup_id,
                 "Wait condition resolved",
                 serde_json::to_value(result)?,
                 Some(&condition),
@@ -950,6 +1055,7 @@ mod tests {
                     result: Some(json!({ "state": "completed" })),
                     display: None,
                     check_after: None,
+                    source: None,
                 });
                 record(
                     db,
@@ -1053,6 +1159,7 @@ mod tests {
                             result: Some(json!({ "state": "completed" })),
                             display: None,
                             check_after: None,
+                            source: None,
                         },
                         publication,
                     )),

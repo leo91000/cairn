@@ -194,6 +194,19 @@ impl Fixture {
         self.s.chat_detail(&self.chat).await.unwrap()
     }
 
+    async fn resumed_observation(&self) -> String {
+        let run = self.run.clone();
+        self.s.store.read(move |db| {
+            let event: String = db.0.query_row(
+                "SELECT payload FROM events WHERE run_id=? AND type='chat.wakeup' ORDER BY id DESC LIMIT 1",
+                [run],
+                |row| row.get(0),
+            )?;
+            let payload: Value = serde_json::from_str(&event)?;
+            Ok(payload["observation"].to_string())
+        }).await.unwrap()
+    }
+
     async fn due(&self) {
         let mut chat = self.s.conversation_boundary(&self.chat).await.unwrap();
         chat["wakeup"]["wakeAt"] = (now() - 1000).into();
@@ -247,7 +260,7 @@ async fn run_wait_survives_restart_and_only_resumes_after_target_completion() {
     assert_eq!(resumed["run"]["status"], "queued");
     assert_eq!(resumed["run"]["sessionId"], "saved-session");
     assert_eq!(resumed["run"]["workspace"], "/saved/workspace");
-    assert!(text(&resumed["run"]["chatExecution"], "text").contains(text(&target, "id")));
+    assert!(f.resumed_observation().await.contains(text(&target, "id")));
     assert!(resumed["wakeup"].is_null());
     assert_eq!(resumed["messages"].as_array().unwrap().len(), 1);
     assert_eq!(f.calls().len(), 0, "Internal conditions never query GitHub");
@@ -278,7 +291,7 @@ async fn installation_access_can_wait_for_another_agents_run() {
         .unwrap();
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["status"], "queued");
-    assert!(text(&resumed["run"]["chatExecution"], "text").contains(text(&target, "id")));
+    assert!(f.resumed_observation().await.contains(text(&target, "id")));
 }
 
 #[tokio::test]
@@ -568,13 +581,7 @@ async fn github_monitor_pins_identity_and_wakes_on_failure_without_polling_the_l
     assert_eq!(result["pluginResult"]["conclusion"], "cancelled");
     assert_eq!(result["pluginResult"]["headSha"], SHA);
     restarted.chat_tick(&HashSet::new()).await.unwrap();
-    assert!(
-        text(
-            &f.s.store.run(&f.run).await.unwrap()["chatExecution"],
-            "text"
-        )
-        .contains("cancelled")
-    );
+    assert!(f.resumed_observation().await.contains("cancelled"));
     assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
     for call in f.calls() {
         assert_eq!(call["path"], "repos/fixture/repo/actions/runs/42");
@@ -684,7 +691,7 @@ async fn pending_conditions_time_out_and_pause_holds_the_same_deadline() {
         f.s.chat_pause(&f.chat, false).await.unwrap();
         let result = f.tick().await;
         assert_eq!(result["run"]["status"], "queued");
-        assert!(text(&result["run"]["chatExecution"], "text").contains("timed_out"));
+        assert!(f.resumed_observation().await.contains("timed_out"));
         assert!(result["wakeup"].is_null());
     }
 }
@@ -783,7 +790,7 @@ async fn permissions_origins_and_workflow_commit_mismatches_are_rechecked() {
     );
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["status"], "queued");
-    assert!(text(&resumed["run"]["chatExecution"], "text").contains("unavailable"));
+    assert!(f.resumed_observation().await.contains("unavailable"));
 }
 
 #[tokio::test]

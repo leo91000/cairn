@@ -22,3 +22,11 @@ CREATE TABLE wait_turn_items(
 ) WITHOUT ROWID;
 CREATE INDEX wait_turn_open_items ON wait_turn_items(run_id) WHERE open=1;
 CREATE INDEX wait_turn_item_identity ON wait_turn_items(run_id,item_id);
+
+CREATE TABLE wait_observation_sources(
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    wakeup_id TEXT NOT NULL,
+    observation_digest TEXT NOT NULL,
+    source TEXT NOT NULL CHECK(json_valid(source)),
+    PRIMARY KEY(run_id,wakeup_id,observation_digest)
+) WITHOUT ROWID;

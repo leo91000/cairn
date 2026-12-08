@@ -435,7 +435,16 @@ impl Execution<'_> {
         let s = self.s;
         let adapter = self.provider.adapter();
         self.prepare_chat_inputs().await?;
-        let run = crate::plugins::agents::with_instructions(s, self.run).await;
+        let mut run = crate::plugins::agents::with_instructions(s, self.run).await;
+        if run["waitInputId"].is_string() {
+            run = s
+                .store
+                .read(move |db| {
+                    crate::chats::continuation::append_wait_input(db, &mut run)?;
+                    Ok(run)
+                })
+                .await?;
+        }
         let mut chat = run_output::chat_plan(
             &run,
             &workspace.prepared,

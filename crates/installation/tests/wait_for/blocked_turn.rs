@@ -252,8 +252,10 @@ async fn a_silent_turn_blocking_a_finished_job_wait_resumes_on_request_with_its_
     assert!(resumed["waitResume"].is_null());
     assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
     let prompt = text(&resumed["run"]["chatExecution"], "text");
-    assert!(prompt.contains(&job), "{prompt}");
-    assert!(prompt.contains("3152 tests passed"), "{prompt}");
+    let observation = f.resumed_observation().await;
+    assert!(observation.contains(&job), "{observation}");
+    assert!(observation.contains("3152 tests passed"), "{observation}");
+    assert!(!prompt.contains("3152 tests passed"), "{prompt}");
     assert!(
         prompt.contains("Cairn stopped it on an explicit request"),
         "{prompt}"
@@ -282,7 +284,7 @@ async fn a_turn_that_ends_normally_resumes_with_its_receipt_without_a_request() 
     f.finish().await;
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["status"], "queued");
-    assert!(text(&resumed["run"]["chatExecution"], "text").contains(&job));
+    assert!(f.resumed_observation().await.contains(&job));
     assert!(!text(&resumed["run"]["chatExecution"], "text").contains("Cairn stopped it"));
 }
 
@@ -682,7 +684,7 @@ async fn an_accepted_resume_keeps_the_observation_when_the_target_restarts_and_r
         resumed["run"]["chatExecution"]["messageId"], wakeup,
         "{resumed}"
     );
-    let prompt = text(&resumed["run"]["chatExecution"], "text");
+    let prompt = f.resumed_observation().await;
     assert!(prompt.contains(target));
     assert!(prompt.contains("\"status\":\"succeeded\""), "{prompt}");
     assert!(prompt.contains(r#""state":"unavailable""#), "{prompt}");
@@ -1297,7 +1299,18 @@ async fn history_rechecks_wait_results_after_the_resume_was_launched() {
         .unwrap();
     let wakeup = &wait["wakeup"]["id"];
     assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::OK);
-    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], *wakeup);
+    let detail = f.tick().await;
+    assert_eq!(detail["run"]["chatExecution"]["messageId"], *wakeup);
+    for prompt in [
+        &detail["run"]["chatExecution"]["text"],
+        &detail["run"]["snapshot"]["task"]["prompt"],
+    ] {
+        assert!(prompt.is_string());
+        assert!(
+            !prompt.as_str().unwrap().contains("pluginResult"),
+            "{prompt}"
+        );
+    }
     let read = async || {
         let run = f.run.clone();
         f.s.store
@@ -1317,6 +1330,8 @@ async fn history_rechecks_wait_results_after_the_resume_was_launched() {
         published["observation"]["members"][0]["result"]["pluginResult"]["conclusion"],
         "success"
     );
+    // Another granted instance cannot stand in for the producer of these bytes.
+    github::instance(&f.s, "Backup", "fixture-backup-token", &[MAIN_AGENT_ID]).await;
     connections::set_enabled(
         &f.s,
         "github",
@@ -1333,6 +1348,59 @@ async fn history_rechecks_wait_results_after_the_resume_was_launched() {
         published["observation"]["members"][1]["result"]["runId"],
         target
     );
+}
+
+#[tokio::test]
+async fn history_uses_the_project_origin_observed_before_a_later_run_snapshot() {
+    let f = Fixture::new().await;
+    f.github_state("completed", Some("success"), 0);
+    assert_eq!(f.schedule(f.github_condition()).await["deferred"], false);
+    let read = async || {
+        let run = f.run.clone();
+        f.s.store
+            .read(move |db| {
+                let event = db
+                    .event_page(&run, 0, 100)?
+                    .into_iter()
+                    .find(|event| event.kind == EventKind::ChatWaitReady)
+                    .unwrap();
+                Ok(serde_json::from_str::<Value>(event.payload.unwrap().get())?)
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(read().await["pluginResult"]["repository"], "fixture/repo");
+
+    let mut project = f.s.get_project(&f.project).await.unwrap();
+    project.origin = "https://github.com/other/repository.git".into();
+    f.s.store
+        .transaction(move |db| db.save_project(&project, Some(&project.revision)))
+        .await
+        .unwrap();
+    let current = f.s.store.run(&f.run).await.unwrap();
+    let refreshed =
+        f.s.snapshot(current["snapshot"]["task"].clone())
+            .await
+            .unwrap();
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                snapshot: Some(serde_json::from_value(refreshed["snapshot"].clone()).unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let updated = f.s.store.run(&f.run).await.unwrap();
+    let project = cairn_installation::project_workspaces::catalog(&updated)
+        .into_iter()
+        .find(|project| project["id"] == f.project)
+        .unwrap();
+    assert_eq!(project["origin"], "https://github.com/other/repository.git");
+    let ready = read().await;
+    assert_eq!(ready["state"], "unavailable", "{ready}");
+    assert!(ready["pluginResult"].is_null());
 }
 
 #[tokio::test]
@@ -1873,7 +1941,7 @@ async fn an_executing_turn_is_stopped_through_its_worker_before_the_wait_resumes
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["status"], "queued", "{resumed}");
     assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
-    assert!(text(&resumed["run"]["chatExecution"], "text").contains(&job));
+    assert!(f.resumed_observation().await.contains(&job));
     assert_eq!(resumed["paused"], false);
 }
 
@@ -2105,7 +2173,7 @@ async fn an_accepted_resume_survives_a_long_pause() {
     assert_eq!(status, StatusCode::OK, "{unpaused}");
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
-    assert!(text(&resumed["run"]["chatExecution"], "text").contains(&job));
+    assert!(f.resumed_observation().await.contains(&job));
     assert!(
         resumed["messages"]
             .as_array()
@@ -2258,7 +2326,7 @@ async fn a_restart_while_the_turn_stops_still_resumes_the_wait() {
     let resumed = restarted.chat_detail(&f.chat).await.unwrap();
     assert_eq!(resumed["run"]["status"], "queued", "{resumed}");
     assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
-    assert!(text(&resumed["run"]["chatExecution"], "text").contains(&job));
+    assert!(f.resumed_observation().await.contains(&job));
     assert_eq!(resumed["paused"], false);
     // Observers which poll only after the continuation still see the stop boundary.
     let run = f.run.clone();

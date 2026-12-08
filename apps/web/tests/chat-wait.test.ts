@@ -247,7 +247,8 @@ describe('scheduled waits', () => {
   it('folds paginated ready and resumption events into the same card', () => {
     const observation = { state: 'completed', type: 'github_pr_checks', conclusion: 'success' }
     const scheduled = wakeup({ condition: checks, observation })
-    const ready = { ...event('chat.wait_ready', observation), text: 'Wait condition resolved' }
+    const reordered = { conclusion: 'success', state: 'completed', type: 'github_pr_checks' }
+    const ready = { ...event('chat.wait_ready', reordered), text: 'Wait condition resolved' }
     const entries = fixtureEntries([ready, event('chat.wakeup', scheduled as unknown as Record<string, unknown>)], true)
     expect(entries).toHaveLength(1)
     expect(entries[0]).toMatchObject({ id: 'wait:wake', wait: { wakeup: scheduled, observation, resumedAt: expect.any(Number) } })

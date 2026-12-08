@@ -344,10 +344,12 @@ de limite : seul Stop les interrompt, et il annule l’attente. Cairn enregistre
 fin du tour arrêté avec le statut `cancelled`, y compris si l’arrêt se termine
 après un redémarrage. Les hooks observent cette fin. Le relais d’un plugin qui
 a transmis le message attend la réponse du tour de reprise.
-Seuls les éléments d’activité de l’adaptateur, les marqueurs de tour, les nouvelles
-tentatives et limites signalées par le moteur et l’horloge de progrès du worker
-comptent ; un dernier message, les heartbeats et les journaux de statut ne prouvent
-ni la fin ni l’activité. Si le suivi du worker est incomplet, Cairn conserve
+Une nouvelle sortie de l’adaptateur, même un message qui semble final,
+rafraîchit le délai de silence sans prouver la fin du tour. Les sorties déjà
+vues, les heartbeats et les journaux de statut ne rafraîchissent pas le délai.
+Cairn tient aussi compte des marqueurs de tour, des nouvelles tentatives, des
+limites signalées par le moteur et de l’horloge de progrès du worker.
+Si le suivi du worker est incomplet, Cairn conserve
 le dernier état de chaque élément du tour avec l’attente. La lecture de la
 conversation consulte cet état actualisé à chaque événement. Une pensée
 tronquée ne compte comme progrès que si sa taille augmente. Chaque passage à
@@ -375,7 +377,10 @@ l’espace de travail. L’attente et les résultats enregistrés sont conservé
 La carte affiche l’issue du job et le reçu complet reste associé au run.
 Un nouveau message démarre un nouvel environnement.
 À la lecture de l’attente et de son historique, Cairn vérifie les accès actuels
-à chaque résultat enregistré.
+à chaque résultat enregistré. Pour un plugin, la vérification porte sur les
+instances autorisées à produire ce résultat et sur l’origine observée du projet.
+Cairn charge l’observation autorisée pour l’agent au lancement. Les métadonnées
+du run gardent le motif de reprise.
 
 Les erreurs temporaires d’un plugin maintiennent l’attente jusqu’à la prochaine
 vérification ou au délai de secours. Un changement d’origine du projet, une
