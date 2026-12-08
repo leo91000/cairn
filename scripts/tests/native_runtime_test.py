@@ -890,6 +890,19 @@ def main():
                 (managed(run) / 'ready').unlink()
             return attempt
 
+        def resume_turn(attempt, plan):
+            turn = str(uuid.uuid4())
+            clock = api('/runs/' + attempt + '/resume-clock', method='GET')
+            # Give dispatch one minute on the controller's boot clock. The
+            # controller still caps this deadline at the active attempt lease.
+            continuation = dict(plan, turnId=turn, resumeBootId=clock['bootId'],
+                                resumeBeforeBootMs=clock['bootMs'] + 60_000,
+                                nativeResumeQuotaRequired=False)
+            accepted = api('/runs/' + attempt + '/environment',
+                dict(operation='resume_turn', requestId=turn, turnId=turn, plan=continuation))
+            assert accepted['event'] == 'accepted' and accepted['requestId'] == turn
+            return turn
+
         def qualify_environment(*, administrator=False):
             run = create()
             administrator_workload = """
@@ -932,10 +945,8 @@ fi
                     return result['outcome']['receipt'] if result['outcome']['state'] == 'finished' else None
 
                 assert eventually(docker_finished)['exitCode'] == 0
-            plan['turnId'] = str(uuid.uuid4())
-            accepted = api(control, dict(operation='resume_turn', requestId='second', turnId=plan['turnId'], plan=plan))
-            assert accepted['event'] == 'accepted'
-            second = eventually(lambda: receipt(plan['turnId']))
+            turn = resume_turn(attempt, plan)
+            second = eventually(lambda: receipt(turn))
             assert second['code'] == 0, f"Second provider turn exited with {second['code']}."
             assert second['generation'] == first['generation'], 'Provider turn changed the environment generation.'
             assert owned_namespace_pid(group, namespace_pid) == pid, 'Background job changed between provider turns.'
@@ -974,22 +985,18 @@ fi
             attempt = start(run, long=False, lease=300000, docker_script=workload, environment=True)
             plan = json.loads((data / 'runner-plans' / (attempt + '.json')).read_text())
             control = '/runs/' + attempt + '/environment'
-            def receipt():
-                turn = plan['turnId']
+            def receipt(turn):
                 value = api('/runs/' + attempt + '/turn/' + turn, method='GET', timeout=25)
                 return value if value.get('turnId') == turn else None
 
-            first = eventually(receipt)
+            first = eventually(lambda: receipt(plan['turnId']))
             assert first['code'] == 0
             daemon = int((managed(run) / 'administrator-docker-pid').read_text())
             group = command('systemctl', 'show', 'cairn-native-' + attempt + '.service',
                 '--property=ControlGroup', '--value').stdout.strip()
             assert Path('/proc', str(daemon), 'cgroup').read_text().startswith('0::' + group + '/')
-            plan['turnId'] = str(uuid.uuid4())
-            accepted = api(control, dict(operation='resume_turn', requestId='administrator-docker-second',
-                turnId=plan['turnId'], plan=plan))
-            assert accepted['event'] == 'accepted'
-            second = eventually(receipt)
+            turn = resume_turn(attempt, plan)
+            second = eventually(lambda: receipt(turn))
             assert second['code'] == 0 and second['generation'] == first['generation']
             api(control, dict(operation='close', requestId='administrator-docker-close'))
             api('/runs/' + attempt, method='DELETE')
