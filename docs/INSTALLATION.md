@@ -109,6 +109,11 @@ open its database and bring it to schema 39 or later. Follow the
 [data-preserving upgrade procedure](PRODUCTION-CAIRN.md#data-preserving-upgrades)
 and retain a consistent database/WAL backup. Automatic updates create no backups.
 
+A retained VM project published as writable before directory identity was recorded
+can still open writable. Starting it with read-only access requires a fresh
+working environment with that access policy. Save any work you need to keep
+before replacing the environment.
+
 ```sh
 sudo systemctl status cairn-installation-update.timer
 sudo systemctl start cairn-installation-update.service

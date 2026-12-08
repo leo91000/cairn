@@ -125,27 +125,28 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
     if record.source.is_none() {
         let policy_changes = record.read_only != restricted;
         record.read_only = restricted;
-        if policy_changes && !restricted {
-            // Keep the verified mount read-only until write access is recorded.
+        if restricted {
+            restrict_direct_project(&record).await?;
+            if policy_changes {
+                save(&record).await?;
+            }
+        } else if policy_changes || record.direct_identity.is_some() {
             let directory = pin_retained_directory(&record)?;
             let mounted = directory_is_mounted(&directory).await?;
-            save(&record).await?;
+            // An earlier attempt may have left a restrictive mount and a
+            // visible record whose publication was not confirmed. Only reopen
+            // may grant write access, after checking publication again.
+            if policy_changes || mounted {
+                save(&record).await?;
+            }
             if mounted {
                 set_direct_read_only(&directory, false)?;
             }
-            return Ok(true);
-        }
-        if policy_changes || restricted || record.direct_identity.is_some() {
-            apply_direct_policy(&record).await?;
         } else {
             // An older writable publication has no saved directory identity.
             // Reuse it as writable only while there is a real directory at its path.
             pin_directory(target)
                 .map_err(|_| Error::conflict("Retained project directory is unavailable."))?;
-        }
-        if policy_changes && restricted {
-            // A failed restriction must leave the prior record replayable.
-            save(&record).await?;
         }
     } else {
         record.read_only = restricted;
@@ -291,16 +292,9 @@ fn set_direct_read_only(directory: &File, read_only: bool) -> Result<()> {
     Ok(())
 }
 
-async fn apply_direct_policy(record: &Record) -> Result<()> {
-    let directory = pin_retained_directory(record)?;
-    set_project_mount_policy(record, directory).await
-}
-
-async fn set_project_mount_policy(record: &Record, mut directory: File) -> Result<()> {
+async fn restrict_direct_project(record: &Record) -> Result<()> {
+    let mut directory = pin_retained_directory(record)?;
     if !directory_is_mounted(&directory).await? {
-        if !record.read_only {
-            return Ok(());
-        }
         bind_direct_directory(&directory)?;
         // Open the new bind mount. The backing directory must still match.
         directory = pin_retained_directory(record)?;
@@ -308,7 +302,7 @@ async fn set_project_mount_policy(record: &Record, mut directory: File) -> Resul
             return Err(Error::conflict("Retained project mount has changed."));
         }
     }
-    set_direct_read_only(&directory, record.read_only)
+    set_direct_read_only(&directory, true)
 }
 
 async fn apply(record: &Record) -> Result<()> {
@@ -344,11 +338,7 @@ async fn apply(record: &Record) -> Result<()> {
             return Err(Error::bad("Could not publish guest project."));
         }
     } else if restricted {
-        apply_direct_policy(record).await?;
-    } else if let Ok(directory) = pin_retained_directory(record) {
-        // Reconcile an existing mount after a recorded widening. A missing
-        // writable directory needs no mount on boot; reopening it still checks.
-        set_project_mount_policy(record, directory).await?;
+        restrict_direct_project(record).await?;
     }
     Ok(())
 }

@@ -180,10 +180,14 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     unmount(&target).await;
     assert_read_only(&writable);
 
-    let records = "/var/lib/cairn/projects";
+    let records = Path::new("/var/lib/cairn/projects");
+    let records_text = records.to_str().unwrap();
+    let record_path = records.join(cairn_installation::auth::hex_digest(
+        &writable.to_string_lossy(),
+    ));
     assert!(
         Command::new("mount")
-            .args(["--bind", records, records])
+            .args(["--bind", records_text, records_text])
             .status()
             .await
             .unwrap()
@@ -191,7 +195,7 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     );
     assert!(
         Command::new("mount")
-            .args(["-o", "remount,bind,ro", records])
+            .args(["-o", "remount,bind,ro", records_text])
             .status()
             .await
             .unwrap()
@@ -199,10 +203,20 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     );
     assert!(projects::reopen(&writable, false).await.is_err());
     assert_read_only(&writable);
-    unmount(Path::new(records)).await;
+    unmount(records).await;
 
     // An incomplete write must never be treated as a saved record.
-    std::fs::write(Path::new(records).join(".incomplete.tmp"), "{").unwrap();
+    std::fs::write(records.join(".incomplete.tmp"), "{").unwrap();
+    projects::restore().await.unwrap();
+    unmount(&target).await;
+    assert_read_only(&writable);
+
+    // A rename can become visible before its directory sync succeeds. Replay
+    // must keep the existing mount read-only until an explicit writable reopen.
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record["readOnly"] = false.into();
+    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
     projects::restore().await.unwrap();
     unmount(&target).await;
     assert_read_only(&writable);
@@ -212,9 +226,6 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     unmount(&writable).await;
 
     // Earlier publications had the same writable data and no directory identity.
-    let record_path = Path::new("/var/lib/cairn/projects").join(
-        cairn_installation::auth::hex_digest(&writable.to_string_lossy()),
-    );
     let mut record: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
     record.as_object_mut().unwrap().remove("directIdentity");
