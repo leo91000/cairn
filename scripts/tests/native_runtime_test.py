@@ -103,11 +103,15 @@ def running_local_storage(api, run):
     return eventually(resumed, timeout=25)
 
 
-def completed_local_disk(api, manager, run):
+def require_local_disk_available(api, run):
     status = api('/disks/' + run + '/storage-status')
     assert status['storage'] == 'local-directory-v1'
     assert status['availability'] == 'available'
     assert not status['paused']
+
+
+def completed_local_disk(api, manager, run):
+    require_local_disk_available(api, run)
     result = manager('inspect', run=run)
     assert result['storage'] == 'local-directory-v1'
     assert result['allocatedBytes'] > 0
@@ -1087,9 +1091,11 @@ fi
             active = command('systemctl', 'show', 'cairn-native-' + attempt + '.service', '--property=ActiveState', '--value').stdout.strip()
             assert active not in ('active', 'activating'), 'Descendant escaped cgroup fencing.'
             assert (state / 'native-data' / run / 'data/workspaces').is_dir(), 'Run stop erased retained work.'
-            if not expect_flush_failure:
+            if expect_flush_failure:
+                require_local_disk_available(api, run)
+            else:
                 assert not (state / 'native-data' / run / 'tmp').exists(), 'Run stop retained managed temporary files.'
-            return completed_local_disk(api, manager, run)
+                completed_local_disk(api, manager, run)
 
         command('useradd', '--system', '--no-create-home', '--shell', '/usr/sbin/nologin', user)
         try:
@@ -1250,6 +1256,9 @@ fi
             assert repaired.returncode in (0, 1), 'Owned pool filesystem repair failed.'
             command('mount', '-o', 'loop,prjquota', str(root / 'native-data.ext4'), str(readonly_mount))
             start_controller()
+            # Opening retained files can return EIO while the journal is
+            # aborted. Inspect the recovered contents before another turn.
+            completed_local_disk(api, manager, readonly_run)
             readonly_resume = start(readonly_run)
             assert durable.read_bytes() == b'kept across read-only close'
             api('/runs/' + readonly_resume, method='DELETE')
