@@ -691,14 +691,12 @@ fn resume_prompt(reason: &str) -> String {
     )
 }
 
-/// Bind the execution prompt to its journaled observation at launch. Public run
-/// metadata carries the continuation request without embedding its private input.
-pub(crate) fn append_wait_input(db: &Db<'_>, run: &mut Value) -> Result<()> {
+fn wait_input(db: &Db<'_>, run: &Value) -> Result<Option<Value>> {
     let Some(wakeup_id) = run["waitInputId"].as_str() else {
-        return Ok(());
+        return Ok(None);
     };
     if run["chatExecution"]["messageId"] != wakeup_id {
-        return Ok(());
+        return Ok(None);
     }
     let payload: String =
         db.0.prepare_cached(
@@ -708,7 +706,16 @@ pub(crate) fn append_wait_input(db: &Db<'_>, run: &mut Value) -> Result<()> {
         .query_row([crate::validation::text(run, "id"), wakeup_id], |row| {
             row.get(0)
         })?;
-    let mut wakeup: ChatWakeup = serde_json::from_str(&payload)?;
+    Ok(Some(serde_json::from_str(&payload)?))
+}
+
+/// Bind the execution prompt to its journaled observation at launch. Public run
+/// metadata carries the continuation request without embedding its private input.
+pub(crate) fn append_wait_input(db: &Db<'_>, run: &mut Value) -> Result<()> {
+    let Some(payload) = wait_input(db, run)? else {
+        return Ok(());
+    };
+    let mut wakeup: ChatWakeup = serde_json::from_value(payload)?;
     super::wait_for::revalidate_wait_observations(db, run, &mut wakeup);
     if let Some(observation) = wakeup.progress.observation {
         let value = serde_json::to_string(&serde_json::to_value(observation)?)?;
@@ -718,6 +725,51 @@ pub(crate) fn append_wait_input(db: &Db<'_>, run: &mut Value) -> Result<()> {
         )
         .into();
     }
+    Ok(())
+}
+
+/// Retirement can win after scheduling accepted recovery, before its worker
+/// starts. Recover the wait as held by the queued turn that now owns it.
+pub(crate) fn restore_queued_takeover(
+    db: &Db<'_>,
+    chat: &mut Conversation,
+    run: &Value,
+) -> Result<()> {
+    if chat.wakeup.is_some()
+        || run["status"] != RunStatus::Queued
+        || !run["cancelRequestedAt"].is_null()
+    {
+        return Ok(());
+    }
+    let Some(accepted) = db.kv_as::<Takeover>(&takeover_key(&chat.id))? else {
+        return Ok(());
+    };
+    let run_id = crate::validation::text(run, "id");
+    if accepted.run_id != run_id || run["waitInputId"] != accepted.wakeup_id {
+        return Ok(());
+    }
+    let turn = run["chatExecution"]["messageId"].as_str();
+    if crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?
+        .and_then(|checkpoint| checkpoint.launched_turn)
+        .as_deref()
+        == turn
+    {
+        return Ok(());
+    }
+    let Some(payload) = wait_input(db, run)? else {
+        return Ok(());
+    };
+    let mut wakeup: ChatWakeup = serde_json::from_value(payload)?;
+    wakeup.message_id = turn.map(str::to_owned);
+    let takeover = Takeover {
+        wakeup_id: wakeup.id.clone(),
+        run_id: run_id.to_owned(),
+        turn_id: wakeup.message_id.clone(),
+        requested_at: accepted.requested_at,
+        observation: serde_json::to_value(&wakeup.progress.observation)?,
+    };
+    db.set_as(&takeover_key(&chat.id), &takeover, None)?;
+    chat.wakeup = Some(wakeup);
     Ok(())
 }
 

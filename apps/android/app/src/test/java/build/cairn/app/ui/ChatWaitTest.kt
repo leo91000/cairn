@@ -552,6 +552,27 @@ class ChatWaitTest {
     }
 
     @Test
+    fun `ready and wakeup share a card when authorization changed the observation`() {
+        val ready =
+            event(
+                "chat.wait_ready",
+                buildJsonObject {
+                    put("wakeupId", "wake")
+                    put("state", "completed")
+                    put("type", "github_pr_checks")
+                    putJsonObject("pluginResult") { put("conclusion", "success") }
+                },
+            )
+        val resumed =
+            wakeup(checks)
+                .withWaitProgress(observation = buildJsonObject { put("state", "unavailable") })
+        val entries =
+            fixtureEntries(listOf(ready, event("chat.wakeup", resumed.json())), chat = true)
+        assertEquals(listOf("wait:wake"), entries.map { it.key })
+        assertNotNull(entries.single().wait?.resumedAt)
+    }
+
+    @Test
     fun `an immediately completed replacement does not resolve the previous wait`() {
         val observation = buildJsonObject {
             put("immediate", true)

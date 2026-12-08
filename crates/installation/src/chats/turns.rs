@@ -937,7 +937,11 @@ pub(super) fn launch_turn(
     chat.environment_state = None;
     chat.wakeup = None;
     db.save_conversation(&chat)?;
-    continuation::clear_takeover(db, &chat.id)?;
+    // Keep an accepted resume until admission so retirement can retain its
+    // wait. An ordinary Stop or a different turn still clears it.
+    if !resumes_takeover {
+        continuation::clear_takeover(db, &chat.id)?;
+    }
     db.delete(&format!("chat-error:{}", chat.id))?;
     if let Some(observed_wakeup) = observed_wakeup {
         db.event(

@@ -1180,14 +1180,25 @@ pub(crate) fn record_observation_source(
         .map(serde_json::from_value::<WaitDisplay>)
         .transpose()?;
     let display = display.as_ref().map(serde_json::to_value).transpose()?;
-    for value in result.iter().chain(display.iter()) {
+    for (value, waiting_display) in result
+        .iter()
+        .map(|value| (value, false))
+        .chain(display.iter().map(|value| (value, true)))
+    {
+        // History keeps its first observation. The current waiting display can
+        // be observed again through a different authorized instance.
         db.0.prepare_cached(
-            "INSERT OR IGNORE INTO wait_observation_sources(run_id,wakeup_id,observation_digest,source) VALUES(?,?,?,?)",
+            "INSERT INTO wait_observation_sources(run_id,wakeup_id,observation_digest,source,latest_display_source)
+             VALUES(?1,?2,?3,?4,CASE WHEN ?5 THEN ?4 ELSE NULL END)
+             ON CONFLICT(run_id,wakeup_id,observation_digest)
+             DO UPDATE SET latest_display_source=excluded.latest_display_source
+             WHERE excluded.latest_display_source IS NOT NULL",
         )?.execute(params![
             text(run, "id"),
             wakeup_id,
             observation_digest(condition, value)?,
             serde_json::to_string(source)?,
+            waiting_display,
         ])?;
     }
     Ok(())
@@ -1199,13 +1210,23 @@ fn authorize_observation_source(
     wakeup_id: &str,
     condition: &WaitCondition,
     value: &impl serde::Serialize,
+    current_display: bool,
 ) -> Result<()> {
-    let source: Option<String> = db.0.prepare_cached(
-        "SELECT source FROM wait_observation_sources WHERE run_id=? AND wakeup_id=? AND observation_digest=?",
-    )?.query_row(
-        params![text(run, "id"), wakeup_id, observation_digest(condition, &serde_json::to_value(value)?)?],
-        |row| row.get(0),
-    ).optional()?;
+    let source: Option<String> =
+        db.0.prepare_cached(
+            "SELECT CASE WHEN ?4 THEN coalesce(latest_display_source,source) ELSE source END
+         FROM wait_observation_sources WHERE run_id=?1 AND wakeup_id=?2 AND observation_digest=?3",
+        )?
+        .query_row(
+            params![
+                text(run, "id"),
+                wakeup_id,
+                observation_digest(condition, &serde_json::to_value(value)?)?,
+                current_display
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
     let source = source
         .ok_or_else(|| Error::forbidden("Wait result authorization could not be verified."))?;
     let source: conditions::ObservationSource = serde_json::from_str(&source)?;
@@ -1214,6 +1235,15 @@ fn authorize_observation_source(
 
 /// Apply live wait permissions to an observation and its member previews before publishing it.
 pub(crate) fn revalidate_wait_observations(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) {
+    revalidate_observations(db, run, wakeup, true);
+}
+
+fn revalidate_observations(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &mut ChatWakeup,
+    current_display: bool,
+) {
     let Some(condition) = &wakeup.condition else {
         return;
     };
@@ -1227,6 +1257,7 @@ pub(crate) fn revalidate_wait_observations(db: &Db<'_>, run: &Value, wakeup: &mu
         condition,
         &mut wakeup.progress,
         requester_error.as_ref(),
+        current_display,
     );
     if let WaitCondition::Group { conditions, .. } = condition
         && let Some(members) = &mut wakeup.members
@@ -1239,6 +1270,7 @@ pub(crate) fn revalidate_wait_observations(db: &Db<'_>, run: &Value, wakeup: &mu
                 condition,
                 member,
                 requester_error.as_ref(),
+                current_display,
             );
         }
     }
@@ -1293,7 +1325,7 @@ pub(crate) fn revalidate_wait_events(
                     return revalidate_ready_event(db, &run, payload.get());
                 }
                 let mut wakeup: ChatWakeup = serde_json::from_str(payload.get())?;
-                revalidate_wait_observations(db, &run, &mut wakeup);
+                revalidate_observations(db, &run, &mut wakeup, false);
                 Ok(serde_json::value::to_raw_value(&wakeup)?)
             })
             .transpose()
@@ -1348,6 +1380,9 @@ fn revalidate_ready_event(
             visible[label] = value.clone();
         }
     }
+    if payload["immediate"] != true && !wakeup_id.is_empty() {
+        visible["wakeupId"] = wakeup_id.into();
+    }
     Ok(serde_json::value::to_raw_value(&visible)?)
 }
 
@@ -1358,6 +1393,7 @@ fn recheck_progress(
     condition: &WaitCondition,
     progress: &mut WaitMemberProgress,
     requester_error: Option<&WaitObservation>,
+    current_display: bool,
 ) {
     let has_result = progress.observation.is_some();
     if !has_result && progress.display.is_none() && progress.last_error.is_none() {
@@ -1376,7 +1412,8 @@ fn recheck_progress(
     }
     if matches!(condition, WaitCondition::Plugin { .. })
         && progress.display.as_ref().is_some_and(|display| {
-            authorize_observation_source(db, run, wakeup_id, condition, display).is_err()
+            authorize_observation_source(db, run, wakeup_id, condition, display, current_display)
+                .is_err()
         })
     {
         progress.display = None;
@@ -1409,7 +1446,7 @@ fn recheck_observation(
     let access = access_typed(db, run, condition).and_then(|()| {
         if matches!(condition, WaitCondition::Plugin { .. }) && observation.plugin_result.is_some()
         {
-            authorize_observation_source(db, run, wakeup_id, condition, observation)?;
+            authorize_observation_source(db, run, wakeup_id, condition, observation, false)?;
         }
         Ok(())
     });

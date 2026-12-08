@@ -972,6 +972,76 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
 }
 
 #[tokio::test]
+async fn a_revoked_node_preserves_the_accepted_wait_queued_before_admission() {
+    use common::node_fixture::StoreNodeFixture;
+
+    let f = Fixture::new().await;
+    let node = id();
+    f.s.store
+        .put_node_fixture(json!({ "id": node, "local": false }))
+        .await
+        .unwrap();
+    let followup = id();
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": followup, "text": "Check the logs afterwards", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
+    let job = f.finished_job().await;
+    f.age_wait().await;
+    let wait = f.tick().await;
+    let wakeup = &wait["wakeup"]["id"];
+    let (status, accepted) = f.resume_wait(wakeup).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let queued = f.tick().await;
+    assert_eq!(queued["run"]["status"], "queued");
+    assert_eq!(queued["run"]["chatExecution"]["messageId"], *wakeup);
+    assert!(queued["wakeup"].is_null());
+
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                placement: Some(Box::new(
+                    cairn_installation::nodes::run_placement::PlacementChanges {
+                        node_id: Some(Some(node.clone())),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (status, revoked) = f
+        .post(
+            &format!("/api/nodes/{node}/revoke"),
+            json!({
+                "discardWorkingFiles": true,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+
+    let expired = f.tick().await;
+    assert_eq!(expired["waitResume"]["state"], "environment_lost");
+    assert_eq!(
+        expired["waitResume"]["requestedAt"],
+        accepted["waitResume"]["requestedAt"]
+    );
+    assert_eq!(expired["wakeup"]["id"], *wakeup);
+    assert_eq!(expired["wakeup"]["observation"]["jobId"], job);
+    assert!(
+        expired["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| { message["id"] == followup && message["status"] == "queued" })
+    );
+}
+
+#[tokio::test]
 async fn retirement_keeps_an_accepted_timer_in_run_detail_and_list() {
     let f = Fixture::new().await;
     let wakeup = id();
@@ -1226,6 +1296,46 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
         };
         assert_eq!(visible["wakeup"]["members"], *members, "{path}");
     }
+}
+
+#[tokio::test]
+async fn live_display_can_be_observed_again_without_changing_historys_source() {
+    let f = Fixture::new().await;
+    let wait = f.schedule(f.github_condition()).await;
+    let display = &wait["wakeup"]["display"];
+    assert!(display.is_object());
+    f.finish().await;
+    github::instance(&f.s, "Backup", "fixture-backup-token", &[MAIN_AGENT_ID]).await;
+    connections::set_enabled(
+        &f.s,
+        "github",
+        &f.instance,
+        &cairn_contracts::PluginEnabledInput { enabled: false },
+    )
+    .await
+    .unwrap();
+    assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["display"].is_null());
+    f.next_poll().await;
+    conditions::poll_once(&f.s).await.unwrap();
+    assert_eq!(
+        f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["display"],
+        *display
+    );
+
+    let run = f.run.clone();
+    let payload =
+        f.s.store
+            .read(move |db| {
+                let event = db
+                    .event_page(&run, 0, 100)?
+                    .into_iter()
+                    .find(|event| event.kind == EventKind::ChatWait)
+                    .unwrap();
+                Ok(serde_json::from_str::<Value>(event.payload.unwrap().get())?)
+            })
+            .await
+            .unwrap();
+    assert!(payload["display"].is_null(), "{payload}");
 }
 
 #[tokio::test]

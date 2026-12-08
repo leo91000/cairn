@@ -288,6 +288,7 @@ internal fun timelineEntries(
                 "chat.wait_ready",
                 "run.wait_ready" -> {
                     val observation = event.activityData()?.let(::presentWaitObservation)
+                    val wakeupId = (event.payload?.get("wakeupId") as? JsonPrimitive)?.content
                     // Right away, the agent never waited, and this call replaced any wait.
                     val immediate = observation?.get("immediate") == JsonPrimitive(true)
                     if (immediate) {
@@ -304,15 +305,25 @@ internal fun timelineEntries(
                             }
                             .firstOrNull {
                                 it.type in listOf("chat.wakeup", "run.wakeup") &&
-                                    (it.payload?.get("observation") as? JsonObject)?.let(
-                                        ::presentWaitObservation
-                                    ) == observation
+                                    if (wakeupId != null) {
+                                        it.wakeupPayload()?.id == wakeupId
+                                    } else {
+                                        (it.payload?.get("observation") as? JsonObject)?.let(
+                                            ::presentWaitObservation
+                                        ) == observation
+                                    }
                             }
                             ?.wakeupPayload()
                     val open =
-                        openWait?.let { result[it].wait?.wakeup }?.takeIf { it.condition != null }
+                        openWait
+                            ?.let { result[it].wait?.wakeup }
+                            ?.takeIf {
+                                it.condition != null && (wakeupId == null || it.id == wakeupId)
+                            }
                     val live = pendingWakeup?.takeIf {
-                        it.condition != null && it.createdAt <= event.createdAt
+                        it.condition != null &&
+                            it.createdAt <= event.createdAt &&
+                            (wakeupId == null || it.id == wakeupId)
                     }
                     val target = if (immediate) null else open ?: resumed ?: live
                     var pending = target?.id?.let(waits::get)

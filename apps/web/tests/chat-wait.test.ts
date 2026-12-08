@@ -260,6 +260,14 @@ describe('scheduled waits', () => {
     expect(fixtureEntries([scheduleOnly], true, undefined, scheduled)).toMatchObject([{ id: 'wait:wake', wait: { observation } }])
   })
 
+  it('uses the wakeup ID when authorization changed the ready observation', () => {
+    const ready = event('chat.wait_ready', { wakeupId: 'wake', state: 'completed', type: 'github_pr_checks' })
+    const resumed = wakeup({ condition: checks, observation: { state: 'unavailable' } })
+    const entries = fixtureEntries([ready, event('chat.wakeup', resumed as unknown as Record<string, unknown>)], true)
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({ id: 'wait:wake', wait: { resumedAt: expect.any(Number) } })
+  })
+
   it('keeps an immediately completed replacement separate from the previous condition', () => {
     const scheduled = wakeup({ condition: checks })
     const observation = {

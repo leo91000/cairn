@@ -608,6 +608,18 @@ else {
       return
     }
 
+    if (prompt === 'fixture:replayed-reply') {
+      out(value)
+      const id = 'replayed-provider-message'
+      const body = { type: 'text', text: 'Repeated reply block' }
+      const frame = { type: 'assistant', message: { id, content: [body] } }
+      out(frame)
+      out(frame)
+      out(frame)
+      complete('This different reply completes the turn', false, correlation)
+      return
+    }
+
     if (prompt === 'fixture:blocked-wait') {
       out(value)
       const afterMarker = (marker, callback) => {

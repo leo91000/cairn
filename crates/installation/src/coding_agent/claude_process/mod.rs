@@ -96,6 +96,8 @@ struct Turn<'a> {
     unprojected_tools: HashMap<String, UnprojectedTool>,
     /// Content blocks seen per assistant message.
     blocks: HashMap<String, usize>,
+    /// Completed prose and reasoning from each provider message and parent.
+    completed_blocks: HashMap<(Option<String>, String), HashSet<String>>,
     stream_message: String,
     last: String,
     last_id: String,
@@ -790,6 +792,27 @@ impl Turn<'_> {
     // show as its steps, never as the agent's own reply.
     async fn on_assistant(&mut self, value: &Value) -> Result<()> {
         let parent = self.parent(value);
+        let message = text(&value["message"], "id").to_owned();
+        let content = value["message"]["content"].as_array();
+        let mut blocks = Vec::new();
+        let start = self.blocks.get(&message).copied().unwrap_or_default();
+        for block in content.into_iter().flatten() {
+            if block["type"] == "tool_use" && !self.subagent_can_work(parent.as_deref()) {
+                continue;
+            }
+            if !self.fresh_completed_block(
+                &message,
+                parent.as_deref(),
+                start + blocks.len(),
+                block,
+            )? {
+                continue;
+            }
+            blocks.push(block);
+        }
+        if blocks.is_empty() && content.is_some_and(|content| !content.is_empty()) {
+            return Ok(());
+        }
         if parent.is_none() {
             // The agent responds again, so it no longer only waits for background tasks.
             self.waiting_for_background = false;
@@ -806,11 +829,7 @@ impl Turn<'_> {
                 self.show_context(Some(usage)).await?;
             }
         }
-        let message = text(&value["message"], "id").to_owned();
-        for block in value["message"]["content"].as_array().into_iter().flatten() {
-            if block["type"] == "tool_use" && !self.subagent_can_work(parent.as_deref()) {
-                continue;
-            }
+        for block in blocks {
             let was_active = self.unprojected_tool_activity();
             let next = self.blocks.entry(message.clone()).or_insert(0);
             let index = *next;
@@ -868,6 +887,37 @@ impl Turn<'_> {
             }
         }
         Ok(())
+    }
+
+    fn fresh_completed_block(
+        &mut self,
+        message: &str,
+        parent: Option<&str>,
+        index: usize,
+        block: &Value,
+    ) -> Result<bool> {
+        let content = match text(block, "type") {
+            "text" => text(block, "text"),
+            "thinking" => text(block, "thinking"),
+            _ => return Ok(true),
+        };
+        if message.is_empty() {
+            return Ok(true);
+        }
+        let digest = crate::auth::hex_digest(&serde_json::to_string(block)?);
+        let first = self
+            .completed_blocks
+            .entry((parent.map(str::to_owned), message.to_owned()))
+            .or_default()
+            .insert(digest);
+        // A distinct streamed block index can legitimately repeat the same text.
+        let streamed = parent.is_none()
+            && self.stream_message == message
+            && self
+                .streams
+                .get(&index)
+                .is_some_and(|streamed| text(streamed, "text") == content);
+        Ok(first || streamed)
     }
 
     /// The tool result of a subagent: its report, or its launch when it keeps working in the
@@ -1733,6 +1783,7 @@ pub async fn run(
         tool_inputs: HashMap::new(),
         unprojected_tools: HashMap::new(),
         blocks: HashMap::new(),
+        completed_blocks: HashMap::new(),
         stream_message: String::new(),
         last: String::new(),
         last_id: format!("{initial_id}-result"),

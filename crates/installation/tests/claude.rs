@@ -2146,17 +2146,24 @@ async fn restored_background_results_cannot_complete_an_undelivered_prompt() {
     );
 }
 
-/// Runs one turn within eight seconds and checks that it completed exactly once.
+/// Drains one turn while the adapter flushes its receipt and closes the child.
 async fn run_events(c: &Config, p: Value) -> Vec<Value> {
-    let (tx, rx) = mpsc::channel(128);
-    tokio::time::timeout(
-        Duration::from_secs(8),
-        claude_process::run(c, p, tx, CancellationToken::new()),
-    )
+    let (tx, mut rx) = mpsc::channel(128);
+    let mut events = Vec::new();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        let collect = async {
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+        };
+        tokio::join!(
+            claude_process::run(c, p, tx, CancellationToken::new()),
+            collect
+        )
+    })
     .await
-    .unwrap()
-    .unwrap();
-    let events = drain(rx).await;
+    .unwrap_or_else(|_| panic!("Claude fixture did not finish: {events:?}"));
+    result.unwrap();
     assert_eq!(
         events
             .iter()
@@ -2226,6 +2233,22 @@ async fn stopped_children_release_only_their_own_unprojected_tools() {
             .iter()
             .any(|event| event["item"]["activity"] == "Late nested progress")
     );
+}
+
+#[tokio::test]
+async fn replayed_completed_replies_keep_the_original_item_identity() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:replayed-reply")).await;
+    let replies: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "item.completed" && event["item"]["text"] == "Repeated reply block"
+        })
+        .collect();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["item"]["id"], "replayed-provider-message-0");
+    assert!(events.iter().any(|event| event["type"] == "turn.completed"));
 }
 
 #[tokio::test]

@@ -109,7 +109,9 @@ async fn all_records_each_result_and_resumes_once_every_condition_has_one() {
     assert_eq!(observation["members"][0]["condition"], conditions[0]);
     assert_eq!(observation["members"][0]["result"]["status"], "failed");
     assert_eq!(observation["members"][1]["result"]["status"], "succeeded");
-    assert_eq!(f.ready_events().await, std::slice::from_ref(&observation));
+    let mut event = observation.clone();
+    event["wakeupId"] = wait["wakeup"]["id"].clone();
+    assert_eq!(f.ready_events().await, vec![event]);
 
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["status"], "queued");
@@ -207,7 +209,9 @@ async fn a_plugin_winner_freezes_the_group_before_a_late_job_receipt() {
         .unwrap();
     f.record_groups().await;
     assert_eq!(f.wakeup().await["observation"], frozen);
-    assert_eq!(f.ready_events().await, vec![frozen]);
+    let mut event = frozen;
+    event["wakeupId"] = f.wakeup().await["id"].clone();
+    assert_eq!(f.ready_events().await, vec![event]);
 }
 
 #[tokio::test]

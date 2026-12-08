@@ -434,12 +434,15 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
       const following = events.slice(eventIndex + 1)
       const boundary = following.findIndex(next => ['chat.user', 'chat.wait', 'chat.sleep', 'run.wait'].includes(next.type))
       const continuation = boundary < 0 ? following : following.slice(0, boundary)
+      const wakeupId = text(observation.wakeupId)
       const observed = orderedJson(observation)
       const resumed = continuation.find(next => ['chat.wakeup', 'run.wakeup'].includes(next.type)
-        && orderedJson(next.payload?.observation) === observed)
-      const open = openWait?.wakeup?.condition ? openWait.wakeup : undefined
+        && (wakeupId ? next.payload?.id === wakeupId : orderedJson(next.payload?.observation) === observed))
+      const open = openWait?.wakeup?.condition && (!wakeupId || openWait.wakeup.id === wakeupId) ? openWait.wakeup : undefined
       const resumedWakeup = resumed?.payload as unknown as ChatWakeup | undefined
-      const pending = pendingWakeup?.condition && pendingWakeup.createdAt <= event.createdAt ? pendingWakeup : undefined
+      const pending = pendingWakeup?.condition && pendingWakeup.createdAt <= event.createdAt && (!wakeupId || pendingWakeup.id === wakeupId)
+        ? pendingWakeup
+        : undefined
       const target = open ?? resumedWakeup ?? pending
       let wait = target?.id ? waits.get(target.id) : undefined
       if (!wait && target?.id) {

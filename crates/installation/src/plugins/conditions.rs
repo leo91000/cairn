@@ -288,6 +288,7 @@ pub(crate) struct ObservationSource {
     agent: String,
     project_origin: Option<String>,
     instances: Vec<InstanceSource>,
+    package: Option<ObservedPackage>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -295,6 +296,12 @@ struct InstanceSource {
     id: String,
     revision: String,
     grant: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ObservedPackage {
+    version: String,
+    digest: String,
 }
 
 fn source_changed() -> Error {
@@ -323,6 +330,14 @@ impl ObservationSource {
             return Err(source_changed());
         }
         let plugin = text(condition, "pluginId");
+        if let Some(expected) = &self.package {
+            let package = db.plugin_package(plugin)?;
+            if package.active.as_deref() != Some(&expected.version)
+                || package.approvals.get(&expected.version) != Some(&expected.digest)
+            {
+                return Err(source_changed());
+            }
+        }
         let name = text(condition, "type")
             .strip_prefix(&format!("{plugin}_"))
             .ok_or_else(source_changed)?;
@@ -410,6 +425,10 @@ async fn observe_with(
         .as_ref()
         .map(|project| crate::auth::hex_digest(text(project, "origin")));
     let source_scope = scope.clone();
+    let active_package = (!package.builtin).then(|| ObservedPackage {
+        version: package.manifest.version.clone(),
+        digest: package.digest.clone(),
+    });
     let observation_source = s
         .store
         .read(move |db| {
@@ -429,6 +448,7 @@ async fn observe_with(
                 agent: source_agent,
                 project_origin,
                 instances,
+                package: active_package,
             })
         })
         .await?;
@@ -1168,6 +1188,55 @@ mod tests {
                 assert_eq!(
                     db.conversation_boundary("chat")?.unwrap()["wakeup"]["observation"]["state"],
                     "unavailable"
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_custom_observation_requires_its_active_approved_package() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let agent = crate::config::id();
+                let id = crate::config::id();
+                let digest = "1".repeat(64);
+                db.activate_plugin_version("fixture", "1", &digest, true)?;
+                let mut instance = Connection::draft(&id, "fixture", json!({}), vec![]);
+                instance.name = "Fixture".into();
+                instance.revision = "original".into();
+                instance.enabled = true;
+                db.save_plugin_instance(&instance)?;
+                let mut profile = crate::agent_fixture::profile(json!({ "id": agent }))?;
+                profile.settings.plugins = vec![id.clone()];
+                db.save_agent(&profile)?;
+                let run = json!({ "snapshot": { "agent": { "id": agent } } });
+                let condition = json!({ "type": "fixture_ready", "pluginId": "fixture" });
+                let source = ObservationSource {
+                    agent: agent.clone(),
+                    project_origin: None,
+                    instances: vec![InstanceSource {
+                        grant: condition_grant(db, &agent, &id, "ready")?,
+                        id,
+                        revision: instance.revision,
+                    }],
+                    package: Some(ObservedPackage {
+                        version: "1".into(),
+                        digest,
+                    }),
+                };
+                source.authorize(db, &run, &condition)?;
+                db.activate_plugin_version("fixture", "2", &"2".repeat(64), true)?;
+                assert!(
+                    access(db, &run, &condition).is_ok(),
+                    "full instance grant remains"
+                );
+                assert_eq!(
+                    source.authorize(db, &run, &condition).unwrap_err().status,
+                    403
                 );
                 Ok(())
             })

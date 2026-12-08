@@ -28,5 +28,6 @@ CREATE TABLE wait_observation_sources(
     wakeup_id TEXT NOT NULL,
     observation_digest TEXT NOT NULL,
     source TEXT NOT NULL CHECK(json_valid(source)),
+    latest_display_source TEXT CHECK(latest_display_source IS NULL OR json_valid(latest_display_source)),
     PRIMARY KEY(run_id,wakeup_id,observation_digest)
 ) WITHOUT ROWID;

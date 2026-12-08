@@ -341,7 +341,7 @@ async fn main() -> Result<()> {
                         arg(3),
                     ))?);
                     let source = json!({
-                        "agent": agent, "project_origin": null,
+                        "agent": agent, "project_origin": null, "package": null,
                         "instances": [{
                             "id": instance_id, "revision": instance.revision,
                             "grant": cairn_installation::auth::hex_digest(&serde_json::to_string(&grant)?),
