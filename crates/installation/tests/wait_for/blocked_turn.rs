@@ -556,6 +556,147 @@ async fn the_http_wait_resume_checks_the_body_and_path() {
 }
 
 #[tokio::test]
+async fn an_accepted_resume_keeps_the_observation_when_the_target_restarts_and_rechecks_access() {
+    let f = Fixture::new().await;
+    let target = f.target().await;
+    let target = text(&target, "id");
+    f.github_state("completed", Some("success"), 0);
+    let wait = wait_for::schedule(
+        &f.s,
+        &f.token,
+        &json!({
+            "conditions": [f.github_condition(), { "type": "run_finished", "runId": target }],
+            "mode": "all",
+            "timeoutSeconds": 420,
+            "reason": "Wait for results",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        wait["wakeup"]["members"][0]["observation"]["pluginResult"]["conclusion"],
+        "success"
+    );
+    f.age_wait().await;
+    f.s.store
+        .change_run(
+            target,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                finished_at: Some(Some(now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    f.s.worker
+        .active
+        .lock()
+        .await
+        .insert(f.run.clone(), tokio_util::sync::CancellationToken::new());
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+
+    connections::set_enabled(
+        &f.s,
+        "github",
+        &f.instance,
+        &cairn_contracts::PluginEnabledInput { enabled: false },
+    )
+    .await
+    .unwrap();
+    f.s.store
+        .change_run(
+            target,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                finished_at: Some(None),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.s.worker.active.lock().await.remove(&f.run);
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Cancelled),
+                finished_at: Some(Some(now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let resumed = f.tick().await;
+    assert_eq!(
+        resumed["run"]["chatExecution"]["messageId"], wakeup,
+        "{resumed}"
+    );
+    let prompt = text(&resumed["run"]["chatExecution"], "text");
+    assert!(prompt.contains(target));
+    assert!(prompt.contains("\"status\":\"succeeded\""), "{prompt}");
+    assert!(prompt.contains(r#""state":"unavailable""#), "{prompt}");
+    assert!(!prompt.contains(r#""conclusion":"success""#), "{prompt}");
+}
+
+#[tokio::test]
+async fn unpausing_after_retirement_starts_unclaimed_queued_work_without_replaying() {
+    let f = Fixture::new().await;
+    let next = id();
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": next, "text": "Check the logs", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
+    f.finished_job().await;
+    f.s.chat_pause(&f.chat, true).await.unwrap();
+    let stopped = f.s.store.run(&f.run).await.unwrap();
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Cancelled),
+                finished_at: Some(Some(now())),
+                session_id: Some(None),
+                workspace: Some(None),
+                boundary: Some(json!({
+                    "environmentState": "expired",
+                    "retiredWait": { "messageId": stopped["chatExecution"]["messageId"] },
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(f.tick().await["waitResume"]["state"], "environment_lost");
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": id(), "text": "Continue from the saved result", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
+    assert!(f.tick().await["wakeup"].is_null());
+    let (status, unpaused) = f
+        .post(
+            &format!("/api/chats/{}/pause", f.chat),
+            json!({ "paused": false }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{unpaused}");
+    let resumed = f.tick().await;
+    assert_eq!(resumed["paused"], false);
+    assert_eq!(
+        resumed["run"]["chatExecution"]["messageId"], next,
+        "{resumed}"
+    );
+    assert_eq!(resumed["run"]["chatExecution"]["recovery"], false);
+}
+
+#[tokio::test]
 async fn an_accepted_resume_stays_pending_if_the_saved_environment_is_lost() {
     let f = Fixture::new().await;
     let job = f.finished_job().await;

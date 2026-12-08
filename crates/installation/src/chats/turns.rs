@@ -724,6 +724,7 @@ pub(super) fn continue_run(
             "chatMessageDigest": null,
             "chatMessageChanged": null,
             "environmentState": if expired { json!("expired") } else { run["environmentState"].clone() },
+            "retiredWait": null,
             // The next turn's adapter announces again whether it can answer side questions.
             "sideQuestions": null,
             "sideQuestionsCompacting": null,
@@ -772,7 +773,7 @@ pub(super) fn launch_turn(
             && serde_json::to_value(&chat.wakeup)? == message["wakeup"]
             && (!message["wakeup"]["condition"].is_object()
                 || current.as_ref().is_some_and(|run| {
-                    wait_for::observation(db, &chat.id, run, now())
+                    continuation::effective_observation(db, &chat, run, now())
                         .is_ok_and(|observation| observation.as_ref() == message.get("observation"))
                 }))
     } else {

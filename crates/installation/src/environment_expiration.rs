@@ -1166,6 +1166,9 @@ fn detach_environment_in(
         "workspaces": [],
         "contextUsage": null,
     });
+    if waiting && run["status"] != RunStatus::Succeeded {
+        boundary["retiredWait"] = json!({ "messageId": run["chatExecution"]["messageId"] });
+    }
     let mut changes = crate::runs::RunChanges {
         session_id: Some(None),
         resume_available: Some(false),
@@ -1703,6 +1706,7 @@ mod tests {
                     let retired = db.run(&run)?.unwrap();
                     let chat = db.conversation(&chat)?.unwrap();
                     assert_eq!(retired["status"], RunStatus::Cancelled);
+                    assert_eq!(retired["retiredWait"]["messageId"], "turn");
                     assert!(retired["sessionId"].is_null());
                     assert_eq!(chat.wakeup.as_ref().unwrap().id, "wait");
                     assert_eq!(

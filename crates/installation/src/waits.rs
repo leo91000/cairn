@@ -1097,6 +1097,49 @@ pub(crate) fn observation(
         .transpose()
 }
 
+pub(crate) fn validate_frozen_observation(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &ChatWakeup,
+    observed: Value,
+) -> Result<Value> {
+    let Some(condition) = &wakeup.condition else {
+        return Ok(observed);
+    };
+    if let Err(error) = crate::delegation::authorize_run(db, run) {
+        return Ok(serde_json::to_value(unavailable(error))?);
+    }
+    let update = |condition: &WaitCondition| {
+        if let Err(error) = access_typed(db, run, condition) {
+            return Some(unavailable(error));
+        }
+        if let WaitCondition::TaskFinished { chat_id } = condition {
+            match crate::delegation::wait_result(db, chat_id) {
+                Ok(Some(value)) if value.status.as_deref() == Some("deleted") => {
+                    return Some(value);
+                }
+                Err(error) => return Some(unavailable(error)),
+                _ => {}
+            }
+        }
+        None
+    };
+    if matches!(condition, WaitCondition::Group { .. }) {
+        let mut observed: WaitObservation = serde_json::from_value(observed)?;
+        if let Some(members) = &mut observed.members {
+            for (member, condition) in members.iter_mut().zip(sources(condition)) {
+                if member.result.is_some()
+                    && let Some(result) = update(condition)
+                {
+                    member.result = Some(Box::new(result));
+                }
+            }
+        }
+        return Ok(serde_json::to_value(observed)?);
+    }
+    update(condition).map_or(Ok(observed), |result| Ok(serde_json::to_value(result)?))
+}
+
 pub(crate) fn execution_id(run: &Value) -> &Value {
     &run["chatExecution"]["messageId"]
 }

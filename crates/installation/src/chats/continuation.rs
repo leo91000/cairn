@@ -34,6 +34,7 @@ struct Takeover {
     run_id: String,
     turn_id: Option<String>,
     requested_at: i64,
+    observation: Value,
 }
 
 /// The request that stopped this turn can outlive its wakeup if a message replaces the wait.
@@ -146,11 +147,14 @@ pub(super) fn retired_job_outcomes(
     }
 }
 
-/// The stopped turn never claimed the queued follow-ups. They remain queued even if
-/// a new message supersedes the wakeup while the worker is stopping.
+/// A stopped or retired wait leaves unclaimed follow-ups queued, including after
+/// a new message supersedes its wakeup.
 pub(crate) fn preserves_queue(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
+    let retired_wait = run["environmentState"] == "expired"
+        && run["retiredWait"].is_object()
+        && run["retiredWait"]["messageId"] == run["chatExecution"]["messageId"];
     Ok(chat.lifecycle == ConversationLifecycle::Active
-        && stopping_for_wait(db, chat, run)?
+        && (retired_wait || stopping_for_wait(db, chat, run)?)
         && !claimed_input(db, chat)?)
 }
 
@@ -198,6 +202,9 @@ pub(crate) fn request_takeover(
         run_id: crate::validation::text(run, "id").to_owned(),
         turn_id: wakeup.message_id.clone(),
         requested_at: time,
+        observation: super::wait_for::observation(db, &chat.id, run, time)?.ok_or_else(|| {
+            crate::error::Error::conflict("This scheduled wait no longer has a result.")
+        })?,
     };
     // A paused conversation can hold the accepted resume indefinitely.
     db.set_as(&takeover_key(&chat.id), &takeover, None)
@@ -452,15 +459,26 @@ pub(super) fn ready(
         return Ok(false);
     }
 
-    let wakeup = chat.wakeup.as_ref().unwrap();
-    Ok(if wakeup.condition.is_some() {
-        run.is_some_and(|run| {
-            super::wait_for::observation(db, &chat.id, run, time)
-                .is_ok_and(|observation| observation.is_some())
-        })
-    } else {
-        wakeup.wake_at <= time
-    })
+    Ok(run.is_some_and(|run| {
+        effective_observation(db, chat, run, time).is_ok_and(|observation| observation.is_some())
+    }))
+}
+
+/// Recheck the accepted observation's access without asking a target that
+/// already finished to stay finished until the previous turn has stopped.
+pub(super) fn effective_observation(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+    time: i64,
+) -> Result<Option<Value>> {
+    if let Some(takeover) = takeover(db, chat, run)?
+        && let Some(wakeup) = &chat.wakeup
+    {
+        return super::wait_for::validate_frozen_observation(db, run, wakeup, takeover.observation)
+            .map(Some);
+    }
+    super::wait_for::observation(db, &chat.id, run, time)
 }
 
 pub(super) fn message(
@@ -472,7 +490,7 @@ pub(super) fn message(
     if !ready(db, chat, run, time)? {
         return Ok(None);
     }
-    let observation = super::wait_for::observation(db, &chat.id, run.unwrap(), time)?;
+    let observation = effective_observation(db, chat, run.unwrap(), time)?;
     let wakeup = chat.wakeup.as_ref().unwrap();
     let mut text = resume_prompt(&wakeup.reason, observation.as_ref());
     // A turn that still ended by itself was not stopped.
