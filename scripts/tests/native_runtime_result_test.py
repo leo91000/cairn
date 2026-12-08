@@ -241,12 +241,20 @@ class ControllerResultTest(unittest.TestCase):
         for proof in (
             {'StatusCode': 143},
             {'StatusCode': 0, 'PhysicalFinalized': False},
+            {'StatusCode': 143, 'PhysicalFinalized': True, 'FinalizationFailed': True},
             {'StatusCode': 70, 'FinalizationFailed': True},
             {'StatusCode': 137, 'PhysicalFinalized': True},
         ):
             self.exit_file.write_text(json.dumps(proof))
             with self.subTest(proof=proof), self.assertRaises(AssertionError):
                 runtime.require_clean_short_close(self.exit_file, proof)
+
+    def test_short_turn_close_requires_wait_and_saved_receipt_to_agree(self):
+        wait = {'StatusCode': 143, 'PhysicalFinalized': True}
+        for change in ({'PhysicalFinalized': False}, {'StatusCode': 0}):
+            self.exit_file.write_text(json.dumps(wait | change))
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                runtime.require_clean_short_close(self.exit_file, wait)
 
     def test_only_true_flag_with_code_seventy_is_authenticated(self):
         for content, expected in [
