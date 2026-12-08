@@ -728,15 +728,15 @@ pub(crate) fn append_wait_input(db: &Db<'_>, run: &mut Value) -> Result<()> {
     Ok(())
 }
 
-/// Retirement can win after scheduling accepted recovery, before its worker
-/// starts. Recover the wait as held by the queued turn that now owns it.
-pub(crate) fn restore_queued_takeover(
+/// Recover a wait when retirement wins before the accepted recovery's input
+/// reaches the provider, including while its worker prepares the workspace.
+pub(crate) fn restore_unlaunched_takeover(
     db: &Db<'_>,
     chat: &mut Conversation,
     run: &Value,
 ) -> Result<()> {
     if chat.wakeup.is_some()
-        || run["status"] != RunStatus::Queued
+        || !RunStatus::of(run).is_some_and(RunStatus::is_active)
         || !run["cancelRequestedAt"].is_null()
     {
         return Ok(());

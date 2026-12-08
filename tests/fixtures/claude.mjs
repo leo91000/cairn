@@ -616,6 +616,28 @@ else {
       out(frame)
       out(frame)
       out(frame)
+      const distinct = {
+        type: 'assistant',
+        parent_tool_use_id: 'text-only-child',
+        message: {
+          id: 'two-provider-blocks',
+          content: [
+            { type: 'text', text: 'Identical but distinct' },
+            { type: 'text', text: 'Identical but distinct' },
+          ],
+        },
+      }
+      out(distinct)
+      out(distinct)
+      const partial = 'replayed-partial-message'
+      const stream = event => out({ type: 'stream_event', event })
+      for (let attempt = 0; attempt < 3; attempt++) {
+        stream({ type: 'message_start', message: { id: partial } })
+        stream({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+        stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Partial reply' } })
+      }
+
+      stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: ' continues' } })
       complete('This different reply completes the turn', false, correlation)
       return
     }

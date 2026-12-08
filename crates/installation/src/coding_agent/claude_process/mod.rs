@@ -89,6 +89,8 @@ struct Turn<'a> {
     tool_notices: HashSet<String>,
     /// Streamed blocks of the current message, by index.
     streams: HashMap<usize, Value>,
+    /// Published byte counts by message and block index survive a stream replay.
+    streamed_bytes: HashMap<String, HashMap<usize, usize>>,
     /// Blocks still streaming tool arguments. Only the tool IDs are retained here.
     tool_inputs: HashMap<usize, String>,
     /// Calls that do not have an open item in the journal. Keep settled IDs so
@@ -97,7 +99,7 @@ struct Turn<'a> {
     /// Content blocks seen per assistant message.
     blocks: HashMap<String, usize>,
     /// Completed prose and reasoning from each provider message and parent.
-    completed_blocks: HashMap<(Option<String>, String), HashSet<String>>,
+    completed_blocks: HashMap<(Option<String>, String), HashMap<String, usize>>,
     stream_message: String,
     last: String,
     last_id: String,
@@ -795,6 +797,7 @@ impl Turn<'_> {
         let message = text(&value["message"], "id").to_owned();
         let content = value["message"]["content"].as_array();
         let mut blocks = Vec::new();
+        let mut occurrences = HashMap::new();
         let start = self.blocks.get(&message).copied().unwrap_or_default();
         for block in content.into_iter().flatten() {
             if block["type"] == "tool_use" && !self.subagent_can_work(parent.as_deref()) {
@@ -805,6 +808,7 @@ impl Turn<'_> {
                 parent.as_deref(),
                 start + blocks.len(),
                 block,
+                &mut occurrences,
             )? {
                 continue;
             }
@@ -895,6 +899,7 @@ impl Turn<'_> {
         parent: Option<&str>,
         index: usize,
         block: &Value,
+        occurrences: &mut HashMap<String, usize>,
     ) -> Result<bool> {
         let content = match text(block, "type") {
             "text" => text(block, "text"),
@@ -905,11 +910,17 @@ impl Turn<'_> {
             return Ok(true);
         }
         let digest = crate::auth::hex_digest(&serde_json::to_string(block)?);
-        let first = self
+        let occurrence = occurrences.entry(digest.clone()).or_default();
+        *occurrence += 1;
+        let seen = self
             .completed_blocks
             .entry((parent.map(str::to_owned), message.to_owned()))
             .or_default()
-            .insert(digest);
+            .entry(digest)
+            .or_default();
+        // The same content at separate positions in this frame is distinct.
+        let first = *occurrence > *seen;
+        *seen = (*seen).max(*occurrence);
         // A distinct streamed block index can legitimately repeat the same text.
         let streamed = parent.is_none()
             && self.stream_message == message
@@ -1286,9 +1297,14 @@ impl Turn<'_> {
         let was_active = self.unprojected_tool_activity();
         match text(event, "type") {
             "message_start" => {
-                self.waiting_for_background = false;
-                self.answered = true;
                 self.stream_message = text(&event["message"], "id").into();
+                if let std::collections::hash_map::Entry::Vacant(message) =
+                    self.streamed_bytes.entry(self.stream_message.clone())
+                {
+                    message.insert(HashMap::new());
+                    self.waiting_for_background = false;
+                    self.answered = true;
+                }
                 self.streams.clear();
                 self.tool_inputs.clear();
             }
@@ -1317,8 +1333,15 @@ impl Turn<'_> {
                     return Ok(());
                 }
                 self.streams.insert(index, item.clone());
-                self.emit(json!({ "type": "item.started", "item": item }))
-                    .await?;
+                let emitted = self
+                    .streamed_bytes
+                    .entry(self.stream_message.clone())
+                    .or_default();
+                if let std::collections::hash_map::Entry::Vacant(block) = emitted.entry(index) {
+                    block.insert(text(&item, "text").len());
+                    self.emit(json!({ "type": "item.started", "item": item }))
+                        .await?;
+                }
             }
             "content_block_delta" => {
                 let Some(item) = self.streams.get_mut(&index) else {
@@ -1331,9 +1354,19 @@ impl Turn<'_> {
                     text(delta, "text")
                 };
                 item["text"] = format!("{}{delta}", text(item, "text")).into();
-                let item = item.clone();
-                self.emit(json!({ "type": "item.updated", "item": item }))
-                    .await?;
+                let bytes = text(item, "text").len();
+                let emitted = self
+                    .streamed_bytes
+                    .entry(self.stream_message.clone())
+                    .or_default()
+                    .entry(index)
+                    .or_default();
+                if bytes > *emitted {
+                    *emitted = bytes;
+                    let item = item.clone();
+                    self.emit(json!({ "type": "item.updated", "item": item }))
+                        .await?;
+                }
             }
             "content_block_stop" => {
                 self.tool_inputs.remove(&index);
@@ -1780,6 +1813,7 @@ pub async fn run(
         api_error: String::new(),
         tool_notices: HashSet::new(),
         streams: HashMap::new(),
+        streamed_bytes: HashMap::new(),
         tool_inputs: HashMap::new(),
         unprojected_tools: HashMap::new(),
         blocks: HashMap::new(),

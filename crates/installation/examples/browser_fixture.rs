@@ -348,7 +348,8 @@ async fn main() -> Result<()> {
                         }],
                     });
                     db.0.execute(
-                        "INSERT INTO wait_observation_sources(run_id,wakeup_id,observation_digest,source) VALUES(?,?,?,?)",
+                        "INSERT INTO wait_observation_sources(run_id,wakeup_id,observation_digest,source,resumed_display_source)
+                         VALUES(?1,?2,?3,?4,?4)",
                         rusqlite::params![string(0), string(1), digest, source.to_string()],
                     )?;
                     Value::Null

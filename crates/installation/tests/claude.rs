@@ -2248,6 +2248,27 @@ async fn replayed_completed_replies_keep_the_original_item_identity() {
         .collect();
     assert_eq!(replies.len(), 1, "{replies:?}");
     assert_eq!(replies[0]["item"]["id"], "replayed-provider-message-0");
+    let distinct: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "item.completed" && event["item"]["text"] == "Identical but distinct"
+        })
+        .map(|event| text(&event["item"], "id"))
+        .collect();
+    assert_eq!(distinct, ["two-provider-blocks-0", "two-provider-blocks-1"]);
+    let partial: Vec<_> = events
+        .iter()
+        .filter(|event| event["item"]["id"] == "replayed-partial-message-0")
+        .map(|event| (text(event, "type"), text(&event["item"], "text")))
+        .collect();
+    assert_eq!(
+        partial,
+        [
+            ("item.started", ""),
+            ("item.updated", "Partial reply"),
+            ("item.updated", "Partial reply continues"),
+        ]
+    );
     assert!(events.iter().any(|event| event["type"] == "turn.completed"));
 }
 

@@ -973,6 +973,15 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
 
 #[tokio::test]
 async fn a_revoked_node_preserves_the_accepted_wait_queued_before_admission() {
+    revoke_node_before_accepted_resume_starts(false).await;
+}
+
+#[tokio::test]
+async fn a_revoked_node_preserves_the_accepted_wait_during_preparation() {
+    revoke_node_before_accepted_resume_starts(true).await;
+}
+
+async fn revoke_node_before_accepted_resume_starts(preparing: bool) {
     use common::node_fixture::StoreNodeFixture;
 
     let f = Fixture::new().await;
@@ -1003,6 +1012,7 @@ async fn a_revoked_node_preserves_the_accepted_wait_queued_before_admission() {
         .change_run(
             &f.run,
             cairn_installation::runs::RunChanges {
+                status: preparing.then_some(cairn_contracts::RunStatus::Running),
                 placement: Some(Box::new(
                     cairn_installation::nodes::run_placement::PlacementChanges {
                         node_id: Some(Some(node.clone())),
@@ -1301,8 +1311,19 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
 #[tokio::test]
 async fn live_display_can_be_observed_again_without_changing_historys_source() {
     let f = Fixture::new().await;
-    let wait = f.schedule(f.github_condition()).await;
-    let display = &wait["wakeup"]["display"];
+    let target = f.target().await;
+    let target = text(&target, "id");
+    let wait = wait_for::schedule(
+        &f.s,
+        &f.token,
+        &json!({
+            "conditions": [f.github_condition(), { "type": "run_finished", "runId": target }],
+            "mode": "any", "timeoutSeconds": 420, "reason": "Wait for either result",
+        }),
+    )
+    .await
+    .unwrap();
+    let display = &wait["wakeup"]["members"][0]["display"];
     assert!(display.is_object());
     f.finish().await;
     github::instance(&f.s, "Backup", "fixture-backup-token", &[MAIN_AGENT_ID]).await;
@@ -1314,28 +1335,48 @@ async fn live_display_can_be_observed_again_without_changing_historys_source() {
     )
     .await
     .unwrap();
-    assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["display"].is_null());
-    f.next_poll().await;
+    assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["members"][0]["display"].is_null());
+    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
+    chat["wakeup"]["members"][0]["nextCheckAt"] = 0.into();
+    f.s.store.save_conversation_boundary(chat).await.unwrap();
     conditions::poll_once(&f.s).await.unwrap();
     assert_eq!(
-        f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["display"],
+        f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["members"][0]["display"],
         *display
     );
 
+    f.s.store
+        .change_run(
+            target,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["run"]["status"], "queued");
     let run = f.run.clone();
-    let payload =
+    let (registered, resumed) =
         f.s.store
             .read(move |db| {
-                let event = db
-                    .event_page(&run, 0, 100)?
-                    .into_iter()
-                    .find(|event| event.kind == EventKind::ChatWait)
-                    .unwrap();
-                Ok(serde_json::from_str::<Value>(event.payload.unwrap().get())?)
+                let events = db.event_page(&run, 0, 100)?;
+                let payload = |kind| {
+                    let event = events.iter().find(|event| event.kind == kind).unwrap();
+                    serde_json::from_str::<Value>(event.payload.as_ref().unwrap().get())
+                };
+                Ok((
+                    payload(EventKind::ChatWait)?,
+                    payload(EventKind::ChatWakeup)?,
+                ))
             })
             .await
             .unwrap();
-    assert!(payload["display"].is_null(), "{payload}");
+    assert!(
+        registered["members"][0]["display"].is_null(),
+        "{registered}"
+    );
+    assert_eq!(resumed["members"][0]["display"], *display, "{resumed}");
 }
 
 #[tokio::test]

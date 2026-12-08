@@ -841,6 +841,7 @@ pub(super) fn launch_turn(
         let mut wakeup = serde_json::from_value(message["wakeup"].clone())?;
         if let Some(run) = &current {
             wait_for::revalidate_wait_observations(db, run, &mut wakeup);
+            wait_for::record_resumed_display_sources(db, run, &wakeup)?;
         }
         let mut wakeup = serde_json::to_value(wakeup)?;
         if message["observation"].is_object() {

@@ -1204,45 +1204,94 @@ pub(crate) fn record_observation_source(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum DisplaySource {
+    Registration,
+    Live,
+    Resumption,
+}
+
 fn authorize_observation_source(
     db: &Db<'_>,
     run: &Value,
     wakeup_id: &str,
     condition: &WaitCondition,
     value: &impl serde::Serialize,
-    current_display: bool,
+    display_source: DisplaySource,
 ) -> Result<()> {
+    let column = match display_source {
+        DisplaySource::Registration => 0,
+        DisplaySource::Live => 1,
+        DisplaySource::Resumption => 2,
+    };
     let source: Option<String> =
         db.0.prepare_cached(
-            "SELECT CASE WHEN ?4 THEN coalesce(latest_display_source,source) ELSE source END
-         FROM wait_observation_sources WHERE run_id=?1 AND wakeup_id=?2 AND observation_digest=?3",
+            "SELECT source, coalesce(latest_display_source,source), resumed_display_source
+             FROM wait_observation_sources WHERE run_id=?1 AND wakeup_id=?2 AND observation_digest=?3",
         )?
         .query_row(
             params![
                 text(run, "id"),
                 wakeup_id,
                 observation_digest(condition, &serde_json::to_value(value)?)?,
-                current_display
             ],
-            |row| row.get(0),
+            |row| row.get::<_, Option<String>>(column),
         )
-        .optional()?;
+        .optional()?
+        .flatten();
     let source = source
         .ok_or_else(|| Error::forbidden("Wait result authorization could not be verified."))?;
     let source: conditions::ObservationSource = serde_json::from_str(&source)?;
     source.authorize(db, run, &condition_wire(condition))
 }
 
+/// Keep the display source current at wakeup independently of the earlier
+/// registration and any later reads of historical events.
+pub(crate) fn record_resumed_display_sources(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &ChatWakeup,
+) -> Result<()> {
+    let Some(condition) = &wakeup.condition else {
+        return Ok(());
+    };
+    let record = |condition: &WaitCondition, progress: &WaitMemberProgress| -> Result<()> {
+        if matches!(condition, WaitCondition::Plugin { .. })
+            && let Some(display) = &progress.display
+        {
+            db.0.prepare_cached(
+                "UPDATE wait_observation_sources SET resumed_display_source=coalesce(latest_display_source,source)
+                 WHERE run_id=?1 AND wakeup_id=?2 AND observation_digest=?3",
+            )?.execute(params![
+                text(run, "id"),
+                wakeup.id,
+                observation_digest(condition, &serde_json::to_value(display)?)?,
+            ])?;
+        }
+        Ok(())
+    };
+    if let WaitCondition::Group { conditions, .. } = condition {
+        if let Some(members) = &wakeup.members {
+            for (condition, member) in conditions.iter().zip(members) {
+                record(condition, member)?;
+            }
+        }
+    } else {
+        record(condition, &wakeup.progress)?;
+    }
+    Ok(())
+}
+
 /// Apply live wait permissions to an observation and its member previews before publishing it.
 pub(crate) fn revalidate_wait_observations(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) {
-    revalidate_observations(db, run, wakeup, true);
+    revalidate_observations(db, run, wakeup, DisplaySource::Live);
 }
 
 fn revalidate_observations(
     db: &Db<'_>,
     run: &Value,
     wakeup: &mut ChatWakeup,
-    current_display: bool,
+    display_source: DisplaySource,
 ) {
     let Some(condition) = &wakeup.condition else {
         return;
@@ -1257,7 +1306,7 @@ fn revalidate_observations(
         condition,
         &mut wakeup.progress,
         requester_error.as_ref(),
-        current_display,
+        display_source,
     );
     if let WaitCondition::Group { conditions, .. } = condition
         && let Some(members) = &mut wakeup.members
@@ -1270,7 +1319,7 @@ fn revalidate_observations(
                 condition,
                 member,
                 requester_error.as_ref(),
-                current_display,
+                display_source,
             );
         }
     }
@@ -1325,7 +1374,12 @@ pub(crate) fn revalidate_wait_events(
                     return revalidate_ready_event(db, &run, payload.get());
                 }
                 let mut wakeup: ChatWakeup = serde_json::from_str(payload.get())?;
-                revalidate_observations(db, &run, &mut wakeup, false);
+                let display_source = if event.kind == EventKind::ChatWakeup {
+                    DisplaySource::Resumption
+                } else {
+                    DisplaySource::Registration
+                };
+                revalidate_observations(db, &run, &mut wakeup, display_source);
                 Ok(serde_json::value::to_raw_value(&wakeup)?)
             })
             .transpose()
@@ -1393,7 +1447,7 @@ fn recheck_progress(
     condition: &WaitCondition,
     progress: &mut WaitMemberProgress,
     requester_error: Option<&WaitObservation>,
-    current_display: bool,
+    display_source: DisplaySource,
 ) {
     let has_result = progress.observation.is_some();
     if !has_result && progress.display.is_none() && progress.last_error.is_none() {
@@ -1412,7 +1466,7 @@ fn recheck_progress(
     }
     if matches!(condition, WaitCondition::Plugin { .. })
         && progress.display.as_ref().is_some_and(|display| {
-            authorize_observation_source(db, run, wakeup_id, condition, display, current_display)
+            authorize_observation_source(db, run, wakeup_id, condition, display, display_source)
                 .is_err()
         })
     {
@@ -1446,7 +1500,14 @@ fn recheck_observation(
     let access = access_typed(db, run, condition).and_then(|()| {
         if matches!(condition, WaitCondition::Plugin { .. }) && observation.plugin_result.is_some()
         {
-            authorize_observation_source(db, run, wakeup_id, condition, observation, false)?;
+            authorize_observation_source(
+                db,
+                run,
+                wakeup_id,
+                condition,
+                observation,
+                DisplaySource::Registration,
+            )?;
         }
         Ok(())
     });

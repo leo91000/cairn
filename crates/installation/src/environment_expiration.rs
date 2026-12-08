@@ -898,7 +898,7 @@ pub(crate) fn request_in(
     let mut had_wait = false;
     let mut unfinished_wait = false;
     if let Some(mut chat) = db.conversation_for_run(run_id)? {
-        crate::chats::continuation::restore_queued_takeover(db, &mut chat, &run)?;
+        crate::chats::continuation::restore_unlaunched_takeover(db, &mut chat, &run)?;
         had_wait = chat.wakeup.is_some();
         unfinished_wait = active
             && chat.wakeup.as_ref().is_some_and(|wakeup| {
