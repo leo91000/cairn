@@ -247,7 +247,9 @@ pub(crate) enum RetiredWaitRead {
 
 /// Apply current wait access on run reads, leaving the durable record intact.
 pub(crate) fn project_run_wait(db: &Db<'_>, run: &mut Value, read: RetiredWaitRead) -> Result<()> {
-    if run["wakeup"]["condition"].is_null() {
+    if !run["wakeup"].is_object()
+        || (run["wakeup"]["condition"].is_null() && run["environmentState"] != "expired")
+    {
         return Ok(());
     }
     let run_id = crate::validation::text(run, "id");

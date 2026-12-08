@@ -970,6 +970,59 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
 }
 
 #[tokio::test]
+async fn retirement_keeps_an_accepted_timer_in_run_detail_and_list() {
+    let f = Fixture::new().await;
+    let wakeup = id();
+    let created = now() - 11 * 60_000;
+    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
+    let run = f.s.store.run(&f.run).await.unwrap();
+    chat["wakeup"] = json!({
+        "id": wakeup, "messageId": run["chatExecution"]["messageId"],
+        "reason": "Wait for the delay", "seconds": 60,
+        "createdAt": created, "wakeAt": created + 60_000,
+    });
+    f.s.store.save_conversation_boundary(chat).await.unwrap();
+    assert_eq!(f.resume_wait(&json!(wakeup)).await.0, StatusCode::OK);
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                session_id: Some(None),
+                workspace: Some(None),
+                boundary: Some(json!({ "environmentState": "expired" })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let detail = f.tick().await;
+    assert_eq!(detail["waitResume"]["state"], "environment_lost");
+    let observed = &detail["wakeup"]["observation"];
+    assert_eq!(observed["state"], "completed");
+    assert_eq!(observed["type"], "time");
+
+    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+    for path in [format!("/api/runs/{}", f.run), "/api/runs".into()] {
+        let request = common::request("GET", &path)
+            .extension(InstallationIdentity::trusted(
+                InstallationRole::Owner,
+                "fixture-owner",
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let response = common::send(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let response = common::read_json(response).await;
+        let entry = if let Some(runs) = response.as_array() {
+            runs.iter().find(|run| run["id"] == f.run).unwrap()
+        } else {
+            &response
+        };
+        assert_eq!(entry["wakeup"]["observation"], *observed, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() {
     let f = Fixture::new().await;
     let job = id();
