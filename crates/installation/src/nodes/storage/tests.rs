@@ -150,6 +150,8 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
     refresh(&s, &recorded).await.unwrap();
     let recovered = s.store.run(&run_id).await.unwrap();
     assert_eq!(recovered["storage"]["localBytes"], 16384);
+    assert_eq!(recovered["storage"]["activeLocalBytes"], 16384);
+    assert_eq!(recovered["storage"]["storage"], "local-directory-v1");
     assert_eq!(recovered["storage"]["availability"], "available");
     assert!(recovered["storage"].get("metricsAvailability").is_none());
 
@@ -251,6 +253,8 @@ async fn concurrent_native_storage_refreshes_preserve_observation_order() {
     .await;
     let recovered = s.store.run(&run_id).await.unwrap();
     assert_eq!(recovered["storage"]["localBytes"], 16384);
+    assert_eq!(recovered["storage"]["activeLocalBytes"], 16384);
+    assert_eq!(recovered["storage"]["storage"], "local-directory-v1");
     assert_eq!(recovered["storage"]["availability"], "available");
     assert!(recovered["storage"].get("metricsAvailability").is_none());
 

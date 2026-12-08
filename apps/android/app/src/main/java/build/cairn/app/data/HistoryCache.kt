@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Required
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -26,6 +27,9 @@ data class ReadingPosition(
     val follow: Boolean = true,
     val firstEvent: Long? = null,
 )
+
+// Schema 3 captures conversation deletion and expiration in their current shapes.
+private const val SAVED_HISTORY_SHAPE = 3
 
 @Serializable
 data class CachedHistory(
@@ -37,7 +41,7 @@ data class CachedHistory(
     val entries: List<TimelineCard> = emptyList(),
     val savedAt: Long = System.currentTimeMillis(),
     val position: ReadingPosition? = null,
-    val version: Int = 2,
+    @Required val version: Int = SAVED_HISTORY_SHAPE,
     val oldest: Long = 0,
     val hasOlder: Boolean = false,
 )
@@ -92,7 +96,7 @@ class HistoryCache(
         }
 
     private fun valid(value: CachedHistory) =
-        value.version == 2 &&
+        value.version == SAVED_HISTORY_SHAPE &&
             value.history.startsWith("v2:") &&
             value.cursor >= 0 &&
             System.currentTimeMillis() - value.savedAt < ttl &&

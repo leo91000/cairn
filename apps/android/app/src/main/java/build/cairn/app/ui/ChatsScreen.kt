@@ -261,14 +261,8 @@ internal fun ChatPage(
             rise.animateTo(0f, tween(520, easing = FastOutSlowInEasing))
         } else rise.snapTo(0f)
     }
-    var deletionObserved by rememberSaveable(draftKey) { mutableStateOf(false) }
     fun persistDraft() {
-        // As on the web, a conversation observed deleted, by anyone, takes its draft along.
-        if (deletionObserved) {
-            vm.chatDrafts.remove(draftKey)?.let { vm.files.discard(it.attachments) }
-            return
-        }
-        if (vm.state.value.session.authenticated && !vm.state.value.signingOut)
+        if (vm.canSaveChatDraft(draftKey))
             vm.chatDrafts[draftKey] =
                 ChatDraft(
                     draft,
@@ -285,7 +279,7 @@ internal fun ChatPage(
                 )
     }
     SideEffect {
-        if (id != null && chatDeletionConfirmed(chat, live)) deletionObserved = true
+        if (id != null && chatDeletionConfirmed(chat, live)) vm.discardDeletedChatDraft(id)
         persistDraft()
     }
     DisposableEffect(draftKey) { onDispose { persistDraft() } }

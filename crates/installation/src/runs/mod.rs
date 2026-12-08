@@ -458,6 +458,11 @@ impl Db<'_> {
             return Err(Error::bad("Run payload contains lifecycle fields"));
         }
         let mut boundary = boundary.clone();
+        boundary
+            .as_object_mut()
+            .unwrap()
+            .entry("environmentExpired")
+            .or_insert(Value::Bool(false));
         let mut placement = serde_json::Map::new();
         for field in crate::nodes::run_placement::FIELDS {
             if let Some(value) = boundary.as_object_mut().unwrap().remove(*field) {

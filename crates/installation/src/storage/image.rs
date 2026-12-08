@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
-const FORMAT: &str = "local-ext4-v1";
+pub(crate) const FORMAT: &str = "local-ext4-v1";
 const RECORD: &str = "image.json";
 
 #[derive(Serialize, Deserialize)]
@@ -267,11 +267,13 @@ pub async fn authorize(owner: &super::environment::OwnerLease, context: &Value) 
 }
 
 pub async fn status(directory: &Path) -> Result<super::status::DiskStatus> {
-    read_record(directory).await?;
-    Ok(super::status::DiskStatus::available(
+    let record = read_record(directory).await?;
+    let mut status = super::status::DiskStatus::available(
         super::status::StorageMode::VmImage,
         crate::microvm::budget::allocated(directory)?,
-    ))
+    );
+    status.size = Some(record.size);
+    Ok(status)
 }
 
 /// Caller holds the environment's logical and physical locks and has fenced its consumers.

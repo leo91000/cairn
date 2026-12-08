@@ -24,7 +24,7 @@ function fixture() {
   const source = readFileSync(new URL('../../crates/installation/src/worker/progress.rs', import.meta.url), 'utf8')
   db.exec(source.match(/SCHEMA: &str = "([^"]+)"/)[1])
 
-  db.prepare(`INSERT INTO runs(id,task_id,status,created_at,started_at,recovery_pending,resume_available,resume_count,boundary)
+  db.prepare(`INSERT INTO runs(id,chat_id,status,created_at,started_at,recovery_pending,resume_available,resume_count,boundary)
     VALUES('run','task','running',?, ?,0,1,0,?)`).run(old, old, JSON.stringify({ chatExecution: { messageId: 'turn' } }))
   let checkpoint = { runnerId: 'attempt', process: { pid: 7, start: 'start', boot: 'boot' }, completed: false }
   let progress = {

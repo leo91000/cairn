@@ -29,6 +29,9 @@ impl StorageMode {
 #[serde(rename_all = "camelCase")]
 pub struct DiskStatus {
     pub mode: StorageMode,
+    /// Logical capacity of a VM image, in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
     #[serde(flatten)]
     pub availability: Availability,
 }
@@ -62,6 +65,7 @@ impl DiskStatus {
     pub fn available(mode: StorageMode, local_bytes: u64) -> Self {
         Self {
             mode,
+            size: None,
             availability: Availability::Available {
                 local_bytes,
                 paused: false,
@@ -73,6 +77,7 @@ impl DiskStatus {
     pub fn missing_native_directory() -> Self {
         Self {
             mode: StorageMode::Native,
+            size: None,
             availability: Availability::Unavailable {
                 reason: UnavailableReason::MissingNativeDirectory,
             },
@@ -92,13 +97,6 @@ impl DiskStatus {
         }
         self
     }
-
-    pub fn local_bytes(&self) -> Option<u64> {
-        match self.availability {
-            Availability::Available { local_bytes, .. } => Some(local_bytes),
-            Availability::Unavailable { .. } => None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -108,12 +106,13 @@ mod tests {
 
     #[test]
     fn reports_keep_their_wire_shape() {
-        let available =
+        let mut available =
             DiskStatus::available(StorageMode::VmImage, 4096).suspended(true, Some("disk-space"));
+        available.size = Some(8192);
         assert_eq!(
             serde_json::to_value(&available).unwrap(),
             json!({
-                "mode": "vm-image", "availability": "available", "localBytes": 4096,
+                "mode": "vm-image", "size": 8192, "availability": "available", "localBytes": 4096,
                 "paused": true, "waitingFor": "disk-space",
             })
         );

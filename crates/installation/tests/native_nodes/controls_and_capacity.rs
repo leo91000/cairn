@@ -1838,7 +1838,7 @@ async fn an_outdated_native_supervisor_is_reported_until_it_is_refreshed() {
     assert_eq!(
         update_error().await.as_deref(),
         Some(
-            "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command once to refresh it."
+            "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle."
         )
     );
     release(json!({ "nativeHostProtocol": 3 })).await;

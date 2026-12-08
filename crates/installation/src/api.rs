@@ -399,10 +399,16 @@ async fn chat_command(s: &Arc<Service>, input: &Input, name: &str, args: Value) 
 async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result<Option<Value>> {
     let confirmed = input.body["confirm"] == true;
     let result = match route {
-        ("GET", ["chats"]) => s
-            .active_chat_list(crate::reads::account(input)?)
-            .await?
-            .into(),
+        ("GET", ["chats"]) => {
+            if input.query.contains_key("view") {
+                return Err(Error::bad(
+                    "Conversation lists contain only active conversations.",
+                ));
+            }
+            s.active_chat_list(crate::reads::account(input)?)
+                .await?
+                .into()
+        }
         ("DELETE", ["chats", id]) => {
             chat_command(
                 s,

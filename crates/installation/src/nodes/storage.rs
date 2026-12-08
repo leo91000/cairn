@@ -30,12 +30,18 @@ async fn controller(s: &Service, run: &str, operation: &str, value: &Value) -> R
     response.json().await.map_err(Error::internal)
 }
 
-fn record_volume(db: &Db<'_>, run: &str, node: &str, status: &DiskStatus) -> Result<()> {
+fn record_volume(
+    db: &Db<'_>,
+    run: &str,
+    node: &str,
+    mode: StorageMode,
+    local_bytes: u64,
+) -> Result<()> {
     let Some(mut volume) = db.get("node-volumes", &format!("{run}:{node}"))? else {
         return Ok(());
     };
-    volume["storageMode"] = status.mode.as_str().into();
-    volume["diskMiB"] = status.local_bytes().unwrap_or(0).div_ceil(1_048_576).into();
+    volume["storageMode"] = mode.as_str().into();
+    volume["diskMiB"] = local_bytes.div_ceil(1_048_576).into();
     db.put("node-volumes", &volume)?;
     Ok(())
 }
@@ -111,7 +117,9 @@ pub(super) async fn refresh_with_status(
     let (id, node) = (id.to_owned(), super::owner_node(run).to_owned());
     s.store
         .transaction(move |db| match &status.availability {
-            Availability::Available { .. } => record_status(db, &id, &node, &status),
+            Availability::Available { local_bytes, .. } => {
+                record_status(db, &id, &node, &status, *local_bytes)
+            }
             Availability::Unavailable { .. } => {
                 record_missing_native_directory(db, &id, &node, &status, observed_at)
             }
@@ -156,15 +164,31 @@ fn storage_with_missing_native_directory(
     Value::Object(storage)
 }
 
-fn record_status(db: &Db<'_>, id: &str, node: &str, status: &DiskStatus) -> Result<()> {
+fn record_status(
+    db: &Db<'_>,
+    id: &str,
+    node: &str,
+    status: &DiskStatus,
+    local_bytes: u64,
+) -> Result<()> {
     let Some(current) = db.run(id)? else {
         return Ok(());
     };
     if super::owner_node(&current) != node {
         return Ok(());
     }
-    db.update_run_boundary(id, &json!({ "storage": status }))?;
-    record_volume(db, id, node, status)?;
+
+    // The run API exposes the disk format and both usage fields. Local files
+    // are always present on the node, so the two measurements are equal.
+    let mut storage = serde_json::to_value(status)?;
+    storage["storage"] = match status.mode {
+        StorageMode::Native => crate::native::directory::STORAGE,
+        StorageMode::VmImage => crate::storage::image::FORMAT,
+    }
+    .into();
+    storage["activeLocalBytes"] = local_bytes.into();
+    db.update_run_boundary(id, &json!({ "storage": storage }))?;
+    record_volume(db, id, node, status.mode, local_bytes)?;
     Ok(())
 }
 

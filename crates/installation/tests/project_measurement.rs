@@ -993,6 +993,7 @@ async fn run_storage_layouts() {
             document[field] = Value::Null;
         }
         document["nativeCleanupPending"] = false.into();
+        document["environmentExpired"] = false.into();
         MeasuredRun(document)
     }).collect();
     measure(&corpus);

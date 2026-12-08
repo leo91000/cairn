@@ -78,12 +78,9 @@ CREATE INDEX conversations_live_agent ON conversations(live_agent_id) WHERE live
 CREATE INDEX conversations_live_project ON conversations(live_project_id) WHERE live_project_id IS NOT NULL;
 CREATE INDEX conversations_updated ON conversations(persisted_at DESC,id);
 
--- Runs: the expired environment flag replaces its one-value state in each
--- boundary, including the null a fresh environment left behind.
-UPDATE runs SET boundary=json_set(json_remove(boundary,'$.environmentState'),'$.environmentExpired',json('true'))
-WHERE json_extract(boundary,'$.environmentState')='expired';
-UPDATE runs SET boundary=json_remove(boundary,'$.environmentState')
-WHERE json_type(boundary,'$.environmentState') IS NOT NULL;
+-- Runs always expose the bool, including for healthy environments.
+UPDATE runs SET boundary=json_set(json_remove(boundary,'$.environmentState'),'$.environmentExpired',
+  json(CASE WHEN json_extract(boundary,'$.environmentState')='expired' THEN 'true' ELSE 'false' END));
 
 -- Runs: name the SQL columns and indexes after the conversation. The view
 -- preserves the established run API fields, and SQLite updates its references.

@@ -204,6 +204,10 @@ impl StorageEntity for PlacementRun {
         if run["wakeup"].is_null() {
             run.as_object_mut().unwrap().remove("wakeup");
         }
+        // A healthy environment has an explicit flag on the current API.
+        if run["environmentExpired"] == false {
+            run.as_object_mut().unwrap().remove("environmentExpired");
+        }
         // Native cleanup state is derived on read and is outside this corpus too.
         if run["nativeCleanupPending"] == false {
             run.as_object_mut().unwrap().remove("nativeCleanupPending");

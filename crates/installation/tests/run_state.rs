@@ -83,6 +83,7 @@ async fn unchanged_boundary_patches_preserve_null_presence_without_notifications
     ] {
         let result = store.update_run_boundary("run", patch).await.unwrap();
         assert_eq!(result["storage"]["localBytes"], 0);
+        assert_eq!(result["environmentExpired"], false);
         assert_eq!(store.revision(), revision);
         assert!(!changes.has_changed().unwrap());
     }

@@ -143,6 +143,10 @@ async fn deleting_a_conversation_has_no_recovery_window() {
     let app = App::new().await;
     let (status, chat) = app.request("POST", CHATS, json!({})).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        app.get(&format!("{CHATS}?view=trash")).await.0,
+        StatusCode::BAD_REQUEST
+    );
     let path = chat_path(&chat);
     let (status, deleted) = app.request("DELETE", &path, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{deleted}");

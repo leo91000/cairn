@@ -65,6 +65,10 @@ manager and keep a consistent database/WAL backup together with its installation
 identity, configuration, data roots and node state. Restore that backup with
 the manager of its schema version to roll back.
 
+Update Android to the app from the same release before opening the node
+inventory against the updated manager. Earlier apps require a protocol field
+that the manager no longer sends in native disk observations.
+
 If native hosts already loaded the combined-tool-bundle supervisor, rerun their
 install commands against the restored manager and restart each idle
 `cairn-native-node` service. The supervisor must match the release layout
