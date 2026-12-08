@@ -19,7 +19,7 @@ SPEC.loader.exec_module(host)
 
 def release(**changes):
     value = dict(sha256='a' * 64, toolsSha256='b' * 64, size=3, toolsSize=3,
-                 os='linux', arch='x86_64', nativeHostProtocol=3, executionProtocol=2,
+                 os='linux', arch='x86_64', nativeHostProtocol=3,
                  runtimeId='synthetic-runtime',
                  binaryPath='/internal/nodes/native-binary', toolsPath='/internal/nodes/native-tools')
     value.update(changes)
@@ -312,7 +312,7 @@ class NativeHostTests(unittest.TestCase):
     def test_only_exact_compatible_release_artifacts_are_accepted(self):
         self.assertEqual(release(), host.validate_release(release()))
         for change in ({'sha256': '../escape'}, {'size': 1 << 40}, {'arch': 'aarch64'},
-                       {'os': 'windows'}, {'nativeHostProtocol': 2}, {'executionProtocol': 3}, {'toolsPath': 'https://elsewhere.test/tool'},
+                       {'os': 'windows'}, {'nativeHostProtocol': 2}, {'toolsPath': 'https://elsewhere.test/tool'},
                        {'runtimeId': 'bad%runtime'}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 host.validate_release(release(**change))

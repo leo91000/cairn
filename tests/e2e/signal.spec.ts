@@ -70,7 +70,7 @@ test('Run history fits beside the sidebar at narrow desktop widths', async ({ pa
       .and(page.locator(`a[href="${workspacePath(`/runs/${run.id}`)}"]`))
     await expect(details).toBeVisible()
     const row = page.getByRole('row').filter({ has: details })
-    await expect(row.locator('[data-label="Trigger"]')).toBeVisible()
+    await expect(row.locator('[data-label="Outcome"]')).toBeVisible()
 
     await expect.poll(() => details.evaluate((link) => {
       const main = link.closest('main')!

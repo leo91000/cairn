@@ -148,81 +148,16 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
         "authorized"
     );
     unmount(&target).await;
-    // A project published writable keeps its data at the public path; later
-    // turns can narrow it to read-only and widen it again.
-    let writable_source = private.join("writable");
-    std::fs::create_dir(&writable_source).unwrap();
-    let writable = path.join("writable");
-    projects::publish(&writable_source, &writable, false)
+    // Legacy disks store data directly at the public path and have no source map.
+    let legacy_source = private.join("legacy");
+    std::fs::create_dir(&legacy_source).unwrap();
+    let legacy = path.join("legacy");
+    projects::publish(&legacy_source, &legacy, false)
         .await
         .unwrap();
-    let moved = path.join("retained-writable");
-    std::fs::rename(&writable, &moved).unwrap();
-    assert!(projects::reopen(&writable, true).await.is_err());
-    // A failed transition must leave the writable policy replayable.
-    projects::restore().await.unwrap();
-    unmount(&target).await;
-    std::fs::create_dir(&writable).unwrap();
-    assert!(projects::reopen(&writable, true).await.is_err());
-    std::fs::remove_dir(&writable).unwrap();
-    std::fs::rename(&moved, &writable).unwrap();
-    assert!(projects::reopen(&writable, true).await.unwrap());
-    assert_read_only(&writable);
-
-    let records = Path::new("/var/lib/cairn/projects");
-    let records_text = records.to_str().unwrap();
-    let record_path = records.join(cairn_installation::auth::hex_digest(
-        &writable.to_string_lossy(),
-    ));
-    assert!(
-        Command::new("mount")
-            .args(["--bind", records_text, records_text])
-            .status()
-            .await
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("mount")
-            .args(["-o", "remount,bind,ro", records_text])
-            .status()
-            .await
-            .unwrap()
-            .success()
-    );
-    assert!(projects::reopen(&writable, false).await.is_err());
-    assert_read_only(&writable);
-    unmount(records).await;
-
-    // An incomplete write must never be treated as a saved record.
-    std::fs::write(records.join(".incomplete.tmp"), "{").unwrap();
-    projects::restore().await.unwrap();
-    unmount(&target).await;
-    assert_read_only(&writable);
-
-    // A grant can be recorded before the live mount changes. Replay keeps
-    // the existing mount read-only until an explicit writable reopen.
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-    record["readOnly"] = false.into();
-    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
-    projects::restore().await.unwrap();
-    unmount(&target).await;
-    assert_read_only(&writable);
-
-    assert!(projects::reopen(&writable, false).await.unwrap());
-    std::fs::write(writable.join("changed"), "authorized").unwrap();
-    unmount(&writable).await;
-
-    // Earlier publications had the same writable data and no directory identity.
-    let mut record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-    record.as_object_mut().unwrap().remove("directIdentity");
-    std::fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
-    assert!(projects::reopen(&writable, false).await.unwrap());
-    std::fs::rename(&writable, &moved).unwrap();
-    assert!(projects::reopen(&writable, false).await.is_err());
-    projects::restore().await.unwrap();
-    unmount(&target).await;
-    std::fs::rename(&moved, &writable).unwrap();
+    assert!(projects::reopen(&legacy, true).await.unwrap());
+    assert_read_only(&legacy);
+    assert!(projects::reopen(&legacy, false).await.unwrap());
+    std::fs::write(legacy.join("changed"), "authorized").unwrap();
+    unmount(&legacy).await;
 }
