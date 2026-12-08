@@ -350,11 +350,11 @@ pub async fn tick(s: &Arc<Service>) -> Result<usize> {
     let mut ran = 0;
     // Queues are read again at an absolute deadline: a continuous flow of completions
     // must not postpone it.
-    let mut poll_at = Instant::now() + POLL_INTERVAL;
+    let mut poll_at = tokio::time::Instant::now() + POLL_INTERVAL;
     loop {
-        if Instant::now() >= poll_at {
+        if tokio::time::Instant::now() >= poll_at {
             checked.clear();
-            poll_at = Instant::now() + POLL_INTERVAL;
+            poll_at = tokio::time::Instant::now() + POLL_INTERVAL;
         }
         match queued_instances(s).await {
             Ok(instances) => {
@@ -444,7 +444,7 @@ pub async fn tick(s: &Arc<Service>) -> Result<usize> {
                 deliveries.abort_all();
                 return Ok(ran);
             }
-            () = tokio::time::sleep_until(poll_at.into()) => {}
+            () = tokio::time::sleep_until(poll_at) => {}
             () = s.rules.wake.notified() => { checked.clear(); }
             completed = intakes.join_next(), if !intakes.is_empty() => {
                 match completed {
