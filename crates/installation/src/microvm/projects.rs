@@ -452,10 +452,7 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
 
     if record.source.is_none() {
         // Older direct publications have no trusted backing data to remount.
-        let directory = lookup(target)?.ok_or_else(unavailable)?;
-        if restricted || record.read_only || mount_status(&directory)?.0 {
-            return Err(unavailable());
-        }
+        verify_direct_project(&record, restricted)?;
         return Ok(true);
     }
 
@@ -483,6 +480,14 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
     Ok(true)
 }
 
+fn verify_direct_project(record: &Record, restricted: bool) -> Result<()> {
+    let directory = lookup(&record.path)?.ok_or_else(unavailable)?;
+    if restricted || record.read_only || mount_status(&directory)?.0 {
+        return Err(unavailable());
+    }
+    Ok(())
+}
+
 async fn authenticate_legacy_source(record: &mut Record, view: &View) -> Result<()> {
     if record.source_id.is_none() {
         // The live bind is the only available proof for an older publication.
@@ -494,7 +499,7 @@ async fn authenticate_legacy_source(record: &mut Record, view: &View) -> Result<
 }
 
 pub async fn restore() -> Result<()> {
-    restore_with_read_only_paths(&[], false).await
+    restore_for_plan(&[], false).await
 }
 
 async fn read_records() -> Result<Vec<Record>> {
@@ -527,11 +532,11 @@ async fn read_records() -> Result<Vec<Record>> {
 
 /// Reapply project policy without binding a generic mount over a saved
 /// placeholder. The caller serializes this with lazy project publication.
-pub async fn restore_with_read_only_paths(paths: &[&Path], read_only: bool) -> Result<()> {
+pub async fn restore_for_plan(imports: &[(&Path, bool)], read_only: bool) -> Result<()> {
     let mut records = read_records().await?;
-    let mut static_paths: Vec<_> = paths
+    let mut static_paths: Vec<_> = imports
         .iter()
-        .copied()
+        .filter_map(|(path, restricted)| restricted.then_some(*path))
         .filter(|path| records.iter().all(|record| record.path != *path))
         .collect();
     static_paths.sort_unstable_by_key(|path| (path.components().count(), *path));
@@ -583,8 +588,15 @@ pub async fn restore_with_read_only_paths(paths: &[&Path], read_only: bool) -> R
     for mut record in records {
         // Project publication can finish in the guest before the controller
         // adopts it into a plan. The sandbox also covers unlisted projects.
-        let required = paths.iter().any(|path| record.path == *path);
-        let restrict_for_plan = read_only || required;
+        let required = imports.iter().any(|(path, _)| record.path == *path);
+        let restrict_for_plan = read_only
+            || imports
+                .iter()
+                .any(|(path, restricted)| *restricted && record.path == *path);
+        if required && record.source.is_none() {
+            verify_direct_project(&record, restrict_for_plan)?;
+            continue;
+        }
         let view = if record.source.is_some() {
             private_view(&record).await?
         } else {

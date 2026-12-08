@@ -584,17 +584,13 @@ async fn prepare_run(plan: &Plan) -> Result<()> {
         // Absent on disks where sudo was already revoked.
         let _ = tokio::fs::remove_file("/etc/sudoers.d/cairn").await;
     }
-    let read_only = plan
+    let imports = plan
         .imports()
-        .filter(|import| import.read_only && import.target != CHAT_INBOX)
-        .map(|import| Path::new(import.target))
+        .filter(|import| import.target != CHAT_INBOX)
+        .map(|import| (Path::new(import.target), import.read_only))
         .collect::<Vec<_>>();
     let _guard = PROJECT_IMPORT_CONTROL.lock().await;
-    super::projects::restore_with_read_only_paths(
-        &read_only,
-        plan.sandbox() == Some(Sandbox::ReadOnly),
-    )
-    .await
+    super::projects::restore_for_plan(&imports, plan.sandbox() == Some(Sandbox::ReadOnly)).await
 }
 
 async fn seed_codex() -> Result<usize> {

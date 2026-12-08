@@ -338,13 +338,16 @@ virtio-blk file backend. The controller reserves the image's writable capacity
 and checks its ext4 filesystem before boot. Guest discard returns unused extents
 to the host filesystem. On restart, project mounts are reconstructed from their
 durable publication records. Newly published projects keep the extracted data
-under a root-only staging directory and record its identity after flushing the
-files. The guest verifies that backing before mounting a read-only or writable
+under a root-only staging directory. A trusted filesystem attribute identifies
+the backing across boots, and the guest flushes it with the files before
+recording the publication. The guest verifies that backing before mounting a read-only or writable
 view. The raw ext4 backing is root-only. A read-only sandbox narrows every
 retained project view. Older directly published projects can reopen writable
 when their directory is present. Older private projects require a matching
 live mount to establish their backing identity. After a boot without that mount,
-the guest leaves unverified data in private storage. If an interrupted writable grant leaves the restrictive
-record on disk, an explicit writable reopen restores write access.
+the guest leaves unverified data in private storage. Starting a plan that
+requires an unverified project fails. If an interrupted writable grant leaves
+the restrictive record on disk, an explicit writable reopen restores write
+access.
 
 See [conversation storage operations](CONVERSATION-STORAGE-OPERATIONS.md).

@@ -257,11 +257,11 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     unmount(&unlisted_project).await;
     std::fs::remove_dir(&unlisted_project).unwrap();
     let equivalent_target = target.join(".");
-    projects::restore_with_read_only_paths(
+    projects::restore_for_plan(
         &[
-            equivalent_target.as_path(),
-            static_import.as_path(),
-            workspace.as_path(),
+            (equivalent_target.as_path(), true),
+            (static_import.as_path(), true),
+            (workspace.as_path(), true),
         ],
         true,
     )
@@ -351,12 +351,17 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
             .success()
     );
     assert!(
-        projects::restore_with_read_only_paths(&[target.as_path()], true)
+        projects::restore_for_plan(&[(target.as_path(), true)], true)
             .await
             .is_err()
     );
     assert!(
-        projects::restore_with_read_only_paths(&[workspace.as_path()], false)
+        projects::restore_for_plan(&[(target.as_path(), false)], false)
+            .await
+            .is_err()
+    );
+    assert!(
+        projects::restore_for_plan(&[(workspace.as_path(), true)], false)
             .await
             .is_err()
     );
@@ -393,6 +398,9 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     std::fs::write(&legacy_record, serde_json::to_vec(&legacy).unwrap()).unwrap();
     std::fs::create_dir(&legacy_target).unwrap();
     assert!(projects::reopen(&legacy_target, false).await.unwrap());
+    projects::restore_for_plan(&[(&legacy_target, false)], false)
+        .await
+        .unwrap();
     assert!(projects::reopen(&legacy_target, true).await.is_err());
     assert!(
         Command::new("mount")
