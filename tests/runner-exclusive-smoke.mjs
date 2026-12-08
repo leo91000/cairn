@@ -236,12 +236,16 @@ console.log('exclusive-live-ok '+mode+' pid='+process.pid);
       assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted')
       const hostPid = Number(docker('inspect', '--format', '{{.State.Pid}}', name))
       assert.ok(Number.isSafeInteger(hostPid) && hostPid > 1)
+      const pagingDelay = process.env.CAIRN_EXCLUSIVE_DELAY_PAGING === 'true'
+        ? ['-e', 'inject=process_madvise:delay_exit=1800ms:when=1']
+        : []
       const tracer = spawn('sudo', [
         '-n', 'prlimit', '--fsize=2097152', '--',
         'timeout', '--signal=INT', '--kill-after=3s', '12s',
         'strace', '-f', '-qq', '-ttt', '-s', '256', '-y',
         '-e', 'status=failed',
-        '-e', 'trace=openat,openat2,newfstatat,statx,readlink,readlinkat,read,rename,renameat,renameat2,statfs,fsync',
+        '-e', 'trace=openat,openat2,newfstatat,statx,readlink,readlinkat,read,rename,renameat,renameat2,statfs,fsync,process_madvise',
+        ...pagingDelay,
         '-o', path.join(root, 'paging-private.trace'), '-p', String(hostPid),
       ], { stdio: 'ignore' })
       traceDone = new Promise((resolve) => {
@@ -346,14 +350,19 @@ console.log('exclusive-live-ok '+mode+' pid='+process.pid);
         [110, 'timed-out'],
       ])
       const controllerErrors = []
+      const storageTransitionTimeoutMs = []
       const controllerTail = `${controller.stdout || ''}\n${controller.stderr || ''}`.slice(-262144)
       for (const rawLine of controllerTail.split('\n')) {
         const line = rawLine.replace(/\x1b\[[0-9;]*m/g, '')
-        if (!line.includes('backend operation failed'))
-          continue
         const timestamp = Date.parse(line.split(/\s+/, 1)[0])
         const relativeMs = Number.isFinite(timestamp) ? timestamp - pagingObservation.startedAt : null
         if (relativeMs !== null && (relativeMs < -500 || relativeMs > pagingObservation.elapsedMs + 500))
+          continue
+        if (line.includes('VM storage protection failed; stopping execution')
+          && line.includes('VM transition is waiting for another controller operation.')
+          && storageTransitionTimeoutMs.length < 8)
+          storageTransitionTimeoutMs.push(relativeMs)
+        if (!line.includes('backend operation failed'))
           continue
         const errno = Number(line.match(/\(os error (\d{1,3})\)/)?.[1])
         controllerErrors.push({ relativeMs, kind: knownErrors.get(errno) || 'unclassified' })
@@ -365,6 +374,7 @@ console.log('exclusive-live-ok '+mode+' pid='+process.pid);
         ...pagingObservation,
         controllerLogExit: controller.status,
         controllerErrors,
+        storageTransitionTimeoutMs,
       }))
     }
     try {
