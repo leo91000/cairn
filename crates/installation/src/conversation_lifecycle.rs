@@ -219,6 +219,7 @@ fn trash(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)>
     }
     chat.cancelled_by_deletion = busy;
     chat.wakeup = None;
+    crate::chats::continuation::clear_takeover(db, &chat.id)?;
     revoke_chat_access(db, &serde_json::to_value(&chat)?, id)?;
     chat.previous_lifecycle = Some(chat.lifecycle);
     chat.lifecycle = cairn_contracts::ConversationLifecycle::Trash;

@@ -98,32 +98,44 @@ impl Worker {
     /// Resumes a ready scheduled wait whose previous turn blocks it: stops that turn
     /// through the ordinary stop fencing, then the conversation tick continues.
     pub(crate) async fn resume_chat_wait_live(
-        &self,
+        self: &Arc<Self>,
         s: &Service,
         id: &str,
         wakeup_id: &str,
         authorize: crate::authorization::Authorization,
     ) -> Result<Value> {
         authorize.recheck().await?;
-        let active = self.active.lock().await;
-        authorize.recheck().await?;
-        let executing: std::collections::HashSet<_> = active.keys().cloned().collect();
+        let worker = self.clone();
+        let jobs = s.accepted_jobs.clone();
+        let store = s.store.clone();
+        let publication = crate::plugins::operations::publication_cancellation();
         let (id, wakeup_id) = (id.to_owned(), wakeup_id.to_owned());
-        let (chat, stopping) = s
-            .store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                resume_chat_wait_in(db, &id, &wakeup_id, &executing)
-            })
-            .await?;
-        if let Some(run) = stopping {
-            s.accepted_jobs.revoke_run(&run);
-            if let Some(cancel) = active.get(&run) {
-                cancel.cancel();
+        // The store can commit even if the request disconnects. Keep the active
+        // turn fenced until its committed stop request has reached its worker.
+        tokio::spawn(async move {
+            let active = worker.active.lock().await;
+            authorize.recheck().await?;
+            let executing = active.keys().cloned().collect();
+            let (chat, stopping) = store
+                .transaction(move |db| {
+                    if publication.is_some_and(|token| token.is_cancelled()) {
+                        return Err(Error::conflict("Preparation was cancelled."));
+                    }
+                    authorize.authorize(db)?;
+                    resume_chat_wait_in(db, &id, &wakeup_id, &executing)
+                })
+                .await?;
+            if let Some(run) = stopping {
+                jobs.revoke_run(&run);
+                if let Some(cancel) = active.get(&run) {
+                    cancel.cancel();
+                }
             }
-        }
-        self.notify();
-        Ok(chat)
+            worker.notify();
+            Ok(chat)
+        })
+        .await
+        .map_err(|_| Error::internal("Could not stop the turn to resume its wait."))?
     }
 
     pub async fn resume(&self, s: &Service, id: &str) -> Result<Value> {
@@ -489,8 +501,8 @@ pub(crate) fn resume_chat_wait_in(
     let view = || required(db.conversation_boundary(id)?, "Chat not found");
     match state.as_ref().map(|state| state.state) {
         Some(ChatWaitResumeState::Blocked) => {}
-        // Repeated requests and a turn that ended meanwhile resume without another stop.
-        Some(ChatWaitResumeState::Stopping) => return Ok((view()?, None)),
+        // A repeat may re-signal the same live turn without writing a new stop.
+        Some(ChatWaitResumeState::Stopping) => return Ok((view()?, Some(run_id))),
         _ if crate::chats::continuation::resumable(&chat, Some(&run)) => {
             return Ok((view()?, None));
         }
@@ -1482,6 +1494,68 @@ use crate::run_fixture::DbRunFixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_disconnected_resume_request_still_signals_its_committed_stop() {
+        let root = tempfile::tempdir().unwrap();
+        let s = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        s.store
+            .transaction(|db| {
+                db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "running",
+                    "chatExecution": { "messageId": "turn", "text": "Check the job", "attachments": [] },
+                    "snapshot": { "agent": { "provider": "codex" } },
+                }))?;
+                let idle = now() - 11 * 60_000;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run",
+                    "wakeup": {
+                        "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 60,
+                        "createdAt": idle, "wakeAt": idle + 60_000,
+                    },
+                }))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        s.worker
+            .active
+            .lock()
+            .await
+            .insert("run".into(), token.clone());
+
+        let (entered, in_transaction) = tokio::sync::oneshot::channel();
+        let (release, allow_commit) = std::sync::mpsc::channel();
+        let request = tokio::spawn({
+            let s = s.clone();
+            async move {
+                let authorize = crate::authorization::Authorization::once(move |_| {
+                    entered.send(()).unwrap();
+                    allow_commit.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                });
+                s.worker
+                    .resume_chat_wait_live(&s, "chat", "wake", authorize)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), in_transaction)
+            .await
+            .unwrap()
+            .unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+            .await
+            .expect("A committed stop must signal the worker without its caller");
+        let stopped = s.store.run("run").await.unwrap();
+        assert!(stopped["cancelRequestedAt"].is_number());
+    }
 
     #[tokio::test]
     async fn manual_resume_cannot_resubmit_an_unconfirmed_antigravity_turn() {

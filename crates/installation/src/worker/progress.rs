@@ -196,13 +196,9 @@ impl Progress {
             return self.mark_incomplete();
         };
         let item_type = item["type"].as_str().unwrap_or("");
-        if !valid_item(item) {
+        let Some(fingerprint) = item_fingerprint(item) else {
             return self.mark_incomplete();
-        }
-        let detail = semantic_detail(item);
-        // Event marker, elapsed time, retries and transport metadata are excluded.
-        let fingerprint =
-            digest(&json!({ "type": item_type, "status": item["status"], "detail": detail }));
+        };
         let key = digest(&json!([item["parent_id"], id]));
         if item_type == "todo_list"
             && item["items"].as_array().is_some_and(Vec::is_empty)
@@ -210,15 +206,7 @@ impl Progress {
         {
             return false;
         }
-        // Completing a spawn tool does not complete its still-running child.
-        let completed = if item_type == "subagent" {
-            matches!(
-                item["status"].as_str(),
-                Some("completed" | "failed" | "stopped")
-            )
-        } else {
-            kind == "item.completed" || item["status"] == "completed" || item["status"] == "failed"
-        };
+        let completed = item_completed(kind, item);
         let tool = matches!(
             item_type,
             "command_execution" | "mcp_tool_call" | "web_search" | "subagent" | "collab_tool_call"
@@ -268,6 +256,32 @@ impl Progress {
             self.phase_at = at;
         }
         true
+    }
+}
+
+/// A digest of the semantic fields of a canonical item. Transport-only updates
+/// and unchanged snapshots cannot advance the clock.
+pub(crate) fn item_fingerprint(item: &Value) -> Option<String> {
+    valid_item(item).then(|| {
+        digest(&json!({
+            "type": item["type"],
+            "status": item["status"],
+            "detail": semantic_detail(item),
+        }))
+    })
+}
+
+pub(crate) fn item_completed(event_kind: &str, item: &Value) -> bool {
+    // Completing a spawn tool does not complete its still-running child.
+    if item["type"] == "subagent" {
+        matches!(
+            item["status"].as_str(),
+            Some("completed" | "failed" | "stopped")
+        )
+    } else {
+        event_kind == "item.completed"
+            || item["status"] == "completed"
+            || item["status"] == "failed"
     }
 }
 

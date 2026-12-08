@@ -1492,6 +1492,27 @@ async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
         .await
         .unwrap();
     let idle = now() - 11 * 60_000;
+    // The earlier attempt failed before an account switch, without an
+    // explicit retry event. It does not answer the original delivery.
+    s.store
+        .event(&run_id, &EventKind::TurnFailed, "Previous account", None)
+        .await
+        .unwrap();
+    s.store
+        .event(&run_id, &EventKind::TurnStarted, "", None)
+        .await
+        .unwrap();
+    let silent_run = run_id.clone();
+    s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "UPDATE events SET created_at=? WHERE run_id=?",
+                rusqlite::params![idle, silent_run],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     let wakeup = cairn_installation::config::id();
     let mut chat = s.conversation_boundary(chat_id).await.unwrap();
     chat["wakeup"] = json!({

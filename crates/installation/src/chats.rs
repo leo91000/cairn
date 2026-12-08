@@ -1187,7 +1187,7 @@ pub(crate) fn edit_as(
         && can_join_current_turn(db, &run)?
         && !RunCheckpoint::expired_hold_owns_wait_in(db, run_id, now())?
     {
-        continuation::cancel(db, chat_id)?;
+        continuation::supersede_wakeup(db, chat_id)?;
     }
     let saved = db.save_message(&current)?;
     // An edit counts as an entry of whoever edits.

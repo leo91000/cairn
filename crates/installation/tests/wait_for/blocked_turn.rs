@@ -317,6 +317,24 @@ async fn replayed_item_snapshots_do_not_reset_the_worker_progress_clock() {
 }
 
 #[tokio::test]
+async fn replayed_items_do_not_reset_an_incomplete_progress_clock() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.progress("provider", false).await;
+    let mut snapshot = json!({
+        "item": { "id": "build", "type": "command_execution", "status": "completed", "exit_code": 0 },
+    });
+    f.record(EventKind::ItemCompleted, snapshot.clone()).await;
+    f.age_events().await;
+
+    snapshot["item"]["duration_ms"] = 100_000.into();
+    f.record(EventKind::ItemUpdated, snapshot).await;
+    let detail = f.tick().await;
+    assert_eq!(detail["waitResume"]["state"], "blocked", "{detail}");
+}
+
+#[tokio::test]
 async fn an_open_tool_keeps_the_turn_active() {
     // An open tool call is real activity, however long it lasts.
     let f = Fixture::new().await;
@@ -594,6 +612,19 @@ async fn an_executing_turn_is_stopped_through_its_worker_before_the_wait_resumes
     let stopping = f.s.store.run(&f.run).await.unwrap();
     assert_eq!(stopping["status"], "running");
     assert!(stopping["cancelRequestedAt"].is_number());
+    let retry_token = tokio_util::sync::CancellationToken::new();
+    f.s.worker
+        .active
+        .lock()
+        .await
+        .insert(f.run.clone(), retry_token.clone());
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    assert!(
+        retry_token.is_cancelled(),
+        "A retry re-signals the same fenced turn"
+    );
+    let retried = f.s.store.run(&f.run).await.unwrap();
+    assert_eq!(retried["cancelRequestedAt"], stopping["cancelRequestedAt"]);
     // While the worker still owns the run, nothing starts beside it.
     f.s.chat_tick(&executing).await.unwrap();
     let held = f.s.chat_detail(&f.chat).await.unwrap();
@@ -721,6 +752,97 @@ async fn steering_a_queued_follow_up_replaces_the_wait_like_a_new_message() {
     let steered = f.tick().await;
     assert!(steered["wakeup"].is_null(), "{steered}");
     assert!(steered["waitResume"].is_null());
+}
+
+#[tokio::test]
+async fn steering_an_edit_during_the_stop_keeps_the_unclaimed_queue() {
+    let f = Fixture::new().await;
+    let follow_up = id();
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": follow_up, "text": "Also check the logs", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
+    f.finished_job().await;
+    f.age_wait().await;
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    f.s.worker
+        .active
+        .lock()
+        .await
+        .insert(f.run.clone(), tokio_util::sync::CancellationToken::new());
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+
+    f.s.chat_edit(
+        &f.chat,
+        &follow_up,
+        Some(json!({ "text": "Check the edited logs", "mode": "steer" })),
+    )
+    .await
+    .unwrap();
+    let held = f.s.chat_detail(&f.chat).await.unwrap();
+    assert!(held["wakeup"].is_null());
+
+    f.s.worker.active.lock().await.remove(&f.run);
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Cancelled),
+                finished_at: Some(Some(now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.tick().await;
+    let next = f.tick().await;
+    assert_eq!(next["paused"], false, "{next}");
+    assert_eq!(
+        next["run"]["chatExecution"]["messageId"], follow_up,
+        "{next}"
+    );
+    assert_eq!(
+        next["run"]["chatExecution"]["text"],
+        "Check the edited logs"
+    );
+    assert_eq!(next["run"]["chatExecution"]["recovery"], false);
+}
+
+#[tokio::test]
+async fn an_accepted_resume_survives_a_long_pause() {
+    let f = Fixture::new().await;
+    let job = f.finished_job().await;
+    f.age_wait().await;
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    f.s.chat_pause(&f.chat, true).await.unwrap();
+    let key = format!("wait-takeover:{}", f.chat);
+    f.s.store
+        .transaction(move |db| {
+            let elapsed = 8 * 24 * 60 * 60_000_i64;
+            db.0.execute(
+                "UPDATE kv SET data=json_set(data,'$.requestedAt',?1), expires=expires-?2 WHERE key=?3",
+                rusqlite::params![now() - elapsed, elapsed, key],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let paused = f.tick().await;
+    assert_eq!(paused["waitResume"]["state"], "stopping");
+    assert_eq!(paused["wakeup"]["id"], wakeup);
+    let (status, unpaused) = f
+        .post(
+            &format!("/api/chats/{}/pause", f.chat),
+            json!({ "paused": false }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{unpaused}");
+    let resumed = f.tick().await;
+    assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
+    assert!(text(&resumed["run"]["chatExecution"], "text").contains(&job));
 }
 
 #[tokio::test]

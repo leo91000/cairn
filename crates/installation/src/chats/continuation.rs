@@ -19,8 +19,8 @@ pub(crate) const BLOCKED_AFTER_MS: i64 = 10 * 60_000;
 /// tasks: such a task may legitimately run long, or never notify the engine.
 pub(crate) const BACKGROUND_BLOCKED_AFTER_MS: i64 = 60 * 60_000;
 
-/// Kept long enough to outlast a slow stop; a newer wakeup or run never matches it.
-const TAKEOVER_RETENTION_MS: i64 = 7 * 24 * 60 * 60_000;
+/// Silence and suspension bookkeeping expires independently of a user's resume request.
+const ACTIVITY_RETENTION_MS: i64 = 7 * 24 * 60 * 60_000;
 
 fn takeover_key(chat_id: &str) -> String {
     format!("wait-takeover:{chat_id}")
@@ -124,11 +124,8 @@ pub(crate) fn request_takeover(
         turn_id: wakeup.message_id.clone(),
         requested_at: time,
     };
-    db.set_as(
-        &takeover_key(&chat.id),
-        &takeover,
-        Some(time.saturating_add(TAKEOVER_RETENTION_MS)),
-    )
+    // A paused conversation can hold the accepted resume indefinitely.
+    db.set_as(&takeover_key(&chat.id), &takeover, None)
 }
 
 /// The latest progress of the turn that scheduled the wakeup: the wait's registration,
@@ -162,6 +159,55 @@ fn suspended(run: &Value) -> bool {
 /// Tool items whose completion the turn still owes.
 const TOOL_ITEMS: &str =
     "('command_execution','mcp_tool_call','web_search','subagent','collab_tool_call')";
+
+/// Reconstructs progress from the current attempt's recorded items when the
+/// worker could not cover the whole attempt. Apply the worker's semantic
+/// fingerprint to each item, so counters and duplicate frames do not add time.
+fn recorded_item_progress(db: &Db<'_>, run_id: &str, start: i64, mut at: i64) -> Result<i64> {
+    use crate::worker::progress::{item_completed, item_fingerprint};
+    let mut statement = db.0.prepare_cached(
+        "SELECT type, payload, created_at FROM events WHERE run_id=?1 AND id>?2
+         AND type IN ('item.started','item.updated','item.completed') ORDER BY id",
+    )?;
+    let mut rows = statement.query(rusqlite::params![run_id, start])?;
+    let mut items = std::collections::HashMap::<_, (String, bool)>::new();
+    while let Some(row) = rows.next()? {
+        let Some(event) = row
+            .get::<_, Option<String>>(1)?
+            .and_then(|payload| serde_json::from_str::<Value>(&payload).ok())
+        else {
+            continue;
+        };
+        let item = &event["item"];
+        if item["details_truncated"] == true {
+            continue;
+        }
+        let Some(fingerprint) = item_fingerprint(item) else {
+            continue;
+        };
+        let key = (
+            item["parent_id"].as_str().map(str::to_owned),
+            crate::validation::text(item, "id").to_owned(),
+        );
+        let previous = items.get(&key);
+        if item["type"] == "todo_list"
+            && item["items"].as_array().is_some_and(Vec::is_empty)
+            && previous.is_none()
+        {
+            continue;
+        }
+        let kind: String = row.get(0)?;
+        let completed = item_completed(&kind, item);
+        if previous
+            .is_some_and(|(previous, closed)| *previous == fingerprint && (*closed || !completed))
+        {
+            continue;
+        }
+        items.insert(key, (fingerprint, completed));
+        at = at.max(row.get(2)?);
+    }
+    Ok(at)
+}
 
 fn turn_activity(
     db: &Db<'_>,
@@ -218,20 +264,32 @@ fn turn_activity(
         activity.at = activity.at.max(at);
     }
 
-    // A fully covered progress clock already ignores duplicate and transport-only item
-    // frames. Fall back to the recorded items only when that coverage is incomplete.
     let covered = progress.as_ref().is_some_and(|progress| progress.complete);
     let latest: Option<i64> =
         db.0.prepare_cached(
             "SELECT created_at FROM events WHERE run_id=?1 AND id>?2 \
-             AND (type IN ('turn.waiting','engine.retry','provider.limit') \
-               OR (NOT ?3 AND type IN ('item.started','item.updated','item.completed'))) \
+             AND type IN ('turn.waiting','engine.retry','provider.limit') \
              ORDER BY id DESC LIMIT 1",
         )?
-        .query_row(rusqlite::params![run_id, start, covered], |row| row.get(0))
+        .query_row(rusqlite::params![run_id, start], |row| row.get(0))
         .optional()?;
     if let Some(at) = latest {
         activity.at = activity.at.max(at);
+    }
+    // A fully covered clock needs no item fallback. If no item arrived after
+    // the available clock, none can move it and we do not reconstruct history.
+    if !covered
+        && db
+            .0
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND id>?2 AND created_at>?3
+             AND type IN ('item.started','item.updated','item.completed'))",
+            )?
+            .query_row(rusqlite::params![run_id, start, activity.at], |row| {
+                row.get::<_, bool>(0)
+            })?
+    {
+        activity.at = recorded_item_progress(db, run_id, start, activity.at)?;
     }
     // Recent progress settles it: the longer patience and open tools only matter later.
     if activity.busy || time.saturating_sub(activity.at) < BLOCKED_AFTER_MS {
@@ -570,7 +628,7 @@ fn announce_blocked(db: &Db<'_>, chat_id: &str, time: i64) -> Result<()> {
             wakeup_id: resume.wakeup_id,
             idle_since: resume.idle_since,
         },
-        Some(time.saturating_add(TAKEOVER_RETENTION_MS)),
+        Some(time.saturating_add(ACTIVITY_RETENTION_MS)),
     )
 }
 
@@ -639,7 +697,7 @@ impl Service {
                             wakeup_id: wakeup,
                             seen_at: time,
                         },
-                        Some(time.saturating_add(TAKEOVER_RETENTION_MS)),
+                        Some(time.saturating_add(ACTIVITY_RETENTION_MS)),
                     )
                 })
                 .await?;
@@ -690,11 +748,17 @@ impl Service {
 }
 
 pub(super) fn cancel(db: &Db<'_>, id: &str) -> Result<()> {
+    supersede_wakeup(db, id)?;
+    clear_takeover(db, id)
+}
+
+/// New input replaces the wait. An accepted stop still protects its unclaimed queue.
+pub(super) fn supersede_wakeup(db: &Db<'_>, id: &str) -> Result<()> {
     let mut chat = required(db.conversation(id)?, "Chat not found")?;
     if chat.wakeup.take().is_some() {
         db.save_conversation(&chat)?;
     }
-    clear_takeover(db, id)
+    Ok(())
 }
 
 pub(crate) fn cancel_for_run(db: &Db<'_>, run: &str) -> Result<bool> {
