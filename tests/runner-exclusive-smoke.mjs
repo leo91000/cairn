@@ -277,6 +277,8 @@ console.log('exclusive-live-ok '+mode+' pid='+process.pid);
     let memoryAfter
     let hostMemoryAfter
     if (memoryResponse.ok) {
+      if (process.env.CAIRN_EXCLUSIVE_DELAY_PAGING === 'true')
+        assert.ok(pagingObservation.elapsedMs >= 1800, 'Paging response spans the injected syscall delay')
       const value = await memoryResponse.json()
       assert.equal(value.reservation.state, 'acquired')
       memoryAfter = snapshot(victim)
