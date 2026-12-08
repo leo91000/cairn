@@ -187,7 +187,26 @@ fn set_read_only(mount: &File, read_only: bool) -> Result<()> {
     Ok(())
 }
 
-fn attach(source: &File, target: &File, read_only: bool) -> Result<File> {
+fn apply_verified_policy(path: &Path, mount: &File, read_only: bool) -> Result<()> {
+    verify_mount(path, mount)?;
+    set_read_only(mount, read_only)?;
+    if let Err(error) = verify_mount(path, mount) {
+        if !read_only {
+            set_read_only(mount, true)?;
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn detach_mount(mount: &File) -> Result<()> {
+    let path =
+        CString::new(format!("/proc/self/fd/{}", mount.as_raw_fd())).map_err(Error::internal)?;
+    check_syscall(unsafe { libc::umount2(path.as_ptr(), libc::MNT_DETACH).into() })?;
+    Ok(())
+}
+
+fn attach(source: &File, target: &File) -> Result<File> {
     const OPEN_TREE_CLONE: i32 = 1;
     const MOVE_MOUNT_F_EMPTY_PATH: u32 = 0x04;
     const MOVE_MOUNT_T_EMPTY_PATH: u32 = 0x40;
@@ -201,8 +220,8 @@ fn attach(source: &File, target: &File, read_only: bool) -> Result<File> {
     };
     check_syscall(fd)?;
     let tree = unsafe { File::from_raw_fd(fd as i32) };
-    set_read_only(&tree, read_only)?;
-    // The view already has its final policy when it becomes visible.
+    set_read_only(&tree, true)?;
+    // Do not expose a writable view until the recorded pathname is verified.
     check_syscall(unsafe {
         libc::syscall(
             libc::SYS_move_mount,
@@ -332,8 +351,7 @@ async fn widen(record: &mut Record, mount: &File) -> Result<()> {
     record.read_only = false;
     write_record(record).await?;
 
-    if let Err(error) = verify_mount(&record.path, mount).and_then(|()| set_read_only(mount, false))
-    {
+    if let Err(error) = apply_verified_policy(&record.path, mount, false) {
         record.read_only = true;
         save(record).await?;
         return Err(error);
@@ -492,21 +510,27 @@ pub async fn restore_with_read_only_paths(paths: &[&Path], read_only: bool) -> R
     for mut record in records {
         // Project publication can finish in the guest before the controller
         // adopts it into a plan. The sandbox also covers unlisted projects.
-        let restrict_for_plan = read_only || paths.iter().any(|path| record.path == *path);
-        if record.source.is_none() {
-            if restrict_for_plan && lookup(&record.path)?.is_some() {
+        let required = paths.iter().any(|path| record.path == *path);
+        let restrict_for_plan = read_only || required;
+        let view = if record.source.is_some() {
+            private_view(&record).await?
+        } else {
+            None
+        };
+        let Some(view) = view else {
+            if required || (restrict_for_plan || record.read_only) && !unexposed(&record.path)? {
                 return Err(unavailable());
             }
             continue;
+        };
+
+        authenticate_legacy_source(&mut record, &view).await?;
+        let restricted = restrict_for_plan || record.read_only;
+        if restricted || !view.mounted {
+            view.apply(&record.path, restricted)?;
         }
-        if let Some(view) = private_view(&record).await? {
-            let restricted = restrict_for_plan || record.read_only;
-            if restricted || !view.mounted {
-                view.apply(&record.path, restricted)?;
-            }
-            if restrict_for_plan && !record.read_only {
-                restrict(&mut record).await?;
-            }
+        if restrict_for_plan && !record.read_only {
+            restrict(&mut record).await?;
         }
     }
     Ok(())
@@ -540,14 +564,16 @@ impl View {
     }
 
     fn apply(self, path: &Path, read_only: bool) -> Result<File> {
-        let mount = if self.mounted {
-            verify_mount(path, &self.target)?;
-            set_read_only(&self.target, read_only)?;
-            self.target
-        } else {
-            attach(&self.source, &self.target, read_only)?
-        };
-        verify_mount(path, &mount)?;
+        if self.mounted {
+            apply_verified_policy(path, &self.target, read_only)?;
+            return Ok(self.target);
+        }
+
+        let mount = attach(&self.source, &self.target)?;
+        if let Err(error) = apply_verified_policy(path, &mount, read_only) {
+            detach_mount(&mount)?;
+            return Err(error);
+        }
         Ok(mount)
     }
 }
@@ -604,15 +630,26 @@ async fn private_view(record: &Record) -> Result<Option<View>> {
         // The legacy staging name did not establish its backing identity.
         false
     } else {
-        let metadata = view.target.metadata()?;
-        // A mount may cover only the empty placeholder opened by Cairn.
-        metadata.uid() == 0
-            && metadata.mode() & 0o777 == 0o555
-            && std::fs::read_dir(format!("/proc/self/fd/{}", view.target.as_raw_fd()))?
-                .next()
-                .is_none()
+        empty_placeholder(&view.target)?
     };
     Ok(matching.then_some(view))
+}
+
+fn empty_placeholder(directory: &File) -> io::Result<bool> {
+    let metadata = directory.metadata()?;
+    Ok(metadata.uid() == 0
+        && metadata.mode() & 0o777 == 0o555
+        && std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))?
+            .next()
+            .is_none())
+}
+
+fn unexposed(path: &Path) -> Result<bool> {
+    match pin(path) {
+        Ok(directory) => Ok(!mount_status(&directory)?.0 && empty_placeholder(&directory)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn apply_private(record: &Record) -> Result<()> {

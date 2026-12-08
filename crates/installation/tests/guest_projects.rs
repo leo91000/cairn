@@ -154,7 +154,7 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     legacy.as_object_mut().unwrap().remove("sourceIdentity");
     let legacy = serde_json::to_vec(&legacy).unwrap();
     std::fs::write(&policy, &legacy).unwrap();
-    assert!(projects::reopen(&target, true).await.unwrap());
+    projects::restore().await.unwrap();
     let verified = std::fs::read(&policy).unwrap();
     assert_ne!(verified, legacy);
 
@@ -332,6 +332,12 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
             .unwrap()
             .success()
     );
+    assert!(
+        projects::restore_with_read_only_paths(&[target.as_path()], true)
+            .await
+            .is_err()
+    );
+    std::fs::write(foreign.join("untouched"), "foreign mount").unwrap();
     assert!(
         Command::new("mount")
             .args(["-o", "remount,bind,ro"])
