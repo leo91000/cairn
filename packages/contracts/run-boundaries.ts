@@ -4,4 +4,6 @@ export interface RunStorage {
   mode: 'vm-image' | 'native'
   waitingFor?: string | null
   localBytes?: number
+  freeBytes?: number
+  reserveBytes?: number
 }

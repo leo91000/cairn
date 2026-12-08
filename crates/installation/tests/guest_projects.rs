@@ -168,6 +168,18 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     std::fs::rename(&moved, &writable).unwrap();
     assert!(projects::reopen(&writable, true).await.unwrap());
     assert_read_only(&writable);
+
+    // An unavailable mount observation must leave the saved policy read-only.
+    let failed_probe = path.join("bin/mountpoint");
+    std::fs::write(&failed_probe, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&failed_probe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(projects::reopen(&writable, false).await.is_err());
+    std::fs::remove_file(failed_probe).unwrap();
+    unmount(&writable).await;
+    projects::restore().await.unwrap();
+    unmount(&target).await;
+    assert_read_only(&writable);
+
     assert!(projects::reopen(&writable, false).await.unwrap());
     std::fs::write(writable.join("changed"), "authorized").unwrap();
     unmount(&writable).await;

@@ -151,12 +151,16 @@ pub async fn restore() -> Result<()> {
 }
 
 async fn mounted(target: &Path) -> Result<bool> {
-    Ok(Command::new("mountpoint")
+    let status = Command::new("mountpoint")
         .arg("-q")
         .arg(target)
         .status()
-        .await?
-        .success())
+        .await?;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(32) => Ok(false),
+        _ => Err(Error::unavailable("Could not verify the guest project mount.")),
+    }
 }
 
 async fn policy(target: &Path, restricted: bool) -> Result<()> {
