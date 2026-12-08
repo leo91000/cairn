@@ -25,6 +25,7 @@ async function main() {
   const android = process.env.CAIRN_EXCLUSIVE_ANDROID === 'true'
   const envelopeMiB = android ? 12288 : 4096
   let url
+  let pagingObservation
   const entries = []
 
   async function until(operation, timeout = 180000) {
@@ -234,7 +235,18 @@ console.log('exclusive-live-ok '+mode+' pid='+process.pid);
     const headroom = Math.min(health.budget.limits.memoryMiB - health.usage.memoryMiB, hostMemoryBefore)
     const memoryRequest = { ...reservation(), minimumAvailableMemoryMiB: headroom + 64 }
     const memoryStart = snapshot(victim)
+    const pagingStarted = Date.now()
     const memoryResponse = await request('/exclusive/acquire', 'POST', memoryRequest)
+    pagingObservation = {
+      startedAt: pagingStarted,
+      elapsedMs: Date.now() - pagingStarted,
+      status: memoryResponse.status,
+      requestedMiB: memoryRequest.minimumAvailableMemoryMiB,
+      cgroupHeadroomMiB: health.budget.limits.memoryMiB - health.usage.memoryMiB,
+      hostHeadroomMiB: hostMemoryBefore,
+      victimResidentBytes: memoryStart.resident,
+      victimSwapBytes: memoryStart.swap,
+    }
     await setTimeout(300)
     const memoryNestedCounter = nestedProgress()
     let memoryAfter
@@ -297,6 +309,43 @@ console.log('exclusive-live-ok '+mode+' pid='+process.pid);
   finally {
     const controller = spawnSync('docker', ['--context', 'default', 'logs', name], { encoding: 'utf8', timeout: 10000, maxBuffer: 32 * 1024 ** 2 })
     await writeFile(path.join(root, 'controller.log'), `${controller.stdout || ''}\n${controller.stderr || ''}`)
+    if (pagingObservation) {
+      const knownErrors = new Map([
+        [1, 'operation-not-permitted'],
+        [2, 'file-not-found'],
+        [3, 'process-not-found'],
+        [4, 'interrupted'],
+        [5, 'io-error'],
+        [11, 'try-again'],
+        [12, 'out-of-memory'],
+        [13, 'permission-denied'],
+        [16, 'busy'],
+        [22, 'invalid-argument'],
+        [28, 'no-space'],
+        [110, 'timed-out'],
+      ])
+      const controllerErrors = []
+      const controllerTail = `${controller.stdout || ''}\n${controller.stderr || ''}`.slice(-262144)
+      for (const rawLine of controllerTail.split('\n')) {
+        const line = rawLine.replace(/\x1b\[[0-9;]*m/g, '')
+        if (!line.includes('backend operation failed'))
+          continue
+        const timestamp = Date.parse(line.split(/\s+/, 1)[0])
+        const relativeMs = Number.isFinite(timestamp) ? timestamp - pagingObservation.startedAt : null
+        if (relativeMs !== null && (relativeMs < -500 || relativeMs > pagingObservation.elapsedMs + 500))
+          continue
+        const errno = Number(line.match(/\(os error (\d{1,3})\)/)?.[1])
+        controllerErrors.push({ relativeMs, kind: knownErrors.get(errno) || 'unclassified' })
+        if (controllerErrors.length === 16)
+          break
+      }
+      console.error(JSON.stringify({
+        marker: '[DEBUG-exclusive-paging]',
+        ...pagingObservation,
+        controllerLogExit: controller.status,
+        controllerErrors,
+      }))
+    }
     try {
       docker('rm', '-f', name)
     }
