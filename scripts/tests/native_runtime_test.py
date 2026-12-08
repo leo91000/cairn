@@ -261,6 +261,12 @@ def ready_controller_health(api):
     return eventually(sample)
 
 
+def fixture_entrypoint(node_identity, *, reference_fixture, connector_reference):
+    if reference_fixture and not connector_reference:
+        return ['native-controller']
+    return ['node-daemon', str(node_identity)]
+
+
 def retained_health(api, run):
     def sample():
         health = api('/health', method='GET')
@@ -583,18 +589,20 @@ def main():
                 APP_RUNTIME_ID='synthetic', CAIRN_NATIVE_SUPERVISOR_UNIT=supervisor)
             if xfs_smoke or connector_reference:
                 environment['RUNNER_URL'] = 'http://localhost/'
-            # Keep the immutable reference fixture unchanged. The candidate uses
-            # the real installed entry point, including its pre-Tokio IO setup.
-            candidate = not connector_reference and os.environ.get("CAIRN_NATIVE_REFERENCE_FIXTURE") != "1"
-            entrypoint = ['node-daemon', str(node_identity)] if candidate else ['native-controller']
-            if candidate:
+            # The connector comparison needs the loopback relay with either
+            # binary. The archived reference lifecycle starts the controller.
+            entrypoint = fixture_entrypoint(node_identity,
+                reference_fixture=os.environ.get('CAIRN_NATIVE_REFERENCE_FIXTURE') == '1',
+                connector_reference=connector_reference)
+            node_daemon = entrypoint[0] == 'node-daemon'
+            if node_daemon:
                 fixture_master.heartbeat_seen.clear()
             command('systemd-run', '--quiet', '--collect', '--service-type=exec', '--unit=' + supervisor,
                 '--property=LimitNOFILE=1024:524288',
                 *['--setenv=' + key + '=' + value for key, value in environment.items()], str(binary), *entrypoint)
             try:
                 health = ready_controller_health(api)
-                if candidate:
+                if node_daemon:
                     eventually(fixture_master.heartbeat_seen.is_set)
                     metrics['candidateEntryPoint'] = 'node-daemon'
                     metrics['offlineMasterHeartbeatObserved'] = True
