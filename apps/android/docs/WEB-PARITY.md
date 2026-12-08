@@ -1433,6 +1433,8 @@ after 10 minutes without progress (60 after the engine announced background task
 the action to people who can direct the conversation's agent. Both keep lost
 environments and recorded wait results visible while paused. An accepted resume
 stays visible while the queue is paused and continues when the queue resumes.
+Follow-ups stay in the editable queue while the prior turn is stopping or the
+wait's environment was retired.
 Both move dialogs
 explain that a pending wait from an unfinished turn stays in the conversation.
 Public MCP and `cairn_installation` expose

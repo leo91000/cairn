@@ -554,6 +554,32 @@ class ConversationPresentationTest {
     }
 
     @Test
+    fun `a stopped wait still keeps followups in the editable queue`() {
+        val chat =
+            Chat(
+                id = "chat",
+                run = Run(id = "run", status = "cancelled", taskId = ""),
+                wakeup = wakeupFixture("wake", "old", "Attendre la CI", 420, 1, 420001),
+                messages = listOf(first),
+            )
+        for (state in listOf("stopping", "environment_lost")) {
+            val resume =
+                build.cairn.contracts.ChatWaitResume(
+                    idleSince = 1,
+                    requestedAt = 2,
+                    state = state,
+                    wakeupId = "wake",
+                )
+            val held = chatDelivery(chat.copy(waitResume = resume), emptyList())
+            assertTrue(held.sending.isEmpty())
+            assertEquals(listOf(first), held.queued)
+            val unrelated =
+                chatDelivery(chat.copy(waitResume = resume.copy(wakeupId = "other")), emptyList())
+            assertEquals(first, unrelated.sending.single().message)
+        }
+    }
+
+    @Test
     fun `returned messages come back only to their author with their choices`() {
         val plan =
             ChatMessage(
