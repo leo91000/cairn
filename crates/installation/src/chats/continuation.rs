@@ -73,6 +73,23 @@ pub(crate) fn accepted_resume(db: &Db<'_>, chat: &Conversation, run: &Value) -> 
     Ok(takeover(db, chat, run)?.is_some())
 }
 
+fn takeover_for_wait_input(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: &Value,
+) -> Result<Option<Takeover>> {
+    let accepted = db.kv_as::<Takeover>(&takeover_key(&chat.id))?;
+    Ok(accepted.filter(|accepted| {
+        run["id"] == accepted.run_id
+            && run["waitInputId"] == accepted.wakeup_id
+            && run["chatExecution"]["messageId"] == accepted.wakeup_id
+    }))
+}
+
+pub(crate) fn accepted_wait_input(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
+    Ok(takeover_for_wait_input(db, chat, run)?.is_some())
+}
+
 /// Input the turn claimed, which the agent may have read.
 fn claimed_input(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
     Ok(db
@@ -801,13 +818,10 @@ pub(crate) fn restore_unlaunched_takeover(
     {
         return Ok(());
     }
-    let Some(accepted) = db.kv_as::<Takeover>(&takeover_key(&chat.id))? else {
+    let Some(accepted) = takeover_for_wait_input(db, chat, run)? else {
         return Ok(());
     };
     let run_id = crate::validation::text(run, "id");
-    if accepted.run_id != run_id || run["waitInputId"] != accepted.wakeup_id {
-        return Ok(());
-    }
     let turn = run["chatExecution"]["messageId"].as_str();
     if crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?
         .and_then(|checkpoint| checkpoint.launched_turn)

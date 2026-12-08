@@ -676,6 +676,10 @@ struct Pending {
     environment: Value,
     #[serde(default)]
     cancelled: bool,
+    /// The continuation may still be proved unlaunched after a message
+    /// supersedes the accepted wait. Retain its identity for queue settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wait_input_turn: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -897,7 +901,13 @@ pub(crate) fn request_in(
     let active = RunStatus::of(&run).is_some_and(RunStatus::is_active);
     let mut had_wait = false;
     let mut unfinished_wait = false;
+    let mut wait_input_turn = None;
     if let Some(mut chat) = db.conversation_for_run(run_id)? {
+        if active && crate::chats::continuation::accepted_wait_input(db, &chat, &run)? {
+            wait_input_turn = run["chatExecution"]["messageId"]
+                .as_str()
+                .map(str::to_owned);
+        }
         crate::chats::continuation::restore_unlaunched_takeover(db, &mut chat, &run)?;
         had_wait = chat.wakeup.is_some();
         unfinished_wait = active
@@ -969,6 +979,7 @@ pub(crate) fn request_in(
         expiration: expiration.clone(),
         environment: run,
         cancelled: stopped,
+        wait_input_turn,
     };
     db.change_run(
         run_id,
@@ -999,6 +1010,17 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
     let pending: Pending = serde_json::from_value(pending)?;
     let current = crate::error::required(db.run(run_id)?, "Run not found")?;
     let mut expiration = pending.expiration;
+    if !pending.cancelled
+        && let Some(turn) = pending.wait_input_turn.as_deref()
+        && current["chatExecution"]["messageId"] == turn
+        && RunCheckpoint::load_in(db, run_id)?
+            .and_then(|checkpoint| checkpoint.launched_turn)
+            .as_deref()
+            != Some(turn)
+    {
+        expiration.continue_turn = false;
+        db.update_run_boundary(run_id, &json!({ "retiredWait": { "messageId": turn } }))?;
+    }
     if !pending.cancelled
         && current["chatExecution"]["messageId"]
             == pending.environment["chatExecution"]["messageId"]
@@ -1931,9 +1953,21 @@ mod tests {
 
     #[tokio::test]
     async fn new_input_prevents_retirement_from_restoring_an_accepted_wait_again() {
+        use crate::plugins::{connections::Connection, queues::Delivery, work};
+
         let directory = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(directory.path()).unwrap();
-        store.transaction(|db| {
+        let service = crate::service::Service::new(crate::common::config(directory.path()))
+            .await
+            .unwrap();
+        let (connection, deliveries) = service.store.transaction(|db| {
+            db.save_plugin_version("fixture", "1", &"1".repeat(64))?;
+            let mut connection = Connection::draft(&id(), "fixture", json!({}), Vec::new());
+            connection.name = "Fixture relay".into();
+            connection.enabled = true;
+            connection.revision = id();
+            connection.user_ids = vec!["person".into()];
+            db.save_plugin_instance(&connection)?;
+            let mut deliveries = Vec::new();
             for restore_immediately in [true, false] {
                 let (run, chat_id, turn, wakeup, next) = (id(), id(), id(), id(), id());
                 let time = now();
@@ -1994,9 +2028,23 @@ mod tests {
                 let messages = db.messages(&chat_id)?;
                 assert_eq!(messages[0]["id"], next);
                 assert_eq!(messages[0]["status"], "queued");
+                let delivery: Delivery = serde_json::from_value(json!({
+                    "id": next, "chatId": chat_id, "connectionId": connection.id,
+                    "revision": connection.revision, "thread": "fixture",
+                    "userId": "person", "reply": {}, "attempts": 0,
+                    "createdAt": time, "nextAttemptAt": time,
+                }))?;
+                deliveries.push(delivery);
             }
-            Ok(())
+            Ok((connection, deliveries))
         }).await.unwrap();
+        for delivery in deliveries {
+            let reply = work::reply(&service, &connection, &delivery).await.unwrap();
+            assert!(
+                reply.is_none(),
+                "A queued plugin message should still await its own reply: {reply:?}"
+            );
+        }
     }
 
     #[tokio::test]
