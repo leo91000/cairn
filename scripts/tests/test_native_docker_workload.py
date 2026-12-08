@@ -2,6 +2,8 @@
 from pathlib import Path
 import itertools
 import subprocess
+import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -74,6 +76,38 @@ class ComposeReadinessTests(unittest.TestCase):
 
 
 class AdministratorNetworkQualificationTests(unittest.TestCase):
+    def test_standalone_readiness_activates_the_supervisor(self):
+        with tempfile.TemporaryDirectory(prefix='native-docker-activation-') as temporary:
+            root = Path(temporary)
+            activation = root / 'activate/docker.sock'
+            runtime = root / 'fixture-runtime'
+            runtime.write_text(f'#!{sys.executable}\n' + '''
+from pathlib import Path
+import socket
+import sys
+import time
+
+root = Path(__file__).parent
+started = root / 'supervisor-started'
+if sys.argv[1:] == ['native-administrator-docker-ready']:
+    assert not started.exists()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.connect(str(root / 'activate/docker.sock'))
+    deadline = time.monotonic() + 3
+    while not started.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    print('/fixture-cgroup')
+else:
+    assert sys.argv[1:] == ['native-administrator-docker']
+    started.touch()
+''')
+            runtime.chmod(0o700)
+            with patch.object(network, 'ACTIVATION_SOCKET', activation), (root / 'supervisor.log').open('w') as log:
+                helper, parent = network.start_administrator_docker(str(runtime), log)
+            self.assertEqual(helper.wait(timeout=3), 0)
+            self.assertEqual(parent, '/fixture-cgroup')
+
     def test_mount_inspection_observes_live_threads_after_the_leader_exits(self):
         import select
         import sys
