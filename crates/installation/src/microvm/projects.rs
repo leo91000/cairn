@@ -845,8 +845,10 @@ async fn private_view(record: &Record) -> Result<Option<View>> {
 
 fn empty_placeholder(directory: &File) -> io::Result<bool> {
     let metadata = directory.metadata()?;
+    // A default ACL or a restrictive umask can remove access from the
+    // requested placeholder mode. The directory must remain non-writable.
     Ok(metadata.uid() == 0
-        && metadata.mode() & 0o777 == 0o555
+        && metadata.mode() & 0o222 == 0
         && std::fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))?
             .next()
             .is_none())

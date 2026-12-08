@@ -217,6 +217,10 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
 
     let moved = path.join("moved");
     unmount(&target).await;
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(projects::reopen(&target, false).await.unwrap());
+    assert_complete(&target);
+    unmount(&target).await;
     std::fs::rename(&target, &moved).unwrap();
     // Healthy source-backed data can recreate a lost mountpoint.
     assert!(projects::reopen(&target, false).await.unwrap());

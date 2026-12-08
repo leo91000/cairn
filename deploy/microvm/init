@@ -1,7 +1,6 @@
 #!/bin/sh
 # Minimal guest PID 1. The host never mounts this guest-controlled data disk.
 set -eu
-umask 022
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
