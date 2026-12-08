@@ -294,6 +294,7 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     // The record may have reached disk before its placeholder did.
     std::fs::remove_dir(source.join("nested-project")).unwrap();
     unmount(&target).await;
+    unmount(&unlisted_project).await;
 
     let equivalent_target = target.join(".");
     projects::restore_for_plan(
