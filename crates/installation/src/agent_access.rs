@@ -400,6 +400,7 @@ fn gate(
         | ("POST", ["chats", id, "messages"])
         | ("PUT", ["chats", id, "messages", _])
         | ("POST", ["chats", id, "questions", _, "answer" | "cancel"])
+        | ("POST", ["chats", id, "wait", "resume"])
         | ("POST", ["chats", id, "compact" | "coding-agent" | "resume"]) => {
             require_chat(db, identity, id)
         }

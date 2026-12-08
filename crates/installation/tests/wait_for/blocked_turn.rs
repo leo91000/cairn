@@ -1335,8 +1335,14 @@ async fn a_resumed_subagent_stays_open_until_its_new_run_ends() {
         subagent("completed", "001", false),
     )
     .await;
-    f.record(EventKind::ItemUpdated, subagent("in_progress", "002", true))
-        .await;
+    let mut restarted = subagent("in_progress", "002", true);
+    restarted["type"] = "item.updated".into();
+    restarted["item"]["prompt"] = "child prompt".repeat(4_000).into();
+    let wire = cairn_installation::run_output::event_line(&restarted);
+    let transmitted: Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(transmitted["item"]["details_truncated"], true);
+    assert_eq!(transmitted["item"]["run_started"], true);
+    f.record(EventKind::ItemUpdated, transmitted).await;
     f.age_events().await;
     let detail = f.tick().await;
     assert_eq!(

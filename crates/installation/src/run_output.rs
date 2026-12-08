@@ -358,6 +358,7 @@ fn compact_activity_preview(event: &Value, secrets: Option<&[String]>) -> Value 
         "run_id",
         "parent_task_id",
         "resumed",
+        "run_started",
     ] {
         if let Some(value) = source
             .get(key)
