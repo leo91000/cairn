@@ -79,7 +79,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - source: 37a73e358bfa77e81ef774f56bbcc30f775194ae
+          - source: f0d6c43290f0aa51faab37e25b379e9a9809a76b
             subject: repaired
     runs-on: ubuntu-24.04
     timeout-minutes: 60
