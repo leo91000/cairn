@@ -245,20 +245,17 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
     let previous = previous.unwrap_or_default();
     let ended = item_completed(event, item)
         || matches!(item["status"].as_str(), Some("stopped" | "cancelled"));
-    let reopened = kind == "subagent"
-        && event == "item.updated"
-        && item["resumed"] == true
-        && item["status"] == "in_progress";
+    // Codex can report the child as running in the spawn tool's completion.
+    // A later running update can also reopen that child in either adapter.
+    let subagent_running = kind == "subagent" && item["status"] == "in_progress";
+    let reopened = subagent_running && event == "item.updated";
     if previous.completed && !reopened {
         return Ok(());
     }
     let next = Item {
         fingerprint: fingerprint.or_else(|| previous.fingerprint.clone()),
         completed: ended || (previous.completed && !reopened),
-        open: !ended
-            && (reopened
-                || previous.open
-                || (tool && event == "item.started" && !previous.completed)),
+        open: !ended && (subagent_running || previous.open || (tool && event == "item.started")),
         reasoning_bytes: reasoning_bytes.max(previous.reasoning_bytes),
     };
     if next == previous {

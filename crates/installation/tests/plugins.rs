@@ -1551,6 +1551,22 @@ async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
     let (_root, s, connection) = fixture().await;
     let (_, run_id, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;
     let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
+    // The provider flushed its reply after the durable stop was accepted.
+    s.store
+        .event(
+            &run_id,
+            &EventKind::ItemCompleted,
+            "The stopped turn's reply",
+            Some(
+                json!({ "item": { "type": "agent_message", "text": "The stopped turn's reply" } }),
+            ),
+        )
+        .await
+        .unwrap();
+    s.store
+        .event(&run_id, &EventKind::TurnCompleted, "", None)
+        .await
+        .unwrap();
     assert!(
         common::plugin_reply(&s, &connection, &delivery)
             .await

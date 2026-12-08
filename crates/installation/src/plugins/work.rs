@@ -860,10 +860,12 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         if !turn_end(kind) {
             continue;
         }
-        let failed = kind == "turn.failed";
-        if failed && (*end < resumed_at || pending_resume) {
+        // A provider completion can arrive after Cairn accepted Stop. The
+        // accepted continuation still owns this delivery.
+        if *end < resumed_at || pending_resume {
             continue;
         }
+        let failed = kind == "turn.failed";
         let mut rest = history[index + 1..].iter();
         let retried = rest
             .next()

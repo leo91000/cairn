@@ -595,6 +595,37 @@ async fn a_resumed_subagent_stays_open_until_its_new_run_ends() {
 }
 
 #[tokio::test]
+async fn codex_spawn_and_restart_frames_keep_an_active_child_open() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.progress("provider", false).await;
+    let child = |status| json!({ "item": { "id": "child", "parent_id": "parent", "type": "subagent", "status": status } });
+    // The spawn call completed while its nested child was still running.
+    f.record(EventKind::ItemCompleted, child("in_progress"))
+        .await;
+    f.age_events().await;
+    let waiting = f.tick().await;
+    assert_eq!(waiting["waitResume"]["state"], "waiting_for_turn");
+    assert_eq!(
+        f.resume_wait(&waiting["wakeup"]["id"]).await.0,
+        StatusCode::CONFLICT
+    );
+
+    f.record(EventKind::ItemUpdated, child("completed")).await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+
+    // Codex does not add Claude's resumed flag to the restart.
+    f.record(EventKind::ItemUpdated, child("in_progress")).await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.record(EventKind::ItemUpdated, child("completed")).await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
 async fn a_replaced_provisional_subagent_row_is_closed() {
     // A provisional subagent row ends when the engine replaces it with the final row.
     let f = Fixture::new().await;
