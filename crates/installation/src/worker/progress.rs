@@ -209,7 +209,12 @@ impl Progress {
         let completed = item_completed(kind, item);
         let tool = matches!(
             item_type,
-            "command_execution" | "mcp_tool_call" | "web_search" | "subagent" | "collab_tool_call"
+            "command_execution"
+                | "mcp_tool_call"
+                | "web_search"
+                | "subagent"
+                | "collab_tool_call"
+                | "context_compaction"
         );
         if tool
             && !completed
@@ -351,7 +356,7 @@ fn valid_item(item: &Value) -> bool {
             optional("aggregated_output", Value::is_string)
                 && optional("exit_code", |v| v.as_i64().is_some())
         }
-        "mcp_tool_call" | "collab_tool_call" => true,
+        "mcp_tool_call" | "collab_tool_call" | "context_compaction" => true,
         "subagent" => {
             matches!(
                 item["status"].as_str(),
@@ -473,6 +478,7 @@ fn semantic_fields(kind: &str) -> Option<&'static [&'static str]> {
         "subagent" => &["result"],
         "file_change" => &["changes"],
         "web_search" => &["action"],
+        "context_compaction" => &[],
         _ => return None,
     })
 }

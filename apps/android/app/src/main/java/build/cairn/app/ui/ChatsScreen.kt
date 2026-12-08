@@ -994,13 +994,14 @@ internal fun ChatPage(
     // One callback for every wait card, so a new page state does not invalidate their rows.
     val latestChat by rememberUpdatedState(chat)
     val busy by rememberUpdatedState(state.busy)
+    val mayResumeWait by rememberUpdatedState(!readOnly)
     // Pausing, not toggling: a snapshot that turned paused meanwhile must not resume it.
     val pauseWait = remember { { if (!busy) latestChat?.let { setPaused(it, true) } } }
     // Stops the turn that blocks a ready wait; Cairn then continues with the wait's result.
     val resumeWait = remember {
         { wakeupId: String ->
             val current = latestChat
-            if (!busy && current != null)
+            if (!busy && current != null && mayResumeWait)
                 vm.perform {
                     api.resumeChatWait(
                         ResumeChatWaitInput(chatId = current.id, wakeupId = wakeupId)
@@ -1644,7 +1645,8 @@ internal fun ChatPage(
                                                             openRun = openRun,
                                                             openChat = openChat,
                                                             resume = it.waitResume,
-                                                            resumeWait = resumeWait,
+                                                            resumeWait =
+                                                                resumeWait.takeUnless { readOnly },
                                                         )
                                                     },
                                             ) {

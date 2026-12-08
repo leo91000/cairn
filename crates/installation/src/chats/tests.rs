@@ -933,6 +933,35 @@ async fn an_unknown_paid_retry_cannot_switch_engines_while_waiting_for_an_accoun
 }
 
 #[tokio::test]
+async fn a_paused_takeover_still_fences_steering_when_its_wakeup_is_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "running", "cancelRequestedAt": now(),
+                "chatExecution": { "messageId": "turn", "text": "Wake", "attachments": [] },
+            }))?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "paused": true,
+                "wakeup": { "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                    "createdAt": now() - 1_000, "wakeAt": now() },
+            }))?;
+            // Ordinary paused turns still use the existing questionnaire delivery path.
+            assert!(steering_run(db, &run)?.is_some());
+
+            let chat = conversation(db, "chat")?;
+            continuation::request_takeover(db, &chat, &run, now())?;
+            assert!(steering_run(db, &run)?.is_none());
+            continuation::supersede_wakeup(db, "chat")?;
+            assert!(steering_run(db, &run)?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn steering_waits_until_a_retained_native_provider_is_admitted() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();

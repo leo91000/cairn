@@ -1459,24 +1459,30 @@ async fn rate_limits_and_changed_agent_access_stop_admission() {
     }
 }
 
-#[tokio::test]
-async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
-    let (_root, s, connection) = fixture().await;
-    let event = json!({
+fn plugin_message(connection: &Connection, external_id: &str) -> Value {
+    json!({
         "name": "message",
         "revision": connection.revision,
         "authorId": "300",
-        "payload": { "id": "500", "author": { "id": "300", "name": "Sarah" } },
-    });
+        "payload": { "id": external_id, "author": { "id": "300", "name": "Sarah" } },
+    })
+}
+
+async fn stop_plugin_turn_for_wait(
+    s: &Arc<Service>,
+    connection: &Connection,
+) -> (String, String, String) {
+    let event = plugin_message(connection, "500");
     let receipt = work::submit(
-        &s,
-        &context(&connection, &event),
+        s,
+        &context(connection, &event),
         &json!({ "text": "Check the job" }),
     )
     .await
     .unwrap();
-    let active = std::collections::HashSet::new();
-    s.chat_tick(&active).await.unwrap();
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
     let chat_id = text(&receipt, "chatId");
     let run_id = text(&s.conversation_boundary(chat_id).await.unwrap(), "runId").to_owned();
     let turn = text(&receipt, "messageId");
@@ -1537,7 +1543,13 @@ async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
         "{}",
         common::read_json(response).await
     );
+    (chat_id.to_owned(), run_id, wakeup)
+}
 
+#[tokio::test]
+async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
+    let (_root, s, connection) = fixture().await;
+    let (_, run_id, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;
     let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
     assert!(
         common::plugin_reply(&s, &connection, &delivery)
@@ -1545,7 +1557,9 @@ async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
             .unwrap()
             .is_none()
     );
-    s.chat_tick(&active).await.unwrap();
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
     let continued = s.store.run(&run_id).await.unwrap();
     assert_eq!(continued["chatExecution"]["messageId"], wakeup);
     assert!(
@@ -1575,6 +1589,65 @@ async fn a_plugin_delivery_waits_for_the_explicitly_resumed_wakeup() {
     assert_eq!(
         (reply.text.as_str(), reply.status),
         ("The job passed", "completed")
+    );
+}
+
+#[tokio::test]
+async fn a_queued_plugin_delivery_survives_replacing_the_stopped_turns_wait() {
+    let (_root, s, connection) = fixture().await;
+    let (chat_id, run_id, _) = stop_plugin_turn_for_wait(&s, &connection).await;
+    let event = plugin_message(&connection, "501");
+    let receipt = work::submit(
+        &s,
+        &context(&connection, &event),
+        &json!({ "text": "Also check the logs" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt["chatId"], chat_id);
+    let message = text(&receipt, "messageId");
+    let delivery = common::plugin_deliveries(&s.store)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|delivery| delivery["id"] == message)
+        .unwrap();
+    let detail = s.chat_detail(&chat_id).await.unwrap();
+    assert!(detail["wakeup"].is_null());
+    assert_eq!(detail["run"]["status"], "cancelled");
+    assert!(
+        common::plugin_reply(&s, &connection, &delivery)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    let next = s.store.run(&run_id).await.unwrap();
+    assert_eq!(next["chatExecution"]["messageId"], message);
+    s.chat_acknowledge(&run_id, message).await.unwrap();
+    s.store
+        .event(
+            &run_id,
+            &EventKind::ItemCompleted,
+            "The logs are clean",
+            Some(json!({ "item": { "type": "agent_message", "text": "The logs are clean" } })),
+        )
+        .await
+        .unwrap();
+    s.store
+        .event(&run_id, &EventKind::TurnCompleted, "", None)
+        .await
+        .unwrap();
+    let reply = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (reply.text.as_str(), reply.status),
+        ("The logs are clean", "completed")
     );
 }
 

@@ -740,7 +740,13 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         rusqlite::params![run_id, delivery.id.as_str()], |row| row.get(0),
     ).optional()?;
     let Some(delivered) = delivered else {
-        if pending_wakeup.is_some() {
+        if let Some(run) = &run
+            && let Some(chat) = db.conversation(&delivery.chat_id)?
+            && crate::chats::continuation::preserves_queue(db, &chat, run)?
+            && db
+                .conversation_message(&chat.id, &delivery.id)?
+                .is_some_and(|message| message.status == cairn_contracts::MessageStatus::Queued)
+        {
             return Ok(Turn::Waiting);
         }
         // Queued requests can fail before their message reaches the agent.

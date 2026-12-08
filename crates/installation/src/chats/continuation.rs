@@ -79,8 +79,12 @@ pub(crate) fn takeover_pending(db: &Db<'_>, chat: &Conversation, run: &Value) ->
 /// a new message supersedes the wakeup while the worker is stopping.
 pub(crate) fn preserves_queue(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
     Ok(chat.lifecycle == ConversationLifecycle::Active
-        && takeover_for_turn(db, &chat.id, run)?.is_some()
+        && stopping_for_wait(db, chat, run)?
         && !claimed_input(db, chat)?)
+}
+
+pub(super) fn stopping_for_wait(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
+    Ok(takeover_for_turn(db, &chat.id, run)?.is_some())
 }
 
 /// Links the terminal event to this wakeup, so a plugin can follow the continuation
@@ -157,8 +161,7 @@ fn suspended(run: &Value) -> bool {
 }
 
 /// Tool items whose completion the turn still owes.
-const TOOL_ITEMS: &str =
-    "('command_execution','mcp_tool_call','web_search','subagent','collab_tool_call')";
+const TOOL_ITEMS: &str = "('command_execution','mcp_tool_call','web_search','subagent','collab_tool_call','context_compaction')";
 
 /// Reconstructs progress from the current attempt's recorded items when the
 /// worker could not cover the whole attempt. Apply the worker's semantic
@@ -219,7 +222,7 @@ fn turn_activity(
     let run_id = crate::validation::text(run, "id");
     let mut activity = TurnActivity {
         at: wakeup.created_at,
-        busy: false,
+        busy: run["sideQuestionsCompacting"] == true,
         patience: BLOCKED_AFTER_MS,
     };
     // Time Cairn kept the turn suspended is not its silence.
@@ -227,23 +230,6 @@ fn turn_activity(
         && suspended.wakeup_id == wakeup.id
     {
         activity.at = activity.at.max(suspended.seen_at);
-    }
-
-    // An unreadable record is no evidence of progress either way.
-    let progress: Option<String> =
-        db.0.prepare_cached("SELECT state FROM run_progress WHERE run_id=?")?
-            .query_row([run_id], |row| row.get(0))
-            .optional()?;
-    let progress = progress
-        .and_then(|state| serde_json::from_str::<Progress>(&state).ok())
-        .filter(|progress| progress.turn_id == wakeup.message_id);
-    if let Some(progress) = &progress {
-        activity.at = activity
-            .at
-            .max(progress.advanced_at.unwrap_or(progress.started_at))
-            .max(progress.phase_at);
-        activity.busy = progress.phase == Phase::Finalizing
-            || (progress.complete && progress.phase == Phase::Tool);
     }
 
     // An attempt can end without a new turn starting (for example during recovery).
@@ -258,10 +244,37 @@ fn turn_activity(
         .query_row([run_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
     let start = boundary.as_ref().map_or(0, |(id, _, _)| *id);
-    if let Some((_, kind, at)) = boundary
-        && kind == "turn.started"
+    if let Some((_, kind, at)) = &boundary
+        && matches!(kind.as_str(), "turn.started" | "status")
     {
-        activity.at = activity.at.max(at);
+        activity.at = activity.at.max(*at);
+    }
+
+    // A replacement may prepare the same message before installing its own
+    // progress record. Do not inherit the retired attempt's clock or coverage.
+    let progress: Option<String> =
+        db.0.prepare_cached("SELECT state FROM run_progress WHERE run_id=?")?
+            .query_row([run_id], |row| row.get(0))
+            .optional()?;
+    let progress = progress
+        .and_then(|state| serde_json::from_str::<Progress>(&state).ok())
+        .filter(|progress| {
+            progress.turn_id == wakeup.message_id
+                && boundary
+                    .as_ref()
+                    .is_none_or(|(_, kind, at)| kind != "status" || progress.started_at >= *at)
+        });
+    let progress = match progress {
+        Some(progress) if progress.bound_in(db, run_id)? => Some(progress),
+        _ => None,
+    };
+    if let Some(progress) = &progress {
+        activity.at = activity
+            .at
+            .max(progress.advanced_at.unwrap_or(progress.started_at))
+            .max(progress.phase_at);
+        activity.busy |= progress.phase == Phase::Finalizing
+            || (progress.complete && progress.phase == Phase::Tool);
     }
 
     let covered = progress.as_ref().is_some_and(|progress| progress.complete);

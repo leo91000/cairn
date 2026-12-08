@@ -43,6 +43,7 @@ const props = defineProps<{
   wait: ActivityWait
   /** The conversation's pending wakeup; absent where it is unknown, as in a run's history. */
   live?: LiveWait
+  readOnly?: boolean
 }>()
 const emit = defineEmits<{ pause: [], resume: [wakeupId: string] }>()
 
@@ -311,7 +312,7 @@ const tones: Record<string, string> = {
         :now="now"
       />
     </div>
-    <div v-if="resume?.canResume && wakeup" class="-mt-1 flex justify-end px-3 pb-2.5">
+    <div v-if="resume?.canResume && wakeup && !readOnly" class="-mt-1 flex justify-end px-3 pb-2.5">
       <button
         type="button"
         class="flex items-center gap-1.5 rounded-lg bg-accent px-2.5 py-1 text-xs font-semibold text-on-brand hover:opacity-90 disabled:opacity-50"

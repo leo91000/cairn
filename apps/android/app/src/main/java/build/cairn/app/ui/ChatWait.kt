@@ -115,7 +115,7 @@ internal data class LiveWait(
     /** Its result arrived while the turn that scheduled it has not ended. */
     val resume: ChatWaitResume? = null,
     /** Stops the turn that blocks the wakeup with this ID and continues with its result. */
-    val resumeWait: (String) -> Unit = {},
+    val resumeWait: ((String) -> Unit)? = null,
 )
 
 /**
@@ -966,9 +966,10 @@ internal fun WaitCard(wait: ActivityWait) {
                     openChat = live?.openChat,
                     modifier = Modifier.padding(start = 58.dp, end = 12.dp, bottom = 12.dp),
                 )
-            if (resume?.canResume == true && live != null && wakeup != null)
+            val resumeWait = live?.resumeWait
+            if (resume?.canResume == true && live != null && wakeup != null && resumeWait != null)
                 Button(
-                    onClick = { live.resumeWait(wakeup.id) },
+                    onClick = { resumeWait(wakeup.id) },
                     enabled = !live.busy,
                     modifier =
                         Modifier.align(Alignment.End)

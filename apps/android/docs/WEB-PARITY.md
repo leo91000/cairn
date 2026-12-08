@@ -1427,7 +1427,8 @@ after 10 minutes without progress (60 after the engine announced background task
 "The previous turn is blocking the resume" /
 « Le tour précédent bloque la reprise » with an explicit "Stop it and resume" /
 « L’arrêter et reprendre » action calling `resumeChatWait`. The header reads
-"Wait blocked" / « Attente bloquée ». Public MCP and `cairn_installation` expose
+"Wait blocked" / « Attente bloquée ». Both apps show the state to readers and offer
+the action to people who can direct the conversation's agent. Public MCP and `cairn_installation` expose
 the same `resume_chat_wait` operation. No platform difference.
 
 ### Rule graph editor

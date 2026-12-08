@@ -1336,7 +1336,7 @@ async function action(name: 'pause' | 'stop' | 'restore' | 'compact', body?: { p
 
 /** Stops the turn that blocks a ready wait; Cairn then continues with the wait's result. */
 async function resumeWait(wakeupId: string) {
-  if (!detail.value || busy.value)
+  if (!detail.value || busy.value || readOnly.value)
     return
   busy.value = true
   error.value = ''

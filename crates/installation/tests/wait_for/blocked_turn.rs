@@ -345,6 +345,74 @@ async fn an_open_tool_keeps_the_turn_active() {
 }
 
 #[tokio::test]
+async fn a_fresh_attempt_gets_its_own_silence_window() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.progress("provider", true).await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+
+    // The launcher marks the retry running before the relay has a progress record.
+    f.record(EventKind::Status, json!({ "attempt": true }))
+        .await;
+    let preparing = f.tick().await;
+    assert_eq!(
+        preparing["waitResume"]["state"], "waiting_for_turn",
+        "{preparing}"
+    );
+    assert_eq!(
+        f.resume_wait(&preparing["wakeup"]["id"]).await.0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn a_retired_attempt_cannot_keep_a_replacement_busy() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.progress("tool", true).await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.s.store
+        .save_checkpoint_boundary(
+            &f.run,
+            json!({ "runnerId": "replacement", "launched": true }),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
+async fn confirmed_context_compaction_keeps_the_turn_active() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.progress("provider", false).await;
+    let compaction = |status| json!({ "item": { "id": "compaction", "type": "context_compaction", "status": status } });
+    f.s.store
+        .update_run_boundary(&f.run, json!({ "sideQuestionsCompacting": true }))
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+
+    f.record(EventKind::ItemStarted, compaction("in_progress"))
+        .await;
+    f.age_events().await;
+    f.s.store
+        .update_run_boundary(&f.run, json!({ "sideQuestionsCompacting": false }))
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+
+    f.record(EventKind::ItemCompleted, compaction("completed"))
+        .await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
 async fn recorded_items_show_an_open_tool_without_complete_coverage() {
     // Without complete coverage, the recorded items still show the open tool.
     let f = Fixture::new().await;

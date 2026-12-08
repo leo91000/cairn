@@ -1086,6 +1086,11 @@ abstract class BackgroundWaitCases {
         compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
         compose.runOnIdle { live = live.copy(resume = resume("blocked")) }
         compose.onNodeWithText("Le tour précédent bloque la reprise").assertExists()
+        val resumeWait = live.resumeWait
+        compose.runOnIdle { live = live.copy(resumeWait = null) }
+        compose.onNodeWithText("Le tour précédent bloque la reprise").assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
+        compose.runOnIdle { live = live.copy(resumeWait = resumeWait) }
         compose.onNodeWithTag("chat-wait-resume").performScrollTo().assertIsDisplayed()
         capture("blocked-wait-android")
         compose.onNodeWithTag("chat-wait-resume").performClick()

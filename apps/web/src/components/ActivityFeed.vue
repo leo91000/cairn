@@ -804,6 +804,7 @@ defineExpose({
                   v-else-if="entry.kind === 'wait'"
                   :wait="entry.wait"
                   :live="wakeup"
+                  :read-only="readOnly"
                   @pause="emit('pauseWait')"
                   @resume="emit('resumeWait', $event)"
                 />
