@@ -559,11 +559,19 @@ impl Reservations for Broker {
                 return Ok(());
             }
             let bytes = required.saturating_sub(available).saturating_mul(1_048_576);
+            let control = self
+                .active
+                .lock()
+                .await
+                .get(attempt)
+                .map(|active| active.control.clone())
+                .ok_or_else(|| Error::unavailable("Paused VM execution is unavailable."))?;
             crate::microvm::hibernation::reclaim_attempt(
                 &self.state,
                 attempt,
                 &reason,
                 bytes,
+                control.lock_owned().await,
                 &self.stop,
             )
             .await?;
