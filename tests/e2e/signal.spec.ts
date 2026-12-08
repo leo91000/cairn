@@ -1074,6 +1074,244 @@ isolatedWorkspaceTest('a scrolled-away Fil row menu returns keyboard focus insid
   })).toBe(true)
 })
 
+async function delayFilMenuAnchorExit(page: Page, menuLabel: string) {
+  // Let the real wheel and live update run before delivering the browser's anchor-exit notification.
+  await page.addInitScript((label) => {
+    let pending: (() => void) | undefined
+    Object.assign(window, {
+      filMenuAnchorExited: () => Boolean(pending),
+      deliverFilMenuAnchorExit: () => {
+        const notify = pending
+        pending = undefined
+        notify?.()
+      },
+    })
+
+    const NativeIntersectionObserver = window.IntersectionObserver
+    window.IntersectionObserver = class extends NativeIntersectionObserver {
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        super((entries, observer) => {
+          if (entries.some(entry => !entry.isIntersecting && entry.target.getAttribute('aria-label') === label))
+            pending = () => callback(entries, observer)
+          else
+            callback(entries, observer)
+        }, options)
+      }
+    }
+  }, menuLabel)
+}
+
+isolatedWorkspaceTest('a live Fil update preserves the wheel scroll while a row menu dismisses', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 720, height: 320 })
+  const originalTitle = 'Conversation 18'
+  const updatedTitle = 'Renamed during wheel scrolling'
+  const menuLabel = `More actions for “${originalTitle}”`
+  const chatIds: string[] = []
+  for (let index = 0; index < 18; index++) {
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    chatIds.push(chat.id)
+    workspace.service.store.put('chats', { id: chat.id, title: `Conversation ${index + 1}` })
+  }
+
+  const originalId = chatIds.at(-1)!
+  const { revision } = await workspace.api(`/api/chats/${originalId}`)
+
+  await delayFilMenuAnchorExit(page, menuLabel)
+
+  await signIn(page)
+  const trigger = filList(page).getByRole('button', { name: menuLabel, exact: true })
+  await trigger.scrollIntoViewIfNeeded()
+  await trigger.press('Enter')
+  const menu = page.getByRole('menu', { name: /^More actions for/ })
+  await expect(menu.getByRole('menuitem').first()).toBeFocused()
+
+  const scrollport = page.locator('[data-fil-scroller]')
+  const filter = sidebar(page).getByRole('button', { name: 'Filter the Fil', exact: true })
+  const bounds = (await scrollport.boundingBox())!
+  await expect(filter).toBeInViewport()
+  await page.mouse.move(bounds.x + 14, bounds.y + bounds.height - 14)
+  await page.mouse.wheel(0, 500)
+  await page.waitForFunction(() => (window as unknown as { filMenuAnchorExited: () => boolean }).filMenuAnchorExited())
+  await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+
+  await workspace.api(`/api/chats/${originalId}`, 'PUT', { title: updatedTitle, revision })
+  const originalRowAfterUpdate = filList(page).getByRole('button', { name: `Open “${updatedTitle}”`, exact: true })
+  await expect(originalRowAfterUpdate).toBeAttached()
+  await expect(menu.getByRole('menuitem').first()).toBeFocused()
+  await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+
+  await page.evaluate(() => (window as unknown as { deliverFilMenuAnchorExit: () => void }).deliverFilMenuAnchorExit())
+  await expect(menu).toBeHidden()
+  await expect(originalRowAfterUpdate).not.toBeInViewport()
+  await expect(filter).not.toBeInViewport()
+  await expect.poll(() => scrollport.evaluate((element) => {
+    const active = element.ownerDocument.activeElement
+    if (!active?.matches('button[data-fil-control="open"]') || !element.contains(active))
+      return false
+
+    const viewport = element.getBoundingClientRect()
+    const focus = active.getBoundingClientRect()
+    return focus.top >= viewport.top && focus.bottom <= viewport.bottom
+      && focus.left >= viewport.left && focus.right <= viewport.right
+  })).toBe(true)
+})
+
+isolatedWorkspaceTest('regrouping a scrolled-away Fil menu row preserves the wheel position', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 720, height: 320 })
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const now = Date.now()
+  const firstTitle = 'Recent conversation 1'
+  const menuLabel = `More actions for “${firstTitle}”`
+  const recent = Array.from({ length: 18 }, (_, index) => ({
+    ...chat,
+    id: index === 0 ? chat.id : randomUUID(),
+    title: `Recent conversation ${index + 1}`,
+    status: 'succeeded',
+    unread: false,
+    updatedAt: now - index * 1000,
+    finishedAt: now - index * 1000,
+  }))
+  const regrouped = { ...recent[0], status: 'failed', runId: randomUUID() }
+  const deliverUpdate = Promise.withResolvers<void>()
+  await page.route('**/api/chats/stream?**', async (route) => {
+    const after = new URL(route.request().url()).searchParams.get('after')
+      ?? route.request().headers()['last-event-id']
+    const updated = after === '1' || after === '2'
+    if (updated)
+      await deliverUpdate.promise
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: `id: ${updated ? 2 : 1}\nevent: batch\ndata: ${JSON.stringify({
+        events: [],
+        state: {
+          run: null,
+          chat: null,
+          chats: updated ? [regrouped, ...recent.slice(1)] : recent,
+          artifacts: [],
+        },
+        reset: true,
+        more: false,
+      })}\n\n`,
+    })
+  })
+
+  try {
+    await delayFilMenuAnchorExit(page, menuLabel)
+    await signIn(page)
+    const trigger = filList(page).getByRole('button', { name: menuLabel, exact: true })
+    await trigger.scrollIntoViewIfNeeded()
+    await trigger.press('Enter')
+    const menu = page.getByRole('menu', { name: /^More actions for/ })
+    await expect(menu.getByRole('menuitem').first()).toBeFocused()
+
+    const scrollport = page.locator('[data-fil-scroller]')
+    const bounds = (await scrollport.boundingBox())!
+    await page.mouse.move(bounds.x + 14, bounds.y + bounds.height - 14)
+    await page.mouse.wheel(0, 500)
+    await page.waitForFunction(() => (window as unknown as { filMenuAnchorExited: () => boolean }).filMenuAnchorExited())
+    await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+
+    deliverUpdate.resolve()
+    const original = filList(page).locator('[data-fil-section="needs"]').getByRole('button', { name: `Open “${firstTitle}”`, exact: true })
+    await expect(original).toBeAttached()
+    await expect(menu).toBeHidden()
+    await expect(original).not.toBeInViewport()
+    await expect.poll(() => scrollport.evaluate(element => element.scrollTop)).toBeGreaterThan(400)
+    await expect.poll(() => scrollport.evaluate((element) => {
+      const active = element.ownerDocument.activeElement
+      if (!active?.matches('button[data-fil-control="open"]') || !element.contains(active))
+        return false
+
+      const viewport = element.getBoundingClientRect()
+      const focus = active.getBoundingClientRect()
+      return focus.top >= viewport.top && focus.bottom <= viewport.bottom
+        && focus.left >= viewport.left && focus.right <= viewport.right
+    })).toBe(true)
+  }
+  finally {
+    deliverUpdate.resolve()
+  }
+})
+
+isolatedWorkspaceTest('a live Fil insertion keeps an open menu anchored to a previously visible row', async ({ page, workspace }) => {
+  await page.setViewportSize({ width: 720, height: 320 })
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const now = Date.now()
+  const recent = {
+    ...chat,
+    title: 'Recent conversation with a menu',
+    status: 'succeeded',
+    unread: false,
+    updatedAt: now,
+    finishedAt: now,
+  }
+  const failedRows = (name: string, count: number, at: number) => Array.from({ length: count }, (_, index) => ({
+    ...recent,
+    id: randomUUID(),
+    runId: randomUUID(),
+    title: `${name} ${index + 1}`,
+    status: 'failed',
+    updatedAt: at - index,
+    finishedAt: at - index,
+  }))
+  const initialAttention = failedRows('Initial attention', 18, now + 100)
+  const newerAttention = failedRows('Newer attention', 8, now + 200)
+  const olderAttention = failedRows('Older attention', 8, now)
+  const deliverUpdate = Promise.withResolvers<void>()
+  const deliverMore = Promise.withResolvers<void>()
+  await page.route('**/api/chats/stream?**', async (route) => {
+    const after = new URL(route.request().url()).searchParams.get('after')
+      ?? route.request().headers()['last-event-id']
+    const id = after === '2' || after === '3' ? 3 : after === '1' ? 2 : 1
+    if (id === 3)
+      await deliverMore.promise
+    else if (id === 2)
+      await deliverUpdate.promise
+    const chats = [...(id >= 2 ? newerAttention : []), ...initialAttention, ...(id === 3 ? olderAttention : []), recent]
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: `id: ${id}\nevent: batch\ndata: ${JSON.stringify({
+        events: [],
+        state: {
+          run: null,
+          chat: null,
+          chats,
+          artifacts: [],
+        },
+        reset: true,
+        more: false,
+      })}\n\n`,
+    })
+  })
+
+  try {
+    await signIn(page)
+    const trigger = filList(page).getByRole('button', { name: 'More actions for “Recent conversation with a menu”', exact: true })
+    await trigger.scrollIntoViewIfNeeded()
+    await expect(trigger).toBeInViewport()
+    await trigger.press('Enter')
+    const menu = page.getByRole('menu', { name: /^More actions for/ })
+    await expect(menu.getByRole('menuitem').first()).toBeFocused()
+    await expect(trigger).toBeInViewport()
+
+    deliverUpdate.resolve()
+    await expect(filList(page).locator('[data-fil-section="needs"] [data-fil-key]')).toHaveCount(26)
+    await expect(trigger).toBeInViewport()
+    await expect(menu.getByRole('menuitem').first()).toBeFocused()
+
+    deliverMore.resolve()
+    await expect(filList(page).locator('[data-fil-section="needs"] [data-fil-key]')).toHaveCount(34)
+    await expect(trigger).toBeInViewport()
+    await expect(menu.getByRole('menuitem').first()).toBeFocused()
+  }
+  finally {
+    deliverUpdate.resolve()
+    deliverMore.resolve()
+  }
+})
+
 isolatedWorkspaceTest('a later live update still reveals a settled scrolled-away Fil menu fallback', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 720, height: 320 })
   await page.emulateMedia({ reducedMotion: 'reduce' })
