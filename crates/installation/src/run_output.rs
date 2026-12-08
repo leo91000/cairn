@@ -385,6 +385,17 @@ fn compact_activity_preview(event: &Value, secrets: Option<&[String]>) -> Value 
         item.insert("error".into(), error);
     }
     item.insert("details_truncated".into(), true.into());
+    // Thinking snapshots grow cumulatively. Keep their size through either
+    // preview boundary so the wait detector can recognize growth without text.
+    if source["type"] == "reasoning"
+        && let Some(bytes) = if source["details_truncated"] == true {
+            source["reasoning_bytes"].as_u64()
+        } else {
+            source["text"].as_str().map(|text| text.len() as u64)
+        }
+    {
+        item.insert("reasoning_bytes".into(), bytes.into());
+    }
     match text(source, "type") {
         "command_execution" => {
             item.insert("aggregated_output".into(), NOTICE.into());

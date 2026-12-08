@@ -335,6 +335,66 @@ async fn replayed_items_do_not_reset_an_incomplete_progress_clock() {
 }
 
 #[tokio::test]
+async fn shortened_reasoning_snapshots_count_only_when_the_stream_grows() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.progress("provider", false).await;
+    let reasoning = |size, duration| {
+        cairn_installation::run_output::compact_activity(
+            &json!({
+                "type": "item.updated",
+                "item": {
+                    "id": "thinking", "type": "reasoning", "text": "x".repeat(size),
+                    "duration_ms": duration,
+                },
+            }),
+            &[],
+        )
+    };
+    f.record(EventKind::ItemUpdated, reasoning(20_000, 10))
+        .await;
+    f.age_events().await;
+    f.record(EventKind::ItemUpdated, reasoning(20_000, 50))
+        .await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+
+    f.record(EventKind::ItemUpdated, reasoning(20_001, 100))
+        .await;
+    let active = f.tick().await;
+    assert_eq!(
+        active["waitResume"]["state"], "waiting_for_turn",
+        "{active}"
+    );
+    assert_eq!(
+        f.resume_wait(&active["wakeup"]["id"]).await.0,
+        StatusCode::CONFLICT
+    );
+
+    f.age_events().await;
+    f.record(EventKind::ItemUpdated, reasoning(20_000, 500))
+        .await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
+async fn a_dense_prefix_of_unknown_progress_is_held_until_it_ages_out() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    f.progress("provider", false).await;
+    let unchanged = json!({
+        "item": { "id": "build", "type": "command_execution", "status": "completed", "exit_code": 0 },
+    });
+    for _ in 0..40 {
+        f.record(EventKind::ItemUpdated, unchanged.clone()).await;
+    }
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
 async fn an_open_tool_keeps_the_turn_active() {
     // An open tool call is real activity, however long it lasts.
     let f = Fixture::new().await;

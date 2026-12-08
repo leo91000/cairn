@@ -163,35 +163,67 @@ fn suspended(run: &Value) -> bool {
 /// Tool items whose completion the turn still owes.
 const TOOL_ITEMS: &str = "('command_execution','mcp_tool_call','web_search','subagent','collab_tool_call','context_compaction')";
 
-/// Reconstructs progress from the current attempt's recorded items when the
-/// worker could not cover the whole attempt. Apply the worker's semantic
-/// fingerprint to each item, so counters and duplicate frames do not add time.
+const ITEM_PROGRESS_FRAMES: usize = 32;
+const ITEM_PROGRESS_BYTES: usize = 256 * 1024;
+
+/// Examines recent frames if the worker has incomplete coverage. An omitted
+/// prefix provides a lower bound for recency until it ages out. This keeps
+/// live reads bounded and gives ambiguous activity the full silence window.
 fn recorded_item_progress(db: &Db<'_>, run_id: &str, start: i64, mut at: i64) -> Result<i64> {
     use crate::worker::progress::{item_completed, item_fingerprint};
     let mut statement = db.0.prepare_cached(
         "SELECT type, payload, created_at FROM events WHERE run_id=?1 AND id>?2
-         AND type IN ('item.started','item.updated','item.completed') ORDER BY id",
+         AND type IN ('item.started','item.updated','item.completed') ORDER BY id DESC LIMIT ?3",
     )?;
-    let mut rows = statement.query(rusqlite::params![run_id, start])?;
-    let mut items = std::collections::HashMap::<_, (String, bool)>::new();
+    let lookback_with_boundary = ITEM_PROGRESS_FRAMES as i64 + 1;
+    let mut rows = statement.query(rusqlite::params![run_id, start, lookback_with_boundary])?;
+    let mut remaining = ITEM_PROGRESS_BYTES;
+    let mut frames = Vec::new();
     while let Some(row) = rows.next()? {
-        let Some(event) = row
-            .get::<_, Option<String>>(1)?
-            .and_then(|payload| serde_json::from_str::<Value>(&payload).ok())
-        else {
+        let time: i64 = row.get(2)?;
+        let rusqlite::types::ValueRef::Text(payload) = row.get_ref(1)? else {
             continue;
         };
+        if frames.len() == ITEM_PROGRESS_FRAMES || payload.len() > remaining {
+            at = at.max(time);
+            break;
+        }
+        remaining -= payload.len();
+        if let Ok(event) = serde_json::from_slice::<Value>(payload) {
+            frames.push((row.get::<_, String>(0)?, event, time));
+        }
+    }
+
+    let mut items = std::collections::HashMap::<_, (String, bool)>::new();
+    let mut reasoning_sizes = std::collections::HashMap::<_, u64>::new();
+    for (kind, event, time) in frames.into_iter().rev() {
         let item = &event["item"];
+        let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let key = (item["parent_id"].as_str().map(str::to_owned), id.to_owned());
+        if item["type"] == "reasoning" {
+            let bytes = if item["details_truncated"] == true {
+                item["reasoning_bytes"].as_u64()
+            } else {
+                item["text"].as_str().map(|text| text.len() as u64)
+            };
+            if let Some(bytes) = bytes {
+                let maximum = reasoning_sizes.entry(key.clone()).or_default();
+                if bytes > *maximum {
+                    if item["details_truncated"] == true {
+                        at = at.max(time);
+                    }
+                    *maximum = bytes;
+                }
+            }
+        }
         if item["details_truncated"] == true {
             continue;
         }
         let Some(fingerprint) = item_fingerprint(item) else {
             continue;
         };
-        let key = (
-            item["parent_id"].as_str().map(str::to_owned),
-            crate::validation::text(item, "id").to_owned(),
-        );
         let previous = items.get(&key);
         if item["type"] == "todo_list"
             && item["items"].as_array().is_some_and(Vec::is_empty)
@@ -199,7 +231,6 @@ fn recorded_item_progress(db: &Db<'_>, run_id: &str, start: i64, mut at: i64) ->
         {
             continue;
         }
-        let kind: String = row.get(0)?;
         let completed = item_completed(&kind, item);
         if previous
             .is_some_and(|(previous, closed)| *previous == fingerprint && (*closed || !completed))
@@ -207,7 +238,7 @@ fn recorded_item_progress(db: &Db<'_>, run_id: &str, start: i64, mut at: i64) ->
             continue;
         }
         items.insert(key, (fingerprint, completed));
-        at = at.max(row.get(2)?);
+        at = at.max(time);
     }
     Ok(at)
 }
@@ -289,19 +320,9 @@ fn turn_activity(
     if let Some(at) = latest {
         activity.at = activity.at.max(at);
     }
-    // A fully covered clock needs no item fallback. If no item arrived after
-    // the available clock, none can move it and we do not reconstruct history.
-    if !covered
-        && db
-            .0
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND id>?2 AND created_at>?3
-             AND type IN ('item.started','item.updated','item.completed'))",
-            )?
-            .query_row(rusqlite::params![run_id, start, activity.at], |row| {
-                row.get::<_, bool>(0)
-            })?
-    {
+    // Check recent frames only when the worker or a turn marker has not
+    // already established that the turn is active.
+    if !covered && !activity.busy && time.saturating_sub(activity.at) >= BLOCKED_AFTER_MS {
         activity.at = recorded_item_progress(db, run_id, start, activity.at)?;
     }
     // Recent progress settles it: the longer patience and open tools only matter later.
@@ -577,6 +598,21 @@ pub(crate) struct WaitCheck {
 
 pub(crate) type WaitChecks = std::sync::Mutex<std::collections::HashMap<String, WaitCheck>>;
 
+pub(super) fn prune_wait_checks(checks: &WaitChecks, chats: &[Conversation]) {
+    let pending: std::collections::HashSet<_> = chats
+        .iter()
+        .filter_map(|chat| {
+            chat.wakeup
+                .as_ref()
+                .map(|wakeup| (chat.id.as_str(), wakeup.id.as_str()))
+        })
+        .collect();
+    checks
+        .lock()
+        .unwrap()
+        .retain(|chat, check| pending.contains(&(chat.as_str(), check.wakeup_id.as_str())));
+}
+
 fn last_event(db: &Db<'_>, run_id: &str) -> Result<i64> {
     Ok(db
         .0
@@ -600,20 +636,20 @@ fn announced(db: &Db<'_>, chat_id: &str) -> Result<Option<Announcement>> {
 
 /// Records once per wakeup that its turn blocks it, so clients learn of a state that
 /// only time changes. The trace names identities and durations, never content.
-fn announce_blocked(db: &Db<'_>, chat_id: &str, time: i64) -> Result<()> {
+fn announce_blocked(db: &Db<'_>, chat_id: &str, wakeup_id: &str, time: i64) -> Result<bool> {
     let chat = required(db.conversation(chat_id)?, "Chat not found")?;
     let Some(run) = db.run(chat.run_id.as_deref().unwrap_or_default())? else {
-        return Ok(());
+        return Ok(false);
     };
-    let Some(resume) = resume_state(db, &chat, Some(&run), time)?
-        .filter(|resume| resume.state == ChatWaitResumeState::Blocked)
-    else {
-        return Ok(());
+    let Some(resume) = resume_state(db, &chat, Some(&run), time)?.filter(|resume| {
+        resume.state == ChatWaitResumeState::Blocked && resume.wakeup_id == wakeup_id
+    }) else {
+        return Ok(false);
     };
     if announced(db, chat_id)?.is_some_and(|announced| {
         announced.wakeup_id == resume.wakeup_id && announced.idle_since == resume.idle_since
     }) {
-        return Ok(());
+        return Ok(true);
     }
     let run_id = crate::validation::text(&run, "id");
     let idle_ms = time.saturating_sub(resume.idle_since);
@@ -642,7 +678,8 @@ fn announce_blocked(db: &Db<'_>, chat_id: &str, time: i64) -> Result<()> {
             idle_since: resume.idle_since,
         },
         Some(time.saturating_add(ACTIVITY_RETENTION_MS)),
-    )
+    )?;
+    Ok(true)
 }
 
 impl Service {
@@ -715,12 +752,15 @@ impl Service {
                 })
                 .await?;
         }
-        if unannounced {
+        let confirmed = if unannounced {
             let chat_id = chat.id.clone();
+            let wakeup = wakeup_id.clone();
             self.store
-                .transaction(move |db| announce_blocked(db, &chat_id, time))
-                .await?;
-        }
+                .transaction(move |db| announce_blocked(db, &chat_id, &wakeup, time))
+                .await?
+        } else {
+            blocked
+        };
         // An announced silence waits for an event; anything else is looked at again soon.
         self.wait_checks.lock().unwrap().insert(
             chat.id.clone(),
@@ -728,7 +768,7 @@ impl Service {
                 wakeup_id,
                 last_event: last,
                 suspended: held,
-                recheck_at: if blocked {
+                recheck_at: if confirmed {
                     i64::MAX
                 } else {
                     time.saturating_add(RECHECK_MS)
@@ -781,4 +821,49 @@ pub(crate) fn cancel_for_run(db: &Db<'_>, run: &str) -> Result<bool> {
         return Ok(waiting);
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run_fixture::DbRunFixture;
+
+    #[tokio::test]
+    async fn a_pause_after_the_scheduler_snapshot_does_not_cache_an_unannounced_block() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let (stale, run) = service
+            .store
+            .transaction(|db| {
+                let run = db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "running",
+                    "chatExecution": { "messageId": "turn", "text": "Work", "attachments": [] },
+                    "snapshot": { "agent": { "provider": "codex" } },
+                }))?;
+                let now = crate::config::now();
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run",
+                    "wakeup": {
+                        "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 60,
+                        "createdAt": now - 11 * 60_000, "wakeAt": now - 10 * 60_000,
+                    },
+                }))?;
+                let stale = db.conversation("chat")?.unwrap();
+                let mut paused = stale.clone();
+                paused.paused = true;
+                db.save_conversation(&paused)?;
+                Ok((stale, run))
+            })
+            .await
+            .unwrap();
+
+        service
+            .chat_announce_blocked_wait(&stale, &run)
+            .await
+            .unwrap();
+        let recheck_at = service.wait_checks.lock().unwrap()["chat"].recheck_at;
+        assert!(recheck_at < i64::MAX, "The writer skipped the announcement");
+    }
 }

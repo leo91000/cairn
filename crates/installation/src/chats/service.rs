@@ -124,7 +124,9 @@ impl Service {
         self.expire_attachment_uploads().await?;
         let side_open = self.side_question_chats().await?;
         let expiring = crate::environment_expiration::pending_runs(self).await?;
-        for chat in self.store.conversations().await? {
+        let chats = self.store.conversations().await?;
+        continuation::prune_wait_checks(&self.wait_checks, &chats);
+        for chat in chats {
             // Before anything holds the conversation (trash, cleaning, a pending agent
             // switch): a stopped turn's side questions fail now.
             if side_open.contains(&chat.id) {
