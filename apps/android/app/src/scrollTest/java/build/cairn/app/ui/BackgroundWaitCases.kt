@@ -1098,8 +1098,21 @@ abstract class BackgroundWaitCases {
         compose.runOnIdle { live = live.copy(resume = resume("stopping")) }
         compose.onNodeWithText("Arrêt du tour précédent pour reprendre").assertExists()
         compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
-        compose.runOnIdle { live = live.copy(resume = resume("environment_lost")) }
+        val observed =
+            wakeup.withWaitProgress(
+                observation =
+                    buildJsonObject {
+                        put("type", "run_finished")
+                        put("state", "completed")
+                        put("runId", "target")
+                        put("status", "succeeded")
+                    }
+            )
+        compose.runOnIdle {
+            live = live.copy(wakeup = observed, paused = true, resume = resume("environment_lost"))
+        }
         compose.onNodeWithText("L’environnement précédent est indisponible").assertExists()
+        compose.onNodeWithText("L’exécution est terminée", substring = true).assertExists()
         compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
     }
 

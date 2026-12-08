@@ -581,6 +581,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(panel.getByRole('button', { name: 'Save preference' })).toBeInViewport()
   await panel.getByRole('button', { name: 'Move…' }).click()
   const move = page.getByRole('dialog', { name: 'Move to another node', exact: true })
+  await expect(move).toContainText('Cairn keeps that wait, its recorded results and queued messages until your next message')
   await move.getByRole('combobox', { name: 'Destination', exact: true }).click()
   await move.getByRole('option', { name: 'Destination server · Firecracker VM', exact: true }).click()
   await expect(move.getByRole('combobox', { name: 'Destination', exact: true })).toHaveValue('Destination server · Firecracker VM')
@@ -1005,6 +1006,7 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
     }
     else {
       await expect(confirm).toContainText('This conversation\'s working files will be lost. Its history, attachments and artifacts are kept.')
+      await expect(confirm).toContainText('Cairn keeps that wait, its recorded results and queued messages until your next message')
     }
 
     expect(requestBody).toBeUndefined()

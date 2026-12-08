@@ -727,10 +727,11 @@ internal fun WaitCard(wait: ActivityWait) {
         if (groupMode == null) emptyList()
         else waitMembers(latest ?: wakeup, if (finished) observation else null)
     // Its result arrived while the turn that scheduled it still runs: that turn may block it.
+    val environmentLost = current && live?.resume?.state == "environment_lost"
     val resume =
         live
             ?.resume
-            ?.takeIf { pending && wakeup != null && it.wakeupId == wakeup.id }
+            ?.takeIf { (pending || environmentLost) && wakeup != null && it.wakeupId == wakeup.id }
             ?.let { waitResumeView(it, now) }
     fun duration() =
         if (wakeup != null && wait.resumedAt != null)
@@ -738,6 +739,23 @@ internal fun WaitCard(wait: ActivityWait) {
         else ""
     val view =
         when {
+            environmentLost && resume != null -> {
+                val outcome = observation?.let { waitOutcome(it) }
+                WaitView(
+                    WaitTone.WARNING,
+                    false,
+                    CairnIcons.Alert,
+                    resume.title,
+                    listOfNotNull(
+                            (latest ?: wakeup)?.let { waitTarget(it, now).short },
+                            outcome?.title,
+                            outcome?.detail,
+                            resume.detail,
+                        )
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · "),
+                )
+            }
             finished && wakeup?.condition == null && observation == null ->
                 WaitView(
                     WaitTone.NEUTRAL,

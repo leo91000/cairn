@@ -186,6 +186,8 @@ test('a turn that never ends after its wait shows it blocks the resume and resum
 test('a wait with a retired environment stays visible without a resume action', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   const run = workspace.service.chatRun(chat.id, 'Finish the previous job')
+  const completedChat = await workspace.api('/api/chats', 'POST', {})
+  const completedRun = workspace.service.chatRun(completedChat.id, 'Completed work')
   workspace.service.store.updateRun(run.id, { status: 'cancelled', finishedAt: Date.now(), environmentState: 'expired' })
   const wakeup = {
     id: randomUUID(),
@@ -194,8 +196,20 @@ test('a wait with a retired environment stays visible without a resume action', 
     reason: 'Wait for the previous job',
     createdAt: Date.now() - 11 * 60_000,
     wakeAt: Date.now() - 10 * 60_000,
+    condition: { type: 'run_finished', runId: completedRun.id },
+    observation: {
+      state: 'completed',
+      type: 'run_finished',
+      runId: completedRun.id,
+      status: 'succeeded',
+    },
   }
-  workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id), wakeup, environmentState: 'expired' })
+  workspace.service.store.put('chats', {
+    ...workspace.service.store.get('chats', chat.id),
+    wakeup,
+    paused: true,
+    environmentState: 'expired',
+  })
   workspace.service.store.event(run.id, 'chat.sleep', wakeup.reason, wakeup)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('environment_lost')
 
@@ -203,6 +217,7 @@ test('a wait with a retired environment stays visible without a resume action', 
   await authenticateWorkspace(page)
   const card = page.locator('.chat-wait')
   await expect(card).toContainText('The saved environment is unavailable')
+  await expect(card).toContainText('The run finished')
   await expect(card.getByRole('button', { name: 'Stop it and resume' })).toHaveCount(0)
   const retained = await workspace.api(`/api/chats/${chat.id}`)
   expect(retained.run.status).toBe('cancelled')

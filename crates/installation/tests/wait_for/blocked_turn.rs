@@ -742,11 +742,21 @@ async fn a_replaced_provisional_subagent_row_is_closed() {
     .await;
     f.record(
         EventKind::ItemStarted,
+        json!({ "item": { "id": "nested", "parent_id": "provisional", "type": "command_execution" } }),
+    )
+    .await;
+    f.record(
+        EventKind::ItemStarted,
         json!({ "item": { "id": "final", "replaces_id": "provisional", "type": "subagent", "status": "in_progress" } }),
     )
     .await;
     f.age_events().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    f.record(
+        EventKind::ItemCompleted,
+        json!({ "item": { "id": "nested", "parent_id": "final", "type": "command_execution" } }),
+    )
+    .await;
     f.record(
         EventKind::ItemCompleted,
         json!({ "item": { "id": "final", "type": "subagent", "status": "completed" } }),

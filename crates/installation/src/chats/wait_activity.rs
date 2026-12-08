@@ -192,9 +192,7 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
         .as_str()
         .filter(|replaced| *replaced != id)
     {
-        db.0.prepare_cached(
-            "UPDATE wait_turn_items SET open=0,completed=1 WHERE run_id=? AND parent=? AND item_id=?",
-        )?.execute(params![run, parent, replaced])?;
+        replace_item(db, run, parent, replaced, id)?;
     }
     let kind = item["type"].as_str().unwrap_or_default();
     let tool = matches!(
@@ -272,6 +270,40 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
         close_nested_tools(db, run, id)?;
     }
     advance(db, run, time)
+}
+
+fn replace_item(
+    db: &Db<'_>,
+    run_id: &str,
+    parent: &str,
+    previous: &str,
+    replacement: &str,
+) -> Result<()> {
+    let unique_parent = db
+        .0
+        .prepare_cached(
+            "SELECT count(*)=1 AND max(parent=?2)=1 FROM wait_turn_items WHERE run_id=?1 AND item_id=?3",
+        )?
+        .query_row(params![run_id, parent, previous], |row| row.get::<_, Option<bool>>(0))?
+        .unwrap_or(false);
+    if unique_parent {
+        // A provisional subagent's existing tools start reporting under the
+        // replacement ID. Keep any activity already recorded under that ID.
+        db.0.prepare_cached(
+            "INSERT INTO wait_turn_items(run_id,parent,item_id,fingerprint,completed,open,reasoning_bytes)
+             SELECT run_id,?3,item_id,fingerprint,completed,open,reasoning_bytes
+             FROM wait_turn_items WHERE run_id=?1 AND parent=?2
+             ON CONFLICT(run_id,parent,item_id) DO NOTHING",
+        )?.execute(params![run_id, previous, replacement])?;
+        db.0.prepare_cached("DELETE FROM wait_turn_items WHERE run_id=? AND parent=?")?
+            .execute(params![run_id, previous])?;
+    }
+
+    db.0.prepare_cached(
+        "UPDATE wait_turn_items SET open=0,completed=1 WHERE run_id=? AND parent=? AND item_id=?",
+    )?
+    .execute(params![run_id, parent, previous])?;
+    Ok(())
 }
 
 fn close_nested_tools(db: &Db<'_>, run_id: &str, subagent: &str) -> Result<()> {

@@ -80,9 +80,12 @@ const icons: Record<string, IconName> = {
 }
 
 // Its result arrived while the turn that scheduled it still runs: that turn may block it.
+const environmentLost = computed(() => current.value && props.live?.resume?.state === 'environment_lost')
 const resume = computed(() => {
   const live = props.live?.resume
-  return pending.value && live && live.wakeupId === wakeup.value?.id ? waitResumeView(live, now.value) : null
+  return (pending.value || environmentLost.value) && live && live.wakeupId === wakeup.value?.id
+    ? waitResumeView(live, now.value)
+    : null
 })
 
 // A grouped wait lists its conditions: the final results once it ended, else Cairn's progress.
@@ -118,6 +121,16 @@ const view = computed<{
   title: string
   detail: string
 }>(() => {
+  if (environmentLost.value && resume.value) {
+    const outcome = observation.value ? waitOutcome(observation.value) : null
+    return {
+      tone: 'warning',
+      icon: TriangleAlert,
+      title: resume.value.title,
+      detail: [target.value?.short, outcome?.title, outcome?.detail, resume.value.detail].filter(Boolean).join(' · '),
+    }
+  }
+
   if (finished.value) {
     if (!wakeup.value?.condition && !observation.value) {
       return {

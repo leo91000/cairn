@@ -129,12 +129,13 @@ test('expired environments retain the conversation and explain fresh resumption 
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible()
   workspace.service.store.put('chats', {
     ...chat,
-    environmentState: 'cleaning',
+    environmentState: 'expired',
+    environmentExpiredAt: Date.now(),
     environmentRetryAfter: Date.now() + 3600_000,
     environmentError: 'Node unavailable',
   })
   await page.reload()
-  await expect(notice).toContainText('Please wait before sending another message')
+  await expect(notice).toContainText('Your next message starts a fresh environment')
   await expect(notice).toContainText('Cleanup will retry: Node unavailable')
 })
 
