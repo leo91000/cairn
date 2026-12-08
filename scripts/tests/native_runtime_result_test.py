@@ -5,6 +5,7 @@ import http.server
 from contextlib import redirect_stderr
 import importlib.util
 import io
+import json
 import subprocess
 from pathlib import Path
 import sys
@@ -22,6 +23,18 @@ spec.loader.exec_module(runtime)
 
 
 class InstalledNodeMasterTest(unittest.TestCase):
+    def test_connector_comparison_uses_the_node_daemon_for_the_reference_binary(self):
+        identity = Path('/fixture/node')
+        daemon = ['node-daemon', str(identity)]
+        for reference, connector, expected in (
+            (False, False, daemon),
+            (True, False, ['native-controller']),
+            (True, True, daemon),
+        ):
+            with self.subTest(reference=reference, connector=connector):
+                self.assertEqual(runtime.fixture_entrypoint(identity,
+                    reference_fixture=reference, connector_reference=connector), expected)
+
     def test_offline_master_observes_heartbeat_without_applying_configuration(self):
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), runtime.OfflineFixtureMaster)
         server.heartbeat_seen = threading.Event()
@@ -229,6 +242,35 @@ class ControllerResultTest(unittest.TestCase):
         self.exit_file.write_text('70')
         with self.assertRaises(AssertionError):
             runtime.require_finalization_failure(self.exit_file, {'StatusCode': 70})
+
+    def test_short_turn_close_accepts_normal_exit_and_fencing_with_finalization(self):
+        for code in (0, 143):
+            proof = {'StatusCode': code, 'PhysicalFinalized': True}
+            self.exit_file.write_text(json.dumps(proof))
+            runtime.require_clean_short_close(self.exit_file, proof)
+
+    def test_short_turn_close_requires_successful_physical_finalization(self):
+        for proof in (
+            {'StatusCode': 143},
+            {'StatusCode': 0, 'PhysicalFinalized': False},
+            {'StatusCode': 143, 'PhysicalFinalized': True, 'FinalizationFailed': True},
+            {'StatusCode': 70, 'FinalizationFailed': True},
+            {'StatusCode': 137, 'PhysicalFinalized': True},
+        ):
+            self.exit_file.write_text(json.dumps(proof))
+            with self.subTest(proof=proof), self.assertRaises(AssertionError):
+                runtime.require_clean_short_close(self.exit_file, proof)
+
+    def test_short_turn_close_requires_wait_and_saved_receipt_to_agree(self):
+        wait = {'StatusCode': 143, 'PhysicalFinalized': True}
+        for change in (
+            {'PhysicalFinalized': False},
+            {'FinalizationFailed': True},
+            {'StatusCode': 0},
+        ):
+            self.exit_file.write_text(json.dumps(wait | change))
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                runtime.require_clean_short_close(self.exit_file, wait)
 
     def test_only_true_flag_with_code_seventy_is_authenticated(self):
         for content, expected in [

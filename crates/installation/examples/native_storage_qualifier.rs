@@ -134,6 +134,9 @@ async fn dispatch(s: &Arc<Service>, requests: &AtomicU64, command: &Value) -> Re
             if format["storage"] != "local-directory-v1" {
                 return Err(Error::bad("Expected a retained native directory."));
             }
+            if command["ownershipOnly"] == true {
+                return Ok(json!({ "storage": "local-directory-v1" }));
+            }
             let directory = state.join("native-data").join(run_id);
             let result = tokio::task::spawn_blocking(move || inspect_directory(&directory))
                 .await

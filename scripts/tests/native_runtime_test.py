@@ -69,6 +69,16 @@ def require_finalization_failure(path, wait_result):
     return proof
 
 
+def require_clean_short_close(path, wait_result):
+    recorded = json.loads(path.read_text())
+    for result in (recorded, wait_result):
+        assert (isinstance(result, dict) and result.get('PhysicalFinalized') is True
+                and result.get('FinalizationFailed') is not True), 'Missing clean physical finalization.'
+    proof = controller_result(recorded)
+    assert proof == controller_result(wait_result), 'Wait result differs from the saved controller result.'
+    assert proof['StatusCode'] in (0, 143), 'Unexpected exit after the acknowledged environment close.'
+
+
 def owned_namespace_pid(group, namespace_pid, proc=Path('/proc')):
     """Resolve a workload PID only inside its attempt's host cgroup."""
     assert group.startswith('/') and group != '/', 'Missing attempt cgroup.'
@@ -103,11 +113,15 @@ def running_local_storage(api, run):
     return eventually(resumed, timeout=25)
 
 
-def completed_local_disk(api, manager, run):
+def require_local_disk_available(api, run):
     status = api('/disks/' + run + '/storage-status')
     assert status['mode'] == 'native'
     assert status['availability'] == 'available'
     assert not status['paused']
+
+
+def completed_local_disk(api, manager, run):
+    require_local_disk_available(api, run)
     result = manager('inspect', run=run)
     assert result['storage'] == 'local-directory-v1'
     assert result['allocatedBytes'] > 0
@@ -245,6 +259,12 @@ def ready_controller_health(api):
 
     # The controller reports its backend before publishing its first telemetry sample.
     return eventually(sample)
+
+
+def fixture_entrypoint(node_identity, *, reference_fixture, connector_reference):
+    if reference_fixture and not connector_reference:
+        return ['native-controller']
+    return ['node-daemon', str(node_identity)]
 
 
 def retained_health(api, run):
@@ -518,6 +538,7 @@ def main():
 
         contexts = {}
         started_runs = set()
+        completed_short_turns = set()
         vm_runs = set()
         disk_reservations = FixtureDiskReservations()
         controller_started = False
@@ -567,18 +588,20 @@ def main():
                 APP_RUNTIME_ID='synthetic', CAIRN_NATIVE_SUPERVISOR_UNIT=supervisor)
             if xfs_smoke or connector_reference:
                 environment['RUNNER_URL'] = 'http://localhost/'
-            # Keep the immutable reference fixture unchanged. The candidate uses
-            # the real installed entry point, including its pre-Tokio IO setup.
-            candidate = not connector_reference and os.environ.get("CAIRN_NATIVE_REFERENCE_FIXTURE") != "1"
-            entrypoint = ['node-daemon', str(node_identity)] if candidate else ['native-controller']
-            if candidate:
+            # The connector comparison needs the loopback relay with either
+            # binary. The archived reference lifecycle starts the controller.
+            entrypoint = fixture_entrypoint(node_identity,
+                reference_fixture=os.environ.get('CAIRN_NATIVE_REFERENCE_FIXTURE') == '1',
+                connector_reference=connector_reference)
+            node_daemon = entrypoint[0] == 'node-daemon'
+            if node_daemon:
                 fixture_master.heartbeat_seen.clear()
             command('systemd-run', '--quiet', '--collect', '--service-type=exec', '--unit=' + supervisor,
                 '--property=LimitNOFILE=1024:524288',
                 *['--setenv=' + key + '=' + value for key, value in environment.items()], str(binary), *entrypoint)
             try:
                 health = ready_controller_health(api)
-                if candidate:
+                if node_daemon:
                     eventually(fixture_master.heartbeat_seen.is_set)
                     metrics['candidateEntryPoint'] = 'node-daemon'
                     metrics['offlineMasterHeartbeatObserved'] = True
@@ -820,7 +843,10 @@ def main():
                 receipt = eventually(completed_turn, timeout=600 if docker_script else 60)
                 if 'terminated' not in receipt:
                     assert receipt['code'] == 0, 'Synthetic provider turn failed.'
-                    api('/runs/' + attempt + '/environment', dict(operation='close', requestId='close'))
+                    close_id = str(uuid.uuid4())
+                    closed = api('/runs/' + attempt + '/environment', dict(operation='close', requestId=close_id))
+                    assert closed['event'] == 'accepted' and closed['requestId'] == close_id
+                    completed_short_turns.add(attempt)
 
             def execution_ready():
                 if (state / (attempt + '.exit')).exists():
@@ -838,7 +864,11 @@ def main():
                               controllerUsageScans=report.get('usageScans'))
                 metrics.setdefault('connectorStartup', []).append(sample)
             progress('attempt-ready')
-            if (state / (attempt + '.exit')).exists() and read_controller_result(state / (attempt + '.exit'))['StatusCode'] != 0:
+            exit_file = state / (attempt + '.exit')
+            # The controller may fence the environment after it acknowledges
+            # Close. The provider has already published its own success receipt.
+            expected_codes = (0, 143) if attempt in completed_short_turns else (0,)
+            if exit_file.exists() and read_controller_result(exit_file)['StatusCode'] not in expected_codes:
                 for record in (state / (attempt + '.log')).read_text().splitlines():
                     event = json.loads(record)
                     if event.get('data'):
@@ -858,6 +888,8 @@ def main():
                 evidence.mkdir(parents=True, exist_ok=True)
                 (evidence / 'failure-diagnostics.txt').write_text(diagnostic_text)
                 raise AssertionError('Synthetic workload failed before readiness.')
+            if not long and not environment:
+                assert attempt in completed_short_turns, 'Environment exited before confirming provider success and close.'
             startup_cpu_ms = None
             if long:
                 namespace = command('systemctl', 'show', 'cairn-native-' + attempt + '.service', '--property=ControlGroup', '--value').stdout.strip()
@@ -888,6 +920,19 @@ def main():
             if long:
                 (managed(run) / 'ready').unlink()
             return attempt
+
+        def resume_turn(attempt, plan):
+            turn = str(uuid.uuid4())
+            clock = api('/runs/' + attempt + '/resume-clock', method='GET')
+            # Give dispatch one minute on the controller's boot clock. The
+            # controller still caps this deadline at the active attempt lease.
+            continuation = dict(plan, turnId=turn, resumeBootId=clock['bootId'],
+                                resumeBeforeBootMs=clock['bootMs'] + 60_000,
+                                nativeResumeQuotaRequired=False)
+            accepted = api('/runs/' + attempt + '/environment',
+                dict(operation='resume_turn', requestId=turn, turnId=turn, plan=continuation))
+            assert accepted['event'] == 'accepted' and accepted['requestId'] == turn
+            return turn
 
         def qualify_environment(*, administrator=False):
             run = create()
@@ -931,10 +976,8 @@ fi
                     return result['outcome']['receipt'] if result['outcome']['state'] == 'finished' else None
 
                 assert eventually(docker_finished)['exitCode'] == 0
-            plan['turnId'] = str(uuid.uuid4())
-            accepted = api(control, dict(operation='resume_turn', requestId='second', turnId=plan['turnId'], plan=plan))
-            assert accepted['event'] == 'accepted'
-            second = eventually(lambda: receipt(plan['turnId']))
+            turn = resume_turn(attempt, plan)
+            second = eventually(lambda: receipt(turn))
             assert second['code'] == 0, f"Second provider turn exited with {second['code']}."
             assert second['generation'] == first['generation'], 'Provider turn changed the environment generation.'
             assert owned_namespace_pid(group, namespace_pid) == pid, 'Background job changed between provider turns.'
@@ -973,22 +1016,18 @@ fi
             attempt = start(run, long=False, lease=300000, docker_script=workload, environment=True)
             plan = json.loads((data / 'runner-plans' / (attempt + '.json')).read_text())
             control = '/runs/' + attempt + '/environment'
-            def receipt():
-                turn = plan['turnId']
+            def receipt(turn):
                 value = api('/runs/' + attempt + '/turn/' + turn, method='GET', timeout=25)
                 return value if value.get('turnId') == turn else None
 
-            first = eventually(receipt)
+            first = eventually(lambda: receipt(plan['turnId']))
             assert first['code'] == 0
             daemon = int((managed(run) / 'administrator-docker-pid').read_text())
             group = command('systemctl', 'show', 'cairn-native-' + attempt + '.service',
                 '--property=ControlGroup', '--value').stdout.strip()
             assert Path('/proc', str(daemon), 'cgroup').read_text().startswith('0::' + group + '/')
-            plan['turnId'] = str(uuid.uuid4())
-            accepted = api(control, dict(operation='resume_turn', requestId='administrator-docker-second',
-                turnId=plan['turnId'], plan=plan))
-            assert accepted['event'] == 'accepted'
-            second = eventually(receipt)
+            turn = resume_turn(attempt, plan)
+            second = eventually(lambda: receipt(turn))
             assert second['code'] == 0 and second['generation'] == first['generation']
             api(control, dict(operation='close', requestId='administrator-docker-close'))
             api('/runs/' + attempt, method='DELETE')
@@ -1061,6 +1100,8 @@ fi
             exit_file = state / (attempt + '.exit')
             if expect_flush_failure:
                 metrics['nativeFlushFailure'] = require_finalization_failure(exit_file, result)
+            elif attempt in completed_short_turns:
+                require_clean_short_close(exit_file, result)
             else:
                 match_controller_result(exit_file, result)
             if (state / (attempt + '.active')).exists():
@@ -1076,9 +1117,13 @@ fi
             active = command('systemctl', 'show', 'cairn-native-' + attempt + '.service', '--property=ActiveState', '--value').stdout.strip()
             assert active not in ('active', 'activating'), 'Descendant escaped cgroup fencing.'
             assert (state / 'native-data' / run / 'data/workspaces').is_dir(), 'Run stop erased retained work.'
-            if not expect_flush_failure:
+            if expect_flush_failure:
+                require_local_disk_available(api, run)
+                ownership = manager('inspect', run=run, ownershipOnly=True)
+                assert ownership['storage'] == 'local-directory-v1'
+            else:
                 assert not (state / 'native-data' / run / 'tmp').exists(), 'Run stop retained managed temporary files.'
-            return completed_local_disk(api, manager, run)
+                completed_local_disk(api, manager, run)
 
         command('useradd', '--system', '--no-create-home', '--shell', '/usr/sbin/nologin', user)
         try:
@@ -1239,6 +1284,9 @@ fi
             assert repaired.returncode in (0, 1), 'Owned pool filesystem repair failed.'
             command('mount', '-o', 'loop,prjquota', str(root / 'native-data.ext4'), str(readonly_mount))
             start_controller()
+            # Opening retained files can return EIO while the journal is
+            # aborted. Inspect the recovered contents before another turn.
+            completed_local_disk(api, manager, readonly_run)
             readonly_resume = start(readonly_run)
             assert durable.read_bytes() == b'kept across read-only close'
             api('/runs/' + readonly_resume, method='DELETE')
@@ -1430,7 +1478,6 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             fenced(run, crashed)
             final = start(run, long=False)
             fenced(run, final)
-            assert read_controller_result(state / (final + '.exit'))['StatusCode'] == 0
             progress('local-crash-recovery-complete')
             # Closing one retained directory must not stop another conversation
             # that shares the same filesystem device.
@@ -1477,7 +1524,6 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             assert host_marker.read_text() == 'administrative-change', 'Returning to protected must not claim to restore the host.'
             protected_again = start(run, long=False)
             fenced(run, protected_again)
-            assert read_controller_result(state / (protected_again + '.exit'))['StatusCode'] == 0
             assert api('/native-mode', target) == applied, 'Retry of the applied generation must be idempotent.'
             assert api('/health', method='GET')['nativeMode'] == applied
             # A crash after persisting intent must never reopen admission on an
@@ -1504,7 +1550,6 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             current_mode.update(pending_generation)
             after_crash = start(run, long=False)
             fenced(run, after_crash)
-            assert read_controller_result(state / (after_crash + '.exit'))['StatusCode'] == 0
             metrics['nativeAdministrator'] = dict(realHostSudo=True, ordinaryUser=True,
                 concurrentConversations=2, rootDescendantsStopped=True,
                 protectedAfterAdministrator=True, filesPreserved=True, hostChangesRetained=True,
