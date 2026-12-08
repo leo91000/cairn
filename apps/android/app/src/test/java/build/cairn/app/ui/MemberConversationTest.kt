@@ -1,7 +1,6 @@
 package build.cairn.app.ui
 
 import android.app.Application
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.*
@@ -10,7 +9,6 @@ import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
-import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.*
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -69,7 +67,7 @@ class MemberConversationTest {
     private fun asMember(
         chat: Chat,
         usable: AtomicReference<String>,
-        check: (CairnViewModel, (() -> Boolean) -> Unit) -> Unit,
+        check: (CairnViewModel) -> Unit,
     ) {
         MockWebServer().use { server ->
             server.dispatcher =
@@ -99,42 +97,43 @@ class MemberConversationTest {
                             .setBody(response)
                     }
                 }
-            val vm =
-                CairnViewModel(
-                    ApplicationProvider.getApplicationContext<Application>(),
-                    MemoryVault(),
-                    beaconOrigin = "",
+            server.start()
+            FixtureUi(compose).use { ui ->
+                val vm =
+                    CairnViewModel(
+                        ApplicationProvider.getApplicationContext<Application>(),
+                        MemoryVault(),
+                        beaconOrigin = server.url("/").toString(),
+                    )
+                ui.setContent(vm) {
+                    val state by vm.state.collectAsState()
+                    CairnTheme {
+                        if (state.installation != null)
+                            ChatScreen(vm, state, chat.id, openChat = {}, openRun = {})
+                    }
+                }
+
+                waitForWorkspace(vm) { it.ready && !it.busy }
+                val workspace = vm.state.value
+                assertEquals(
+                    "Fixture did not open the member installation. ${workspace.error.orEmpty()}",
+                    InstallationRole.Member,
+                    workspace.installation?.role,
                 )
-            compose.setContent {
-                val state by vm.state.collectAsState()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
-                CairnTheme {
-                    if (state.installation != null)
-                        ChatScreen(vm, state, chat.id, openChat = {}, openRun = {})
-                }
-            }
-            fun waitFor(condition: () -> Boolean) =
-                compose.waitUntil(20000) {
-                    compose.onAllNodes(isRoot()).fetchSemanticsNodes()
-                    condition()
-                }
-            try {
-                check(vm, ::waitFor)
-            } finally {
-                vm.api.closeStreams()
+                check(vm)
             }
         }
     }
 
+    private fun waitForWorkspace(vm: CairnViewModel, condition: (Workspace) -> Boolean) =
+        compose.waitUntil(20000) { compose.runOnIdle { condition(vm.state.value) } }
+
     @Test
     fun `a member without access follows the conversation without directing it`() {
         val usable = AtomicReference("[]")
-        asMember(chat, usable) { vm, waitFor ->
-            waitFor { vm.state.value.usableAgents == emptyList<String>() }
-            waitFor {
+        asMember(chat, usable) { vm ->
+            assertEquals(emptyList<String>(), vm.state.value.usableAgents)
+            compose.waitUntil(20000) {
                 compose
                     .onAllNodesWithTag("conversation-read-only")
                     .fetchSemanticsNodes()
@@ -162,8 +161,8 @@ class MemberConversationTest {
             // The owner gives access: a refused action shows the current agents at once.
             usable.set("[\"$MAIN_AGENT_ID\"]")
             compose.runOnIdle { vm.report(ApiException(403, "Refused")) }
-            waitFor { vm.state.value.usableAgents == listOf(MAIN_AGENT_ID) }
-            waitFor {
+            waitForWorkspace(vm) { it.usableAgents == listOf(MAIN_AGENT_ID) }
+            compose.waitUntil(20000) {
                 compose.onAllNodesWithTag("conversation-read-only").fetchSemanticsNodes().isEmpty()
             }
             assertEquals(listOf(MAIN_AGENT_ID), vm.state.value.usableAgents)
@@ -178,9 +177,9 @@ class MemberConversationTest {
                 lifecycle = "trash",
                 purgeAt = System.currentTimeMillis() + 86_400_000,
             )
-        asMember(trashed, AtomicReference("[]")) { vm, waitFor ->
-            waitFor { vm.state.value.usableAgents == emptyList<String>() }
-            waitFor {
+        asMember(trashed, AtomicReference("[]")) { vm ->
+            assertEquals(emptyList<String>(), vm.state.value.usableAgents)
+            compose.waitUntil(20000) {
                 compose
                     .onAllNodesWithText("Cette conversation est dans la corbeille.")
                     .fetchSemanticsNodes()
