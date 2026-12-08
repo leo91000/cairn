@@ -120,22 +120,25 @@ async function createFailedCodexQuotaChat(
 
 test('expired environments retain the conversation and explain fresh resumption and cleanup retries', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.store.put('chats', { ...chat, environmentState: 'expired', environmentExpiredAt: Date.now() })
+  const expiredChat = { ...chat, environmentState: 'expired', environmentExpiredAt: Date.now() }
+  workspace.service.store.put('chats', expiredChat)
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const notice = page.getByRole('status').filter({ hasText: 'Working environment expired' })
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
   await expect(notice).toContainText('Your next message starts a fresh environment')
   await expect(notice).toContainText('published files and shared links are retained')
-  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible()
+  await expect(composer).toBeVisible()
+
   workspace.service.store.put('chats', {
-    ...chat,
-    environmentState: 'cleaning',
+    ...expiredChat,
     environmentRetryAfter: Date.now() + 3600_000,
     environmentError: 'Node unavailable',
   })
   await page.reload()
-  await expect(notice).toContainText('Please wait before sending another message')
   await expect(notice).toContainText('Cleanup will retry: Node unavailable')
+  await expect(notice).toContainText('Your next message starts a fresh environment')
+  await expect(composer).toBeEditable()
 })
 
 test('a lost message acknowledgement retries the same submission without duplicating it', async ({ page, workspace }) => {
