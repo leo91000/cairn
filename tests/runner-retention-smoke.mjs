@@ -16,6 +16,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { setTimeout } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
+import { finishProviderTurn } from './runner-probe.mjs'
 import { inspectLocalDisk, prepareLocalStorage } from './runner-storage-smoke.mjs'
 
 async function main() {
@@ -180,6 +181,8 @@ async function main() {
       const plan = {
         id,
         runId,
+        backend: 'firecracker',
+        turnId: chat.execution.messageId,
         storage: { ...storage, owner: runId },
         expires: Date.now() + 120000,
         sandbox: 'yolo',
@@ -212,8 +215,7 @@ async function main() {
       })
       const { vmId } = JSON.parse(docker('exec', name, 'cat', `/runner-state/${id}.vm.json`))
       const active = physical(vmId)
-      const exit = await (await api(`/runs/${id}/wait`, 'POST')).json()
-      assert.equal(exit.StatusCode, 0)
+      await finishProviderTurn(api, until, plan)
       const finished = Date.now()
       const output = docker('exec', name, 'cat', `/runner-state/${id}.log`).trim().split('\n').map(line => JSON.parse(line)).filter(event => event.type === 'output').map(event => Buffer.from(event.data, 'base64').toString()).join('')
       const logs = output.split('\n').filter(Boolean).flatMap((line) => {
@@ -339,20 +341,22 @@ async function main() {
     if (retention > 0) {
       assert.ok(lastPlan, 'the retirement qualification requires a real Codex plan')
       const attempt = randomUUID()
+      const turnId = randomUUID()
       const plan = {
         ...lastPlan,
         id: attempt,
+        turnId,
         expires: Date.now() + 120000,
         chat: {
           ...lastPlan.chat,
           attemptId: attempt,
           sessionId: undefined,
-          execution: { ...lastPlan.chat.execution, messageId: randomUUID(), text: 'Reply RETENTION_NATIVE_OK.' },
+          execution: { ...lastPlan.chat.execution, messageId: turnId, text: 'Reply RETENTION_NATIVE_OK.' },
         },
       }
       await writeFile(path.join(root, 'data/runner-plans', `${attempt}.json`), JSON.stringify(plan))
       await api(`/runs/${attempt}`, 'POST')
-      assert.equal((await (await api(`/runs/${attempt}/wait`, 'POST')).json()).StatusCode, 0)
+      await finishProviderTurn(api, until, plan)
       await until(async () => (await (await api('/health')).json()).pool.retained_runs.includes(runId))
       await inspectLocalDisk(api, runId)
       const retainedVm = JSON.parse(docker('exec', name, 'cat', `/runner-state/${attempt}.vm.json`)).vmId
@@ -380,18 +384,20 @@ async function main() {
       identifiedRetirementPassed = true
 
       const ordinary = randomUUID()
+      const replacementTurn = randomUUID()
       const replacement = {
         ...plan,
         id: ordinary,
+        turnId: replacementTurn,
         chat: {
           ...plan.chat,
           attemptId: ordinary,
-          execution: { ...plan.chat.execution, messageId: randomUUID() },
+          execution: { ...plan.chat.execution, messageId: replacementTurn },
         },
       }
       await writeFile(path.join(root, 'data/runner-plans', `${ordinary}.json`), JSON.stringify(replacement))
       await api(`/runs/${ordinary}`, 'POST')
-      assert.equal((await (await api(`/runs/${ordinary}/wait`, 'POST')).json()).StatusCode, 0)
+      await finishProviderTurn(api, until, replacement)
       await until(async () => (await (await api('/health')).json()).pool.retained_runs.includes(runId))
       const replacementVm = JSON.parse(docker('exec', name, 'cat', `/runner-state/${ordinary}.vm.json`)).vmId
       const repeated = await (await api(`/disks/${runId}/delete`, 'POST', { retirementId })).json()
