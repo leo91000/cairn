@@ -104,7 +104,11 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     let root = tempfile::tempdir().unwrap();
     let path = root.path();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let private = path.join("private");
+    let target = path.join("project");
+    let private = path.join(format!(
+        ".cairn-import-{}",
+        cairn_installation::auth::hex_digest(&target.to_string_lossy())
+    ));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&private)
@@ -113,7 +117,6 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("sentinel"), "complete data").unwrap();
     std::os::unix::fs::chown(&source, Some(1000), Some(1000)).unwrap();
-    let target = path.join("project");
     let mut child = Command::new("setpriv")
         .args([
             "--reuid=1000",
@@ -143,8 +146,27 @@ async fn read_only_publication_never_exposes_writable_data_and_recovers_after_re
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(!source.join("changed").exists());
-    // A reboot loses mounts, and a crash before mkdir can leave only the policy.
+
+    // A still-mounted legacy publication establishes the source identity.
+    let policy = record_path(&target);
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&policy).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("sourceIdentity");
+    let legacy = serde_json::to_vec(&legacy).unwrap();
+    std::fs::write(&policy, &legacy).unwrap();
+    assert!(projects::reopen(&target, true).await.unwrap());
+    let verified = std::fs::read(&policy).unwrap();
+    assert_ne!(verified, legacy);
+
+    // Loss of the mount also loses that proof for an unverified legacy record.
     unmount(&target).await;
+    std::fs::write(&policy, &legacy).unwrap();
+    projects::restore().await.unwrap();
+    assert!(!target.join("sentinel").exists());
+    assert!(projects::reopen(&target, false).await.is_err());
+
+    // A verified publication can restore the view even with no placeholder.
+    std::fs::write(&policy, &verified).unwrap();
     std::fs::remove_dir(&target).unwrap();
     assert!(projects::reopen(&target, true).await.unwrap());
     assert_complete(&target);
@@ -184,7 +206,9 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     let source = private.join("content");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("sentinel"), "complete data").unwrap();
-    let target = path.join("project");
+    let workspace = path.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let target = workspace.join("project");
 
     projects::publish(&source, &target, false).await.unwrap();
     assert_complete(&target);
@@ -222,12 +246,37 @@ async fn writable_publication_preserves_data_and_replays_committed_restrictions(
     // import. The project must mount its source before any generic bind.
     let static_import = path.join("static-import");
     std::fs::create_dir(&static_import).unwrap();
-    projects::restore_with_read_only_paths([target.as_path(), static_import.as_path()])
+    let unlisted_source = private.join("unlisted-content");
+    let unlisted_project = workspace.join("unlisted-project");
+    std::fs::create_dir(&unlisted_source).unwrap();
+    std::fs::write(unlisted_source.join("sentinel"), "complete data").unwrap();
+    projects::publish(&unlisted_source, &unlisted_project, false)
         .await
         .unwrap();
+    unmount(&unlisted_project).await;
+    std::fs::remove_dir(&unlisted_project).unwrap();
+    let equivalent_target = target.join(".");
+    projects::restore_with_read_only_paths(
+        &[
+            equivalent_target.as_path(),
+            static_import.as_path(),
+            workspace.as_path(),
+        ],
+        true,
+    )
+    .await
+    .unwrap();
     assert_complete(&target);
+    assert_read_only(&target);
     assert_read_only(&static_import);
+    assert_complete(&unlisted_project);
+    assert_read_only(&unlisted_project);
     unmount(&static_import).await;
+    unmount(&unlisted_project).await;
+    unmount(&target).await;
+    unmount(&workspace).await;
+    std::fs::remove_file(record_path(&unlisted_project)).unwrap();
+    projects::restore().await.unwrap();
     let restrictive_record = std::fs::read(&policy).unwrap();
     assert_read_only(&target);
 

@@ -389,6 +389,7 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
         sync_records().await?;
     }
     let view = private_view(&record).await?.ok_or_else(unavailable)?;
+    authenticate_legacy_source(&mut record, &view).await?;
     if restricted {
         view.apply(target, true)?;
         restrict(&mut record).await?;
@@ -402,15 +403,30 @@ pub async fn reopen(target: &Path, restricted: bool) -> Result<bool> {
     Ok(true)
 }
 
+async fn authenticate_legacy_source(record: &mut Record, view: &View) -> Result<()> {
+    if record.source_identity.is_none() {
+        // The live bind is the only available proof for an older publication.
+        verify_mount(&record.path, &view.target)?;
+        record.source_identity = Some(DirectoryIdentity::of(&view.source)?);
+        save(record).await?;
+    }
+    Ok(())
+}
+
 pub async fn restore() -> Result<()> {
+    restore_with_read_only_paths(&[], false).await
+}
+
+async fn read_records() -> Result<Vec<Record>> {
     let mut entries = match tokio::fs::read_dir(RECORDS).await {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
     // This also runs between attempts on a retained guest. A visible
     // initial record may belong to a publication whose sync failed.
     sync_records().await?;
+    let mut records = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name();
         let name = name.as_encoded_bytes();
@@ -423,31 +439,37 @@ pub async fn restore() -> Result<()> {
         if entry.path() != record_file(&record.path) {
             return Err(unavailable());
         }
-        if record.source.is_some()
-            && let Some(view) = private_view(&record).await?
-            && (record.read_only || !view.mounted)
-        {
-            view.apply(&record.path, record.read_only)?;
-        }
+        records.push(record);
     }
-    Ok(())
+    records.sort_by_key(|record| record.path.components().count());
+    Ok(records)
 }
 
-/// Reapply project policy before generic binds can cover a saved placeholder.
-/// The caller serializes this with lazy project publication.
-pub async fn restore_with_read_only_paths<'a>(
-    paths: impl IntoIterator<Item = &'a Path>,
-) -> Result<()> {
-    let mut static_paths = Vec::new();
-    for path in paths {
-        if tokio::fs::try_exists(record_file(path)).await? {
-            reopen(path, true).await?;
-        } else {
-            static_paths.push(path);
+/// Reapply project policy without binding a generic mount over a saved
+/// placeholder. The caller serializes this with lazy project publication.
+pub async fn restore_with_read_only_paths(paths: &[&Path], read_only: bool) -> Result<()> {
+    let mut records = read_records().await?;
+    let mut static_paths: Vec<_> = paths
+        .iter()
+        .copied()
+        .filter(|path| records.iter().all(|record| record.path != *path))
+        .collect();
+    static_paths.sort_unstable_by_key(|path| (path.components().count(), *path));
+    static_paths.dedup();
+
+    // A read-only parent bind hides existing submounts. Prepare its child
+    // placeholders while their parent is writable, then restore their views.
+    for record in &mut records {
+        if record.source.is_some()
+            && static_paths
+                .iter()
+                .any(|parent| record.path.starts_with(parent))
+            && let Some(view) = private_view(record).await?
+        {
+            authenticate_legacy_source(record, &view).await?;
         }
     }
 
-    restore().await?;
     for path in static_paths {
         if !tokio::process::Command::new("mount")
             .arg("--bind")
@@ -464,6 +486,27 @@ pub async fn restore_with_read_only_paths<'a>(
                 .success()
         {
             return Err(Error::bad("Could not apply guest read-only policy."));
+        }
+    }
+
+    for mut record in records {
+        // Project publication can finish in the guest before the controller
+        // adopts it into a plan. The sandbox also covers unlisted projects.
+        let restrict_for_plan = read_only || paths.iter().any(|path| record.path == *path);
+        if record.source.is_none() {
+            if restrict_for_plan && lookup(&record.path)?.is_some() {
+                return Err(unavailable());
+            }
+            continue;
+        }
+        if let Some(view) = private_view(&record).await? {
+            let restricted = restrict_for_plan || record.read_only;
+            if restricted || !view.mounted {
+                view.apply(&record.path, restricted)?;
+            }
+            if restrict_for_plan && !record.read_only {
+                restrict(&mut record).await?;
+            }
         }
     }
     Ok(())
@@ -531,6 +574,11 @@ async fn private_view(record: &Record) -> Result<Option<View>> {
     }
 
     match tokio::fs::symlink_metadata(&record.path).await {
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && record.source_identity.is_none() =>
+        {
+            return Ok(None);
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let Some(parent) = lookup(record.path.parent().ok_or_else(unavailable)?)? else {
                 return Ok(None);
@@ -552,6 +600,9 @@ async fn private_view(record: &Record) -> Result<Option<View>> {
     let view = View::new(target, source)?;
     let matching = if view.mounted {
         matches_directory(&view.target, &view.source)?
+    } else if record.source_identity.is_none() {
+        // The legacy staging name did not establish its backing identity.
+        false
     } else {
         let metadata = view.target.metadata()?;
         // A mount may cover only the empty placeholder opened by Cairn.

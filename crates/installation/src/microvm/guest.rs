@@ -587,9 +587,14 @@ async fn prepare_run(plan: &Plan) -> Result<()> {
     let read_only = plan
         .imports()
         .filter(|import| import.read_only && import.target != CHAT_INBOX)
-        .map(|import| Path::new(import.target));
+        .map(|import| Path::new(import.target))
+        .collect::<Vec<_>>();
     let _guard = PROJECT_IMPORT_CONTROL.lock().await;
-    super::projects::restore_with_read_only_paths(read_only).await
+    super::projects::restore_with_read_only_paths(
+        &read_only,
+        plan.sandbox() == Some(Sandbox::ReadOnly),
+    )
+    .await
 }
 
 async fn seed_codex() -> Result<usize> {
