@@ -445,15 +445,30 @@ pub(crate) fn request_takeover(
         .wakeup
         .as_ref()
         .ok_or_else(|| crate::error::Error::conflict("This scheduled wait already ended."))?;
+    let observation =
+        super::wait_for::current_observation(db, run, wakeup, time)?.ok_or_else(|| {
+            crate::error::Error::conflict("This scheduled wait no longer has a result.")
+        })?;
     let takeover = Takeover {
         wakeup_id: wakeup.id.clone(),
         run_id: crate::validation::text(run, "id").to_owned(),
         turn_id: wakeup.message_id.clone(),
         requested_at: time,
-        observation: super::wait_for::observation(db, &chat.id, run, time)?.ok_or_else(|| {
-            crate::error::Error::conflict("This scheduled wait no longer has a result.")
-        })?,
+        observation: serde_json::to_value(&observation)?,
     };
+    if matches!(wakeup.condition, Some(WaitCondition::Group { .. }))
+        && wakeup.progress.observation.is_none()
+    {
+        let mut chat = chat.clone();
+        if super::wait_for::record_group_completion(
+            db,
+            run,
+            chat.wakeup.as_mut().unwrap(),
+            &observation,
+        )? {
+            db.save_conversation(&chat)?;
+        }
+    }
     // A paused conversation can hold the accepted resume indefinitely.
     db.set_as(&takeover_key(&chat.id), &takeover, None)
 }

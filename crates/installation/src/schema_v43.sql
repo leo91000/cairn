@@ -36,5 +36,7 @@ CREATE TABLE wait_dependency_readiness(
     chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     run_id TEXT,
     run_ready_at INTEGER,
-    task_ready_at INTEGER
+    task_ready_at INTEGER,
+    task_ready_result TEXT CHECK(task_ready_result IS NULL OR json_valid(task_ready_result)),
+    CHECK((task_ready_at IS NULL) = (task_ready_result IS NULL))
 ) WITHOUT ROWID;

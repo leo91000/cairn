@@ -185,6 +185,21 @@ fn conversation_view(db: &Db<'_>, chat: Conversation) -> Result<cairn_contracts:
     conversation_view_with_run(db, chat, run.as_ref())
 }
 
+pub(crate) fn conversation_status(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: Option<&Value>,
+) -> Result<cairn_contracts::ConversationStatus> {
+    use cairn_contracts::ConversationStatus;
+    if let Some(run) = run {
+        return Ok(serde_json::from_value(run["status"].clone())?);
+    }
+    if chat.requested_by.is_some() && db.has_pending_messages(&chat.id)? {
+        return Ok(ConversationStatus::Queued);
+    }
+    Ok(ConversationStatus::Idle)
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct PreparationFailure {
     pub(crate) message: String,
@@ -214,7 +229,7 @@ fn conversation_view_with_run(
     chat: Conversation,
     run: Option<&Value>,
 ) -> Result<cairn_contracts::Chat> {
-    use cairn_contracts::{Chat, ChatRequester, ConversationStatus};
+    use cairn_contracts::{Chat, ChatRequester};
     let (pending_questions, question_at) = db.pending_question_summary(&chat.id)?;
     let last_activity_at = chat.last_activity_at.max(db.latest_question_at(&chat.id)?);
     let agent_name =
@@ -246,22 +261,7 @@ fn conversation_view_with_run(
             )
         })
         .transpose()?;
-    let pending_delegation = run.is_none()
-        && chat.requested_by.is_some()
-        && db.conversation_messages(&chat.id)?.iter().any(|message| {
-            matches!(
-                message.status,
-                MessageStatus::Queued | MessageStatus::Sending
-            )
-        });
-    let status = if pending_delegation {
-        ConversationStatus::Queued
-    } else {
-        run.as_ref()
-            .map(|run| serde_json::from_value(run["status"].clone()))
-            .transpose()?
-            .unwrap_or(ConversationStatus::Idle)
-    };
+    let status = conversation_status(db, &chat, run)?;
     let requester = chat
         .requested_by
         .as_ref()
@@ -1322,7 +1322,6 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
     if conversation(db, id)?.agent_id != prepared.agent_id {
         return Ok(());
     }
-    pause_in(db, id, true)?;
     let shown = if error.status < 500 {
         error.message
     } else {
@@ -1335,7 +1334,9 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
             at: now(),
         })?,
         None,
-    )
+    )?;
+    pause_in(db, id, true)?;
+    Ok(())
 }
 
 #[cfg(test)]

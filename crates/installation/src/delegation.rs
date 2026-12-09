@@ -704,26 +704,6 @@ pub(crate) fn wait_result(db: &Db<'_>, chat_id: &str) -> Result<Option<WaitObser
     let chat = db
         .conversation(chat_id)?
         .ok_or_else(|| Error::not_found("The delegated task no longer exists."))?;
-    let result = |status: String, run: Option<&Value>, error: Option<String>| WaitObservation {
-        state: "completed".into(),
-        kind: Some("task_finished".into()),
-        chat_id: Some(chat_id.into()),
-        run_id: chat.run_id.clone(),
-        status: Some(status),
-        paused: Some(chat.paused),
-        error,
-        outcome_status: run
-            .and_then(|run| run["outcome"]["status"].as_str())
-            .map(str::to_owned),
-        waiting_on: run
-            .and_then(|run| run["outcome"]["waitingOn"].as_str())
-            .map(str::to_owned),
-        finished_at: run.and_then(|run| run["finishedAt"].as_i64()),
-        ..Default::default()
-    };
-    if chat.lifecycle != ConversationLifecycle::Active {
-        return Ok(Some(result("deleted".into(), None, None)));
-    }
     if working(db, &chat)? {
         return Ok(None);
     }
@@ -733,12 +713,38 @@ pub(crate) fn wait_result(db: &Db<'_>, chat_id: &str) -> Result<Option<WaitObser
         .map(|id| db.run(id))
         .transpose()?
         .flatten();
-    let view: Chat = serde_json::from_value(chats::view(db, serde_json::to_value(&chat)?)?)?;
-    Ok(Some(result(
-        view.status.as_str().into(),
-        run.as_ref(),
-        task_error(db, &chat, run.as_ref())?,
-    )))
+    ready_task_result(db, &chat, run.as_ref()).map(Some)
+}
+
+pub(crate) fn ready_task_result(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: Option<&Value>,
+) -> Result<WaitObservation> {
+    let deleted = chat.lifecycle != ConversationLifecycle::Active;
+    let run = run.filter(|_| !deleted);
+    let status = if deleted {
+        "deleted"
+    } else {
+        chats::conversation_status(db, chat, run)?.as_str()
+    };
+    Ok(WaitObservation {
+        state: "completed".into(),
+        kind: Some("task_finished".into()),
+        chat_id: Some(chat.id.clone()),
+        run_id: chat.run_id.clone(),
+        status: Some(status.into()),
+        paused: Some(chat.paused),
+        error: task_error(db, chat, run)?,
+        outcome_status: run
+            .and_then(|run| run["outcome"]["status"].as_str())
+            .map(str::to_owned),
+        waiting_on: run
+            .and_then(|run| run["outcome"]["waitingOn"].as_str())
+            .map(str::to_owned),
+        finished_at: run.and_then(|run| run["finishedAt"].as_i64()),
+        ..Default::default()
+    })
 }
 
 /// Every delegated action keeps the requester's live ceiling, including plugin

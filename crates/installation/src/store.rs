@@ -1452,7 +1452,8 @@ mod schema_tests {
         let old = Connection::open(root.path().join("manager.db")).unwrap();
         old.execute_batch(
             "DROP TABLE wait_turn_items; DROP TABLE wait_turn_activity;
-             DROP TABLE wait_observation_sources; PRAGMA user_version=42;",
+             DROP TABLE wait_observation_sources; DROP TABLE wait_dependency_readiness;
+             PRAGMA user_version=42;",
         )
         .unwrap();
         drop(old);
@@ -1465,6 +1466,9 @@ mod schema_tests {
                 )?.exists([])?);
                 assert!(db.0.prepare(
                     "SELECT 1 FROM wait_turn_activity WHERE run_id='masked-run' AND tool_structure_lost=1",
+                )?.exists([])?);
+                assert!(db.0.prepare(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='wait_dependency_readiness'",
                 )?.exists([])?);
                 Ok(())
             })

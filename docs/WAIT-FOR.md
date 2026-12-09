@@ -183,7 +183,9 @@ Une dépendance liée à une conversation conserve les résultats observés avan
 l’échéance, même si le tour demandeur attend encore d’autres résultats. Si la
 conversation cible est restée prête, Cairn utilise la date à laquelle elle
 l’est devenue. Le dernier tour peut être fini alors qu’un réveil ou un
-message reste en attente.
+message reste en attente. L’observation d’une tâche déléguée en pause garde
+l’état constaté lorsqu’elle est devenue prête, même si son tour se termine
+après l’échéance.
 
 ```json
 {

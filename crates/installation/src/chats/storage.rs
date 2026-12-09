@@ -477,6 +477,7 @@ impl Db<'_> {
             previous.paused != c.paused
                 || previous.lifecycle != c.lifecycle
                 || previous.run_id != c.run_id
+                || previous.requested_by.is_some() != c.requested_by.is_some()
                 || previous.wakeup.is_some() != c.wakeup.is_some()
                 || previous.environment_expired != c.environment_expired
         }) {

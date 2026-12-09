@@ -701,10 +701,16 @@ pub(crate) fn refresh_dependency_readiness(
     } else {
         None
     };
-    let task_ready_at = (!crate::delegation::working(db, chat)?).then_some(time);
+    let task_ready = chat.requested_by.is_some() && !crate::delegation::working(db, chat)?;
+    let task_result = task_ready
+        .then(|| crate::delegation::ready_task_result(db, chat, run.as_ref()))
+        .transpose()?
+        .map(|result| serde_json::to_string(&result))
+        .transpose()?;
+    let redact = chat.lifecycle != cairn_contracts::ConversationLifecycle::Active;
     db.0.prepare_cached(
-        "INSERT INTO wait_dependency_readiness(chat_id,run_id,run_ready_at,task_ready_at)
-         VALUES(?1,?2,?3,?4)
+        "INSERT INTO wait_dependency_readiness(chat_id,run_id,run_ready_at,task_ready_at,task_ready_result)
+         VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(chat_id) DO UPDATE SET
            run_id=excluded.run_id,
            run_ready_at=CASE
@@ -714,12 +720,16 @@ pub(crate) fn refresh_dependency_readiness(
            task_ready_at=CASE
              WHEN excluded.task_ready_at IS NOT NULL
              THEN COALESCE(task_ready_at, excluded.task_ready_at)
-             ELSE NULL END
+             ELSE NULL END,
+           task_ready_result=CASE
+             WHEN ?6 OR excluded.task_ready_result IS NULL THEN excluded.task_ready_result
+             ELSE COALESCE(task_ready_result, excluded.task_ready_result) END
          WHERE run_id IS NOT excluded.run_id
            OR (run_ready_at IS NULL) != (excluded.run_ready_at IS NULL)
-           OR (task_ready_at IS NULL) != (excluded.task_ready_at IS NULL)",
+           OR (task_ready_at IS NULL) != (excluded.task_ready_at IS NULL)
+           OR (?6 AND task_ready_result IS NOT excluded.task_ready_result)",
     )?
-    .execute(params![chat.id, chat.run_id, run_ready_at, task_ready_at])?;
+    .execute(params![chat.id, chat.run_id, run_ready_at, task_ready.then_some(time), task_result, redact])?;
     Ok(())
 }
 
@@ -799,20 +809,30 @@ fn persisted_native_result(
     if deadline_elapsed {
         // A conversation can outlast its last turn through queued input or a wakeup.
         // Its own ready clock includes those changes and the lifecycle of the task.
-        let readiness = match condition {
-            WaitCondition::TaskFinished { chat_id } =>
-                db.0.prepare_cached(
+        if let WaitCondition::TaskFinished { chat_id } = condition {
+            let evidence = db.0.prepare_cached(
                     "SELECT CASE WHEN d.chat_id IS NULL THEN max(c.persisted_at,coalesce(r.finished_at,0))
-                                 ELSE d.task_ready_at END
+                                 ELSE d.task_ready_at END, d.task_ready_result
                      FROM conversations c
                      LEFT JOIN wait_dependency_readiness d ON d.chat_id=c.id
                      LEFT JOIN runs r ON r.id=c.run_id
                      WHERE c.id=?",
                 )?
-                .query_row([chat_id], |row| row.get::<_, Option<i64>>(0))
-                .optional()?,
-            WaitCondition::RunFinished { run_id } => {
-                db.0.prepare_cached(
+                .query_row([chat_id], |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<String>>(1)?)))
+                .optional()?;
+            let Some((Some(ready_at), observation)) = evidence else {
+                return Ok(None);
+            };
+            if ready_at > wakeup.wake_at {
+                return Ok(None);
+            }
+            if let Some(observation) = observation {
+                let mut observation = serde_json::from_str(&observation)?;
+                recheck_observation(db, run, &wakeup.id, condition, &mut observation, None);
+                return Ok(Some(observation));
+            }
+        } else if let WaitCondition::RunFinished { run_id } = condition {
+            let readiness = db.0.prepare_cached(
                     "SELECT CASE WHEN d.chat_id IS NULL THEN max(c.persisted_at,coalesce(r.finished_at,0))
                                  ELSE d.run_ready_at END
                      FROM conversations c JOIN runs r ON r.id=c.run_id
@@ -820,12 +840,12 @@ fn persisted_native_result(
                      WHERE c.run_id=?",
                 )?
                 .query_row([run_id], |row| row.get::<_, Option<i64>>(0))
-                .optional()?
+                .optional()?;
+            if let Some(ready_at) = readiness {
+                let timely = ready_at.is_some_and(|at| at <= wakeup.wake_at)
+                    && result.finished_at.is_none_or(|at| at <= wakeup.wake_at);
+                return Ok(timely.then_some(result));
             }
-            _ => None,
-        };
-        if let Some(ready_at) = readiness {
-            return Ok(ready_at.filter(|at| *at <= wakeup.wake_at).map(|_| result));
         }
     }
     let timely = match result.wake_at.or(result.finished_at) {
@@ -1139,18 +1159,38 @@ fn record_group_members(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) -> Re
     if settled(&condition, &results) {
         include_recovering_jobs(db, run, &condition, wakeup.wake_at, &mut results);
         let observed = group_result("completed", &condition, &results);
-        wakeup.progress.observation = Some(observed.clone());
-        record_ready_event(
-            db,
-            text(run, "id"),
-            &wakeup.id,
-            "Wait condition resolved",
-            serde_json::to_value(observed)?,
-            Some(&condition),
-        )?;
-        changed = true;
+        changed |= record_group_completion(db, run, wakeup, &observed)?;
     }
     Ok(changed)
+}
+
+pub(crate) fn record_group_completion(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &mut ChatWakeup,
+    observed: &WaitObservation,
+) -> Result<bool> {
+    if wakeup.progress.observation.is_some()
+        || !matches!(wakeup.condition, Some(WaitCondition::Group { .. }))
+        || observed.state != "completed"
+    {
+        return Ok(false);
+    }
+    if let (Some(members), Some(results)) = (&mut wakeup.members, &observed.members) {
+        for (member, result) in members.iter_mut().zip(results) {
+            member.observation = result.result.as_deref().cloned();
+        }
+    }
+    wakeup.progress.observation = Some(observed.clone());
+    record_ready_event(
+        db,
+        text(run, "id"),
+        &wakeup.id,
+        "Wait condition resolved",
+        serde_json::to_value(observed)?,
+        wakeup.condition.as_ref(),
+    )?;
+    Ok(true)
 }
 
 pub(crate) fn current_observation(

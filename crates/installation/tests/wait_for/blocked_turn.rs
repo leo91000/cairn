@@ -1147,6 +1147,35 @@ async fn a_running_turn_retains_a_partial_group_result_when_its_dependency_resta
 }
 
 #[tokio::test]
+async fn taking_over_a_ready_group_before_the_scheduler_records_its_result_once() {
+    let f = Fixture::new().await;
+    let (first, second) = (f.target().await, f.target().await);
+    let scheduled = f
+        .group(
+            "any",
+            vec![
+                json!({ "type": "run_finished", "runId": first["id"] }),
+                json!({ "type": "run_finished", "runId": second["id"] }),
+            ],
+        )
+        .await
+        .unwrap();
+    let wakeup = &scheduled["wakeup"]["id"];
+    f.age_wait().await;
+    f.set_status(&first, "succeeded").await;
+
+    assert!(f.ready_events().await.is_empty());
+    assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::OK);
+    let ready = f.ready_events().await;
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0]["wakeupId"], *wakeup);
+    assert_eq!(ready[0]["members"][0]["result"]["runId"], first["id"]);
+
+    f.tick().await;
+    assert_eq!(f.ready_events().await, ready);
+}
+
+#[tokio::test]
 async fn retirement_preserves_a_late_job_receipt_outside_the_frozen_group_result() {
     verify_retired_group_receipt(true).await;
 }
