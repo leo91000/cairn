@@ -79,6 +79,7 @@ struct TerminalMetadata {
 }
 
 const DISK_RELEASE_WAIT: Duration = Duration::from_secs(120);
+const NATIVE_START_REFUSAL_FILE: &str = "startup-refusal";
 
 const DISK_WAIT_TIMEOUT: &str =
     "Native disk ownership was not released before the preparation deadline.";
@@ -918,9 +919,15 @@ impl Controller {
     }
 
     fn require_unstarted(&self, id: &str) -> Result<()> {
-        if ["run", "active", "exit", "stopped"]
-            .into_iter()
-            .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)))
+        if [
+            "run",
+            "active",
+            "exit",
+            "stopped",
+            NATIVE_START_REFUSAL_FILE,
+        ]
+        .into_iter()
+        .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)))
         {
             return Ok(());
         }
@@ -977,8 +984,22 @@ impl Controller {
         let preparation =
             disk::Preparation::reserve_on(&self.state, id, space.incoming, filesystem).await?;
         trace.phase(Phase::WorkspaceOwnership);
-        let owner =
-            Arc::new(workspace::execution_ownership(&self.state, text(&plan, "runId")).await?);
+        let owner = match workspace::execution_ownership(&self.state, text(&plan, "runId")).await {
+            Ok(owner) => Arc::new(owner),
+            Err(error) => {
+                if error.code.as_deref() == Some(crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY)
+                {
+                    // This proof covers the physical attempt, including a recovered
+                    // continuation. Its separate turn receipt retains the original cutoff.
+                    atomic_write(
+                        &self.file(id, NATIVE_START_REFUSAL_FILE),
+                        text(&plan, "runId").as_bytes(),
+                    )
+                    .await?;
+                }
+                return Err(error);
+            }
+        };
         // Stop uses this same lock to distinguish a staged plan from a
         // registered attempt, even while global admission is busy.
         let mut active = self.active.lock().await;

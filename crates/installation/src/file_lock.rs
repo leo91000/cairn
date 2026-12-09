@@ -32,7 +32,11 @@ fn acquire(path: &Path, busy: &str, operation: libc::c_int) -> Result<Guard> {
         .mode(0o600)
         .open(path)?;
     if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } != 0 {
-        return Err(Error::conflict(busy));
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            return Err(Error::conflict(busy));
+        }
+        return Err(error.into());
     }
     Ok(Guard(file))
 }

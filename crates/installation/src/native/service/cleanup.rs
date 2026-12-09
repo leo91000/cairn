@@ -147,9 +147,34 @@ impl Controller {
         record_pending(&self.state, id, message).await
     }
 
+    pub(super) async fn native_start_refusal_owner(&self, id: &str) -> Result<Option<String>> {
+        let Some(bytes) =
+            read_attempt_evidence(&self.file(id, NATIVE_START_REFUSAL_FILE), 36, false).await?
+        else {
+            return Ok(None);
+        };
+        let owner = String::from_utf8(bytes).map_err(Error::internal)?;
+        uuid(&owner)?;
+        Ok(Some(owner))
+    }
+
+    pub(super) async fn native_start_refusal(&self, id: &str) -> Option<Value> {
+        self.native_start_refusal_owner(id).await.ok().flatten()?;
+        Some(json!({
+            "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
+            "NativeStartupRefusal": {
+                "attemptId": id,
+                "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+            },
+        }))
+    }
+
     pub(super) async fn stopped_result(&self, id: &str) -> Value {
         let Ok(bytes) = tokio::fs::read(self.file(id, "exit")).await else {
-            return json!({});
+            return self
+                .native_start_refusal(id)
+                .await
+                .unwrap_or_else(|| json!({}));
         };
         let Ok(result) = serde_json::from_slice::<Value>(&bytes) else {
             return json!({});

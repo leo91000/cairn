@@ -1624,6 +1624,12 @@ impl Execution<'_> {
             && (status == RunStatus::Succeeded || !native_replay_refused);
         let error =
             (!error.is_empty()).then(|| run_output::redact(&error, &self.sensitive.snapshot()));
+        // No authenticated wait result identifies this relay exit. Keep the
+        // outcome provisional until DELETE can prove whether startup occurred.
+        let pending_native_fence = status == RunStatus::Failed
+            && !exit.timed_out
+            && !exit.exhausted
+            && saved.native_start_outcome_unknown();
         // A failed run's final status says why it ended when no earlier event did.
         let details = error
             .as_ref()
@@ -1646,6 +1652,44 @@ impl Execution<'_> {
         }
         let id = self.id.clone();
         let deadline = self.checkpoint.deadline();
+        if pending_native_fence {
+            let id = id.clone();
+            let outcome = super::super::checkpoint::Settled {
+                status,
+                summary: patch.summary.clone(),
+                error: error.clone(),
+                finished_at: Some(now()),
+                pending_failure_event: true,
+            };
+            let resume_available = patch.resume_available;
+            let deferred = self
+                .checkpoint
+                .decide(move |saved, db| {
+                    let current = crate::error::required(db.run_state(&id)?, "Run not found")?;
+                    if current.cancel_requested_at.is_some()
+                        || deadline.is_some_and(|deadline| now() >= deadline)
+                        || !saved.native_start_outcome_unknown()
+                    {
+                        return Ok(false);
+                    }
+                    saved.settled = Some(Some(outcome));
+                    db.change_run(
+                        &id,
+                        crate::runs::RunChanges {
+                            status: Some(RunStatus::Queued),
+                            recovery_pending: Some(true),
+                            finished_at: Some(None),
+                            resume_available,
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok(true)
+                })
+                .await?;
+            if deferred {
+                return Ok(());
+            }
+        }
         let exit_timed_out = exit.timed_out;
         s.store
             .transaction(move |db| {

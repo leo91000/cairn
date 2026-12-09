@@ -1068,6 +1068,14 @@ pub(super) async fn resume_clock(
     Ok((sampled, received_at))
 }
 
+pub(super) fn native_workspace_wait_error() -> crate::error::Error {
+    crate::error::Error::unavailable(format!(
+        "{} can accept this execution right now. {}",
+        crate::nodes::placement::NO_CAPACITY,
+        crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE,
+    ))
+}
+
 /// Only the authenticated controller's exact attempt and turn can establish
 /// that a recovered replacement refused admission before sending provider input.
 pub(super) async fn read_native_recovery_refusal(

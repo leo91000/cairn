@@ -9,7 +9,7 @@ use crate::{
     validation::uuid,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::{
@@ -92,30 +92,36 @@ fn startup_rejection(
 }
 
 impl Controller {
-    async fn start(&self) -> Result<()> {
-        let mut response = self
+    async fn start(&self, mut events: impl tokio::io::AsyncWrite + Unpin) -> Result<()> {
+        let unconfirmed = || Error::unavailable("Could not confirm execution startup.");
+        let response = self
             .http
             .post(&self.url)
             .bearer_auth(&self.token)
             .timeout(Duration::from_secs(30))
             .send()
             .await
-            .map_err(|_| Error::unavailable("Execution controller could not start the run."))?;
+            .map_err(|_| unconfirmed())?;
         if !response.status().is_success() {
-            let status = response.status();
-            let mut body = Vec::new();
-            while let Ok(Some(chunk)) = response.chunk().await {
-                if body.len() + chunk.len() > ERROR_BODY_LIMIT {
-                    body.clear();
-                    break;
-                }
-                body.extend_from_slice(&chunk);
+            if response
+                .headers()
+                .contains_key(crate::nodes::transport::NODE_TRANSPORT_UNAVAILABLE_HEADER)
+            {
+                return Err(unconfirmed());
             }
-
-            let error = serde_json::from_slice::<Value>(&body).unwrap_or_default();
-            let reason = error["error"].as_str();
-            let native_refusal = native_preparation_refused(status, reason, error["code"].as_str());
-            let (message, capacity_rejection) = startup_rejection(status, reason, native_refusal);
+            let status = response.status();
+            let body = tokio_util::io::StreamReader::new(
+                response.bytes_stream().map_err(std::io::Error::other),
+            );
+            let body = crate::process::read_bounded(body, ERROR_BODY_LIMIT)
+                .await
+                .map_err(|_| unconfirmed())?;
+            let error: Value = serde_json::from_slice(&body).map_err(|_| unconfirmed())?;
+            let reason = error["error"].as_str().ok_or_else(unconfirmed)?;
+            let native_refusal =
+                native_preparation_refused(status, Some(reason), error["code"].as_str());
+            let (message, capacity_rejection) =
+                startup_rejection(status, Some(reason), native_refusal);
             let message = run_output::redact(&message, std::slice::from_ref(&self.token));
 
             // Only an explicit rejection proves that the native agent never started.
@@ -125,11 +131,12 @@ impl Controller {
                 "message": message,
                 "capacityRejection": capacity_rejection,
                 "nativePreparationRefusal": native_refusal,
+                "nativeWorkspaceRefusal": native_refusal
+                    && error["code"] == crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
             });
 
-            let mut stdout = tokio::io::stdout();
-            stdout.write_all(format!("{event}\n").as_bytes()).await?;
-            stdout.flush().await?;
+            events.write_all(format!("{event}\n").as_bytes()).await?;
+            events.flush().await?;
             return Err(Error::unavailable(message));
         }
         Ok(())
@@ -171,7 +178,7 @@ impl Controller {
         if let Some(turn) = turn {
             return self.run_turn(turn, started).await;
         }
-        self.start().await?;
+        self.start(tokio::io::stdout()).await?;
         if let Some(started) = started {
             started.store(true, Ordering::Relaxed);
         }
@@ -211,7 +218,7 @@ impl Controller {
 
     async fn run_turn(&self, turn: &str, started: Option<&AtomicBool>) -> Result<i32> {
         uuid(turn)?;
-        self.start().await?;
+        self.start(tokio::io::stdout()).await?;
         if let Some(started) = started {
             started.store(true, Ordering::Relaxed);
         }
@@ -745,12 +752,14 @@ async fn collect_completion<T>(
 #[serde(rename_all = "snake_case")]
 pub enum TerminalReason {
     NativeOutputLimit,
+    NativeWorkspaceBusy,
 }
 
 impl TerminalReason {
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::NativeOutputLimit => "Native output exceeded its bounded log budget.",
+            Self::NativeWorkspaceBusy => crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE,
         }
     }
 }
@@ -833,13 +842,14 @@ pub(crate) fn plain_finalization_failure(value: &Value) -> Option<ControllerResu
         .filter(|result| result.finalization_failed)
 }
 
-pub(crate) async fn observe_plain_finalization_failure(
+pub(crate) async fn observe_fence_outcome(
     http: &reqwest::Client,
     url: &str,
     token: &str,
 ) -> Result<Option<ControllerResult>> {
     let value = wait_value(http, url, token, "", None).await?;
-    Ok(plain_finalization_failure(&value))
+    let attempt = url.rsplit('/').next().unwrap_or_default();
+    Ok(native_start_refusal(&value, attempt).or_else(|| plain_finalization_failure(&value)))
 }
 
 async fn wait_result(
@@ -897,7 +907,30 @@ async fn decode_wait_response(response: reqwest::Response) -> Result<Value> {
         .map_err(|_| Error::unavailable("Execution completion connection was interrupted."))
 }
 
+pub(crate) fn native_start_refusal(value: &Value, attempt: &str) -> Option<ControllerResult> {
+    let refusal = &value["NativeStartupRefusal"];
+    (value["StatusCode"] == super::CONTROLLER_INTERRUPTED
+        && matches!(
+            value["FinalizationFailed"],
+            Value::Null | Value::Bool(false)
+        )
+        && matches!(value["PhysicalFinalized"], Value::Null | Value::Bool(false))
+        && value["NativeCleanup"].is_null()
+        && refusal["attemptId"].as_str() == Some(attempt)
+        && refusal["reason"] == crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY)
+        .then_some(ControllerResult {
+            code: super::CONTROLLER_INTERRUPTED,
+            finalization_failed: false,
+            physical_finalized: false,
+            terminal_reason: Some(TerminalReason::NativeWorkspaceBusy),
+            native_cleanup: None,
+        })
+}
+
 fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
+    if let Some(refusal) = native_start_refusal(value, attempt) {
+        return Ok(refusal);
+    }
     if let Some(mut cleanup) = native_cleanup_failure(value, attempt) {
         if value["NativeCleanup"]["retired"] == true {
             cleanup.finalization_failed = false;
@@ -916,7 +949,9 @@ fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
     let physical_finalized =
         value["PhysicalFinalized"] == true && value["FinalizationFailed"] != true;
     let terminal_reason = if code == super::CONTROLLER_FAILED && physical_finalized {
-        serde_json::from_value(value["TerminalReason"].clone()).ok()
+        serde_json::from_value(value["TerminalReason"].clone())
+            .ok()
+            .filter(|reason| *reason == TerminalReason::NativeOutputLimit)
     } else {
         None
     };
@@ -1301,6 +1336,76 @@ mod tests {
         assert!(result.unwrap().is_err());
         assert_eq!(requests, 4);
         assert!(stdout.is_empty() && stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_rejection_requires_a_complete_controller_response() {
+        use axum::{
+            Router,
+            body::{Body, Bytes},
+            http::StatusCode,
+            response::IntoResponse,
+            routing::post,
+        };
+        let busy = || {
+            Error::coded(
+                503,
+                crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE,
+            )
+        };
+        let app = Router::new()
+            .route("/relayed", post(|| async {
+                (StatusCode::SERVICE_UNAVAILABLE, [
+                    (crate::nodes::transport::NODE_TRANSPORT_UNAVAILABLE_HEADER, "1"),
+                ], "{\"error\":\"VM controller unavailable\"}").into_response()
+            }))
+            .route("/malformed", post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "{") }))
+            .route("/interrupted", post(move || async move {
+                let json = Bytes::from(json!({
+                    "error": busy().message, "code": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                }).to_string());
+                let pieces = futures_util::stream::once(async { Ok::<_, std::io::Error>(json) })
+                    .chain(futures_util::stream::once(async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Err(std::io::Error::other("simulated lost response frame"))
+                    }));
+                (StatusCode::SERVICE_UNAVAILABLE, Body::from_stream(pieces)).into_response()
+            }))
+            .route("/workspace", post(move || async move { busy() }))
+            .route("/conflict", post(|| async { Error::conflict("Execution already stopped.") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (path, expected_capacity) in [
+            ("relayed", None),
+            ("malformed", None),
+            ("interrupted", None),
+            ("workspace", Some(true)),
+            ("conflict", Some(false)),
+        ] {
+            let controller = Controller {
+                http: reqwest::Client::new(),
+                url: format!("http://{address}/{path}"),
+                token: "fixture".into(),
+            };
+            let mut events = Vec::new();
+            assert!(
+                controller
+                    .start(&mut events)
+                    .await
+                    .unwrap_err()
+                    .is_unavailable()
+            );
+            if let Some(capacity) = expected_capacity {
+                let event: Value = serde_json::from_slice(&events).unwrap();
+                assert_eq!(event["type"], "runner.start_rejected");
+                assert_eq!(event["nativeWorkspaceRefusal"], capacity);
+            } else {
+                assert!(events.is_empty(), "{path} produced startup evidence");
+            }
+        }
+        server.abort();
     }
 
     #[test]
