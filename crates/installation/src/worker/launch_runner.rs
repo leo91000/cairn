@@ -186,18 +186,33 @@ impl Execution<'_> {
                         (response, false)
                     }
                     _ => {
-                        let attempt = super::super::held::request_tracking_dispatch(
+                        let response = super::super::held::request_tracking_dispatch(
                             self.s,
                             self.run,
                             &held.attempt,
                             &request,
-                            attempted,
-                            (native || wait_input.is_some()).then_some(self.cancel),
+                            super::super::held::RequestControl {
+                                attempted: Some(attempted),
+                                cancel: (native || wait_input.is_some()).then_some(self.cancel),
+                                // Only admission uses the shorter startup cutoff.
+                                deadline: native.then_some(observe_before),
+                            },
                             async || {
                                 if !native && wait_input.is_none() {
                                     return Ok(());
                                 }
-                                authorization.recheck().await?;
+                                if native {
+                                    tokio::time::timeout_at(
+                                        observe_before,
+                                        authorization.recheck(),
+                                    )
+                                    .await
+                                    .map_err(|_| {
+                                        Error::conflict("The native continuation deadline elapsed.")
+                                    })??;
+                                } else {
+                                    authorization.recheck().await?;
+                                }
                                 let require_dispatchable = || {
                                     if self.stopping() {
                                         return Err(Error::conflict(
@@ -245,19 +260,8 @@ impl Execution<'_> {
                                 require_dispatchable()?;
                                 Ok(())
                             },
-                        );
-                        let response = if native {
-                            // A request sent within the startup window may be
-                            // acknowledged later. Only admission uses the short cutoff.
-                            match tokio::time::timeout_at(observe_before, attempt).await {
-                                Ok(response) => response,
-                                Err(_) => Err(Error::conflict(
-                                    "The native continuation deadline elapsed.",
-                                )),
-                            }
-                        } else {
-                            attempt.await
-                        };
+                        )
+                        .await;
                         (response, true)
                     }
                 };

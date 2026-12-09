@@ -456,7 +456,7 @@ describe('scheduled waits', () => {
       settled: false,
     }
     expect(waitProgress(entry.wait, live).observation).toEqual(summary)
-    expect(waitProgress(entry.wait, { ...live, wakeup: { ...scheduled, observation: null } }).observation).toBeUndefined()
+    expect(waitProgress(entry.wait, { ...live, wakeup: scheduled }).observation).toBeUndefined()
     expect(waitProgress(entry.wait).observation).toEqual(receipt)
   })
 

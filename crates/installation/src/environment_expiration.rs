@@ -1421,11 +1421,31 @@ impl Service {
     /// Detaches environments whose interrupted execution has stopped since its expiration.
     pub async fn detach_stopped_environments(&self) -> Result<()> {
         for pending in self.store.list(PENDING).await? {
-            let run = text(&pending, "runId").to_owned();
+            let pending: Pending = serde_json::from_value(pending)?;
+            let run = pending.run_id.clone();
             let preparation = self.worker.run_preparation_lock(&run).await;
             let Ok(_preparation) = preparation.try_lock_owned() else {
                 continue;
             };
+            if self.worker.active.lock().await.contains_key(&run) {
+                continue;
+            }
+            if !pending.cancelled
+                && let Some(turn) = pending.wait_input_turn.as_deref()
+                && let Some(checkpoint) = RunCheckpoint::load(&self.store, &run).await?
+                && checkpoint.launched_turn.as_deref() == Some(turn)
+                && checkpoint.native_start_outcome_unknown()
+            {
+                // Before resetting the checkpoint, let the exact controller
+                // prove whether this continuation reached its provider.
+                if let Err(error) =
+                    crate::recovery::fence_attempt(self, &pending.environment, Some(&checkpoint))
+                        .await
+                {
+                    tracing::warn!(run_id = %run, status = error.status, "Native wait continuation fence pending");
+                    continue;
+                }
+            }
             let active = self.worker.active.lock().await;
             if active.contains_key(&run) {
                 continue;

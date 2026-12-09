@@ -1190,7 +1190,7 @@ pub(super) async fn resume_readiness(
         &request,
         RequestControl {
             cancel: Some(cancel),
-            attempted: None,
+            ..Default::default()
         },
         async || Ok(()),
     )
@@ -1202,8 +1202,7 @@ pub(super) async fn request_tracking_dispatch(
     run: &serde_json::Value,
     expected_attempt: &str,
     request: &crate::background_jobs::protocol::Request,
-    attempted: &mut bool,
-    cancel: Option<&CancellationToken>,
+    control: RequestControl<'_>,
     authorize: impl AsyncFnOnce() -> Result<()>,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
     request_after_preparation(
@@ -1212,19 +1211,17 @@ pub(super) async fn request_tracking_dispatch(
         Some(expected_attempt),
         "environment",
         request,
-        RequestControl {
-            cancel,
-            attempted: Some(attempted),
-        },
+        control,
         authorize,
     )
     .await
 }
 
 #[derive(Default)]
-struct RequestControl<'a> {
-    cancel: Option<&'a CancellationToken>,
-    attempted: Option<&'a mut bool>,
+pub(super) struct RequestControl<'a> {
+    pub cancel: Option<&'a CancellationToken>,
+    pub attempted: Option<&'a mut bool>,
+    pub deadline: Option<Instant>,
 }
 
 async fn request_after_preparation(
@@ -1238,46 +1235,75 @@ async fn request_after_preparation(
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
     use crate::background_jobs::protocol::Request;
     let id = text(run, "id");
-    let saved = RunCheckpoint::load(&s.store, id)
-        .await?
-        .ok_or_else(|| Error::conflict("No active environment."))?;
-    let attempt = saved
-        .runner_id()
-        .ok_or_else(|| Error::conflict("No active environment."))?;
-    require_attempt(&saved, expected_attempt)?;
-    let url = crate::nodes::transport::url_for_node(
-        s,
-        saved.node_id.as_ref().and_then(|value| value.as_deref()),
-    );
-    let dispatch = s
-        .http
-        .post(format!("{url}/runs/{attempt}/{route}"))
-        .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
-        .json(request)
-        .timeout(if matches!(request, Request::ResumeTurn { .. }) {
-            Duration::from_secs(60)
-        } else {
-            ENVIRONMENT_REQUEST_TIMEOUT
-        });
+    let RequestControl {
+        cancel,
+        attempted,
+        deadline,
+    } = control;
+    let deadline_elapsed = || Error::conflict("The native continuation deadline elapsed.");
+    let prepare = async {
+        let saved = RunCheckpoint::load(&s.store, id)
+            .await?
+            .ok_or_else(|| Error::conflict("No active environment."))?;
+        let attempt = saved
+            .runner_id()
+            .ok_or_else(|| Error::conflict("No active environment."))?;
+        require_attempt(&saved, expected_attempt)?;
+        let url = crate::nodes::transport::url_for_node(
+            s,
+            saved.node_id.as_ref().and_then(|value| value.as_deref()),
+        );
+        let dispatch = s
+            .http
+            .post(format!("{url}/runs/{attempt}/{route}"))
+            .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
+            .json(request)
+            .timeout(if matches!(request, Request::ResumeTurn { .. }) {
+                Duration::from_secs(60)
+            } else {
+                ENVIRONMENT_REQUEST_TIMEOUT
+            });
+        Ok::<_, Error>((dispatch, attempt.to_owned()))
+    };
+    let (dispatch, attempt) = if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, prepare)
+            .await
+            .map_err(|_| deadline_elapsed())??
+    } else {
+        prepare.await?
+    };
+    // Dropping the writer's reply cannot cancel an enqueued transaction.
+    // Resolve the launch claim before enforcing the transport deadline again.
     on_dispatch().await?;
-    let RequestControl { cancel, attempted } = control;
     let response = async move {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(deadline_elapsed());
+        }
         // A cancellation that wins before this future is polled leaves the
         // request unsent even though the checkpoint was already published.
         if let Some(attempted) = attempted {
             *attempted = true;
         }
-        environment_response(dispatch, id, attempt, request).await
+        environment_response(dispatch, id, &attempt, request).await
     };
-    if let Some(cancel) = cancel {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(Error::conflict("Execution stopped during native continuation.")),
-            () = s.shutdown.cancelled() => Err(Error::conflict("Execution stopped during retained continuation.")),
-            result = response => result,
+    let observe = async {
+        if let Some(cancel) = cancel {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => Err(Error::conflict("Execution stopped during native continuation.")),
+                () = s.shutdown.cancelled() => Err(Error::conflict("Execution stopped during retained continuation.")),
+                result = response => result,
+            }
+        } else {
+            response.await
         }
+    };
+    if let Some(deadline) = deadline {
+        tokio::time::timeout_at(deadline, observe)
+            .await
+            .map_err(|_| deadline_elapsed())?
     } else {
-        response.await
+        observe.await
     }
 }
 

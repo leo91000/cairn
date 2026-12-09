@@ -1033,7 +1033,7 @@ impl RunCheckpoint {
             .is_some_and(|failure| !failure.consumed)
     }
 
-    pub(super) fn native_start_outcome_unknown(&self) -> bool {
+    pub(crate) fn native_start_outcome_unknown(&self) -> bool {
         self.prepared()
             .is_some_and(|plan| plan["backend"] == "native")
             && self.isolated()
