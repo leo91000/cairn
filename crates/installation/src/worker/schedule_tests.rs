@@ -185,6 +185,11 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
     };
 
     let receipt_from_wait = matches!(case, BusyWorkspaceRecovery::RestartWait);
+    let recovery_budget = matches!(
+        case,
+        BusyWorkspaceRecovery::RestartWait | BusyWorkspaceRecovery::RestartDelete
+    )
+    .then_some(60_000);
     let receipt = move |attempt: String, includes_proof: bool| {
         let mut receipt = json!({ "StatusCode": crate::runner::CONTROLLER_INTERRUPTED });
         if includes_proof {
@@ -244,7 +249,7 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
             )?;
             let mut saved = RunCheckpoint::from_value(json!({
                 "runnerId": saved_attempt, "prepared": { "backend": "native", "isolated": true },
-                "launched": true, "remainingMs": null, "controllerRecoveries": count,
+                "launched": true, "remainingMs": recovery_budget, "controllerRecoveries": count,
                 "launchedTurn": "next-input", "launchedTurnBefore": prior_input,
                 "antigravityControllerTurn": "wire-turn",
                 "pendingPaidAdmission": (count > 0).then(|| json!({ "attempt": saved_attempt, "controller": true })),
@@ -323,6 +328,17 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
         (count > 0).then_some(attempt.as_str())
     );
     assert!(saved.capacity_retry_at.is_some_and(|retry| retry > now()));
+    if let Some(budget) = recovery_budget {
+        let remaining = saved.remaining_ms.flatten().unwrap();
+        assert!((1..=budget).contains(&remaining));
+        let after_capacity_delay = saved.capacity_retry_at.unwrap() + 60_000;
+        // A restart beginning after the capacity wait gets only the remaining
+        // budget. The preceding attempt's deadline has already been settled.
+        assert_eq!(
+            saved.recovery_deadline_at(after_capacity_delay),
+            Some(after_capacity_delay + remaining)
+        );
+    }
     assert_eq!(saved.launched_turn.as_deref(), Some("earlier-input"));
     let mut plan = json!({ "execution": service.store.run(&run).await.unwrap()["chatExecution"] });
     saved.authorize_antigravity_input(&mut plan, true).unwrap();

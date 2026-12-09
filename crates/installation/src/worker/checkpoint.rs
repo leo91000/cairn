@@ -303,6 +303,8 @@ pub struct Settled {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub finished_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_failure_event: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -356,6 +358,7 @@ impl Settled {
             summary: Some(summary.to_owned()),
             error: Some(summary.to_owned()),
             finished_at: Some(now()),
+            pending_failure_event: false,
         }
     }
 
@@ -366,6 +369,7 @@ impl Settled {
             summary: Some(run.summary.clone()),
             error: None,
             finished_at: run.finished_at,
+            pending_failure_event: false,
         }
     }
 
@@ -380,6 +384,19 @@ impl Settled {
             retry: (self.status == RunStatus::Cancelled).then_some(None),
             ..Default::default()
         }
+    }
+
+    pub(super) fn publish_status(&self, db: &Db<'_>, id: &str) -> Result<()> {
+        let details = self
+            .error
+            .as_ref()
+            .map(|message| serde_json::json!({ "error": { "message": message } }));
+        db.event(
+            id,
+            &cairn_contracts::EventKind::Status,
+            self.status.as_str(),
+            details.as_ref(),
+        )
     }
 }
 

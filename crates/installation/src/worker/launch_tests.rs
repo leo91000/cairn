@@ -1493,6 +1493,11 @@ async fn native_stop_with_an_interrupted_body_can_read_the_proof_again() {
     check_ambiguous_native_relay_exit(NativeFence::InterruptedReply).await;
 }
 
+#[tokio::test]
+async fn native_stop_with_a_lost_reply_can_read_the_proof_after_lease_expiry() {
+    check_ambiguous_native_relay_exit(NativeFence::LostReply).await;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NativeFence {
     Refused,
@@ -1500,9 +1505,11 @@ enum NativeFence {
     TimedOut,
     DeadlineDuringFence,
     InterruptedReply,
+    LostReply,
 }
 
 async fn check_ambiguous_native_relay_exit(case: NativeFence) {
+    use crate::{attempt_fixture::StoreAttemptFixture, run_fixture::DbRunFixture};
     use axum::{
         Json, Router,
         extract::Path as RoutePath,
@@ -1513,6 +1520,7 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
     use std::sync::atomic::{AtomicBool, Ordering};
     let delete_seen = Arc::new(AtomicBool::new(false));
     let can_read_proof = delete_seen.clone();
+    let reread_after_stop = matches!(case, NativeFence::InterruptedReply | NativeFence::LostReply);
     let refusal = |attempt: String| {
         Json(json!({
             "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
@@ -1525,7 +1533,7 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
         .route(
             "/runs/{id}/wait",
             post(move |RoutePath(attempt): RoutePath<String>| async move {
-                if case == NativeFence::InterruptedReply && can_read_proof.load(Ordering::SeqCst) {
+                if reread_after_stop && can_read_proof.load(Ordering::SeqCst) {
                     return refusal(attempt).into_response();
                 }
                 StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -1537,6 +1545,7 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
                 delete_seen.store(true, Ordering::SeqCst);
                 match case {
                     NativeFence::InterruptedReply => (StatusCode::OK, "{").into_response(),
+                    NativeFence::LostReply => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                     NativeFence::WrongAttempt => refusal(crate::config::id()).into_response(),
                     _ => refusal(attempt).into_response(),
                 }
@@ -1547,7 +1556,7 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let timed_out = case == NativeFence::TimedOut;
     let deadline_during_fence = case == NativeFence::DeadlineDuringFence;
-    let expects_wait = matches!(case, NativeFence::Refused | NativeFence::InterruptedReply);
+    let expects_wait = case == NativeFence::Refused || reread_after_stop;
     let root = tempfile::tempdir().unwrap();
     let (original, mut run) = preparation_fixture(root.path()).await;
     let mut service = (*original).clone();
@@ -1555,6 +1564,19 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
     let service = Arc::new(service);
     let id = text(&run, "id").to_owned();
     let attempt = crate::config::id();
+    if case == NativeFence::LostReply {
+        service
+            .store
+            .put_attempt_fixture(json!({
+                "id": attempt, "runId": id, "nodeId": nodes::LOCAL_NODE_ID, "leaseRequired": true,
+            }))
+            .await
+            .unwrap();
+        service.node_lease_deadlines.lock().await.insert(
+            attempt.clone(),
+            tokio::time::Instant::now() - Duration::from_secs(30),
+        );
+    }
     let prepared = json!({ "backend": "native", "isolated": true });
     let workspace = Workspace {
         prepared: prepared.clone(),
@@ -1612,7 +1634,7 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
         )
         .await
         .unwrap();
-    let checkpoint = if case == NativeFence::InterruptedReply {
+    let checkpoint = if reread_after_stop {
         // Simulate recovery after the manager saved its provisional outcome.
         let saved = RunCheckpoint::load(&service.store, &id)
             .await
@@ -1666,6 +1688,16 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
             "Process exited with status 143."
         };
         assert_eq!(run.error.as_deref(), Some(error));
+        let failures = service
+            .store
+            .read(move |db| db.events_fixture(&id, 0, 100))
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| event["type"] == "status" && event["text"] == "failed")
+            .collect::<Vec<_>>();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0]["payload"]["error"]["message"], error);
     }
     service.shutdown.cancel();
     server.abort();

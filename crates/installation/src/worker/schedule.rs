@@ -1367,10 +1367,19 @@ fn settle_workspace_refusal(
     {
         let timeout = Settled::failure(RunStatus::Failed, "Run exceeded its time limit.");
         db.change_run(id, timeout.run_changes())?;
+        timeout.publish_status(db, id)?;
         saved.settled = Some(Some(timeout));
         saved.capacity_retry_at = None;
         saved.store_in(db, id)?;
         return Ok(true);
+    }
+    if let Some(deadline) = saved.recovery_deadline_ms.take() {
+        let remaining = deadline.saturating_sub(at);
+        let remaining = saved
+            .remaining_ms
+            .flatten()
+            .map_or(remaining, |budget| budget.min(remaining));
+        saved.remaining_ms = Some(Some(remaining));
     }
     saved.settled = Some(None);
     let retry = saved.restore_capacity_rejection(&state);
@@ -1614,6 +1623,14 @@ fn finish_recovery_in(
                 patch.boundary = Some(json!({"outcome": null}));
             }
             db.change_run(id, patch)?;
+            if settled.pending_failure_event && current.recovery_pending {
+                settled.publish_status(db, id)?;
+                let mut saved = checkpoint.clone();
+                let mut published = settled.clone();
+                published.pending_failure_event = false;
+                saved.settled = Some(Some(published));
+                saved.store_in(db, id)?;
+            }
             return Ok(false);
         }
         let disk_failure_before_expiry = checkpoint.confirmed_disk_failure_before_expiry();

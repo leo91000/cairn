@@ -391,9 +391,7 @@ async fn fence_attempt_authorized(
                     &authorize,
                     settled_status,
                     may_defer,
-                    checkpoint
-                        .as_ref()
-                        .and_then(|saved| saved.native_recovery_turn.as_deref()),
+                    checkpoint.as_ref(),
                 )
                 .await?
             }
@@ -723,7 +721,7 @@ async fn fence_runner(
     authorize: &crate::authorization::Authorization,
     settled_status: Option<RunStatus>,
     may_defer: bool,
-    turn: Option<&str>,
+    checkpoint: Option<&RunCheckpoint>,
 ) -> Result<FencedCleanup> {
     authorize.recheck().await?;
     if runner_url.is_empty() {
@@ -734,6 +732,7 @@ async fn fence_runner(
     let credential = secret(&s.config.data_dir, "runner-secret").await?;
     authorize.recheck().await?;
     let url = format!("{runner_url}/runs/{attempt}");
+    let turn = checkpoint.and_then(|saved| saved.native_recovery_turn.as_deref());
     let delete_url = turn.map_or_else(|| url.clone(), |turn| format!("{url}?turn={turn}"));
     let response = s
         .http
@@ -743,11 +742,12 @@ async fn fence_runner(
         .send()
         .await;
     let mut cleanup = None;
+    let mut incomplete_reply = false;
     let confirmed = match response {
         Ok(response) if response.status().is_success() => {
             let expects_body = response.status() == reqwest::StatusCode::OK;
             let body = response.json::<Value>().await;
-            let incomplete_reply = expects_body && body.is_err();
+            incomplete_reply = expects_body && body.is_err();
             if let Ok(value) = body {
                 cleanup = crate::runner::native_cleanup_failure(&value, attempt)
                     .or_else(|| crate::runner::native_start_refusal(&value, attempt));
@@ -779,18 +779,6 @@ async fn fence_runner(
                     .unwrap_or(false)
             {
                 return Ok(FencedCleanup::FlushedNative);
-            } else if cleanup.is_none() && (settled_status.is_some() || incomplete_reply) {
-                // DELETE can acknowledge the stop before the outcome arrives.
-                // Its plain wait still carries exact startup or flush evidence.
-                authorize.recheck().await?;
-                cleanup = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    crate::runner::observe_fence_outcome(&s.http, &url, &credential),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .flatten();
             }
             true
         }
@@ -800,6 +788,31 @@ async fn fence_runner(
         return Err(Error::unavailable(
             "Waiting for the previous VM execution lease to expire.",
         ));
+    }
+    let observe_outcome = if confirmed {
+        settled_status.is_some() || incomplete_reply
+    } else {
+        checkpoint
+            .and_then(RunCheckpoint::prepared)
+            .is_some_and(|plan| plan["backend"] == "native")
+    };
+    if cleanup.is_none() && observe_outcome {
+        // A stop response can be interrupted. After lease expiry, only proof
+        // that this exact attempt never started can amend the existing outcome.
+        authorize.recheck().await?;
+        cleanup = tokio::time::timeout(
+            Duration::from_secs(2),
+            crate::runner::observe_fence_outcome(&s.http, &url, &credential),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .filter(|result| {
+            confirmed
+                || result.terminal_reason
+                    == Some(crate::runner::TerminalReason::NativeWorkspaceBusy)
+        });
     }
     Ok(cleanup.map_or(FencedCleanup::Clear, FencedCleanup::Failed))
 }

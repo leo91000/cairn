@@ -1688,6 +1688,7 @@ impl Execution<'_> {
                         summary: patch.summary,
                         error: error.clone(),
                         finished_at: Some(now()),
+                        pending_failure_event: true,
                     }));
                     saved.store_in(db, &id)?;
                     db.change_run(
