@@ -194,6 +194,15 @@ pub(crate) fn working(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
     if chat.lifecycle != ConversationLifecycle::Active || chat.paused {
         return Ok(false);
     }
+    let run = chat
+        .run_id
+        .as_deref()
+        .map(|id| db.run_state(id))
+        .transpose()?
+        .flatten();
+    if run.as_ref().is_some_and(|run| run.recovery_pending) {
+        return Ok(true);
+    }
     if chat.wakeup.is_some()
         && chat.environment_expired
         && let Some(id) = chat.run_id.as_deref()
@@ -203,15 +212,7 @@ pub(crate) fn working(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
         return Ok(RunStatus::of(&run).is_some_and(RunStatus::is_active));
     }
     let pending = db.has_pending_messages(&chat.id)?;
-    Ok(chat.wakeup.is_some()
-        || pending
-        || chat
-            .run_id
-            .as_deref()
-            .map(|id| db.run_state(id))
-            .transpose()?
-            .flatten()
-            .is_some_and(|run| run.status.is_active()))
+    Ok(chat.wakeup.is_some() || pending || run.is_some_and(|run| run.status.is_active()))
 }
 
 /// The target agent, which must not reach anything the requester's agent cannot.

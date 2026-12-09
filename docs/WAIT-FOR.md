@@ -389,6 +389,8 @@ Un nouveau message démarre un nouvel environnement.
 À la lecture de l’attente et de son historique, Cairn vérifie les accès actuels
 à chaque résultat enregistré. Pour un plugin, la vérification porte sur les
 instances autorisées à produire ce résultat et sur l’origine observée du projet.
+Si ces accès changent, le flux renouvelle l’historique affiché par le web et
+Android, y compris après une reconnexion au même curseur.
 Cairn charge l’observation autorisée pour l’agent au lancement. Les métadonnées
 du run gardent le motif de reprise. Un changement d’accès pendant la préparation
 bloque le plan avant son envoi.

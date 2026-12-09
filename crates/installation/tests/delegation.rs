@@ -898,6 +898,61 @@ async fn a_requester_keeps_the_result_when_its_task_unpauses_after_the_deadline(
     verify_paused_requester_task_wait(PausedTaskChange::Resumes).await;
 }
 
+#[tokio::test]
+async fn a_requester_waits_for_its_childs_recovery_to_settle() {
+    let f = Fixture::new(true).await;
+    let requester = f.conversation(MAIN_AGENT_ID).await;
+    let delegated = f
+        .delegate(&requester, json!({ "task": "Review" }))
+        .await
+        .unwrap();
+    let child = text(&delegated, "chatId");
+    let turn = f.running(child).await;
+    let wait = wait_for::schedule(
+        &f.s,
+        &requester.token,
+        &json!({
+            "conditions": [{ "type": "task_finished", "chatId": child }],
+            "reason": "Wait for the review", "timeoutSeconds": 60,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wait["deferred"], true);
+    f.finish(&requester).await;
+    f.s.store
+        .change_run(
+            &turn.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                finished_at: Some(Some(now())),
+                recovery_pending: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let waiting = f.s.chat_detail(&requester.chat).await.unwrap();
+    assert_eq!(waiting["run"]["status"], "succeeded");
+    assert!(waiting["wakeup"]["observation"].is_null());
+
+    f.s.store
+        .change_run(
+            &turn.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Failed),
+                recovery_pending: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let observation = f.resumed_observation(&requester.run).await;
+    assert_eq!(observation["status"], "failed");
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PausedTaskChange {
     None,

@@ -195,6 +195,7 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
             } else if version != DATABASE_VERSION {
                 return Err(Error::bad("Unsupported installation database version."));
             }
+            tx.execute_batch(include_str!("wait_history_authority.sql"))?;
             tx.commit()?;
         }
         writer.pragma_update(None, "foreign_keys", true)?;
@@ -1451,10 +1452,22 @@ mod schema_tests {
         drop(store);
 
         let old = Connection::open(root.path().join("manager.db")).unwrap();
+        let history_triggers = old
+            .prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'wait_history_*'")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for trigger in history_triggers {
+            old.execute_batch(&format!("DROP TRIGGER \"{trigger}\""))
+                .unwrap();
+        }
         old.execute_batch(
             "DROP TABLE wait_turn_items; DROP TABLE wait_turn_activity;
              DROP TABLE wait_observation_sources; DROP TABLE wait_dependency_changes;
              DROP INDEX wait_conditions_target_run; DROP INDEX wait_conditions_target_chat;
+             DROP INDEX events_wait_history;
              PRAGMA user_version=42;",
         )
         .unwrap();
@@ -1471,6 +1484,9 @@ mod schema_tests {
                 )?.exists([])?);
                 assert!(db.0.prepare(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='wait_dependency_changes'",
+                )?.exists([])?);
+                assert!(db.0.prepare(
+                    "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='wait_history_plugin_instances_update'",
                 )?.exists([])?);
                 Ok(())
             })

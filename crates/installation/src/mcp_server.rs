@@ -909,7 +909,7 @@ pub(crate) fn run_timeline(
     use cairn_contracts::{TimelineContent, TimelineCursor, TimelineEntryPage, TimelinePreview};
     const PREVIEW_BYTES: usize = 1024;
     let (first, newest) = crate::live::event_bounds(db, run)?;
-    let history = format!("v2:{run}:{first}");
+    let history = crate::live::history_token(db, run, first)?;
     let changes = input.changes.as_ref();
     if changes.is_some_and(|cursor| cursor.history != history || cursor.revision > newest) {
         return Err(Error::conflict(
@@ -1055,7 +1055,7 @@ pub(crate) fn run_history(db: &Db<'_>, id: &str, after: i64) -> Result<Value> {
     let history = cairn_contracts::RunHistoryOutput {
         run,
         events,
-        history: format!("v2:{id}:{first}"),
+        history: crate::live::history_token(db, id, first)?,
         next_after: next,
         has_more: newest > next,
     };

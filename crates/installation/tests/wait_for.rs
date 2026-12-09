@@ -267,6 +267,116 @@ async fn run_wait_survives_restart_and_only_resumes_after_target_completion() {
 }
 
 #[tokio::test]
+async fn reconnect_revalidates_saved_wait_history_after_revoking_the_plugin_instance() {
+    verify_wait_history_reconnect(false).await;
+}
+
+#[tokio::test]
+async fn reconnect_revalidates_saved_wait_history_after_changing_the_project_origin() {
+    verify_wait_history_reconnect(true).await;
+}
+
+async fn verify_wait_history_reconnect(change_origin: bool) {
+    use axum::{body::Body, http::StatusCode};
+    use cairn_installation::auth::{InstallationIdentity, InstallationRole};
+    use http_body_util::BodyExt;
+
+    async fn batch(f: &Fixture, query: &str) -> (i64, Value) {
+        let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+        let request = common::request("GET", &format!("/api/chats/{}/stream?{query}", f.chat))
+            .extension(InstallationIdentity::trusted(
+                InstallationRole::Owner,
+                "fixture-owner",
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let response = common::send(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buffer = String::new();
+            loop {
+                let frame = stream.frame().await.unwrap().unwrap();
+                if let Ok(data) = frame.into_data() {
+                    buffer.push_str(std::str::from_utf8(&data).unwrap());
+                }
+                while let Some(end) = buffer.find("\n\n") {
+                    let frame: String = buffer.drain(..end + 2).collect();
+                    if !frame.lines().any(|line| line == "event: batch") {
+                        continue;
+                    }
+                    let cursor = frame
+                        .lines()
+                        .find_map(|line| line.strip_prefix("id: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    let payload = frame
+                        .lines()
+                        .find_map(|line| line.strip_prefix("data: "))
+                        .unwrap();
+                    return (cursor, serde_json::from_str(payload).unwrap());
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let f = Fixture::new().await;
+    f.github_state("completed", Some("success"), 0);
+    let ready = f.schedule(f.github_condition()).await;
+    assert_eq!(ready["deferred"], false);
+    assert_eq!(ready["observation"]["state"], "completed");
+    let (cursor, initial) = batch(&f, "window=1").await;
+    let previous = initial["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["type"] == "chat.wait_ready")
+        .unwrap();
+    assert_eq!(previous["payload"]["state"], "completed");
+    let event_id = previous["id"].clone();
+
+    if change_origin {
+        let project = f.project.clone();
+        f.s.store
+            .transaction(move |db| {
+                db.0.execute(
+                    "UPDATE projects SET origin=? WHERE id=?",
+                    ["https://github.com/fixture/different.git", &project],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    } else {
+        let mut instance = connections::get(&f.s, "github", &f.instance).await.unwrap();
+        instance.enabled = false;
+        instance.revision = id();
+        f.s.store
+            .transaction(move |db| db.save_plugin_instance(&instance))
+            .await
+            .unwrap();
+    }
+
+    let history = initial["history"].as_str().unwrap();
+    let (latest_cursor, resumed) =
+        batch(&f, &format!("window=1&after={cursor}&history={history}")).await;
+    assert_eq!(latest_cursor, cursor);
+    assert_eq!(resumed["reset"], true);
+    assert_ne!(resumed["history"], initial["history"]);
+    let refreshed = resumed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["id"] == event_id)
+        .unwrap();
+    assert_eq!(refreshed["payload"]["state"], "unavailable");
+    assert!(refreshed["payload"]["pluginResult"].is_null());
+}
+
+#[tokio::test]
 async fn installation_access_can_wait_for_another_agents_run() {
     let f = Fixture::new().await;
     let agent =

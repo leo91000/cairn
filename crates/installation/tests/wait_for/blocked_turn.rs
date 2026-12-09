@@ -1280,6 +1280,60 @@ async fn a_run_dependency_keeps_its_on_time_result_after_new_work() {
 }
 
 #[tokio::test]
+async fn run_wait_records_recovery_failure_instead_of_the_provisional_success() {
+    verify_run_dependency_after_recovery(cairn_contracts::RunStatus::Failed).await;
+}
+
+#[tokio::test]
+async fn run_wait_records_success_when_recovery_releases_unchanged_status() {
+    verify_run_dependency_after_recovery(cairn_contracts::RunStatus::Succeeded).await;
+}
+
+async fn verify_run_dependency_after_recovery(status: cairn_contracts::RunStatus) {
+    let f = Fixture::new().await;
+    let target = f.target().await;
+    let target_id = text(&target, "id");
+    f.schedule(json!({ "type": "run_finished", "runId": target_id }))
+        .await;
+    f.finish().await;
+    f.s.chat_pause(&f.chat, true).await.unwrap();
+
+    f.s.store
+        .change_run(
+            target_id,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                finished_at: Some(Some(now())),
+                recovery_pending: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(f.s.conversation_boundary(&f.chat).await.unwrap()["wakeup"]["observation"].is_null());
+
+    f.s.store
+        .change_run(
+            target_id,
+            cairn_installation::runs::RunChanges {
+                status: Some(status),
+                recovery_pending: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut paused = f.s.conversation_boundary(&f.chat).await.unwrap();
+    paused["wakeup"]["wakeAt"] = now().into();
+    f.s.store.save_conversation_boundary(paused).await.unwrap();
+    f.s.chat_pause(&f.chat, false).await.unwrap();
+    assert_eq!(f.tick().await["run"]["status"], "queued");
+    let observation: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
+    assert_eq!(observation["state"], "completed");
+    assert_eq!(observation["status"], status.as_str());
+}
+
+#[tokio::test]
 async fn replacing_a_target_wakeup_with_a_message_does_not_finish_the_dependency() {
     let f = Fixture::new().await;
     let target = f.target().await;

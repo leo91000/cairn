@@ -848,7 +848,7 @@ fn finished_run_result(db: &Db<'_>, run_id: &str) -> Result<Option<WaitObservati
     // A conversation continues while input waits: after a success, or after a
     // failure that no longer pauses it (ADR-0091). A turn stopped to resume its
     // wait continues too.
-    let finished = if status.is_active() {
+    let finished = if status.is_active() || target["recoveryPending"] == true {
         false
     } else if let Some(chat) = db.conversation_for_run(run_id)? {
         run_dependency_finished(db, &chat, &target, status)?

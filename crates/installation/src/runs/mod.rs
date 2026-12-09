@@ -580,7 +580,10 @@ impl Db<'_> {
             if let Some(boundary) = boundary {
                 self.write_run_boundary(id, &boundary)?;
             }
-            if state.status != previous_state.status || retirement_changed {
+            if state.status != previous_state.status
+                || state.recovery_pending != previous_state.recovery_pending
+                || retirement_changed
+            {
                 crate::waits::mark_run_dependency_changed(self, id)?;
             }
             Ok(state)
