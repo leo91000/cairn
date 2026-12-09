@@ -576,9 +576,13 @@ pub(super) fn continue_run(
     if checkpoint.antigravity_replay_refused(Some(&execution.message_id)) {
         return Err(Error::conflict(crate::antigravity::FRESH_INPUT_MESSAGE));
     }
-    if checkpoint.native_replay_refused()
-        && run["chatExecution"]["messageId"].as_str() == Some(execution.message_id.as_str())
-    {
+    let same_input = run["chatExecution"]["messageId"] == execution.message_id;
+    if same_input && checkpoint.wait_launch_claimed(run) {
+        return Err(Error::conflict(
+            crate::worker::checkpoint::WAIT_CONTINUATION_UNCERTAIN_MESSAGE,
+        ));
+    }
+    if same_input && checkpoint.native_replay_refused() {
         return Err(Error::conflict(
             crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
         ));

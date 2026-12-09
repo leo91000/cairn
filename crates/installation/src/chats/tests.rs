@@ -933,6 +933,48 @@ async fn an_unknown_paid_retry_cannot_switch_engines_while_waiting_for_an_accoun
 }
 
 #[tokio::test]
+async fn a_dispatched_wait_cannot_replay_when_switching_coding_agents() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "failed",
+                "sessionId": "saved-session", "waitInputId": "wake",
+                "error": "You've hit your individual spend limit",
+                "chatExecution": { "messageId": "wake", "text": "Continue from the receipt", "attachments": [] },
+                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
+            }))?;
+            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                "nativeProvenanceUnknown": false,
+            }))?;
+            db.save_checkpoint_boundary(
+                "run",
+                &json!({ "launched": true, "launchedTurn": "wake", "prepared": { "cwd": "/saved" } }),
+            )?;
+            let chat = db.conversation_boundary("chat")?.unwrap();
+            let mut replacement = run.clone();
+            replacement["snapshot"]["agent"]["provider"] = "codex".into();
+            let eligible = super::coding_agent::provider_blocked(db, &run)?;
+            let accepted = continue_run(
+                db,
+                &chat,
+                &run,
+                &replacement,
+                serde_json::from_value(run["chatExecution"].clone())?,
+            )
+            .is_ok();
+            assert_eq!((eligible, accepted), (false, false));
+            assert_eq!(db.run("run")?.unwrap(), run);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_paused_takeover_still_fences_steering_when_its_wakeup_is_replaced() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();

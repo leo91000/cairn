@@ -3,7 +3,7 @@ mod terminal_tests;
 
 pub(crate) const PREPARED_BEFORE_PLACEMENT: &str = "preparedBeforePlacement";
 
-pub(super) const WAIT_CONTINUATION_UNCERTAIN_MESSAGE: &str =
+pub(crate) const WAIT_CONTINUATION_UNCERTAIN_MESSAGE: &str =
     "The wait continuation may already have run. Check its effects before repeating any work.";
 
 use crate::{

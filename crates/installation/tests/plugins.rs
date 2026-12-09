@@ -1842,6 +1842,111 @@ async fn a_queued_plugin_delivery_survives_replacing_the_stopped_turns_wait() {
 }
 
 #[tokio::test]
+async fn stopping_a_dispatched_wait_keeps_a_queued_plugins_reply_open() {
+    let (_root, s, connection) = fixture().await;
+    let (chat, run, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.store.run(&run).await.unwrap()["chatExecution"]["messageId"],
+        wakeup
+    );
+    s.store
+        .save_checkpoint_boundary(
+            &run,
+            json!({ "launched": true, "launchedTurn": wakeup, "completed": false }),
+        )
+        .await
+        .unwrap();
+    s.store
+        .change_run(
+            &run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                recovery_pending: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let event = plugin_message(&connection, "501");
+    let receipt = work::submit(
+        &s,
+        &context(&connection, &event),
+        &json!({ "text": "Also check the logs" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt["chatId"], chat);
+    let message = text(&receipt, "messageId");
+    let delivery = common::plugin_deliveries(&s.store)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|delivery| delivery["id"] == message)
+        .unwrap();
+
+    let app = cairn_installation::http::router(s.clone()).await.unwrap();
+    let stop = common::request("POST", &format!("/api/chats/{chat}/stop"))
+        .extension(cairn_installation::auth::InstallationIdentity::trusted(
+            cairn_installation::auth::InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(common::send(&app, stop).await.status(), StatusCode::OK);
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(s.store.run(&run).await.unwrap()["status"], "cancelled");
+    assert!(
+        s.chat_detail(&chat).await.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["id"] == message && entry["status"] == "queued" })
+    );
+    let pending = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap();
+    assert!(pending.is_none(), "{pending:?}");
+
+    s.chat_pause(&chat, false).await.unwrap();
+    s.chat_tick(&std::collections::HashSet::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.store.run(&run).await.unwrap()["chatExecution"]["messageId"],
+        message
+    );
+    s.chat_acknowledge(&run, message).await.unwrap();
+    s.store
+        .event(
+            &run,
+            &EventKind::ItemCompleted,
+            "The logs are clean",
+            Some(json!({ "item": { "type": "agent_message", "text": "The logs are clean" } })),
+        )
+        .await
+        .unwrap();
+    s.store
+        .event(&run, &EventKind::TurnCompleted, "", None)
+        .await
+        .unwrap();
+    let reply = common::plugin_reply(&s, &connection, &delivery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (reply.text.as_str(), reply.status),
+        ("The logs are clean", "completed")
+    );
+}
+
+#[tokio::test]
 async fn replies_export_only_the_correlated_completed_turn_and_revoke_immediately() {
     let (_root, s, connection) = fixture().await;
     let event = json!({

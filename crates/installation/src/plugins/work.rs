@@ -10,6 +10,7 @@ use crate::{
     service::Service,
     store::Db,
     validation::text,
+    worker::checkpoint::RunCheckpoint,
 };
 use cairn_plugin_api::Manifest;
 use rusqlite::OptionalExtension;
@@ -743,10 +744,11 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     let Some((delivered, delivered_turn)) = delivered else {
         if let Some(run) = &run
             && let Some(chat) = db.conversation(&delivery.chat_id)?
-            && crate::chats::continuation::preserves_queue(db, &chat, run)?
             && db
                 .conversation_message(&chat.id, &delivery.id)?
                 .is_some_and(|message| message.status == cairn_contracts::MessageStatus::Queued)
+            && (RunCheckpoint::wait_launch_claimed_in(db, run)?
+                || crate::chats::continuation::preserves_queue(db, &chat, run)?)
         {
             return Ok(Turn::Waiting);
         }
