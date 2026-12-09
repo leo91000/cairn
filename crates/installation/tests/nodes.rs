@@ -114,7 +114,6 @@ impl Owner {
     ) -> (StatusCode, Value) {
         if path == HEARTBEAT {
             let fields = body.as_object_mut().unwrap();
-            fields.entry("nodeProtocol").or_insert(json!(2));
             fields.entry("runtimeId").or_insert(json!("development"));
         }
         let mut request = self
@@ -313,7 +312,6 @@ fn enrollment(invitation: &Value, name: &str, capabilities: &Value) -> Value {
     json!({
         "code": invitation["code"],
         "name": name,
-        "protocol": 1,
         "capabilities": capabilities,
         "runtimeId": "development",
     })
@@ -524,17 +522,15 @@ async fn component_version_mismatches_are_explicitly_rejected() {
     node["slots"] = 2.into();
     node["accepting"] = true.into();
     let valid = json!({
-        "runtimeId": "development", "nodeProtocol": 2, "executionReady": true,
+        "runtimeId": "development", "executionReady": true,
         "sharedResources": true, "dataRoot": owner.service.config.data_dir,
         "budget": { "slots": 2, "limits": node["limits"] },
     });
     owner.put_node_fixture(node).await;
     owner.grant_nodes(MAIN_AGENT_ID, json!([node_id])).await;
     for request in [
-        json!({ "runtimeId": "other-version", "nodeProtocol": 2 }),
-        json!({ "runtimeId": "development", "nodeProtocol": 3 }),
-        json!({ "runtimeId": "development", "nodeProtocol": null, "executionReady": false }),
-        json!({ "runtimeId": "other-version", "nodeProtocol": 2, "capabilities": { "backend": "firecracker" } }),
+        json!({ "runtimeId": "other-version" }),
+        json!({ "runtimeId": "other-version", "capabilities": { "backend": "firecracker" } }),
     ] {
         assert_eq!(
             owner
@@ -686,7 +682,7 @@ async fn direct_node_channel_accepts_private_proxy_hosts_and_keeps_credentials_r
             let mut request = client
                 .post(format!("{base}{HEARTBEAT}"))
                 .header("host", host)
-                .json(&json!({ "runtimeId": "development", "nodeProtocol": 2 }));
+                .json(&json!({ "runtimeId": "development" }));
             if let Some(credential) = credential {
                 request = request.bearer_auth(credential);
             }
@@ -1617,9 +1613,7 @@ async fn node_preparations_isolate_conversations_and_coalesce_duplicate_attempts
     let controller = Router::new()
         .route(
             "/health",
-            axum::routing::get(async || {
-                Json(json!({ "runtimeId": "development", "nodeProtocol": 2 }))
-            }),
+            axum::routing::get(async || Json(json!({ "runtimeId": "development" }))),
         )
         .route(
             "/runs/{id}/lease",
@@ -1737,9 +1731,7 @@ async fn prepared_node_disks_preserve_the_local_owner() {
     let controller = Router::new()
         .route(
             "/health",
-            axum::routing::get(async || {
-                Json(json!({ "runtimeId": "development", "nodeProtocol": 2 }))
-            }),
+            axum::routing::get(async || Json(json!({ "runtimeId": "development" }))),
         )
         .route(
             "/runs/{id}/lease",
@@ -2812,9 +2804,11 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
 
     let runner = Router::new().fallback(|| async {
         Json(json!({
-            "mode": "on-demand",
+            "mode": "vm-image",
+            "availability": "available",
             "localBytes": 114688,
-            "activeLocalBytes": 114688,
+            "paused": false,
+            "waitingFor": null,
         }))
     });
     let (runner_url, server) = common::serve_locally(runner).await;
@@ -2822,7 +2816,7 @@ async fn retained_completed_disk_monitor_discovers_late_writes() {
     let run = id();
     let mut record = run_record(&run, RunStatus::Succeeded);
     record["nodeId"] = LOCAL_NODE_ID.into();
-    record["storage"] = json!({ "mode": "on-demand", "localBytes": 0 });
+    record["storage"] = json!({ "mode": "vm-image", "localBytes": 0 });
     record["backup"] =
         json!({ "status": "ready", "requestedRevision": 1, "acknowledgedRevision": 1 });
     owner.add_run_fixture(&record).await;
@@ -2847,9 +2841,11 @@ async fn completed_run_storage_refresh_replaces_stale_local_usage() {
 
     let runner = Router::new().fallback(|| async {
         Json(json!({
-            "mode": "on-demand",
+            "mode": "vm-image",
+            "availability": "available",
             "localBytes": 4096,
-            "activeLocalBytes": 4096,
+            "paused": false,
+            "waitingFor": null,
         }))
     });
     let (runner_url, server) = common::serve_locally(runner).await;
@@ -2858,7 +2854,7 @@ async fn completed_run_storage_refresh_replaces_stale_local_usage() {
     let volume = format!("{run}:{LOCAL_NODE_ID}");
     let mut record = run_record(&run, RunStatus::Succeeded);
     record["nodeId"] = LOCAL_NODE_ID.into();
-    record["storage"] = json!({ "mode": "on-demand", "localBytes": 1_048_576 });
+    record["storage"] = json!({ "mode": "vm-image", "localBytes": 1_048_576 });
     owner.add_run_fixture(&record).await;
     owner
         .put(
@@ -3337,7 +3333,7 @@ async fn node_configuration_conflicts_are_atomic_and_heartbeats_keep_the_configu
         }
     );
     let observation = json!({
-        "nodeProtocol":2, "runtimeId":"development", "capabilities":saved.capabilities,
+        "runtimeId":"development", "capabilities":saved.capabilities,
         "pool":{"capacity":4,"retained_runs":[]}, "usage":{"memoryMiB":128,"diskMiB":128},
     });
     let (status, response) = owner
@@ -3369,7 +3365,7 @@ async fn incompatible_local_health_keeps_the_configuration_committed_while_its_w
             let health_seen = health_seen.clone();
             async move {
                 health_seen.notify_one();
-                Json(json!({ "runtimeId": "incompatible-controller", "nodeProtocol": 2 }))
+                Json(json!({ "runtimeId": "incompatible-controller" }))
             }
         }),
     );
@@ -3445,7 +3441,6 @@ async fn saved_storage_policy_is_retried_after_the_controller_fails_to_confirm_i
                     Json(json!({
                         "status": "ok",
                         "runtimeId": "development",
-                        "nodeProtocol": 2,
                         "capabilities": capabilities,
                         "sharedResources": true,
                         "budget": { "slots": 4, "limits": limits(4, 8192, 32768) },
@@ -3454,10 +3449,6 @@ async fn saved_storage_policy_is_retried_after_the_controller_fails_to_confirm_i
                     }))
                 }
             }),
-        )
-        .route(
-            "/storage-policy/probe",
-            axum::routing::post(|| async { StatusCode::OK }),
         )
         .route(
             "/storage-policy",

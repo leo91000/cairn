@@ -310,11 +310,9 @@ fun backendLabel(backend: String) =
 
 fun AccessPolicy.runsOn(node: String) = nodes == null || node in nodes
 
-/** Exclusive grants that take effect: the agent may also run there and the runtime supports it. */
+/** Exclusive grants that take effect: the agent may also run there. */
 fun Agent.effectiveExclusive(nodes: List<ExecutionNode>): List<ExecutionNode> =
-    nodeChoices(nodes).filter {
-        it.id in exclusiveNodes && access.runsOn(it.id) && it.exclusiveReservations
-    }
+    nodeChoices(nodes).filter { it.id in exclusiveNodes && access.runsOn(it.id) }
 
 /** Allows or stops running on one node. Stopping also drops the exclusive grant there. */
 fun Agent.withNodeRun(node: String, run: Boolean): Agent {
@@ -564,13 +562,6 @@ fun agentIssues(agent: Agent, resources: AgentResources): List<AgentIssue> = bui
                         AgentIssue(
                             AgentSection.Nodes,
                             "Exclusivité inactive sur « ${node.name} » : l’agent ne peut pas s’y exécuter.",
-                        )
-                    )
-                !node.exclusiveReservations ->
-                    add(
-                        AgentIssue(
-                            AgentSection.Nodes,
-                            "« ${node.name} » doit mettre à jour son runtime pour les réservations exclusives.",
                         )
                     )
             }

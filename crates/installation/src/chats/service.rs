@@ -125,7 +125,7 @@ impl Service {
         let side_open = self.side_question_chats().await?;
         let expiring = crate::environment_expiration::pending_runs(self).await?;
         for chat in self.store.conversations().await? {
-            // Before anything holds the conversation (trash, cleaning, a pending agent
+            // Before anything holds the conversation (deletion, cleaning, a pending agent
             // switch): a stopped turn's side questions fail now.
             if side_open.contains(&chat.id) {
                 let chat_id = chat.id.clone();

@@ -253,10 +253,10 @@ freely composed ordinary messages.
 | Scope | Conversation operations |
 | --- | --- |
 | `read` | `list_chats`, `get_chat`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
-| `manage` | `create_chat`, `rename_chat`, `delete_chat`, `restore_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility` |
+| `manage` | `create_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility` |
 | `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `set_chat_paused`, `stop_chat`, `resume_chat`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
-`list_chats` supports agent/project filters and active/trash views. Lists and
+`list_chats` lists active conversations, with agent/project filters. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
 until `hasMore` is false. Reading does not mark a conversation read or extend its
 retention. Pages of user messages, questions and files are also bounded by
@@ -322,11 +322,11 @@ a UUID in `question.id`; identical retries return the retained question. After i
 none, appears in `list_chat_side_questions`. `cancel_chat_side_question` withdraws
 one that is still pending. Neither steers the reply or changes the queue. Claude denies attempted tools, but an operator’s managed-policy hooks may run before denial and can have side effects; withdrawal cannot undo effects already performed. Codex fails a question whose answer attempts a tool, but a web search enabled for the agent can still run, read-only, on OpenAI’s servers.
 
-`delete_chat` uses the apps' deletion lifecycle. Busy chats require `confirm: true`
-to stop execution and cancel messages/questions. Existing cleanup rules may
-permanently remove the workspace, history and files immediately; `restore_chat`
-works only while the retained conversation is still eligible. Deleted chats
-cannot accept messages or expose file contents through these tools.
+`delete_chat` uses the apps' deletion lifecycle: deletion is immediate and
+irreversible. Busy chats require `confirm: true` to stop execution and cancel
+messages/questions. Cleanup then permanently removes the workspace, history and
+files. Deleted chats cannot accept messages or expose file contents through these
+tools.
 
 Artifacts retain all versions, keys and groups. `list_chat_artifacts` lists their
 metadata; `read_chat_artifact` reads original bytes, including private artifacts.
@@ -561,9 +561,9 @@ Automatic capacity relocation and recovery on another node are removed: existing
 environments wait for their current node or a confirmed change. See
 [environment expiration](CONVERSATION-RETENTION.md) and ADR-0083 (local conversation disks).
 
-Native nodes can report `exclusiveReservations: true` after a runtime update.
-Both public management MCP and `cairn_installation` expose the same native node
-capability and agent `exclusiveNodes` grants. Only the owner can add those grants;
+Every node, VM or native, supports exclusive reservations. Both public
+management MCP and `cairn_installation` expose the same agent `exclusiveNodes`
+grants. Only the owner can add those grants;
 installation agents retain the existing refusal for sensitive permission expansion.
 Run-scoped workspace tools (`acquire_exclusive`, `exclusive_status`,
 `renew_exclusive`, `release_exclusive`) now support matching native executions too.

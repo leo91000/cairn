@@ -45,7 +45,6 @@ impl super::super::cleanup::Work for CloseWork {
         if !self.exported {
             let root = workspace::directory(&self.state, &self.run)?;
             let output = directory::view(&self.state, &self.run)
-                .await
                 .map_or_else(|_| root.join("data/output"), |view| view.output);
             let result = output.join("result.md");
             if let Ok(file) = crate::artifacts::file::open_export(&result, &output).await {

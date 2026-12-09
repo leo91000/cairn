@@ -21,7 +21,7 @@ async fn recheck_read(
     if let Some(credential) = credential {
         crate::relay::authorize_read_mcp(s, credential).await?;
     }
-    // A conversation may be trashed or purged during the remote check.
+    // A conversation may be deleted or purged during the remote check.
     // Fence the prepared result against current local state after that await.
     s.store
         .read(move |db| {

@@ -101,7 +101,7 @@ async fn dispatch(s: &Arc<Service>, requests: &AtomicU64, command: &Value) -> Re
                 "id": run_id, "taskId": id(), "projectId": "", "status": "succeeded", "createdAt": now(),
                 "isolated": true, "nodeId": nodes::LOCAL_NODE_ID, "executionBackend": "native",
                 "nativePrincipals": [TRUSTED], "nativeAuthorityNodes": [nodes::LOCAL_NODE_ID],
-                "nativeProvenanceUnknown": false, "snapshot": { "agent": agent }, "storage": { "mode": "on-demand" }
+                "nativeProvenanceUnknown": false, "snapshot": { "agent": agent }, "storage": { "mode": "native" }
             });
             s.store
                 .transaction({

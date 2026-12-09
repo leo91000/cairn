@@ -403,6 +403,28 @@ class NodesTest {
     }
 
     @Test
+    fun supervisorRecoveryInstructionSurvivesOlderReadinessWarnings() {
+        val updateError = "Rerun the install command, then restart cairn-native-node."
+        val updating =
+            node.copy(
+                executionReady = false,
+                capabilities = node.capabilities.copy(backend = NATIVE_BACKEND, kvm = false),
+                nativeEnabled = true,
+                nativeAccounts = listOf("p"),
+                updateError = updateError,
+            )
+        for (warning in
+            listOf(
+                updating.copy(nativeModeStatus = "pending"),
+                updating.copy(budgetError = "cgroup"),
+            )) {
+            val reasons = nodeDiagnostics(warning)
+            assertFalse(reasons[0].contains(updateError))
+            assertTrue(reasons[1].contains(updateError))
+        }
+    }
+
+    @Test
     fun exclusiveGrantsAreNeverSentFromTheNode() {
         val oldNode =
             wireJson.decodeFromString<ExecutionNode>(
@@ -411,7 +433,6 @@ class NodesTest {
                 )
             )
         assertTrue(oldNode.exclusiveAgents.isEmpty())
-        assertFalse(oldNode.exclusiveReservations)
         assertNull(oldNode.exclusiveReservation)
 
         // Omitted, the server keeps the grants saved on each agent.

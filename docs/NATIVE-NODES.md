@@ -91,8 +91,7 @@ conversations before resuming them. An all-node grant does not replace that
 migration. Native execution still requires the node owner's opt-in, trust
 in every originating person, and fresh membership and delegation evidence.
 
-Native runtimes supporting exclusive reservations report `exclusiveReservations: true`.
-The owner grants “Reserve exclusively” on the agent's node access page, on web or
+Every node supports exclusive reservations. The owner grants “Reserve exclusively” on the agent's node access page, on web or
 Android. An authorized run uses `acquire_exclusive`, `exclusive_status`,
 `renew_exclusive` and `release_exclusive` through its workspace tools. The same
 agent profiles and node capabilities are exposed through public Cairn MCP and
@@ -185,6 +184,15 @@ their node. Changing nodes or backends starts an empty environment; existing
 container stores are not converted or transferred.
 
 ## Updates and removal
+
+The native supervisor installs each release the manager approves, as long as it
+speaks the release's native host protocol. It names that protocol when it asks for
+the release. The combined tool bundle requires native host protocol 3. A supervisor
+installed before that change cannot install this release. The node keeps its previous
+runtime, takes no new work and shows “The native supervisor on this node cannot
+install this Cairn release”. Rerun the node's install command once on its host to
+refresh the supervisor, then restart `cairn-native-node` when idle; the next
+update then proceeds as usual and clears the message.
 
 Revoke the node in Cairn first, then stop/disable `cairn-native-node.service` on its
 host. Removing `/opt/cairn-native` and `/var/lib/cairn-native` deletes binaries and

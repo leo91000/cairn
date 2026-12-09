@@ -37,35 +37,11 @@ internal fun ConversationList(
     create: () -> Unit,
     vm: CairnViewModel,
 ) {
-    var view by rememberSaveable { mutableStateOf("active") }
-    var menu by remember { mutableStateOf(false) }
     val usableAgents = vm.state.collectAsState().value.usableAgents
-    var other by remember { mutableStateOf<List<Chat>>(emptyList()) }
-    var revision by remember { mutableIntStateOf(0) }
-    var listError by remember { mutableStateOf<String?>(null) }
-    var fetching by remember { mutableStateOf(false) }
-    LaunchedEffect(view, revision) {
-        other = emptyList()
-        if (view != "active") {
-            fetching = true
-            try {
-                other = vm.api.get("/chats?view=$view")
-            } catch (e: Exception) {
-                listError = e.message
-            } finally {
-                fetching = false
-            }
-        }
-    }
-    // The list can sit in a bottom sheet, above the app snackbar: it hosts its own undo.
+    // The list can sit in a bottom sheet, above the app snackbar: it hosts its own feedback.
     val snackbar = remember { SnackbarHostState() }
-    val trash = rememberConversationTrash(vm, snackbar) { revision++ }
-    val chats =
-        when (view) {
-            "active" -> activeChats.filter { it.id !in trash.hidden }
-            "trash" -> other
-            else -> other.filter { it.id !in trash.hidden }
-        }
+    val deletion = rememberConversationDeletion(vm, snackbar)
+    val chats = activeChats.filter { it.id !in deletion.hidden }
     var query by rememberSaveable { mutableStateOf("") }
     val today =
         java.time.LocalDate.now()
@@ -99,27 +75,11 @@ internal fun ConversationList(
                     Modifier.weight(1f),
                     style = MaterialTheme.typography.headlineSmall,
                 )
-                Box {
-                    ActionIcon("Afficher les conversations", CairnIcons.More) { menu = true }
-                    DropdownMenu(menu, { menu = false }) {
-                        listOf("active" to "Actives", "trash" to "Corbeille").forEach { (key, label)
-                            ->
-                            DropdownMenuItem(
-                                text = { Text(label) },
-                                onClick = {
-                                    view = key
-                                    menu = false
-                                },
-                            )
-                        }
-                    }
-                }
                 ActionIcon("Nouvelle conversation", CairnIcons.Plus, onClick = create)
             }
-            if (view != "active") Text("Corbeille", style = MaterialTheme.typography.labelMedium)
             SearchField("Rechercher une conversation", query) { query = it }
-            if (loading || fetching) LinearProgressIndicator(Modifier.fillMaxWidth())
-            (listError ?: error)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             LazyColumn(
                 Modifier.weight(1f),
                 contentPadding = PaddingValues(vertical = 12.dp),
@@ -146,125 +106,119 @@ internal fun ConversationList(
                         }
                         items(items, key = { it.id }) { chat ->
                             Box(Modifier.animateItem()) {
-                                key(view) {
-                                    SwipeToTrashRow(
-                                        // Deleting needs access to the conversation's agent.
-                                        enabled =
-                                            view != "trash" &&
-                                                canUseAgent(usableAgents, chat.agentId),
-                                        onTrash = { trash.trash(chat.id) },
-                                    ) { swipe ->
-                                        Surface(
-                                            modifier = swipe,
-                                            onClick = { open(chat.id) },
-                                            color =
-                                                if (chat.id == selected)
-                                                    MaterialTheme.colorScheme.primaryContainer
-                                                else
-                                                    MaterialTheme.colorScheme.surfaceContainerLow
-                                                        .copy(alpha = 0f),
-                                            shape = RoundedCornerShape(16.dp),
+                                SwipeToDeleteRow(
+                                    // Deleting needs access to the conversation's agent.
+                                    enabled = canUseAgent(usableAgents, chat.agentId),
+                                    onDelete = { deletion.delete(chat.id) },
+                                ) { swipe ->
+                                    Surface(
+                                        modifier = swipe,
+                                        onClick = { open(chat.id) },
+                                        color =
+                                            if (chat.id == selected)
+                                                MaterialTheme.colorScheme.primaryContainer
+                                            else
+                                                MaterialTheme.colorScheme.surfaceContainerLow.copy(
+                                                    alpha = 0f
+                                                ),
+                                        shape = RoundedCornerShape(16.dp),
+                                    ) {
+                                        Row(
+                                            Modifier.fillMaxWidth()
+                                                .heightIn(min = 64.dp)
+                                                .padding(horizontal = 8.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
                                         ) {
-                                            Row(
-                                                Modifier.fillMaxWidth()
-                                                    .heightIn(min = 64.dp)
-                                                    .padding(horizontal = 8.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                val working =
-                                                    chat.pendingQuestions == 0L &&
+                                            val working =
+                                                chat.pendingQuestions == 0L &&
+                                                    !chat.paused &&
+                                                    !chat.exclusiveSuspended &&
+                                                    chat.status == "running"
+                                            if (working)
+                                                WorkingAvatar(
+                                                    chat.agentName.ifBlank { chat.title },
+                                                    chat.agentId,
+                                                    40.dp,
+                                                )
+                                            else
+                                                AgentAvatar(
+                                                    chat.agentName.ifBlank { chat.title },
+                                                    chat.agentId,
+                                                    40.dp,
+                                                    when {
+                                                        chat.pendingQuestions > 0 ||
+                                                            chat.status in
+                                                                setOf(
+                                                                    "failed",
+                                                                    "interrupted",
+                                                                ) -> AvatarBadge.ATTENTION
                                                         !chat.paused &&
-                                                        !chat.exclusiveSuspended &&
-                                                        chat.status == "running"
-                                                if (working)
-                                                    WorkingAvatar(
-                                                        chat.agentName.ifBlank { chat.title },
-                                                        chat.agentId,
-                                                        40.dp,
-                                                    )
+                                                            !chat.exclusiveSuspended &&
+                                                            chat.status == "queued" ->
+                                                            AvatarBadge.LIVE
+                                                        else -> null
+                                                    },
+                                                )
+                                            Spacer(Modifier.width(12.dp))
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    chat.title,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                if (working) WorkingLabel(statusLabel(chat.status))
                                                 else
-                                                    AgentAvatar(
-                                                        chat.agentName.ifBlank { chat.title },
-                                                        chat.agentId,
-                                                        40.dp,
-                                                        when {
-                                                            chat.pendingQuestions > 0 ||
-                                                                chat.status in
-                                                                    setOf(
-                                                                        "failed",
-                                                                        "interrupted",
-                                                                    ) -> AvatarBadge.ATTENTION
-                                                            !chat.paused &&
-                                                                !chat.exclusiveSuspended &&
-                                                                chat.status == "queued" ->
-                                                                AvatarBadge.LIVE
-                                                            else -> null
-                                                        },
-                                                    )
-                                                Spacer(Modifier.width(12.dp))
-                                                Column(Modifier.weight(1f)) {
                                                     Text(
-                                                        chat.title,
-                                                        style = MaterialTheme.typography.titleSmall,
-                                                        maxLines = 2,
+                                                        when {
+                                                            chat.pendingQuestions > 0 ->
+                                                                "${chat.pendingQuestions} question(s) en attente"
+                                                            chat.paused -> "En pause"
+                                                            chat.exclusiveSuspended ->
+                                                                "Suspendue (exclusivité)"
+                                                            chat.status in
+                                                                listOf(
+                                                                    "running",
+                                                                    "queued",
+                                                                    "failed",
+                                                                    "interrupted",
+                                                                ) -> statusLabel(chat.status)
+                                                            chat.wakeup != null &&
+                                                                chat.status == "succeeded" ->
+                                                                waitTarget(chat.wakeup).short
+                                                            else ->
+                                                                listOfNotNull(
+                                                                        chat.agentName.ifBlank {
+                                                                            null
+                                                                        },
+                                                                        chat.projectName,
+                                                                    )
+                                                                    .joinToString(" · ")
+                                                        },
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color =
+                                                            if (
+                                                                chat.pendingQuestions > 0 ||
+                                                                    chat.status in
+                                                                        setOf(
+                                                                            "failed",
+                                                                            "interrupted",
+                                                                        )
+                                                            )
+                                                                signal.attention
+                                                            else
+                                                                MaterialTheme.colorScheme
+                                                                    .onSurfaceVariant,
+                                                        maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,
                                                     )
-                                                    if (working)
-                                                        WorkingLabel(statusLabel(chat.status))
-                                                    else
-                                                        Text(
-                                                            when {
-                                                                chat.pendingQuestions > 0 ->
-                                                                    "${chat.pendingQuestions} question(s) en attente"
-                                                                chat.paused -> "En pause"
-                                                                chat.exclusiveSuspended ->
-                                                                    "Suspendue (exclusivité)"
-                                                                chat.status in
-                                                                    listOf(
-                                                                        "running",
-                                                                        "queued",
-                                                                        "failed",
-                                                                        "interrupted",
-                                                                    ) -> statusLabel(chat.status)
-                                                                chat.wakeup != null &&
-                                                                    chat.status == "succeeded" ->
-                                                                    waitTarget(chat.wakeup).short
-                                                                else ->
-                                                                    listOfNotNull(
-                                                                            chat.agentName.ifBlank {
-                                                                                null
-                                                                            },
-                                                                            chat.projectName,
-                                                                        )
-                                                                        .joinToString(" · ")
-                                                            },
-                                                            style =
-                                                                MaterialTheme.typography.bodySmall,
-                                                            color =
-                                                                if (
-                                                                    chat.pendingQuestions > 0 ||
-                                                                        chat.status in
-                                                                            setOf(
-                                                                                "failed",
-                                                                                "interrupted",
-                                                                            )
-                                                                )
-                                                                    signal.attention
-                                                                else
-                                                                    MaterialTheme.colorScheme
-                                                                        .onSurfaceVariant,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                        )
-                                                }
-                                                Spacer(Modifier.width(8.dp))
-                                                Text(
-                                                    shortStamp(chat.updatedAt),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color =
-                                                        MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
                                             }
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                shortStamp(chat.updatedAt),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
                                         }
                                     }
                                 }

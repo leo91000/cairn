@@ -88,12 +88,12 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
     ChatOperation {
         name: "list_chats",
         scope: "read",
-        description: "List conversations with pagination, optional agent/project filters and active/trash view. Returns metadata including accountWaitReason and accountRequired for quota waits, without messages or marking chats read. unread and preview describe the Cairn account that authorized this connection; executions receive none. Includes environmentState, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.",
+        description: "List active conversations with pagination and optional agent/project filters. Returns metadata including accountWaitReason and accountRequired for quota waits, without messages or marking chats read. unread and preview describe the Cairn account that authorized this connection; executions receive none. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.",
     },
     ChatOperation {
         name: "get_chat",
         scope: "read",
-        description: "Read conversation metadata and a bounded page of user/queued messages in chronological order. Use chat.runId with get_run for assistant replies and activity. Continue with nextOffset while hasMore. Use read_chat_content for records marked truncated. Private answers are redacted. Includes environmentState, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.",
+        description: "Read conversation metadata and a bounded page of user/queued messages in chronological order. Use chat.runId with get_run for assistant replies and activity. Continue with nextOffset while hasMore. Use read_chat_content for records marked truncated. Private answers are redacted. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.",
     },
     ChatOperation {
         name: "create_chat",
@@ -138,17 +138,12 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
     ChatOperation {
         name: "delete_chat",
         scope: "manage",
-        description: "Delete a conversation using the existing cleanup lifecycle. Busy chats require confirm: true to stop execution and cancel pending messages/questions. Cleanup may permanently remove history, files and workspace.",
+        description: "Delete a conversation immediately and irreversibly: it disappears from lists, its public links are revoked and cleanup permanently removes its history, files and workspace. Busy chats require confirm: true to stop execution and cancel pending messages/questions.",
     },
     ChatOperation {
         name: "resume_chat",
         scope: "run",
         description: "Resume a failed or stopped chat turn using its saved session, subject to existing recovery rules. An optional selection changes only this turn's model, reasoning and speed for the same coding agent; runId and turnId are required and guard against stale selections. An empty model resolves to the current catalog default unless preserveModel is true, which requires a blank saved model and keeps it blank. For Codex, an empty selection speed inherits the saved request and standard explicitly selects Standard. A turn whose message was returned to its author (turnReturned) cannot be resumed; that message continues the conversation instead. When Antigravity asks for a new message, send one to continue the preserved conversation. Use set_chat_paused(false) to resume queued follow-ups.",
-    },
-    ChatOperation {
-        name: "restore_chat",
-        scope: "manage",
-        description: "Restore a deleted conversation only while the existing retention rules still permit recovery. Does not replay cancelled work.",
     },
     ChatOperation {
         name: "read_chat_content",
@@ -264,10 +259,6 @@ impl ChatOperation {
             "resume_chat" => (
                 schema_for::<ResumeChatInput>(Contract::Deserialize),
                 schema_for::<Run>(Contract::Serialize),
-            ),
-            "restore_chat" => (
-                schema_for::<ChatInput>(Contract::Deserialize),
-                schema_for::<Chat>(Contract::Serialize),
             ),
             "read_chat_content" => (
                 schema_for::<ReadChatContentInput>(Contract::Deserialize),
@@ -418,12 +409,8 @@ impl ChatOperation {
             }
             "list_chats" => {
                 let input: ListChatsInput = decode(input)?;
-                if !(1..=100).contains(&input.limit)
-                    || !matches!(input.view.as_str(), "active" | "trash")
-                {
-                    return Err(Error::bad(
-                        "Choose active or trash and a limit from 1 to 100.",
-                    ));
+                if !(1..=100).contains(&input.limit) {
+                    return Err(Error::bad("Choose a limit from 1 to 100."));
                 }
                 serde_json::to_value(input)?
             }
@@ -472,10 +459,6 @@ impl ChatOperation {
             }
             "resume_chat" => {
                 let input: ResumeChatInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
-            "restore_chat" => {
-                let input: ChatInput = decode(input)?;
                 serde_json::to_value(input)?
             }
             "read_chat_content" => {
@@ -530,7 +513,6 @@ impl ChatOperation {
                 | "stop_chat"
                 | "compact_chat"
                 | "delete_chat"
-                | "restore_chat"
         ) {
             return s.store.read(move |db| crate::chats::view(db, result)).await;
         }

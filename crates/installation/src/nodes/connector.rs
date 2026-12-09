@@ -16,7 +16,6 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(3);
-const NODE_PROTOCOL: u64 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -31,7 +30,6 @@ struct Identity {
 struct EnrollRequest<'a> {
     code: &'a str,
     name: &'static str,
-    protocol: u32,
     capabilities: Value,
     runtime_id: String,
 }
@@ -50,9 +48,7 @@ struct HeartbeatRequest<'a> {
     shared_resources: bool,
     budget: &'a Value,
     budget_error: &'a Value,
-    exclusive_reservations: bool,
     backend: &'a Value,
-    node_protocol: &'a Value,
     native_mode: &'a Value,
     disk_growth: &'a Value,
 }
@@ -239,7 +235,6 @@ async fn register(origin: &url::Url, directory: &Path, file: &mut tokio::fs::Fil
     let request = EnrollRequest {
         code,
         name: "Linux node",
-        protocol: 1,
         capabilities: capabilities(directory)?,
         runtime_id: super::component_runtime(),
     };
@@ -403,7 +398,6 @@ pub(super) async fn budget_error(
 fn controller_ready(health: &Value) -> bool {
     health["status"] == "ok"
         && health["pool"]["quarantined"] != true
-        && health["nodeProtocol"] == NODE_PROTOCOL
         && health["runtimeId"] == super::component_runtime()
         && health["dataRoot"] == super::node_data_dir().to_string_lossy().as_ref()
 }
@@ -437,17 +431,13 @@ async fn heartbeat(
         let runner = std::env::var("RUNNER_URL").unwrap_or_default();
         let health = local_health(&controller, &runner).await;
         let health_ms = super::boot_ms().saturating_sub(started);
-        if !health.is_null()
-            && (health["runtimeId"] != super::component_runtime()
-                || health["nodeProtocol"] != NODE_PROTOCOL)
-        {
+        if !health.is_null() && health["runtimeId"] != super::component_runtime() {
             return Err(Error::conflict(
                 "Controller version mismatch; deploy all components at the same version.",
             ));
         }
         let ready = controller_ready(&health);
         let budget_error = budget_error_value.lock().await.clone();
-        let protocol = json!(NODE_PROTOCOL);
         let mut disk_growth = health["diskGrowth"].clone();
         if let (Some(report), Some(ack)) = (disk_growth.as_object_mut(), &allowance_release_ack) {
             report.insert("allowanceReleaseAck".into(), serde_json::to_value(ack)?);
@@ -464,9 +454,7 @@ async fn heartbeat(
             shared_resources: health["sharedResources"] == true,
             budget: &health["budget"],
             budget_error: &budget_error,
-            exclusive_reservations: health["exclusiveReservations"] == true,
             backend: &health["backend"],
-            node_protocol: &protocol,
             native_mode: &health["nativeMode"],
             disk_growth: &disk_growth,
         };
@@ -627,7 +615,9 @@ async fn apply_configuration(
             .error_for_status()
             .map_err(|_| Error::unavailable("Controller configuration was rejected."))?;
     }
-    if health["diskGrowth"]["protocol"] == 1 && value["diskGrowth"]["protocol"] == 1 {
+    // Only native controllers measure disk growth, and only for native nodes
+    // does the manager reply with grants.
+    if health["diskGrowth"].is_object() && value["diskGrowth"].is_object() {
         controller
             .post(format!("{}/disk-growth", runner.trim_end_matches('/')))
             .bearer_auth(&credential)
@@ -776,7 +766,6 @@ mod capacity_tests {
     fn a_quarantined_controller_never_advertises_remote_execution_readiness() {
         let mut health = json!({
             "status": "ok",
-            "nodeProtocol": NODE_PROTOCOL,
             "runtimeId": super::super::component_runtime(),
             "dataRoot": super::super::node_data_dir(),
             "pool": { "quarantined": false },

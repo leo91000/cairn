@@ -128,7 +128,7 @@ pub(super) struct Observation {
 pub(super) struct Allowance {
     pub bytes: u64,
     pub max: u64,
-    pub negotiated: bool,
+    pub configured: bool,
     pub deferred_grant: bool,
     pub ordinary_request: bool,
     pub process_exited: bool,
@@ -221,8 +221,10 @@ impl Episode {
             };
             return (false, Some(result));
         }
-        if !allowance.negotiated {
-            return (false, Some(Outcome::Unsupported));
+        if !allowance.configured {
+            // The installation's growth reply has not arrived since this
+            // controller started; it decides the request on a later sample.
+            return (false, None);
         }
         if quota_reached && !awaiting_grant && allowance.bytes >= allowance.max {
             return (false, Some(Outcome::TaskLimit));
@@ -508,7 +510,7 @@ mod tests {
     const STANDARD: Allowance = Allowance {
         bytes: 32,
         max: 150,
-        negotiated: true,
+        configured: true,
         deferred_grant: false,
         ordinary_request: false,
         process_exited: false,

@@ -2,7 +2,6 @@
 import type { NodeGrowthRequest } from './NodeGrowthRequest'
 
 export interface NodeDiskObservation {
-  protocol: number
   capturedAt: number
   usedBytes: number
   freeBytes: number

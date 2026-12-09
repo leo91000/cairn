@@ -165,7 +165,7 @@ async fn anonymous_links_stay_revoked_while_conversation_purge_removes_artifacts
     assert_eq!(response.bytes().await.unwrap().as_ref(), bytes);
 
     let chat_id = chat["id"].as_str().unwrap();
-    relay.installation.chat_trash(chat_id, true).await.unwrap();
+    relay.installation.chat_delete(chat_id, true).await.unwrap();
     assert!(
         relay
             .installation
@@ -418,7 +418,7 @@ async fn artifact_reads_recheck_public_authorization_after_preparation() {
     }
 
     for operation in ["list_run_artifacts", "read_run_artifact"] {
-        for invalidation in ["none", "revoke", "expire", "trash", "purge"] {
+        for invalidation in ["none", "revoke", "expire", "delete", "purge"] {
             let relay = RelayedInstallation::new(Router::new()).await;
             let (chat, run, artifact) =
                 seeded_conversation_artifact(&relay, b"Private artifact sentinel", "text/plain")
@@ -492,9 +492,9 @@ async fn artifact_reads_recheck_public_authorization_after_preparation() {
                 relay.close().await;
                 panic!("{operation} completed without its final authorization check");
             }
-            if matches!(invalidation, "trash" | "purge") {
+            if matches!(invalidation, "delete" | "purge") {
                 let chat_id = chat["id"].as_str().unwrap();
-                relay.installation.chat_trash(chat_id, true).await.unwrap();
+                relay.installation.chat_delete(chat_id, true).await.unwrap();
                 if invalidation == "purge" {
                     cairn_installation::conversation_deletion::purge(
                         &relay.installation,

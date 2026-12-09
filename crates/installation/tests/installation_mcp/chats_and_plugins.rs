@@ -554,9 +554,17 @@ async fn both_mcp_endpoints_manage_chat_queues_and_lifecycle() {
         .await;
         assert_eq!(result(&removed)["deleted"], true);
         let deleted = invoke("delete_chat", json!({ "chatId": chat_id })).await;
-        assert_eq!(result(&deleted)["lifecycle"], "trash");
-        let listed = invoke("list_chats", json!({ "view": "trash" })).await;
-        assert_eq!(result(&listed)["chats"][0]["id"], chat_id);
+        assert_eq!(result(&deleted)["lifecycle"], "deleted");
+        let listed = invoke("list_chats", json!({})).await;
+        assert!(
+            result(&listed)["chats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|chat| chat["id"] != chat_id)
+        );
+        let removed = invoke("list_chats", json!({ "view": "trash" })).await;
+        assert_eq!(removed["result"]["isError"], true);
         let rejected = invoke(
             "send_chat_message",
             json!({
@@ -694,13 +702,13 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
     s.store.save_conversation_boundary(expired).await.unwrap();
     s.cleanup_conversations().await.unwrap();
     assert_eq!(
-        s.chat_detail(chat_id).await.unwrap()["environmentState"],
-        "expired"
+        s.chat_detail(chat_id).await.unwrap()["environmentExpired"],
+        true
     );
     let detail = call(&s, &configuration, "get_chat", json!({ "chatId": chat_id })).await;
-    assert_eq!(result(&detail)["chat"]["environmentState"], "expired");
+    assert_eq!(result(&detail)["chat"]["environmentExpired"], true);
     let detail = public_call(&s, &["read"], "get_chat", json!({ "chatId": chat_id })).await;
-    assert_eq!(result(&detail)["chat"]["environmentState"], "expired");
+    assert_eq!(result(&detail)["chat"]["environmentExpired"], true);
     for cause in ["inactivity", "node-change", "node-revocation"] {
         s.store
             .update_run_boundary_fixture(
@@ -990,60 +998,7 @@ async fn chat_questions_redact_private_answers_and_content_chunks_detect_changes
 }
 
 #[tokio::test]
-async fn chat_recovery_tools_preserve_retention_rules() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let (target, _) = active_run(&s, &main).await;
-    let run_id = target["id"].as_str().unwrap();
-    s.store
-        .change_run(
-            run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Failed),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    s.store
-        .save_checkpoint_boundary(run_id, json!({ "launched": true }))
-        .await
-        .unwrap();
-    let chat_id = text(&target, "taskId").to_owned();
-    let deleted = call(
-        &s,
-        &configuration,
-        "delete_chat",
-        json!({ "chatId": chat_id }),
-    )
-    .await;
-    assert_eq!(result(&deleted)["lifecycle"], "trash");
-    let expired = call(
-        &s,
-        &configuration,
-        "restore_chat",
-        json!({ "chatId": chat_id }),
-    )
-    .await;
-    assert_eq!(expired["result"]["isError"], true);
-    let mut retained = s.conversation_boundary(&chat_id).await.unwrap();
-    retained["purgeAt"] = (cairn_installation::config::now() + 60_000).into();
-    s.store.save_conversation_boundary(retained).await.unwrap();
-    let restored = call(
-        &s,
-        &configuration,
-        "restore_chat",
-        json!({ "chatId": chat_id }),
-    )
-    .await;
-    assert_eq!(result(&restored)["lifecycle"], "active");
-    assert_eq!(result(&restored)["paused"], true);
-}
-
-#[tokio::test]
-async fn trashed_conversations_reject_timeline_content_on_both_mcp_surfaces() {
+async fn deleted_conversations_reject_timeline_content_on_both_mcp_surfaces() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
@@ -1090,7 +1045,7 @@ async fn trashed_conversations_reject_timeline_content_on_both_mcp_surfaces() {
     }
 
     let deleted = call(&s, &configuration, "delete_chat", json!({"chatId":chat_id})).await;
-    assert_eq!(result(&deleted)["lifecycle"], "trash");
+    assert_eq!(result(&deleted)["lifecycle"], "deleted");
     for input in inputs {
         let installation = call(&s, &configuration, "read_run_content", input.clone()).await;
         let public = public_call(&s, &["read"], "read_run_content", input).await;

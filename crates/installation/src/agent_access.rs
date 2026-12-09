@@ -208,7 +208,7 @@ pub(crate) fn authorize_member_chat_in(db: &Db<'_>, account: &str, id: &str) -> 
     authorize_admission(require_chat(db, &identity, id)?)
 }
 
-/// Recheck a member's access to a chat's own agent for delete and restore.
+/// Recheck a member's access to a chat's own agent before deleting it.
 pub(crate) fn authorize_member_chat_agent_in(db: &Db<'_>, account: &str, id: &str) -> Result<()> {
     let chat = required(db.conversation(id)?, "Chat not found")?;
     authorize_member_agent_in(db, account, &chat.agent_id)
@@ -390,9 +390,8 @@ fn gate(
                 .as_str()
                 .unwrap_or(crate::config::MAIN_AGENT_ID),
         ),
-        // Deleting, and restoring what was deleted, needs the conversation's own agent, even
-        // for a delegated task.
-        ("DELETE", ["chats", id]) | ("POST", ["chats", id, "restore"]) => {
+        // Deleting a conversation needs its own agent, even for a delegated task.
+        ("DELETE", ["chats", id]) => {
             let chat = required(db.conversation(id)?, "Chat not found")?;
             require_agent(db, identity, &chat.agent_id)
         }
@@ -673,7 +672,7 @@ mod tests {
         );
         let mut deleted = requesting;
         deleted["id"] = crate::config::id().into();
-        deleted["lifecycle"] = "trash".into();
+        deleted["lifecycle"] = "deleted".into();
         let mut orphan = delegated;
         orphan["requestedBy"]["chatId"] = deleted["id"].clone();
         assert_eq!(

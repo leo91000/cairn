@@ -18,35 +18,24 @@ import path from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
 
-// These are the admission limits that native supervisors enforce.
+// These are the admission limits that native supervisors (native-host.py) and
+// the manager (native/releases.rs) enforce.
 export const nativeToolBundle = {
-  noun: 'Native tool',
-  extractedBytes: 1024 ** 3,
+  extractedBytes: 1536 * 1024 ** 2,
   manifestBytes: 65536,
-  compressedBytes: 512 * 1024 ** 2,
-  manifest: {},
+  compressedBytes: 768 * 1024 ** 2,
 }
 
-// Tools the first bundle has no room for. Supervisors fetch this bundle from
-// native-host.py `extraToolsPath` and enforce these same limits.
-export const extraToolBundle = {
-  noun: 'Extra native tool',
-  extractedBytes: 512 * 1024 ** 2,
-  manifestBytes: 65536,
-  compressedBytes: 256 * 1024 ** 2,
-  manifest: { bundle: 'extra' },
-}
-
-export function validateNativeToolBundleBudget({ extractedBytes, manifestBytes, compressedBytes }, bundle = nativeToolBundle) {
+export function validateNativeToolBundleBudget({ extractedBytes, manifestBytes, compressedBytes }) {
   const sizes = [extractedBytes, manifestBytes, ...(compressedBytes === undefined ? [] : [compressedBytes])]
   if (sizes.some(size => !Number.isSafeInteger(size) || size <= 0))
     throw new Error('Invalid native tool bundle sizes.')
-  if (extractedBytes > bundle.extractedBytes)
-    throw new Error(`${bundle.noun}s exceed extracted size budget.`)
-  if (manifestBytes > bundle.manifestBytes)
-    throw new Error(`${bundle.noun} manifest exceeds limit.`)
-  if (compressedBytes > bundle.compressedBytes)
-    throw new Error(`${bundle.noun}s exceed download size budget.`)
+  if (extractedBytes > nativeToolBundle.extractedBytes)
+    throw new Error('Native tools exceed extracted size budget.')
+  if (manifestBytes > nativeToolBundle.manifestBytes)
+    throw new Error('Native tool manifest exceeds limit.')
+  if (compressedBytes > nativeToolBundle.compressedBytes)
+    throw new Error('Native tools exceed download size budget.')
 }
 
 function nodeElf(bytes) {
@@ -114,17 +103,16 @@ export async function copyNativeTool(name, source, destination) {
   return { path: `bin/${name}`, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
 }
 
-export async function createNativeToolsArchive(target, files, bundle = nativeToolBundle) {
+export async function createNativeToolsArchive(target, files) {
   const manifest = `${JSON.stringify({
     version: 1,
     os: 'linux',
     arch: 'x86_64',
-    ...bundle.manifest,
     files,
   })}\n`
   const manifestBytes = Buffer.byteLength(manifest)
   const extractedBytes = files.reduce((total, entry) => total + entry.size, manifestBytes)
-  validateNativeToolBundleBudget({ extractedBytes, manifestBytes }, bundle)
+  validateNativeToolBundleBudget({ extractedBytes, manifestBytes })
   const archive = path.resolve(`${target}.zip`)
   try {
     await stat(archive)
@@ -145,7 +133,7 @@ p=pathlib.Path(sys.argv[1])
 with zipfile.ZipFile(p) as z:
  print(json.dumps(dict(extractedBytes=sum(x.file_size for x in z.infolist()),manifestBytes=z.getinfo('manifest.json').file_size,compressedBytes=p.stat().st_size,names=z.namelist())))
 `, archive], { encoding: 'utf8' }))
-  validateNativeToolBundleBudget(metadata, bundle)
+  validateNativeToolBundleBudget(metadata)
   const expected = new Set(['bin/', 'manifest.json', ...files.map(entry => entry.path)])
   if (metadata.extractedBytes !== extractedBytes || metadata.manifestBytes !== manifestBytes
     || metadata.names.length !== expected.size || metadata.names.some(name => !expected.has(name))) {
@@ -243,7 +231,6 @@ export function assertNativeExecutable(name, bytes) {
 
 async function main() {
   const target = process.env.CAIRN_NATIVE_BUNDLE_OUTPUT || '/opt/cairn-native-tools'
-  const extra = process.env.CAIRN_NATIVE_EXTRA_BUNDLE_OUTPUT || '/opt/cairn-native-extra-tools'
   await mkdir(`${target}/bin`, { recursive: true })
   const versions = new Map(['codex', 'claude', 'opencode'].map((name) => {
     const output = execFileSync(name, ['--version'], { encoding: 'utf8' })
@@ -252,6 +239,10 @@ async function main() {
   const binaries = await selectPinnedBinaries('/pnpm', versions)
   binaries.set('node', '/usr/local/bin/node')
   binaries.set('gh', '/usr/local/bin/gh')
+  // Antigravity is the official single-binary release the image installed as agy.
+  await antigravityVersion()
+  assertNativeExecutable('agy', await readFile('/usr/local/bin/agy'))
+  binaries.set('agy', '/usr/local/bin/agy')
   const files = []
   for (const [name, source] of binaries) {
     const destination = `${target}/bin/${name}`
@@ -259,12 +250,6 @@ async function main() {
   }
 
   await createNativeToolsArchive(target, files)
-
-  // Antigravity is the official single-binary release the image installed as agy.
-  await antigravityVersion()
-  await mkdir(`${extra}/bin`, { recursive: true })
-  assertNativeExecutable('agy', await readFile('/usr/local/bin/agy'))
-  await createNativeToolsArchive(extra, [await copyNativeTool('agy', '/usr/local/bin/agy', `${extra}/bin/agy`)], extraToolBundle)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

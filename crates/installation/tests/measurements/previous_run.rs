@@ -8,7 +8,7 @@ const STATE_COLUMNS: &str = "id,task_id,project_id,status,created_at,started_at,
 fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunState> {
     Ok(RunState {
         id: row.get(0)?,
-        task_id: row.get(1)?,
+        chat_id: row.get(1)?,
         project_id: row.get(2)?,
         status: RunStatus::parse(&row.get::<_, String>(3)?)
             .ok_or_else(|| rusqlite::Error::InvalidQuery)?,

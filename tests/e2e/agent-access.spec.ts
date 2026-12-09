@@ -211,9 +211,9 @@ isolatedWorkspaceTest('Agent Overview card focus moves to its section when the e
 test('automatic placement saves ordered node priorities on the agent', async ({ page, workspace, browserName }) => {
   test.setTimeout(60000)
   await signIn(page)
-  const first = await enroll(page, workspace, 'Priority machine one', false)
-  const second = await enroll(page, workspace, 'Priority machine two', false)
-  const third = await enroll(page, workspace, 'Priority machine three', false)
+  const first = await enroll(page, workspace, 'Priority machine one')
+  const second = await enroll(page, workspace, 'Priority machine two')
+  const third = await enroll(page, workspace, 'Priority machine three')
   await page.goto(workspacePath('/agents/new'))
   await page.getByLabel('Name', { exact: true }).fill('Automatic placement')
   const id = await createAgent(page)
@@ -316,14 +316,13 @@ async function signIn(page: Page) {
   await expect(page.locator('.shell')).toBeVisible({ timeout: 30000 })
 }
 
-// Enrolls a machine through the node protocol; `exclusive` says whether its runtime can suspend others.
-async function enroll(page: Page, workspace: Workspace, name: string, exclusive: boolean) {
+// Enrolls a machine through the node protocol.
+async function enroll(page: Page, workspace: Workspace, name: string) {
   const invitation = await workspace.api('/api/nodes/enrollments', 'POST', { name })
   const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
     data: {
       code: invitation.code,
       name,
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
@@ -341,7 +340,7 @@ async function enroll(page: Page, workspace: Workspace, name: string, exclusive:
   const node = await response.json()
   const heartbeat = await page.request.post(`${workspace.installationUrl}/internal/nodes/heartbeat`, {
     headers: { authorization: `Bearer ${node.token}` },
-    data: { exclusiveReservations: exclusive, runtimeId: 'development', nodeProtocol: 2 },
+    data: { runtimeId: 'development' },
   })
   expect(heartbeat.ok()).toBe(true)
   return node.nodeId as string
@@ -663,8 +662,7 @@ test('exclusive reservation is granted per node from the agent page once the age
   test.setTimeout(90000)
   // The shared application retains data; this multi-viewport journey needs its own request budget.
   await workspace.restart()
-  const gpu = await enroll(page, workspace, 'gpu-box', true)
-  await enroll(page, workspace, 'old-box', false)
+  const gpu = await enroll(page, workspace, 'gpu-box')
   const agent = await workspace.api('/api/agents', 'POST', { name: 'Release engineer', description: 'Publishes web and Android releases' })
   await signIn(page)
   await page.goto(workspacePath(`/agents/${agent.id}?section=nodes`))
@@ -676,9 +674,6 @@ test('exclusive reservation is granted per node from the agent page once the age
   await run.check()
   await expect(exclusive).toBeEnabled()
   await exclusive.check()
-  await page.getByRole('switch', { name: 'Can run its conversations on old-box' }).check()
-  await expect(page.getByRole('switch', { name: 'Can reserve old-box exclusively' })).toBeDisabled()
-  await expect(page.getByRole('listitem', { name: 'old-box' })).toContainText('Unavailable on this runtime')
   // Turning execution off also removes the reservation.
   await run.uncheck()
   await expect(exclusive).not.toBeChecked()
@@ -1021,7 +1016,7 @@ test('when plugins cannot be loaded, plugin access is read-only and no grant loo
 test('when nodes cannot be loaded, the page stays usable and node access is read-only', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const agent = await workspace.api('/api/agents', 'POST', { name: 'Node reader', access: { nodes: null } })
-  const gpu = await enroll(page, workspace, 'held-gpu', true)
+  const gpu = await enroll(page, workspace, 'held-gpu')
   await workspace.api(`/api/agents/${agent.id}`, 'PUT', { name: 'Node reader', exclusiveNodes: [gpu] })
   let nodesFail = true
   await page.route('**/api/nodes', route => nodesFail
@@ -1057,13 +1052,12 @@ test('when nodes cannot be loaded, the page stays usable and node access is read
 
 test('the execution backend chooses which nodes an agent can be granted', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  const vm = await enroll(page, workspace, 'vm-box', true)
+  const vm = await enroll(page, workspace, 'vm-box')
   const invitation = await workspace.api('/api/nodes/enrollments', 'POST', { name: 'native-box', backend: 'native' })
   const enrolled = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
     data: {
       code: invitation.code,
       name: 'native-box',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         backend: 'native',
@@ -1082,7 +1076,7 @@ test('the execution backend chooses which nodes an agent can be granted', async 
   const native = nativeRegistration.nodeId as string
   const heartbeat = await page.request.post(`${workspace.installationUrl}/internal/nodes/heartbeat`, {
     headers: { authorization: `Bearer ${nativeRegistration.token}` },
-    data: { exclusiveReservations: true, runtimeId: 'development', nodeProtocol: 2 },
+    data: { runtimeId: 'development' },
   })
   expect(heartbeat.ok()).toBe(true)
   const agent = await workspace.api('/api/agents', 'POST', { name: 'GPU renderer', access: { nodes: [vm] } })
@@ -1159,9 +1153,9 @@ test('reloading after a conflict keeps a node granted elsewhere and the owner\'s
   // Reloading re-reads the workspace: start with a fresh request budget, keeping the data.
   await workspace.restart()
   await useRelayForHttpMocks(page)
-  const first = await enroll(page, workspace, 'merge-a', true)
-  const mine = await enroll(page, workspace, 'merge-b', true)
-  const theirs = await enroll(page, workspace, 'merge-c', true)
+  const first = await enroll(page, workspace, 'merge-a')
+  const mine = await enroll(page, workspace, 'merge-b')
+  const theirs = await enroll(page, workspace, 'merge-c')
   const agent = await workspace.api('/api/agents', 'POST', { name: 'Merge runner', access: { nodes: [first] } })
   await page.goto(workspacePath(`/agents/${agent.id}?section=nodes`))
   await authenticateWorkspace(page)

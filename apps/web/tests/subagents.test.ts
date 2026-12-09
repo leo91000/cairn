@@ -370,6 +370,7 @@ describe('delegated tasks', () => {
     lifecycle: 'active',
     personParticipated: false,
     unread: false,
+    environmentExpired: false,
 
     id,
     title: id,

@@ -9,14 +9,12 @@ data class NodeDiskObservation(
     val capturedAt: Long,
     val freeBytes: Long,
     val ownedBytes: OwnedBytes,
-    val protocol: Int,
     val requests: List<NodeGrowthRequest>,
     val retainedBytes: RetainedBytes,
     val usedBytes: Long,
 ) {
     init {
         require(freeBytes >= 0L)
-        require(protocol in 0..255)
         require(usedBytes >= 0L)
     }
 }

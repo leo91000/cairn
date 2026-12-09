@@ -1,4 +1,5 @@
-//! Conversation deletion is independent from execution status and task archival.
+//! Conversation deletion is immediate and irreversible (ADR-0041, ADR-0096): it hides
+//! the conversation at once, and cleanup purges it once its agent has stopped.
 use crate::chats::storage::{Conversation, Message};
 use crate::{
     chats::{MessageStatus, Question, QuestionStatus},
@@ -7,9 +8,9 @@ use crate::{
     run_status::RunStatus,
     service::Service,
     store::Db,
-    validation::{string_enum, text},
+    validation::text,
 };
-use cairn_contracts::{ConversationEnvironmentState as EnvironmentState, RunState};
+use cairn_contracts::RunState;
 use serde_json::{Value, json};
 
 pub type StorageLock = crate::file_lock::Guard;
@@ -37,7 +38,7 @@ fn cutoff(policy: &Retention) -> Option<i64> {
 /// Only work recorded by the current writer advances inactivity; reads do not count.
 fn inactive_due(chat: &Conversation, cutoff: Option<i64>) -> bool {
     chat.lifecycle == Lifecycle::Active
-        && chat.environment_state.is_none()
+        && !chat.environment_expired
         && cutoff
             .zip(chat.last_activity_at)
             .is_some_and(|(cutoff, activity)| activity <= cutoff)
@@ -49,14 +50,6 @@ fn activity_for_retention(chat: &Conversation, cutoff: Option<i64>) -> Option<i6
 
 pub use cairn_contracts::ConversationLifecycle as Lifecycle;
 
-string_enum! {
-    /// Conversation list filter accepted by `GET /api/chats?view=`.
-    pub enum View {
-        Active => "active",
-        Trash => "trash",
-    }
-}
-
 pub fn state(chat: &Value) -> &str {
     chat["lifecycle"]
         .as_str()
@@ -65,13 +58,6 @@ pub fn state(chat: &Value) -> &str {
 
 pub fn is_active(chat: &Value) -> bool {
     state(chat) == Lifecycle::Active.as_str()
-}
-
-fn in_trash(chat: &Value) -> bool {
-    matches!(
-        Lifecycle::parse(state(chat)),
-        Some(Lifecycle::Trash | Lifecycle::Purging)
-    )
 }
 
 pub fn require_active(chat: &Value) -> Result<()> {
@@ -83,19 +69,11 @@ pub fn require_active(chat: &Value) -> Result<()> {
 
 pub fn require_active_run(db: &Db<'_>, run: &str) -> Result<()> {
     if let Some(chat) = db.conversation_for_run(run)?
-        && chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
+        && chat.lifecycle != Lifecycle::Active
     {
         return Err(Error::conflict("This conversation has been deleted."));
     }
     Ok(())
-}
-
-pub fn in_view(chat: &Value, view: &str) -> bool {
-    match View::parse(view) {
-        Some(View::Active) => is_active(chat),
-        Some(View::Trash) => in_trash(chat),
-        None => false,
-    }
 }
 
 fn run_is_active(run: Option<&Value>) -> bool {
@@ -129,7 +107,7 @@ fn cancel_pending_input(
     Ok(())
 }
 
-/// Trashed conversations must not stay reachable through public artifact links.
+/// Deleted conversations must not stay reachable through public artifact links.
 fn unshare_artifacts(db: &Db<'_>, run: &str) -> Result<()> {
     db.unshare_artifacts(run)
 }
@@ -150,9 +128,9 @@ fn revoke_chat_access(db: &Db<'_>, chat: &Value, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn trash(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)> {
+fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)> {
     let mut chat = required(db.conversation(id)?, "Chat not found")?;
-    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+    if chat.lifecycle != Lifecycle::Active {
         return Ok((serde_json::to_value(chat)?, Vec::new()));
     }
     let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
@@ -220,38 +198,13 @@ fn trash(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)>
     chat.cancelled_by_deletion = busy;
     chat.wakeup = None;
     revoke_chat_access(db, &serde_json::to_value(&chat)?, id)?;
-    chat.previous_lifecycle = Some(chat.lifecycle);
-    chat.lifecycle = cairn_contracts::ConversationLifecycle::Trash;
-    let trashed_at = now();
-    chat.trashed_at = Some(trashed_at);
-    chat.purge_at = Some(trashed_at);
+    chat.lifecycle = Lifecycle::Deleted;
     chat.paused = true;
-    db.audit("chat.trashed", &json!({ "id": id }))?;
+    db.audit("chat.deleted", &json!({ "id": id }))?;
     Ok((
         serde_json::to_value(db.save_conversation(&chat)?)?,
         delegated_turns,
     ))
-}
-
-fn restore(db: &Db<'_>, id: &str) -> Result<Value> {
-    let mut chat = required(db.conversation(id)?, "Chat not found")?;
-    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Trash {
-        return Err(Error::conflict("This conversation is not in the trash."));
-    }
-    if chat.purge_at.is_none_or(|at| at <= now()) {
-        return Err(Error::new(410, "This conversation has expired."));
-    }
-    if run_is_active(db.run(chat.run_id.as_deref().unwrap_or(""))?.as_ref()) {
-        return Err(Error::conflict("Wait for the agent to finish stopping."));
-    }
-    chat.lifecycle = cairn_contracts::ConversationLifecycle::Active;
-    chat.trashed_at = None;
-    chat.purge_at = None;
-    chat.previous_lifecycle = None;
-    chat.retry_after = None;
-    chat.lifecycle_error = None;
-    db.audit("chat.recovered", &json!({ "id": id }))?;
-    Ok(serde_json::to_value(db.save_conversation(&chat)?)?)
 }
 
 impl Service {
@@ -330,18 +283,15 @@ impl Service {
         Ok(result)
     }
 
-    /// Conversations in `view`, with those `account` has not read since their agent finished.
-    pub async fn chat_list_view(&self, view: &str, account: &str) -> Result<Vec<Value>> {
-        if View::parse(view).is_none() {
-            return Err(Error::bad("Choose active or trash."));
-        }
+    /// Active conversations, with those `account` has not read since their agent finished.
+    pub async fn active_chat_list(&self, account: &str) -> Result<Vec<Value>> {
         crate::reads::begin(self, account).await?;
-        let (view, account) = (view.to_owned(), account.to_owned());
+        let account = account.to_owned();
         self.store
             .read(move |db| {
                 let mut chats = crate::chats::list_all(db)?
                     .into_iter()
-                    .filter(|chat| in_view(chat, &view))
+                    .filter(is_active)
                     .collect::<Vec<_>>();
                 crate::reads::Reads::load(db, &account)?.chats(db, &mut chats)?;
                 Ok(chats)
@@ -349,11 +299,11 @@ impl Service {
             .await
     }
 
-    pub async fn chat_trash(&self, id: &str, confirmed: bool) -> Result<Value> {
-        self.chat_trash_authorized(id, confirmed, |_| Ok(())).await
+    pub async fn chat_delete(&self, id: &str, confirmed: bool) -> Result<Value> {
+        self.chat_delete_authorized(id, confirmed, |_| Ok(())).await
     }
 
-    pub(crate) async fn chat_trash_authorized<F>(
+    pub(crate) async fn chat_delete_authorized<F>(
         &self,
         id: &str,
         confirmed: bool,
@@ -362,7 +312,7 @@ impl Service {
     where
         F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
     {
-        self.chat_trash_live(
+        self.chat_delete_live(
             id,
             confirmed,
             crate::authorization::Authorization::once(authorize),
@@ -370,7 +320,7 @@ impl Service {
         .await
     }
 
-    pub(crate) async fn chat_trash_live(
+    pub(crate) async fn chat_delete_live(
         &self,
         id: &str,
         confirmed: bool,
@@ -383,7 +333,7 @@ impl Service {
             .store
             .transaction(move |db| {
                 authorize.authorize(db)?;
-                trash(db, &id, confirmed)
+                delete(db, &id, confirmed)
             })
             .await?;
         self.accepted_jobs.revoke_chat(text(&result, "id"));
@@ -400,45 +350,10 @@ impl Service {
         self.worker.notify_conversation_cleanup();
         Ok(result)
     }
-
-    pub async fn chat_restore(&self, id: &str) -> Result<Value> {
-        self.chat_restore_authorized(id, |_| Ok(())).await
-    }
-
-    pub(crate) async fn chat_restore_authorized<F>(&self, id: &str, authorize: F) -> Result<Value>
-    where
-        F: FnOnce(&Db<'_>) -> Result<()> + Send + 'static,
-    {
-        self.chat_restore_live(id, crate::authorization::Authorization::once(authorize))
-            .await
-    }
-
-    pub(crate) async fn chat_restore_live(
-        &self,
-        id: &str,
-        authorize: crate::authorization::Authorization,
-    ) -> Result<Value> {
-        authorize.recheck().await?;
-        let _process_lock = storage_lock(&self.config.data_dir)?;
-        crate::validation::uuid(id)?;
-        let _guard = self
-            .conversation_storage_lock
-            .try_lock()
-            .map_err(|_| Error::conflict("A storage operation is in progress. Retry shortly."))?;
-        let id = id.to_owned();
-        self.store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                restore(db, &id)
-            })
-            .await
-    }
 }
 
 fn purge_due(chat: &Conversation) -> bool {
-    chat.retry_after.unwrap_or(0) <= now()
-        && chat.lifecycle != Lifecycle::Active
-        && chat.purge_at.unwrap_or(i64::MAX) <= now()
+    chat.lifecycle != Lifecycle::Active && chat.retry_after.unwrap_or(0) <= now()
 }
 
 fn mark_purging(db: &Db<'_>, id: &str) -> Result<Option<Conversation>> {
@@ -529,7 +444,7 @@ fn expire_inactive(db: &Db<'_>, id: &str) -> Result<bool> {
         return Ok(false);
     }
     if run.is_none() {
-        chat.environment_state = Some(EnvironmentState::Expired);
+        chat.environment_expired = true;
         chat.environment_expired_at = Some(now());
         db.save_conversation(&chat)?;
         return Ok(true);
@@ -677,7 +592,7 @@ mod tests {
                 &json!({"id": run, "taskId": chat, "createdAt": 0, "status": "succeeded"}),
             )?;
             db.save_conversation_boundary(&json!({
-                "id": chat, "runId": run, "lifecycle": "trash", "purgeAt": now() - 1,
+                "id": chat, "runId": run, "lifecycle": "deleted",
             }))?;
             let nodes = [crate::config::id(), crate::config::id()];
             for node in &nodes {
@@ -727,7 +642,7 @@ mod tests {
         assert!(!inactive_due(&chat, None));
         assert!(!inactive_due(&json!({}), Some(100)));
         assert!(!inactive_due(
-            &json!({ "lifecycle": "trash", "updatedAt": 1 }),
+            &json!({ "lifecycle": "deleted", "updatedAt": 1 }),
             Some(100)
         ));
         assert!(!inactive_due(&json!({ "createdAt": 1 }), Some(100)));

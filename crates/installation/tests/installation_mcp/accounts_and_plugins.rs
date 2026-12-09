@@ -1882,11 +1882,11 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
     .await;
     assert_eq!(result(&asked)["status"], "pending", "{asked}");
 
-    // A conversation moved to trash fails the side questions its stopped turn left.
-    let (trashed_run, _) = active_run(&s, &claude).await;
-    let trashed_run_id = trashed_run["id"].as_str().unwrap().to_owned();
-    let trashed_id = text(&trashed_run, "taskId");
-    s.side_questions_available(&trashed_run_id, true)
+    // A deleted conversation fails the side questions its stopped turn left.
+    let (deleted_run, _) = active_run(&s, &claude).await;
+    let deleted_run_id = deleted_run["id"].as_str().unwrap().to_owned();
+    let deleted_id = text(&deleted_run, "taskId");
+    s.side_questions_available(&deleted_run_id, true)
         .await
         .unwrap();
     let left = call(
@@ -1894,7 +1894,7 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
         &configuration,
         "ask_chat_side_question",
         json!({
-            "chatId": trashed_id,
+            "chatId": deleted_id,
             "question": { "id": uuid::Uuid::new_v4(), "text": "Still there?" },
         }),
     )
@@ -1902,7 +1902,7 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
     assert_eq!(result(&left)["status"], "pending", "{left}");
     s.store
         .change_run(
-            &trashed_run_id,
+            &deleted_run_id,
             cairn_installation::runs::RunChanges {
                 status: Some(RunStatus::Cancelled),
                 ..Default::default()
@@ -1910,13 +1910,13 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
         )
         .await
         .unwrap();
-    s.chat_trash(trashed_id, true).await.unwrap();
+    s.chat_delete(deleted_id, true).await.unwrap();
     s.chat_tick(&std::collections::HashSet::new())
         .await
         .unwrap();
     let stored = s
         .store
-        .keys(&format!("chat-side-question:{trashed_id}:"))
+        .keys(&format!("chat-side-question:{deleted_id}:"))
         .await
         .unwrap();
     assert_eq!(stored.len(), 1, "{stored:?}");

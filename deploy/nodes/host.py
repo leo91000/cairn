@@ -22,7 +22,7 @@ IMAGE = re.compile(r'^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$')
 # Nodes added without a manager address reach it through this local gateway to Beacon.
 GATEWAY = 'http://127.0.0.1:4319'
 GATEWAY_SOCKETS = Path('/var/lib/cairn-gateway/socket')
-HEALTH_CHECK = "fetch('http://127.0.0.1:4311/health').then(r=>{if(!r.ok)throw Error();return r.json()}).then(v=>{if(v.status!=='ok'||v.nodeProtocol!==2||!(v.pool?.capacity>0))process.exit(1)}).catch(()=>process.exit(1))"
+HEALTH_CHECK = "fetch('http://127.0.0.1:4311/health').then(r=>{if(!r.ok)throw Error();return r.json()}).then(v=>{if(v.status!=='ok'||!(v.pool?.capacity>0))process.exit(1)}).catch(()=>process.exit(1))"
 
 
 def atomic(path, value):

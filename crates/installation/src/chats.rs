@@ -22,7 +22,7 @@ use crate::{
     error::{Error, Result, required},
     provider::Provider,
     run_status::RunStatus,
-    service::{Service, task_projects},
+    service::{Service, chat_projects},
     store::Db,
     validation::text,
 };
@@ -47,7 +47,7 @@ const MAX_UNDELIVERED: usize = 20;
 const TITLE_CHARS: usize = 90;
 const PRIVATE_ANSWER_TEXT: &str = "Answered a private question.";
 
-use cairn_contracts::{ChatExecution, ConversationEnvironmentState as EnvironmentState};
+use cairn_contracts::ChatExecution;
 
 /// The `chatExecution.operation` of a context compaction.
 pub(crate) const COMPACT: &str = "compact";
@@ -320,12 +320,9 @@ fn conversation_view_with_run(
         created_at: chat.created_at,
         updated_at: chat.updated_at,
         last_activity_at,
-        trashed_at: chat.trashed_at,
-        purge_at: chat.purge_at,
-        restored_at: chat.restored_at,
         unread: false,
         lifecycle_error: chat.lifecycle_error,
-        environment_state: chat.environment_state,
+        environment_expired: chat.environment_expired,
         environment_expired_at: chat.environment_expired_at,
         environment_expiration_cause: serde_json::from_value(run_field(
             "environmentExpirationCause",
@@ -397,7 +394,7 @@ fn compaction_blocker(
     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
         return Ok(Some("This conversation has been deleted.".into()));
     }
-    if chat.environment_state.is_some() {
+    if chat.environment_expired {
         return Ok(Some(
             "The working environment expired. Send a new message to start a fresh session.".into(),
         ));
@@ -790,7 +787,7 @@ fn require_sendable(
         "This agent is no longer available.",
     )?;
     crate::nodes::require_node(&agent)?;
-    task_projects(&agent, &serde_json::to_value(chat)?, &db.projects()?)?;
+    chat_projects(&agent, &serde_json::to_value(chat)?, &db.projects()?)?;
     if let Some(run) = db.run(chat.run_id.as_deref().unwrap_or(""))? {
         require_workspace_not_cleaned(&run)?;
     }
@@ -1223,7 +1220,7 @@ pub(crate) fn create_as_writer(
         "lastActivityAt": created_at,
     });
     crate::native::policy::authorize_chat(db, &mut chat, origin)?;
-    task_projects(&agent, &chat, &db.projects()?)?;
+    chat_projects(&agent, &chat, &db.projects()?)?;
     let chat: Conversation = serde_json::from_value(chat)?;
     let saved = db.save_conversation(&chat)?;
     crate::conversation_writers::record_creation(db, &saved, writer)?;

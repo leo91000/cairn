@@ -93,11 +93,18 @@ for current behavior.
 | 0082 | [Explicit backend moves reuse VM disks](0082-move-vm-disks-between-execution-backends.md) |
 | 0083 | [Disques de conversation locaux à leur node, sans S3](0083-local-conversation-disks-without-s3.md) |
 | 0084 | [Drain native filesystem access per attempt](0084-native-attempt-access-drain.md) |
+| 0085 | [Managed administrator Docker lifecycle](0085-managed-administrator-docker-lifecycle.md) |
+| 0086 | [Attribute native filesystem holders before physical retirement](0086-native-filesystem-holder-recovery.md) |
+| 0087 | [Isolate native physical disk cleanup from execution availability](0087-isolated-native-disk-cleanup.md) |
+| 0088 | [Répertoires natifs et images VM locales sans transport applicatif](0088-native-directories-and-direct-vm-images.md) |
+| 0089 | [Background jobs and live environment waits](0089-background-jobs-and-live-environment-waits.md) |
+| 0090 | [Antigravity par la CLI `agy`, bornée par des hooks de Cairn](0090-antigravity-coding-agent.md) |
 | 0091 | [Failed turns return unsent messages](0091-failed-turns-return-unsent-messages.md) |
 | 0092 | [Instant native environment start](0092-instant-native-environment-start.md) |
 | 0093 | [Side questions use each engine's own side mechanism, qualified per release](0093-engine-side-questions.md) |
 | 0094 | [Les programmations sont des règles de hook déclenchées par l’Horloge](0094-programmations-as-clock-hook-rules.md) |
 | 0095 | [Démarrer ou orienter par clé, une fois par clé de déduplication](0095-start-or-steer-by-key-with-deduplication.md) |
+| 0096 | [Remove restorable trash](0096-remove-restorable-trash.md) |
 
 ## Renumbered collisions
 

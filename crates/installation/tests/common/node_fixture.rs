@@ -63,7 +63,6 @@ impl DbNodeFixture for Db<'_> {
             let sample =
                 node.disk_capacity
                     .get_or_insert_with(|| cairn_contracts::NodeDiskObservation {
-                        protocol: 1,
                         captured_at: now(),
                         used_bytes: used,
                         free_bytes: node.capabilities.disk_mi_b.saturating_mul(1_048_576),

@@ -212,7 +212,7 @@ struct State {
     run: Value,
     chat: Value,
     artifacts: Vec<Value>,
-    /// The revision of saved history, which trashing leaves unchanged.
+    /// The revision of saved history, which deletion leaves unchanged.
     history_revision: Value,
     #[serde(
         skip_serializing_if = "Option::is_none",

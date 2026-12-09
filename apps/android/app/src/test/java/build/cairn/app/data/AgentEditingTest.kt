@@ -21,7 +21,6 @@ class AgentEditingTest {
             name = "gpu-box",
             accepting = true,
             status = "online",
-            exclusiveReservations = true,
             executionReady = true,
             createdAt = 0,
             revision = "fixture",

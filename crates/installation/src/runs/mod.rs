@@ -56,7 +56,7 @@ macro_rules! wire_fields {
   '$.executionBackend',placement_execution_backend,
   '$.suspendedByExclusive',json(placement_suspended_by_exclusive),
   '$.id',id,
-  '$.taskId',task_id,
+  '$.taskId',chat_id,
   '$.projectId',project_id,
   '$.status',status,
   '$.createdAt',created_at,
@@ -95,7 +95,7 @@ macro_rules! projection_schema {
   json_set(boundary,
 "#,
             wire_fields!(),
-            r#",'$.taskName',task_name,'$.agentName',agent_name,'$.provider',provider) AS summary_data
+            r#",'$.taskName',chat_title,'$.agentName',agent_name,'$.provider',provider) AS summary_data
 FROM runs;"#
         )
     };
@@ -107,7 +107,7 @@ pub(crate) const PROJECTION_SCHEMA: &str = projection_schema!();
 pub(crate) const SCHEMA: &str = concat!(
     r#"CREATE TABLE runs(
   id TEXT PRIMARY KEY NOT NULL CHECK(length(id)>0),
-  task_id TEXT NOT NULL CHECK(length(task_id)>0),
+  chat_id TEXT NOT NULL CHECK(length(chat_id)>0),
   project_id TEXT,
   status TEXT NOT NULL CHECK(status IN ('queued','running','waiting','succeeded','failed','cancelled','interrupted')),
   created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),
@@ -136,7 +136,7 @@ pub(crate) const SCHEMA: &str = concat!(
   requested_by TEXT CHECK(requested_by IS NULL OR json_valid(requested_by)),
   -- Stored display fields avoid loading frozen input pages for lists. SQLite
   -- still recomputes these small projections when a row is written.
-  task_name TEXT GENERATED ALWAYS AS (coalesce(json_extract(snapshot,'$.task.name'),'')) STORED,
+  chat_title TEXT GENERATED ALWAYS AS (coalesce(json_extract(snapshot,'$.task.name'),'')) STORED,
   agent_name TEXT GENERATED ALWAYS AS (coalesce(json_extract(snapshot,'$.agent.name'),'')) STORED,
   provider TEXT GENERATED ALWAYS AS (json_extract(snapshot,'$.agent.provider')) STORED,
   snapshot TEXT CHECK(snapshot IS NULL OR json_valid(snapshot)),
@@ -158,14 +158,14 @@ pub(crate) const SCHEMA: &str = concat!(
 CREATE INDEX runs_placement_node ON runs(placement_node_id);
 CREATE INDEX runs_status ON runs(status,created_at);
 CREATE INDEX runs_agent ON runs(json_extract(snapshot,'$.agent.id'));
-CREATE INDEX runs_task ON runs(task_id,created_at DESC);
+CREATE INDEX runs_chat ON runs(chat_id,created_at DESC);
 CREATE INDEX runs_created ON runs(created_at DESC,id DESC);
-CREATE UNIQUE INDEX runs_active_task ON runs(task_id) WHERE status IN ('queued','running','waiting');
+CREATE UNIQUE INDEX runs_active_chat ON runs(chat_id) WHERE status IN ('queued','running','waiting');
 "#,
     projection_schema!()
 );
 
-const STATE_COLUMNS: &str = "id,task_id,project_id,status,created_at,started_at,finished_at,summary,error,session_id,workspace,workspace_cleaned_at,recovery_pending,resume_available,resume_count,cancel_requested_at,account_id,account_name,account_wait_reason,account_required,capacity_wait_until,retry_attempt,retry_limit,retry_next_at,retry_started_at,retry_deadline_at,retry_cause,requested_by";
+const STATE_COLUMNS: &str = "id,chat_id,project_id,status,created_at,started_at,finished_at,summary,error,session_id,workspace,workspace_cleaned_at,recovery_pending,resume_available,resume_count,cancel_requested_at,account_id,account_name,account_wait_reason,account_required,capacity_wait_until,retry_attempt,retry_limit,retry_next_at,retry_started_at,retry_deadline_at,retry_cause,requested_by";
 
 pub(crate) struct RunRecord {
     pub state: RunState,
@@ -202,7 +202,7 @@ impl RunRecord {
 fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunState> {
     Ok(RunState {
         id: row.get(0)?,
-        task_id: row.get(1)?,
+        chat_id: row.get(1)?,
         project_id: row.get(2)?,
         status: RunStatus::parse(&row.get::<_, String>(3)?)
             .ok_or_else(|| rusqlite::Error::InvalidQuery)?,
@@ -458,6 +458,11 @@ impl Db<'_> {
             return Err(Error::bad("Run payload contains lifecycle fields"));
         }
         let mut boundary = boundary.clone();
+        boundary
+            .as_object_mut()
+            .unwrap()
+            .entry("environmentExpired")
+            .or_insert(Value::Bool(false));
         let mut placement = serde_json::Map::new();
         for field in crate::nodes::run_placement::FIELDS {
             if let Some(value) = boundary.as_object_mut().unwrap().remove(*field) {
@@ -466,9 +471,9 @@ impl Db<'_> {
         }
         let placement: crate::nodes::run_placement::RunPlacement =
             serde_json::from_value(Value::Object(placement))?;
-        self.0.prepare_cached("INSERT INTO runs(id,task_id,project_id,status,created_at,started_at,finished_at,summary,error,session_id,workspace,workspace_cleaned_at,recovery_pending,resume_available,resume_count,cancel_requested_at,account_id,account_name,account_wait_reason,account_required,capacity_wait_until,retry_attempt,retry_limit,retry_next_at,retry_started_at,retry_deadline_at,retry_cause,requested_by,snapshot,boundary) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![
+        self.0.prepare_cached("INSERT INTO runs(id,chat_id,project_id,status,created_at,started_at,finished_at,summary,error,session_id,workspace,workspace_cleaned_at,recovery_pending,resume_available,resume_count,cancel_requested_at,account_id,account_name,account_wait_reason,account_required,capacity_wait_until,retry_attempt,retry_limit,retry_next_at,retry_started_at,retry_deadline_at,retry_cause,requested_by,snapshot,boundary) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")?.execute(params![
             state.id,
-            state.task_id,
+            state.chat_id,
             state.project_id,
             state.status.as_str(),
             state.created_at,
@@ -562,8 +567,8 @@ impl Db<'_> {
     }
 
     fn write_run_state(&self, state: &RunState) -> Result<()> {
-        self.0.prepare_cached("UPDATE runs SET task_id=?,project_id=?,status=?,created_at=?,started_at=?,finished_at=?,summary=?,error=?,session_id=?,workspace=?,workspace_cleaned_at=?,recovery_pending=?,resume_available=?,resume_count=?,cancel_requested_at=?,account_id=?,account_name=?,account_wait_reason=?,account_required=?,capacity_wait_until=?,retry_attempt=?,retry_limit=?,retry_next_at=?,retry_started_at=?,retry_deadline_at=?,retry_cause=?,requested_by=? WHERE id=?")?.execute(params![
-            state.task_id,
+        self.0.prepare_cached("UPDATE runs SET chat_id=?,project_id=?,status=?,created_at=?,started_at=?,finished_at=?,summary=?,error=?,session_id=?,workspace=?,workspace_cleaned_at=?,recovery_pending=?,resume_available=?,resume_count=?,cancel_requested_at=?,account_id=?,account_name=?,account_wait_reason=?,account_required=?,capacity_wait_until=?,retry_attempt=?,retry_limit=?,retry_next_at=?,retry_started_at=?,retry_deadline_at=?,retry_cause=?,requested_by=? WHERE id=?")?.execute(params![
+            state.chat_id,
             state.project_id,
             state.status.as_str(),
             state.created_at,

@@ -971,7 +971,7 @@ async fn run_storage_layouts() {
         let id = uuid::Uuid::from_u128((4_u128 << 76) | (2_u128 << 62) | n).to_string();
         let state: cairn_contracts::RunState = serde_json::from_value(json!({
             "id": id, "taskId": id, "status": if n % 3 == 0 { "failed" } else { "succeeded" },
-            "projectId": "00000000-0000-4000-8000-000000000005", "trigger": "manual",
+            "projectId": "00000000-0000-4000-8000-000000000005",
             "createdAt": 1700000000000_i64 + n as i64, "startedAt": 1700000000001_i64 + n as i64,
             "finishedAt": 1700000000100_i64 + n as i64, "sessionId": format!("session-{n}"),
             "summary": "Completed local task with preserved conversation context. ".repeat(12),
@@ -988,6 +988,12 @@ async fn run_storage_layouts() {
         document["isolated"] = true.into();
         document["nodeId"] = format!("node-{}",n%3).into();
         document["executionBackend"] = "native".into();
+        // The run view projects every placement field; both layouts return the same document.
+        for field in ["nativeMode", "nativeModeInterruption", "nodeState", "pinnedNodeId", "preferredNodeId", "requiredTags", "resources", "suspendedByExclusive", "targetNodeId", "wakeup"] {
+            document[field] = Value::Null;
+        }
+        document["nativeCleanupPending"] = false.into();
+        document["environmentExpired"] = false.into();
         MeasuredRun(document)
     }).collect();
     measure(&corpus);

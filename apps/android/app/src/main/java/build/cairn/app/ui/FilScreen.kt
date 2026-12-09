@@ -441,8 +441,8 @@ fun FilScreen(
             now = System.currentTimeMillis()
         }
     }
-    val trash = rememberConversationTrash(vm)
-    val chats = live.state?.chats?.filter { it.id !in trash.hidden }
+    val deletion = rememberConversationDeletion(vm)
+    val chats = live.state?.chats?.filter { it.id !in deletion.hidden }
     val feed = buildFeed(chats.orEmpty(), vm.localReads, now, state.usableAgents)
     val sections = feed.sections
     val context = LocalContext.current
@@ -554,7 +554,7 @@ fun FilScreen(
                         onDelete =
                             item.chatId
                                 ?.takeIf { canUseAgent(state.usableAgents, item.agentKey) }
-                                ?.let { id -> { trash.trash(id) } },
+                                ?.let { id -> { deletion.delete(id) } },
                         now = now,
                         nested = nested,
                         onPeek = item.preview?.ifBlank { null }?.let { { peeked = item } },
@@ -904,7 +904,7 @@ internal fun FeedRow(
     // Where the text below the title starts: after the unread dot, the avatar and its gap.
     val inset = if (nested) 42.dp else 50.dp
     val requesterLabel = item.requester?.let { "Délégué par ${it.title}" }
-    SwipeToTrashRow(enabled = onDelete != null, onTrash = { onDelete?.invoke() }) { swipe ->
+    SwipeToDeleteRow(enabled = onDelete != null, onDelete = { onDelete?.invoke() }) { swipe ->
         Surface(
             color = Color.Transparent,
             modifier =

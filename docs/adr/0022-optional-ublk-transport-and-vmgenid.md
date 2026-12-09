@@ -1,4 +1,4 @@
-> Statut : Remplacée par [ADR-0055](0055-ublk-only-vm-storage.md) pour le transport optionnel et le défaut vhost-user ; le choix VMGenID est conservé.
+> Statut : Le transport ublk, rendu obligatoire par l’[ADR-0055](0055-ublk-only-vm-storage.md), est remplacé par les images VM directes de l’[ADR-0088](0088-native-directories-and-direct-vm-images.md) et a été retiré par [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`). Le choix VMGenID (noyau invité construit avec `CONFIG_VMGENID=y`) reste applicable.
 
 # Transport ublk optionnel et VMGenID
 

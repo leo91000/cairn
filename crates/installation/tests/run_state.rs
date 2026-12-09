@@ -69,7 +69,7 @@ async fn unchanged_boundary_patches_preserve_null_presence_without_notifications
             db.admit_run(
                 &state("run", "chat"),
                 None,
-                &json!({ "storage": { "mode": "on-demand", "localBytes": 0 } }),
+                &json!({ "storage": { "mode": "vm-image", "localBytes": 0 } }),
             )?;
             Ok(())
         })
@@ -79,10 +79,11 @@ async fn unchanged_boundary_patches_preserve_null_presence_without_notifications
     let revision = store.revision();
     for patch in [
         json!({}),
-        json!({ "storage": { "mode": "on-demand", "localBytes": 0 } }),
+        json!({ "storage": { "mode": "vm-image", "localBytes": 0 } }),
     ] {
         let result = store.update_run_boundary("run", patch).await.unwrap();
         assert_eq!(result["storage"]["localBytes"], 0);
+        assert_eq!(result["environmentExpired"], false);
         assert_eq!(store.revision(), revision);
         assert!(!changes.has_changed().unwrap());
     }
@@ -129,7 +130,7 @@ async fn domain_changes_still_commit_when_lifecycle_fields_are_unchanged() {
         .change_run(
             "run",
             RunChanges {
-                boundary: Some(json!({ "storage": { "mode": "on-demand", "localBytes": 0 } })),
+                boundary: Some(json!({ "storage": { "mode": "vm-image", "localBytes": 0 } })),
                 ..Default::default()
             },
         )

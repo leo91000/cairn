@@ -485,7 +485,7 @@ mod tests {
                 .unwrap();
         complete(&f, &run).await;
         let requester = chat.requested_by.unwrap();
-        f.s.chat_trash_live(&requester.chat_id, true, Authorization::default())
+        f.s.chat_delete_live(&requester.chat_id, true, Authorization::default())
             .await
             .unwrap();
         assert_eq!(job.recheck().await.unwrap_err().status, 403);
@@ -679,7 +679,7 @@ mod tests {
                             .await
                             .unwrap()
                             .unwrap();
-                    f.s.chat_trash_live(
+                    f.s.chat_delete_live(
                         &chat.requested_by.unwrap().chat_id,
                         true,
                         Authorization::default(),

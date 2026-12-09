@@ -944,8 +944,15 @@ pub(super) async fn prepare(state: &Path, root: &Path, bytes: u64) -> Result<()>
         Err(error) => return Err(error.into()),
     };
     owner.validate(&parent, &file)?;
+    let run = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::bad("Invalid native workload."))?;
+    let published = crate::storage::environment::directory(state, run)?
+        .join("directory.json")
+        .exists();
     match attributes(&file)?.project {
-        0 if parent.join("directory.json").exists() => {
+        0 if published => {
             return Err(Error::conflict(
                 "Retained native quota identity is missing; recover it before resuming.",
             ));
@@ -1630,7 +1637,7 @@ mod tests {
             let at_limit = Allowance {
                 bytes: 4_194_304,
                 max: 4_194_304,
-                negotiated: true,
+                configured: true,
                 deferred_grant: false,
                 ordinary_request: false,
                 process_exited: false,

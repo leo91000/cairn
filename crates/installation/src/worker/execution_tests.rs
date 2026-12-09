@@ -1082,7 +1082,7 @@ async fn a_superseded_preparation_error_retries_the_current_choice_unless_stoppe
         let id = crate::config::id();
         let owner = id.clone();
         service.store.transaction(move |db| {
-            db.add_run_fixture(&json!({ "id": owner, "taskId": owner, "status": "running", "createdAt": now(), "environmentState": "expired", "environmentAdmissionRevision": "new-selection" }))?;
+            db.add_run_fixture(&json!({ "id": owner, "taskId": owner, "status": "running", "createdAt": now(), "environmentExpired": true, "environmentAdmissionRevision": "new-selection" }))?;
             Ok(())
         }).await.unwrap();
         let checkpoint = Checkpoint::new(
@@ -1108,7 +1108,7 @@ async fn a_superseded_preparation_error_retries_the_current_choice_unless_stoppe
         let run = service.store.run(&id).await.unwrap();
         assert_eq!(run["status"], if stopped { "cancelled" } else { "queued" });
         assert_eq!(run["environmentAdmissionRevision"], "new-selection");
-        assert_eq!(run["environmentState"], "expired");
+        assert_eq!(run["environmentExpired"], true);
         assert!(checkpoint.snapshot().await.remaining_ms.flatten().unwrap() > 0);
     }
     service.shutdown.cancel();
@@ -2343,7 +2343,7 @@ async fn completed_turns_never_request_remote_publication() {
                         "taskId": run,
                         "status": status,
                         "isolated": true,
-                        "storage": { "mode": "on-demand" },
+                        "storage": { "mode": "vm-image" },
                     });
                     db.add_run_fixture(&record)?;
                     Ok(())

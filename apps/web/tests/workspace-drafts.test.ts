@@ -744,9 +744,9 @@ it.each(['deletion', 'sign-out'])('makes room for a %s marker using the oldest C
 })
 
 it('reconciles UUID and slug drafts against confirmed absence even when external storage takes the quota', async () => {
-  const trashed = workspaceDraftKey(scope, 'trashed-chat', '', '')
+  const unconfirmed = workspaceDraftKey(scope, 'unconfirmed-chat', '', '')
   const otherInstallation = workspaceDraftKey({ ...scope, installationId: 'elsewhere' }, 'chat-id', '', '')
-  for (const key of [chat, slug, otherChat, trashed, provisional, otherInstallation])
+  for (const key of [chat, slug, otherChat, unconfirmed, provisional, otherInstallation])
     saveWorkspaceDraft(key, key, 'true', { scope: key === otherInstallation ? { ...scope, installationId: 'elsewhere' } : scope })
   localStorage.setItem('external-data', 'untouched')
   vi.spyOn(localStorage, 'setItem').mockImplementation(() => {
@@ -760,10 +760,10 @@ it('reconciles UUID and slug drafts against confirmed absence even when external
   const confirmed = vi.fn(async (id: string) => ['chat-id', 'chat-slug'].includes(id))
   await reconcileMissingConversationDrafts(scope, [{ id: 'chat-id-other' }], confirmed, new AbortController().signal)
 
-  expect(confirmed.mock.calls.flat().sort()).toEqual(['chat-id', 'chat-slug', 'trashed-chat'])
+  expect(confirmed.mock.calls.flat().sort()).toEqual(['chat-id', 'chat-slug', 'unconfirmed-chat'])
   for (const key of [chat, slug])
     expect(readWorkspaceDraft(key)).toEqual({ text: null, plan: null })
-  for (const key of [otherChat, trashed, provisional, otherInstallation])
+  for (const key of [otherChat, unconfirmed, provisional, otherInstallation])
     expect(readWorkspaceDraft(key)).toEqual({ text: key, plan: 'true' })
 })
 

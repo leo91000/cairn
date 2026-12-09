@@ -1828,7 +1828,7 @@ async fn requester_deletion_stops_the_turn_without_blocking_a_fresh_authorized_t
     )
     .await
     .unwrap();
-    f.s.chat_trash(parent, true).await.unwrap();
+    f.s.chat_delete(parent, true).await.unwrap();
     let stopped =
         f.s.store
             .run(text(&child_detail["run"], "id"))
@@ -1923,11 +1923,11 @@ async fn deleting_an_idle_requester_pauses_its_unstarted_delegated_work() {
         .await
         .unwrap();
     assert_eq!(
-        f.s.chat_trash(parent_id, false).await.unwrap_err().status,
+        f.s.chat_delete(parent_id, false).await.unwrap_err().status,
         409
     );
     assert_eq!(f.s.chat_detail(child_id).await.unwrap()["paused"], false);
-    f.s.chat_trash(parent_id, true).await.unwrap();
+    f.s.chat_delete(parent_id, true).await.unwrap();
     assert_eq!(f.s.chat_detail(child_id).await.unwrap()["paused"], true);
     f.s.chat_tick(&std::collections::HashSet::new())
         .await

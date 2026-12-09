@@ -1,4 +1,4 @@
-> Statut : Mise à jour par [ADR-0083](0083-local-conversation-disks-without-s3.md) : une consolidation locale du journal libère désormais les segments, à la place de l’acquittement d’une publication S3 ; le journal segmenté reste applicable.
+> Statut : Remplacée par l’[ADR-0088](0088-native-directories-and-direct-vm-images.md) : aucun environnement n’utilise plus de journal local. L’[ADR-0083](0083-local-conversation-disks-without-s3.md) avait remplacé l’acquittement d’une publication S3 par une consolidation locale ; le journal segmenté et ses transitions de protection ont été retirés par [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`).
 
 # Journal local segmenté et transitions de protection confirmées
 

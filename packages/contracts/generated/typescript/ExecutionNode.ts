@@ -35,7 +35,6 @@ export interface ExecutionNode {
   nativeModeObserved?: NativeModeObserved | null
   nativeModeProposal?: NativeModeProposal | null
   nativeModeStatus?: string | null
-  exclusiveReservations: boolean
   exclusiveReservation: ExclusiveReservation | null
   exclusiveAgents: Array<string>
   usage?: NodeUsage | null

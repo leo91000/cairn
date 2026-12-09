@@ -594,13 +594,13 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
                         status: Some(cairn_installation::run_status::RunStatus::Succeeded),
                         snapshot: Some(serde_json::from_value(snapshot).unwrap()),
                         recovery_pending: Some(false),
-                        placement: Some(Box::new(cairn_installation::nodes::run_placement::PlacementChanges {node_id: Some(None), ..Default::default() })), boundary: Some(serde_json::json!({"environmentState": "expired","environmentExpiredAt": now(),"isolated": false})),
+                        placement: Some(Box::new(cairn_installation::nodes::run_placement::PlacementChanges {node_id: Some(None), ..Default::default() })), boundary: Some(serde_json::json!({"environmentExpired": true,"environmentExpiredAt": now(),"isolated": false})),
                         ..Default::default()
                     },
                 )?;
                 db.save_checkpoint_boundary(&rid, &json!({ "completed": true }))?;
                 let mut chat = db.conversation_boundary(&cid)?.unwrap();
-                chat["environmentState"] = "expired".into();
+                chat["environmentExpired"] = true.into();
                 chat["environmentExpiredAt"] = now().into();
                 chat["paused"] = true.into();
                 db.save_conversation_boundary(&chat)?;
@@ -747,7 +747,7 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
         f.service.chat_tick(&HashSet::new()).await.unwrap();
         let continued = f.service.store.run(&run_id).await.unwrap();
         assert_eq!(continued["status"], "queued");
-        assert_eq!(continued["environmentState"], "expired");
+        assert_eq!(continued["environmentExpired"], true);
         assert_eq!(
             continued["snapshot"]["agent"]["access"]["backend"],
             destination_backend

@@ -41,7 +41,6 @@ function node(overrides: Partial<ExecutionNode> = {}): ExecutionNode {
     nativeEnabled: false,
     nativeAccounts: [],
     nativeReviewedAgents: [],
-    exclusiveReservations: true,
     exclusiveReservation: null,
     exclusiveAgents: [],
     executionReady: true,
@@ -111,6 +110,22 @@ describe('node health', () => {
       executionReady: false,
     }).state).toBe('updating')
     expect(nodeHealth(node({ maintenance: 'draining', maintenanceError: 'disk full' }))).toMatchObject({ state: 'attention', detail: 'Update preparation failed' })
+  })
+
+  it('retains the supervisor recovery instruction beside an older readiness warning', () => {
+    const updateError = 'Rerun the install command, then restart cairn-native-node.'
+    const native = node({
+      executionReady: false,
+      capabilities: { ...node().capabilities, backend: 'native', kvm: false },
+      nativeEnabled: true,
+      nativeAccounts: ['person'],
+      updateError,
+    })
+    for (const warning of [{ nativeModeStatus: 'pending' }, { budgetError: 'cgroup' }] as const) {
+      const reasons = nodeDiagnostics({ ...native, ...warning })
+      expect(reasons[0]).not.toContain(updateError)
+      expect(reasons[1]).toContain(updateError)
+    }
   })
 
   it('reads a missing free-slot count as none, like the generated Kotlin contract', () => {

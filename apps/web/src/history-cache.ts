@@ -62,10 +62,18 @@ function valid(value: CachedHistory): boolean {
 
 // Saved conversations indexed by age and size for bounded eviction. Entries hold
 // conversations without the list or the chat's duplicated run, and the list apart.
-const DATABASE = 'cairn-history-v3'
+// Use a new database for incompatible snapshots so a rolled-back client can
+// still open its own database at version 1.
+const DATABASE = 'cairn-history-v4'
+let discardPreviousCache = true
 
 function db() {
   return new Promise<IDBDatabase>((resolve, reject) => {
+    if (discardPreviousCache) {
+      indexedDB.deleteDatabase('cairn-history-v3')
+      discardPreviousCache = false
+    }
+
     const request = indexedDB.open(DATABASE, 1)
     request.onupgradeneeded = () => {
       const store = request.result.createObjectStore('entries', { keyPath: 'key' })
@@ -299,9 +307,12 @@ export function clearHistoryCache() {
   epoch++
   memory.clear()
   forgotten.clear()
-  return enqueue(() => transaction<void>('readwrite', (store) => {
-    store.clear()
-  }))
+  return enqueue(() => {
+    discardPreviousCache = true
+    return transaction<void>('readwrite', (store) => {
+      store.clear()
+    })
+  })
 }
 
 /**

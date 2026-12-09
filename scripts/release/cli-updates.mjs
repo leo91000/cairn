@@ -12,9 +12,9 @@ export const engines = {
   claude: {
     name: 'Claude Code',
     package: '@anthropic-ai/claude-code',
-    // Claude Code 2.1.323 puts the bundle over the installed supervisors' limit.
-    // Restore `stable` after qualifying a bundle that fits their limits.
-    channel: '2.1.311',
+    // Anthropic's documented stable channel: about a week old, skipping releases
+    // with major regressions. Its `latest` channel is not used.
+    channel: 'stable',
     // The oldest release the adapter supports (docs/CLAUDE-CODE.md).
     minimum: '2.1.280',
   },

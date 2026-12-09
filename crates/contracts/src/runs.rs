@@ -25,7 +25,8 @@ pub struct CleanupRunOutput {
 #[serde(rename_all = "camelCase")]
 pub struct RunState {
     pub id: String,
-    pub task_id: String,
+    #[serde(rename = "taskId")]
+    pub chat_id: String,
     #[serde(default)]
     pub project_id: Option<String>,
     #[schemars(
@@ -168,7 +169,8 @@ pub struct Run {
     #[serde(default)]
     pub workspaces: Vec<RunWorkspace>,
     #[serde(default)]
-    pub task_name: String,
+    #[serde(rename = "taskName")]
+    pub chat_title: String,
     #[serde(default)]
     pub agent_name: String,
     #[serde(default)]
@@ -213,6 +215,9 @@ pub struct Run {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub suspended_by_exclusive: Option<crate::ExclusiveReservation>,
+    /// The node's report on the run's local disk. Its `mode` is `vm-image` (a
+    /// Firecracker VM's local ext4 image) or `native` (a native node's
+    /// retained directory).
     #[serde(default)]
     #[schemars(with = "Option<std::collections::BTreeMap<String, serde_json::Value>>", extend("x-kotlin-type" = "RunStorage"))]
     #[ts(optional = nullable)]
@@ -222,10 +227,9 @@ pub struct Run {
     #[ts(type = "\"firecracker\" | \"native\" | null")]
     #[ts(optional = nullable)]
     pub execution_backend: Option<String>,
+    /// The working environment expired; the next turn starts a fresh one.
     #[serde(default)]
-    #[ts(optional = nullable)]
-    #[schemars(with = "Option<String>", pattern("^expired$"))]
-    pub environment_state: Option<crate::ConversationEnvironmentState>,
+    pub environment_expired: bool,
     #[serde(default)]
     #[ts(type = "number | null")]
     #[ts(optional = nullable)]
@@ -279,7 +283,8 @@ pub struct ListRunsInput {
     )]
     pub status: Option<RunStatus>,
     #[serde(default)]
-    pub task_id: Option<ConversationId>,
+    #[serde(rename = "taskId")]
+    pub chat_id: Option<ConversationId>,
 }
 
 fn run_limit() -> u16 {
@@ -376,7 +381,8 @@ pub enum RunMetadataPage {
 #[serde(rename_all = "camelCase")]
 pub struct RunPreview {
     pub id: String,
-    pub task_id: String,
+    #[serde(rename = "taskId")]
+    pub chat_id: String,
     pub project_id: Option<String>,
     #[schemars(
         with = "String",

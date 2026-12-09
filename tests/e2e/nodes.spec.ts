@@ -53,7 +53,6 @@ test('shows disk accounting and keeps the storage draft revision through invento
     nativeModeObserved: null,
     nativeModeProposal: null,
     nativeModeStatus: null,
-    exclusiveReservations: false,
     exclusiveReservation: null,
     exclusiveAgents: [],
     usage: null,
@@ -217,7 +216,6 @@ test('registers, configures and revokes a node through the owner interface', asy
     data: {
       code,
       name: 'Browser Linux',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
@@ -365,7 +363,6 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     data: {
       code: invitation.code,
       name: 'Recovery server',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
@@ -386,7 +383,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     // real commit notification instead of relying on an empty scheduler pass.
     const reply = await page.request.post(`${workspace.installationUrl}/internal/nodes/heartbeat`, {
       headers: { authorization: `Bearer ${node.token}` },
-      data: { runtimeId: 'development', nodeProtocol: 2 },
+      data: { runtimeId: 'development' },
     })
     expect(reply.ok()).toBe(true)
   }
@@ -396,7 +393,6 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     data: {
       code: destinationInvitation.code,
       name: 'Destination server',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
@@ -457,7 +453,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await details.click()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   // A running native conversation synchronizes like a VM: its last sync stays visible.
-  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', localBytes: 191392768 } } as any)
+  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'native', localBytes: 191392768 } } as any)
   await heartbeat()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   await expect(chip).toHaveCount(0)
@@ -482,7 +478,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
     },
   }))
   await nodeAction.click()
-  await expect(panel).toContainText('Last execution: Native protected · shared host GPU · files load on demand')
+  await expect(panel).toContainText('Last execution: Native protected · shared host GPU · checkpoints between turns')
   await expect(panel).toContainText('Node privilege change in progress; current privileges are unconfirmed. New placements are blocked.')
   privilegeStatus = 'failed'
   await expect(panel).toContainText('Node privilege change failed; current privileges are unconfirmed. New placements are blocked.')
@@ -495,7 +491,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   workspace.service.store.updateRun(detail.run.id, { status: 'succeeded', sessionId: null, executionBackend: null } as any)
   workspace.service.store.updateRun(detail.run.id, {
     storage: {
-      mode: 'on-demand',
+      mode: 'vm-image',
       localBytes: 191392768,
     },
   } as any)
@@ -503,10 +499,11 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await details.click()
   await expect(nodeAction).toHaveAccessibleDescription('Recovery server · Local disk', { timeout: 15000 })
   await nodeAction.click()
+  await expect(panel).toContainText('Local VM disk image')
   await expect(panel).toContainText('182.5 MiB on this node')
   workspace.service.store.updateRun(detail.run.id, {
     storage: {
-      mode: 'on-demand',
+      mode: 'vm-image',
       localBytes: 191392768,
       waitingFor: 'disk-space',
     },
@@ -540,7 +537,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(panel).toBeVisible()
   workspace.service.store.updateRun(detail.run.id, {
     storage: {
-      mode: 'on-demand',
+      mode: 'vm-image',
       localBytes: 191392768,
       waitingFor: null,
     },
@@ -602,7 +599,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await move.getByRole('button', { name: 'Move now' }).click()
   await expect(move).toHaveCount(0)
   expiredChoice = true
-  workspace.service.store.updateRun(detail.run.id, { environmentState: 'expired', environmentExpiredAt: Date.now(), environmentExpirationCause: 'node-change' } as any)
+  workspace.service.store.updateRun(detail.run.id, { environmentExpired: true, environmentExpiredAt: Date.now(), environmentExpirationCause: 'node-change' } as any)
   await heartbeat()
   await panel.getByRole('button', { name: 'Move…' }).click()
   await expect(move).toContainText('The previous environment expired')
@@ -610,13 +607,13 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await page.screenshot({ path: 'test-results/expired-node-choice.png' })
   await move.getByRole('button', { name: 'Move now' }).click()
   await expect(move).toHaveCount(0)
-  workspace.service.store.updateRun(detail.run.id, { environmentState: null } as any)
+  workspace.service.store.updateRun(detail.run.id, { environmentExpired: false } as any)
   await page.unroute(movePath)
   await page.screenshot({ path: 'test-results/execution-phone.png' })
   await page.mouse.click(5, 5)
   await expect(panel).toHaveCount(0)
   await expect(header).toBeFocused()
-  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'on-demand', waitingFor: 'storage-observation' } } as any)
+  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'vm-image', waitingFor: 'storage-observation' } } as any)
   await heartbeat()
   await expect(header).toContainText('Checking storage', { timeout: 15000 })
   await page.emulateMedia({ colorScheme: 'dark' })
@@ -699,7 +696,6 @@ test('finishing the first step keeps an agent allowed while it was open', async 
     data: {
       code,
       name: 'Shared Linux',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: {
         os: 'linux',
@@ -762,7 +758,6 @@ test('native enrollment requires explicit people and native agent grants', async
     data: {
       code: laptopInvitation.code,
       name: 'Native laptop',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: nativeCapabilities,
     },
@@ -786,7 +781,6 @@ test('native enrollment requires explicit people and native agent grants', async
     data: {
       code,
       name: 'Native desktop',
-      protocol: 1,
       runtimeId: 'development',
       capabilities: nativeCapabilities,
     },
@@ -803,8 +797,6 @@ test('native enrollment requires explicit people and native agent grants', async
   await expect(dialog.getByLabel('Enable native execution')).not.toBeChecked()
   await expect(dialog.getByRole('group', { name: 'Trusted people', exact: true })).toBeVisible()
   await expect(dialog).toContainText('All slots share these budgets.')
-  // Older native runtimes need an update before the exclusive grant can be used.
-  await expect(dialog).toContainText('needs an update before exclusive reservations')
   const callers = await workspace.api('/api/nodes/native-callers')
   expect(callers.length).toBeGreaterThan(0)
   await dialog.getByLabel(callers[0].email, { exact: true }).check()
@@ -873,7 +865,6 @@ test('switching a machine to native enrolls it again and retires the previous no
       data: {
         code,
         name: 'Workstation',
-        protocol: 1,
         runtimeId: 'development',
         capabilities,
       },

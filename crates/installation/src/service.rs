@@ -468,12 +468,12 @@ impl Service {
         Ok(available)
     }
 
-    pub async fn snapshot(&self, task: Value) -> Result<Value> {
-        let agent = self.agent_snapshot(text(&task, "agentId")).await?;
+    pub async fn snapshot(&self, chat: Value) -> Result<Value> {
+        let agent = self.agent_snapshot(text(&chat, "agentId")).await?;
         let all_projects = self.store.projects().await?;
-        let projects = task_projects(&agent, &task, &all_projects)?;
+        let projects = chat_projects(&agent, &chat, &all_projects)?;
         let available_projects =
-            task_projects(&agent, &json!({ "projectId": null }), &all_projects)?;
+            chat_projects(&agent, &json!({ "projectId": null }), &all_projects)?;
         let project = if projects.len() == 1 {
             Some(projects[0].clone())
         } else {
@@ -517,11 +517,11 @@ impl Service {
                 bundle: Some(bundle),
             });
         }
-        let task_id = task["id"].clone();
+        let chat_id = chat["id"].clone();
         let project_id = project.as_ref().map(|p| p.id);
         let snapshot = cairn_contracts::RunSnapshot {
             native_configuration: None,
-            task: serde_json::from_value(task)?,
+            task: serde_json::from_value(chat)?,
             agent: serde_json::from_value(agent)?,
             project,
             projects,
@@ -531,7 +531,7 @@ impl Service {
         };
         let run = json!({
             "id": id(),
-            "taskId": task_id,
+            "taskId": chat_id,
             "projectId": project_id,
             "status": RunStatus::Queued,
             "createdAt": now(),
@@ -702,9 +702,9 @@ pub fn isolated(agent: &Value) -> bool {
         || a["mcpTools"].as_object().is_some_and(|a| !a.is_empty())
 }
 
-pub fn task_projects(
+pub fn chat_projects(
     agent: &Value,
-    task: &Value,
+    chat: &Value,
     projects: &[cairn_contracts::Project],
 ) -> Result<Vec<cairn_contracts::Project>> {
     let a = policy(agent);
@@ -713,10 +713,10 @@ pub fn task_projects(
         .filter(|p| allowed(&a["projects"], &p.id.to_string()))
         .cloned()
         .collect::<Vec<_>>();
-    if !task["projectId"].is_null() {
+    if !chat["projectId"].is_null() {
         return available
             .into_iter()
-            .find(|p| Some(p.id.to_string().as_str()) == task["projectId"].as_str())
+            .find(|p| Some(p.id.to_string().as_str()) == chat["projectId"].as_str())
             .map(|p| vec![p])
             .ok_or_else(|| Error::bad("This project is unavailable to the selected agent."));
     }

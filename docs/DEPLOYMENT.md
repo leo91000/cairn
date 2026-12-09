@@ -53,12 +53,14 @@ without re-enrolling, and does not restart a running node. It is also how the
 gateway is updated. Restart `cairn-node`
 or `cairn-native-node` when idle to load a refreshed supervisor.
 
-Native nodes receive the coding engines as two verified bundles. The first,
-`/opt/cairn-native-tools.zip`, holds Codex, Claude Code, OpenCode, Node and GitHub
-CLI. It stays within a 1 GiB extraction limit. The second,
-`/opt/cairn-native-extra-tools.zip`, holds only Antigravity (`agy`), with its own
-manifest and limits: 512 MiB extracted, 256 MiB downloaded. The native supervisor
-installs `agy` in the same tool directory as the other engines.
+Native nodes receive the coding engines as one verified bundle,
+`/opt/cairn-native-tools.zip`: Codex, Claude Code, OpenCode, Antigravity (`agy`),
+Node and GitHub CLI. It stays within 1.5 GiB extracted and 768 MiB downloaded,
+limits the image build, the manager and the native supervisor all enforce. A
+native supervisor installed while Antigravity shipped in a second bundle speaks an
+older native host protocol and cannot install this release; the node then reports
+that its supervisor needs a refresh. Rerun the node's install command once, then
+restart `cairn-native-node` when idle ([native nodes](NATIVE-NODES.md#updates-and-removal)).
 
 ```sh
 sudo systemctl status cairn-node-gateway

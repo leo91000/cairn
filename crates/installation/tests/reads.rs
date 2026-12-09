@@ -1068,7 +1068,7 @@ async fn personal_state_follows_the_authorizing_account_and_never_an_execution()
     app.get(&app.member, "/api/chats").await;
     let chat = app.finished_chat().await;
     let chat_id = text(&chat, "id");
-    let page = json!({ "view": "active", "limit": 100, "offset": 0 });
+    let page = json!({ "limit": 100, "offset": 0 });
 
     // The public grant belongs to the owner who authorized it.
     let listed = tool(&app.router, "/mcp", &public, "list_chats", page.clone()).await;
@@ -1153,7 +1153,7 @@ async fn conversation_snoozes_on_a_tool_stay_with_its_account() {
     let member = app.get(&app.member, "/api/chats").await;
     assert!(find(&member, "id", chat_id)["snoozedUntil"].is_null());
 
-    let page = json!({ "view": "active", "limit": 100, "offset": 0 });
+    let page = json!({ "limit": 100, "offset": 0 });
     let public_chats = tool(&app.router, "/mcp", &public, "list_chats", page.clone()).await;
     assert_eq!(
         find(&result(&public_chats)["chats"], "id", chat_id)["snoozedUntil"],

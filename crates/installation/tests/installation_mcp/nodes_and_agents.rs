@@ -443,9 +443,6 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
         .await;
         assert_eq!(result(&updated)["nativeEnabled"], true);
         assert_eq!(result(&updated)["capabilities"]["backend"], "native");
-        let mut capable = s.node_boundary(next).await.unwrap();
-        capable["exclusiveReservations"] = true.into();
-        s.store.put_node_fixture(capable).await.unwrap();
         let (_, preview) = node_management_call(
             &app,
             endpoint,
@@ -491,7 +488,6 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
             .unwrap();
         assert_eq!(node["nativeAccounts"], json!([trusted]));
         assert_eq!(node["slots"], 6);
-        assert_eq!(node["exclusiveReservations"], true);
         s.store
             .update_run_boundary_fixture(
                 run["id"].as_str().unwrap(),
@@ -580,67 +576,39 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
 }
 
 #[tokio::test]
-async fn node_storage_controls_share_probes_persistence_and_permissions_across_both_tools() {
+async fn node_storage_controls_share_persistence_and_permissions_across_both_tools() {
     use std::sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     };
 
     let root = TempDir::new().unwrap();
     std::fs::create_dir(root.path().join("home")).unwrap();
-    let probes = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let fail_probe = Arc::new(AtomicBool::new(false));
-    let hold_probe = Arc::new(AtomicBool::new(false));
-    let probed = Arc::new(tokio::sync::Notify::new());
-    let release_probe = Arc::new(tokio::sync::Notify::new());
     let applied = Arc::new(Mutex::new(
         std::collections::BTreeMap::<String, Value>::new(),
     ));
-    let holding = hold_probe.clone();
-    let entered = probed.clone();
-    let released = release_probe.clone();
+    let applications = Arc::new(AtomicUsize::new(0));
     let configured = applied.clone();
-    let recorded = probes.clone();
-    let failure = fail_probe.clone();
-    let controller = axum::Router::new()
-        .route(
-            "/internal/execution/{node}/storage-policy/probe",
-            axum::routing::post(move |axum::Json(policy): axum::Json<Value>| {
-                let recorded = recorded.clone();
-                let failure = failure.clone();
-                let holding = holding.clone();
-                let entered = entered.clone();
-                let released = released.clone();
+    let counted = applications.clone();
+    let controller = axum::Router::new().route(
+        "/internal/execution/{node}/storage-policy",
+        axum::routing::post(
+            move |axum::extract::Path(node): axum::extract::Path<String>,
+                  axum::Json(configuration): axum::Json<Value>| {
+                let configured = configured.clone();
+                let counted = counted.clone();
                 async move {
-                    recorded.lock().unwrap().push(policy);
-                    if failure.load(Ordering::SeqCst) {
-                        return StatusCode::CONFLICT;
-                    }
-                    if holding.swap(false, Ordering::SeqCst) {
-                        entered.notify_one();
-                        released.notified().await;
-                    }
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    assert!(configuration["generation"].as_u64().unwrap() > 0);
+                    configured
+                        .lock()
+                        .unwrap()
+                        .insert(node, configuration["policy"].clone());
                     StatusCode::OK
                 }
-            }),
-        )
-        .route(
-            "/internal/execution/{node}/storage-policy",
-            axum::routing::post(
-                move |axum::extract::Path(node): axum::extract::Path<String>,
-                      axum::Json(configuration): axum::Json<Value>| {
-                    let configured = configured.clone();
-                    async move {
-                        assert!(configuration["generation"].as_u64().unwrap() > 0);
-                        configured
-                            .lock()
-                            .unwrap()
-                            .insert(node, configuration["policy"].clone());
-                        StatusCode::OK
-                    }
-                },
-            ),
-        );
+            },
+        ),
+    );
     let (url, server) = common::serve_locally(controller).await;
     let mut config = common::config(root.path());
     config.public_url = url;
@@ -712,7 +680,6 @@ async fn node_storage_controls_share_probes_persistence_and_permissions_across_b
             let stored = s.get_node(node).await.unwrap().storage;
             assert_eq!(serde_json::to_value(stored).unwrap(), policy);
         }
-        assert_eq!(probes.lock().unwrap().last(), Some(&policy));
         let (_, listed) =
             node_management_call(&app, endpoint, token, "list_nodes", json!({})).await;
         let saved = result(&listed)
@@ -725,95 +692,9 @@ async fn node_storage_controls_share_probes_persistence_and_permissions_across_b
 
         assert_eq!(applied.lock().unwrap().get(node), Some(&policy));
 
-        // A draft that loses its revision during the side-effect-free probe
-        // must not reach the mutating controller route.
-        hold_probe.store(true, Ordering::SeqCst);
-        let pending_app = app.clone();
-        let pending_token = token.to_owned();
-        let pending_node = node.to_owned();
-        let mut draft = policy.clone();
-        draft["reservePercent"] = 9.into();
-        let revision = s.get_node(node).await.unwrap().revision;
-        let pending = tokio::spawn(async move {
-            node_management_call(
-                &pending_app,
-                endpoint,
-                &pending_token,
-                "update_node_storage",
-                json!({ "nodeId": pending_node, "revision": revision, "storage": draft }),
-            )
-            .await
-        });
-        probed.notified().await;
-        let current = s.get_node(node).await.unwrap();
-        let (_, changed) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "update_node",
-            json!({ "nodeId": node, "node": {
-                "revision": current.revision, "name": "Changed during probe",
-                "tags": current.tags, "limits": current.limits,
-                "slots": current.slots, "accepting": current.accepting
-            } }),
-        )
-        .await;
-        assert_eq!(result(&changed)["name"], "Changed during probe");
-        release_probe.notify_one();
-        let (_, rejected) = pending.await.unwrap();
-        assert_eq!(rejected["result"]["isError"], true, "{rejected}");
-        assert_eq!(
-            s.get_node(node).await.unwrap().storage,
-            serde_json::from_value(policy.clone()).unwrap()
-        );
-        assert_eq!(applied.lock().unwrap().get(node), Some(&policy));
-
-        fail_probe.store(true, Ordering::SeqCst);
-        let mut rejected = policy.clone();
-        rejected["reservePercent"] = 9.into();
-        let (_, response) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "update_node_storage",
-            json!({ "nodeId": node, "revision": s.get_node(node).await.unwrap().revision, "storage": rejected }),
-        )
-        .await;
-        assert_eq!(response["result"]["isError"], true, "{response}");
-        assert_eq!(s.node_boundary(node).await.unwrap()["storage"], policy);
-        fail_probe.store(false, Ordering::SeqCst);
         last_node = node.to_owned();
     }
-    hold_probe.store(true, Ordering::SeqCst);
-    let pending_app = app.clone();
-    let pending_token = agent_token.to_owned();
-    let pending_node = last_node.clone();
-    let revision = s.get_node(&last_node).await.unwrap().revision;
-    let mut draft = policy.clone();
-    draft["reservePercent"] = 9.into();
-    let pending = tokio::spawn(async move {
-        node_management_call(
-            &pending_app,
-            "/mcp-installation",
-            &pending_token,
-            "update_node_storage",
-            json!({ "nodeId": pending_node, "revision": revision, "storage": draft }),
-        )
-        .await
-    });
-    probed.notified().await;
-    s.agent_fixture(
-        json!({ "name": "Main agent", "access": { "installation": false } }),
-        Some(MAIN_AGENT_ID),
-    )
-    .await
-    .unwrap();
-    release_probe.notify_one();
-    let (_, denied) = pending.await.unwrap();
-    assert_eq!(denied["result"]["isError"], true, "{denied}");
-    assert_eq!(applied.lock().unwrap().get(&last_node), Some(&policy));
-
-    let before = probes.lock().unwrap().len();
+    let before = applications.load(Ordering::SeqCst);
     let read_token = common::relay_fixture::grant(&s, &["read"]).await;
     let (_, denied) = node_management_call(
         &app,
@@ -842,7 +723,8 @@ async fn node_storage_controls_share_probes_persistence_and_permissions_across_b
         status,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
     ));
-    assert_eq!(probes.lock().unwrap().len(), before);
+    assert_eq!(applications.load(Ordering::SeqCst), before);
+    assert_eq!(applied.lock().unwrap().get(&last_node), Some(&policy));
     server.abort();
 }
 
@@ -1346,7 +1228,6 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "compact_chat",
         "delete_chat",
         "resume_chat",
-        "restore_chat",
         "read_chat_content",
     ]);
     public_names.extend(["get_chat_share", "set_chat_share", "revoke_chat_share"]);

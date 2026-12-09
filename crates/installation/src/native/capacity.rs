@@ -46,7 +46,9 @@ impl Allowance {
 
 #[derive(Clone)]
 pub(super) struct Capacity {
-    pub negotiated: bool,
+    /// The installation's first growth reply has arrived since this
+    /// controller started. Its task limit governs every growth request.
+    pub configured: bool,
     pub attempts: HashMap<String, Allowance>,
     retired_recovery: HashMap<String, (Instant, Recovery)>,
     max_task_bytes: u64,
@@ -59,7 +61,7 @@ pub(super) struct Capacity {
 impl Default for Capacity {
     fn default() -> Self {
         Self {
-            negotiated: false,
+            configured: false,
             attempts: HashMap::new(),
             retired_recovery: HashMap::new(),
             reclamation: Arc::default(),
@@ -405,10 +407,7 @@ impl Capacity {
     }
 
     pub fn apply_checked(&mut self, reply: &Value, limit: u64, allow_increases: bool) {
-        if reply["protocol"] != 1 {
-            return;
-        }
-        self.negotiated = true;
+        self.configured = true;
         self.measure_reclaimable = reply["measureReclaimable"] == true;
         self.reclamation_runs = reply["reclaimableMeasurementRuns"]
             .as_array()
@@ -470,17 +469,22 @@ impl Capacity {
         filesystem: u64,
     ) -> Option<(u64, Option<Value>)> {
         let attempt = self.attempts.get_mut(id)?;
+        if !self.configured {
+            // Neither a growth request nor its notice can name the task limit
+            // until the installation's reply brings it.
+            return Some((attempt.bytes, None));
+        }
         let used = workspace.saturating_add(temporary);
         let pressure = used >= attempt.bytes.saturating_mul(4) / 5
             || workspace >= filesystem.saturating_mul(4) / 5;
         let at_task_limit = attempt.bytes >= self.max_task_bytes;
-        if self.negotiated && !at_task_limit && attempt.reason == "task-limit" {
+        if !at_task_limit && attempt.reason == "task-limit" {
             attempt.reason.clear();
         }
-        if self.negotiated && at_task_limit {
+        if at_task_limit {
             attempt.requested = false;
             attempt.reason = "task-limit".into();
-        } else if self.negotiated && pressure && filesystem >= attempt.bytes {
+        } else if pressure && filesystem >= attempt.bytes {
             attempt.requested = true;
         }
         let tier = if used >= attempt.bytes.saturating_mul(9) / 10 {
@@ -493,10 +497,7 @@ impl Capacity {
         let state = (
             attempt.bytes,
             tier,
-            format!(
-                "{}:{}:{}",
-                self.negotiated, attempt.reason, self.max_task_bytes
-            ),
+            format!("{}:{}", attempt.reason, self.max_task_bytes),
         );
         let now = crate::config::now();
         let immediate = attempt.notice.as_ref().is_none_or(|previous| {
@@ -512,25 +513,21 @@ impl Capacity {
             attempt.notice = Some(state);
             attempt.last_notice_at = now;
             let gib = |bytes: u64| bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            let outcome = if !self.negotiated {
-                "Automatic growth is not negotiated with this installation; the current allowance remains in effect.".to_owned()
-            } else {
-                match attempt.reason.as_str() {
-                    "task-limit" => format!(
-                        "The installation's automatic growth limit is {} GiB per task. No further growth will be requested. Free regenerable build output or obsolete temporary files. Existing larger workspaces keep their saved files and current allowance.",
-                        self.max_task_bytes / (1024 * MIB),
-                    ),
-                    "waiting-conversation" => {
-                        "Additional capacity is reserved for a conversation waiting to start. Existing local environments remain on this node.".into()
-                    }
-                    "granted" => {
-                        "Cairn granted additional shared capacity and is expanding the filesystem.".into()
-                    }
-                    "shared-capacity" => {
-                        "Additional capacity is unavailable while the node protects currently granted disk allowances.".into()
-                    }
-                    _ => "Cairn is checking shared capacity for automatic growth.".into(),
+            let outcome = match attempt.reason.as_str() {
+                "task-limit" => format!(
+                    "The installation's automatic growth limit is {} GiB per task. No further growth will be requested. Free regenerable build output or obsolete temporary files. Existing larger workspaces keep their saved files and current allowance.",
+                    self.max_task_bytes / (1024 * MIB),
+                ),
+                "waiting-conversation" => {
+                    "Additional capacity is reserved for a conversation waiting to start. Existing local environments remain on this node.".into()
                 }
+                "granted" => {
+                    "Cairn granted additional shared capacity and is expanding the filesystem.".into()
+                }
+                "shared-capacity" => {
+                    "Additional capacity is unavailable while the node protects currently granted disk allowances.".into()
+                }
+                _ => "Cairn is checking shared capacity for automatic growth.".into(),
             };
             let message = format!(
                 "Cairn runtime disk notice (operational information, not a new user request or authorization). \
@@ -642,7 +639,7 @@ impl Capacity {
         let allowance = disk_recovery::Allowance {
             bytes: attempt.bytes,
             max: self.max_task_bytes,
-            negotiated: self.negotiated,
+            configured: self.configured,
             deferred_grant: attempt.deferred_grant,
             ordinary_request: attempt.requested,
             process_exited: attempt.process_exited,
@@ -828,7 +825,6 @@ impl Capacity {
             let can_measure_reclaimable = active_only && reclaimable.len() < target_count;
             reclaimable.extend(unavailable);
             Ok(Observation {
-                protocol: 1,
                 captured_at: crate::config::now(),
                 used_bytes,
                 free_bytes,
@@ -1044,7 +1040,7 @@ mod tests {
     fn exited_process_diagnoses_late_output_and_strips_cached_reactive_growth() {
         let bytes = 32 << 30;
         let mut capacity = Capacity {
-            negotiated: true,
+            configured: true,
             max_task_bytes: 64 << 30,
             ..Capacity::default()
         };
@@ -1374,7 +1370,6 @@ mod tests {
         let mut capacity = Capacity::default();
         capacity.apply(
             &json!({
-                "protocol": 1,
                 "measureReclaimable": true,
                 "reclaimableMeasurementRuns": ["oldest", "newer", "already-expired"],
             }),
@@ -1528,7 +1523,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn negotiated_observation_reports_preparation_commitments_by_attempt() {
+    async fn configured_observation_reports_preparation_commitments_by_attempt() {
         let state = tempfile::tempdir().unwrap();
         let capacity = Capacity::default();
         let attempt = crate::config::id();
@@ -1544,7 +1539,7 @@ mod tests {
             .await
             .unwrap();
         let progress = reservation.progress().unwrap();
-        let negotiated = capacity
+        let configured = capacity
             .report(state.path(), u64::MAX, None, move || {
                 progress.credit(512 * MIB)?;
                 Ok((512 * MIB).into())
@@ -1556,8 +1551,8 @@ mod tests {
             .report(state.path(), u64::MAX, None, || Ok((0).into()))
             .await
             .unwrap();
-        assert_eq!(negotiated.preparation_bytes[&attempt], 1024 * MIB);
-        assert_eq!(negotiated.used_bytes, 512 * MIB);
+        assert_eq!(configured.preparation_bytes[&attempt], 1024 * MIB);
+        assert_eq!(configured.used_bytes, 512 * MIB);
         assert!(released.preparation_bytes.is_empty());
     }
 
@@ -1565,6 +1560,15 @@ mod tests {
     fn threshold_oscillation_does_not_flood_the_coding_agent() {
         let mut capacity = Capacity::default();
         capacity.register("attempt", "run", 100 * MIB);
+        // Before the installation's growth reply, nothing is announced.
+        assert!(
+            capacity
+                .observe("attempt", 91 * MIB, 0, 100 * MIB)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        capacity.apply(&json!({ "grants": [] }), 100 * MIB);
         assert!(
             capacity
                 .observe("attempt", 81 * MIB, 0, 100 * MIB)
@@ -1604,7 +1608,7 @@ mod tests {
         for allowance in [150 * gib, 504 * gib] {
             let mut capacity = Capacity::default();
             capacity.register("attempt", "run", allowance);
-            capacity.negotiated = true;
+            capacity.configured = true;
             let (_, notice) = capacity
                 .observe("attempt", allowance * 4 / 5, gib, allowance)
                 .unwrap();
@@ -1629,12 +1633,12 @@ mod tests {
         let mut capacity = Capacity::default();
         capacity.register("attempt", "run", 144 * gib);
         capacity.apply(&json!({
-            "protocol": 1, "maxTaskDiskMiB": 200 * 1024,
+            "maxTaskDiskMiB": 200 * 1024,
             "grants": [{ "attemptId": "attempt", "allowanceMiB": 152 * 1024, "reason": "granted" }],
         }), 1024 * gib);
         assert_eq!(capacity.attempts["attempt"].bytes, 152 * gib);
         capacity.apply(
-            &json!({ "protocol": 1, "maxTaskDiskMiB": 100 * 1024, "grants": [] }),
+            &json!({ "maxTaskDiskMiB": 100 * 1024, "grants": [] }),
             1024 * gib,
         );
         let (_, notice) = capacity
@@ -1655,7 +1659,7 @@ mod tests {
         let gib = 1024 * MIB;
         let mut capacity = Capacity::default();
         capacity.register("attempt", "run", 150 * gib);
-        capacity.negotiated = true;
+        capacity.configured = true;
         let (_, notice) = capacity
             .observe("attempt", 125 * gib, 0, 150 * gib)
             .unwrap();
@@ -1666,7 +1670,7 @@ mod tests {
                 .contains("150 GiB")
         );
         capacity.apply(
-            &json!({ "protocol": 1, "maxTaskDiskMiB": 100 * 1024, "grants": [] }),
+            &json!({ "maxTaskDiskMiB": 100 * 1024, "grants": [] }),
             1024 * gib,
         );
         let (_, notice) = capacity
@@ -1680,7 +1684,7 @@ mod tests {
         );
         assert!(!capacity.attempts["attempt"].requested);
         capacity.apply(
-            &json!({ "protocol": 1, "maxTaskDiskMiB": 200 * 1024, "grants": [] }),
+            &json!({ "maxTaskDiskMiB": 200 * 1024, "grants": [] }),
             1024 * gib,
         );
         let (_, notice) = capacity
@@ -1703,7 +1707,7 @@ mod tests {
         // The manager committed 152 GiB under a 200 GiB policy, but that reply
         // was lost. This is its authenticated replay after the cap became 150.
         let reply = json!({
-            "protocol": 1, "maxTaskDiskMiB": 150 * 1024,
+            "maxTaskDiskMiB": 150 * 1024,
             "grants": [{
                 "attemptId": "attempt", "allowanceMiB": 152 * 1024,
                 "previousAllowanceMiB": 152 * 1024, "reason": "granted",
@@ -1740,7 +1744,7 @@ mod tests {
         capacity.register("old", "old-run", 504 * gib);
         capacity.apply(
             &json!({
-                "protocol": 1, "grants": [
+                "grants": [
                     { "attemptId": "new", "allowanceMiB": 160 * 1024, "previousAllowanceMiB": 144 * 1024 },
                     { "attemptId": "old", "allowanceMiB": 512 * 1024 },
                 ],
@@ -1751,7 +1755,7 @@ mod tests {
         assert_eq!(capacity.attempts["old"].bytes, 504 * gib);
         capacity.apply(
             &json!({
-                "protocol": 1, "grants": [
+                "grants": [
                     { "attemptId": "new", "allowanceMiB": 150 * 1024 },
                     { "attemptId": "old", "allowanceMiB": 150 * 1024 },
                 ],
@@ -1767,7 +1771,7 @@ mod tests {
         let gib = 1024 * MIB;
         let mut capacity = Capacity::default();
         capacity.register("attempt", "run", 32 * gib);
-        capacity.negotiated = true;
+        capacity.configured = true;
         let (_, notice) = capacity
             .observe("attempt", 24 * gib, 5 * gib, 32 * gib)
             .unwrap();
@@ -1782,7 +1786,7 @@ mod tests {
                 .1
                 .is_none()
         );
-        capacity.apply(&json!({ "protocol": 1, "grants": [{ "attemptId": "attempt", "allowanceMiB": 40960, "reason": "granted" }] }), 100 * gib);
+        capacity.apply(&json!({ "grants": [{ "attemptId": "attempt", "allowanceMiB": 40960, "reason": "granted" }] }), 100 * gib);
         capacity.observe("attempt", 29 * gib, 0, 32 * gib).unwrap();
         assert!(
             !capacity.attempts["attempt"].requested,
@@ -1795,7 +1799,10 @@ mod tests {
                 .0,
             40 * gib
         );
-        capacity.apply(&json!({ "protocol": 1, "grants": [{ "attemptId": "attempt", "allowanceMiB": 32768 }] }), 100 * gib);
+        capacity.apply(
+            &json!({ "grants": [{ "attemptId": "attempt", "allowanceMiB": 32768 }] }),
+            100 * gib,
+        );
         assert_eq!(capacity.attempts["attempt"].bytes, 40 * gib);
     }
 }

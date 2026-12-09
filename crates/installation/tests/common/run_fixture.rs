@@ -175,7 +175,7 @@ pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value>
     db.change_run(
         id,
         RunChanges {
-            task_id: Some(state.task_id),
+            chat_id: Some(state.chat_id),
             project_id: Some(state.project_id),
             status: Some(state.status),
             created_at: Some(state.created_at),

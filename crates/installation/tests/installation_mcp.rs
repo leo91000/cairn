@@ -172,7 +172,6 @@ async fn enroll_management_node(app: &axum::Router, invitation: &Value) -> Value
     let body = json!({
         "code": invitation["code"],
         "name": "Desk",
-        "protocol": 1,
         "runtimeId": "development",
         "capabilities": {
             "os": "linux",

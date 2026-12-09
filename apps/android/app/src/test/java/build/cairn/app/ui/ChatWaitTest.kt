@@ -739,7 +739,7 @@ class ChatWaitTest {
                 )
             )
         )
-        assertNull(liveWakeup(waiting.copy(lifecycle = "trash")))
+        assertNull(liveWakeup(waiting.copy(lifecycle = "deleted")))
     }
 
     @Test

@@ -3,7 +3,10 @@ use super::{atomic_write, quota, workspace};
 use crate::{
     error::{Error, Result},
     skills::private_dir,
-    storage::{self, environment},
+    storage::{
+        self, environment,
+        status::{DiskStatus, StorageMode},
+    },
     validation::text,
 };
 use serde::{Deserialize, Serialize};
@@ -17,53 +20,34 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Where a native conversation stores its retained files.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+/// Where a native conversation keeps its retained files: one data directory,
+/// on the workload's filesystem, holding its home, workspaces and output.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct View {
+    pub data: PathBuf,
     pub home: PathBuf,
     pub workspace: PathBuf,
     pub output: PathBuf,
-    /// Mounted filesystem roots, in mount order.
-    pub filesystems: Vec<PathBuf>,
 }
 
 impl View {
     pub(super) fn at(data: &Path) -> Self {
         Self {
+            data: data.to_owned(),
             home: data.join("home"),
             workspace: data.join("workspaces"),
             output: data.join("output"),
-            filesystems: vec![data.to_owned()],
         }
     }
 
-    /// Keep native Docker metadata on the home filesystem.
-    pub(super) fn docker_data(&self) -> Result<PathBuf> {
-        Ok(self.filesystem_of(&self.home)?.join("docker"))
-    }
-
-    /// The mounted filesystem holding `path`, for same-filesystem staging.
-    pub(crate) fn filesystem_of(&self, path: &Path) -> Result<&Path> {
-        self.filesystems
-            .iter()
-            .rev()
-            .find(|root| path.starts_with(root))
-            .map(PathBuf::as_path)
-            .ok_or_else(|| Error::bad("Path is outside the conversation's filesystems."))
+    pub(super) fn docker_data(&self) -> PathBuf {
+        self.data.join("docker")
     }
 }
 
-/// The view recorded when the conversation was last mounted here.
-pub(crate) async fn view(state: &Path, run: &str) -> Result<View> {
-    let root = workspace::directory(state, run)?;
-    match tokio::fs::read(root.join("view.json")).await {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(View::at(&workspace::workload(state, run)?.join("data")))
-        }
-        Err(error) => Err(error.into()),
-    }
+/// Earlier nodes also recorded this layout in `view.json`, which is never read.
+pub(crate) fn view(state: &Path, run: &str) -> Result<View> {
+    Ok(View::at(&workspace::workload(state, run)?.join("data")))
 }
 
 pub(crate) const DISK_BUSY: &str = "Native disk is active.";
@@ -153,7 +137,7 @@ where
     F: FnMut(u64) -> Result<()> + Send + 'static,
 {
     let root = workspace::directory(state, run)?;
-    let data = view(state, run).await?.filesystems[0].clone();
+    let data = view(state, run)?.data;
     if root.join("block-initialized").exists() {
         return Ok(());
     }
@@ -210,8 +194,12 @@ where
     }
     atomic_write(&root.join("block-initialized"), b"1").await?;
     atomic_write(&root.join("initialized"), b"1").await?;
-    let runtime = tokio::fs::read(environment::directory(state, run)?.join("runtime.json")).await?;
-    atomic_write(&root.join("runtime.json"), &runtime).await?;
+    // The native host supervisor keeps the release this names installed.
+    atomic_write(
+        &root.join("runtime.json"),
+        &serde_json::to_vec(&format(plan))?,
+    )
+    .await?;
     tokio::fs::remove_file(root.join("block-seeding")).await?;
     // Pins protect an archive only until the private disk is durably complete.
     // Retaining them for every conversation would prevent cache reclamation.
@@ -256,10 +244,6 @@ pub struct Volume {
 }
 
 impl Volume {
-    pub fn activate_attempt(&self, attempt: &str) -> Result<()> {
-        crate::validation::uuid(attempt)
-    }
-
     pub fn set_paused(&self, value: bool) {
         self.paused.store(value, Ordering::Release);
     }
@@ -332,7 +316,7 @@ pub struct Mounted {
 }
 
 impl Mounted {
-    pub async fn grow(&mut self, bytes: u64) -> Result<bool> {
+    pub async fn grow(&mut self, bytes: u64) -> Result<()> {
         if self.aborted || self.volume.stop.is_cancelled() {
             return Err(Error::unavailable("Native directory is closing."));
         }
@@ -348,7 +332,7 @@ impl Mounted {
         )
         .await?;
         self.filesystem.store(bytes, Ordering::Release);
-        Ok(true)
+        Ok(())
     }
 
     pub async fn close(&mut self) -> Result<Completion> {
@@ -454,10 +438,7 @@ pub async fn mount(
         ));
     }
     quota::prepare(state, &workload, bytes).await?;
-    let data = workload.join("data");
-    private_dir(&data).await?;
-    let view = View::at(&data);
-    atomic_write(&root.join("view.json"), &serde_json::to_vec(&view)?).await?;
+    private_dir(&workload.join("data")).await?;
     publish_format(&owner.directory, &root, plan, bytes).await?;
     if !root.join("block-initialized").exists() {
         atomic_write(&root.join("block-seeding"), b"1").await?;
@@ -490,35 +471,36 @@ pub(super) fn format(plan: &Value) -> Value {
 }
 
 /// Caller owns the environment lease, and data publication is already durable.
-/// The authoritative marker is synced before secondary records, so interrupted
-/// publication is recognized as this format and can reconstruct those records.
+/// The format marker, which every reader finds in the environment directory,
+/// is synced before the allowance it records, so an interrupted publication
+/// is recognized as this format and can record the allowance again.
 pub(super) async fn publish_format(
     directory: &Path,
     root: &Path,
     plan: &Value,
     bytes: u64,
 ) -> Result<()> {
-    let encoded = serde_json::to_vec(&format(plan))?;
     tokio::fs::File::open(root).await?.sync_all().await?;
     tokio::fs::File::open(root.parent().unwrap())
         .await?
         .sync_all()
         .await?;
-    atomic_write(&directory.join("directory.json"), &encoded).await?;
+    atomic_write(
+        &directory.join("directory.json"),
+        &serde_json::to_vec(&format(plan))?,
+    )
+    .await?;
     tokio::fs::File::open(directory).await?.sync_all().await?;
     tokio::fs::File::open(directory.parent().unwrap())
         .await?
         .sync_all()
         .await?;
-    atomic_write(&directory.join("runtime.json"), &encoded).await?;
     atomic_write(
         &directory.join("directory-limit"),
         bytes.to_string().as_bytes(),
     )
     .await?;
-    atomic_write(&root.join("directory.json"), &encoded).await?;
     tokio::fs::File::open(directory).await?.sync_all().await?;
-    tokio::fs::File::open(root).await?.sync_all().await?;
     Ok(())
 }
 
@@ -930,25 +912,19 @@ fn copy_group_remaining(leader: u32) -> std::io::Result<usize> {
     Ok(remaining)
 }
 
-pub async fn status(state: &Path, run: &str) -> Result<Value> {
+pub async fn status(state: &Path, run: &str) -> Result<DiskStatus> {
     if !exists(state, run).await? {
-        return Ok(json!({
-            "mode": "native",
-            "availability": "unavailable",
-            "reason": super::MISSING_NATIVE_DIRECTORY_CODE,
-        }));
+        return Ok(DiskStatus::missing_native_directory());
     }
     let root = workspace::directory(state, run)?;
     let workload = workspace::workload(state, run)?;
     if root.join("block-initialized").exists() && require_retained_tree(&workload).is_err() {
-        return Ok(
-            json!({ "mode": "native", "storage": STORAGE, "availability": "unavailable", "reason": super::MISSING_NATIVE_DIRECTORY_CODE }),
-        );
+        return Ok(DiskStatus::missing_native_directory());
     }
-    let used = quota::usage(&workload)?;
-    Ok(
-        json!({ "mode": "native", "storage": STORAGE, "availability": "available", "localBytes": used, "activeLocalBytes": used, "paused": false }),
-    )
+    Ok(DiskStatus::available(
+        StorageMode::Native,
+        quota::usage(&workload)?,
+    ))
 }
 
 pub async fn recover_completed(state: &Path, run: &str, attempt: &str) -> Result<()> {
@@ -1684,7 +1660,7 @@ mod tests {
             .unwrap();
         drop(owner);
         let status = status(state.path(), &run).await.unwrap();
-        assert_eq!(status["availability"], "unavailable");
+        assert_eq!(status, DiskStatus::missing_native_directory());
         assert!(!workspace::workload(state.path(), &run).unwrap().exists());
     }
 

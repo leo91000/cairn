@@ -43,6 +43,22 @@ class SavedConversationTest {
     }
 
     @Test
+    fun `deletion is confirmed by lifecycle or the conversation not found response`() {
+        assertTrue(chatDeletionConfirmed(chat.copy(lifecycle = "deleted"), LiveSnapshot()))
+        assertTrue(chatDeletionConfirmed(chat.copy(lifecycle = "purging"), LiveSnapshot()))
+        assertTrue(
+            chatDeletionConfirmed(null, LiveSnapshot(httpStatus = 404, error = "Chat not found"))
+        )
+        assertFalse(chatDeletionConfirmed(chat, LiveSnapshot()))
+        assertFalse(
+            chatDeletionConfirmed(null, LiveSnapshot(httpStatus = 404, error = "Not found"))
+        )
+        assertFalse(
+            chatDeletionConfirmed(null, LiveSnapshot(httpStatus = 403, error = "Chat not found"))
+        )
+    }
+
+    @Test
     fun `a later turn, a change or work in progress make it outdated`() {
         assertFalse(savedIsCurrent(saved(), listOf(chat.copy(finishedAt = 30))))
         assertFalse(savedIsCurrent(saved(), listed(chat.copy(updatedAt = 11))))

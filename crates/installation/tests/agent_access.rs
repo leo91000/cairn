@@ -266,7 +266,6 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
         ("POST", format!("/api/runs/{run}/cleanup"), json!({})),
         ("POST", format!("/api/runs/{chat_run}/resume"), json!({})),
         ("POST", format!("/api/runs/{earlier_run}/resume"), json!({})),
-        ("POST", format!("/api/chats/{chat}/restore"), json!({})),
         (
             "PUT",
             format!("/api/chats/{chat}/attachments/{unknown}"),
@@ -278,6 +277,14 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
     for (method, path, body) in &routes {
         let (status, refused) = member(&s, method, path, body.clone()).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {refused}");
+    }
+
+    for id in [&chat, &unknown] {
+        let unknown_route = format!("/api/chats/{id}/unknown");
+        let not_found = member(&s, "POST", &unknown_route, json!({})).await;
+        assert_eq!(not_found.0, StatusCode::NOT_FOUND);
+        let restore = format!("/api/chats/{id}/restore");
+        assert_eq!(member(&s, "POST", &restore, json!({})).await, not_found);
     }
 
     // Renaming conversation metadata does not direct the agent, so every member can do it.
@@ -456,17 +463,12 @@ async fn a_delegated_task_follows_its_requesting_conversation_until_it_is_delete
     let (status, _) = member(&s, "POST", &cleanup, json!({})).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Deleting it, or restoring it once deleted, still needs its own agent.
+    // Deleting it still needs its own agent.
     let detail = format!("/api/chats/{}", delegated["id"].as_str().unwrap());
     let (status, _) = member(&s, "DELETE", &detail, json!({ "confirm": true })).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, deleted) = owner(&s, "DELETE", &detail, json!({ "confirm": true })).await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
-    let restore = format!("{detail}/restore");
-    let (status, _) = member(&s, "POST", &restore, json!({})).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, restored) = owner(&s, "POST", &restore, json!({})).await;
-    assert_ne!(status, StatusCode::FORBIDDEN, "{restored}");
 
     let requester = format!("/api/chats/{}", requesting["id"].as_str().unwrap());
     let (status, _) = owner(&s, "DELETE", &requester, json!({ "confirm": true })).await;

@@ -615,7 +615,7 @@ pub(crate) fn requeue(
     crate::chats::require_workspace_not_cleaned(&run)?;
     let replay_refused = db.conversations_boundary()?.iter().any(|chat| {
         chat["runId"] == id
-            && (chat["cancelledByDeletion"] == true || chat["environmentState"].is_string())
+            && (chat["cancelledByDeletion"] == true || chat["environmentExpired"] == true)
     });
     if replay_refused {
         return Err(Error::conflict(
@@ -687,7 +687,7 @@ pub(crate) fn requeue(
     if db
         .active_run_states()?
         .iter()
-        .any(|a| a.task_id == state.task_id)
+        .any(|a| a.chat_id == state.chat_id)
     {
         return Err(Error::conflict("This task already has an active run."));
     }
