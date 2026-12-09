@@ -8,12 +8,14 @@ use crate::{
     http::{App, Input},
     run_status::RunStatus,
     service::Service,
+    store::Db,
     validation::text,
 };
 use axum::{
     Json,
     body::Body,
     extract::{Request, State},
+    http::HeaderMap,
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
@@ -396,24 +398,39 @@ async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedW
     )
     .await?;
     let plan: Value = serde_json::from_slice(&bytes)?;
-    let run = s.store.run(text(&plan, "runId")).await?;
-    let checkpoint = super::checkpoint(s, text(&plan, "runId")).await?;
-    let agent = s.agent_snapshot(super::run_agent(&run)).await?;
-    let ownership = s
+    let (run_id, node, attempt) = (
+        text(&plan, "runId").to_owned(),
+        node.to_owned(),
+        attempt.to_owned(),
+    );
+    let run = s
         .store
-        .attempt(attempt)
-        .await?
+        .read(move |db| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                db.0,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            let run = authorize_attempt(&Db(&tx), &run_id, &node, &attempt)?;
+            tx.commit()?;
+            Ok(run)
+        })
+        .await?;
+    Ok(AuthorizedWorkspace { run, plan })
+}
+
+fn authorize_attempt(db: &Db<'_>, run_id: &str, node: &str, attempt: &str) -> Result<Value> {
+    use crate::error::required;
+    let run = required(db.run(run_id)?, "Run not found")?;
+    let checkpoint = super::db_checkpoint(db, run_id)?;
+    let agent = required(
+        db.agent_snapshot(super::run_agent(&run))?,
+        "Agent not found",
+    )?;
+    let ownership = db
+        .attempt(attempt)?
         .ok_or_else(|| Error::forbidden("Remote execution scope expired."))?;
-    let record = s.node_boundary(node).await?;
-    let native_allowed = if crate::native::policy::node_native(&record) {
-        let (run, record) = (run.clone(), record.clone());
-        s.store
-            .read(move |db| crate::native::policy::allows(db, &run, &record))
-            .await?
-    } else {
-        true
-    };
-    if !native_allowed
+    let record = required(db.node_boundary(node)?, "Node not found.")?;
+    if record["revoked"] == true
         || ownership.released
         || ownership.node_id != node
         || checkpoint["nodeId"] != node
@@ -421,10 +438,71 @@ async fn authorize(s: &Service, node: &str, attempt: &str) -> Result<AuthorizedW
         || run["status"] != RunStatus::Running
         || !run["cancelRequestedAt"].is_null()
         || !super::agent_allows(&agent, node)
+        || (crate::native::policy::node_native(&record)
+            && !crate::native::policy::allows(db, &run, &record)?)
     {
         return Err(Error::forbidden("Remote execution scope expired."));
     }
-    Ok(AuthorizedWorkspace { run, plan })
+    Ok(run)
+}
+
+async fn describe_plan(
+    s: &Service,
+    node: &str,
+    attempt: &str,
+    headers: &HeaderMap,
+    workspace: AuthorizedWorkspace,
+    credentials_only: bool,
+) -> Result<Value> {
+    let AuthorizedWorkspace { run, mut plan } = workspace;
+    let root = s.config.data_dir.join("runs").join(text(&run, "id"));
+    let credential_files = crate::execution::credential_files(&root).await;
+    if credentials_only {
+        return Ok(json!({ "credentialFiles": credential_files }));
+    }
+    let wait_input = plan
+        .as_object_mut()
+        .and_then(|fields| fields.remove("waitInputAuthorization"))
+        .map(serde_json::from_value::<crate::chats::continuation::WaitInputAuthorization>)
+        .transpose()?;
+    let mut descriptor = json!({ "plan": plan, "dataRoot": s.config.data_dir,
+        "credentialFiles": credential_files });
+    if plan["backend"] == "native" && plan["fullNativeSeed"] != true {
+        match crate::project_archives::run_archives(s, &run, &root, &plan).await? {
+            Some(archives) => {
+                descriptor["projectArchives"] = serde_json::to_value(archives)?;
+            }
+            None if plan["requiresProjectArchives"] == true => {
+                return Err(unavailable_required_archives(&plan));
+            }
+            None => {}
+        }
+    }
+    if let Some(wait_input) = wait_input {
+        let (run_id, node, attempt) = (
+            text(&run, "id").to_owned(),
+            node.to_owned(),
+            attempt.to_owned(),
+        );
+        let token_key = super::transport::node_token_key(headers)?;
+        s.store
+            .read(move |db| {
+                let tx = rusqlite::Transaction::new_unchecked(
+                    db.0,
+                    rusqlite::TransactionBehavior::Deferred,
+                )?;
+                let snapshot = Db(&tx);
+                if super::transport::authenticate_in(&snapshot, &token_key)? != node {
+                    return Err(Error::unauthorized("Invalid node identity."));
+                }
+                let current = authorize_attempt(&snapshot, &run_id, &node, &attempt)?;
+                wait_input.authorize(&snapshot, &current)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(descriptor)
 }
 
 pub async fn handle(State(app): State<App>, request: Request) -> Result<Response> {
@@ -452,60 +530,25 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         )
         .await;
     }
-    let AuthorizedWorkspace { run, mut plan } = authorize(s, &node, attempt).await?;
+    let AuthorizedWorkspace { run, plan } = authorize(s, &node, attempt).await?;
     let root = s.config.data_dir.join("runs").join(text(&run, "id"));
     match *operation {
         "lease" => {
             let lease_ms = renew_lease(s, attempt).await?;
             Ok(Json(json!({ "remainingMs": lease_ms })).into_response())
         }
-        "plan" => {
-            let credential_files = crate::execution::credential_files(&root).await;
-            if input.body["credentialsOnly"] == true {
-                return Ok(Json(json!({ "credentialFiles": credential_files })).into_response());
-            }
-            let wait_input = plan
-                .as_object_mut()
-                .and_then(|fields| fields.remove("waitInputAuthorization"))
-                .map(serde_json::from_value::<crate::chats::continuation::WaitInputAuthorization>)
-                .transpose()?;
-            let mut descriptor = json!({ "plan": plan, "dataRoot": s.config.data_dir,
-                "credentialFiles": credential_files });
-            if plan["backend"] == "native" && plan["fullNativeSeed"] != true {
-                match crate::project_archives::run_archives(s, &run, &root, &plan).await? {
-                    Some(archives) => {
-                        descriptor["projectArchives"] = serde_json::to_value(archives)?;
-                    }
-                    None if plan["requiresProjectArchives"] == true => {
-                        return Err(unavailable_required_archives(&plan));
-                    }
-                    None => {}
-                }
-            }
-            if let Some(wait_input) = wait_input {
-                let run_id = text(&run, "id").to_owned();
-                s.store
-                    .read(move |db| {
-                        let tx = rusqlite::Transaction::new_unchecked(
-                            db.0,
-                            rusqlite::TransactionBehavior::Deferred,
-                        )?;
-                        let snapshot = crate::store::Db(&tx);
-                        let current =
-                            crate::error::required(snapshot.run(&run_id)?, "Run not found")?;
-                        if current["status"] != RunStatus::Running
-                            || !current["cancelRequestedAt"].is_null()
-                        {
-                            return Err(Error::forbidden("Remote execution scope expired."));
-                        }
-                        wait_input.authorize(&snapshot, &current)?;
-                        tx.commit()?;
-                        Ok(())
-                    })
-                    .await?;
-            }
-            Ok(Json(descriptor).into_response())
-        }
+        "plan" => Ok(Json(
+            describe_plan(
+                s,
+                &node,
+                attempt,
+                &input.headers,
+                AuthorizedWorkspace { run, plan },
+                input.body["credentialsOnly"] == true,
+            )
+            .await?,
+        )
+        .into_response()),
         "inbox" => {
             let bytes = crate::chat_inbox::read(
                 &root.join("chat-input"),
@@ -1817,6 +1860,92 @@ mod native_inbox_tests {
 #[cfg(test)]
 mod seed_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn staged_wait_plan_refuses_a_node_removed_before_publication() {
+        use crate::{
+            attempt_fixture::DbAttemptFixture, config::id, node_fixture::DbNodeFixture,
+            run_fixture::DbRunFixture,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let (run, node, attempt, agent) = (id(), id(), id(), id());
+        let token = crate::auth::token();
+        let token_key = format!("node-token:{}", crate::auth::digest(&token));
+        let (run_id, node_id, attempt_id, agent_id) =
+            (run.clone(), node.clone(), attempt.clone(), agent.clone());
+        let plan = service
+            .store
+            .transaction(move |db| {
+                db.put_node_fixture(&json!({ "id": node_id, "revoked": false }))?;
+                db.set(&token_key, &json!(node_id), None)?;
+                let profile = crate::agent_fixture::profile(json!({
+                    "id": agent_id, "access": { "nodes": [node_id] },
+                }))?;
+                db.save_agent(&profile)?;
+                let snapshot = db.agent_snapshot(&agent_id)?.unwrap();
+                let mut run = db.add_run_fixture(&json!({
+                    "id": run_id, "taskId": run_id, "status": "running",
+                    "snapshot": { "agent": snapshot },
+                    "chatExecution": { "messageId": "wake", "text": "Resume the wait" },
+                    "waitInputId": "wake",
+                }))?;
+                db.put_attempt_fixture(
+                    &json!({ "id": attempt_id, "nodeId": node_id, "runId": run_id }),
+                )?;
+                db.save_checkpoint_boundary(
+                    &run_id,
+                    &json!({ "nodeId": node_id, "runnerId": attempt_id }),
+                )?;
+                db.event(&run_id, &cairn_contracts::EventKind::ChatWakeup, "", Some(&json!({
+                "id": "wake", "reason": "Wait", "seconds": 1, "createdAt": 1, "wakeAt": 1001,
+                "observation": { "state": "completed", "type": "time", "wakeAt": 1001 },
+            })))?;
+                let proof = crate::chats::continuation::append_wait_input(db, &mut run)?.unwrap();
+                Ok(json!({
+                    "runId": run_id, "backend": "firecracker",
+                    "chat": { "execution": run["chatExecution"] },
+                    "waitInputAuthorization": proof,
+                }))
+            })
+            .await
+            .unwrap();
+        let plans = service.config.data_dir.join("runner-plans");
+        tokio::fs::create_dir_all(&plans).await.unwrap();
+        tokio::fs::write(plans.join(format!("{attempt}.json")), plan.to_string())
+            .await
+            .unwrap();
+
+        let staged = authorize(&service, &node, &attempt).await.unwrap();
+        service
+            .store
+            .transaction(move |db| {
+                let profile = crate::agent_fixture::profile(json!({
+                    "id": agent, "access": { "nodes": [] },
+                }))?;
+                db.save_agent(&profile)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            service.store.run(&run).await.unwrap()["status"],
+            RunStatus::Running
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let error = describe_plan(&service, &node, &attempt, &headers, staged, false)
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 403);
+    }
 
     #[tokio::test]
     async fn serialized_seed_allocation_exhaustion_retains_the_capacity_proof() {

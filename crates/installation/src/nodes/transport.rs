@@ -341,16 +341,26 @@ fn head_timeout(method: &str, path: &str, native: bool) -> Duration {
 }
 
 pub async fn authenticate(s: &Service, headers: &axum::http::HeaderMap) -> Result<String> {
+    let token_key = node_token_key(headers)?;
+    s.store
+        .read(move |db| authenticate_in(db, &token_key))
+        .await
+}
+
+pub(super) fn node_token_key(headers: &axum::http::HeaderMap) -> Result<String> {
     let credential = super::bearer(headers)
         .filter(|v| v.len() == 43)
         .ok_or_else(|| Error::unauthorized("Invalid node identity."))?;
-    let node = s
-        .store
-        .kv(&format!("node-token:{}", crate::auth::digest(credential)))
-        .await?
+    Ok(format!("node-token:{}", crate::auth::digest(credential)))
+}
+
+pub(super) fn authenticate_in(db: &crate::store::Db<'_>, token_key: &str) -> Result<String> {
+    let node = db
+        .kv(token_key)?
         .and_then(|v| v.as_str().map(str::to_owned))
         .ok_or_else(|| Error::unauthorized("Invalid node identity."))?;
-    if s.node_boundary(&node).await?["revoked"] == true {
+    let record = crate::error::required(db.node_boundary(&node)?, "Node not found.")?;
+    if record["revoked"] == true {
         return Err(Error::unauthorized("Node revoked."));
     }
     Ok(node)

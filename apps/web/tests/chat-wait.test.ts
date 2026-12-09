@@ -431,6 +431,35 @@ describe('scheduled waits', () => {
     expect(waitLeft({ wakeAt: 600_000 }, 700_000)).toBe('soon')
   })
 
+  it('uses the live receipt summary when retirement restores a staged wakeup', () => {
+    const scheduled = wakeup({ condition: { type: 'job_finished', jobId: 'target' } })
+    const summary = {
+      state: 'completed',
+      type: 'job_finished',
+      jobId: 'target',
+      jobResult: { state: 'finished', receipt: { exitCode: 0, elapsedMs: 2000 } },
+    }
+    const receipt = {
+      ...summary,
+      jobResult: { ...summary.jobResult, receipt: { ...summary.jobResult.receipt, logTail: 'Saved job output' } },
+    }
+    const [entry] = fixtureEntries([
+      event('chat.sleep', { ...scheduled }),
+      event('chat.wakeup', { ...scheduled, observation: receipt }),
+    ], true)
+    if (entry?.kind !== 'wait')
+      throw new Error('Missing wait card')
+    const live = {
+      wakeup: { ...scheduled, observation: summary },
+      resume: { wakeupId: scheduled.id, idleSince: 1000, state: 'environment_lost' as const },
+      paused: true,
+      settled: false,
+    }
+    expect(waitProgress(entry.wait, live).observation).toEqual(summary)
+    expect(waitProgress(entry.wait, { ...live, wakeup: { ...scheduled, observation: null } }).observation).toBeUndefined()
+    expect(waitProgress(entry.wait).observation).toEqual(receipt)
+  })
+
   it('says when an overdue or answered wait resumes, and ignores a wakeup its failed turn will never honour', () => {
     expect(waitStatus(wakeup(), 600_000)).toBe('Resumes in 20 min')
     expect(waitStatus(wakeup({ condition: checks }), 600_000)).toBe('Awaiting result · up to 20 min')

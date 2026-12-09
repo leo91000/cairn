@@ -58,12 +58,12 @@ work and update separately through their existing host supervisor.
 
 ## Data-preserving upgrades
 
-New installations create schema 42. An existing schema-39, 40 or 41 database
-upgrades to schema 42 in a single transaction. The upgrade retains conversations,
-existing rule versions and delivered question text. Before updating, stop the
-manager and keep a consistent database/WAL backup together with its installation
-identity, configuration, data roots and node state. Restore that backup with
-the manager of its schema version to roll back.
+New installations create schema 43. An existing database on schema 39, 40, 41
+or 42 upgrades to schema 43 in a single transaction. The upgrade retains
+conversations, existing rule versions and delivered question text. Before
+updating, stop the manager and keep a consistent database/WAL backup together
+with its installation identity, configuration, data roots and node state.
+Restore that backup with the manager of its schema version to roll back.
 
 Update Android to the app from the same release before opening the node
 inventory against the updated manager. Earlier apps require a protocol field

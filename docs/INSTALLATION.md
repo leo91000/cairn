@@ -103,7 +103,7 @@ candidate pending for repair and retry. The supervisor does not start a previous
 binary against the data. The replacement's stop, readiness and verification
 bounds remain within the twenty-minute lease.
 
-The current database uses schema 42. Installations on schemas 39, 40 and 41
+The current database uses schema 43. Installations on schemas 39, 40, 41 and 42
 upgrade directly. An older installation needs an intermediate release that can
 open its database and bring it to schema 39 or later. Follow the
 [data-preserving upgrade procedure](PRODUCTION-CAIRN.md#data-preserving-upgrades)

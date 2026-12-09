@@ -656,11 +656,13 @@ internal data class WaitProgress(
 internal fun waitProgress(wait: ActivityWait, live: LiveWait?): WaitProgress {
     val wakeup = wait.wakeup
     val current = wakeup != null && live?.wakeup?.id == wakeup.id
+    val resume = live?.resume
+    val retired = current && resume?.wakeupId == wakeup?.id && resume?.state == "environment_lost"
+    val liveObservation = if (current) live?.wakeup?.observationJson else null
     // Plugin condition polling records the result on the pending wakeup too, which matters when
     // its event is unloaded. Another run's result is only computed when the conversation resumes.
-    val observation =
-        if (wait.observed) wait.observation
-        else if (current) live?.wakeup?.observationJson else null
+    // The retired card uses the current receipt summary even for a recorded resumption.
+    val observation = if (wait.observed && !retired) wait.observation else liveObservation
     val finished = wait.finished || observation != null
     val replaced = wait.ended == "replaced"
     // Live state, when known, is authoritative: stopping a wait leaves no event in the history.

@@ -1063,6 +1063,7 @@ abstract class BackgroundWaitCases {
                 wakeupId = "wait",
             )
         val requested = AtomicReference<String?>(null)
+        var recorded by mutableStateOf(ActivityWait(wakeup))
         var live by
             mutableStateOf(
                 LiveWait(wakeup, paused = false, resume = resume("waiting_for_turn")) {
@@ -1076,7 +1077,7 @@ abstract class BackgroundWaitCases {
                     androidx.compose.foundation.layout.Column(
                         Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())
                     ) {
-                        WaitCard(ActivityWait(wakeup))
+                        WaitCard(recorded)
                     }
                 }
             }
@@ -1102,34 +1103,40 @@ abstract class BackgroundWaitCases {
         compose.onNodeWithText("Reprise demandée").assertExists()
         compose.onNodeWithText("Cairn conserve le résultat.", substring = true).assertExists()
         compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
-        val observed =
-            wakeup.withWaitProgress(
-                observation =
-                    buildJsonObject {
-                        put("type", "job_finished")
-                        put("state", "completed")
-                        put("jobId", "target")
-                        put(
-                            "jobResult",
-                            buildJsonObject {
-                                put("state", "finished")
-                                put(
-                                    "receipt",
-                                    buildJsonObject {
-                                        put("exitCode", 0)
-                                        put("elapsedMs", 2000)
-                                    },
-                                )
-                            },
-                        )
-                    }
+        fun result(logTail: String? = null) = buildJsonObject {
+            put("type", "job_finished")
+            put("state", "completed")
+            put("jobId", "target")
+            put(
+                "jobResult",
+                buildJsonObject {
+                    put("state", "finished")
+                    put(
+                        "receipt",
+                        buildJsonObject {
+                            put("exitCode", 0)
+                            put("elapsedMs", 2000)
+                            if (logTail != null) put("logTail", logTail)
+                        },
+                    )
+                },
             )
+        }
+        val observed = wakeup.withWaitProgress(observation = result())
         compose.runOnIdle {
+            recorded =
+                ActivityWait(
+                    wakeup,
+                    observation = result("Journal conservé"),
+                    observed = true,
+                    resumedAt = 60002,
+                )
             live = live.copy(wakeup = observed, paused = true, resume = resume("environment_lost"))
         }
         compose.onNodeWithText("L’environnement précédent est indisponible").assertExists()
         compose.onNodeWithText("Le travail de fond est terminé", substring = true).assertExists()
         compose.onNodeWithText("Code 0", substring = true).assertExists()
+        compose.onNodeWithText("Journal conservé", substring = true).assertDoesNotExist()
         compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
     }
 

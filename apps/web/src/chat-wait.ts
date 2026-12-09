@@ -348,9 +348,12 @@ export interface WaitProgress {
 
 export function waitProgress(wait: ActivityWait, live?: LiveWait): WaitProgress {
   const current = !!wait.wakeup && live?.wakeup?.id === wait.wakeup.id
+  const retired = current && live?.resume?.wakeupId === wait.wakeup?.id && live?.resume?.state === 'environment_lost'
+  const liveObservation = current ? (live!.wakeup!.observation ?? undefined) : undefined
   // Plugin condition polling records the result on the pending wakeup too, which matters when its event is
   // unloaded. Another run's result is only computed when the conversation resumes.
-  const observation = wait.observation !== undefined ? wait.observation : current ? (live!.wakeup!.observation ?? undefined) : undefined
+  // The retired card uses the current receipt summary, even after a staged resumption was recorded.
+  const observation = !retired && wait.observation !== undefined ? wait.observation : liveObservation
   const finished = !!wait.resumedAt || observation !== undefined
   const replaced = wait.ended === 'replaced'
   // Live state, when known, is authoritative: stopping a wait leaves no event in the history.
