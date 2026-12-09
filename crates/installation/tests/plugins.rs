@@ -1751,7 +1751,7 @@ async fn cancelling_a_queued_wait_resume_keeps_later_replies_out_of_the_plugin_d
     s.store.transaction(move |db| {
         let changed = db.0.execute(
             "UPDATE events SET text='Unrecorded stop' WHERE run_id=? AND type='status' AND text='cancelled'
-             AND json_extract(payload,'$.stoppedTurnId')=?",
+             AND id IN (SELECT event_id FROM stopped_turn_events WHERE turn_id=?)",
             rusqlite::params![stopped_run, stopped_wakeup],
         )?;
         assert_eq!(changed, 1);

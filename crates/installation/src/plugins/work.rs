@@ -765,9 +765,10 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
         "SELECT e.id, CASE WHEN e.type<>'status' THEN e.type WHEN e.text='cancelled' THEN 'cancelled' ELSE 'stopped' END,
             CASE WHEN e.type='chat.wakeup' THEN json_extract(e.payload,'$.id') END,
             CASE WHEN e.type='chat.wakeup' THEN json_extract(e.payload,'$.messageId') END,
-            CASE WHEN e.type='status' AND e.text='cancelled' THEN json_extract(e.payload,'$.stoppedTurnId') END,
+            CASE WHEN e.type='status' AND e.text='cancelled' THEN stopped_turn_events.turn_id END,
             CASE WHEN e.type='chat.user' THEN json_extract(e.payload,'$.turnMessageId') END
-         FROM events e WHERE e.run_id=?1 AND e.id>?2
+         FROM events e LEFT JOIN stopped_turn_events ON stopped_turn_events.event_id=e.id
+         WHERE e.run_id=?1 AND e.id>?2
          AND (e.type IN ('turn.started','turn.completed','turn.failed','retry.scheduled')
               OR (e.type='chat.user' AND json_type(e.payload,'$.turnMessageId')='text')
               OR (e.type='status' AND e.text IN ('failed','cancelled','interrupted'))

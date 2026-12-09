@@ -823,16 +823,14 @@ impl Db<'_> {
             } else {
                 None
             };
-            let stop_payload = stopped.map(|record| {
+            let stopped_turn = stopped
+                .as_ref()
+                .filter(|_| cancelled)
+                .and_then(|record| record.boundary["chatExecution"]["messageId"].as_str());
+            let stop_payload = stopped.as_ref().filter(|_| provider_end).map(|_| {
                 let mut payload = payload.cloned().unwrap_or_else(|| json!({}));
                 if payload.is_object() {
-                    if provider_end {
-                        payload["afterStop"] = true.into();
-                    } else if let Some(turn) =
-                        record.boundary["chatExecution"]["messageId"].as_str()
-                    {
-                        payload["stoppedTurnId"] = turn.into();
-                    }
+                    payload["afterStop"] = true.into();
                 }
                 payload
             });
@@ -849,6 +847,13 @@ impl Db<'_> {
                     payload.map(Value::to_string)
                 ])?;
             let id = self.0.last_insert_rowid();
+            if let Some(turn) = stopped_turn {
+                self.0
+                    .prepare_cached(
+                        "INSERT INTO stopped_turn_events(event_id,turn_id) VALUES(?,?)",
+                    )?
+                    .execute(params![id, turn])?;
+            }
             crate::timeline::record(
                 self,
                 run,
@@ -1466,6 +1471,7 @@ mod schema_tests {
         old.execute_batch(
             "DROP TABLE wait_turn_items; DROP TABLE wait_turn_activity;
              DROP TABLE wait_observation_sources; DROP TABLE wait_dependency_changes;
+             DROP TABLE stopped_turn_events;
              DROP INDEX wait_conditions_target_run; DROP INDEX wait_conditions_target_chat;
              DROP INDEX events_wait_history;
              PRAGMA user_version=42;",
