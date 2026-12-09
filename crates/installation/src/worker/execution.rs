@@ -487,6 +487,28 @@ async fn record_failure_for_revision(
     let run_id = checkpoint.id.as_str();
     reconcile(s, checkpoint, cancel).await?;
     let saved = checkpoint.snapshot().await;
+    let startup_wait = if error.is_unavailable()
+        && !crate::nodes::placement::is_no_capacity(error)
+        && !checkpoint.expired()
+        && let Some(attempt) = tokio::select! {
+            biased;
+            () = s.shutdown.cancelled() => None,
+            () = cancel.cancelled() => None,
+            proof = super::held::observed_busy_native_workspace(s, &saved) => proof,
+        } {
+        let recorded = checkpoint
+            .decide(move |current, _| {
+                if current.runner_id() != Some(attempt.as_str()) {
+                    return Ok(false);
+                }
+                current.start_rejected = Some(true);
+                Ok(true)
+            })
+            .await?;
+        recorded.then(super::held::native_workspace_wait_error)
+    } else {
+        None
+    };
     let provider_error = saved.provider_failed().then(|| {
         Error::conflict(if saved.last_error().is_empty() {
             "Agent turn failed."
@@ -494,7 +516,10 @@ async fn record_failure_for_revision(
             saved.last_error()
         })
     });
-    let error = provider_error.as_ref().unwrap_or(error);
+    let error = provider_error
+        .as_ref()
+        .or(startup_wait.as_ref())
+        .unwrap_or(error);
     let observation_deferred = s.shutdown.is_cancelled() && saved.terminal_observation_pending();
     if !cancel.is_cancelled()
         && !observation_deferred
@@ -553,32 +578,7 @@ async fn record_failure_for_revision(
                 && run.boundary["environmentExpired"] == true
                 && !crate::environment_expiration::pending(db, &id)?;
             if (capacity || selection_replaced) && !cancelled && !expired && !shutdown.is_cancelled() {
-                saved.restore_rejected_manual_antigravity_resume();
-                let mut restored_retry = None;
-                if saved.start_rejected == Some(true)
-                    && let Some(mut paid) = saved.pending_paid_admission.take()
-                    && saved.runner_id() == Some(paid.attempt.as_str())
-                {
-                    if paid.controller && saved.controller_recoveries() > 0 {
-                        saved.controller_recovery_reservation = Some(paid.attempt.clone());
-                        paid.capacity_refused = true;
-                    }
-                    if let Some(cause) = paid.provider_cause.as_ref()
-                        && let Some(mut retry) = run.state.retry.clone()
-                        && &retry.cause == cause
-                    {
-                        if retry.next_attempt_at.is_none() {
-                            retry.next_attempt_at = Some(now());
-                        }
-                        restored_retry = Some(retry);
-                        saved.retry_cause = Some(Some(cause.clone()));
-                        saved.provider_retry_reservation = Some(paid.attempt.clone());
-                        paid.capacity_refused = true;
-                    }
-                    if paid.capacity_refused {
-                        saved.pending_paid_admission = Some(paid);
-                    }
-                }
+                let restored_retry = saved.restore_capacity_rejection(&run.state);
                 saved.capacity_retry_at = Some(now() + capacity_retry_ms);
                 // Capacity can fail before the first reservation. An
                 // isolated plan alone owns no runner to fence.

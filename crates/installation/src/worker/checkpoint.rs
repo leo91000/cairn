@@ -457,6 +457,39 @@ impl RunCheckpoint {
         }
     }
 
+    pub(super) fn restore_capacity_rejection(
+        &mut self,
+        state: &cairn_contracts::RunState,
+    ) -> Option<crate::run_retry::Retry> {
+        self.restore_rejected_manual_antigravity_resume();
+        if self.start_rejected != Some(true) {
+            return None;
+        }
+        let mut paid = self.pending_paid_admission.take()?;
+        if self.runner_id() != Some(paid.attempt.as_str()) {
+            return None;
+        }
+        if paid.controller && self.controller_recoveries() > 0 {
+            self.controller_recovery_reservation = Some(paid.attempt.clone());
+            paid.capacity_refused = true;
+        }
+        let mut restored_retry = None;
+        if let Some(cause) = paid.provider_cause.as_ref()
+            && let Some(mut retry) = state.retry.clone()
+            && &retry.cause == cause
+        {
+            retry.next_attempt_at.get_or_insert_with(now);
+            self.retry_cause = Some(Some(cause.clone()));
+            self.provider_retry_reservation = Some(paid.attempt.clone());
+            paid.capacity_refused = true;
+            restored_retry = Some(retry);
+        }
+        if paid.capacity_refused {
+            self.pending_paid_admission = Some(paid);
+        }
+        restored_retry
+    }
+
     pub fn reserve_observation(&mut self, attempt: &str) -> bool {
         if self.runner_id() != Some(attempt)
             || self.terminal_code.is_some()

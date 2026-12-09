@@ -143,7 +143,7 @@ pub async fn execution_ownership(state: &Path, run: &str) -> Result<crate::file_
     private_dir(&root).await?;
     crate::file_lock::exclusive(
         &root.join("owner.lock"),
-        "Native workspace is still active.",
+        crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE,
     )
     .map_err(|error| {
         if error.is_conflict() {

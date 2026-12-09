@@ -1309,10 +1309,13 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
     s.accounts.recover_run(s, run).await?;
     // The node can still be writing a refusal while recovery is stopping the
     // old attempt. Only the successful fence makes the final read conclusive.
-    let refusal = if let Some(saved) = &current {
-        super::held::read_native_recovery_refusal(s, saved).await
+    let (refusal, workspace_busy) = if let Some(saved) = &current {
+        tokio::join!(
+            super::held::read_native_recovery_refusal(s, saved),
+            super::held::observed_busy_native_workspace(s, saved),
+        )
     } else {
-        None
+        (None, None)
     };
     let id = run_id.to_owned();
     s.store
@@ -1322,6 +1325,10 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
                 return Ok(false);
             }
             if let Some(saved) = &mut checkpoint {
+                let waits_for_workspace = workspace_busy
+                    .as_deref()
+                    .is_some_and(|attempt| saved.runner_id() == Some(attempt))
+                    && restore_workspace_wait(db, &id, saved)?;
                 let refused = if let Some(receipt) = &refusal {
                     saved.settle_native_recovery_refusal_in(db, &id, receipt)?
                 } else {
@@ -1330,13 +1337,61 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
                 if let Some(deadline) = recovery_deadline {
                     saved.remaining_ms = Some(Some(deadline.saturating_sub(now()).max(0)));
                 }
-                if refused || recovery_deadline.is_some() {
+                if refused || waits_for_workspace || recovery_deadline.is_some() {
                     saved.store_in(db, &id)?;
                 }
             }
             finish_recovery(db, &id, checkpoint.as_ref())
         })
         .await
+}
+
+fn restore_workspace_wait(
+    db: &crate::store::Db<'_>,
+    id: &str,
+    saved: &mut RunCheckpoint,
+) -> Result<bool> {
+    let Some(state) = db.run_state(id)? else {
+        return Ok(false);
+    };
+    if state.status != RunStatus::Queued
+        || !state.recovery_pending
+        || state.cancel_requested_at.is_some()
+        || saved.settled().is_some()
+        || matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))
+    {
+        return Ok(false);
+    }
+
+    saved.start_rejected = Some(true);
+    let retry = saved.restore_capacity_rejection(&state);
+    let at = now();
+    saved.capacity_retry_at = Some(
+        saved
+            .capacity_retry_at
+            .filter(|retry| *retry > at)
+            .unwrap_or(at + super::execution::CONTROLLER_CAPACITY_RETRY_MS),
+    );
+    let detail = super::held::native_workspace_wait_error().message;
+    let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
+    if !state
+        .account_wait_reason
+        .as_deref()
+        .unwrap_or_default()
+        .starts_with(CAPACITY_WAIT_REASON)
+    {
+        db.event(id, &EventKind::Status, &reason, None)?;
+    }
+    db.change_run(
+        id,
+        crate::runs::RunChanges {
+            account_wait_reason: Some(Some(reason)),
+            account_required: Some(None),
+            retry: retry.map(Some),
+            ..Default::default()
+        },
+    )?;
+    Ok(true)
 }
 
 fn recovery_observation_limit(deadline: Option<i64>) -> Duration {

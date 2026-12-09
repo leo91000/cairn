@@ -12,6 +12,7 @@ pub(crate) const RECLAIMABLE_FRESH_MS: u32 = 15_000;
 pub(crate) const NATIVE_SLOT_OCCUPIED: &str = "The native execution slot is occupied.";
 pub(crate) const NATIVE_DISK_RETIRING: &str = "native_disk_retiring";
 pub(crate) const NATIVE_WORKSPACE_BUSY: &str = "native_workspace_busy";
+pub(crate) const NATIVE_WORKSPACE_BUSY_MESSAGE: &str = "Native workspace is still active.";
 pub(crate) const NATIVE_PREPARATION_HEADROOM: &str = "Native data pool lacks preparation headroom.";
 
 pub(crate) const NATIVE_PREPARATION_SHARED_BUDGET: &str =

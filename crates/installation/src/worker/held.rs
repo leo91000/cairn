@@ -1068,6 +1068,67 @@ pub(super) async fn resume_clock(
     Ok((sampled, received_at))
 }
 
+pub(super) fn native_workspace_wait_error() -> crate::error::Error {
+    crate::error::Error::unavailable(format!(
+        "{} can accept this execution right now. {}",
+        crate::nodes::placement::NO_CAPACITY,
+        crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE,
+    ))
+}
+
+/// The controller owns this pre-registration refusal independently of the relay.
+pub(super) async fn observed_busy_native_workspace(
+    s: &Service,
+    saved: &RunCheckpoint,
+) -> Option<String> {
+    let attempt = saved.runner_id()?;
+    if saved.native_recovery_turn.is_some()
+        || !saved
+            .prepared()
+            .is_some_and(|plan| plan["backend"] == "native")
+        || saved.completed()
+        || saved.provider_failed()
+        || saved
+            .terminal_code()
+            .is_some_and(|code| code != crate::runner::CONTROLLER_INTERRUPTED)
+    {
+        return None;
+    }
+    let url = crate::nodes::transport::url_for_node(
+        s,
+        saved.node_id.as_ref().and_then(|value| value.as_deref()),
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let response = s
+            .http
+            .get(format!("{url}/runs/{attempt}/cleanup-status"))
+            .bearer_auth(
+                crate::execution::secret(&s.config.data_dir, "runner-secret")
+                    .await
+                    .ok()?,
+            )
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let bytes = crate::process::read_bounded(
+            tokio_util::io::StreamReader::new(
+                response.bytes_stream().map_err(std::io::Error::other),
+            ),
+            4096,
+        )
+        .await
+        .ok()?;
+        let receipt: Value = serde_json::from_slice(&bytes).ok()?;
+        (receipt["attemptId"].as_str() == Some(attempt) && receipt["workspaceBusy"] == true)
+            .then(|| attempt.to_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Only the authenticated controller's exact attempt and turn can establish
 /// that a recovered replacement refused admission before sending provider input.
 pub(super) async fn read_native_recovery_refusal(

@@ -1398,6 +1398,10 @@ async fn startup_waits_when_the_previous_attempt_still_owns_the_workspace() {
     );
     assert!(!controller.active.lock().await.contains_key(&id));
     assert!(!controller.file(&id, "active").exists());
+    assert!(!controller.file(&id, "run").exists());
+    let receipt = controller.cleanup_status(&id).await.unwrap();
+    assert_eq!(receipt["attemptId"], id);
+    assert_eq!(receipt["workspaceBusy"], true);
 
     drop(owner);
     assert!(

@@ -977,8 +977,23 @@ impl Controller {
         let preparation =
             disk::Preparation::reserve_on(&self.state, id, space.incoming, filesystem).await?;
         trace.phase(Phase::WorkspaceOwnership);
-        let owner =
-            Arc::new(workspace::execution_ownership(&self.state, text(&plan, "runId")).await?);
+        let owner = match workspace::execution_ownership(&self.state, text(&plan, "runId")).await {
+            Ok(owner) => Arc::new(owner),
+            Err(error) => {
+                if error.code.as_deref() == Some(crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY)
+                    && plan["nativeRecoveryBeforeBootMs"].is_null()
+                {
+                    // Seal an ordinary attempt before replying, while registration
+                    // and concurrent starts are still fenced by admission.
+                    let receipt = json!({
+                        "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
+                        "NativeStartupRefusal": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                    });
+                    atomic_write(&self.file(id, "exit"), &serde_json::to_vec(&receipt)?).await?;
+                }
+                return Err(error);
+            }
+        };
         // Stop uses this same lock to distinguish a staged plan from a
         // registered attempt, even while global admission is busy.
         let mut active = self.active.lock().await;

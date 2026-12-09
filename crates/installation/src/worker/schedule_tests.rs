@@ -142,6 +142,87 @@ async fn fixture_with_urls(
 }
 
 #[tokio::test]
+async fn restart_refunds_the_last_paid_attempt_for_a_busy_native_workspace() {
+    use axum::{
+        Json, Router,
+        extract::Path,
+        http::StatusCode,
+        routing::{delete, get, post},
+    };
+
+    let app = Router::new()
+        .route(
+            "/runs/{attempt}",
+            delete(|| async { StatusCode::NO_CONTENT }),
+        )
+        .route(
+            "/runs/{attempt}/wait",
+            post(|| async { Json(json!({ "StatusCode": crate::runner::CONTROLLER_INTERRUPTED })) }),
+        )
+        .route(
+            "/runs/{attempt}/cleanup-status",
+            get(|Path(attempt): Path<String>| async move {
+                Json(json!({ "attemptId": attempt, "workspaceBusy": true }))
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_root, service, _, run, workspace) =
+        fixture_with_runner(format!("http://{address}")).await;
+    let attempt = crate::config::id();
+    let count = super::super::execution::MAX_CONTROLLER_RECOVERIES;
+    let id = run.clone();
+    let saved_attempt = attempt.clone();
+    service
+        .store
+        .transaction(move |db| {
+            crate::run_fixture::change_run_fixture(
+                db,
+                &id,
+                &json!({
+                    "isolated": true, "sessionId": "saved-session", "recoveryPending": true,
+                }),
+            )?;
+            RunCheckpoint::from_value(json!({
+                "runnerId": saved_attempt, "prepared": { "backend": "native", "isolated": true },
+                "launched": true, "remainingMs": null, "controllerRecoveries": count,
+                "pendingPaidAdmission": { "attempt": saved_attempt, "controller": true },
+            }))?
+            .store_in(db, &id)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    recover(&service, &service.store.run(&run).await.unwrap())
+        .await
+        .unwrap();
+    let state = service.store.run_state(&run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Queued);
+    assert_eq!(state.session_id.as_deref(), Some("saved-session"));
+    assert!(
+        state
+            .account_wait_reason
+            .unwrap()
+            .starts_with(CAPACITY_WAIT_REASON)
+    );
+    let saved = RunCheckpoint::load(&service.store, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.controller_recoveries(), count);
+    assert_eq!(
+        saved.controller_recovery_reservation.as_deref(),
+        Some(attempt.as_str())
+    );
+    assert!(saved.capacity_retry_at.is_some_and(|retry| retry > now()));
+    assert!(workspace.join("work.txt").is_file());
+    service.shutdown.cancel();
+    server.abort();
+}
+
+#[tokio::test]
 async fn the_next_chat_turn_waits_for_old_native_cleanup_after_the_deadline() {
     use axum::{Json, Router, routing::get};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

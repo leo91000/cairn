@@ -187,14 +187,26 @@ impl Controller {
     pub(super) async fn cleanup_status(&self, id: &str) -> Result<Value> {
         uuid(id)?;
         let check = async {
+            let busy = read_attempt_evidence(&self.file(id, "exit"), 1024, false)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|receipt| {
+                    receipt["StatusCode"] == crate::runner::CONTROLLER_INTERRUPTED
+                        && receipt["NativeStartupRefusal"]
+                            == crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY
+                });
+            if busy {
+                return json!({ "attemptId": id, "flushed": false, "reusable": false, "workspaceBusy": true });
+            }
             let flushed = self.cleanup_flushed(id).await;
             let reusable = self.cleanup_reusable(id, None).await;
-            (flushed && reusable, reusable)
+            json!({ "attemptId": id, "flushed": flushed && reusable, "reusable": reusable })
         };
-        let (flushed, reusable) = tokio::time::timeout(WAIT_RETIREMENT_PROBE, check)
+        Ok(tokio::time::timeout(WAIT_RETIREMENT_PROBE, check)
             .await
-            .unwrap_or_default();
-        Ok(json!({ "attemptId": id, "flushed": flushed, "reusable": reusable }))
+            .unwrap_or_else(|_| json!({ "attemptId": id, "flushed": false, "reusable": false })))
     }
 
     async fn cleanup_flushed(&self, id: &str) -> bool {
