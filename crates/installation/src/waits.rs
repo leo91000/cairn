@@ -681,61 +681,123 @@ fn run_dependency_finished(
             && db.has_pending_messages(&chat.id)?))
 }
 
-/// Keep the beginning of the current ready period, even when the waiting
-/// conversation is paused or does not run its scheduler before the deadline.
-pub(crate) fn refresh_dependency_readiness(
-    db: &Db<'_>,
-    chat: &crate::chats::Conversation,
-) -> Result<()> {
-    let time = now();
-    let run = chat
-        .run_id
-        .as_deref()
-        .map(|id| db.run(id))
-        .transpose()?
-        .flatten();
-    let run_ready_at = if let Some(run) = &run
-        && let Some(status) = RunStatus::of(run)
-    {
-        run_dependency_finished(db, chat, run, status)?.then_some(time)
-    } else {
-        None
-    };
-    let task_ready = chat.requested_by.is_some() && !crate::delegation::working(db, chat)?;
-    let task_result = task_ready
-        .then(|| crate::delegation::ready_task_result(db, chat, run.as_ref()))
-        .transpose()?
-        .map(|result| serde_json::to_string(&result))
-        .transpose()?;
-    let redact = chat.lifecycle != cairn_contracts::ConversationLifecycle::Active;
+/// Defer observation until the writer has finished changing the target. For
+/// example, sending new input can remove a wakeup and then queue a message.
+pub(crate) fn mark_dependency_changed(db: &Db<'_>, chat_id: &str) -> Result<()> {
     db.0.prepare_cached(
-        "INSERT INTO wait_dependency_readiness(chat_id,run_id,run_ready_at,task_ready_at,task_ready_result)
-         VALUES(?1,?2,?3,?4,?5)
-         ON CONFLICT(chat_id) DO UPDATE SET
-           run_id=excluded.run_id,
-           run_ready_at=CASE
-             WHEN excluded.run_ready_at IS NOT NULL AND run_id IS excluded.run_id
-             THEN COALESCE(run_ready_at, excluded.run_ready_at)
-             ELSE excluded.run_ready_at END,
-           task_ready_at=CASE
-             WHEN excluded.task_ready_at IS NOT NULL
-             THEN COALESCE(task_ready_at, excluded.task_ready_at)
-             ELSE NULL END,
-           task_ready_result=CASE
-             WHEN ?6 OR excluded.task_ready_result IS NULL THEN excluded.task_ready_result
-             ELSE COALESCE(task_ready_result, excluded.task_ready_result) END
-         WHERE run_id IS NOT excluded.run_id
-           OR (run_ready_at IS NULL) != (excluded.run_ready_at IS NULL)
-           OR (task_ready_at IS NULL) != (excluded.task_ready_at IS NULL)
-           OR (?6 AND task_ready_result IS NOT excluded.task_ready_result)",
-    )?
-    .execute(params![chat.id, chat.run_id, run_ready_at, task_ready.then_some(time), task_result, redact])?;
+        "INSERT OR IGNORE INTO wait_dependency_changes(chat_id)
+         SELECT id FROM conversations c WHERE c.id=?1 AND (
+           EXISTS(SELECT 1 FROM wait_conditions WHERE target_chat_id=c.id AND observation IS NULL)
+           OR EXISTS(SELECT 1 FROM wait_conditions WHERE target_run_id=c.run_id AND observation IS NULL)
+         )",
+    )?.execute([chat_id])?;
     Ok(())
 }
 
-pub(crate) fn refresh_run_dependency_readiness(db: &Db<'_>, run_id: &str) -> Result<()> {
-    if let Some(chat) = db.conversation_for_run(run_id)? {
-        refresh_dependency_readiness(db, &chat)?;
+pub(crate) fn mark_run_dependency_changed(db: &Db<'_>, run_id: &str) -> Result<()> {
+    let chat_id =
+        db.0.prepare_cached("SELECT id FROM conversations WHERE run_id=?")?
+            .query_row([run_id], |row| row.get::<_, String>(0))
+            .optional()?;
+    if let Some(chat_id) = chat_id {
+        mark_dependency_changed(db, &chat_id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn record_changed_dependencies(db: &Db<'_>) -> Result<()> {
+    let changed =
+        db.0.prepare_cached("DELETE FROM wait_dependency_changes RETURNING chat_id")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+    let time = now();
+    for chat_id in changed {
+        let Some(chat) = db.conversation(&chat_id)? else {
+            continue;
+        };
+        if let Some(run_id) = &chat.run_id
+            && let Some(result) = finished_run_result(db, run_id)?
+        {
+            record_dependency_result(
+                db,
+                &WaitCondition::RunFinished {
+                    run_id: run_id.clone(),
+                },
+                &result,
+                time,
+            )?;
+        }
+        if chat.requested_by.is_some()
+            && let Some(result) = crate::delegation::wait_result(db, &chat.id)?
+        {
+            record_dependency_result(
+                db,
+                &WaitCondition::TaskFinished {
+                    chat_id: chat.id.clone(),
+                },
+                &result,
+                time,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn record_dependency_result(
+    db: &Db<'_>,
+    condition: &WaitCondition,
+    result: &WaitObservation,
+    time: i64,
+) -> Result<()> {
+    let (target_column, target_id) = match condition {
+        WaitCondition::RunFinished { run_id } => ("target_run_id", run_id),
+        WaitCondition::TaskFinished { chat_id } => ("target_chat_id", chat_id),
+        _ => return Ok(()),
+    };
+    let sql = format!(
+        "SELECT w.key,c.position,w.group_mode IS NOT NULL,owner.run_id,w.message_id,owner.id
+         FROM wait_conditions c JOIN durable_wakeups w ON w.key=c.wakeup_key
+         JOIN conversations owner ON owner.id=w.chat_id
+         WHERE c.{target_column}=?1 AND c.observation IS NULL AND w.observation IS NULL
+           AND w.created_at<=?2 AND w.wake_at>=?2 AND owner.lifecycle='active'
+           AND owner.run_id IS NOT NULL"
+    );
+    let waiting =
+        db.0.prepare_cached(&sql)?
+            .query_map(params![target_id, time], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+    let encoded = serde_json::to_string(result)?;
+    for (key, position, grouped, run_id, message_id, chat_id) in waiting {
+        let Some(run) = db.run(&run_id)? else {
+            continue;
+        };
+        if execution_id(&run).as_str() != message_id.as_deref()
+            || crate::delegation::authorize_run(db, &run).is_err()
+            || access_typed(db, &run, condition).is_err()
+        {
+            continue;
+        }
+        if grouped {
+            db.0.prepare_cached(
+                "UPDATE wait_conditions SET observation=?,last_error=NULL WHERE wakeup_key=? AND position=?"
+            )?.execute(params![encoded,key,position])?;
+        } else {
+            db.0.prepare_cached(
+                "UPDATE durable_wakeups SET observation=?,last_error=NULL WHERE key=?",
+            )?
+            .execute(params![encoded, key])?;
+        }
+        db.0.prepare_cached("UPDATE conversations SET revision=? WHERE id=?")?
+            .execute(params![id(), chat_id])?;
     }
     Ok(())
 }
@@ -759,38 +821,40 @@ fn native_result(
             Ok((now() >= deadline).then(|| time_result(deadline)))
         }
         WaitCondition::TaskFinished { chat_id } => crate::delegation::wait_result(db, chat_id),
-        WaitCondition::RunFinished { run_id } => {
-            let target = db
-                .run(run_id)?
-                .ok_or_else(|| Error::not_found("The target run no longer exists."))?;
-            let status = RunStatus::of(&target)
-                .ok_or_else(|| Error::bad_gateway("Unknown target run state."))?;
-            // A conversation continues while input waits: after a success, or after a
-            // failure that no longer pauses it (ADR-0091). A turn stopped to resume its
-            // wait continues too.
-            let finished = if status.is_active() {
-                false
-            } else if let Some(chat) = db.conversation_for_run(run_id)? {
-                run_dependency_finished(db, &chat, &target, status)?
-            } else {
-                true
-            };
-            if !finished {
-                return Ok(None);
-            }
-            Ok(Some(WaitObservation {
-                state: "completed".into(),
-                kind: Some("run_finished".into()),
-                run_id: Some(run_id.clone()),
-                status: Some(status.as_str().into()),
-                outcome_status: target["outcome"]["status"].as_str().map(str::to_owned),
-                waiting_on: target["outcome"]["waitingOn"].as_str().map(str::to_owned),
-                finished_at: target["finishedAt"].as_i64(),
-                ..Default::default()
-            }))
-        }
+        WaitCondition::RunFinished { run_id } => finished_run_result(db, run_id),
         _ => Ok(None),
     }
+}
+
+fn finished_run_result(db: &Db<'_>, run_id: &str) -> Result<Option<WaitObservation>> {
+    let target = db
+        .run(run_id)?
+        .ok_or_else(|| Error::not_found("The target run no longer exists."))?;
+    let status =
+        RunStatus::of(&target).ok_or_else(|| Error::bad_gateway("Unknown target run state."))?;
+    // A conversation continues while input waits: after a success, or after a
+    // failure that no longer pauses it (ADR-0091). A turn stopped to resume its
+    // wait continues too.
+    let finished = if status.is_active() {
+        false
+    } else if let Some(chat) = db.conversation_for_run(run_id)? {
+        run_dependency_finished(db, &chat, &target, status)?
+    } else {
+        true
+    };
+    if !finished {
+        return Ok(None);
+    }
+    Ok(Some(WaitObservation {
+        state: "completed".into(),
+        kind: Some("run_finished".into()),
+        run_id: Some(run_id.to_owned()),
+        status: Some(status.as_str().into()),
+        outcome_status: target["outcome"]["status"].as_str().map(str::to_owned),
+        waiting_on: target["outcome"]["waitingOn"].as_str().map(str::to_owned),
+        finished_at: target["finishedAt"].as_i64(),
+        ..Default::default()
+    }))
 }
 
 fn persisted_native_result(
@@ -803,51 +867,20 @@ fn persisted_native_result(
     if let WaitCondition::JobFinished { job_id } = condition {
         return crate::worker::jobs::result_before(db, run, job_id, false, Some(wakeup.wake_at));
     }
+    if deadline_elapsed {
+        // Mutable conversation completions are recorded on the outstanding
+        // wait. A last turn's old finish time does not prove timely readiness.
+        match condition {
+            WaitCondition::TaskFinished { .. } => return Ok(None),
+            WaitCondition::RunFinished { run_id } if db.conversation_for_run(run_id)?.is_some() => {
+                return Ok(None);
+            }
+            _ => {}
+        }
+    }
     let Some(result) = native_result(db, run, condition, wakeup.created_at)? else {
         return Ok(None);
     };
-    if deadline_elapsed {
-        // A conversation can outlast its last turn through queued input or a wakeup.
-        // Its own ready clock includes those changes and the lifecycle of the task.
-        if let WaitCondition::TaskFinished { chat_id } = condition {
-            let evidence = db.0.prepare_cached(
-                    "SELECT CASE WHEN d.chat_id IS NULL THEN max(c.persisted_at,coalesce(r.finished_at,0))
-                                 ELSE d.task_ready_at END, d.task_ready_result
-                     FROM conversations c
-                     LEFT JOIN wait_dependency_readiness d ON d.chat_id=c.id
-                     LEFT JOIN runs r ON r.id=c.run_id
-                     WHERE c.id=?",
-                )?
-                .query_row([chat_id], |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<String>>(1)?)))
-                .optional()?;
-            let Some((Some(ready_at), observation)) = evidence else {
-                return Ok(None);
-            };
-            if ready_at > wakeup.wake_at {
-                return Ok(None);
-            }
-            if let Some(observation) = observation {
-                let mut observation = serde_json::from_str(&observation)?;
-                recheck_observation(db, run, &wakeup.id, condition, &mut observation, None);
-                return Ok(Some(observation));
-            }
-        } else if let WaitCondition::RunFinished { run_id } = condition {
-            let readiness = db.0.prepare_cached(
-                    "SELECT CASE WHEN d.chat_id IS NULL THEN max(c.persisted_at,coalesce(r.finished_at,0))
-                                 ELSE d.run_ready_at END
-                     FROM conversations c JOIN runs r ON r.id=c.run_id
-                     LEFT JOIN wait_dependency_readiness d ON d.chat_id=c.id AND d.run_id=c.run_id
-                     WHERE c.run_id=?",
-                )?
-                .query_row([run_id], |row| row.get::<_, Option<i64>>(0))
-                .optional()?;
-            if let Some(ready_at) = readiness {
-                let timely = ready_at.is_some_and(|at| at <= wakeup.wake_at)
-                    && result.finished_at.is_none_or(|at| at <= wakeup.wake_at);
-                return Ok(timely.then_some(result));
-            }
-        }
-    }
     let timely = match result.wake_at.or(result.finished_at) {
         Some(at) => at <= wakeup.wake_at,
         None => !deadline_elapsed || !matches!(condition, WaitCondition::RunFinished { .. }),
@@ -1253,7 +1286,7 @@ pub(crate) fn current_observation(
 
 pub(crate) fn needs_dependency_observation(wakeup: &ChatWakeup, time: i64) -> bool {
     wakeup.progress.observation.is_none()
-        && time <= wakeup.wake_at
+        && (time <= wakeup.wake_at || wakeup.members.is_some())
         && wakeup.condition.as_ref().is_some_and(|condition| {
             sources(condition).iter().any(|member| {
                 matches!(
@@ -1264,13 +1297,16 @@ pub(crate) fn needs_dependency_observation(wakeup: &ChatWakeup, time: i64) -> bo
         })
 }
 
-pub(crate) fn group_has_unrecorded_member(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> bool {
-    wakeup.members.as_ref().is_some_and(|members| {
-        results(db, run, wakeup)
-            .into_iter()
+pub(crate) fn group_has_progress(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> bool {
+    let (Some(members), Some(condition)) = (&wakeup.members, &wakeup.condition) else {
+        return false;
+    };
+    let values = results(db, run, wakeup);
+    settled(condition, &values)
+        || values
+            .iter()
             .zip(members)
             .any(|(result, member)| result.is_some() && member.observation.is_none())
-    })
 }
 
 /// Record dependency results while the previous turn still owns its execution.
@@ -1803,7 +1839,7 @@ pub async fn tick_groups(s: &Service, active: &HashSet<String>) -> Result<()> {
                 if !owner.resumable(&run) {
                     continue;
                 }
-                if group_has_unrecorded_member(db, &run, w) {
+                if group_has_progress(db, &run, w) {
                     changed.push(owner);
                 }
             }

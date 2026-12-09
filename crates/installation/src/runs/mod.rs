@@ -544,6 +544,7 @@ impl Db<'_> {
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             let result = Db(&tx).change_run(id, change)?;
+            crate::waits::record_changed_dependencies(&Db(&tx))?;
             tx.commit()?;
             return Ok(result);
         }
@@ -580,7 +581,7 @@ impl Db<'_> {
                 self.write_run_boundary(id, &boundary)?;
             }
             if state.status != previous_state.status || retirement_changed {
-                crate::waits::refresh_run_dependency_readiness(self, id)?;
+                crate::waits::mark_run_dependency_changed(self, id)?;
             }
             Ok(state)
         })();
@@ -641,12 +642,13 @@ impl Db<'_> {
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             Db(&tx).update_run_boundary(id, patch)?;
+            crate::waits::record_changed_dependencies(&Db(&tx))?;
             tx.commit()?;
             return Ok(());
         }
         self.write_run_boundary(id, patch)?;
         if patch.get("environmentExpired").is_some() || patch.get("retiredWait").is_some() {
-            crate::waits::refresh_run_dependency_readiness(self, id)?;
+            crate::waits::mark_run_dependency_changed(self, id)?;
         }
         Ok(())
     }

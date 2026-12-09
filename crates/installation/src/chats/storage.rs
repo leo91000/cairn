@@ -405,6 +405,7 @@ impl Db<'_> {
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             let result = Db(&tx).save_conversation(conversation)?;
+            crate::waits::record_changed_dependencies(&Db(&tx))?;
             tx.commit()?;
             return Ok(result);
         }
@@ -481,7 +482,7 @@ impl Db<'_> {
                 || previous.wakeup.is_some() != c.wakeup.is_some()
                 || previous.environment_expired != c.environment_expired
         }) {
-            crate::waits::refresh_dependency_readiness(self, &c)?;
+            crate::waits::mark_dependency_changed(self, &c.id)?;
         }
         Ok(c)
     }
@@ -658,6 +659,7 @@ impl Db<'_> {
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             let result = Db(&tx).save_message(message)?;
+            crate::waits::record_changed_dependencies(&Db(&tx))?;
             tx.commit()?;
             return Ok(result);
         }
@@ -718,10 +720,8 @@ impl Db<'_> {
         chat_id: &str,
         pending_before: bool,
     ) -> Result<()> {
-        if pending_before != self.has_pending_messages(chat_id)?
-            && let Some(chat) = self.conversation(chat_id)?
-        {
-            crate::waits::refresh_dependency_readiness(self, &chat)?;
+        if pending_before != self.has_pending_messages(chat_id)? {
+            crate::waits::mark_dependency_changed(self, chat_id)?;
         }
         Ok(())
     }

@@ -1176,6 +1176,73 @@ async fn taking_over_a_ready_group_before_the_scheduler_records_its_result_once(
 }
 
 #[tokio::test]
+async fn a_run_dependency_keeps_its_on_time_result_after_new_work() {
+    let f = Fixture::new().await;
+    let target = f.target().await;
+    let target_chat = text(&target, "taskId");
+    f.schedule(json!({ "type": "run_finished", "runId": target["id"] }))
+        .await;
+    f.finish().await;
+    f.s.chat_pause(&f.chat, true).await.unwrap();
+    f.set_status(&target, "succeeded").await;
+
+    let mut paused = f.s.conversation_boundary(&f.chat).await.unwrap();
+    paused["wakeup"]["wakeAt"] = now().into();
+    f.s.store.save_conversation_boundary(paused).await.unwrap();
+    let queued =
+        f.s.chat_send(
+            target_chat,
+            json!({ "id": id(), "text": "Start different work" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(queued["status"], "queued");
+    let next = f.s.chat_detail(target_chat).await.unwrap();
+    assert_eq!(next["run"]["id"], target["id"]);
+
+    f.s.chat_pause(&f.chat, false).await.unwrap();
+    assert_eq!(f.tick().await["run"]["status"], "queued");
+    let observation: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
+    assert_eq!(observation["state"], "completed");
+    assert_eq!(observation["status"], "succeeded");
+}
+
+#[tokio::test]
+async fn replacing_a_target_wakeup_with_a_message_does_not_finish_the_dependency() {
+    let f = Fixture::new().await;
+    let target = f.target().await;
+    let target_chat = text(&target, "taskId");
+    let mut waiting = f.s.conversation_boundary(target_chat).await.unwrap();
+    waiting["wakeup"] = json!({
+        "id": id(), "messageId": target["chatExecution"]["messageId"],
+        "reason": "Wait before continuing", "seconds": 600,
+        "createdAt": now(), "wakeAt": now() + 600_000,
+    });
+    f.s.store.save_conversation_boundary(waiting).await.unwrap();
+    f.set_status(&target, "succeeded").await;
+    f.schedule(json!({ "type": "run_finished", "runId": target["id"] }))
+        .await;
+    f.finish().await;
+    f.s.chat_pause(&f.chat, true).await.unwrap();
+
+    f.s.chat_send(
+        target_chat,
+        json!({ "id": id(), "text": "Replace the target wait" }),
+    )
+    .await
+    .unwrap();
+    let mut paused = f.s.conversation_boundary(&f.chat).await.unwrap();
+    assert!(paused["wakeup"]["observation"].is_null());
+    paused["wakeup"]["wakeAt"] = now().into();
+    f.s.store.save_conversation_boundary(paused).await.unwrap();
+
+    f.s.chat_pause(&f.chat, false).await.unwrap();
+    assert_eq!(f.tick().await["run"]["status"], "queued");
+    let observation: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
+    assert_eq!(observation["state"], "timed_out");
+}
+
+#[tokio::test]
 async fn retirement_preserves_a_late_job_receipt_outside_the_frozen_group_result() {
     verify_retired_group_receipt(true).await;
 }

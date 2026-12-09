@@ -32,11 +32,11 @@ CREATE TABLE wait_observation_sources(
     resumed_display_source TEXT CHECK(resumed_display_source IS NULL OR json_valid(resumed_display_source)),
     PRIMARY KEY(run_id,wakeup_id,observation_digest)
 ) WITHOUT ROWID;
-CREATE TABLE wait_dependency_readiness(
-    chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-    run_id TEXT,
-    run_ready_at INTEGER,
-    task_ready_at INTEGER,
-    task_ready_result TEXT CHECK(task_ready_result IS NULL OR json_valid(task_ready_result)),
-    CHECK((task_ready_at IS NULL) = (task_ready_result IS NULL))
+CREATE INDEX wait_conditions_target_run
+    ON wait_conditions(target_run_id) WHERE target_run_id IS NOT NULL AND observation IS NULL;
+CREATE INDEX wait_conditions_target_chat
+    ON wait_conditions(target_chat_id) WHERE target_chat_id IS NOT NULL AND observation IS NULL;
+
+CREATE TABLE wait_dependency_changes(
+    chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE
 ) WITHOUT ROWID;

@@ -1099,7 +1099,7 @@ impl Service {
                             }) || (!chat.paused
                                 && run["status"] == RunStatus::Running
                                 && run["cancelRequestedAt"].is_null()
-                                && super::wait_for::group_has_unrecorded_member(db, &run, wait)))
+                                && super::wait_for::group_has_progress(db, &run, wait)))
                     });
                     Ok(Some((
                         last,

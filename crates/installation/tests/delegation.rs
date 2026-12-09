@@ -885,15 +885,27 @@ async fn the_requester_waits_for_its_task_and_reads_the_report() {
 
 #[tokio::test]
 async fn a_task_that_finishes_in_time_keeps_its_result_while_the_requester_is_paused() {
-    verify_paused_requester_task_wait(false).await;
+    verify_paused_requester_task_wait(PausedTaskChange::None).await;
 }
 
 #[tokio::test]
 async fn a_paused_task_does_not_contribute_its_later_completion_to_an_expired_wait() {
-    verify_paused_requester_task_wait(true).await;
+    verify_paused_requester_task_wait(PausedTaskChange::Completes).await;
 }
 
-async fn verify_paused_requester_task_wait(child_paused: bool) {
+#[tokio::test]
+async fn a_requester_keeps_the_result_when_its_task_unpauses_after_the_deadline() {
+    verify_paused_requester_task_wait(PausedTaskChange::Resumes).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PausedTaskChange {
+    None,
+    Completes,
+    Resumes,
+}
+
+async fn verify_paused_requester_task_wait(change: PausedTaskChange) {
     let f = Fixture::new(true).await;
     let requester = f.conversation(MAIN_AGENT_ID).await;
     let delegated = f
@@ -915,7 +927,7 @@ async fn verify_paused_requester_task_wait(child_paused: bool) {
     assert_eq!(wait["deferred"], true);
     f.finish(&requester).await;
     f.s.chat_pause(&requester.chat, true).await.unwrap();
-    if child_paused {
+    if change != PausedTaskChange::None {
         f.s.chat_pause(child, true).await.unwrap();
     } else {
         f.finish(&child_turn).await;
@@ -925,7 +937,7 @@ async fn verify_paused_requester_task_wait(child_paused: bool) {
     let deadline = now();
     paused["wakeup"]["wakeAt"] = deadline.into();
     f.s.store.save_conversation_boundary(paused).await.unwrap();
-    if child_paused {
+    if change == PausedTaskChange::Completes {
         f.s.store
             .change_run(
                 &child_turn.run,
@@ -941,13 +953,18 @@ async fn verify_paused_requester_task_wait(child_paused: bool) {
             f.s.chat_detail(child).await.unwrap()["run"]["status"],
             "succeeded"
         );
+    } else if change == PausedTaskChange::Resumes {
+        f.s.chat_pause(child, false).await.unwrap();
+        let resumed = f.s.chat_detail(child).await.unwrap();
+        assert_eq!(resumed["paused"], false);
+        assert_eq!(resumed["run"]["status"], "running");
     }
     f.s.chat_pause(&requester.chat, false).await.unwrap();
     f.s.chat_tick(&HashSet::new()).await.unwrap();
     let observation = f.resumed_observation(&requester.run).await;
     assert_eq!(observation["state"], "completed");
     assert_eq!(observation["chatId"], child);
-    if child_paused {
+    if change != PausedTaskChange::None {
         assert_eq!(observation["paused"], true);
         assert_eq!(observation["status"], "running");
         assert!(observation["finishedAt"].is_null());

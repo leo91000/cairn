@@ -324,6 +324,7 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             let value = f(&mut Db(&tx))?;
+            crate::waits::record_changed_dependencies(&Db(&tx))?;
             tx.commit()?;
             // Notify only after commit, excluding rows undone at run savepoints.
             if db.0.total_changes() - before
@@ -1452,7 +1453,8 @@ mod schema_tests {
         let old = Connection::open(root.path().join("manager.db")).unwrap();
         old.execute_batch(
             "DROP TABLE wait_turn_items; DROP TABLE wait_turn_activity;
-             DROP TABLE wait_observation_sources; DROP TABLE wait_dependency_readiness;
+             DROP TABLE wait_observation_sources; DROP TABLE wait_dependency_changes;
+             DROP INDEX wait_conditions_target_run; DROP INDEX wait_conditions_target_chat;
              PRAGMA user_version=42;",
         )
         .unwrap();
@@ -1468,7 +1470,7 @@ mod schema_tests {
                     "SELECT 1 FROM wait_turn_activity WHERE run_id='masked-run' AND tool_structure_lost=1",
                 )?.exists([])?);
                 assert!(db.0.prepare(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='wait_dependency_readiness'",
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='wait_dependency_changes'",
                 )?.exists([])?);
                 Ok(())
             })
