@@ -169,13 +169,14 @@ sont déjà disponibles mais pas encore observés. Le délai du groupe reste glo
 Les cartes web et Android affichent dix conditions par page, un compteur global
 et une jauge agrégée par état au-delà de dix conditions.
 
-Avec plusieurs conditions externes différentes, `mode` choisit quand reprendre :
+Avec plusieurs conditions différentes, `mode` choisit quand reprendre :
 
 - `all` : quand chaque condition a un résultat ;
-- `any` : au premier résultat.
+- `any` : dès qu’un premier résultat est observé.
 
-Les groupes acceptent `run_finished`, `task_finished` et les conditions des
-plugins accordés. Chaque membre conserve ses contrôles d’accès : les tâches
+Les groupes acceptent `run_finished`, `task_finished`, `job_finished` et les
+conditions des plugins accordés. Le mode `any` accepte aussi les conditions
+temporelles. Chaque membre conserve ses contrôles d’accès : les tâches
 déléguées restent réservées à leur conversation demandeuse, sans exiger
 l’accès installation. Les résultats déjà enregistrés sont revérifiés au réveil
 si les permissions ou l’origine du projet ont changé.
@@ -207,10 +208,10 @@ Un résultat n’est pas une réussite : un échec, une annulation ou une
 indisponibilité comptent comme résultat. `all` attend donc toutes les conditions,
 même après un échec, et l’agent examine ensuite chaque résultat. `timeoutSeconds`
 est l’échéance du groupe, pas celle des tâches attendues : à l’expiration, l’agent
-reprend avec les résultats déjà arrivés et les tâches continuent. Les conditions
-temporelles restent seules ; le délai du groupe joue leur rôle.
+reprend avec les résultats déjà arrivés et les tâches continuent.
 
-Le résultat liste chaque condition avec le sien, ou `null` s’il n’est pas arrivé.
+L’observation du groupe garde les résultats disponibles au moment où Cairn
+enregistre sa résolution. Les autres membres ont un résultat `null`.
 Exemple abrégé d’un groupe `any` repris au premier résultat :
 
 ```json

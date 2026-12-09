@@ -972,6 +972,14 @@ impl Db<'_> {
         limit: i64,
         max_bytes: usize,
     ) -> Result<Vec<Event>> {
+        if self.0.is_autocommit() {
+            // Read the event and all of its current source grants in one snapshot.
+            let tx = rusqlite::Transaction::new_unchecked(
+                self.0,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            return Db(&tx).event_batch(run, after, limit, max_bytes);
+        }
         let sql = "SELECT id,run_id,created_at,type,text,payload,NULL FROM events WHERE run_id=? \
             AND id>? ORDER BY id LIMIT ?";
         let mut stmt = self.0.prepare_cached(sql)?;
@@ -1022,6 +1030,13 @@ impl Db<'_> {
         limit: i64,
         budget: EventBudget,
     ) -> Result<(Vec<Event>, bool)> {
+        if self.0.is_autocommit() {
+            let tx = rusqlite::Transaction::new_unchecked(
+                self.0,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            return Db(&tx).history_events(run, after, before, limit, budget);
+        }
         let sql = "SELECT e.id,e.run_id,e.created_at,e.type,e.text,e.payload,
 CASE WHEN json_extract(e.payload,'$.item.type')='agent_message'
  AND COALESCE(json_extract(e.payload,'$.item.id'),'')!='' THEN (
