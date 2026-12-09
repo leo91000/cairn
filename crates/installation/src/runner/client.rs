@@ -835,13 +835,14 @@ pub(crate) fn plain_finalization_failure(value: &Value) -> Option<ControllerResu
         .filter(|result| result.finalization_failed)
 }
 
-pub(crate) async fn observe_plain_finalization_failure(
+pub(crate) async fn observe_fence_outcome(
     http: &reqwest::Client,
     url: &str,
     token: &str,
 ) -> Result<Option<ControllerResult>> {
     let value = wait_value(http, url, token, "", None).await?;
-    Ok(plain_finalization_failure(&value))
+    let attempt = url.rsplit('/').next().unwrap_or_default();
+    Ok(native_start_refusal(&value, attempt).or_else(|| plain_finalization_failure(&value)))
 }
 
 async fn wait_result(

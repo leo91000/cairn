@@ -745,7 +745,10 @@ async fn fence_runner(
     let mut cleanup = None;
     let confirmed = match response {
         Ok(response) if response.status().is_success() => {
-            if let Ok(value) = response.json::<Value>().await {
+            let expects_body = response.status() == reqwest::StatusCode::OK;
+            let body = response.json::<Value>().await;
+            let incomplete_reply = expects_body && body.is_err();
+            if let Ok(value) = body {
                 cleanup = crate::runner::native_cleanup_failure(&value, attempt)
                     .or_else(|| crate::runner::native_start_refusal(&value, attempt));
                 if cleanup.is_none() {
@@ -776,13 +779,13 @@ async fn fence_runner(
                     .unwrap_or(false)
             {
                 return Ok(FencedCleanup::FlushedNative);
-            } else if cleanup.is_none() && settled_status.is_some() {
-                // Both controllers expose explicit flush failures through the
-                // terminal result. DELETE may only acknowledge that they stopped.
+            } else if cleanup.is_none() && (settled_status.is_some() || incomplete_reply) {
+                // DELETE can acknowledge the stop before the outcome arrives.
+                // Its plain wait still carries exact startup or flush evidence.
                 authorize.recheck().await?;
                 cleanup = tokio::time::timeout(
                     Duration::from_secs(2),
-                    crate::runner::observe_plain_finalization_failure(&s.http, &url, &credential),
+                    crate::runner::observe_fence_outcome(&s.http, &url, &credential),
                 )
                 .await
                 .ok()

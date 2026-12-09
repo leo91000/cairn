@@ -1339,7 +1339,7 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
         .await
 }
 
-fn restore_workspace_wait(
+fn settle_workspace_refusal(
     db: &crate::store::Db<'_>,
     id: &str,
     saved: &RunCheckpoint,
@@ -1356,15 +1356,22 @@ fn restore_workspace_wait(
         || saved
             .settled()
             .is_some_and(|outcome| outcome.status != RunStatus::Failed)
-        || matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))
-        || saved
-            .recovery_deadline_ms
-            .is_some_and(|deadline| at >= deadline)
     {
         saved.store_in(db, id)?;
         return Ok(false);
     }
-
+    if matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))
+        || saved
+            .recovery_deadline_ms
+            .is_some_and(|deadline| at >= deadline)
+    {
+        let timeout = Settled::failure(RunStatus::Failed, "Run exceeded its time limit.");
+        db.change_run(id, timeout.run_changes())?;
+        saved.settled = Some(Some(timeout));
+        saved.capacity_retry_at = None;
+        saved.store_in(db, id)?;
+        return Ok(true);
+    }
     saved.settled = Some(None);
     let retry = saved.restore_capacity_rejection(&state);
     saved.capacity_retry_at = Some(
@@ -1595,7 +1602,7 @@ fn finish_recovery_in(
             return Ok(false);
         }
         if checkpoint.native_workspace_rejected()
-            && (restore_workspace_wait(db, id, checkpoint)?
+            && (settle_workspace_refusal(db, id, checkpoint)?
                 || (current.status == RunStatus::Failed && !current.recovery_pending))
         {
             return Ok(false);
