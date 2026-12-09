@@ -548,6 +548,103 @@ async fn managed_antigravity_stop_requires_disposition_before_resume() {
 }
 
 #[tokio::test]
+async fn native_admission_refusal_during_retirement_releases_only_the_current_wait_launch() {
+    use crate::environment_expiration::{Expiration, request_in};
+
+    for prior in ["earlier-input", "wake"] {
+        let mut f = Fixture::new().await;
+        let (run_id, chat_id) = (f.id.clone(), f.chat_id.clone());
+        f.service.store.transaction(move |db| {
+            let time = crate::config::now();
+            db.change_run(&run_id, crate::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                session_id: Some(Some("saved-session".into())),
+                boundary: Some(json!({
+                    "chatExecution": { "messageId": "earlier-input", "text": "Finish the job" },
+                })),
+                ..Default::default()
+            })?;
+            let previous = db.run(&run_id)?.unwrap();
+            let mut chat = db.conversation(&chat_id)?.unwrap();
+            chat.wakeup = Some(serde_json::from_value(json!({
+                "id": "wake", "messageId": "earlier-input", "reason": "Wait", "seconds": 1,
+                "createdAt": time - 2_000, "wakeAt": time - 1_000,
+            }))?);
+            chat = db.save_conversation(&chat)?;
+            crate::chats::continuation::request_takeover(db, &chat, &previous, time)?;
+
+            let mut scheduled = serde_json::to_value(chat.wakeup.take().unwrap())?;
+            scheduled["observation"] = json!({ "state": "completed", "type": "time" });
+            db.save_conversation(&chat)?;
+            db.update_run_boundary(&run_id, &json!({
+                "waitInputId": "wake", "chatExecution": { "messageId": "wake", "text": "Resume the wait" },
+            }))?;
+            db.event(&run_id, &cairn_contracts::EventKind::ChatWakeup, "", Some(&scheduled))?;
+            Ok(())
+        }).await.unwrap();
+        f.checkpoint
+            .update(|saved| {
+                saved.runner_id = Some(Some("capacity-attempt".into()));
+                saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+                saved.record_launch(Some(prior.into()));
+                saved.record_launch(Some("wake".into()));
+            })
+            .await
+            .unwrap();
+        let run_id = f.id.clone();
+        f.service
+            .store
+            .transaction(move |db| {
+                assert!(request_in(
+                    db,
+                    &run_id,
+                    &Expiration::new(cairn_contracts::EnvironmentExpirationCause::NodeChange),
+                    true,
+                )?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            record(
+                &f.service,
+                &Output::new(
+                    false,
+                    json!({
+                        "type": "runner.start_rejected",
+                        "message": crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
+                        "capacityRejection": true, "nativePreparationRefusal": true,
+                    })
+                    .to_string(),
+                ),
+                &f.checkpoint,
+                Attempt {
+                    previously_launched: true,
+                    antigravity_adapter: false,
+                },
+                &[],
+                &mut f.log_total,
+                &mut f.activity,
+            )
+            .await
+            .unwrap();
+            let saved = f.checkpoint.snapshot().await;
+            assert_eq!(saved.start_rejected, Some(true));
+            assert_eq!(saved.launched_turn.as_deref(), Some(prior));
+        }
+        f.service.detach_stopped_environments().await.unwrap();
+        let retired = f.service.chat_detail(&f.chat_id).await.unwrap();
+        if prior == "wake" {
+            assert!(retired["wakeup"].is_null());
+        } else {
+            assert_eq!(retired["wakeup"]["id"], "wake");
+            assert_eq!(retired["waitResume"]["state"], "environment_lost");
+        }
+    }
+}
+
+#[tokio::test]
 async fn workspace_refusal_restores_the_prior_launch_once() {
     use crate::{
         background_jobs::protocol::NativeRecoveryRefusal,

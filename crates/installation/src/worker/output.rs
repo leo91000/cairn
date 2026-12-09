@@ -83,13 +83,19 @@ fn record_start_rejection(
         && rejection.attempt.antigravity_adapter
         && saved.managed()
         && saved.launched_turn.as_deref() == Some(message_id);
-    let workspace_refused = rejection.native_workspace
+    // The controller can refuse the new native admission before dispatching
+    // a staged wait, even if a previous turn already used this conversation.
+    let wait_capacity_refused = rejection.native_preparation
+        && rejection.capacity
+        && saved.start_rejected != Some(true)
+        && run["waitInputId"].as_str() == Some(message_id);
+    let native_input_refused = (rejection.native_workspace || wait_capacity_refused)
         && saved
             .prepared()
             .is_some_and(|plan| plan["backend"] == "native")
         && saved.launched_turn.as_deref() == Some(message_id);
     let recovered_deadline = match saved.native_resume {
-        Some(super::checkpoint::NativeResume::Dispatched { deadline }) if workspace_refused => {
+        Some(super::checkpoint::NativeResume::Dispatched { deadline }) if native_input_refused => {
             Some(deadline)
         }
         _ => None,
@@ -129,7 +135,7 @@ fn record_start_rejection(
     if paid_retry_rejected {
         saved.antigravity_paid_turn = None;
     }
-    if first_rejected || workspace_refused {
+    if first_rejected || native_input_refused {
         saved.launched = Some(rejection.attempt.previously_launched);
     }
     if let Some(deadline) = recovered_deadline {
@@ -137,7 +143,7 @@ fn record_start_rejection(
             deadline,
         }));
     } else if first_rejected
-        || workspace_refused
+        || native_input_refused
         || (canonical_antigravity && saved.launched_turn_before.is_some())
     {
         // Keep any earlier launch of this same input intact.

@@ -674,23 +674,30 @@ struct Pending {
     environment: Value,
     #[serde(default)]
     cancelled: bool,
-    /// The continuation may still be proved unlaunched after a message
-    /// supersedes the accepted wait. Retain its identity for queue settlement.
+    /// The accepted continuation's identity anchors queue settlement even
+    /// when a new message supersedes the wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wait_input_turn: Option<String>,
 }
 
 impl Pending {
-    fn unlaunched_wait_input(&self, db: &Db<'_>, run: &Value) -> Result<Option<&str>> {
+    fn retained_wait_input(&self, db: &Db<'_>, run: &Value) -> Result<Option<&str>> {
         let Some(turn) = self.wait_input_turn.as_deref() else {
             return Ok(None);
         };
         if self.cancelled || run["chatExecution"]["messageId"] != turn {
             return Ok(None);
         }
-        let launched = RunCheckpoint::load_in(db, &self.run_id)?
-            .and_then(|checkpoint| checkpoint.launched_turn);
-        Ok((launched.as_deref() != Some(turn)).then_some(turn))
+        let checkpoint = RunCheckpoint::load_in(db, &self.run_id)?;
+        let launched = checkpoint
+            .as_ref()
+            .and_then(|saved| saved.launched_turn.as_deref());
+        let unconfirmed_revocation = self.expiration.cause == Cause::NodeRevocation
+            && run["status"] != RunStatus::Succeeded
+            && checkpoint
+                .as_ref()
+                .is_some_and(RunCheckpoint::native_start_outcome_unknown);
+        Ok((launched != Some(turn) || unconfirmed_revocation).then_some(turn))
     }
 }
 
@@ -1042,11 +1049,12 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
     };
     let pending: Pending = serde_json::from_value(pending)?;
     let current = crate::error::required(db.run(run_id)?, "Run not found")?;
-    let unlaunched = pending
-        .unlaunched_wait_input(db, &current)?
+    let retained_wait = pending
+        .retained_wait_input(db, &current)?
         .map(str::to_owned);
+    let retain_unconfirmed = retained_wait.is_some();
     let mut expiration = pending.expiration;
-    if let Some(turn) = unlaunched {
+    if let Some(turn) = retained_wait {
         expiration.continue_turn = false;
         db.update_run_boundary(run_id, &json!({ "retiredWait": { "messageId": turn } }))?;
     }
@@ -1059,14 +1067,6 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
         // A refusal may have arrived after the first snapshot. If revocation
         // hid the exact startup result, keep the receipt in the lost environment's
         // card. Either case waits for new input and never replays this turn.
-        let retain_unconfirmed = if expiration.cause == Cause::NodeRevocation
-            && current["status"] != RunStatus::Succeeded
-            && let Some(turn) = pending.wait_input_turn.as_deref()
-        {
-            unconfirmed_native_wait_start(db, run_id, turn)?.is_some()
-        } else {
-            false
-        };
         crate::chats::continuation::restore_retiring_takeover(
             db,
             &mut chat,
@@ -1124,7 +1124,7 @@ pub(crate) fn pending_keeps_wait_queue(db: &Db<'_>, run: &Value) -> Result<bool>
         return Ok(false);
     };
     let pending: Pending = serde_json::from_value(pending)?;
-    Ok(pending.unlaunched_wait_input(db, run)?.is_some())
+    Ok(pending.retained_wait_input(db, run)?.is_some())
 }
 
 /// Releases the old environment from the run and queues its physical retirement.
@@ -2110,8 +2110,13 @@ mod tests {
             connection.user_ids = vec!["person".into()];
             db.save_plugin_instance(&connection)?;
             let mut deliveries = Vec::new();
-            for restore_immediately in [true, false] {
-                let (run, chat_id, turn, wakeup, next) = (id(), id(), id(), id(), id());
+            for (restore_immediately, proved_unsent, replace_wait) in [
+                (true, true, true),
+                (false, true, true),
+                (false, false, false),
+                (false, false, true),
+            ] {
+                let (run, chat_id, turn, wakeup, followup) = (id(), id(), id(), id(), id());
                 let time = now();
                 let initial = db.add_run_fixture(&json!({
                     "id": run, "taskId": chat_id, "status": "running",
@@ -2140,46 +2145,57 @@ mod tests {
                     &run, &cairn_contracts::EventKind::ChatWakeup,
                     "Resuming after scheduled wait", Some(&scheduled),
                 )?;
+                db.put_message(&json!({
+                    "id": followup, "chatId": chat_id, "text": "Plugin follow-up",
+                    "mode": "queue", "status": "queued", "createdAt": time - 500,
+                }))?;
                 let mut checkpoint = RunCheckpoint {
                     launched_turn: Some(if restore_immediately { turn.clone() } else { wakeup.clone() }),
                     ..Default::default()
                 };
+                if !proved_unsent {
+                    checkpoint.runner_id = Some(Some(id()));
+                    checkpoint.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+                }
                 checkpoint.store_in(db, &run)?;
                 assert!(request_in(db, &run, &Expiration::new(Cause::NodeRevocation), true)?);
                 assert_eq!(
                     db.conversation(&chat_id)?.unwrap().wakeup.is_some(),
                     restore_immediately,
                 );
-                let queued = crate::chats::send_as_in(
-                    db, &chat_id, json!({ "id": next, "text": "Continue from the saved result", "mode": "queue" }),
-                    &crate::native::policy::Origin::default(),
-                )?;
-                assert_eq!(queued["status"], "queued");
+                if replace_wait {
+                    let queued = crate::chats::send_as_in(
+                        db, &chat_id, json!({ "id": id(), "text": "Continue from the saved result", "mode": "queue" }),
+                        &crate::native::policy::Origin::default(),
+                    )?;
+                    assert_eq!(queued["status"], "queued");
+                }
 
-                // In the second case the worker only later proves the start
-                // never reached its supervisor.
-                checkpoint.launched_turn = Some(turn);
-                checkpoint.store_in(db, &run)?;
+                // A refusal can arrive after retirement has claimed the run.
+                if proved_unsent {
+                    checkpoint.launched_turn = Some(turn);
+                    checkpoint.store_in(db, &run)?;
+                }
                 db.change_run(&run, crate::runs::RunChanges {
                     status: Some(RunStatus::Cancelled), finished_at: Some(Some(time)),
                     ..Default::default()
                 })?;
                 let chat = db.conversation(&chat_id)?.unwrap();
-                assert!(chat.wakeup.is_none());
+                assert_eq!(chat.wakeup.is_some(), restore_immediately && !replace_wait);
                 let messages = db.messages(&chat_id)?;
-                assert_eq!(messages[0]["id"], next);
+                assert_eq!(messages[0]["id"], followup);
                 assert_eq!(messages[0]["status"], "queued");
                 let delivery: Delivery = serde_json::from_value(json!({
-                    "id": next, "chatId": chat_id, "connectionId": connection.id,
+                    "id": followup, "chatId": chat_id, "connectionId": connection.id,
                     "revision": connection.revision, "thread": "fixture",
                     "userId": "person", "reply": {}, "attempts": 0,
                     "createdAt": time, "nextAttemptAt": time,
                 }))?;
-                deliveries.push((run, delivery));
+                deliveries.push((run, delivery, replace_wait));
             }
             Ok((connection, deliveries))
         }).await.unwrap();
-        for (run, delivery) in deliveries {
+        for (run, delivery, replace_wait) in deliveries {
             let reply = work::reply(&service, &connection, &delivery).await.unwrap();
             assert!(
                 reply.is_none(),
@@ -2191,7 +2207,10 @@ mod tests {
                 .store
                 .transaction(move |db| {
                     detach_pending_in(db, &run)?;
-                    assert!(db.conversation(&chat_id)?.unwrap().wakeup.is_none());
+                    assert_eq!(
+                        db.conversation(&chat_id)?.unwrap().wakeup.is_none(),
+                        replace_wait
+                    );
                     let message = db.conversation_message(&chat_id, &message_id)?.unwrap();
                     assert_eq!(message.status, cairn_contracts::MessageStatus::Queued);
                     Ok(())
