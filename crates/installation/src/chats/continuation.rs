@@ -961,18 +961,29 @@ fn announced(db: &Db<'_>, chat_id: &str) -> Result<Option<Announcement>> {
     db.kv_as::<Announcement>(&blocked_key(chat_id))
 }
 
-/// Records once per wakeup that its turn blocks it, so clients learn of a state that
-/// only time changes. The trace names identities and durations, never content.
-fn announce_blocked(db: &Db<'_>, chat_id: &str, wakeup_id: &str, time: i64) -> Result<bool> {
-    let chat = required(db.conversation(chat_id)?, "Chat not found")?;
+/// Retains ready dependency results and announces a turn that blocks its wait.
+fn record_wait_readiness(db: &Db<'_>, chat_id: &str, wakeup_id: &str) -> Result<bool> {
+    let time = crate::config::now();
+    let mut chat = required(db.conversation(chat_id)?, "Chat not found")?;
     let Some(run) = db.run(chat.run_id.as_deref().unwrap_or_default())? else {
         return Ok(false);
     };
-    let Some(resume) = resume_state(db, &chat, Some(&run), time)?.filter(|resume| {
-        resume.state == ChatWaitResumeState::Blocked && resume.wakeup_id == wakeup_id
-    }) else {
+    let Some(resume) =
+        resume_state(db, &chat, Some(&run), time)?.filter(|resume| resume.wakeup_id == wakeup_id)
+    else {
         return Ok(false);
     };
+    if matches!(
+        resume.state,
+        ChatWaitResumeState::WaitingForTurn | ChatWaitResumeState::Blocked
+    ) && let Some(wakeup) = &mut chat.wakeup
+        && super::wait_for::retain_dependency_observation(db, &run, wakeup, time)?
+    {
+        db.save_conversation(&chat)?;
+    }
+    if resume.state != ChatWaitResumeState::Blocked {
+        return Ok(false);
+    }
     if announced(db, chat_id)?.is_some_and(|announced| {
         announced.wakeup_id == resume.wakeup_id && announced.idle_since == resume.idle_since
     }) {
@@ -1048,9 +1059,11 @@ impl Service {
                             return Ok(None);
                         }
                     }
-                    let state = resume_state(db, &chat, Some(&run), time)?
+                    let state = resume_state(db, &chat, Some(&run), time)?;
+                    let blocked = state
+                        .as_ref()
                         .filter(|state| state.state == ChatWaitResumeState::Blocked);
-                    let unannounced = state.as_ref().is_some_and(|state| {
+                    let unannounced = blocked.is_some_and(|state| {
                         announced(db, &chat.id)
                             .ok()
                             .flatten()
@@ -1059,18 +1072,31 @@ impl Service {
                                     || previous.idle_since != state.idle_since
                             })
                     });
-                    Ok(Some((last, marker_at, state.is_some(), unannounced)))
+                    let record = state.as_ref().is_some_and(|state| {
+                        matches!(
+                            state.state,
+                            ChatWaitResumeState::WaitingForTurn | ChatWaitResumeState::Blocked
+                        ) && chat.wakeup.as_ref().is_some_and(|wait| {
+                            super::wait_for::needs_dependency_observation(wait, time)
+                        })
+                    });
+                    Ok(Some((
+                        last,
+                        marker_at,
+                        blocked.is_some(),
+                        record || unannounced,
+                    )))
                 }
             })
             .await?;
-        let Some((last, marker_at, blocked, unannounced)) = evaluation else {
+        let Some((last, marker_at, blocked, record)) = evaluation else {
             return Ok(());
         };
-        let confirmed = if unannounced {
+        let confirmed = if record {
             let chat_id = chat.id.clone();
             let wakeup = wakeup_id.clone();
             self.store
-                .transaction(move |db| announce_blocked(db, &chat_id, &wakeup, time))
+                .transaction(move |db| record_wait_readiness(db, &chat_id, &wakeup))
                 .await?
         } else {
             blocked

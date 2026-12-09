@@ -1442,6 +1442,8 @@ Follow-ups stay in the editable queue while the prior turn is stopping or the
 wait's environment was retired.
 Both cards retain the original deadline result and show an authorized job
 receipt recorded afterwards on the retired wait.
+They keep the Stop-and-resume controls visible when Cairn records a ready
+observation while the previous turn still runs.
 Both histories use the wakeup ID to keep the result and the resumed wait in one
 card when the result changes or the original wait event is outside the page.
 Both move dialogs

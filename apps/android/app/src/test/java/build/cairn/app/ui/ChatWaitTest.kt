@@ -32,6 +32,34 @@ class ChatWaitTest {
     }
 
     @Test
+    fun `a saved observation keeps the controls for a blocked active wait`() {
+        val pending = wakeup()
+        val result = buildJsonObject {
+            put("state", "completed")
+            put("type", "run_finished")
+        }
+        val state =
+            waitProgress(
+                ActivityWait(pending),
+                LiveWait(
+                    wakeup = pending.withWaitProgress(observation = result),
+                    paused = false,
+                    settled = false,
+                    resume =
+                        build.cairn.contracts.ChatWaitResume(
+                            idleSince = 1_000,
+                            requestedAt = null,
+                            state = "blocked",
+                            wakeupId = pending.id,
+                        ),
+                ),
+            )
+        assertEquals(result, state.observation)
+        assertTrue(state.pending)
+        assertFalse(state.finished)
+    }
+
+    @Test
     fun `an interrupted job stays unsuccessful when its TERM handler exits zero`() {
         for (flag in listOf("stopped", "timedOut")) {
             val observed = buildJsonObject {

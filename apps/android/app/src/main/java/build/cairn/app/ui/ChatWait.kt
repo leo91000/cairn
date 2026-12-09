@@ -678,7 +678,11 @@ internal fun waitProgress(wait: ActivityWait, live: LiveWait?): WaitProgress {
     // its event is unloaded. Another run's result is only computed when the conversation resumes.
     // The retired card uses the current receipt summary even for a recorded resumption.
     val observation = if (wait.observed && !retired) wait.observation else liveObservation
-    val finished = wait.finished || observation != null
+    val waitingForTurn =
+        current &&
+            resume?.wakeupId == wakeup?.id &&
+            (resume?.state == "waiting_for_turn" || resume?.state == "blocked")
+    val finished = !waitingForTurn && (wait.finished || observation != null)
     val replaced = wait.ended == "replaced"
     // Live state, when known, is authoritative: stopping a wait leaves no event in the history.
     val cancelled = if (live != null) !current && !replaced else wait.ended == "cancelled"

@@ -355,7 +355,10 @@ export function waitProgress(wait: ActivityWait, live?: LiveWait): WaitProgress 
   // unloaded. Another run's result is only computed when the conversation resumes.
   // The retired card uses the current receipt summary, even after a staged resumption was recorded.
   const observation = !retired && wait.observation !== undefined ? wait.observation : liveObservation
-  const finished = !!wait.resumedAt || observation !== undefined
+  const resume = live?.resume
+  const waitingForTurn = current && resume?.wakeupId === wait.wakeup?.id
+    && (resume?.state === 'waiting_for_turn' || resume?.state === 'blocked')
+  const finished = !waitingForTurn && (!!wait.resumedAt || observation !== undefined)
   const replaced = wait.ended === 'replaced'
   // Live state, when known, is authoritative: stopping a wait leaves no event in the history.
   const cancelled = live ? !current && !replaced : wait.ended === 'cancelled'

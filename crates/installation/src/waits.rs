@@ -721,11 +721,29 @@ fn persisted_native_result(
     run: &Value,
     wakeup: &ChatWakeup,
     condition: &WaitCondition,
+    deadline_elapsed: bool,
 ) -> Result<Option<WaitObservation>> {
     if let WaitCondition::JobFinished { job_id } = condition {
         return crate::worker::jobs::result_before(db, run, job_id, false, Some(wakeup.wake_at));
     }
-    native_result(db, run, condition, wakeup.created_at)
+    if deadline_elapsed {
+        // A conversation can outlast its last turn through queued input or a wakeup.
+        // A recorded observation establishes that it was ready at the deadline.
+        match condition {
+            WaitCondition::TaskFinished { .. } => return Ok(None),
+            WaitCondition::RunFinished { run_id } if db.conversation_for_run(run_id)?.is_some() => {
+                return Ok(None);
+            }
+            _ => {}
+        }
+    }
+    let result = native_result(db, run, condition, wakeup.created_at)?;
+    Ok(result.filter(
+        |observation| match observation.wake_at.or(observation.finished_at) {
+            Some(at) => at <= wakeup.wake_at,
+            None => !deadline_elapsed || !matches!(condition, WaitCondition::RunFinished { .. }),
+        },
+    ))
 }
 
 pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
@@ -969,34 +987,12 @@ fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObse
                 recheck_observation(db, run, &wakeup.id, condition, &mut observation, None);
                 return Some(observation);
             }
-            if deadline_elapsed {
-                // A conversation can outlast its last turn through queued input or a wakeup.
-                // A grouped observation recorded in time establishes that it was ready then.
-                match condition {
-                    WaitCondition::TaskFinished { .. } => return None,
-                    WaitCondition::RunFinished { run_id }
-                        if db.conversation_for_run(run_id).ok()?.is_some() =>
-                    {
-                        return None;
-                    }
-                    _ => {}
-                }
-            }
             if let Err(error) = access_typed(db, run, condition) {
                 return (!deadline_elapsed).then(|| unavailable(error));
             }
             if is_native(condition) {
-                persisted_native_result(db, run, wakeup, condition)
+                persisted_native_result(db, run, wakeup, condition, deadline_elapsed)
                     .unwrap_or_else(|error| (!deadline_elapsed).then(|| unavailable(error)))
-                    .filter(
-                        |observation| match observation.wake_at.or(observation.finished_at) {
-                            Some(at) => at <= wakeup.wake_at,
-                            None => {
-                                !deadline_elapsed
-                                    || !matches!(condition, WaitCondition::RunFinished { .. })
-                            }
-                        },
-                    )
             } else {
                 None
             }
@@ -1095,29 +1091,69 @@ pub(crate) fn current_observation(
     if let Err(error) = access_typed(db, run, condition) {
         return Ok(Some(unavailable(error)));
     }
+    if let Some(observed) = &wakeup.progress.observation
+        && !matches!(condition, WaitCondition::JobFinished { .. })
+    {
+        let mut observed = observed.clone();
+        recheck_observation(db, run, &wakeup.id, condition, &mut observed, None);
+        return Ok(Some(observed));
+    }
     if is_native(condition) {
         let result = if wakeup.wake_at <= time
             && let WaitCondition::JobFinished { job_id } = condition
         {
             crate::worker::jobs::result_before(db, run, job_id, true, Some(wakeup.wake_at))
         } else {
-            persisted_native_result(db, run, wakeup, condition)
+            persisted_native_result(db, run, wakeup, condition, time > wakeup.wake_at)
         };
         match result {
             Ok(Some(value)) => return Ok(Some(value)),
             Err(error) => return Ok(Some(unavailable(error))),
             _ => {}
         }
-    } else if let Some(observed) = &wakeup.progress.observation {
-        let mut observed = observed.clone();
-        recheck_observation(db, run, &wakeup.id, condition, &mut observed, None);
-        return Ok(Some(observed));
     }
     Ok((wakeup.wake_at <= time).then(|| WaitObservation {
         state: "timed_out".into(),
         condition: Some(condition.clone()),
         ..Default::default()
     }))
+}
+
+pub(crate) fn needs_dependency_observation(wakeup: &ChatWakeup, time: i64) -> bool {
+    wakeup.progress.observation.is_none()
+        && time <= wakeup.wake_at
+        && wakeup.condition.as_ref().is_some_and(|condition| {
+            sources(condition).iter().any(|member| {
+                matches!(
+                    member,
+                    WaitCondition::RunFinished { .. } | WaitCondition::TaskFinished { .. }
+                )
+            })
+        })
+}
+
+/// Record the ready result while the previous turn still owns its execution.
+pub(crate) fn retain_dependency_observation(
+    db: &Db<'_>,
+    run: &Value,
+    wakeup: &mut ChatWakeup,
+    time: i64,
+) -> Result<bool> {
+    if !needs_dependency_observation(wakeup, time) {
+        return Ok(false);
+    }
+    let Some(observed) =
+        current_observation(db, run, wakeup, time)?.filter(|result| result.state != "timed_out")
+    else {
+        return Ok(false);
+    };
+    if let (Some(members), Some(results)) = (&mut wakeup.members, &observed.members) {
+        for (member, result) in members.iter_mut().zip(results) {
+            member.observation = result.result.as_deref().cloned();
+        }
+    }
+    wakeup.progress.observation = Some(observed);
+    Ok(true)
 }
 
 pub(crate) fn observation(

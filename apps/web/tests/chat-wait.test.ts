@@ -729,6 +729,18 @@ describe('a wait blocked by the turn that scheduled it', () => {
     requestedAt: null,
   })
 
+  it('keeps the active wait controls when its observation was already saved', () => {
+    const pending = wakeup()
+    const observation = { state: 'completed', type: 'run_finished' }
+    const progress = waitProgress({ wakeup: pending }, {
+      wakeup: { ...pending, observation },
+      resume: { ...resume('blocked'), wakeupId: pending.id },
+      paused: false,
+      settled: false,
+    })
+    expect(progress).toMatchObject({ observation, pending: true, finished: false })
+  })
+
   it('offers to stop that turn only once it shows no progress', () => {
     expect(waitResumeView(null)).toBeNull()
     expect(waitResumeView(resume('waiting_for_turn'), 2_000)).toEqual({ title: 'Ready to resume · waiting for the current turn to end', detail: 'Cairn keeps the result for the continuation.', canResume: false })

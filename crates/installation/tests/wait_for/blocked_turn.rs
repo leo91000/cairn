@@ -976,6 +976,15 @@ async fn a_takeover_keeps_the_group_timeout_when_its_timer_and_dependency_finish
 
 #[tokio::test]
 async fn stopping_a_dependency_wait_after_the_deadline_does_not_complete_the_group() {
+    verify_dependency_stopped_after_deadline(true).await;
+}
+
+#[tokio::test]
+async fn stopping_a_single_dependency_after_the_deadline_does_not_complete_the_wait() {
+    verify_dependency_stopped_after_deadline(false).await;
+}
+
+async fn verify_dependency_stopped_after_deadline(grouped: bool) {
     let f = Fixture::new().await;
     let target = f.target().await;
     let target_id = text(&target, "id");
@@ -1001,33 +1010,34 @@ async fn stopping_a_dependency_wait_after_the_deadline_does_not_complete_the_gro
         .save_conversation_boundary(target_chat)
         .await
         .unwrap();
-    let completed = f.target().await;
-    f.s.store
-        .change_run(
-            text(&completed, "id"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                finished_at: Some(Some(now() - 60_000)),
-                ..Default::default()
-            },
+    let dependency = json!({ "type": "run_finished", "runId": target_id });
+    let scheduled = if grouped {
+        let completed = f.target().await;
+        f.s.store
+            .change_run(
+                text(&completed, "id"),
+                cairn_installation::runs::RunChanges {
+                    status: Some(cairn_contracts::RunStatus::Succeeded),
+                    finished_at: Some(Some(now() - 60_000)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        wait_for::schedule(
+            &f.s,
+            &f.token,
+            &json!({
+                "conditions": [dependency, { "type": "run_finished", "runId": completed["id"] }],
+                "mode": "all", "timeoutSeconds": 60,
+                "reason": "Wait for the other conversation",
+            }),
         )
         .await
-        .unwrap();
-    let scheduled = wait_for::schedule(
-        &f.s,
-        &f.token,
-        &json!({
-            "conditions": [
-                { "type": "run_finished", "runId": target_id },
-                { "type": "run_finished", "runId": completed["id"] },
-            ],
-            "mode": "all",
-            "timeoutSeconds": 60,
-            "reason": "Wait for the other conversation",
-        }),
-    )
-    .await
-    .unwrap();
+        .unwrap()
+    } else {
+        f.schedule(dependency).await
+    };
     assert_eq!(scheduled["deferred"], true);
     let wakeup = scheduled["wakeup"]["id"].clone();
     f.age_wait().await;
@@ -1045,8 +1055,55 @@ async fn stopping_a_dependency_wait_after_the_deadline_does_not_complete_the_gro
     assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
     let received: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
     assert_eq!(received["state"], "timed_out");
-    assert!(received["members"][0]["result"].is_null());
-    assert_eq!(received["members"][1]["result"]["state"], "completed");
+    if grouped {
+        assert!(received["members"][0]["result"].is_null());
+        assert_eq!(received["members"][1]["result"]["state"], "completed");
+    }
+}
+
+#[tokio::test]
+async fn an_observed_group_dependency_survives_the_deadline_while_the_turn_stays_silent() {
+    let f = Fixture::new().await;
+    let (first, second) = (f.target().await, f.target().await);
+    let scheduled = wait_for::schedule(
+        &f.s,
+        &f.token,
+        &json!({
+            "conditions": [
+                { "type": "run_finished", "runId": first["id"] },
+                { "type": "run_finished", "runId": second["id"] },
+            ],
+            "mode": "any", "timeoutSeconds": 420,
+            "reason": "Wait for either conversation",
+        }),
+    )
+    .await
+    .unwrap();
+    let wakeup = scheduled["wakeup"]["id"].clone();
+    f.age_wait().await;
+    f.s.store
+        .change_run(
+            text(&first, "id"),
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                finished_at: Some(Some(now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+    assert_eq!(f.blocked_announcements().await.len(), 1);
+    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
+    chat["wakeup"]["wakeAt"] = now().into();
+    f.s.store.save_conversation_boundary(chat).await.unwrap();
+
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
+    let received: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
+    assert_eq!(received["state"], "completed");
+    assert_eq!(received["members"][0]["result"]["runId"], first["id"]);
+    assert!(received["members"][1]["result"].is_null());
 }
 
 #[tokio::test]
