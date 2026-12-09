@@ -806,12 +806,13 @@ pub(crate) fn append_wait_input(
     )))
 }
 
-/// Recover a wait when retirement wins before the accepted recovery's input
-/// reaches the provider, including while its worker prepares the workspace.
-pub(crate) fn restore_unlaunched_takeover(
+/// Retain the accepted wait when retirement prevents its continuation.
+/// A revoked node can leave delivery unconfirmed after its lease expires.
+pub(crate) fn restore_retiring_takeover(
     db: &Db<'_>,
     chat: &mut Conversation,
     run: &Value,
+    retain_unconfirmed: bool,
 ) -> Result<()> {
     if chat.wakeup.is_some()
         || !RunStatus::of(run).is_some_and(RunStatus::is_active)
@@ -828,6 +829,7 @@ pub(crate) fn restore_unlaunched_takeover(
         .and_then(|checkpoint| checkpoint.launched_turn)
         .as_deref()
         == turn
+        && (!retain_unconfirmed || claimed_input(db, chat)?)
     {
         return Ok(());
     }

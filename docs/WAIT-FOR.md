@@ -375,6 +375,8 @@ message ou une reprise manuelle du run gardent leur sens et annulent l’attente
 Si Cairn retire l’environnement avant la fin confirmée du tour ou avant le
 lancement de la reprise demandée, `environment_lost` signale la perte de la session et de
 l’espace de travail. L’attente et les résultats enregistrés sont conservés.
+Après la révocation d’un nœud inaccessible, Cairn attend la fin de son bail
+et conserve le résultat si le démarrage de la reprise reste incertain.
 La carte affiche l’issue du job et le reçu complet reste associé au run.
 Un nouveau message démarre un nouvel environnement.
 À la lecture de l’attente et de son historique, Cairn vérifie les accès actuels

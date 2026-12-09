@@ -973,18 +973,40 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
 
 #[tokio::test]
 async fn a_revoked_node_preserves_the_accepted_wait_queued_before_admission() {
-    revoke_node_before_accepted_resume_starts(false).await;
+    revoke_node_before_accepted_resume_starts(RevokedWaitStage::Queued).await;
 }
 
 #[tokio::test]
 async fn a_revoked_node_preserves_the_accepted_wait_during_preparation() {
-    revoke_node_before_accepted_resume_starts(true).await;
+    revoke_node_before_accepted_resume_starts(RevokedWaitStage::Preparing).await;
 }
 
-async fn revoke_node_before_accepted_resume_starts(preparing: bool) {
+#[tokio::test]
+async fn remote_node_revocation_keeps_a_wait_when_startup_proof_cannot_be_read() {
+    revoke_node_before_accepted_resume_starts(RevokedWaitStage::UnconfirmedStartup).await;
+}
+
+enum RevokedWaitStage {
+    Queued,
+    Preparing,
+    UnconfirmedStartup,
+}
+
+async fn revoke_node_before_accepted_resume_starts(stage: RevokedWaitStage) {
+    use common::attempt_fixture::StoreAttemptFixture;
     use common::node_fixture::StoreNodeFixture;
 
-    let f = Fixture::new().await;
+    let mut f = Fixture::new().await;
+    let unconfirmed = matches!(stage, RevokedWaitStage::UnconfirmedStartup);
+    let manager = if unconfirmed {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Arc::make_mut(&mut f.s).config.public_url =
+            format!("http://{}", listener.local_addr().unwrap());
+        let router = cairn_installation::http::router(f.s.clone()).await.unwrap();
+        Some(common::serve(listener, router))
+    } else {
+        None
+    };
     let node = id();
     f.s.store
         .put_node_fixture(json!({ "id": node, "local": false }))
@@ -1012,7 +1034,9 @@ async fn revoke_node_before_accepted_resume_starts(preparing: bool) {
         .change_run(
             &f.run,
             cairn_installation::runs::RunChanges {
-                status: preparing.then_some(cairn_contracts::RunStatus::Running),
+                status: matches!(stage, RevokedWaitStage::Preparing)
+                    .then_some(cairn_contracts::RunStatus::Running),
+                recovery_pending: unconfirmed.then_some(true),
                 placement: Some(Box::new(
                     cairn_installation::nodes::run_placement::PlacementChanges {
                         node_id: Some(Some(node.clone())),
@@ -1024,6 +1048,29 @@ async fn revoke_node_before_accepted_resume_starts(preparing: bool) {
         )
         .await
         .unwrap();
+    if unconfirmed {
+        let attempt = id();
+        f.s.store
+            .put_attempt_fixture(json!({
+                "id": attempt, "nodeId": node, "runId": f.run, "leaseRequired": true,
+            }))
+            .await
+            .unwrap();
+        f.s.store
+            .save_checkpoint_boundary(
+                &f.run,
+                json!({
+                    "nodeId": node, "runnerId": attempt, "launched": true, "launchedTurn": wakeup,
+                    "prepared": { "backend": "native", "isolated": true },
+                }),
+            )
+            .await
+            .unwrap();
+        f.s.node_lease_deadlines.lock().await.insert(
+            attempt,
+            tokio::time::Instant::now() - Duration::from_secs(60),
+        );
+    }
     let (status, revoked) = f
         .post(
             &format!("/api/nodes/{node}/revoke"),
@@ -1034,6 +1081,11 @@ async fn revoke_node_before_accepted_resume_starts(preparing: bool) {
         .await;
     assert_eq!(status, StatusCode::OK, "{revoked}");
 
+    if unconfirmed {
+        // The real proxy denies the revoked node's fence request. The expired
+        // lease is sufficient to detach, but cannot prove provider delivery.
+        f.s.detach_stopped_environments().await.unwrap();
+    }
     let expired = f.tick().await;
     assert_eq!(expired["waitResume"]["state"], "environment_lost");
     assert_eq!(
@@ -1049,6 +1101,11 @@ async fn revoke_node_before_accepted_resume_starts(preparing: bool) {
             .iter()
             .any(|message| { message["id"] == followup && message["status"] == "queued" })
     );
+    if let Some(manager) = manager {
+        assert_eq!(expired["run"]["status"], "cancelled");
+        assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::CONFLICT);
+        manager.abort();
+    }
 }
 
 #[tokio::test]

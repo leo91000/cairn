@@ -934,7 +934,7 @@ pub(crate) fn request_in(
                 .as_str()
                 .map(str::to_owned);
         }
-        crate::chats::continuation::restore_unlaunched_takeover(db, &mut chat, &run)?;
+        crate::chats::continuation::restore_retiring_takeover(db, &mut chat, &run, false)?;
         had_wait = chat.wakeup.is_some();
         preserve_wait_boundary = (active
             && chat.wakeup.as_ref().is_some_and(|wakeup| {
@@ -1056,12 +1056,22 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
         && let Some(mut chat) = db.conversation_for_run(run_id)?
         && chat.wakeup.is_none()
     {
-        // The retiring worker may have proved that its supervisor never
-        // received start after this retirement took its first snapshot.
-        crate::chats::continuation::restore_unlaunched_takeover(
+        // A refusal may have arrived after the first snapshot. If revocation
+        // hid the exact startup result, keep the receipt in the lost environment's
+        // card. Either case waits for new input and never replays this turn.
+        let retain_unconfirmed = if expiration.cause == Cause::NodeRevocation
+            && current["status"] != RunStatus::Succeeded
+            && let Some(turn) = pending.wait_input_turn.as_deref()
+        {
+            unconfirmed_native_wait_start(db, run_id, turn)?.is_some()
+        } else {
+            false
+        };
+        crate::chats::continuation::restore_retiring_takeover(
             db,
             &mut chat,
             &pending.environment,
+            retain_unconfirmed,
         )?;
         if chat.wakeup.is_some() {
             expiration.continue_turn = false;
