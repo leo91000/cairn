@@ -498,7 +498,9 @@ test('cached history survives reload, allows a rollback cache to reopen, and cle
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Cache persistence proof' })
-  await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
+  // Create the previous cache on the same origin before the app can open its new cache.
+  await page.route('**/history-cache-fixture', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }), { times: 1 })
+  await page.goto('/history-cache-fixture')
   const openPreviousCache = () => page.evaluate(() => new Promise<boolean>((resolve, reject) => {
     let created = false
     const request = indexedDB.open('cairn-history-v3', 1)
@@ -516,6 +518,7 @@ test('cached history survives reload, allows a rollback cache to reopen, and cle
     request.onerror = () => reject(request.error)
   }))
   expect(await openPreviousCache()).toBe(true)
+  await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
   await authenticateWorkspace(page)
   await expect(page.locator('.activity-message').filter({ hasText: 'Cache persistence proof' }).first()).toBeVisible()
   const count = (current = false) => page.evaluate(({ chatId, current }) => new Promise<number>((resolve, reject) => {
