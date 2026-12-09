@@ -338,7 +338,8 @@ entrée réclamée (seul Stop s’applique alors), puis `blocked`. Arrêter le
 tour arrêterait aussi ce job : la reprise n’est donc pas proposée tant qu’il tourne.
 Une pause de la conversation retient la reprise demandée (`stopping`) jusqu’à sa levée.
 Un tour que Cairn suspend lui-même (réservation exclusive, nœud en mise à jour ou
-attendu) n’est jamais déclaré `blocked`, et ce temps ne compte pas comme silence.
+attendu, gel des processus par la protection du stockage) n’est jamais déclaré
+`blocked`. Le délai de silence redémarre quand Cairn lève la suspension.
 Un outil ou un sous-agent encore ouvert et la finalisation du tour par Cairn n’ont pas
 de limite : seul Stop les interrompt, et il annule l’attente. Cairn enregistre la
 fin du tour arrêté avec le statut `cancelled`, y compris si l’arrêt se termine

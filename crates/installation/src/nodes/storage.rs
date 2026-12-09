@@ -187,7 +187,11 @@ fn record_status(
     }
     .into();
     storage["activeLocalBytes"] = local_bytes.into();
+    let thawed = current["storage"]["paused"] == true && storage["paused"] == false;
     db.update_run_boundary(id, &json!({ "storage": storage }))?;
+    if thawed {
+        crate::chats::wait_activity::release_suspension(db, id)?;
+    }
     record_volume(db, id, node, status.mode, local_bytes)?;
     Ok(())
 }

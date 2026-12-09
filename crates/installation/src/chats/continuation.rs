@@ -433,10 +433,11 @@ struct TurnActivity {
     patience: i64,
 }
 
-/// Cairn itself holds the turn: an exclusive reservation paused it, or its node is being
-/// updated or awaited.
+/// A reservation, node maintenance or storage protection holds the turn.
 fn suspended(run: &Value) -> bool {
-    !run["suspendedByExclusive"].is_null() || !run["nodeState"].is_null()
+    !run["suspendedByExclusive"].is_null()
+        || !run["nodeState"].is_null()
+        || run["storage"]["paused"] == true
 }
 
 fn turn_activity(
@@ -558,8 +559,7 @@ pub(crate) fn resume_state(
             requested_at: Some(takeover.requested_at),
         }));
     }
-    // A turn Cairn itself suspended (an exclusive reservation, or a node being updated or
-    // awaited) is not silent of its own doing: it never blocks the wait.
+    // A turn Cairn itself suspended never blocks the wait.
     if chat.paused
         || run["status"] != RunStatus::Running
         || !run["cancelRequestedAt"].is_null()
@@ -872,7 +872,7 @@ const RECHECK_MS: i64 = 30_000;
 pub(crate) struct WaitCheck {
     wakeup_id: String,
     last_event: i64,
-    /// Releasing a placement suspension advances the marker without a journal event.
+    /// Releasing a suspension advances the marker without a journal event.
     marker_at: i64,
     /// A suspension starts or ends without an event.
     suspended: bool,

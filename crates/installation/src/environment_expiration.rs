@@ -912,7 +912,7 @@ pub(crate) fn request_in(
     crate::chats::questions::close_open(db, run_id)?;
     let active = RunStatus::of(&run).is_some_and(RunStatus::is_active);
     let mut had_wait = false;
-    let mut unfinished_wait = false;
+    let mut preserve_wait_boundary = false;
     let mut wait_input_turn = None;
     if let Some(mut chat) = db.conversation_for_run(run_id)? {
         if active && crate::chats::continuation::accepted_wait_input(db, &chat, &run)? {
@@ -922,10 +922,11 @@ pub(crate) fn request_in(
         }
         crate::chats::continuation::restore_unlaunched_takeover(db, &mut chat, &run)?;
         had_wait = chat.wakeup.is_some();
-        unfinished_wait = active
+        preserve_wait_boundary = (active
             && chat.wakeup.as_ref().is_some_and(|wakeup| {
                 wakeup.message_id.as_deref() == run["chatExecution"]["messageId"].as_str()
-            });
+            }))
+            || (!had_wait && crate::chats::continuation::preserves_queue(db, &chat, &run)?);
         if had_wait
             && !active
             && run["status"] != RunStatus::Succeeded
@@ -946,9 +947,9 @@ pub(crate) fn request_in(
         "environmentExpirationCause": expiration.cause,
         "environmentAdmissionRevision": id(),
     });
-    // A message can replace the wakeup before the interrupted worker stops.
-    // Preserve the turn's boundary now so the new environment cannot replay it.
-    if unfinished_wait {
+    // A message can replace the wakeup before or during retirement. Preserve
+    // the old turn's boundary so its settlement keeps unclaimed work queued.
+    if preserve_wait_boundary {
         boundary["retiredWait"] = json!({ "messageId": run["chatExecution"]["messageId"] });
     }
     db.update_run_boundary(run_id, &boundary)?;
@@ -1961,6 +1962,77 @@ mod tests {
                 assert_eq!(retired["targetNodeId"], destination);
                 assert!(crate::chats::continuation::preserves_queue(db, &chat, &retired)?);
                 assert_eq!(db.messages(&chat.id)?[0]["id"], next);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_messages_around_retirement_preserve_the_queue_after_an_accepted_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store
+            .transaction(|db| {
+                let (run, chat, turn, wakeup, first, before, after) =
+                    (id(), id(), id(), id(), id(), id(), id());
+                let time = now();
+                db.add_run_fixture(&json!({
+                    "id": run, "taskId": chat, "status": "running", "createdAt": time - 900_000,
+                    "sessionId": "saved", "workspace": "/saved",
+                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
+                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
+                }))?;
+                let saved = db.run(&run)?.unwrap();
+                db.save_agent(&serde_json::from_value(saved["snapshot"]["agent"].clone())?)?;
+                db.save_conversation_boundary(&json!({
+                    "id": chat, "runId": run, "agentId": crate::config::MAIN_AGENT_ID,
+                    "nativeProvenanceUnknown": false,
+                    "wakeup": {
+                        "id": wakeup, "messageId": turn, "reason": "Wait", "seconds": 1,
+                        "createdAt": time - 800_000, "wakeAt": time - 799_000,
+                    },
+                }))?;
+                db.put_message(&json!({
+                    "id": first, "chatId": chat, "text": "Earlier follow-up",
+                    "mode": "queue", "status": "queued", "createdAt": time - 5_000,
+                }))?;
+                crate::worker::control::resume_chat_wait_in(
+                    db, &chat, &wakeup, &std::collections::HashSet::from([run.clone()]),
+                )?;
+
+                let send = |id: &str| {
+                    crate::chats::send_as_in(
+                        db, &chat, json!({ "id": id, "text": "Continue", "mode": "queue" }),
+                        &crate::native::policy::Origin::default(),
+                    )
+                };
+                assert_eq!(send(&before)?["status"], "queued");
+                assert!(db.conversation(&chat)?.unwrap().wakeup.is_none());
+                assert!(request_in(db, &run, &Expiration::new(Cause::NodeRevocation), true)?);
+                assert_eq!(send(&after)?["status"], "queued");
+
+                db.change_run(
+                    &run,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Cancelled),
+                        finished_at: Some(Some(now())),
+                        ..Default::default()
+                    },
+                )?;
+                detach_pending_in(db, &run)?;
+                let retired = db.run(&run)?.unwrap();
+                crate::chats::settle_turn(db, &chat, &retired)?;
+                let conversation = db.conversation(&chat)?.unwrap();
+                assert!(conversation.wakeup.is_none());
+                assert!(!conversation.paused);
+                let queued: Vec<_> = db
+                    .conversation_messages(&chat)?
+                    .into_iter()
+                    .filter(|message| message.status == cairn_contracts::MessageStatus::Queued)
+                    .map(|message| message.id.clone())
+                    .collect();
+                assert_eq!(queued, [first, before, after]);
                 Ok(())
             })
             .await

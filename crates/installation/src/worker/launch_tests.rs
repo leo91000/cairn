@@ -172,6 +172,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         FirstAcknowledgementLost,
         ShutdownDuringQuotaWait,
         ShutdownDuringFreeze,
+        ShutdownDuringDispatchCommit,
         RevokeDuringPause,
         AuthorityUnavailableDuringQuotaWait,
         HoldReplacedDuringQuotaWait,
@@ -188,6 +189,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         Scenario::FirstAcknowledgementLost,
         Scenario::ShutdownDuringQuotaWait,
         Scenario::ShutdownDuringFreeze,
+        Scenario::ShutdownDuringDispatchCommit,
         Scenario::RevokeDuringPause,
         Scenario::AuthorityUnavailableDuringQuotaWait,
         Scenario::HoldReplacedDuringQuotaWait,
@@ -208,6 +210,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 | Scenario::FirstAcknowledgementLost
                 | Scenario::ShutdownDuringQuotaWait
                 | Scenario::ShutdownDuringFreeze
+                | Scenario::ShutdownDuringDispatchCommit
                 | Scenario::RevokeDuringPause
                 | Scenario::AuthorityUnavailableDuringQuotaWait
                 | Scenario::HoldReplacedDuringQuotaWait
@@ -222,6 +225,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let quota_shutdown = matches!(scenario, Scenario::ShutdownDuringQuotaWait);
         let shutdown_while_waiting =
             quota_shutdown || matches!(scenario, Scenario::ShutdownDuringFreeze);
+        let shutdown_during_commit = matches!(scenario, Scenario::ShutdownDuringDispatchCommit);
         let late_ack = matches!(scenario, Scenario::TimelyStartWithLateAcknowledgement);
         let quota_refusal = matches!(
             scenario,
@@ -440,7 +444,13 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 &service,
                 Authority::default().with_guard({
                     let revoked = revoked.clone();
-                    move |_| {
+                    let shutdown = service.shutdown.clone();
+                    move |db| {
+                        // Only the transactional authorization runs after the
+                        // asynchronous preflight and its cancellation check.
+                        if shutdown_during_commit && !db.0.is_autocommit() {
+                            shutdown.cancel();
+                        }
                         if revoked.load(Ordering::SeqCst) {
                             if authority_unavailable {
                                 return Err(Error::unavailable(
@@ -525,6 +535,15 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             );
             assert!(launch.args.is_empty());
             assert!(saved.native_resume_uncertain());
+        } else if shutdown_during_commit {
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                result.unwrap_err().message,
+                "Execution stopped before launch."
+            );
+            assert!(launch.args.is_empty());
+            assert!(saved.native_resume.is_none());
+            assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
         } else if ack_lost || shutdown_while_waiting {
             let error = result.unwrap_err();
             assert!(launch.args.is_empty());

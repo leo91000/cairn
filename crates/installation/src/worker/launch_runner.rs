@@ -189,16 +189,20 @@ impl Execution<'_> {
                                     return Ok(());
                                 }
                                 authorization.recheck().await?;
-                                if self.stopping() {
-                                    return Err(Error::conflict(
-                                        "Execution stopped before launch.",
-                                    ));
-                                }
-                                if Instant::now() >= wait_before || now() >= deadline() {
-                                    return Err(Error::conflict(
-                                        "The continuation deadline elapsed before dispatch.",
-                                    ));
-                                }
+                                let require_dispatchable = || {
+                                    if self.stopping() {
+                                        return Err(Error::conflict(
+                                            "Execution stopped before launch.",
+                                        ));
+                                    }
+                                    if Instant::now() >= wait_before || now() >= deadline() {
+                                        return Err(Error::conflict(
+                                            "The continuation deadline elapsed before dispatch.",
+                                        ));
+                                    }
+                                    Ok(())
+                                };
+                                require_dispatchable()?;
                                 let owner = owner.clone();
                                 let revision = self.admission_revision.clone();
                                 let authorization = authorization.clone();
@@ -227,6 +231,10 @@ impl Execution<'_> {
                                         Ok(())
                                     })
                                     .await?;
+                                if native {
+                                    // The writer may have waited through shutdown or the deadline.
+                                    require_dispatchable()?;
+                                }
                                 Ok(())
                             },
                         );
