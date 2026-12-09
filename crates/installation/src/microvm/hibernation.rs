@@ -50,6 +50,7 @@ pub async fn reclaim_attempt(
     attempt: &str,
     reason: &suspension::Reason,
     target_bytes: u64,
+    paging: OwnedMutexGuard<()>,
     control: OwnedMutexGuard<()>,
     stop: &CancellationToken,
 ) -> Result<ReclaimReport> {
@@ -66,10 +67,11 @@ pub async fn reclaim_attempt(
         .join("root");
     let vm_id = record.vm_id;
     let stop = stop.clone();
-    // Keep the storage monitor from starting a suspension transition while
-    // paging holds the suspension locks. The blocking operation owns both
-    // guards so cancelling the caller cannot release them during the syscall.
+    // The control guard serializes storage transitions. The paging guard
+    // fences normal finalization before it reaches the control timeout.
+    // The blocking syscall must keep both guards if the caller is cancelled.
     tokio::task::spawn_blocking(move || {
+        let _paging = paging;
         let _control = control;
         let _paused = paused;
         reclaim(&jail, vm_id, target_bytes, &stop)
