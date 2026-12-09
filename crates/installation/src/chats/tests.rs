@@ -2115,6 +2115,63 @@ async fn a_speed_is_refused_for_turns_another_coding_agent_runs() {
 }
 
 #[tokio::test]
+async fn queue_admission_honors_a_wait_restored_during_retirement() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "cancelled",
+                "environmentExpired": true,
+                "retiredWait": { "messageId": "wake" },
+                "chatExecution": { "messageId": "wake", "text": "Continue from the receipt" },
+                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
+            }))?;
+            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                "environmentExpired": true,
+                "wakeup": {
+                    "id": "wake", "messageId": "wake", "reason": "Wait", "seconds": 1,
+                    "createdAt": 1, "wakeAt": 1001,
+                },
+            }))?;
+            let old_followup = db.put_message(&json!({
+                "id": "queued", "chatId": "chat", "text": "Existing follow-up",
+                "status": "queued", "createdAt": 2,
+            }))?;
+            RunCheckpoint::fresh(None).store_in(db, "run")?;
+            let retired = db.run("run")?.unwrap();
+            assert!(continuation::retirement_blocks_wait(
+                db, &conversation(db, "chat")?, &retired
+            )?);
+            let selected = turns::next_queued(db, "chat")?;
+            // Model a caller that read the chat before the wait was restored but
+            // built its preparation from the current, already-retired run.
+            launch_turn(db, "chat", Some(retired.clone()), old_followup, retired.clone())?;
+            let current = conversation(db, "chat")?;
+            assert_eq!(
+                (selected.is_none(), current.wakeup.is_some(), db.run("run")?.unwrap() == retired),
+                (true, true, true),
+            );
+            assert_eq!(db.messages("chat")?[0]["status"], "queued");
+
+            send(
+                db,
+                "chat",
+                parse_message(json!({ "id": id(), "text": "Continue in a fresh environment" }))?,
+                None,
+                &crate::native::policy::Origin::default(),
+            )?;
+            assert!(conversation(db, "chat")?.wakeup.is_none());
+            assert_eq!(turns::next_queued(db, "chat")?.unwrap()["id"], "queued");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_turn_stopped_to_resume_its_wait_holds_nothing_to_replay() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();

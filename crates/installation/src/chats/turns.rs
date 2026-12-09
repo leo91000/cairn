@@ -169,8 +169,10 @@ pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
     } else {
         None
     };
+    // Retirement can restore a wait after the scheduler reads the conversation.
     if let Some(run) = &wait_run
-        && continuation::takeover_pending(db, &chat, run)?
+        && (continuation::retirement_blocks_wait(db, &chat, run)?
+            || continuation::takeover_pending(db, &chat, run)?)
     {
         return Ok(None);
     }
@@ -796,7 +798,8 @@ pub(super) fn launch_turn(
     let waking = message["wakeup"].is_object();
     if !waking
         && let Some(run) = &current
-        && continuation::takeover_pending(db, &chat, run)?
+        && (continuation::retirement_blocks_wait(db, &chat, run)?
+            || continuation::takeover_pending(db, &chat, run)?)
     {
         return Ok(());
     }
