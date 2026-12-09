@@ -745,12 +745,14 @@ async fn collect_completion<T>(
 #[serde(rename_all = "snake_case")]
 pub enum TerminalReason {
     NativeOutputLimit,
+    NativeWorkspaceBusy,
 }
 
 impl TerminalReason {
     pub(crate) fn message(self) -> &'static str {
         match self {
             Self::NativeOutputLimit => "Native output exceeded its bounded log budget.",
+            Self::NativeWorkspaceBusy => crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE,
         }
     }
 }
@@ -897,7 +899,27 @@ async fn decode_wait_response(response: reqwest::Response) -> Result<Value> {
         .map_err(|_| Error::unavailable("Execution completion connection was interrupted."))
 }
 
+pub(crate) fn native_start_refusal(value: &Value, attempt: &str) -> Option<ControllerResult> {
+    let refusal = &value["NativeStartupRefusal"];
+    (value["StatusCode"] == super::CONTROLLER_INTERRUPTED
+        && value["FinalizationFailed"] != true
+        && value["PhysicalFinalized"] != true
+        && value["NativeCleanup"].is_null()
+        && refusal["attemptId"].as_str() == Some(attempt)
+        && refusal["reason"] == crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY)
+        .then_some(ControllerResult {
+            code: super::CONTROLLER_INTERRUPTED,
+            finalization_failed: false,
+            physical_finalized: false,
+            terminal_reason: Some(TerminalReason::NativeWorkspaceBusy),
+            native_cleanup: None,
+        })
+}
+
 fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
+    if let Some(refusal) = native_start_refusal(value, attempt) {
+        return Ok(refusal);
+    }
     if let Some(mut cleanup) = native_cleanup_failure(value, attempt) {
         if value["NativeCleanup"]["retired"] == true {
             cleanup.finalization_failed = false;
@@ -916,7 +938,9 @@ fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
     let physical_finalized =
         value["PhysicalFinalized"] == true && value["FinalizationFailed"] != true;
     let terminal_reason = if code == super::CONTROLLER_FAILED && physical_finalized {
-        serde_json::from_value(value["TerminalReason"].clone()).ok()
+        serde_json::from_value(value["TerminalReason"].clone())
+            .ok()
+            .filter(|reason| *reason == TerminalReason::NativeOutputLimit)
     } else {
         None
     };

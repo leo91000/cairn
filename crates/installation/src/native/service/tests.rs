@@ -1377,6 +1377,9 @@ async fn stage_native_start(controller: &Controller, run: &str, id: &str) {
 async fn startup_waits_when_the_previous_attempt_still_owns_the_workspace() {
     let (_fixture, controller) = fixture().await;
     let (run, id, _) = busy_disk_fixture(&controller).await;
+    tokio::fs::remove_file(controller.file(&id, "log"))
+        .await
+        .unwrap();
     stage_native_start(&controller, &run, &id).await;
 
     let owner = workspace::execution_ownership(&controller.state, &run)
@@ -1397,11 +1400,18 @@ async fn startup_waits_when_the_previous_attempt_still_owns_the_workspace() {
         "workspace ownership must lead to a capacity wait: {error:?}"
     );
     assert!(!controller.active.lock().await.contains_key(&id));
-    assert!(!controller.file(&id, "active").exists());
-    assert!(!controller.file(&id, "run").exists());
-    let receipt = controller.cleanup_status(&id).await.unwrap();
-    assert_eq!(receipt["attemptId"], id);
-    assert_eq!(receipt["workspaceBusy"], true);
+    assert!(
+        controller.was_never_registered(&id),
+        "Stop still needs to prove the turn was never admitted"
+    );
+    let receipt = controller.stopped_result(&id).await;
+    assert_eq!(receipt["NativeStartupRefusal"]["attemptId"], id);
+    assert_eq!(
+        receipt["NativeStartupRefusal"]["reason"],
+        crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY
+    );
+    let duplicate = controller.start(&id).await.unwrap_err();
+    assert_eq!(duplicate.status, 409);
 
     drop(owner);
     assert!(

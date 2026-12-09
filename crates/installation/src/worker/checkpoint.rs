@@ -965,6 +965,13 @@ impl RunCheckpoint {
         self.terminal_code.flatten()
     }
 
+    pub(super) fn native_workspace_rejected(&self) -> bool {
+        self.controller_failure.as_ref().is_some_and(|failure| {
+            self.runner_id() == Some(failure.attempt.as_str())
+                && failure.reason == crate::runner::TerminalReason::NativeWorkspaceBusy
+        })
+    }
+
     /// A relay status can infer success only for a completed environment.
     /// Preserve any authenticated whole-attempt result already observed.
     pub(super) fn record_relay_exit(&mut self, code: Option<i32>, retained_turn: bool) {
@@ -1323,6 +1330,22 @@ impl RunCheckpoint {
             ));
         }
         self.terminal_code = Some(result.as_ref().map(|result| result.code));
+        if result.as_ref().is_some_and(|result| {
+            result.terminal_reason == Some(crate::runner::TerminalReason::NativeWorkspaceBusy)
+        }) && self
+            .prepared()
+            .is_some_and(|plan| plan["backend"] == "native")
+        {
+            if !self.native_workspace_rejected() {
+                super::output::record_workspace_start_refusal(self, db, id)?;
+                self.output_interrupted = None;
+                self.controller_failure = Some(ControllerFailure {
+                    attempt: attempt.to_owned(),
+                    reason: crate::runner::TerminalReason::NativeWorkspaceBusy,
+                });
+            }
+            return Ok(());
+        }
         if result
             .as_ref()
             .is_some_and(|result| result.physical_finalized && !result.finalization_failed)

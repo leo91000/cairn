@@ -143,28 +143,40 @@ async fn fixture_with_urls(
 
 #[tokio::test]
 async fn restart_refunds_the_last_paid_attempt_for_a_busy_native_workspace() {
+    check_busy_workspace_restart(true).await;
+    check_busy_workspace_restart(false).await;
+}
+
+async fn check_busy_workspace_restart(receipt_from_wait: bool) {
     use axum::{
         Json, Router,
         extract::Path,
-        http::StatusCode,
-        routing::{delete, get, post},
+        routing::{delete, post},
     };
 
-    let app = Router::new()
-        .route(
-            "/runs/{attempt}",
-            delete(|| async { StatusCode::NO_CONTENT }),
-        )
-        .route(
-            "/runs/{attempt}/wait",
-            post(|| async { Json(json!({ "StatusCode": crate::runner::CONTROLLER_INTERRUPTED })) }),
-        )
-        .route(
-            "/runs/{attempt}/cleanup-status",
-            get(|Path(attempt): Path<String>| async move {
-                Json(json!({ "attemptId": attempt, "workspaceBusy": true }))
-            }),
-        );
+    let receipt = move |attempt: String, includes_proof: bool| {
+        let mut receipt = json!({ "StatusCode": crate::runner::CONTROLLER_INTERRUPTED });
+        if includes_proof {
+            receipt["NativeStartupRefusal"] = json!({
+                "attemptId": attempt, "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+            });
+        }
+        Json(receipt)
+    };
+    let app =
+        Router::new()
+            .route(
+                "/runs/{attempt}",
+                delete(move |Path(attempt): Path<String>| async move {
+                    receipt(attempt, !receipt_from_wait)
+                }),
+            )
+            .route(
+                "/runs/{attempt}/wait",
+                post(move |Path(attempt): Path<String>| async move {
+                    receipt(attempt, receipt_from_wait)
+                }),
+            );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -182,11 +194,14 @@ async fn restart_refunds_the_last_paid_attempt_for_a_busy_native_workspace() {
                 &id,
                 &json!({
                     "isolated": true, "sessionId": "saved-session", "recoveryPending": true,
+                    "chatExecution": { "messageId": "next-input", "recovery": true },
                 }),
             )?;
             RunCheckpoint::from_value(json!({
                 "runnerId": saved_attempt, "prepared": { "backend": "native", "isolated": true },
                 "launched": true, "remainingMs": null, "controllerRecoveries": count,
+                "launchedTurn": "next-input", "launchedTurnBefore": "earlier-input",
+                "antigravityControllerTurn": "wire-turn",
                 "pendingPaidAdmission": { "attempt": saved_attempt, "controller": true },
             }))?
             .store_in(db, &id)?;
@@ -217,6 +232,10 @@ async fn restart_refunds_the_last_paid_attempt_for_a_busy_native_workspace() {
         Some(attempt.as_str())
     );
     assert!(saved.capacity_retry_at.is_some_and(|retry| retry > now()));
+    assert_eq!(saved.launched_turn.as_deref(), Some("earlier-input"));
+    let mut plan = json!({ "execution": service.store.run(&run).await.unwrap()["chatExecution"] });
+    saved.authorize_antigravity_input(&mut plan, true).unwrap();
+    assert_eq!(plan["antigravityInputNeverStarted"], true);
     assert!(workspace.join("work.txt").is_file());
     service.shutdown.cancel();
     server.abort();

@@ -79,6 +79,7 @@ struct TerminalMetadata {
 }
 
 const DISK_RELEASE_WAIT: Duration = Duration::from_secs(120);
+const NATIVE_START_REFUSAL_FILE: &str = "startup-refusal";
 
 const DISK_WAIT_TIMEOUT: &str =
     "Native disk ownership was not released before the preparation deadline.";
@@ -918,9 +919,15 @@ impl Controller {
     }
 
     fn require_unstarted(&self, id: &str) -> Result<()> {
-        if ["run", "active", "exit", "stopped"]
-            .into_iter()
-            .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)))
+        if [
+            "run",
+            "active",
+            "exit",
+            "stopped",
+            NATIVE_START_REFUSAL_FILE,
+        ]
+        .into_iter()
+        .all(|kind| matches!(self.file(id, kind).try_exists(), Ok(false)))
         {
             return Ok(());
         }
@@ -985,11 +992,11 @@ impl Controller {
                 {
                     // Seal an ordinary attempt before replying, while registration
                     // and concurrent starts are still fenced by admission.
-                    let receipt = json!({
-                        "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
-                        "NativeStartupRefusal": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
-                    });
-                    atomic_write(&self.file(id, "exit"), &serde_json::to_vec(&receipt)?).await?;
+                    atomic_write(
+                        &self.file(id, NATIVE_START_REFUSAL_FILE),
+                        crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY.as_bytes(),
+                    )
+                    .await?;
                 }
                 return Err(error);
             }

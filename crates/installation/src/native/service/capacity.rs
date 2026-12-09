@@ -1250,6 +1250,9 @@ impl Controller {
                     };
                     return Some((result, (controller, id, true)));
                 }
+                if released && let Some(receipt) = controller.native_start_refusal(&id).await {
+                    return Some((Ok(Bytes::from(receipt.to_string())), (controller, id, true)));
+                }
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let stopped = controller.stop.is_cancelled();
                 Some((Ok(Bytes::from_static(b" ")), (controller, id, stopped)))

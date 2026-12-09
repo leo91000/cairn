@@ -746,7 +746,8 @@ async fn fence_runner(
     let confirmed = match response {
         Ok(response) if response.status().is_success() => {
             if let Ok(value) = response.json::<Value>().await {
-                cleanup = crate::runner::native_cleanup_failure(&value, attempt);
+                cleanup = crate::runner::native_cleanup_failure(&value, attempt)
+                    .or_else(|| crate::runner::native_start_refusal(&value, attempt));
                 if cleanup.is_none() {
                     cleanup = crate::runner::plain_finalization_failure(&value);
                 }

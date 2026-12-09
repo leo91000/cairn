@@ -487,28 +487,9 @@ async fn record_failure_for_revision(
     let run_id = checkpoint.id.as_str();
     reconcile(s, checkpoint, cancel).await?;
     let saved = checkpoint.snapshot().await;
-    let startup_wait = if error.is_unavailable()
-        && !crate::nodes::placement::is_no_capacity(error)
-        && !checkpoint.expired()
-        && let Some(attempt) = tokio::select! {
-            biased;
-            () = s.shutdown.cancelled() => None,
-            () = cancel.cancelled() => None,
-            proof = super::held::observed_busy_native_workspace(s, &saved) => proof,
-        } {
-        let recorded = checkpoint
-            .decide(move |current, _| {
-                if current.runner_id() != Some(attempt.as_str()) {
-                    return Ok(false);
-                }
-                current.start_rejected = Some(true);
-                Ok(true)
-            })
-            .await?;
-        recorded.then(super::held::native_workspace_wait_error)
-    } else {
-        None
-    };
+    let startup_wait = saved
+        .native_workspace_rejected()
+        .then(super::held::native_workspace_wait_error);
     let provider_error = saved.provider_failed().then(|| {
         Error::conflict(if saved.last_error().is_empty() {
             "Agent turn failed."
@@ -798,7 +779,8 @@ async fn release(
         && !restart_cleanup
         && (saved.settled().is_some()
             || saved.finalization_failure_attempt.is_some()
-            || saved.native_recovery_capacity_refused())
+            || saved.native_recovery_capacity_refused()
+            || saved.native_workspace_rejected())
     {
         let id = run_id.to_owned();
         let mut expected = saved.clone();

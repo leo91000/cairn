@@ -44,6 +44,7 @@ pub(super) async fn erase_native_attempts(controller: &Controller, run: &str) ->
             "log",
             "lease",
             "terminal",
+            NATIVE_START_REFUSAL_FILE,
             "cleanup-result",
             crate::background_jobs::controller::UNSTARTED_TURN_FILE,
             crate::background_jobs::controller::STOPPED_TURN_RECEIPT_FILE,
