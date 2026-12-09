@@ -951,7 +951,8 @@ impl Reservation {
         control: Arc<Mutex<()>>,
         stop: CancellationToken,
     ) -> Result<i32> {
-        self.execute_attempt(plan, socket, control, stop).await
+        self.execute_attempt(plan, socket, control, Arc::default(), stop)
+            .await
     }
 
     pub(crate) async fn execute_attempt(
@@ -959,6 +960,7 @@ impl Reservation {
         mut plan: Plan,
         socket: Arc<OnceCell<PathBuf>>,
         control: Arc<Mutex<()>>,
+        paging: Arc<Mutex<()>>,
         stop: CancellationToken,
     ) -> Result<i32> {
         if stop.is_cancelled() {
@@ -1079,6 +1081,14 @@ impl Reservation {
         };
         // Do not drop boot or cleanup futures on cancellation: their resource ownership must drain.
         let result = operation.await;
+        // Normal finalization must wait for paging before starting the bounded
+        // retention lock attempt. Explicit cancellation still permits teardown.
+        let _paging = tokio::select! {
+            biased;
+            () = stop.cancelled() => None,
+            () = self.pool.stop.cancelled() => None,
+            guard = paging.lock() => Some(guard),
+        };
         // Retention is optional. A capture can wait for attempt cancellation
         // to settle an uncertain pause/thaw, so finalization must not wait for
         // its control lock indefinitely before signalling that cancellation.
@@ -1847,6 +1857,53 @@ mod tests {
             "captures must not retry a finished VM's deleted socket"
         );
         assert_eq!(pool.health().await.occupied, 0);
+    }
+
+    #[tokio::test]
+    async fn normal_finalization_waits_for_paging_and_cancellation_can_break_the_wait() {
+        for cancel in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let pool = Pool::new(
+                root.path().into(),
+                root.path().into(),
+                CancellationToken::new(),
+                1,
+            )
+            .await
+            .unwrap();
+            let stop = CancellationToken::new();
+            let reservation = pool.reserve(&cold_plan("run")).await.unwrap();
+            let paging = Arc::new(Mutex::new(()));
+            let mut held_paging = Some(paging.clone().lock_owned().await);
+
+            // An invalid plan reaches normal finalization without booting a VM.
+            let plan = Plan::new(serde_json::json!({ "runId": "run" }));
+            let mut execution = tokio::spawn(reservation.execute_attempt(
+                plan,
+                Arc::default(),
+                Arc::default(),
+                paging,
+                stop.clone(),
+            ));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(300), &mut execution)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(pool.health().await.occupied, 1);
+            if cancel {
+                stop.cancel();
+            } else {
+                drop(held_paging.take());
+            }
+
+            let result = tokio::time::timeout(Duration::from_secs(2), execution)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(result.is_err());
+            assert_eq!(pool.health().await.occupied, 0);
+        }
     }
 
     #[tokio::test]
