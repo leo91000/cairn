@@ -629,7 +629,11 @@ async fn record_failure_for_revision(
                 EventKind::Error
             };
             db.change_run(&id, patch)?;
-            db.event(&id, &kind, message, None)?;
+            if unavailable && !cancelled && !expired && !shutdown.is_cancelled() && saved.native_start_outcome_unknown() {
+                saved.pending_native_start_error = Some(message.to_owned());
+            } else {
+                db.event(&id, &kind, message, None)?;
+            }
             Ok(None)
         })
         .await?;

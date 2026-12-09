@@ -1594,6 +1594,24 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
             "prepared": prepared, "runnerId": attempt, "remainingMs": null, "launched": true,
             "controllerRecoveries": count, "pendingPaidAdmission": { "attempt": attempt, "controller": true },
         })).unwrap();
+    if deadline_during_fence {
+        let retry = serde_json::from_value(json!({
+            "attempt": 2, "limit": 5, "startedAt": now(), "nextAttemptAt": now() + 1_000,
+            "deadlineAt": null, "cause": { "kind": "connection", "message": "Provider unavailable", "startup": true },
+        })).unwrap();
+        service
+            .store
+            .change_run(
+                &id,
+                crate::runs::RunChanges {
+                    retry: Some(Some(retry)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        saved.provider_retry_reservation = Some(attempt.clone());
+    }
     saved.record_relay_exit(Some(STOPPED), false);
     saved.store(&service.store, &id).await.unwrap();
     let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
@@ -1634,6 +1652,8 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
         )
         .await
         .unwrap();
+    // The periodic worker heartbeat may persist the live checkpoint before fencing.
+    checkpoint.persist().await.unwrap();
     let checkpoint = if reread_after_stop {
         // Simulate recovery after the manager saved its provisional outcome.
         let saved = RunCheckpoint::load(&service.store, &id)
@@ -1688,6 +1708,16 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
             "Process exited with status 143."
         };
         assert_eq!(run.error.as_deref(), Some(error));
+        if deadline_during_fence {
+            let retry = run.retry.unwrap();
+            assert_eq!(retry.attempt, 2);
+            assert!(retry.next_attempt_at.is_none());
+            let saved = RunCheckpoint::load(&service.store, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!saved.has_provider_retry_reservation());
+        }
         let failures = service
             .store
             .read(move |db| db.events_fixture(&id, 0, 100))

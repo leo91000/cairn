@@ -1629,15 +1629,7 @@ impl Execution<'_> {
         let pending_native_fence = status == RunStatus::Failed
             && !exit.timed_out
             && !exit.exhausted
-            && workspace.prepared["backend"] == "native"
-            && workspace.isolated()
-            && saved.runner_id().is_some()
-            && saved.held_environment.is_none()
-            && saved.terminal_code().is_none()
-            && !saved.completed()
-            && !saved.provider_failed()
-            && saved.output_error().is_none()
-            && saved.finalization_error().is_none();
+            && saved.native_start_outcome_unknown();
         // A failed run's final status says why it ended when no earlier event did.
         let details = error
             .as_ref()
@@ -1660,6 +1652,44 @@ impl Execution<'_> {
         }
         let id = self.id.clone();
         let deadline = self.checkpoint.deadline();
+        if pending_native_fence {
+            let id = id.clone();
+            let outcome = super::super::checkpoint::Settled {
+                status,
+                summary: patch.summary.clone(),
+                error: error.clone(),
+                finished_at: Some(now()),
+                pending_failure_event: true,
+            };
+            let resume_available = patch.resume_available;
+            let deferred = self
+                .checkpoint
+                .decide(move |saved, db| {
+                    let current = crate::error::required(db.run_state(&id)?, "Run not found")?;
+                    if current.cancel_requested_at.is_some()
+                        || deadline.is_some_and(|deadline| now() >= deadline)
+                        || !saved.native_start_outcome_unknown()
+                    {
+                        return Ok(false);
+                    }
+                    saved.settled = Some(Some(outcome));
+                    db.change_run(
+                        &id,
+                        crate::runs::RunChanges {
+                            status: Some(RunStatus::Queued),
+                            recovery_pending: Some(true),
+                            finished_at: Some(None),
+                            resume_available,
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok(true)
+                })
+                .await?;
+            if deferred {
+                return Ok(());
+            }
+        }
         let exit_timed_out = exit.timed_out;
         s.store
             .transaction(move |db| {
@@ -1678,31 +1708,6 @@ impl Execution<'_> {
                 } else {
                     status
                 };
-                if pending_native_fence
-                    && status == RunStatus::Failed
-                    && !expired
-                    && let Some(mut saved) = RunCheckpoint::load_in(db, &id)?
-                {
-                    saved.settled = Some(Some(super::super::checkpoint::Settled {
-                        status,
-                        summary: patch.summary,
-                        error: error.clone(),
-                        finished_at: Some(now()),
-                        pending_failure_event: true,
-                    }));
-                    saved.store_in(db, &id)?;
-                    db.change_run(
-                        &id,
-                        crate::runs::RunChanges {
-                            status: Some(RunStatus::Queued),
-                            recovery_pending: Some(true),
-                            finished_at: Some(None),
-                            resume_available: patch.resume_available,
-                            ..Default::default()
-                        },
-                    )?;
-                    return Ok(());
-                }
                 patch.status = Some(status);
                 if status == RunStatus::Cancelled
                     && let Some(mut saved) = RunCheckpoint::load_in(db, &id)?

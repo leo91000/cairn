@@ -306,6 +306,122 @@ async fn managed_antigravity_stop_requires_disposition_before_resume() {
 }
 
 #[tokio::test]
+async fn workspace_refusal_restores_the_prior_launch_once() {
+    use crate::{
+        background_jobs::protocol::NativeRecoveryRefusal,
+        runner::{ControllerResult, TerminalReason},
+        worker::checkpoint::NativeResume,
+    };
+    let message = "current-input";
+    let attempt = "workspace-replacement";
+    for (prior, relay, recovered) in [
+        ("earlier-input", false, false),
+        ("earlier-input", true, false),
+        (message, true, false),
+        ("earlier-input", true, true),
+        (message, true, true),
+    ] {
+        let mut f = Fixture::new().await;
+        f.service
+            .store
+            .change_run(
+                &f.id,
+                crate::runs::RunChanges {
+                    session_id: Some(Some("saved-session".into())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        f.service.store.update_run_boundary(&f.id, json!({
+            "chatExecution": { "messageId": message, "text": "Keep this input.", "recovery": true },
+        })).await.unwrap();
+        let deadline = crate::config::now() + 60_000;
+        f.checkpoint
+            .update(|saved| {
+                saved.runner_id = Some(Some(attempt.into()));
+                saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+                saved.record_launch(Some(prior.into()));
+                saved.record_launch(Some(message.into()));
+                if recovered {
+                    saved.antigravity_controller_turn = Some("recovered-turn".into());
+                    saved.native_recovery_turn = Some("recovered-turn".into());
+                    saved.native_resume = Some(NativeResume::Dispatched { deadline });
+                }
+            })
+            .await
+            .unwrap();
+        if relay {
+            record(
+                &f.service,
+                &Output::new(
+                    false,
+                    json!({
+                        "type": "runner.start_rejected",
+                        "message": crate::worker::held::native_workspace_wait_error().message,
+                        "capacityRejection": true, "nativePreparationRefusal": true,
+                        "nativeWorkspaceRefusal": true,
+                    })
+                    .to_string(),
+                ),
+                &f.checkpoint,
+                Attempt {
+                    previously_launched: true,
+                    antigravity_adapter: recovered,
+                },
+                &[],
+                &mut f.log_total,
+                &mut f.activity,
+            )
+            .await
+            .unwrap();
+        }
+        let id = f.id.clone();
+        f.checkpoint
+            .decide(move |saved, db| {
+                if recovered {
+                    saved.record_native_recovery_refusal(&NativeRecoveryRefusal {
+                        attempt_id: attempt.into(),
+                        turn_id: "recovered-turn".into(),
+                        message: crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE.into(),
+                        capacity: true,
+                    });
+                }
+                saved.record_controller_result(
+                    db,
+                    &id,
+                    attempt,
+                    Some(ControllerResult {
+                        code: crate::runner::CONTROLLER_INTERRUPTED,
+                        finalization_failed: false,
+                        physical_finalized: false,
+                        terminal_reason: Some(TerminalReason::NativeWorkspaceBusy),
+                        native_cleanup: None,
+                    }),
+                )
+            })
+            .await
+            .unwrap();
+        let saved = f.checkpoint.snapshot().await;
+        assert_eq!(
+            saved.launched_turn.as_deref(),
+            Some(prior),
+            "relay={relay}, recovered={recovered}"
+        );
+        if recovered {
+            assert_eq!(
+                saved.native_resume,
+                Some(NativeResume::Preparing { deadline })
+            );
+            assert_eq!(
+                saved.antigravity_turn_never_started(message),
+                prior != message
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn only_canonical_antigravity_start_rejection_can_restore_unsent_input() {
     let message = "current-input";
     for (prior, canonical) in [

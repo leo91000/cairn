@@ -125,6 +125,8 @@ impl Controller {
                 "message": message,
                 "capacityRejection": capacity_rejection,
                 "nativePreparationRefusal": native_refusal,
+                "nativeWorkspaceRefusal": native_refusal
+                    && error["code"] == crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
             });
 
             let mut stdout = tokio::io::stdout();
