@@ -120,7 +120,9 @@ pub(crate) fn result_before(
     let value: Option<String> =
         db.0.query_row(
             "SELECT outcome FROM background_jobs WHERE run_id=?1 AND job_id=?2
-             AND (?3 IS NULL OR coalesce(json_extract(outcome,'$.receiptObservedAt') <= ?3, 1))",
+             AND (?3 IS NULL OR coalesce(
+                coalesce(json_extract(outcome,'$.receiptObservedAt'), json_extract(outcome,'$.observedAt')) <= ?3, 1
+             ))",
             rusqlite::params![text(run, "id"), job, deadline],
             |row| row.get(0),
         )
@@ -280,7 +282,7 @@ pub(super) async fn refresh_redacted(
                     _ => return Err(Error::bad_gateway("Invalid job observation.")),
                 }
             };
-        let (_settlement, observed_at) = if matches!(outcome, Outcome::Finished { .. }) {
+        let (_settlement, observed_at) = if !matches!(outcome, Outcome::Running) {
             let (guard, observed_at) = s.worker.lock_job_receipts(text(run, "id")).await;
             (Some(guard), Some(observed_at))
         } else {
@@ -321,6 +323,8 @@ fn persist_observed_outcome(
                     WHEN ?6 IS NOT NULL AND json_extract(?1,'$.state')='finished'
                         THEN json_set(?1,'$.receiptObservedAt',
                             coalesce(json_extract(outcome,'$.receiptObservedAt'), ?6))
+                    WHEN ?6 IS NOT NULL AND json_extract(?1,'$.state')='unknown'
+                        THEN json_set(?1,'$.observedAt', ?6)
                     ELSE ?1 END
                  WHERE job_id=?2 AND attempt_id=?3 AND run_id=?4 AND {UNSETTLED}
                  RETURNING outcome"
@@ -540,7 +544,9 @@ fn record_recovery_activity(db: &Db<'_>, run: &str, job: &str, value: &str) -> R
 
 /// Call inside the same transaction that retires the attempt.
 pub(crate) fn unknown(db: &Db<'_>, run: &str, attempt: &str, reason: &str) -> Result<()> {
-    let outcome = serde_json::to_string(&json!({ "state": "unknown", "message": reason }))?;
+    let outcome = serde_json::to_string(&json!({
+        "state": "unknown", "message": reason, "observedAt": crate::config::now(),
+    }))?;
     let updated =
         db.0.prepare(&format!(
             "UPDATE background_jobs SET outcome=CASE
@@ -767,6 +773,47 @@ mod tests {
         drop(blocking_write);
         let (_receipt, accepted_at) = queued.await;
         assert!(accepted_at <= cutoff);
+    }
+
+    #[tokio::test]
+    async fn unknown_job_outcomes_preserve_the_observation_deadline() {
+        use crate::run_fixture::DbRunFixture;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let run = db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "task", "status": "running",
+                }))?;
+                let fenced = crate::config::id();
+                let polled = crate::config::id();
+                db.0.execute(
+                    "INSERT INTO background_jobs VALUES('fenced','run','old',?,'fixture',NULL),
+                        ('polled','run','current',?,'fixture',NULL)",
+                    [&fenced, &polled],
+                )?;
+                let deadline = crate::config::now() - 1_000;
+                unknown(db, "run", "old", "The controller was lost.")?;
+                persist_observed_outcome(
+                    db,
+                    "run",
+                    &polled,
+                    "current",
+                    &serde_json::to_string(&Outcome::Unknown {
+                        message: "The controller could not report a receipt.".into(),
+                    })?,
+                    false,
+                    Some(crate::config::now()),
+                )?;
+                for job in [&fenced, &polled] {
+                    assert_eq!(result(db, &run, job, false)?.unwrap().state, "unavailable");
+                    assert!(result_before(db, &run, job, false, Some(deadline))?.is_none());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

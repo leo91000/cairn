@@ -179,6 +179,8 @@ plugins accordés. Chaque membre conserve ses contrôles d’accès : les tâche
 déléguées restent réservées à leur conversation demandeuse, sans exiger
 l’accès installation. Les résultats déjà enregistrés sont revérifiés au réveil
 si les permissions ou l’origine du projet ont changé.
+Après l’échéance du groupe, une dépendance liée à une conversation garde
+l’observation enregistrée à temps par le groupe.
 
 ```json
 {

@@ -975,6 +975,81 @@ async fn a_takeover_keeps_the_group_timeout_when_its_timer_and_dependency_finish
 }
 
 #[tokio::test]
+async fn stopping_a_dependency_wait_after_the_deadline_does_not_complete_the_group() {
+    let f = Fixture::new().await;
+    let target = f.target().await;
+    let target_id = text(&target, "id");
+    let target_chat_id = text(&target, "taskId");
+    f.s.store
+        .change_run(
+            target_id,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                finished_at: Some(Some(now() - 60_000)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut target_chat = f.s.conversation_boundary(target_chat_id).await.unwrap();
+    target_chat["wakeup"] = json!({
+        "id": id(), "messageId": target["chatExecution"]["messageId"],
+        "reason": "Wait before continuing", "seconds": 600,
+        "createdAt": now() - 60_000, "wakeAt": now() + 540_000,
+    });
+    f.s.store
+        .save_conversation_boundary(target_chat)
+        .await
+        .unwrap();
+    let completed = f.target().await;
+    f.s.store
+        .change_run(
+            text(&completed, "id"),
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                finished_at: Some(Some(now() - 60_000)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let scheduled = wait_for::schedule(
+        &f.s,
+        &f.token,
+        &json!({
+            "conditions": [
+                { "type": "run_finished", "runId": target_id },
+                { "type": "run_finished", "runId": completed["id"] },
+            ],
+            "mode": "all",
+            "timeoutSeconds": 60,
+            "reason": "Wait for the other conversation",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scheduled["deferred"], true);
+    let wakeup = scheduled["wakeup"]["id"].clone();
+    f.age_wait().await;
+    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
+    chat["wakeup"]["wakeAt"] = (now() - 30_000).into();
+    f.s.store.save_conversation_boundary(chat).await.unwrap();
+
+    let (status, stopped) = f
+        .post(&format!("/api/chats/{target_chat_id}/stop"), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stopped}");
+    assert!(stopped["wakeup"].is_null());
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
+    let received: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
+    assert_eq!(received["state"], "timed_out");
+    assert!(received["members"][0]["result"].is_null());
+    assert_eq!(received["members"][1]["result"]["state"], "completed");
+}
+
+#[tokio::test]
 async fn retirement_preserves_a_late_job_receipt_outside_the_frozen_group_result() {
     verify_retired_group_receipt(true).await;
 }

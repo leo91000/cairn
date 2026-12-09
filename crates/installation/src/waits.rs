@@ -942,6 +942,7 @@ fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObse
     let Some(condition) = &wakeup.condition else {
         return Vec::new();
     };
+    let deadline_elapsed = now() > wakeup.wake_at;
     sources(condition)
         .into_iter()
         .enumerate()
@@ -968,18 +969,34 @@ fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObse
                 recheck_observation(db, run, &wakeup.id, condition, &mut observation, None);
                 return Some(observation);
             }
+            if deadline_elapsed {
+                // A conversation can outlast its last turn through queued input or a wakeup.
+                // A grouped observation recorded in time establishes that it was ready then.
+                match condition {
+                    WaitCondition::TaskFinished { .. } => return None,
+                    WaitCondition::RunFinished { run_id }
+                        if db.conversation_for_run(run_id).ok()?.is_some() =>
+                    {
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
             if let Err(error) = access_typed(db, run, condition) {
-                return Some(unavailable(error));
+                return (!deadline_elapsed).then(|| unavailable(error));
             }
             if is_native(condition) {
                 persisted_native_result(db, run, wakeup, condition)
-                    .unwrap_or_else(|error| Some(unavailable(error)))
-                    .filter(|observation| {
-                        observation
-                            .wake_at
-                            .or(observation.finished_at)
-                            .is_none_or(|at| at <= wakeup.wake_at)
-                    })
+                    .unwrap_or_else(|error| (!deadline_elapsed).then(|| unavailable(error)))
+                    .filter(
+                        |observation| match observation.wake_at.or(observation.finished_at) {
+                            Some(at) => at <= wakeup.wake_at,
+                            None => {
+                                !deadline_elapsed
+                                    || !matches!(condition, WaitCondition::RunFinished { .. })
+                            }
+                        },
+                    )
             } else {
                 None
             }
