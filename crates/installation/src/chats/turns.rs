@@ -550,14 +550,8 @@ pub(super) fn continue_run(
     mut execution: ChatExecution,
     wakeup_id: Option<&str>,
 ) -> Result<()> {
-    require_workspace_not_cleaned(run)?;
     let agent = &snapshot["snapshot"]["agent"];
-    // The workspace keeps what earlier turns could reach, so reduced access needs a new chat.
-    if !crate::service::covers(agent, &run["snapshot"]["agent"]) {
-        return Err(Error::conflict(
-            "Agent access was reduced. Start a new chat with the updated permissions.",
-        ));
-    }
+    require_workspace_access(run, agent)?;
     let run_id = text(run, "id");
     let mut checkpoint = match RunCheckpoint::load_in(db, run_id)? {
         Some(value) => value,

@@ -883,6 +883,10 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
         f.agent = f.service.agent_fixture(json!({ "access": { "backend": "auto", "nodes": [f.node["id"], vm["id"], replacement["id"]] } }), f.agent["id"].as_str()).await.unwrap();
         let (chat, run) = f.conversation().await;
         let (cid, rid) = (text(&chat, "id").to_owned(), text(&run, "id").to_owned());
+        f.service
+            .chat_acknowledge(&rid, text(&run["chatExecution"], "messageId"))
+            .await
+            .unwrap();
         let wake = json!({ "id": id(), "messageId": run["chatExecution"]["messageId"], "seconds": 1, "createdAt": now() - 2000, "wakeAt": now() - 1000, "reason": "Continue after the wait" });
         let (chat_id, run_id, source, wakeup) =
             (cid.clone(), rid.clone(), f.node["id"].clone(), wake.clone());
@@ -944,6 +948,27 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
         let chat = f.service.conversation_boundary(&cid).await.unwrap();
         assert_eq!(chat["wakeup"], wake);
         f.service.chat_tick(&HashSet::new()).await.unwrap();
+        let input = if pending {
+            // Retirement stopped an unfinished turn. Preserve its wait until a person
+            // sends new input to the replacement environment.
+            let held = f.service.chat_detail(&cid).await.unwrap();
+            assert_eq!(held["run"]["status"], "cancelled");
+            assert_eq!(held["waitResume"]["state"], "environment_lost");
+            assert_eq!(held["wakeup"]["id"], wake["id"]);
+            let message = id();
+            let (status, sent) = f
+                .owner_call(
+                    "POST",
+                    &format!("/api/chats/{cid}/messages"),
+                    json!({ "id": message, "text": "Continue from the retained history" }),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{sent}");
+            f.service.chat_tick(&HashSet::new()).await.unwrap();
+            json!(message)
+        } else {
+            wake["id"].clone()
+        };
         let continued = f.service.store.run(&rid).await.unwrap();
         assert_eq!(
             continued["status"],
@@ -951,6 +976,7 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
             "{}",
             f.service.chat_detail(&cid).await.unwrap()
         );
+        assert_eq!(continued["chatExecution"]["messageId"], input);
         assert_eq!(continued["targetNodeId"], replacement["id"]);
         assert!(continued["chatExecution"]["context"].is_string());
         f.service.retire_environments().await.unwrap();

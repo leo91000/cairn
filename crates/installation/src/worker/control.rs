@@ -534,6 +534,8 @@ pub(crate) fn resume_chat_wait_in(
             ));
         }
     }
+    let agent = required(db.agent_snapshot(&chat.agent_id)?, "Agent not found")?;
+    crate::chats::require_workspace_access(&run, &agent)?;
     let idle_ms = time.saturating_sub(state.as_ref().map_or(time, |state| state.idle_since));
     crate::chats::continuation::request_takeover(db, &chat, &run, time)?;
     request_turn_stop(db, &run_id, executing.contains(&run_id), Stop::Takeover)?;
@@ -1515,17 +1517,21 @@ mod tests {
 
     #[tokio::test]
     async fn a_resume_response_keeps_the_accepted_stop_snapshot_after_the_wait_is_consumed() {
+        use crate::config::MAIN_AGENT_ID;
+
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         let accepted = store
             .transaction(|db| {
-                db.add_run_fixture(&json!({
+                let run = db.add_run_fixture(&json!({
                     "id": "run", "taskId": "chat", "status": "running",
                     "chatExecution": { "messageId": "turn", "text": "Check the job", "attachments": [] },
+                    "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } },
                 }))?;
+                db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
                 let idle = now() - 11 * 60_000;
                 db.save_conversation_boundary(&json!({
-                    "id": "chat", "runId": "run",
+                    "id": "chat", "runId": "run", "agentId": MAIN_AGENT_ID,
                     "wakeup": {
                         "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 60,
                         "createdAt": idle, "wakeAt": idle + 60_000,
@@ -1564,20 +1570,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_disconnected_resume_request_still_signals_its_committed_stop() {
+        use crate::config::MAIN_AGENT_ID;
+
         let root = tempfile::tempdir().unwrap();
         let s = Service::new(crate::common::config(root.path()))
             .await
             .unwrap();
         s.store
             .transaction(|db| {
+                let agent = db.agent_snapshot(MAIN_AGENT_ID)?.unwrap();
                 db.add_run_fixture(&json!({
                     "id": "run", "taskId": "chat", "status": "running",
                     "chatExecution": { "messageId": "turn", "text": "Check the job", "attachments": [] },
-                    "snapshot": { "agent": { "provider": "codex" } },
+                    "snapshot": { "agent": agent },
                 }))?;
                 let idle = now() - 11 * 60_000;
                 db.save_conversation_boundary(&json!({
-                    "id": "chat", "runId": "run",
+                    "id": "chat", "runId": "run", "agentId": MAIN_AGENT_ID,
                     "wakeup": {
                         "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 60,
                         "createdAt": idle, "wakeAt": idle + 60_000,

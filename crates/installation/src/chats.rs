@@ -849,6 +849,17 @@ pub(crate) fn require_workspace_not_cleaned(run: &Value) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn require_workspace_access(run: &Value, agent: &Value) -> Result<()> {
+    require_workspace_not_cleaned(run)?;
+    // The workspace retains what earlier turns could reach.
+    if !crate::service::covers(agent, &run["snapshot"]["agent"]) {
+        return Err(Error::conflict(
+            "Agent access was reduced. Start a new chat with the updated permissions.",
+        ));
+    }
+    Ok(())
+}
+
 /// Called inside the same manager write transaction as queue insertion. A delayed client
 /// cannot approve a proposal after another writer accepted a revision or implementation.
 fn require_current_proposal(

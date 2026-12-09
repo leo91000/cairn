@@ -575,6 +575,8 @@ mod tests {
 
     #[tokio::test]
     async fn requester_deletion_commits_invalidation_of_a_delegated_wait() {
+        use crate::config::MAIN_AGENT_ID;
+
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store
@@ -584,12 +586,16 @@ mod tests {
                 let run = crate::config::id();
                 let time = now();
                 db.save_conversation_boundary(&json!({ "id": parent }))?;
-                db.add_run_fixture(&json!({
+                let active = db.add_run_fixture(&json!({
                     "id": run, "taskId": child, "status": "running", "createdAt": time - 900_000,
                     "chatExecution": { "messageId": "turn", "text": "Finish the job" },
+                    "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } },
                 }))?;
+                db.save_agent(&serde_json::from_value(
+                    active["snapshot"]["agent"].clone(),
+                )?)?;
                 db.save_conversation_boundary(&json!({
-                    "id": child, "runId": run,
+                    "id": child, "runId": run, "agentId": MAIN_AGENT_ID,
                     "wakeup": {
                         "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 1,
                         "createdAt": time - 800_000, "wakeAt": time - 799_000,

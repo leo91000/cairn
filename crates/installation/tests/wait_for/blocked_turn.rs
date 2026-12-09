@@ -2659,6 +2659,35 @@ async fn restart_after_a_wait_dispatch_preserves_the_receipt_without_resubmittin
 }
 
 #[tokio::test]
+async fn reduced_workspace_access_prevents_stopping_the_waits_turn() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let blocked = f.tick().await;
+    assert_eq!(blocked["waitResume"]["state"], "blocked");
+    let wakeup = blocked["wakeup"]["id"].clone();
+
+    f.s.agent_fixture(
+        json!({ "access": { "sandbox": "read-only" } }),
+        Some(MAIN_AGENT_ID),
+    )
+    .await
+    .unwrap();
+    let (status, error) = f.resume_wait(&wakeup).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert!(
+        error.to_string().contains("Agent access was reduced"),
+        "{error}"
+    );
+
+    let detail = f.tick().await;
+    assert_eq!(detail["wakeup"]["id"], wakeup);
+    assert_eq!(detail["run"]["status"], "running");
+    assert!(detail["run"]["cancelRequestedAt"].is_null());
+    assert_eq!(detail["paused"], false);
+}
+
+#[tokio::test]
 async fn a_turn_cairn_suspended_never_blocks_its_wait() {
     use cairn_installation::nodes::run_placement::PlacementChanges;
     let f = Fixture::new().await;
