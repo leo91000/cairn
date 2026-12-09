@@ -279,6 +279,14 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {refused}");
     }
 
+    let unknown_route = format!("/api/chats/{chat}/unknown");
+    let not_found = member(&s, "POST", &unknown_route, json!({})).await;
+    assert_eq!(not_found.0, StatusCode::NOT_FOUND);
+    for id in [&chat, &unknown] {
+        let restore = format!("/api/chats/{id}/restore");
+        assert_eq!(member(&s, "POST", &restore, json!({})).await, not_found);
+    }
+
     // Renaming conversation metadata does not direct the agent, so every member can do it.
     let rename_path = format!("/api/chats/{chat}");
     let (status, renamed) = member(
