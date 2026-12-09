@@ -988,10 +988,9 @@ impl Controller {
             Ok(owner) => Arc::new(owner),
             Err(error) => {
                 if error.code.as_deref() == Some(crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY)
-                    && plan["nativeRecoveryBeforeBootMs"].is_null()
                 {
-                    // Seal an ordinary attempt before replying, while registration
-                    // and concurrent starts are still fenced by admission.
+                    // This proof covers the physical attempt, including a recovered
+                    // continuation. Its separate turn receipt retains the original cutoff.
                     atomic_write(
                         &self.file(id, NATIVE_START_REFUSAL_FILE),
                         text(&plan, "runId").as_bytes(),

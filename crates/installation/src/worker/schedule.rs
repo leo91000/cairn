@@ -1360,12 +1360,21 @@ fn settle_workspace_refusal(
         saved.store_in(db, id)?;
         return Ok(false);
     }
-    if matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))
+    let active_deadline_elapsed = matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))
         || saved
             .recovery_deadline_ms
-            .is_some_and(|deadline| at >= deadline)
+            .is_some_and(|deadline| at >= deadline);
+    if active_deadline_elapsed
+        || saved
+            .native_resume
+            .is_some_and(super::checkpoint::NativeResume::preparation_expired)
     {
-        let timeout = Settled::failure(RunStatus::Failed, "Run exceeded its time limit.");
+        let message = if active_deadline_elapsed {
+            "Run exceeded its time limit."
+        } else {
+            super::checkpoint::NativeResume::PREPARATION_EXPIRED
+        };
+        let timeout = Settled::failure(RunStatus::Failed, message);
         let mut patch = timeout.run_changes();
         if let Some(mut retry) = state.retry
             && retry.next_attempt_at.take().is_some()

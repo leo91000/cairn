@@ -3792,7 +3792,8 @@ async fn restarted_native_replacement_preserves_paid_retry_and_restores_provisio
     use crate::worker::checkpoint::NativeResume;
     use axum::{Router, extract::Request, http::StatusCode, response::IntoResponse, routing::any};
     use std::sync::atomic::{AtomicBool, Ordering};
-    for stopped in [false, true] {
+    for (stopped, ordinary_receipt) in [(false, false), (true, false), (false, true), (true, true)]
+    {
         let fenced = Arc::new(AtomicBool::new(false));
         let app = Router::new().fallback(any(move |request: Request| {
             let fenced = fenced.clone();
@@ -3800,10 +3801,18 @@ async fn restarted_native_replacement_preserves_paid_retry_and_restores_provisio
                 match (request.method().as_str(), request.uri().path()) {
                     ("DELETE", "/runs/old-attempt") => {
                         fenced.store(true, Ordering::SeqCst);
+                        if ordinary_receipt {
+                            return axum::Json(json!({
+                                "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
+                                "NativeStartupRefusal": {
+                                    "attemptId": "old-attempt", "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                                },
+                            })).into_response();
+                        }
                         StatusCode::NO_CONTENT.into_response()
                     }
                     ("GET", "/runs/old-attempt/turn/controller-turn/native-recovery-refusal")
-                        if fenced.load(Ordering::SeqCst) =>
+                        if !ordinary_receipt && fenced.load(Ordering::SeqCst) =>
                     {
                         axum::Json(json!({
                             "attemptId": "old-attempt", "turnId": "controller-turn",

@@ -1192,11 +1192,18 @@ impl Controller {
         if preparing {
             self.abort_disk(id).await?;
         }
-        if let Err(error) = systemd::stop(id).await {
-            self.abort_disk(id).await?;
-            return Err(error);
+        let refused_before_start = self.was_never_registered(id)
+            && self
+                .native_start_refusal_owner(id)
+                .await
+                .is_ok_and(|owner| owner.is_some());
+        if !refused_before_start {
+            if let Err(error) = systemd::stop(id).await {
+                self.abort_disk(id).await?;
+                return Err(error);
+            }
+            self.wait_stopped(id).await?;
         }
-        self.wait_stopped(id).await?;
         if let Err(error) = super::super::bases::release_attempt(&self.data, id).await {
             tracing::debug!(
                 status = error.status,

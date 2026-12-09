@@ -1375,12 +1375,36 @@ async fn stage_native_start(controller: &Controller, run: &str, id: &str) {
 
 #[tokio::test]
 async fn startup_waits_when_the_previous_attempt_still_owns_the_workspace() {
+    assert_workspace_owner_refusal(false).await;
+}
+
+#[tokio::test]
+async fn recovered_start_has_the_same_durable_workspace_owner_refusal() {
+    assert_workspace_owner_refusal(true).await;
+}
+
+async fn assert_workspace_owner_refusal(recovered: bool) {
     let (_fixture, controller) = fixture().await;
     let (run, id, _) = busy_disk_fixture(&controller).await;
     tokio::fs::remove_file(controller.file(&id, "log"))
         .await
         .unwrap();
     stage_native_start(&controller, &run, &id).await;
+    let turn = recovered.then(crate::config::id);
+    if let Some(turn) = turn.as_ref() {
+        let clock = crate::nodes::disk_capacity::PoolStamp::capture().unwrap();
+        let mut plan = controller.plan(&id).await.unwrap();
+        plan["turnId"] = json!(turn);
+        plan["nativeRecoveryBeforeBootMs"] = json!(clock.boot_ms + 30_000);
+        plan["nativeRecoveryBootId"] = json!(clock.boot_id);
+        let path = controller
+            .data
+            .join("runner-plans")
+            .join(format!("{id}.json"));
+        atomic_write(&path, &serde_json::to_vec(&plan).unwrap())
+            .await
+            .unwrap();
+    }
 
     let owner = workspace::execution_ownership(&controller.state, &run)
         .await
@@ -1404,12 +1428,25 @@ async fn startup_waits_when_the_previous_attempt_still_owns_the_workspace() {
         controller.was_never_registered(&id),
         "Stop still needs to prove the turn was never admitted"
     );
-    let receipt = controller.stopped_result(&id).await;
-    assert_eq!(receipt["NativeStartupRefusal"]["attemptId"], id);
-    assert_eq!(
-        receipt["NativeStartupRefusal"]["reason"],
-        crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY
+    let wait = request(&format!("/runs/{id}/wait"), &Value::Null);
+    let stop_path = turn.map_or_else(
+        || format!("/runs/{id}"),
+        |turn| format!("/runs/{id}?turn={turn}"),
     );
+    let mut stop = request(&stop_path, &Value::Null);
+    *stop.method_mut() = axum::http::Method::DELETE;
+    for request in [wait, stop] {
+        let response = route(controller.clone(), request).await.unwrap();
+        let body = tokio::time::timeout(
+            Duration::from_secs(2),
+            axum::body::to_bytes(response.into_body(), 4096),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let receipt: Value = serde_json::from_slice(&body).unwrap();
+        assert!(crate::runner::native_start_refusal(&receipt, &id).is_some());
+    }
     let duplicate = controller.start(&id).await.unwrap_err();
     assert_eq!(duplicate.status, 409);
 
