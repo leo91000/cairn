@@ -31,6 +31,23 @@ struct Fixture {
 }
 
 impl Fixture {
+    async fn resumed_observation(&self, run: &str) -> Value {
+        let run = run.to_owned();
+        self.s
+            .store
+            .read(move |db| {
+                let observation: String = db.0.query_row(
+                    "SELECT json_extract(payload,'$.observation') FROM events
+                 WHERE run_id=? AND type='chat.wakeup' ORDER BY id DESC LIMIT 1",
+                    [run],
+                    |row| row.get(0),
+                )?;
+                Ok(serde_json::from_str(&observation)?)
+            })
+            .await
+            .unwrap()
+    }
+
     async fn new(delegation: bool) -> Self {
         Self::with_runner(delegation, "http://unused-runner:4311".into()).await
     }
@@ -845,9 +862,9 @@ async fn the_requester_waits_for_its_task_and_reads_the_report() {
     f.s.chat_tick(&HashSet::new()).await.unwrap();
     let resumed = f.s.chat_detail(&turn.chat).await.unwrap();
     assert_eq!(resumed["run"]["status"], "queued");
-    let execution = text(&resumed["run"]["chatExecution"], "text");
-    assert!(execution.contains(&child));
-    assert!(execution.contains("task_finished"));
+    let observation = f.resumed_observation(&turn.run).await;
+    assert_eq!(observation["chatId"], child);
+    assert_eq!(observation["type"], "task_finished");
 
     // The report is read with the requester's next live turn.
     let turn = f.running(&turn.chat).await;
@@ -928,11 +945,15 @@ async fn delegated_tasks_can_be_waited_on_as_all_or_any_without_installation_acc
         }
         let resumed = f.s.chat_detail(&turn.chat).await.unwrap();
         assert_eq!(resumed["run"]["status"], "queued");
-        let execution = text(&resumed["run"]["chatExecution"], "text");
-        assert!(execution.contains(first_chat) && execution.contains(second_chat));
-        assert!(execution.contains(r#""status":"failed""#));
+        let observation = f.resumed_observation(&turn.run).await;
+        assert_eq!(observation["members"][0]["condition"]["chatId"], first_chat);
+        assert_eq!(
+            observation["members"][1]["condition"]["chatId"],
+            second_chat
+        );
+        assert_eq!(observation["members"][0]["result"]["status"], "failed");
         if mode == "any" {
-            assert!(execution.contains(r#""result":null"#));
+            assert!(observation["members"][1]["result"].is_null());
             assert_eq!(
                 f.s.store.run(&second_turn.run).await.unwrap()["status"],
                 "running"
@@ -1255,10 +1276,11 @@ async fn deleting_a_task_redacts_recorded_group_progress_and_final_results() {
         f.s.chat_tick(&HashSet::new()).await.unwrap();
         let resumed = f.s.chat_detail(&parent.chat).await.unwrap();
         assert_eq!(resumed["run"]["status"], "queued");
-        let prompt = text(&resumed["run"]["chatExecution"], "text");
-        assert!(prompt.contains(r#""status":"deleted""#));
-        assert!(!prompt.contains(r#""error":"#));
-        assert!(!prompt.contains(diagnostic));
+        let observation = f.resumed_observation(&parent.run).await;
+        let deleted = &observation["members"][0]["result"];
+        assert_eq!(deleted["status"], "deleted");
+        assert!(deleted["error"].is_null());
+        assert!(!observation.to_string().contains(diagnostic));
     }
 }
 
