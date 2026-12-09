@@ -8,8 +8,7 @@ use cairn_installation::auth::{InstallationIdentity, InstallationRole};
 const IDLE_MS: i64 = 11 * 60_000;
 
 impl Fixture {
-    /// A managed job of the current run, finished with a receipt observed before the deadline.
-    async fn finished_job(&self) -> String {
+    async fn pending_job(&self) -> String {
         let (run, job) = (self.run.clone(), id());
         let finished = job.clone();
         self.s
@@ -23,14 +22,14 @@ impl Fixture {
             })
             .await
             .unwrap();
-        self.schedule(json!({ "type": "job_finished", "jobId": job }))
-            .await;
-        let finished = job.clone();
+        job
+    }
+
+    async fn finish_job_with_receipt(&self, job: &str, observed: i64) {
+        let finished = job.to_owned();
         self.s
             .store
             .transaction(move |db| {
-                // Observed before the deadline that `due` later moves into the past.
-                let observed = now() - 5_000;
                 let outcome = json!({ "state": "finished", "receiptObservedAt": observed, "receipt": {
                     "exitCode": 0, "elapsedMs": 1_860_000, "stopped": false, "timedOut": false,
                     "logTail": "backend: 3152 tests passed", "logTruncated": false,
@@ -43,6 +42,15 @@ impl Fixture {
             })
             .await
             .unwrap();
+    }
+
+    /// A managed job of the current run, finished with a receipt observed before the deadline.
+    async fn finished_job(&self) -> String {
+        let job = self.pending_job().await;
+        self.schedule(json!({ "type": "job_finished", "jobId": job }))
+            .await;
+        // Observed before the deadline that `due` later moves into the past.
+        self.finish_job_with_receipt(&job, now() - 5_000).await;
         // The session the turn saved before it went silent.
         self.s
             .store
@@ -1149,6 +1157,67 @@ async fn a_running_turn_retains_a_partial_group_result_when_its_dependency_resta
 #[tokio::test]
 async fn taking_over_a_ready_group_before_the_scheduler_records_its_result_once() {
     let f = Fixture::new().await;
+    let job = f.pending_job().await;
+    let scheduled = f
+        .group(
+            "any",
+            vec![
+                json!({ "type": "job_finished", "jobId": job }),
+                json!({ "type": "delay", "seconds": 2_400 }),
+            ],
+        )
+        .await
+        .unwrap();
+    let wakeup = &scheduled["wakeup"]["id"];
+    f.age_wait().await;
+    f.finish_job_with_receipt(&job, now()).await;
+
+    assert!(f.ready_events().await.is_empty());
+    assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::OK);
+    let ready = f.ready_events().await;
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0]["wakeupId"], *wakeup);
+    assert_eq!(ready[0]["members"][0]["result"]["jobId"], job);
+
+    f.tick().await;
+    assert_eq!(f.ready_events().await, ready);
+}
+
+#[tokio::test]
+async fn a_timer_winner_keeps_its_observation_when_the_running_job_finishes_later() {
+    let f = Fixture::new().await;
+    let job = f.pending_job().await;
+    let scheduled = f
+        .group(
+            "any",
+            vec![
+                json!({ "type": "delay", "seconds": 60 }),
+                json!({ "type": "job_finished", "jobId": job }),
+            ],
+        )
+        .await
+        .unwrap();
+    let wakeup = &scheduled["wakeup"]["id"];
+    f.age_wait().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    let ready = f.ready_events().await;
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0]["members"][0]["result"]["type"], "time");
+    assert!(ready[0]["members"][1]["result"].is_null());
+
+    f.finish_job_with_receipt(&job, now()).await;
+    assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::OK);
+    f.tick().await;
+    let observed: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
+    assert_eq!(observed["state"], "completed");
+    assert_eq!(observed["members"][0]["result"]["type"], "time");
+    assert!(observed["members"][1]["result"].is_null());
+    assert_eq!(f.ready_events().await, ready);
+}
+
+#[tokio::test]
+async fn a_native_winner_freezes_its_group_before_other_targets_finish() {
+    let f = Fixture::new().await;
     let (first, second) = (f.target().await, f.target().await);
     let scheduled = f
         .group(
@@ -1163,15 +1232,18 @@ async fn taking_over_a_ready_group_before_the_scheduler_records_its_result_once(
     let wakeup = &scheduled["wakeup"]["id"];
     f.age_wait().await;
     f.set_status(&first, "succeeded").await;
-
-    assert!(f.ready_events().await.is_empty());
-    assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::OK);
     let ready = f.ready_events().await;
     assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0]["wakeupId"], *wakeup);
     assert_eq!(ready[0]["members"][0]["result"]["runId"], first["id"]);
+    assert!(ready[0]["members"][1]["result"].is_null());
 
+    f.set_status(&second, "succeeded").await;
+    assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::OK);
     f.tick().await;
+    let observed: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
+    assert_eq!(observed["state"], "completed");
+    assert_eq!(observed["members"][0]["result"]["runId"], first["id"]);
+    assert!(observed["members"][1]["result"].is_null());
     assert_eq!(f.ready_events().await, ready);
 }
 

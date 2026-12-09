@@ -760,7 +760,8 @@ fn record_dependency_result(
          JOIN conversations owner ON owner.id=w.chat_id
          WHERE c.{target_column}=?1 AND c.observation IS NULL AND w.observation IS NULL
            AND w.created_at<=?2 AND w.wake_at>=?2 AND owner.lifecycle='active'
-           AND owner.run_id IS NOT NULL"
+           AND owner.run_id IS NOT NULL
+         ORDER BY w.key,c.position"
     );
     let waiting =
         db.0.prepare_cached(&sql)?
@@ -787,9 +788,21 @@ fn record_dependency_result(
             continue;
         }
         if grouped {
-            db.0.prepare_cached(
-                "UPDATE wait_conditions SET observation=?,last_error=NULL WHERE wakeup_key=? AND position=?"
-            )?.execute(params![encoded,key,position])?;
+            let changed =
+                db.0.prepare_cached(
+                    "UPDATE wait_conditions SET observation=?,last_error=NULL
+                 WHERE wakeup_key=? AND position=? AND observation IS NULL",
+                )?
+                .execute(params![encoded, key, position])?;
+            if changed == 0 {
+                continue;
+            }
+            if let Some(mut wakeup) = db.wakeup(true, &chat_id)?
+                && let Some(observation) = current_observation(db, &run, &wakeup, time)?
+                && record_group_completion(db, &run, &mut wakeup, &observation)?
+            {
+                db.save_wakeup(&chat_id, Some(&wakeup))?;
+            }
         } else {
             db.0.prepare_cached(
                 "UPDATE durable_wakeups SET observation=?,last_error=NULL WHERE key=?",
@@ -1286,15 +1299,12 @@ pub(crate) fn current_observation(
 
 pub(crate) fn needs_dependency_observation(wakeup: &ChatWakeup, time: i64) -> bool {
     wakeup.progress.observation.is_none()
-        && (time <= wakeup.wake_at || wakeup.members.is_some())
-        && wakeup.condition.as_ref().is_some_and(|condition| {
-            sources(condition).iter().any(|member| {
-                matches!(
-                    member,
-                    WaitCondition::RunFinished { .. } | WaitCondition::TaskFinished { .. }
-                )
-            })
-        })
+        && (wakeup.members.is_some()
+            || (time <= wakeup.wake_at
+                && matches!(
+                    wakeup.condition,
+                    Some(WaitCondition::RunFinished { .. } | WaitCondition::TaskFinished { .. })
+                )))
 }
 
 pub(crate) fn group_has_progress(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> bool {
