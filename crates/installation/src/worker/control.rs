@@ -515,7 +515,7 @@ pub(crate) fn resume_chat_wait_in(
                 "The saved environment is unavailable. The scheduled wait's result is retained.",
             ));
         }
-        _ if crate::chats::continuation::resumable(&chat, Some(&run)) => {
+        _ if crate::chats::continuation::ready(db, &chat, Some(&run), time)? => {
             return Ok((view()?, None));
         }
         _ if chat.paused => {

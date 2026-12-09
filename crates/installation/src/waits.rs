@@ -1048,7 +1048,7 @@ pub(crate) fn record_members(db: &Db<'_>, owner: &mut Owner, run: &Value) -> Res
     Ok(changed)
 }
 
-fn current_observation(
+pub(crate) fn current_observation(
     db: &Db<'_>,
     run: &Value,
     wakeup: &ChatWakeup,

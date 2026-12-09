@@ -221,14 +221,23 @@ pub(super) fn retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: 
 }
 
 fn authorized_retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: &mut ChatWakeup) {
-    let accepted = takeover_for_wakeup(db, chat_id, run, wakeup)
+    let observation = takeover_for_wakeup(db, chat_id, run, wakeup)
         .ok()
         .flatten()
-        .and_then(|takeover| serde_json::from_value::<WaitObservation>(takeover.observation).ok());
-    if let Some(accepted) = accepted {
+        .and_then(|takeover| serde_json::from_value::<WaitObservation>(takeover.observation).ok())
+        .or_else(|| {
+            if matches!(wakeup.condition, Some(WaitCondition::Group { .. })) {
+                super::wait_for::current_observation(db, run, wakeup, crate::config::now())
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            }
+        });
+    if let Some(observation) = observation {
         if let Some(members) = &mut wakeup.members {
             for (index, member) in members.iter_mut().enumerate() {
-                member.observation = accepted
+                member.observation = observation
                     .members
                     .as_ref()
                     .and_then(|members| members.get(index))
@@ -236,7 +245,7 @@ fn authorized_retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: 
                     .cloned();
             }
         }
-        wakeup.progress.observation = Some(accepted);
+        wakeup.progress.observation = Some(observation);
     }
     fill_retired_job_outcomes(db, run, wakeup);
     super::wait_for::revalidate_wait_observations(db, run, wakeup);
@@ -245,7 +254,8 @@ fn authorized_retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: 
 fn fill_retired_job_outcomes(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) {
     // This is a read projection of the retained receipt. Keep the accepted
     // timeout or the group's original result intact.
-    let fill = |job: &str, observation: &mut Option<WaitObservation>, deadline: Option<i64>| {
+    let deadline = wakeup.wake_at;
+    let fill = |job: &str, observation: &mut Option<WaitObservation>| {
         if observation
             .as_ref()
             .is_some_and(|result| result.state != "timed_out" || result.job_result.is_some())
@@ -263,10 +273,8 @@ fn fill_retired_job_outcomes(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) 
             timed_out.job_id = recorded.job_id;
             timed_out.job_result = recorded.job_result;
         } else {
-            let late = deadline.is_some_and(|deadline| {
-                crate::worker::jobs::result_before(db, run, job, false, Some(deadline))
-                    .is_ok_and(|result| result.is_none())
-            });
+            let late = crate::worker::jobs::result_before(db, run, job, false, Some(deadline))
+                .is_ok_and(|result| result.is_none());
             if late {
                 recorded.state = "timed_out".into();
                 recorded.display = None;
@@ -279,17 +287,13 @@ fn fill_retired_job_outcomes(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) 
     };
     match &wakeup.condition {
         Some(WaitCondition::JobFinished { job_id }) => {
-            fill(
-                job_id,
-                &mut wakeup.progress.observation,
-                Some(wakeup.wake_at),
-            );
+            fill(job_id, &mut wakeup.progress.observation);
         }
         Some(WaitCondition::Group { conditions, .. }) => {
             if let Some(members) = &mut wakeup.members {
                 for (condition, member) in conditions.iter().zip(members) {
                     if let WaitCondition::JobFinished { job_id } = condition {
-                        fill(job_id, &mut member.observation, None);
+                        fill(job_id, &mut member.observation);
                     }
                 }
             }
@@ -683,7 +687,7 @@ pub(super) fn holds_queue(db: &Db<'_>, chat: &Conversation, run: Option<&Value>)
 }
 
 /// Rechecked in the launch transaction after async snapshot preparation.
-pub(super) fn ready(
+pub(crate) fn ready(
     db: &Db<'_>,
     chat: &Conversation,
     run: Option<&Value>,

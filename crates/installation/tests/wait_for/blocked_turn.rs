@@ -289,6 +289,34 @@ async fn a_turn_that_ends_normally_resumes_with_its_receipt_without_a_request() 
 }
 
 #[tokio::test]
+async fn a_request_after_natural_completion_only_succeeds_when_the_wait_is_ready() {
+    let f = Fixture::new().await;
+    let scheduled = wait_for::schedule(
+        &f.s,
+        &f.token,
+        &json!({
+            "conditions": [{ "type": "delay", "seconds": 600 }],
+            "reason": "Wait for the scheduled time",
+        }),
+    )
+    .await
+    .unwrap();
+    let wakeup = scheduled["wakeup"]["id"].clone();
+    f.finish().await;
+    let (status, error) = f.resume_wait(&wakeup).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    assert_eq!(f.tick().await["wakeup"]["id"], wakeup);
+
+    f.due().await;
+    let (status, response) = f.resume_wait(&wakeup).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let finished = f.s.store.run(&f.run).await.unwrap();
+    assert_eq!(finished["status"], "succeeded");
+    assert!(finished["cancelRequestedAt"].is_null());
+    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
+}
+
+#[tokio::test]
 async fn recent_progress_restarts_the_delay() {
     // Substantive progress after the wait restarts the delay.
     let f = Fixture::new().await;
@@ -948,6 +976,15 @@ async fn a_takeover_keeps_the_group_timeout_when_its_timer_and_dependency_finish
 
 #[tokio::test]
 async fn retirement_preserves_a_late_job_receipt_outside_the_frozen_group_result() {
+    verify_retired_group_receipt(true).await;
+}
+
+#[tokio::test]
+async fn retirement_preserves_the_group_deadline_before_any_takeover_request() {
+    verify_retired_group_receipt(false).await;
+}
+
+async fn verify_retired_group_receipt(accepted: bool) {
     let f = Fixture::new().await;
     let job = id();
     let (run, pending_job) = (f.run.clone(), job.clone());
@@ -993,7 +1030,9 @@ async fn retirement_preserves_a_late_job_receipt_outside_the_frozen_group_result
     f.age_wait().await;
     f.due().await;
     assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
-    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::CONFLICT);
+    if accepted {
+        assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::CONFLICT);
+    }
 
     f.s.store
         .transaction(move |db| {
@@ -1012,10 +1051,23 @@ async fn retirement_preserves_a_late_job_receipt_outside_the_frozen_group_result
         })
         .await
         .unwrap();
-    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
-    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    let blocked = f.tick().await;
+    assert_eq!(blocked["waitResume"]["state"], "blocked");
+    if accepted {
+        assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    }
     f.s.store
-        .update_run_boundary(&f.run, json!({ "environmentExpired": true }))
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Cancelled),
+                boundary: Some(json!({
+                    "environmentExpired": true,
+                    "retiredWait": { "messageId": blocked["wakeup"]["messageId"] },
+                })),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
 
@@ -1028,7 +1080,9 @@ async fn retirement_preserves_a_late_job_receipt_outside_the_frozen_group_result
         retained["observation"]["members"][1]["result"]["status"],
         "succeeded"
     );
-    let receipt = &retained["members"][0]["observation"]["jobResult"]["receipt"];
+    let job = &retained["members"][0]["observation"];
+    assert_eq!(job["state"], "timed_out");
+    let receipt = &job["jobResult"]["receipt"];
     assert_eq!(receipt["exitCode"], 0);
     assert!(receipt.get("logTail").is_none());
 }
