@@ -273,6 +273,7 @@ struct Chat<'a> {
     /// The subagent each spawned thread works for.
     children: HashMap<String, String>,
     child_turns: HashMap<String, ChildTurns>,
+    child_activity_boundaries: HashSet<(String, String, String)>,
     /// The latest context usage shown, so unchanged reports are not repeated.
     context: Option<ContextUsage>,
     /// Whether Codex reported a completed compaction during this execution.
@@ -484,7 +485,19 @@ impl Chat<'_> {
                 return Ok(());
             }
 
-            let status = match text(&item, "kind") {
+            let activity = text(&item, "kind");
+            let id = text(&item, "id");
+            if !id.is_empty()
+                && matches!(activity, "started" | "completed" | "interrupted")
+                && !self.child_activity_boundaries.insert((
+                    thread.to_owned(),
+                    id.to_owned(),
+                    activity.to_owned(),
+                ))
+            {
+                return Ok(());
+            }
+            let status = match activity {
                 "completed" => "completed",
                 "interrupted" => "stopped",
                 _ => "in_progress",
@@ -492,12 +505,11 @@ impl Chat<'_> {
             let path = text(&item, "agentPath");
             if thread.is_empty() || self.children.contains_key(thread) {
                 return self
-                    .update_subagent(thread, text(&item, "kind") == "started", |subagent| {
+                    .update_subagent(thread, activity == "started", |subagent| {
                         // An interaction can message an already finished agent without
                         // starting another turn; only a started activity reopens it.
-                        if text(&item, "kind") == "started"
-                            || (text(&item, "kind") != "interacted"
-                                && subagent["status"] == "in_progress")
+                        if activity == "started"
+                            || (activity != "interacted" && subagent["status"] == "in_progress")
                         {
                             subagent["status"] = status.into();
                         }
@@ -507,7 +519,7 @@ impl Chat<'_> {
                     })
                     .await;
             }
-            let id = text(&item, "id").to_owned();
+            let id = id.to_owned();
             let mut subagent = json!({
                 "id": id,
                 "type": "subagent",
@@ -1683,6 +1695,7 @@ async fn run_session(
         subagents: HashMap::new(),
         children: HashMap::new(),
         child_turns: HashMap::new(),
+        child_activity_boundaries: HashSet::new(),
         context: None,
         compacted: false,
         planning: false,

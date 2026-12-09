@@ -670,18 +670,18 @@ export function chatFixture() {
         })
         const spawn = collab(`spawn-${active.id}`, 'spawnAgent', 'inProgress', { receiverThreadIds: [], prompt: 'Review the keyboard handling\nCheck every shortcut.', model: 'gpt-fixture-mini' })
         notify('item/started', { threadId: thread.id, item: spawn })
+        const earlyActivity = {
+          id: 'early-activity',
+          type: 'subAgentActivity',
+          kind: 'started',
+          agentThreadId: child,
+          agentPath: '/root/keyboard',
+          model: 'gpt-fixture-mini',
+        }
+        const replayChild = text.includes('fixture:subagents-followup-replay')
+        if (text.includes('fixture:subagents-lifecycle') || replayChild)
+          notify('item/completed', { threadId: thread.id, item: earlyActivity })
         if (text.includes('fixture:subagents-lifecycle')) {
-          notify('item/completed', {
-            threadId: thread.id,
-            item: {
-              id: 'early-activity',
-              type: 'subAgentActivity',
-              kind: 'started',
-              agentThreadId: child,
-              agentPath: '/root/keyboard',
-              model: 'gpt-fixture-mini',
-            },
-          })
           notify('item/completed', {
             threadId: child,
             item: {
@@ -823,8 +823,10 @@ export function chatFixture() {
 
           if (text.includes('fixture:subagents-followup')) {
             const followup = { id: 'follow-up', status: 'inProgress', items: [] }
-            const replay = text.includes('fixture:subagents-followup-replay')
-            if (replay) {
+            const terminalActivity = { ...earlyActivity, id: 'completed-child-activity', kind: 'completed' }
+            if (replayChild) {
+              notify('item/completed', { threadId: thread.id, item: terminalActivity })
+              notify('item/completed', { threadId: thread.id, item: earlyActivity })
               notify('turn/started', { threadId: child, turn: childTurn })
               notify('item/completed', {
                 threadId: thread.id,
@@ -839,7 +841,7 @@ export function chatFixture() {
             }
 
             notify('turn/started', { threadId: child, turn: followup })
-            if (replay) {
+            if (replayChild) {
               const tool = {
                 id: 'follow-up-tool',
                 type: 'commandExecution',
@@ -847,6 +849,7 @@ export function chatFixture() {
                 status: 'inProgress',
               }
               notify('item/started', { threadId: child, turnId: followup.id, item: tool })
+              notify('item/completed', { threadId: thread.id, item: terminalActivity })
               notify('turn/completed', { threadId: child, turn: { ...childTurn, status: 'completed' } })
               notify('item/completed', { threadId: child, turnId: followup.id, item: { ...tool, status: 'completed', exitCode: 0 } })
               notify('turn/completed', { threadId: child, turn: { ...followup, status: 'completed' } })
