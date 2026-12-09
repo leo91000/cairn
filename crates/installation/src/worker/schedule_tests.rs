@@ -360,6 +360,36 @@ async fn check_busy_workspace_recovery(case: BusyWorkspaceRecovery) {
     assert_eq!(plan["antigravityInputNeverStarted"], true);
     assert!(workspace.join("work.txt").is_file());
     assert!(!saved.native_workspace_rejected());
+    if matches!(case, BusyWorkspaceRecovery::RestartWait) {
+        // The live worker may still be releasing resources after this capacity
+        // wait was published. It will no longer write the run before yielding.
+        let token = CancellationToken::new();
+        service
+            .worker
+            .active
+            .lock()
+            .await
+            .insert(run.clone(), token.clone());
+        service.worker.cancel(&service, &run).await.unwrap();
+        assert!(token.is_cancelled());
+        service.worker.active.lock().await.remove(&run);
+        service
+            .worker
+            .try_launch(
+                &service,
+                service.store.run(&run).await.unwrap(),
+                service.store.run_state(&run).await.unwrap(),
+                &mut HashSet::new(),
+            )
+            .await
+            .unwrap();
+        let state = service.store.run_state(&run).await.unwrap();
+        assert_eq!(state.status, RunStatus::Cancelled);
+        assert!(!state.recovery_pending);
+        service.shutdown.cancel();
+        server.abort();
+        return;
+    }
     let id = run.clone();
     let candidate = attempt.clone();
     let saved = service.store.transaction(move |db| {
@@ -3792,8 +3822,16 @@ async fn restarted_native_replacement_preserves_paid_retry_and_restores_provisio
     use crate::worker::checkpoint::NativeResume;
     use axum::{Router, extract::Request, http::StatusCode, response::IntoResponse, routing::any};
     use std::sync::atomic::{AtomicBool, Ordering};
-    for (stopped, ordinary_receipt) in [(false, false), (true, false), (false, true), (true, true)]
-    {
+    for (stopped, ordinary_receipt, antigravity, prior_stop) in [
+        (false, false, true, false),
+        (true, false, true, false),
+        (false, true, true, false),
+        (true, true, true, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (true, false, true, true),
+        (true, true, true, true),
+    ] {
         let fenced = Arc::new(AtomicBool::new(false));
         let app = Router::new().fallback(any(move |request: Request| {
             let fenced = fenced.clone();
@@ -3842,6 +3880,7 @@ async fn restarted_native_replacement_preserves_paid_retry_and_restores_provisio
                 "isolated": true, "status": if stopped { "cancelled" } else { "queued" },
                 "cancelRequestedAt": stopped.then(now), "sessionId": "saved-session",
                 "resumeAvailable": false, "recoveryPending": true, "retry": retry,
+                "error": stopped.then_some("Run stopped. Send a new message to continue."),
                 "chatExecution": { "messageId": "next-input", "recovery": true },
             }))?;
             let mut saved = RunCheckpoint::from_value(json!({
@@ -3849,10 +3888,12 @@ async fn restarted_native_replacement_preserves_paid_retry_and_restores_provisio
                 "runnerId": "old-attempt", "remainingMs": null, "launched": true,
                 "launchedTurn": "next-input", "launchedTurnBefore": "earlier-input",
                 "controllerRecoveries": count, "nativeResume": { "state": "dispatched", "deadline": deadline },
-                "nativeRecoveryTurn": "controller-turn", "antigravityControllerTurn": "controller-turn",
-                    "pendingPaidAdmission": (!stopped).then(|| json!({ "attempt": "old-attempt", "controller": false, "providerCause": cause })),
+                "nativeRecoveryTurn": "controller-turn", "antigravityControllerTurn": antigravity.then_some("controller-turn"),
+                "pendingPaidAdmission": (!stopped).then(|| json!({ "attempt": "old-attempt", "controller": false, "providerCause": cause })),
             }))?;
-            if stopped {
+            if prior_stop {
+                saved.antigravity_fresh_input_for = Some("next-input".into());
+            } else if stopped && antigravity {
                 assert!(saved.fence_unobserved_antigravity_stop(Some("next-input")));
             }
             saved.store_in(db, &id)
@@ -3872,8 +3913,15 @@ async fn restarted_native_replacement_preserves_paid_retry_and_restores_provisio
         assert_eq!(saved.launched_turn.as_deref(), Some("earlier-input"));
         if stopped {
             assert_eq!(state.status, RunStatus::Cancelled);
-            assert!(state.resume_available);
-            assert!(!saved.antigravity_replay_refused(Some("next-input")));
+            assert_eq!(
+                state.resume_available, !prior_stop,
+                "ordinary_receipt={ordinary_receipt}, antigravity={antigravity}"
+            );
+            assert_eq!(state.error.is_some(), prior_stop);
+            assert_eq!(
+                saved.antigravity_replay_refused(Some("next-input")),
+                prior_stop
+            );
         } else {
             assert_eq!(state.status, RunStatus::Queued);
             assert!(

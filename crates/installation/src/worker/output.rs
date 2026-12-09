@@ -149,7 +149,13 @@ fn record_start_rejection(
         execution["recovery"] = false.into();
         db.update_run_boundary(id, &json!({ "chatExecution": execution }))?;
     }
-    if (paid_retry_rejected || restored_stop) && run["sessionId"].is_string() {
+    let restored_stop =
+        restored_stop || (recovered_deadline.is_some() && !run["cancelRequestedAt"].is_null());
+    if (paid_retry_rejected || restored_stop)
+        && run["sessionId"].is_string()
+        && !saved.antigravity_replay_refused_for(&run)
+        && !saved.native_replay_refused()
+    {
         let cancelled = restored_stop && !run["cancelRequestedAt"].is_null();
         db.change_run(
             id,

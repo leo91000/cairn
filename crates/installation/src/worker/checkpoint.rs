@@ -837,14 +837,18 @@ impl RunCheckpoint {
         refusal: &crate::background_jobs::protocol::NativeRecoveryRefusal,
     ) -> Result<bool> {
         let had_unobserved_stop = self.antigravity_unobserved_stop_for.is_some();
+        let input = self.launched_turn.clone();
         if !self.record_native_recovery_refusal(refusal) {
             return Ok(false);
         }
         let Some(run) = db.run_state(run_id)? else {
             return Ok(true);
         };
-        let restored_stop = had_unobserved_stop && self.antigravity_unobserved_stop_for.is_none();
+        let restored_stop = (had_unobserved_stop && self.antigravity_unobserved_stop_for.is_none())
+            || run.cancel_requested_at.is_some();
         let resume_available = (restored_stop || !refusal.capacity)
+            && !self.antigravity_replay_refused(input.as_deref())
+            && !self.native_replay_refused()
             && self.finalization_error().is_none()
             && self.output_error().is_none()
             && run.session_id.is_some();
@@ -854,7 +858,7 @@ impl RunCheckpoint {
             None
         };
         if resume_available || retry.is_some() {
-            let cancelled = restored_stop && run.cancel_requested_at.is_some();
+            let cancelled = resume_available && restored_stop && run.cancel_requested_at.is_some();
             db.change_run(
                 run_id,
                 crate::runs::RunChanges {
