@@ -102,7 +102,7 @@ impl Execution<'_> {
             let revision = self.admission_revision.clone();
             self.checkpoint
                 .decide(move |c, db| {
-                    owner.require_resume_identity(db, c, &revision)?;
+                    owner.require_resume_identity(db, c, Some(&revision))?;
                     c.native_resume_refused(prior);
                     Ok(())
                 })
@@ -268,6 +268,7 @@ impl Execution<'_> {
                 if native && code == Some(RESUME_DEADLINE_ELAPSED) {
                     *attempted = false;
                     record_refusal(*pending_wait).await?;
+                    *launch_claimed = false;
                     return Err(Error::conflict(
                         "The native continuation deadline or lease expired before dispatch.",
                     ));
@@ -307,6 +308,7 @@ impl Execution<'_> {
                     deadline: now().saturating_add(budget.as_millis() as i64),
                 });
                 record_refusal(*pending_wait).await?;
+                *launch_claimed = false;
                 // Only an actual submission allocates a durable dispatch ID.
                 // Dry readiness checks preserve the same request without growing
                 // the refusal ledger while a workspace is paused.
@@ -374,10 +376,18 @@ impl Execution<'_> {
             let id = self.id.clone();
             let has_session = self.run["sessionId"].is_string();
             let revision = self.admission_revision.clone();
+            let unsent_wait = launch_claimed && wait_input.is_some() && !attempted;
             self.checkpoint
                 .decide(move |c, db| {
-                    if native {
-                        owner.require_resume_identity(db, c, &revision)?;
+                    if unsent_wait {
+                        owner.rollback_unsent_wait_launch(
+                            db,
+                            c,
+                            native.then_some(wire_turn.as_str()),
+                            pending_wait,
+                        )?;
+                    } else if native {
+                        owner.require_resume_identity(db, c, Some(&revision))?;
                         // Preserve a proved storage wait across a transient
                         // authorization failure. Before any refusal the
                         // regular known-unsent recovery still applies.
@@ -1181,8 +1191,13 @@ impl Execution<'_> {
                 }).await?;
                 wait_start_claimed = wait_at_start;
             }
-            if wait_start_claimed && self.stopping() {
-                return Err(Error::conflict("Execution stopped before launch."));
+            if wait_start_claimed {
+                return tokio::select! {
+                    biased;
+                    () = self.cancel.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
+                    () = self.s.shutdown.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
+                    result = child.start(launch.prompt) => result,
+                };
             }
             child.start(launch.prompt).await
         };

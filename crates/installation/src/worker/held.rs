@@ -12,7 +12,7 @@ tokio::task_local! {
 
 use super::{
     Worker,
-    checkpoint::{HeldEnvironment, RunCheckpoint, Settled},
+    checkpoint::{HeldEnvironment, NativeResume, RunCheckpoint, Settled},
 };
 use crate::{
     config::now,
@@ -447,10 +447,12 @@ impl Observation {
         &self,
         db: &Db<'_>,
         saved: &RunCheckpoint,
-        admission_revision: &Value,
+        admission_revision: Option<&Value>,
     ) -> Result<()> {
         let run = crate::error::required(db.run(&self.run)?, "Run not found")?;
-        crate::environment_expiration::require_admission_revision(&run, admission_revision)?;
+        if let Some(revision) = admission_revision {
+            crate::environment_expiration::require_admission_revision(&run, revision)?;
+        }
         let same_hold = saved
             .held_environment
             .as_ref()
@@ -462,6 +464,34 @@ impl Observation {
             return Err(Error::conflict(
                 "The observed environment ended or changed.",
             ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn rollback_unsent_wait_launch(
+        &self,
+        db: &Db<'_>,
+        saved: &mut RunCheckpoint,
+        native_turn: Option<&str>,
+        native_prior: Option<NativeResume>,
+    ) -> Result<()> {
+        // Retirement changes the admission revision before stopping the
+        // worker. The exact old hold can still prove its dispatch was unsent.
+        self.require_resume_identity(db, saved, None)?;
+        let changed = || Error::conflict("The prepared continuation changed.");
+        let turn = self.execution.as_str().ok_or_else(changed)?;
+        if saved.launched_turn.as_deref() != Some(turn)
+            || native_turn.is_some_and(|wire| {
+                !matches!(saved.native_resume, Some(NativeResume::Dispatched { .. }))
+                    || saved.native_recovery_turn.as_deref() != Some(wire)
+            })
+        {
+            return Err(changed());
+        }
+        if native_turn.is_some() {
+            saved.native_resume_refused(native_prior);
+        } else {
+            saved.launched_turn = saved.launched_turn_before.take();
         }
         Ok(())
     }
@@ -571,7 +601,7 @@ async fn observe_with_retry(
         Some(attempt),
         "environment",
         &request.request(),
-        None,
+        RequestControl::default(),
         async || retry.check_running(s),
     )
     .await;
@@ -595,7 +625,7 @@ async fn observe_with_retry(
                 Some(attempt),
                 "environment",
                 &request.request(),
-                None,
+                RequestControl::default(),
                 async || {
                     retry.authorize(s, run).await?;
                     if Instant::now() >= deadline {
@@ -1002,7 +1032,7 @@ pub(crate) async fn request_bound(
         expected_attempt,
         "environment",
         request,
-        None,
+        RequestControl::default(),
         async || Ok(()),
     )
     .await
@@ -1021,7 +1051,7 @@ pub(super) async fn request_disk_receipt(
         Some(expected_attempt),
         NATIVE_DISK_RECEIPTS_PATH,
         request,
-        None,
+        RequestControl::default(),
         async || Ok(()),
     )
     .await
@@ -1150,7 +1180,10 @@ pub(super) async fn resume_readiness(
         Some(attempt),
         NATIVE_RESUME_READINESS_PATH,
         &request,
-        Some(cancel),
+        RequestControl {
+            cancel: Some(cancel),
+            attempted: None,
+        },
         async || Ok(()),
     )
     .await
@@ -1171,14 +1204,19 @@ pub(super) async fn request_tracking_dispatch(
         Some(expected_attempt),
         "environment",
         request,
-        cancel,
-        async || {
-            authorize().await?;
-            *attempted = true;
-            Ok(())
+        RequestControl {
+            cancel,
+            attempted: Some(attempted),
         },
+        authorize,
     )
     .await
+}
+
+#[derive(Default)]
+struct RequestControl<'a> {
+    cancel: Option<&'a CancellationToken>,
+    attempted: Option<&'a mut bool>,
 }
 
 async fn request_after_preparation(
@@ -1187,7 +1225,7 @@ async fn request_after_preparation(
     expected_attempt: Option<&str>,
     route: &str,
     request: &crate::background_jobs::protocol::Request,
-    cancel: Option<&CancellationToken>,
+    control: RequestControl<'_>,
     on_dispatch: impl AsyncFnOnce() -> Result<()>,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
     use crate::background_jobs::protocol::Request;
@@ -1214,13 +1252,20 @@ async fn request_after_preparation(
             ENVIRONMENT_REQUEST_TIMEOUT
         });
     on_dispatch().await?;
-    let response = environment_response(dispatch, id, attempt, request);
+    let RequestControl { cancel, attempted } = control;
+    let response = async move {
+        // A cancellation that wins before this future is polled leaves the
+        // request unsent even though the checkpoint was already published.
+        if let Some(attempted) = attempted {
+            *attempted = true;
+        }
+        environment_response(dispatch, id, attempt, request).await
+    };
     if let Some(cancel) = cancel {
-        // The dispatch marker has already committed. Let Stop proceed to the
-        // normal controller fence without waiting for the original HTTP reply.
         tokio::select! {
             biased;
             () = cancel.cancelled() => Err(Error::conflict("Execution stopped during native continuation.")),
+            () = s.shutdown.cancelled() => Err(Error::conflict("Execution stopped during retained continuation.")),
             result = response => result,
         }
     } else {

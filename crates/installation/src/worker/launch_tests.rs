@@ -148,6 +148,141 @@ fn explicit_session_restart_and_provider_switch_require_environment_fencing() {
 }
 
 #[tokio::test]
+async fn cancellation_before_the_controller_future_is_polled_keeps_the_request_unsent() {
+    use crate::background_jobs::protocol::Request;
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    let attempt = crate::config::id();
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.runner_id = Some(Some(attempt.clone()));
+    let checkpoint = Checkpoint::new(service.store.clone(), text(&run, "id").into(), saved);
+    checkpoint.persist().await.unwrap();
+
+    let request = Request::ResumeTurn {
+        request_id: "resume".into(),
+        turn_id: "resume".into(),
+        plan: json!({}),
+    };
+    let cancel = CancellationToken::new();
+    let mut attempted = false;
+    let error = super::super::held::request_tracking_dispatch(
+        &service,
+        &run,
+        &attempt,
+        &request,
+        &mut attempted,
+        Some(&cancel),
+        async || {
+            cancel.cancel();
+            Ok(())
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.status, 409);
+    assert!(!attempted);
+}
+
+#[tokio::test]
+async fn retirement_preserves_a_wait_whose_retained_launch_was_never_sent() {
+    use super::super::{checkpoint::NativeResume, held::Observation};
+    use crate::environment_expiration::{Expiration, request_in};
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    let run_id = text(&run, "id").to_owned();
+    let fixture_run = run_id.clone();
+    service.store.transaction(move |db| {
+        let run = &fixture_run;
+        let time = now();
+        let (attempt, job, queued, wire_turn) = (
+            crate::config::id(), crate::config::id(), crate::config::id(), crate::config::id(),
+        );
+        db.update_run_boundary(run, &json!({
+            "chatExecution": { "messageId": "previous", "text": "Finish the job" },
+        }))?;
+        let mut wakeup = json!({
+            "id": "wake", "messageId": "previous", "reason": "Wait", "seconds": 1,
+            "createdAt": time - 2_000, "wakeAt": time - 1_000,
+            "condition": { "type": "job_finished", "jobId": job },
+        });
+        let mut scheduled = db.conversation(run)?.unwrap();
+        scheduled.wakeup = Some(serde_json::from_value(wakeup.clone())?);
+        db.save_conversation(&scheduled)?;
+        let outcome = json!({
+            "state": "finished", "receiptObservedAt": time - 1_500, "receipt": {
+                "exitCode": 0, "elapsedMs": 1_200, "stopped": false, "timedOut": false,
+                "logTail": "job completed", "logTruncated": false,
+            },
+        });
+        db.0.execute(
+            "INSERT INTO background_jobs VALUES('fixture',?,?,?,'hash',?)",
+            rusqlite::params![run, attempt, job, outcome.to_string()],
+        )?;
+        let mut chat = db.conversation(run)?.unwrap();
+        let previous = db.run(run)?.unwrap();
+        crate::chats::continuation::request_takeover(db, &chat, &previous, time)?;
+        wakeup["observation"] = serde_json::to_value(
+            crate::waits::observation(db, run, &previous, time)?.unwrap(),
+        )?;
+        db.event(run, &EventKind::ChatWakeup, "", Some(&wakeup))?;
+        chat.wakeup = None;
+        db.save_conversation(&chat)?;
+        db.update_run_boundary(run, &json!({
+            "waitInputId": "wake", "chatExecution": { "messageId": "wake", "text": "Resume the wait" },
+        }))?;
+        db.put_message(&json!({
+            "id": queued, "chatId": run, "status": "queued", "mode": "queue",
+            "text": "Follow up afterwards", "createdAt": time,
+        }))?;
+        let current = db.run(run)?.unwrap();
+        let held = super::super::checkpoint::HeldEnvironment {
+            attempt: attempt.clone(), generation: "held".into(), expires_at: time + 60_000,
+        };
+        let owner = Observation::for_held(&current, &held);
+        let mut saved = RunCheckpoint::fresh(None);
+        saved.runner_id = Some(Some(attempt));
+        saved.held_environment = Some(held);
+        saved.record_launch(Some("previous".into()));
+        saved.record_launch(Some("wake".into()));
+        saved.native_resume = Some(NativeResume::Dispatched { deadline: time + 30_000 });
+        saved.native_recovery_turn = Some(wire_turn.clone());
+        saved.store_in(db, run)?;
+
+        assert!(request_in(
+            db, run, &Expiration::new(cairn_contracts::EnvironmentExpirationCause::NodeRevocation),
+            true,
+        )?);
+        let retirement = db.run(run)?.unwrap();
+        let revision = &current["environmentAdmissionRevision"];
+        assert_ne!(retirement["environmentAdmissionRevision"], *revision);
+        assert!(db.conversation(run)?.unwrap().wakeup.is_none());
+        let mut same_attempt = RunCheckpoint::load_in(db, run)?.unwrap();
+        assert!(owner.rollback_unsent_wait_launch(
+            db, &mut same_attempt, Some("different-turn"), None,
+        ).is_err());
+        owner.rollback_unsent_wait_launch(
+            db, &mut same_attempt, Some(&wire_turn), None,
+        )?;
+        same_attempt.store_in(db, run)?;
+        db.change_run(run, crate::runs::RunChanges {
+            status: Some(RunStatus::Cancelled), finished_at: Some(Some(time)),
+            ..Default::default()
+        })?;
+        Ok(())
+    }).await.unwrap();
+    service.detach_stopped_environments().await.unwrap();
+    let retired = service.chat_detail(&run_id).await.unwrap();
+    assert_eq!(retired["waitResume"]["state"], "environment_lost");
+    assert_eq!(
+        retired["wakeup"]["observation"]["jobResult"]["receipt"]["exitCode"],
+        0
+    );
+    assert_eq!(retired["messages"][0]["status"], "queued");
+}
+
+#[tokio::test]
 async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_storage_refusal() {
     use super::super::checkpoint::NativeResume;
     use crate::background_jobs::protocol::{Event, RESUME_PAUSED_BY_STORAGE, Request};
