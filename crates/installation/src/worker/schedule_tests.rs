@@ -4792,6 +4792,7 @@ async fn recovery_fences_a_claimed_wait_without_replaying_it() {
                         "runnerId": "attempt", "launched": true,
                         "launchedTurn": if dispatched { &wakeup } else { "previous" },
                         "completed": completed, "remainingMs": null,
+                        "terminalCode": completed.then_some(0),
                     }))?;
                     saved.store_in(db, &id)?;
                     let state = db.run_state(&id)?.unwrap();
