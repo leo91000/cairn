@@ -14,8 +14,9 @@ use tokio::io::AsyncWriteExt;
 #[tokio::test]
 async fn antigravity_probe_retry_only_survives_a_proven_capacity_rejection() {
     for capacity_rejection in [false, true] {
-        check_antigravity_probe_rejection(capacity_rejection).await;
+        check_antigravity_probe_rejection(capacity_rejection, false).await;
     }
+    check_antigravity_probe_rejection(true, true).await;
 }
 
 #[tokio::test]
@@ -403,7 +404,7 @@ async fn only_canonical_antigravity_start_rejection_can_restore_unsent_input() {
     }
 }
 
-async fn check_antigravity_probe_rejection(capacity_rejection: bool) {
+async fn check_antigravity_probe_rejection(capacity_rejection: bool, controller_receipt: bool) {
     let mut f = Fixture::new().await;
     let message = "probe-turn";
     f.service
@@ -418,6 +419,7 @@ async fn check_antigravity_probe_rejection(capacity_rejection: bool) {
         .update(|saved| {
             saved.runner_id = Some(Some("candidate-attempt".into()));
             saved.prepared = Some(Some(json!({ "backend": "native" })));
+            saved.antigravity_controller_turn = Some("wire-turn".into());
             saved.launched = Some(true);
             saved.launched_turn = Some(message.into());
             saved.antigravity_probe_retry =
@@ -432,28 +434,42 @@ async fn check_antigravity_probe_rejection(capacity_rejection: bool) {
     let started = f.checkpoint.snapshot().await;
     assert!(!started.retries_antigravity_without_session(Some(message)));
 
-    record(
-        &f.service,
-        &Output::new(
-            false,
-            json!({
-                "type": "runner.start_rejected",
-                "message": "No authorized node can accept this execution right now.",
-                "capacityRejection": capacity_rejection,
-            })
-            .to_string(),
-        ),
-        &f.checkpoint,
-        Attempt {
-            previously_launched: true,
-            ..Attempt::default()
-        },
-        &[],
-        &mut f.log_total,
-        &mut f.activity,
-    )
-    .await
-    .unwrap();
+    if controller_receipt {
+        let id = f.id.clone();
+        f.checkpoint.decide(move |saved, db| {
+            let attempt = "candidate-attempt";
+            let receipt = crate::runner::native_start_refusal(&json!({
+                "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
+                "NativeStartupRefusal": {
+                    "attemptId": attempt, "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                },
+            }), attempt).unwrap();
+            saved.record_controller_result(db, &id, attempt, Some(receipt))
+        }).await.unwrap();
+    } else {
+        record(
+            &f.service,
+            &Output::new(
+                false,
+                json!({
+                    "type": "runner.start_rejected",
+                    "message": "No authorized node can accept this execution right now.",
+                    "capacityRejection": capacity_rejection,
+                })
+                .to_string(),
+            ),
+            &f.checkpoint,
+            Attempt {
+                previously_launched: true,
+                ..Attempt::default()
+            },
+            &[],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+    }
 
     let durable = RunCheckpoint::load(&f.service.store, &f.id)
         .await

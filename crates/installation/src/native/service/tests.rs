@@ -1419,6 +1419,8 @@ async fn startup_waits_when_the_previous_attempt_still_owns_the_workspace() {
             .await
             .is_ok()
     );
+    erase_native_attempts(&controller, &run).await.unwrap();
+    assert!(controller.native_start_refusal(&id).await.is_none());
 }
 
 #[tokio::test]

@@ -56,7 +56,7 @@ pub(super) fn record_workspace_start_refusal(
     }
     let rejection = StartRejection {
         attempt: Attempt {
-            previously_launched: saved.launched_turn_before.is_some(),
+            previously_launched: saved.launched_before.unwrap_or(true),
             antigravity_adapter: saved.antigravity_controller_turn.is_some(),
         },
         message: super::held::native_workspace_wait_error().message,
@@ -81,6 +81,7 @@ fn record_start_rejection(
         && rejection.attempt.antigravity_adapter
         && saved.managed()
         && saved.launched_turn.as_deref() == Some(message_id);
+    let restored_stop = canonical_antigravity && saved.resolve_unobserved_antigravity_stop();
     let first_rejected = !rejection.attempt.previously_launched
         && without_session
         && (!rejection.attempt.antigravity_adapter
@@ -127,11 +128,14 @@ fn record_start_rejection(
         execution["recovery"] = false.into();
         db.update_run_boundary(id, &json!({ "chatExecution": execution }))?;
     }
-    if paid_retry_rejected && run["sessionId"].is_string() {
+    if (paid_retry_rejected || restored_stop) && run["sessionId"].is_string() {
+        let cancelled = restored_stop && !run["cancelRequestedAt"].is_null();
         db.change_run(
             id,
             crate::runs::RunChanges {
                 resume_available: Some(true),
+                error: cancelled.then_some(None),
+                summary: cancelled.then(|| "Run stopped. You can resume this conversation.".into()),
                 ..Default::default()
             },
         )?;
@@ -510,6 +514,7 @@ pub(super) async fn record(
                     {
                         if requires_input {
                             saved.antigravity_fresh_input_for = Some(message);
+                            saved.antigravity_unobserved_stop_for = None;
                             db.change_run(
                                 &id,
                                 crate::runs::RunChanges {

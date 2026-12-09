@@ -147,22 +147,26 @@ impl Controller {
         record_pending(&self.state, id, message).await
     }
 
+    pub(super) async fn native_start_refusal_owner(&self, id: &str) -> Result<Option<String>> {
+        let Some(bytes) =
+            read_attempt_evidence(&self.file(id, NATIVE_START_REFUSAL_FILE), 36, false).await?
+        else {
+            return Ok(None);
+        };
+        let owner = String::from_utf8(bytes).map_err(Error::internal)?;
+        uuid(&owner)?;
+        Ok(Some(owner))
+    }
+
     pub(super) async fn native_start_refusal(&self, id: &str) -> Option<Value> {
-        let reason = crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY;
-        let bytes = read_attempt_evidence(
-            &self.file(id, NATIVE_START_REFUSAL_FILE),
-            reason.len(),
-            false,
-        )
-        .await
-        .ok()
-        .flatten()?;
-        (bytes == reason.as_bytes()).then(|| {
-            json!({
-                "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
-                "NativeStartupRefusal": { "attemptId": id, "reason": reason },
-            })
-        })
+        self.native_start_refusal_owner(id).await.ok().flatten()?;
+        Some(json!({
+            "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
+            "NativeStartupRefusal": {
+                "attemptId": id,
+                "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+            },
+        }))
     }
 
     pub(super) async fn stopped_result(&self, id: &str) -> Value {

@@ -77,6 +77,9 @@ pub struct RunCheckpoint {
     pub(crate) retired_native_wake: Option<RetiredNativeWake>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launched: Option<bool>,
+    /// Whether a launch was already recorded before this candidate reported startup.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) launched_before: Option<bool>,
     /// The chat message (or wakeup) whose turn last launched a process, empty for a launch
     /// without one. A turn's own message the agent never received goes
     /// back to its author (ADR-0091).
@@ -163,6 +166,9 @@ pub struct RunCheckpoint {
     /// A terminated Antigravity turn with steering can only continue with a new input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_fresh_input_for: Option<String>,
+    /// Runner whose unconfirmed Stop provisionally required fresh input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) antigravity_unobserved_stop_for: Option<String>,
     /// Attempt whose adapter reported its input disposition on Stop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_stop_observed_for: Option<String>,
@@ -276,6 +282,8 @@ pub struct ControllerObservation {
 pub struct ControllerFailure {
     pub attempt: String,
     pub reason: crate::runner::TerminalReason,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub consumed: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -718,6 +726,7 @@ impl RunCheckpoint {
     }
 
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
+        self.launched_before = Some(self.launched());
         self.terminal_disk_failure_in_budget = None;
         self.native_resume = None;
         self.native_recovery_turn = None;
@@ -894,6 +903,20 @@ impl RunCheckpoint {
             return false;
         }
         self.antigravity_fresh_input_for = Some(turn.into());
+        self.antigravity_unobserved_stop_for = self.runner_id().map(str::to_owned);
+        true
+    }
+
+    pub(super) fn resolve_unobserved_antigravity_stop(&mut self) -> bool {
+        if self.antigravity_unobserved_stop_for.is_none()
+            || self.antigravity_unobserved_stop_for.as_deref() != self.runner_id()
+            || self.antigravity_fresh_input_for != self.launched_turn
+            || self.launched_turn == self.launched_turn_before
+        {
+            return false;
+        }
+        self.antigravity_fresh_input_for = None;
+        self.antigravity_unobserved_stop_for = None;
         true
     }
 
@@ -966,10 +989,23 @@ impl RunCheckpoint {
     }
 
     pub(super) fn native_workspace_rejected(&self) -> bool {
-        self.controller_failure.as_ref().is_some_and(|failure| {
+        self.native_workspace_refusal()
+            .is_some_and(|failure| !failure.consumed)
+    }
+
+    fn native_workspace_refusal(&self) -> Option<&ControllerFailure> {
+        self.controller_failure.as_ref().filter(|failure| {
             self.runner_id() == Some(failure.attempt.as_str())
                 && failure.reason == crate::runner::TerminalReason::NativeWorkspaceBusy
         })
+    }
+
+    pub(super) fn consume_native_workspace_refusal(&mut self) {
+        if self.native_workspace_refusal().is_some()
+            && let Some(failure) = &mut self.controller_failure
+        {
+            failure.consumed = true;
+        }
     }
 
     /// A relay status can infer success only for a completed environment.
@@ -1329,23 +1365,25 @@ impl RunCheckpoint {
                 "Execution attempt changed during observation.",
             ));
         }
-        self.terminal_code = Some(result.as_ref().map(|result| result.code));
         if result.as_ref().is_some_and(|result| {
             result.terminal_reason == Some(crate::runner::TerminalReason::NativeWorkspaceBusy)
         }) && self
             .prepared()
             .is_some_and(|plan| plan["backend"] == "native")
         {
-            if !self.native_workspace_rejected() {
+            if self.native_workspace_refusal().is_none() {
+                self.terminal_code = Some(Some(crate::runner::CONTROLLER_INTERRUPTED));
                 super::output::record_workspace_start_refusal(self, db, id)?;
                 self.output_interrupted = None;
                 self.controller_failure = Some(ControllerFailure {
                     attempt: attempt.to_owned(),
                     reason: crate::runner::TerminalReason::NativeWorkspaceBusy,
+                    consumed: false,
                 });
             }
             return Ok(());
         }
+        self.terminal_code = Some(result.as_ref().map(|result| result.code));
         if result
             .as_ref()
             .is_some_and(|result| result.physical_finalized && !result.finalization_failed)
@@ -1416,6 +1454,7 @@ impl RunCheckpoint {
             self.controller_failure = Some(ControllerFailure {
                 attempt: attempt.to_owned(),
                 reason,
+                consumed: false,
             });
             // The provider's earlier error remains authoritative. This adds
             // diagnostics without changing cancellation or controller retries.
@@ -1907,6 +1946,7 @@ impl Checkpoint {
                 saved.retry_cause = Some(cause);
                 if changes.antigravity_requires_fresh_input {
                     saved.antigravity_fresh_input_for = saved.launched_turn.clone();
+                    saved.antigravity_unobserved_stop_for = None;
                 }
                 saved.antigravity_probe_failed = changes.antigravity_probe_failed.then_some(true);
                 if provider_failure {

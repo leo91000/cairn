@@ -902,8 +902,11 @@ async fn decode_wait_response(response: reqwest::Response) -> Result<Value> {
 pub(crate) fn native_start_refusal(value: &Value, attempt: &str) -> Option<ControllerResult> {
     let refusal = &value["NativeStartupRefusal"];
     (value["StatusCode"] == super::CONTROLLER_INTERRUPTED
-        && value["FinalizationFailed"] != true
-        && value["PhysicalFinalized"] != true
+        && matches!(
+            value["FinalizationFailed"],
+            Value::Null | Value::Bool(false)
+        )
+        && matches!(value["PhysicalFinalized"], Value::Null | Value::Bool(false))
         && value["NativeCleanup"].is_null()
         && refusal["attemptId"].as_str() == Some(attempt)
         && refusal["reason"] == crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY)

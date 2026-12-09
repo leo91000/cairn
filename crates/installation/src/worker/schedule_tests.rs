@@ -143,11 +143,13 @@ async fn fixture_with_urls(
 
 #[tokio::test]
 async fn restart_refunds_the_last_paid_attempt_for_a_busy_native_workspace() {
-    check_busy_workspace_restart(true).await;
-    check_busy_workspace_restart(false).await;
+    check_busy_workspace_restart(true, false).await;
+    check_busy_workspace_restart(false, false).await;
+    check_busy_workspace_restart(false, true).await;
 }
 
-async fn check_busy_workspace_restart(receipt_from_wait: bool) {
+async fn check_busy_workspace_restart(receipt_from_wait: bool, stopped: bool) {
+    use crate::worker::checkpoint::Checkpoint;
     use axum::{
         Json, Router,
         extract::Path,
@@ -197,14 +199,21 @@ async fn check_busy_workspace_restart(receipt_from_wait: bool) {
                     "chatExecution": { "messageId": "next-input", "recovery": true },
                 }),
             )?;
-            RunCheckpoint::from_value(json!({
+            let mut saved = RunCheckpoint::from_value(json!({
                 "runnerId": saved_attempt, "prepared": { "backend": "native", "isolated": true },
                 "launched": true, "remainingMs": null, "controllerRecoveries": count,
                 "launchedTurn": "next-input", "launchedTurnBefore": "earlier-input",
                 "antigravityControllerTurn": "wire-turn",
                 "pendingPaidAdmission": { "attempt": saved_attempt, "controller": true },
-            }))?
-            .store_in(db, &id)?;
+            }))?;
+            if stopped {
+                assert!(saved.fence_unobserved_antigravity_stop(Some("next-input")));
+                crate::run_fixture::change_run_fixture(db, &id, &json!({
+                    "status": RunStatus::Cancelled, "cancelRequestedAt": 42, "resumeAvailable": false,
+                    "error": "Run stopped. Send a new message to continue.",
+                }))?;
+            }
+            saved.store_in(db, &id)?;
             Ok(())
         })
         .await
@@ -214,18 +223,28 @@ async fn check_busy_workspace_restart(receipt_from_wait: bool) {
         .await
         .unwrap();
     let state = service.store.run_state(&run).await.unwrap();
-    assert_eq!(state.status, RunStatus::Queued);
     assert_eq!(state.session_id.as_deref(), Some("saved-session"));
+    let saved = RunCheckpoint::load(&service.store, &run)
+        .await
+        .unwrap()
+        .unwrap();
+    if stopped {
+        assert_eq!(state.status, RunStatus::Cancelled);
+        assert!(state.resume_available);
+        assert!(state.error.is_none());
+        assert!(!saved.antigravity_replay_refused(Some("next-input")));
+        service.shutdown.cancel();
+        server.abort();
+        return;
+    }
+
+    assert_eq!(state.status, RunStatus::Queued);
     assert!(
         state
             .account_wait_reason
             .unwrap()
             .starts_with(CAPACITY_WAIT_REASON)
     );
-    let saved = RunCheckpoint::load(&service.store, &run)
-        .await
-        .unwrap()
-        .unwrap();
     assert_eq!(saved.controller_recoveries(), count);
     assert_eq!(
         saved.controller_recovery_reservation.as_deref(),
@@ -237,6 +256,40 @@ async fn check_busy_workspace_restart(receipt_from_wait: bool) {
     saved.authorize_antigravity_input(&mut plan, true).unwrap();
     assert_eq!(plan["antigravityInputNeverStarted"], true);
     assert!(workspace.join("work.txt").is_file());
+    assert!(!saved.native_workspace_rejected());
+    let id = run.clone();
+    let candidate = attempt.clone();
+    let saved = service.store.transaction(move |db| {
+        let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+        let repeated = crate::runner::native_start_refusal(&json!({
+            "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
+            "NativeStartupRefusal": {
+                "attemptId": candidate, "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+            },
+        }), &candidate);
+        saved.record_controller_result(db, &id, &candidate, repeated)?;
+        saved.store_in(db, &id)?;
+        Ok(saved)
+    }).await.unwrap();
+    let checkpoint = Checkpoint::new(service.store.clone(), run.clone(), saved);
+    super::super::execution::record_failure_fixture(
+        &service,
+        &checkpoint,
+        &CancellationToken::new(),
+        &Error::forbidden("Access to the project was revoked."),
+        &[],
+    )
+    .await
+    .unwrap();
+    recover(&service, &service.store.run(&run).await.unwrap())
+        .await
+        .unwrap();
+    let state = service.store.run_state(&run).await.unwrap();
+    assert_eq!(state.status, RunStatus::Failed);
+    assert_eq!(
+        state.error.as_deref(),
+        Some("Access to the project was revoked.")
+    );
     service.shutdown.cancel();
     server.abort();
 }

@@ -518,6 +518,8 @@ async fn record_failure_for_revision(
                     // This decision will write `current` again. Keep the Stop
                     // fence written by recovery even when it refused another launch.
                     current.antigravity_fresh_input_for = published.antigravity_fresh_input_for;
+                    current.antigravity_unobserved_stop_for =
+                        published.antigravity_unobserved_stop_for;
                     if may_resume {
                         current.controller_recoveries = published.controller_recoveries;
                         current.controller_recovery_reservation =

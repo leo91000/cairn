@@ -1348,8 +1348,10 @@ fn restore_workspace_wait(
         return Ok(false);
     };
     let at = now();
-    if !matches!(state.status, RunStatus::Queued | RunStatus::Failed)
-        || !state.recovery_pending
+    let mut saved = saved.clone();
+    saved.consume_native_workspace_refusal();
+    if !(state.status == RunStatus::Queued
+        || (state.status == RunStatus::Failed && state.recovery_pending))
         || state.cancel_requested_at.is_some()
         || saved
             .settled()
@@ -1359,10 +1361,10 @@ fn restore_workspace_wait(
             .recovery_deadline_ms
             .is_some_and(|deadline| at >= deadline)
     {
+        saved.store_in(db, id)?;
         return Ok(false);
     }
 
-    let mut saved = saved.clone();
     saved.settled = Some(None);
     let retry = saved.restore_capacity_rejection(&state);
     saved.capacity_retry_at = Some(
@@ -1537,7 +1539,11 @@ fn finish_recovery_in(
         if let Some(mut saved) = checkpoint.cloned() {
             // Stop can survive a manager restart while its relay disposition
             // does not. Settle that uncertainty before exposing Resume.
-            if saved.fence_unobserved_antigravity_stop(turn) {
+            let resolved_refusal = saved.native_workspace_rejected();
+            if resolved_refusal {
+                saved.consume_native_workspace_refusal();
+            }
+            if saved.fence_unobserved_antigravity_stop(turn) || resolved_refusal {
                 saved.store_in(db, id)?;
             }
             requires_fresh_input =

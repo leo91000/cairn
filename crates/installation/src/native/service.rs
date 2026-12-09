@@ -994,7 +994,7 @@ impl Controller {
                     // and concurrent starts are still fenced by admission.
                     atomic_write(
                         &self.file(id, NATIVE_START_REFUSAL_FILE),
-                        crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY.as_bytes(),
+                        text(&plan, "runId").as_bytes(),
                     )
                     .await?;
                 }
