@@ -1108,6 +1108,83 @@ async fn ready_wait_tracks_the_replacement_account_attempt() {
 }
 
 #[tokio::test]
+async fn exhausted_account_does_not_resubmit_an_already_started_wait() {
+    let mut fixture = Fixture::new().await;
+    let service = fixture.service.clone();
+    let original = claude_account(&service, 1).await;
+    let mut sent = message("Prepare the workspace and finish.");
+    sent["provider"] = "claude".into();
+    let chat = fixture.start_chat(sent.clone()).await;
+    let run = fixture.chat_run(&chat).await;
+    let completed = fixture.until_finished(&run).await;
+    assert_eq!(completed["status"], RunStatus::Succeeded);
+    assert_eq!(completed["accountId"], original);
+    let backup = claude_account(&service, 1).await;
+
+    let (wake, job) = (id(), id());
+    let created = now();
+    let wakeup = serde_json::from_value(json!({
+        "id": wake, "messageId": sent["id"], "reason": "fixture:spend-limit-in-wait",
+        "seconds": 30, "createdAt": created, "wakeAt": created + 30_000,
+        "condition": { "type": "job_finished", "jobId": job },
+    }))
+    .unwrap();
+    let (job_run, job_chat, job_id) = (run.clone(), chat.clone(), job.clone());
+    service
+        .store
+        .transaction(move |db| {
+            let outcome = json!({
+                "state": "finished", "receiptObservedAt": now(),
+                "receipt": {
+                    "exitCode": 0, "elapsedMs": 500, "stopped": false, "timedOut": false,
+                    "logTail": "measurement-complete", "logTruncated": false,
+                },
+            });
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES(?,?,'fixture-attempt',?,'fixture',?)",
+                rusqlite::params![id(), job_run, job_id, outcome.to_string()],
+            )?;
+            db.save_wakeup(&job_chat, Some(&wakeup))
+        })
+        .await
+        .unwrap();
+
+    let ended = fixture
+        .until(&run, |state| {
+            state["chatExecution"]["messageId"] == wake && finished(state)
+        })
+        .await;
+    let effects = Path::new(text(&completed, "workspace")).join("fixture-wait-effects");
+    assert_eq!(std::fs::read_to_string(effects).unwrap(), "effect\n");
+    assert_eq!(ended["status"], RunStatus::Failed, "{ended}");
+    assert_eq!(ended["resumeAvailable"], false);
+    assert_eq!(ended["workspace"], completed["workspace"]);
+    assert_eq!(ended["sessionId"], completed["sessionId"]);
+    let exhausted = text(&ended, "accountId");
+    assert!(exhausted == original || exhausted == backup);
+    let exhausted = service
+        .store
+        .account_fixture(exhausted)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(exhausted["exhausted"].is_object(), "{exhausted}");
+    let events = service
+        .store
+        .read(move |db| db.event_page(&run, 0, 100))
+        .await
+        .unwrap();
+    assert!(events.iter().any(|event| {
+        event.kind == cairn_contracts::EventKind::ChatWakeup
+            && event
+                .payload
+                .as_ref()
+                .is_some_and(|payload| payload.get().contains(&job))
+    }));
+    fixture.stop(false).await;
+}
+
+#[tokio::test]
 async fn claude_individual_spend_limit_waits_for_capacity_and_remains_cancellable() {
     let mut fixture = Fixture::new().await;
     let s = fixture.service.clone();

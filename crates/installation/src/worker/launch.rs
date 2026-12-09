@@ -1277,6 +1277,14 @@ impl Execution<'_> {
         if let Some(session) = session.as_ref()
             && self.may_switch_account(&exit)
         {
+            if saved.wait_launch_claimed(self.run) {
+                let account = self.account.as_ref().unwrap();
+                let model = text(&self.run["snapshot"]["agent"], "model");
+                s.accounts.exhausted(s, &account.account_id, model).await?;
+                return Err(Error::conflict(
+                    "Provider account exhausted before the wait continuation finished. Check its effects before repeating any work.",
+                ));
+            }
             if has_live_environment(&saved, self.retained, &workspace.env) {
                 // A failed provider turn must not implicitly replay jobs or
                 // resume a controller that account rotation would fence.

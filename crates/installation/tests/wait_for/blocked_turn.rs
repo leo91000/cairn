@@ -2640,6 +2640,10 @@ async fn restart_after_a_wait_dispatch_preserves_the_receipt_without_resubmittin
     assert_eq!(detail["run"]["sessionId"], "saved-session");
     assert_eq!(detail["run"]["workspace"], "/saved/workspace");
     assert_eq!(detail["run"]["resumeAvailable"], false);
+    assert_eq!(
+        detail["run"]["error"],
+        "The wait continuation was interrupted before completion was confirmed. Check its effects before repeating any work."
+    );
     assert!(f.resumed_observation().await.contains(&job));
     assert!(
         detail["messages"]

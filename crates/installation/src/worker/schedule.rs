@@ -1779,7 +1779,7 @@ fn finish_recovery_in(
         if checkpoint.wait_launch_claimed(&record.boundary) {
             let settled = Settled::failure(
                 RunStatus::Interrupted,
-                "The wait continuation was interrupted before completion was confirmed. +                 Check its effects and send a new message to continue.",
+                "The wait continuation was interrupted before completion was confirmed. Check its effects before repeating any work.",
             );
             db.change_run(id, settlement_changes(&settled))?;
             settled.publish_status(db, id)?;

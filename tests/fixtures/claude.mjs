@@ -992,6 +992,17 @@ else {
     }
 
     if (prompt.includes('fixture:spend-limit') || prompt.includes('Corrige le dialogue de révocation.')) {
+      if (prompt.includes('fixture:spend-limit-in-wait')) {
+        const effects = path.join(process.cwd(), 'fixture-wait-effects')
+        const replayed = existsSync(effects)
+        appendFileSync(effects, 'effect\n')
+        if (replayed) {
+          out(value)
+          complete('The wait was submitted again')
+          return
+        }
+      }
+
       const message = 'You\'ve hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)'
       out(value)
       out({ type: 'assistant', message: { id: 'saved-work', content: [{ type: 'text', text: 'Le paramètre details est placé avant action. Les modifications sont conservées ; je poursuis les vérifications.' }] } })
