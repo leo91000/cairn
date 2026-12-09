@@ -2131,6 +2131,7 @@ async fn queue_admission_honors_a_wait_restored_during_retirement() {
             db.save_conversation_boundary(&json!({
                 "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
                 "environmentExpired": true,
+                "nativeProvenanceUnknown": false,
                 "wakeup": {
                     "id": "wake", "messageId": "wake", "reason": "Wait", "seconds": 1,
                     "createdAt": 1, "wakeAt": 1001,
