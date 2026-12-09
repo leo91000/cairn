@@ -1473,6 +1473,142 @@ async fn confirmed_turn_keeps_success_when_finish_crosses_the_budget() {
 }
 
 #[tokio::test]
+async fn ambiguous_native_relay_exit_waits_for_exact_stop_proof_before_settling() {
+    use axum::{
+        Json, Router,
+        extract::Path as RoutePath,
+        http::StatusCode,
+        routing::{delete, post},
+    };
+    let app = Router::new()
+        .route("/runs/{id}/wait", post(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+        .route("/runs/{id}", delete(|RoutePath(attempt): RoutePath<String>| async move {
+            Json(json!({
+                "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
+                "NativeStartupRefusal": {
+                    "attemptId": if attempt == "00000000-0000-4000-8000-000000000001" { crate::config::id() } else { attempt },
+                    "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                },
+            }))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for (proof, timed_out) in [(true, false), (false, false), (true, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let (original, mut run) = preparation_fixture(root.path()).await;
+        let mut service = (*original).clone();
+        service.config.runner_url = url.clone();
+        let service = Arc::new(service);
+        let id = text(&run, "id").to_owned();
+        let attempt = if proof {
+            crate::config::id()
+        } else {
+            "00000000-0000-4000-8000-000000000001".to_owned()
+        };
+        let prepared = json!({ "backend": "native", "isolated": true });
+        let workspace = Workspace {
+            prepared: prepared.clone(),
+            state_home: root.path().into(),
+            env: Environment::new(),
+            mcp: json!({}),
+            authorization: crate::plugins::run_credentials::Authorization::new(
+                &service,
+                Authority::for_run(&service, &run).await.unwrap(),
+                &RunCredentials::default(),
+            ),
+        };
+        let count = super::super::execution::MAX_CONTROLLER_RECOVERIES;
+        let mut saved = RunCheckpoint::from_value(json!({
+            "prepared": prepared, "runnerId": attempt, "remainingMs": null, "launched": true,
+            "controllerRecoveries": count, "pendingPaidAdmission": { "attempt": attempt, "controller": true },
+        })).unwrap();
+        saved.record_relay_exit(Some(STOPPED), false);
+        saved.store(&service.store, &id).await.unwrap();
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+        let cancel = CancellationToken::new();
+        let sensitive = History::default();
+        super::super::execution::reconcile(&service, &checkpoint, &cancel)
+            .await
+            .unwrap();
+        let execution = Execution {
+            s: &service,
+            id: id.clone(),
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run: &mut run,
+            account: &mut None,
+            preparation: None,
+            cancel: &cancel,
+            checkpoint: &checkpoint,
+            sensitive: &sensitive,
+            observation: None,
+            provider: Provider::Codex,
+            directory: root.path().join("run"),
+            attempt_id: attempt.clone(),
+            reservation: None,
+            retained: false,
+            turn: String::new(),
+            output_probe: None,
+        };
+        execution
+            .finish(
+                &workspace,
+                &Exit {
+                    code: Some(STOPPED),
+                    timed_out,
+                    exhausted: false,
+                },
+                &checkpoint.snapshot().await,
+                true,
+            )
+            .await
+            .unwrap();
+        checkpoint
+            .fence(&service, &service.store.run(&id).await.unwrap())
+            .await
+            .unwrap();
+        let current = checkpoint.snapshot().await;
+        let updated_id = id.clone();
+        service
+            .store
+            .transaction(move |db| {
+                super::super::schedule::finish_recovery(db, &updated_id, Some(&current))
+            })
+            .await
+            .unwrap();
+        let run = service.store.run_state(&id).await.unwrap();
+        assert!(!run.recovery_pending);
+        if proof && !timed_out {
+            assert_eq!(run.status, RunStatus::Queued);
+            assert!(
+                run.account_wait_reason
+                    .unwrap()
+                    .starts_with(super::super::schedule::CAPACITY_WAIT_REASON)
+            );
+            let saved = RunCheckpoint::load(&service.store, &id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.controller_recoveries(), count);
+            assert_eq!(
+                saved.controller_recovery_reservation.as_deref(),
+                Some(attempt.as_str())
+            );
+        } else {
+            assert_eq!(run.status, RunStatus::Failed);
+            let error = if timed_out {
+                "Run exceeded its time limit."
+            } else {
+                "Process exited with status 143."
+            };
+            assert_eq!(run.error.as_deref(), Some(error));
+        }
+        service.shutdown.cancel();
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn confirmed_native_failure_survives_diagnostic_wait_without_hiding_a_real_timeout() {
     use crate::run_fixture::DbRunFixture;
     for (timed_out, terminal_disk_failure) in [

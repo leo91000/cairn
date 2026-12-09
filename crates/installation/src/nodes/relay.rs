@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 const MAX_CONCURRENT_COMMANDS: usize = 64;
 const FRAME_BYTES: usize = 65536;
 const MAX_PAYLOAD_BYTES: usize = 2_000_000;
+const MAX_START_REFUSAL_BYTES: usize = 1024;
 
 /// The response head, sent before any body frame.
 #[derive(Serialize)]
@@ -396,12 +397,34 @@ async fn forward(
         content_type: &content_type,
     };
     master.send(&head).await?;
+    let waited_attempt = path
+        .strip_prefix("/runs/")
+        .and_then(|v| v.strip_suffix("/wait"));
+    let mut native_terminal =
+        (native && waited_attempt.is_some() && response.status().is_success()).then(Vec::new);
     let mut sequence = 1u64;
     while let Some(bytes) = response
         .chunk()
         .await
         .map_err(|_| Error::unavailable("VM response interrupted."))?
     {
+        if let Some(record) = &mut native_terminal {
+            // Native waits may send whitespace keepalives before the terminal JSON.
+            let body = if record.is_empty() {
+                let first = bytes
+                    .iter()
+                    .position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+                    .unwrap_or(bytes.len());
+                &bytes[first..]
+            } else {
+                &bytes
+            };
+            if record.len() + body.len() <= MAX_START_REFUSAL_BYTES {
+                record.extend_from_slice(body);
+            } else {
+                native_terminal = None;
+            }
+        }
         for chunk in bytes.chunks(FRAME_BYTES) {
             let frame = Chunk {
                 id,
@@ -412,12 +435,17 @@ async fn forward(
             sequence += 1;
         }
     }
-    // Observation-only waits send a terminal frame without exporting a chat result.
-    if let Some(attempt) = path
-        .strip_prefix("/runs/")
-        .and_then(|v| v.strip_suffix("/wait"))
-    {
-        Executor::result(master.client, master.url, master.token, attempt).await?;
+    if let Some(attempt) = waited_attempt {
+        let refused = native_terminal
+            .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
+            .is_some_and(|receipt| {
+                crate::runner::native_start_refusal(&receipt, attempt).is_some()
+            });
+        // A refused start owns no result. Exporting could publish a previous
+        // result or fail before the receipt reaches the manager.
+        if !refused {
+            Executor::result(master.client, master.url, master.token, attempt).await?;
+        }
     }
     let end = End {
         id,
@@ -723,6 +751,67 @@ mod tests {
         assert_eq!(reply["status"], 503);
         assert_eq!(reply["id"], command["id"]);
         assert_eq!(reply["done"], true);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_wait_for_a_refused_native_start_delivers_the_receipt_and_end() {
+        use axum::{Json, Router, body::Body, extract::Path, http::StatusCode, routing::post};
+        let (replies, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new()
+            .route(
+                "/internal/nodes/reply",
+                post(move |Json(frame): Json<Value>| async move {
+                    replies.send(frame).unwrap();
+                    StatusCode::NO_CONTENT
+                }),
+            )
+            .route(
+                "/runs/{id}/wait",
+                post(move |Path(attempt): Path<String>| async move {
+                    let receipt = json!({
+                        "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
+                        "NativeStartupRefusal": {
+                            "attemptId": attempt, "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                        },
+                    })
+                    .to_string();
+                    let parts = [vec![b' '; 2048], receipt.as_bytes()[..20].to_vec(), receipt.into_bytes().split_off(20)];
+                    Body::from_stream(futures_util::stream::iter(parts.map(Ok::<_, std::io::Error>)))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let master = Master {
+            client: &http,
+            controller: &http,
+            url: &url,
+            token: "test-node",
+        };
+        let data = tempfile::tempdir().unwrap();
+        let executor = Arc::new(Executor::for_project_import(data.path().into()));
+        let attempt = crate::config::id();
+        let command = json!({
+            "id": crate::config::id(), "method": "POST",
+            "path": format!("/runs/{attempt}/wait"), "body": "",
+        });
+        // A refused start has no result to read or upload.
+        forward(&master, &url, "test-controller", &command, &executor)
+            .await
+            .unwrap();
+        assert_eq!(received.try_recv().unwrap()["status"], 200);
+        let mut bytes = Vec::new();
+        loop {
+            let frame = received.try_recv().unwrap();
+            if frame["done"] == true {
+                break;
+            }
+            bytes.extend(STANDARD.decode(frame["data"].as_str().unwrap()).unwrap());
+        }
+        let receipt = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert!(crate::runner::native_start_refusal(&receipt, &attempt).is_some());
         server.abort();
     }
 

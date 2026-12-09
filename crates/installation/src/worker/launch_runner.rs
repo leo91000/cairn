@@ -1624,6 +1624,20 @@ impl Execution<'_> {
             && (status == RunStatus::Succeeded || !native_replay_refused);
         let error =
             (!error.is_empty()).then(|| run_output::redact(&error, &self.sensitive.snapshot()));
+        // No authenticated wait result identifies this relay exit. Keep the
+        // outcome provisional until DELETE can prove whether startup occurred.
+        let pending_native_fence = status == RunStatus::Failed
+            && !exit.timed_out
+            && !exit.exhausted
+            && workspace.prepared["backend"] == "native"
+            && workspace.isolated()
+            && saved.runner_id().is_some()
+            && saved.held_environment.is_none()
+            && saved.terminal_code().is_none()
+            && !saved.completed()
+            && !saved.provider_failed()
+            && saved.output_error().is_none()
+            && saved.finalization_error().is_none();
         // A failed run's final status says why it ended when no earlier event did.
         let details = error
             .as_ref()
@@ -1664,6 +1678,30 @@ impl Execution<'_> {
                 } else {
                     status
                 };
+                if pending_native_fence
+                    && status == RunStatus::Failed
+                    && !expired
+                    && let Some(mut saved) = RunCheckpoint::load_in(db, &id)?
+                {
+                    saved.settled = Some(Some(super::super::checkpoint::Settled {
+                        status,
+                        summary: patch.summary,
+                        error: error.clone(),
+                        finished_at: Some(now()),
+                    }));
+                    saved.store_in(db, &id)?;
+                    db.change_run(
+                        &id,
+                        crate::runs::RunChanges {
+                            status: Some(RunStatus::Queued),
+                            recovery_pending: Some(true),
+                            finished_at: Some(None),
+                            resume_available: patch.resume_available,
+                            ..Default::default()
+                        },
+                    )?;
+                    return Ok(());
+                }
                 patch.status = Some(status);
                 if status == RunStatus::Cancelled
                     && let Some(mut saved) = RunCheckpoint::load_in(db, &id)?

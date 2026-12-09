@@ -911,7 +911,6 @@ impl RunCheckpoint {
         if self.antigravity_unobserved_stop_for.is_none()
             || self.antigravity_unobserved_stop_for.as_deref() != self.runner_id()
             || self.antigravity_fresh_input_for != self.launched_turn
-            || self.launched_turn == self.launched_turn_before
         {
             return false;
         }
@@ -1372,6 +1371,16 @@ impl RunCheckpoint {
             .is_some_and(|plan| plan["backend"] == "native")
         {
             if self.native_workspace_refusal().is_none() {
+                let already_restored = self.pending_paid_admission.as_ref().is_some_and(|paid| {
+                    paid.attempt == attempt && paid.controller && paid.capacity_refused
+                });
+                if self.has_controller_recovery_reservation() && !already_restored {
+                    // A transport failure may have reserved another recovery before
+                    // DELETE supplied the refusal. Only that provisional charge is undone.
+                    self.controller_recoveries =
+                        Some(self.controller_recoveries().saturating_sub(1));
+                    self.controller_recovery_reservation = None;
+                }
                 self.terminal_code = Some(Some(crate::runner::CONTROLLER_INTERRUPTED));
                 super::output::record_workspace_start_refusal(self, db, id)?;
                 self.output_interrupted = None;

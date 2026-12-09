@@ -1594,7 +1594,10 @@ fn finish_recovery_in(
             )?;
             return Ok(false);
         }
-        if checkpoint.native_workspace_rejected() && restore_workspace_wait(db, id, checkpoint)? {
+        if checkpoint.native_workspace_rejected()
+            && (restore_workspace_wait(db, id, checkpoint)?
+                || (current.status == RunStatus::Failed && !current.recovery_pending))
+        {
             return Ok(false);
         }
         if let Some(settled) = checkpoint.settled() {
