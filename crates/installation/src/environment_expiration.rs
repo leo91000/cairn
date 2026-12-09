@@ -694,6 +694,19 @@ impl Pending {
     }
 }
 
+// A durable launch claim can outlive the worker that wrote it. Retirement
+// keeps that checkpoint until the native controller has been fenced.
+fn unconfirmed_native_wait_start(
+    db: &Db<'_>,
+    run: &str,
+    turn: &str,
+) -> Result<Option<RunCheckpoint>> {
+    Ok(RunCheckpoint::load_in(db, run)?.filter(|checkpoint| {
+        checkpoint.launched_turn.as_deref() == Some(turn)
+            && checkpoint.native_start_outcome_unknown()
+    }))
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RetiredAttempt {
@@ -894,8 +907,9 @@ fn retirements(db: &Db<'_>, run: &str) -> Result<Vec<Retirement>> {
 }
 
 /// Detaches the environment immediately. A live worker retains its execution
-/// checkpoint solely to finish stopping; admission waits for that fence. Returns
-/// whether the caller must signal a live worker to stop.
+/// checkpoint solely to finish stopping. A native wait may also keep the
+/// checkpoint for its startup result after a manager restart. Returns whether
+/// the caller must signal a live worker to stop.
 pub(crate) fn request_in(
     db: &Db<'_>,
     run_id: &str,
@@ -957,7 +971,13 @@ pub(crate) fn request_in(
     let stopped = !run["cancelRequestedAt"].is_null();
     let mut expiration = expiration.clone();
     expiration.continue_turn &= !stopped && !had_wait;
-    if !live {
+    let fence_before_detaching =
+        if let Some(turn) = wait_input_turn.as_deref().filter(|_| !live && !stopped) {
+            unconfirmed_native_wait_start(db, run_id, turn)?.is_some()
+        } else {
+            false
+        };
+    if !live && !fence_before_detaching {
         detach_in(db, run_id, &expiration, expired_at)?;
         return Ok(false);
     }
@@ -1012,10 +1032,10 @@ pub(crate) fn request_in(
         },
     )?;
     db.put(PENDING, &serde_json::to_value(pending)?)?;
-    Ok(!finishing_native)
+    Ok(live && !finishing_native)
 }
 
-/// Applies an expiration recorded while its execution was still live.
+/// Applies a retirement once its previous execution can be detached.
 fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
     let Some(pending) = db.get(PENDING, run_id)? else {
         return Ok(());
@@ -1430,12 +1450,16 @@ impl Service {
             if self.worker.active.lock().await.contains_key(&run) {
                 continue;
             }
-            if !pending.cancelled
-                && let Some(turn) = pending.wait_input_turn.as_deref()
-                && let Some(checkpoint) = RunCheckpoint::load(&self.store, &run).await?
-                && checkpoint.launched_turn.as_deref() == Some(turn)
-                && checkpoint.native_start_outcome_unknown()
-            {
+            let checkpoint =
+                if let Some(turn) = pending.wait_input_turn.filter(|_| !pending.cancelled) {
+                    let id = run.clone();
+                    self.store
+                        .read(move |db| unconfirmed_native_wait_start(db, &id, &turn))
+                        .await?
+                } else {
+                    None
+                };
+            if let Some(checkpoint) = checkpoint {
                 // Before resetting the checkpoint, let the exact controller
                 // prove whether this continuation reached its provider.
                 if let Err(error) =

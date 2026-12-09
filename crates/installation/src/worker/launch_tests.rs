@@ -189,15 +189,26 @@ async fn cancellation_before_the_controller_future_is_polled_keeps_the_request_u
 
 #[tokio::test]
 async fn retirement_preserves_a_wait_whose_retained_launch_was_never_sent() {
-    assert_retirement_keeps_unstarted_wait(false).await;
+    assert_retirement_keeps_unstarted_wait(RetiringWaitLaunch::RetainedUnsent).await;
 }
 
 #[tokio::test]
 async fn retirement_observes_native_startup_refusal_before_resetting_the_checkpoint() {
-    assert_retirement_keeps_unstarted_wait(true).await;
+    assert_retirement_keeps_unstarted_wait(RetiringWaitLaunch::RefusedWhileOwned).await;
 }
 
-async fn assert_retirement_keeps_unstarted_wait(controller_refused_startup: bool) {
+#[tokio::test]
+async fn retirement_after_restart_observes_a_refusal_before_detaching_an_unowned_wait() {
+    assert_retirement_keeps_unstarted_wait(RetiringWaitLaunch::RefusedBeforeRestart).await;
+}
+
+enum RetiringWaitLaunch {
+    RetainedUnsent,
+    RefusedWhileOwned,
+    RefusedBeforeRestart,
+}
+
+async fn assert_retirement_keeps_unstarted_wait(case: RetiringWaitLaunch) {
     use super::super::{checkpoint::NativeResume, held::Observation};
     use crate::{
         attempt_fixture::DbAttemptFixture,
@@ -206,6 +217,8 @@ async fn assert_retirement_keeps_unstarted_wait(controller_refused_startup: bool
     use axum::{Json, Router, extract::Path as RoutePath, routing::delete};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    let controller_refused_startup = !matches!(case, RetiringWaitLaunch::RetainedUnsent);
+    let restarted = matches!(case, RetiringWaitLaunch::RefusedBeforeRestart);
     let root = tempfile::tempdir().unwrap();
     let (service, run) = preparation_fixture(root.path()).await;
     let fence_requests = Arc::new(AtomicUsize::new(0));
@@ -293,6 +306,13 @@ async fn assert_retirement_keeps_unstarted_wait(controller_refused_startup: bool
         }
         saved.store_in(db, run)?;
 
+        if restarted {
+            db.change_run(run, crate::runs::RunChanges {
+                status: Some(RunStatus::Queued), recovery_pending: Some(true),
+                ..Default::default()
+            })?;
+            return Ok(());
+        }
         assert!(request_in(
             db, run, &Expiration::new(cairn_contracts::EnvironmentExpirationCause::NodeRevocation),
             true,
@@ -317,6 +337,16 @@ async fn assert_retirement_keeps_unstarted_wait(controller_refused_startup: bool
         })?;
         Ok(())
     }).await.unwrap();
+    if restarted {
+        service
+            .expire_environment(
+                &run_id,
+                Expiration::new(cairn_contracts::EnvironmentExpirationCause::NodeRevocation),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+    }
     service.detach_stopped_environments().await.unwrap();
     assert_eq!(
         fence_requests.load(Ordering::SeqCst),
