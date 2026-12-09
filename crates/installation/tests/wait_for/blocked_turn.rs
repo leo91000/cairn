@@ -983,13 +983,19 @@ async fn a_revoked_node_preserves_the_accepted_wait_during_preparation() {
 
 #[tokio::test]
 async fn remote_node_revocation_keeps_a_wait_when_startup_proof_cannot_be_read() {
-    revoke_node_before_accepted_resume_starts(RevokedWaitStage::UnconfirmedStartup).await;
+    revoke_node_before_accepted_resume_starts(RevokedWaitStage::UnconfirmedStartup("native")).await;
+}
+
+#[tokio::test]
+async fn remote_vm_revocation_keeps_a_wait_when_startup_proof_cannot_be_read() {
+    revoke_node_before_accepted_resume_starts(RevokedWaitStage::UnconfirmedStartup("firecracker"))
+        .await;
 }
 
 enum RevokedWaitStage {
     Queued,
     Preparing,
-    UnconfirmedStartup,
+    UnconfirmedStartup(&'static str),
 }
 
 async fn revoke_node_before_accepted_resume_starts(stage: RevokedWaitStage) {
@@ -997,7 +1003,7 @@ async fn revoke_node_before_accepted_resume_starts(stage: RevokedWaitStage) {
     use common::node_fixture::StoreNodeFixture;
 
     let mut f = Fixture::new().await;
-    let unconfirmed = matches!(stage, RevokedWaitStage::UnconfirmedStartup);
+    let unconfirmed = matches!(stage, RevokedWaitStage::UnconfirmedStartup(_));
     let manager = if unconfirmed {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         Arc::make_mut(&mut f.s).config.public_url =
@@ -1048,7 +1054,7 @@ async fn revoke_node_before_accepted_resume_starts(stage: RevokedWaitStage) {
         )
         .await
         .unwrap();
-    if unconfirmed {
+    if let RevokedWaitStage::UnconfirmedStartup(backend) = stage {
         let attempt = id();
         f.s.store
             .put_attempt_fixture(json!({
@@ -1061,7 +1067,7 @@ async fn revoke_node_before_accepted_resume_starts(stage: RevokedWaitStage) {
                 &f.run,
                 json!({
                     "nodeId": node, "runnerId": attempt, "launched": true, "launchedTurn": wakeup,
-                    "prepared": { "backend": "native", "isolated": true },
+                    "prepared": { "backend": backend, "isolated": true },
                 }),
             )
             .await

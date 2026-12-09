@@ -40,6 +40,7 @@ struct StartRejection {
     capacity: bool,
     native_preparation: bool,
     native_workspace: bool,
+    native_lease: bool,
 }
 
 pub(super) fn record_workspace_start_refusal(
@@ -64,6 +65,7 @@ pub(super) fn record_workspace_start_refusal(
         capacity: true,
         native_preparation: true,
         native_workspace: true,
+        native_lease: false,
     };
     record_start_rejection(saved, db, id, rejection)
 }
@@ -85,14 +87,17 @@ fn record_start_rejection(
         && saved.launched_turn.as_deref() == Some(message_id);
     // The controller can refuse the new native admission before dispatching
     // a staged wait, even if a previous turn already used this conversation.
-    let wait_capacity_refused = rejection.native_preparation
-        && rejection.capacity
-        && saved.start_rejected != Some(true)
+    let native_plan = saved
+        .prepared()
+        .is_some_and(|plan| plan["backend"] == "native");
+    let wait_start_refused = native_plan
+        && (rejection.native_lease || (rejection.native_preparation && rejection.capacity))
         && run["waitInputId"].as_str() == Some(message_id);
-    let native_input_refused = (rejection.native_workspace || wait_capacity_refused)
-        && saved
-            .prepared()
-            .is_some_and(|plan| plan["backend"] == "native")
+    if wait_start_refused && saved.start_rejected == Some(true) {
+        return Ok(());
+    }
+    let native_input_refused = native_plan
+        && (rejection.native_workspace || wait_start_refused)
         && saved.launched_turn.as_deref() == Some(message_id);
     let recovered_deadline = match saved.native_resume {
         Some(super::checkpoint::NativeResume::Dispatched { deadline }) if native_input_refused => {
@@ -121,7 +126,8 @@ fn record_start_rejection(
             paid.provider_cause.is_some() && saved.runner_id() == Some(paid.attempt.as_str())
         });
 
-    saved.start_rejected = Some(!rejection.attempt.antigravity_adapter || rejection.capacity);
+    saved.start_rejected =
+        Some(!rejection.attempt.antigravity_adapter || rejection.capacity || wait_start_refused);
     saved.native_preparation_refused_at = (recovered_deadline.is_some()
         || (first_rejected
             && rejection.capacity
@@ -581,6 +587,7 @@ pub(super) async fn record(
             capacity: event["capacityRejection"] == true,
             native_preparation: event["nativePreparationRefusal"] == true,
             native_workspace: event["nativeWorkspaceRefusal"] == true,
+            native_lease: event["nativeLeaseRefusal"] == true,
         };
         let id = id.to_owned();
         checkpoint

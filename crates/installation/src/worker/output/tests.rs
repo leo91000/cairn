@@ -551,7 +551,12 @@ async fn managed_antigravity_stop_requires_disposition_before_resume() {
 async fn native_admission_refusal_during_retirement_releases_only_the_current_wait_launch() {
     use crate::environment_expiration::{Expiration, request_in};
 
-    for prior in ["earlier-input", "wake"] {
+    for (prior, lease_refusal) in [
+        ("earlier-input", false),
+        ("wake", false),
+        ("earlier-input", true),
+        ("wake", true),
+    ] {
         let mut f = Fixture::new().await;
         let (run_id, chat_id) = (f.id.clone(), f.chat_id.clone());
         f.service.store.transaction(move |db| {
@@ -613,8 +618,14 @@ async fn native_admission_refusal_during_retirement_releases_only_the_current_wa
                     false,
                     json!({
                         "type": "runner.start_rejected",
-                        "message": crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
-                        "capacityRejection": true, "nativePreparationRefusal": true,
+                        "message": if lease_refusal {
+                            "Native execution lease is missing or expired."
+                        } else {
+                            crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED
+                        },
+                        "capacityRejection": !lease_refusal,
+                        "nativePreparationRefusal": !lease_refusal,
+                        "nativeLeaseRefusal": lease_refusal,
                     })
                     .to_string(),
                 ),

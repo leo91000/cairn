@@ -696,21 +696,26 @@ impl Pending {
             && run["status"] != RunStatus::Succeeded
             && checkpoint
                 .as_ref()
-                .is_some_and(RunCheckpoint::native_start_outcome_unknown);
+                .is_some_and(RunCheckpoint::managed_start_outcome_unknown);
         Ok((launched != Some(turn) || unconfirmed_revocation).then_some(turn))
     }
 }
 
 // A durable launch claim can outlive the worker that wrote it. Retirement
-// keeps that checkpoint until the native controller has been fenced.
-fn unconfirmed_native_wait_start(
+// keeps that checkpoint until the controller has been fenced.
+fn unconfirmed_wait_start(
     db: &Db<'_>,
     run: &str,
     turn: &str,
+    cause: Cause,
 ) -> Result<Option<RunCheckpoint>> {
     Ok(RunCheckpoint::load_in(db, run)?.filter(|checkpoint| {
         checkpoint.launched_turn.as_deref() == Some(turn)
-            && checkpoint.native_start_outcome_unknown()
+            && if cause == Cause::NodeRevocation {
+                checkpoint.managed_start_outcome_unknown()
+            } else {
+                checkpoint.native_start_outcome_unknown()
+            }
     }))
 }
 
@@ -914,7 +919,7 @@ fn retirements(db: &Db<'_>, run: &str) -> Result<Vec<Retirement>> {
 }
 
 /// Detaches the environment immediately. A live worker retains its execution
-/// checkpoint solely to finish stopping. A native wait may also keep the
+/// checkpoint solely to finish stopping. A managed wait may also keep the
 /// checkpoint for its startup result after a manager restart. Returns whether
 /// the caller must signal a live worker to stop.
 pub(crate) fn request_in(
@@ -980,7 +985,7 @@ pub(crate) fn request_in(
     expiration.continue_turn &= !stopped && !had_wait;
     let fence_before_detaching =
         if let Some(turn) = wait_input_turn.as_deref().filter(|_| !live && !stopped) {
-            unconfirmed_native_wait_start(db, run_id, turn)?.is_some()
+            unconfirmed_wait_start(db, run_id, turn, expiration.cause)?.is_some()
         } else {
             false
         };
@@ -1463,8 +1468,9 @@ impl Service {
             let checkpoint =
                 if let Some(turn) = pending.wait_input_turn.filter(|_| !pending.cancelled) {
                     let id = run.clone();
+                    let cause = pending.expiration.cause;
                     self.store
-                        .read(move |db| unconfirmed_native_wait_start(db, &id, &turn))
+                        .read(move |db| unconfirmed_wait_start(db, &id, &turn, cause))
                         .await?
                 } else {
                     None
@@ -1476,7 +1482,7 @@ impl Service {
                     crate::recovery::fence_attempt(self, &pending.environment, Some(&checkpoint))
                         .await
                 {
-                    tracing::warn!(run_id = %run, status = error.status, "Native wait continuation fence pending");
+                    tracing::warn!(run_id = %run, status = error.status, "Wait continuation fence pending");
                     continue;
                 }
             }

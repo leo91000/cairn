@@ -1036,6 +1036,11 @@ impl RunCheckpoint {
     pub(crate) fn native_start_outcome_unknown(&self) -> bool {
         self.prepared()
             .is_some_and(|plan| plan["backend"] == "native")
+            && self.managed_start_outcome_unknown()
+    }
+
+    pub(crate) fn managed_start_outcome_unknown(&self) -> bool {
+        self.managed()
             && self.isolated()
             && self.runner_id().is_some()
             && self.held_environment.is_none()

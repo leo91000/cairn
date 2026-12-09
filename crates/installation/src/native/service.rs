@@ -942,7 +942,9 @@ impl Controller {
         }
         self.require_unstarted(id)?;
         if !self.leased(id).await {
-            return Err(Error::conflict(
+            return Err(Error::coded(
+                409,
+                crate::native::START_LEASE_EXPIRED,
                 "Native execution lease is missing or expired.",
             ));
         }
