@@ -263,15 +263,11 @@ fn fill_retired_job_outcomes(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) 
             timed_out.job_id = recorded.job_id;
             timed_out.job_result = recorded.job_result;
         } else {
-            let observed_at = recorded
-                .job_result
-                .as_ref()
-                .and_then(|outcome| outcome.0.get("receiptObservedAt"))
-                .and_then(Value::as_i64);
-            if deadline
-                .zip(observed_at)
-                .is_some_and(|(deadline, at)| at > deadline)
-            {
+            let late = deadline.is_some_and(|deadline| {
+                crate::worker::jobs::result_before(db, run, job, false, Some(deadline))
+                    .is_ok_and(|result| result.is_none())
+            });
+            if late {
                 recorded.state = "timed_out".into();
                 recorded.display = None;
                 recorded.condition = Some(WaitCondition::JobFinished {
