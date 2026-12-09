@@ -849,6 +849,8 @@ export function chatFixture() {
                 status: 'inProgress',
               }
               notify('item/started', { threadId: child, turnId: followup.id, item: tool })
+              notify('item/completed', { threadId: thread.id, item: waited })
+              notify('item/completed', { threadId: thread.id, item: closed })
               notify('item/completed', { threadId: thread.id, item: terminalActivity })
               notify('turn/completed', { threadId: child, turn: { ...childTurn, status: 'completed' } })
               notify('item/completed', { threadId: child, turnId: followup.id, item: { ...tool, status: 'completed', exitCode: 0 } })

@@ -757,7 +757,8 @@ fn authorized_wait_input(db: &Db<'_>, run: &Value) -> Result<Option<(String, Opt
 
 /// Authorizes the private observation staged in the execution plan. The
 /// prepared plan may outlive that authorization while its runner is starting.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct WaitInputAuthorization {
     wakeup_id: String,
     digest: Option<String>,

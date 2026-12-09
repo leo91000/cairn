@@ -173,6 +173,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         ShutdownDuringQuotaWait,
         ShutdownDuringFreeze,
         ShutdownDuringDispatchCommit,
+        ShutdownDuringWaitDispatchCommit,
         RevokeDuringPause,
         AuthorityUnavailableDuringQuotaWait,
         HoldReplacedDuringQuotaWait,
@@ -190,6 +191,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         Scenario::ShutdownDuringQuotaWait,
         Scenario::ShutdownDuringFreeze,
         Scenario::ShutdownDuringDispatchCommit,
+        Scenario::ShutdownDuringWaitDispatchCommit,
         Scenario::RevokeDuringPause,
         Scenario::AuthorityUnavailableDuringQuotaWait,
         Scenario::HoldReplacedDuringQuotaWait,
@@ -225,7 +227,10 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let quota_shutdown = matches!(scenario, Scenario::ShutdownDuringQuotaWait);
         let shutdown_while_waiting =
             quota_shutdown || matches!(scenario, Scenario::ShutdownDuringFreeze);
-        let shutdown_during_commit = matches!(scenario, Scenario::ShutdownDuringDispatchCommit);
+        let shutdown_during_wait_commit =
+            matches!(scenario, Scenario::ShutdownDuringWaitDispatchCommit);
+        let shutdown_during_commit = shutdown_during_wait_commit
+            || matches!(scenario, Scenario::ShutdownDuringDispatchCommit);
         let late_ack = matches!(scenario, Scenario::TimelyStartWithLateAcknowledgement);
         let quota_refusal = matches!(
             scenario,
@@ -342,6 +347,13 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                             }
                             return Json(Event::Accepted { request_id }).into_response();
                         }
+                        if shutdown_during_wait_commit {
+                            requests.fetch_add(1, Ordering::SeqCst);
+                            let Request::ResumeTurn { request_id, .. } = request else {
+                                panic!("expected a retained wait continuation");
+                            };
+                            return Json(Event::Accepted { request_id }).into_response();
+                        }
                         requested.cancel();
                         std::future::pending::<Response>().await
                     }
@@ -368,6 +380,37 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 .await
                 .unwrap();
         }
+        let wait_input = if shutdown_during_wait_commit {
+            let run_id = id.clone();
+            let (current, wait_input) =
+                service
+                    .store
+                    .transaction(move |db| {
+                        db.update_run_boundary(&run_id, &json!({
+                    "chatExecution": { "messageId": "message", "text": "Resume the wait" },
+                    "waitInputId": "message",
+                }))?;
+                        db.event(
+                            &run_id,
+                            &EventKind::ChatWakeup,
+                            "",
+                            Some(&json!({
+                                "id": "message", "reason": "Wait", "createdAt": 1,
+                                "wakeAt": 1001, "seconds": 1,
+                            })),
+                        )?;
+                        let mut run = db.run(&run_id)?.unwrap();
+                        let proof = crate::chats::continuation::append_wait_input(db, &mut run)?;
+                        Ok((run, proof))
+                    })
+                    .await
+                    .unwrap();
+            run = current;
+            assert!(wait_input.is_some());
+            wait_input
+        } else {
+            None
+        };
         if ack_lost || shutdown_while_waiting || authority_unavailable {
             service
                 .store
@@ -423,7 +466,9 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             checkpoint: &checkpoint,
             sensitive: &sensitive,
             observation: None,
-            provider: if stop_during_native && !stop_during_native_antigravity {
+            provider: if (stop_during_native && !stop_during_native_antigravity)
+                || shutdown_during_wait_commit
+            {
                 Provider::Claude
             } else {
                 Provider::Antigravity
@@ -469,7 +514,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             binary: String::new(),
             args: Vec::new(),
             prompt: String::new(),
-            wait_input: None,
+            wait_input,
         };
         let stop = async {
             if shutdown_while_waiting {
@@ -485,7 +530,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 }
                 return None;
             }
-            if native && !stop_during_native {
+            if (native && !stop_during_native) || shutdown_during_wait_commit {
                 return None;
             }
             let writer = if hold_preparation {

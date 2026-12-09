@@ -274,6 +274,7 @@ struct Chat<'a> {
     children: HashMap<String, String>,
     child_turns: HashMap<String, ChildTurns>,
     child_activity_boundaries: HashSet<(String, String, String)>,
+    collaboration_boundaries: HashSet<(String, bool)>,
     /// The latest context usage shown, so unchanged reports are not repeated.
     context: Option<ContextUsage>,
     /// Whether Codex reported a completed compaction during this execution.
@@ -424,7 +425,20 @@ impl Chat<'_> {
     /// for or listing subagents only refreshes those statuses.
     async fn collaboration(&mut self, item: Value, kind: &str, parent: Option<&str>) -> Result<()> {
         let tool = text(&item, "tool");
-        let spawned = item["type"] == "collabAgentToolCall" && tool == "spawnAgent";
+        let tool_call = item["type"] == "collabAgentToolCall";
+        let id = text(&item, "id");
+        // The states attached to a tool item were observed when that item ran.
+        // Replaying them must not settle or reopen a later child turn.
+        if tool_call
+            && !id.is_empty()
+            && matches!(kind, "item.started" | "item.completed")
+            && !self
+                .collaboration_boundaries
+                .insert((id.to_owned(), kind == "item.completed"))
+        {
+            return Ok(());
+        }
+        let spawned = tool_call && tool == "spawnAgent";
         if spawned {
             // The spawned thread is known once the call completes; the call's ID names the
             // subagent throughout.
@@ -1696,6 +1710,7 @@ async fn run_session(
         children: HashMap::new(),
         child_turns: HashMap::new(),
         child_activity_boundaries: HashSet::new(),
+        collaboration_boundaries: HashSet::new(),
         context: None,
         compacted: false,
         planning: false,

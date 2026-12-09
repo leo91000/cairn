@@ -277,6 +277,8 @@ struct RunnerPlan<'a> {
     storage: RunnerStorage<'a>,
     chat: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
+    wait_input_authorization: Option<&'a crate::chats::continuation::WaitInputAuthorization>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     requires_project_archives: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     full_native_seed: Option<bool>,

@@ -452,7 +452,7 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         )
         .await;
     }
-    let AuthorizedWorkspace { run, plan } = authorize(s, &node, attempt).await?;
+    let AuthorizedWorkspace { run, mut plan } = authorize(s, &node, attempt).await?;
     let root = s.config.data_dir.join("runs").join(text(&run, "id"));
     match *operation {
         "lease" => {
@@ -464,6 +464,11 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
             if input.body["credentialsOnly"] == true {
                 return Ok(Json(json!({ "credentialFiles": credential_files })).into_response());
             }
+            let wait_input = plan
+                .as_object_mut()
+                .and_then(|fields| fields.remove("waitInputAuthorization"))
+                .map(serde_json::from_value::<crate::chats::continuation::WaitInputAuthorization>)
+                .transpose()?;
             let mut descriptor = json!({ "plan": plan, "dataRoot": s.config.data_dir,
                 "credentialFiles": credential_files });
             if plan["backend"] == "native" && plan["fullNativeSeed"] != true {
@@ -476,6 +481,28 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
                     }
                     None => {}
                 }
+            }
+            if let Some(wait_input) = wait_input {
+                let run_id = text(&run, "id").to_owned();
+                s.store
+                    .read(move |db| {
+                        let tx = rusqlite::Transaction::new_unchecked(
+                            db.0,
+                            rusqlite::TransactionBehavior::Deferred,
+                        )?;
+                        let snapshot = crate::store::Db(&tx);
+                        let current =
+                            crate::error::required(snapshot.run(&run_id)?, "Run not found")?;
+                        if current["status"] != RunStatus::Running
+                            || !current["cancelRequestedAt"].is_null()
+                        {
+                            return Err(Error::forbidden("Remote execution scope expired."));
+                        }
+                        wait_input.authorize(&snapshot, &current)?;
+                        tx.commit()?;
+                        Ok(())
+                    })
+                    .await?;
             }
             Ok(Json(descriptor).into_response())
         }

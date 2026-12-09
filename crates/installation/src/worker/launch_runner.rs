@@ -62,7 +62,15 @@ impl Execution<'_> {
         }
         plan["mcpEnv"] = workspace.mcp["env"].clone();
         plan["turnId"] = self.turn.clone().into();
+        if let Some(proof) = &launch.wait_input {
+            plan["waitInputAuthorization"] = serde_json::to_value(proof)?;
+        } else if let Some(fields) = plan.as_object_mut() {
+            fields.remove("waitInputAuthorization");
+        }
         atomic_write(&plan_path, &serde_json::to_vec(&plan)?).await?;
+        if let Some(fields) = plan.as_object_mut() {
+            fields.remove("waitInputAuthorization");
+        }
         // The environment starts the turn as soon as it accepts it: unless it refuses, its
         // message may be read even if this launch fails before the runner client is recorded
         // (ADR-0091).
@@ -101,6 +109,7 @@ impl Execution<'_> {
                 .await
         };
         let dispatch = async |attempted: &mut bool,
+                              launch_claimed: &mut bool,
                               pending_wait: &mut Option<NativeResume>,
                               wire_turn: &mut String| {
             let clock = if native {
@@ -183,7 +192,7 @@ impl Execution<'_> {
                             &held.attempt,
                             &request,
                             attempted,
-                            native.then_some(self.cancel),
+                            (native || wait_input.is_some()).then_some(self.cancel),
                             async || {
                                 if !native && wait_input.is_none() {
                                     return Ok(());
@@ -231,10 +240,9 @@ impl Execution<'_> {
                                         Ok(())
                                     })
                                     .await?;
-                                if native {
-                                    // The writer may have waited through shutdown or the deadline.
-                                    require_dispatchable()?;
-                                }
+                                *launch_claimed = true;
+                                // The writer may have waited through shutdown or the deadline.
+                                require_dispatchable()?;
                                 Ok(())
                             },
                         );
@@ -326,23 +334,29 @@ impl Execution<'_> {
             }
         };
         let mut attempted = false;
+        let mut launch_claimed = false;
         let mut wire_turn = self.turn.clone();
         let mut pending_wait = saved
             .native_resume
             .filter(|resume| !matches!(resume, NativeResume::Dispatched { .. }));
-        let response = if antigravity && !native {
+        let response = if antigravity && !native && wait_input.is_none() {
             tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => Ok(None),
-                result = dispatch(&mut attempted, &mut pending_wait, &mut wire_turn) => result.map(Some),
+                result = dispatch(&mut attempted, &mut launch_claimed, &mut pending_wait, &mut wire_turn) => result.map(Some),
             }
         } else {
-            dispatch(&mut attempted, &mut pending_wait, &mut wire_turn)
-                .await
-                .map(Some)
+            dispatch(
+                &mut attempted,
+                &mut launch_claimed,
+                &mut pending_wait,
+                &mut wire_turn,
+            )
+            .await
+            .map(Some)
         };
         let refusal = match response {
-            Err(error) if native && !attempted => Some(error),
+            Err(error) if (native || launch_claimed) && !attempted => Some(error),
             Err(_) if antigravity && self.cancel.is_cancelled() => None,
             Err(error) => return Err(error),
             Ok(None) if !attempted => Some(Error::conflict("Execution stopped before launch.")),
@@ -697,7 +711,7 @@ impl Execution<'_> {
                 ).into();
             }
         }
-        let prompt = if resume.is_some() {
+        let prompt = if resume.is_some() && launch.wait_input.is_none() {
             launch.prompt.clone()
         } else {
             run_output::prompt(&context, false)
@@ -796,6 +810,7 @@ impl Execution<'_> {
                 policy: storage_policy,
             },
             chat,
+            wait_input_authorization: launch.wait_input.as_ref(),
             requires_project_archives: (prepared["backend"] == "native"
                 && placement["requiresProjectArchives"] == true)
                 .then_some(true),
@@ -1165,6 +1180,9 @@ impl Execution<'_> {
                     Ok(())
                 }).await?;
                 wait_start_claimed = wait_at_start;
+            }
+            if wait_start_claimed && self.stopping() {
+                return Err(Error::conflict("Execution stopped before launch."));
             }
             child.start(launch.prompt).await
         };
