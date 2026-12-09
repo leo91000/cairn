@@ -1339,6 +1339,96 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
         .await
 }
 
+fn settle_workspace_refusal(
+    db: &crate::store::Db<'_>,
+    id: &str,
+    saved: &RunCheckpoint,
+) -> Result<bool> {
+    let Some(state) = db.run_state(id)? else {
+        return Ok(false);
+    };
+    let at = now();
+    let mut saved = saved.clone();
+    saved.consume_native_workspace_refusal();
+    if !(state.status == RunStatus::Queued
+        || (state.status == RunStatus::Failed && state.recovery_pending))
+        || state.cancel_requested_at.is_some()
+        || saved
+            .settled()
+            .is_some_and(|outcome| outcome.status != RunStatus::Failed)
+    {
+        saved.store_in(db, id)?;
+        return Ok(false);
+    }
+    let active_deadline_elapsed = matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))
+        || saved
+            .recovery_deadline_ms
+            .is_some_and(|deadline| at >= deadline);
+    if active_deadline_elapsed
+        || saved
+            .native_resume
+            .is_some_and(super::checkpoint::NativeResume::preparation_expired)
+    {
+        let message = if active_deadline_elapsed {
+            "Run exceeded its time limit."
+        } else {
+            super::checkpoint::NativeResume::PREPARATION_EXPIRED
+        };
+        let timeout = Settled::failure(RunStatus::Failed, message);
+        let mut patch = timeout.run_changes();
+        if let Some(mut retry) = state.retry
+            && retry.next_attempt_at.take().is_some()
+        {
+            patch.retry = Some(Some(retry));
+        }
+        db.change_run(id, patch)?;
+        timeout.publish_status(db, id)?;
+        saved.settled = Some(Some(timeout));
+        saved.capacity_retry_at = None;
+        saved.provider_retry_reservation = None;
+        if let Some(paid) = &mut saved.pending_paid_admission {
+            paid.provider_cause = None;
+        }
+        saved.store_in(db, id)?;
+        return Ok(true);
+    }
+    saved.pause_recovery_budget(at);
+    saved.settled = Some(None);
+    let retry = saved.restore_capacity_rejection(&state);
+    saved.capacity_retry_at = Some(
+        saved
+            .capacity_retry_at
+            .filter(|retry| *retry > at)
+            .unwrap_or(at + super::execution::CONTROLLER_CAPACITY_RETRY_MS),
+    );
+    let detail = super::held::native_workspace_wait_error().message;
+    let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
+    if !state
+        .account_wait_reason
+        .as_deref()
+        .unwrap_or_default()
+        .starts_with(CAPACITY_WAIT_REASON)
+    {
+        db.event(id, &EventKind::Status, &reason, None)?;
+    }
+    db.change_run(
+        id,
+        crate::runs::RunChanges {
+            status: Some(RunStatus::Queued),
+            recovery_pending: Some(false),
+            finished_at: Some(None),
+            error: Some(None),
+            summary: Some(String::new()),
+            account_wait_reason: Some(Some(reason)),
+            account_required: Some(None),
+            retry: retry.map(Some),
+            ..Default::default()
+        },
+    )?;
+    saved.store_in(db, id)?;
+    Ok(true)
+}
+
 fn recovery_observation_limit(deadline: Option<i64>) -> Duration {
     deadline.map_or(Duration::from_secs(5), |deadline| {
         Duration::from_millis(deadline.saturating_sub(now()).clamp(0, 5000) as u64)
@@ -1471,13 +1561,38 @@ fn finish_recovery_in(
         saved.store_in(db, id)?;
         published = Some(saved);
     }
-    let checkpoint = published.as_ref().or(checkpoint);
+    let mut event_checkpoint = published
+        .as_ref()
+        .or(checkpoint)
+        .filter(|saved| saved.pending_native_start_error.is_some())
+        .cloned();
+    if let Some(saved) = &mut event_checkpoint
+        && let Some(message) = saved.pending_native_start_error.take()
+    {
+        saved.store_in(db, id)?;
+        if current.cancel_requested_at.is_none()
+            && !saved.native_workspace_rejected()
+            && !saved.native_recovery_capacity_refused()
+            && saved.terminal_code() != Some(0)
+            && saved.finalization_error().is_none()
+        {
+            db.event(id, &EventKind::Error, &message, None)?;
+        }
+    }
+    let checkpoint = event_checkpoint
+        .as_ref()
+        .or(published.as_ref())
+        .or(checkpoint);
     if current.cancel_requested_at.is_some() {
         let mut requires_fresh_input = false;
         if let Some(mut saved) = checkpoint.cloned() {
             // Stop can survive a manager restart while its relay disposition
             // does not. Settle that uncertainty before exposing Resume.
-            if saved.fence_unobserved_antigravity_stop(turn) {
+            let resolved_refusal = saved.native_workspace_rejected();
+            if resolved_refusal {
+                saved.consume_native_workspace_refusal();
+            }
+            if saved.fence_unobserved_antigravity_stop(turn) || resolved_refusal {
                 saved.store_in(db, id)?;
             }
             requires_fresh_input =
@@ -1528,6 +1643,12 @@ fn finish_recovery_in(
             )?;
             return Ok(false);
         }
+        if checkpoint.native_workspace_rejected()
+            && (settle_workspace_refusal(db, id, checkpoint)?
+                || (current.status == RunStatus::Failed && !current.recovery_pending))
+        {
+            return Ok(false);
+        }
         if let Some(settled) = checkpoint.settled() {
             let mut patch = settlement_changes(settled);
             if settled.status == RunStatus::Waiting {
@@ -1535,6 +1656,14 @@ fn finish_recovery_in(
                 patch.boundary = Some(json!({"outcome": null}));
             }
             db.change_run(id, patch)?;
+            if settled.pending_failure_event && current.recovery_pending {
+                settled.publish_status(db, id)?;
+                let mut saved = checkpoint.clone();
+                let mut published = settled.clone();
+                published.pending_failure_event = false;
+                saved.settled = Some(Some(published));
+                saved.store_in(db, id)?;
+            }
             return Ok(false);
         }
         let disk_failure_before_expiry = checkpoint.confirmed_disk_failure_before_expiry();
@@ -1636,6 +1765,29 @@ fn finish_recovery_in(
             db.change_run(id, settlement_changes(&settled))?;
             return Ok(false);
         }
+        if checkpoint.native_recovery_capacity_refused() && current.recovery_pending {
+            let mut saved = checkpoint.clone();
+            let at = now();
+            saved.pause_recovery_budget(at);
+            saved
+                .capacity_retry_at
+                .get_or_insert(at + super::execution::CONTROLLER_CAPACITY_RETRY_MS);
+            let reason = format!("{CAPACITY_WAIT_REASON} {}", saved.last_error());
+            saved.store_in(db, id)?;
+            db.change_run(
+                id,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Queued),
+                    recovery_pending: Some(false),
+                    finished_at: Some(None),
+                    error: Some(None),
+                    summary: Some(String::new()),
+                    account_wait_reason: Some(Some(reason)),
+                    ..Default::default()
+                },
+            )?;
+            return Ok(false);
+        }
         if !provider_paid
             && controller_budget_exhausted(
                 checkpoint,
@@ -1651,27 +1803,6 @@ fn finish_recovery_in(
             };
             let settled = Settled::failure(RunStatus::Failed, message);
             db.change_run(id, settlement_changes(&settled))?;
-            return Ok(false);
-        }
-        if checkpoint.native_recovery_capacity_refused() && current.recovery_pending {
-            let mut saved = checkpoint.clone();
-            saved
-                .capacity_retry_at
-                .get_or_insert_with(|| now() + super::execution::CONTROLLER_CAPACITY_RETRY_MS);
-            let reason = format!("{CAPACITY_WAIT_REASON} {}", saved.last_error());
-            saved.store_in(db, id)?;
-            db.change_run(
-                id,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Queued),
-                    recovery_pending: Some(false),
-                    finished_at: Some(None),
-                    error: Some(None),
-                    summary: Some(String::new()),
-                    account_wait_reason: Some(Some(reason)),
-                    ..Default::default()
-                },
-            )?;
             return Ok(false);
         }
     }

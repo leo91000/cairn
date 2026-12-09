@@ -618,6 +618,9 @@ fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Resu
         id,
         crate::runs::RunChanges {
             cancel_requested_at: Some(Some(now())),
+            // A queued owner can already have finished its final settlement.
+            // Keep Stop eligible for recovery after that owner releases its slot.
+            recovery_pending: (is_active && run.status == RunStatus::Queued).then_some(true),
             ..Default::default()
         },
     )?;

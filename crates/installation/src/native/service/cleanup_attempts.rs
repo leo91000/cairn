@@ -12,25 +12,22 @@ pub(super) async fn erase_native_attempts(controller: &Controller, run: &str) ->
     let mut identities = Vec::new();
     let mut entries = tokio::fs::read_dir(&controller.state).await?;
     while let Some(entry) = entries.next_entry().await? {
-        if entry
-            .path()
-            .extension()
-            .is_none_or(|extension| extension != "run")
-        {
+        let path = entry.path();
+        let kind = path.extension().and_then(|extension| extension.to_str());
+        if !matches!(kind, Some("run" | NATIVE_START_REFUSAL_FILE)) {
             continue;
         }
-        let id = entry
-            .path()
-            .file_stem()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let owner = match tokio::fs::read_to_string(entry.path()).await {
-            Ok(owner) => owner,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+        let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let owner = if kind == Some(NATIVE_START_REFUSAL_FILE) {
+            controller.native_start_refusal_owner(&id).await?
+        } else {
+            match tokio::fs::read_to_string(&path).await {
+                Ok(owner) => Some(owner),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            }
         };
-        if owner != run {
+        if owner.as_deref() != Some(run) {
             continue;
         }
         uuid(&id)?;
@@ -61,7 +58,7 @@ pub(super) async fn erase_native_attempts(controller: &Controller, run: &str) ->
             )
             .await,
         )?;
-        identities.push(entry.path());
+        identities.push(path);
         require_removed(tokio::fs::remove_dir_all(controller.state.join("roots").join(&id)).await)?;
         remove_environment_sockets(&controller.state.join("roots").join(&id)).await?;
         require_removed(

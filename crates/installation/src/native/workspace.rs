@@ -141,11 +141,20 @@ pub async fn execution_ownership(state: &Path, run: &str) -> Result<crate::file_
     super::cleanup::check(state, run)?;
     let root = directory(state, run)?;
     private_dir(&root).await?;
-    let owner = crate::file_lock::exclusive(
+    crate::file_lock::exclusive(
         &root.join("owner.lock"),
-        "Native workspace is still active.",
-    )?;
-    Ok(owner)
+        crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE,
+    )
+    .map_err(|error| {
+        if error.is_conflict() {
+            return Error::coded(
+                503,
+                crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                error.message,
+            );
+        }
+        error
+    })
 }
 
 #[cfg(test)]
