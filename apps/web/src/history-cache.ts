@@ -62,20 +62,17 @@ function valid(value: CachedHistory): boolean {
 
 // Saved conversations indexed by age and size for bounded eviction. Entries hold
 // conversations without the list or the chat's duplicated run, and the list apart.
-const DATABASE = 'cairn-history-v3'
-// Raise when the saved run, conversation or list shapes change: upgrading drops every
-// entry, list included, which pages rendered from before the change cannot read.
-// 2: deletion has no trash, and an expired environment is a flag.
-const SHAPE = 2
+// Use a new database for incompatible snapshots so a rolled-back client can
+// still open its own database at version 1.
+const DATABASE = 'cairn-history-v4'
 
 function db() {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DATABASE, SHAPE)
+    const request = indexedDB.open(DATABASE, 1)
     request.onupgradeneeded = () => {
-      if (request.result.objectStoreNames.contains('entries'))
-        request.result.deleteObjectStore('entries')
       const store = request.result.createObjectStore('entries', { keyPath: 'key' })
       store.createIndex('age', ['savedAt', 'size'])
+      indexedDB.deleteDatabase('cairn-history-v3')
     }
 
     request.onsuccess = () => resolve(request.result)

@@ -494,15 +494,32 @@ test('two independent clients follow deltas, recover offline, refresh mid-answer
   }
 })
 
-test('cached history survives reload before a delayed stream, then clear on logout', async ({ page, workspace }) => {
+test('cached history survives reload, allows a rollback cache to reopen, and clears on logout', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Cache persistence proof' })
   await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
+  const openPreviousCache = () => page.evaluate(() => new Promise<boolean>((resolve, reject) => {
+    let created = false
+    const request = indexedDB.open('cairn-history-v3', 1)
+    request.onupgradeneeded = () => {
+      created = true
+      const store = request.result.createObjectStore('entries', { keyPath: 'key' })
+      store.createIndex('age', ['savedAt', 'size'])
+    }
+
+    request.onsuccess = () => {
+      request.result.close()
+      resolve(created)
+    }
+
+    request.onerror = () => reject(request.error)
+  }))
+  expect(await openPreviousCache()).toBe(true)
   await authenticateWorkspace(page)
   await expect(page.locator('.activity-message').filter({ hasText: 'Cache persistence proof' }).first()).toBeVisible()
   const count = (current = false) => page.evaluate(({ chatId, current }) => new Promise<number>((resolve, reject) => {
-    const request = indexedDB.open('cairn-history-v3')
+    const request = indexedDB.open('cairn-history-v4')
     request.onsuccess = () => {
       const db = request.result
       const tx = db.transaction('entries', 'readonly')
@@ -516,6 +533,9 @@ test('cached history survives reload before a delayed stream, then clear on logo
     request.onerror = () => reject(request.error)
   }), { chatId: chat.id, current })
   await expect.poll(() => count(true)).toBe(1)
+  // The new client discards old snapshots. The previous client can still create
+  // a working cache at its original database version after a server rollback.
+  expect(await openPreviousCache()).toBe(true)
   const requests: string[] = []
   let release!: () => void
   const gate = new Promise<void>((resolve) => {
@@ -569,7 +589,7 @@ test('a cached run restores the reading offset while its stream is still connect
   await expect(page.getByRole('button', { name: 'Latest activity', exact: true })).toBeVisible()
   await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(300)
   await expect.poll(() => page.evaluate(() => new Promise<number>((resolve) => {
-    const request = indexedDB.open('cairn-history-v3')
+    const request = indexedDB.open('cairn-history-v4')
     request.onsuccess = () => {
       const db = request.result
       const tx = db.transaction('entries', 'readonly')
@@ -581,7 +601,7 @@ test('a cached run restores the reading offset while its stream is still connect
   // A previous visit may have cached "running" just before the run completed.
   await page.goto(workspacePath(`${workspace.url}/agents`))
   await page.evaluate(() => new Promise<void>((resolve, reject) => {
-    const request = indexedDB.open('cairn-history-v3')
+    const request = indexedDB.open('cairn-history-v4')
     request.onsuccess = () => {
       const db = request.result
       const tx = db.transaction('entries', 'readwrite')
@@ -673,7 +693,7 @@ test('following the latest output resumes a long backlog on the recent window, w
 
   const line = (i: number) => page.locator('.activity-message').filter({ hasText: `Resume line ${String(i).padStart(3, '0')}.` })
   const saved = () => page.evaluate(runId => new Promise<{ cursor: number, top?: number, follow?: boolean } | null>((resolve) => {
-    const open = indexedDB.open('cairn-history-v3')
+    const open = indexedDB.open('cairn-history-v4')
     open.onsuccess = () => {
       const db = open.result
       const tx = db.transaction('entries')
@@ -815,7 +835,7 @@ test('recent history loads older pages without moving the reader and survives a 
   await expect.poll(async () => {
     await scroller.evaluate(el => el.scrollTop = 0)
     return page.evaluate(runId => new Promise<boolean>((resolve) => {
-      const open = indexedDB.open('cairn-history-v3')
+      const open = indexedDB.open('cairn-history-v4')
       open.onsuccess = () => {
         const db = open.result
         const tx = db.transaction('entries')
@@ -832,7 +852,7 @@ test('recent history loads older pages without moving the reader and survives a 
   await page.getByRole('button', { name: 'Latest activity', exact: true }).click()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 349' })).toBeVisible()
   await expect.poll(() => page.evaluate(() => new Promise<number>((resolve) => {
-    const open = indexedDB.open('cairn-history-v3')
+    const open = indexedDB.open('cairn-history-v4')
     open.onsuccess = () => {
       const db = open.result
       const tx = db.transaction('entries')
