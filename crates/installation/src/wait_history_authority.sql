@@ -70,6 +70,13 @@ BEGIN
         ON CONFLICT(key) DO UPDATE SET data=excluded.data;
 END;
 
+CREATE TRIGGER IF NOT EXISTS wait_history_runs_delete AFTER DELETE ON runs
+BEGIN
+    INSERT INTO kv(key,data,expires)
+        VALUES('wait-history-authority-revision',json_quote(lower(hex(randomblob(16)))),NULL)
+        ON CONFLICT(key) DO UPDATE SET data=excluded.data;
+END;
+
 CREATE TRIGGER IF NOT EXISTS wait_history_conversation_lineage_update AFTER UPDATE OF requester_chat_id, requester_run_id ON conversation_lineage
 WHEN OLD.requester_chat_id IS NOT NEW.requester_chat_id OR OLD.requester_run_id IS NOT NEW.requester_run_id
 BEGIN

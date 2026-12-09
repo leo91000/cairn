@@ -1181,6 +1181,41 @@ pub(crate) fn record_members(db: &Db<'_>, owner: &mut Owner, run: &Value) -> Res
     record_group_members(db, run, wakeup)
 }
 
+/// Commit a ready any-group snapshot with its first observable job receipt.
+/// The caller still owns the receipt writer and its database transaction.
+pub(crate) fn record_any_job_observation(db: &Db<'_>, run_id: &str, job: &str) -> Result<()> {
+    let owner_id =
+        db.0.prepare_cached(
+            "SELECT c.id FROM conversations c JOIN durable_wakeups w ON w.chat_id=c.id
+         JOIN wait_conditions m ON m.wakeup_key=w.key
+         WHERE c.run_id=?1 AND c.lifecycle='active' AND w.group_mode='any' AND w.observation IS NULL
+           AND m.kind='job_finished' AND m.condition_type=?2 LIMIT 1",
+        )?
+        .query_row(params![run_id, job], |row| row.get::<_, String>(0))
+        .optional()?;
+    let Some(owner_id) = owner_id else {
+        return Ok(());
+    };
+    let (Some(chat), Some(run)) = (db.conversation(&owner_id)?, db.run(run_id)?) else {
+        return Ok(());
+    };
+    let mut owner = Owner::conversation(chat);
+    if owner
+        .wakeup
+        .as_ref()
+        .and_then(|wait| wait.message_id.as_deref())
+        != execution_id(&run).as_str()
+        || crate::delegation::authorize_run(db, &run).is_err()
+    {
+        return Ok(());
+    }
+    if record_members(db, &mut owner, &run)? {
+        owner.touch(now());
+        owner.save(db)?;
+    }
+    Ok(())
+}
+
 fn record_group_members(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) -> Result<bool> {
     let Some(condition) = wakeup
         .condition

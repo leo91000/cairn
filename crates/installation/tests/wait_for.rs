@@ -276,59 +276,106 @@ async fn reconnect_revalidates_saved_wait_history_after_changing_the_project_ori
     verify_wait_history_reconnect(true).await;
 }
 
-async fn verify_wait_history_reconnect(change_origin: bool) {
+#[tokio::test]
+async fn reconnect_revalidates_saved_wait_history_after_purging_a_run_dependency() {
+    let f = Fixture::new().await;
+    let target = f.target().await;
+    let target_chat = text(&target, "taskId");
+    f.schedule(json!({ "type": "run_finished", "runId": target["id"] }))
+        .await;
+    f.finish().await;
+    f.set_status(&target, "succeeded").await;
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let mut purging = f.s.conversation_boundary(target_chat).await.unwrap();
+    purging["lifecycle"] = "purging".into();
+    f.s.store.save_conversation_boundary(purging).await.unwrap();
+
+    let (cursor, initial) = first_history_batch(&f, "window=1").await;
+    let previous = initial["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["type"] == "chat.wakeup")
+        .unwrap();
+    assert_eq!(previous["payload"]["observation"]["status"], "succeeded");
+    let event_id = previous["id"].clone();
+    let (target_run, target_chat) = (text(&target, "id").to_owned(), target_chat.to_owned());
+    f.s.store
+        .transaction(move |db| {
+            // The purge removes these rows once its external cleanup has settled.
+            db.0.execute("DELETE FROM runs WHERE id=?", [target_run])?;
+            db.remove_conversation(&target_chat)
+        })
+        .await
+        .unwrap();
+
+    let history = initial["history"].as_str().unwrap();
+    let (latest_cursor, resumed) =
+        first_history_batch(&f, &format!("window=1&after={cursor}&history={history}")).await;
+    assert_eq!(latest_cursor, cursor);
+    assert_eq!(resumed["reset"], true);
+    let refreshed = resumed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["id"] == event_id)
+        .unwrap();
+    assert_eq!(refreshed["payload"]["observation"]["state"], "unavailable");
+}
+
+async fn first_history_batch(f: &Fixture, query: &str) -> (i64, Value) {
     use axum::{body::Body, http::StatusCode};
     use cairn_installation::auth::{InstallationIdentity, InstallationRole};
     use http_body_util::BodyExt;
 
-    async fn batch(f: &Fixture, query: &str) -> (i64, Value) {
-        let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
-        let request = common::request("GET", &format!("/api/chats/{}/stream?{query}", f.chat))
-            .extension(InstallationIdentity::trusted(
-                InstallationRole::Owner,
-                "fixture-owner",
-            ))
-            .body(Body::empty())
-            .unwrap();
-        let response = common::send(&app, request).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let mut stream = response.into_body();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let mut buffer = String::new();
-            loop {
-                let frame = stream.frame().await.unwrap().unwrap();
-                if let Ok(data) = frame.into_data() {
-                    buffer.push_str(std::str::from_utf8(&data).unwrap());
-                }
-                while let Some(end) = buffer.find("\n\n") {
-                    let frame: String = buffer.drain(..end + 2).collect();
-                    if !frame.lines().any(|line| line == "event: batch") {
-                        continue;
-                    }
-                    let cursor = frame
-                        .lines()
-                        .find_map(|line| line.strip_prefix("id: "))
-                        .unwrap()
-                        .parse()
-                        .unwrap();
-                    let payload = frame
-                        .lines()
-                        .find_map(|line| line.strip_prefix("data: "))
-                        .unwrap();
-                    return (cursor, serde_json::from_str(payload).unwrap());
-                }
+    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+    let request = common::request("GET", &format!("/api/chats/{}/stream?{query}", f.chat))
+        .extension(InstallationIdentity::trusted(
+            InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buffer = String::new();
+        loop {
+            let frame = stream.frame().await.unwrap().unwrap();
+            if let Ok(data) = frame.into_data() {
+                buffer.push_str(std::str::from_utf8(&data).unwrap());
             }
-        })
-        .await
-        .unwrap()
-    }
+            while let Some(end) = buffer.find("\n\n") {
+                let frame: String = buffer.drain(..end + 2).collect();
+                if !frame.lines().any(|line| line == "event: batch") {
+                    continue;
+                }
+                let cursor = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("id: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let payload = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap();
+                return (cursor, serde_json::from_str(payload).unwrap());
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
 
+async fn verify_wait_history_reconnect(change_origin: bool) {
     let f = Fixture::new().await;
     f.github_state("completed", Some("success"), 0);
     let ready = f.schedule(f.github_condition()).await;
     assert_eq!(ready["deferred"], false);
     assert_eq!(ready["observation"]["state"], "completed");
-    let (cursor, initial) = batch(&f, "window=1").await;
+    let (cursor, initial) = first_history_batch(&f, "window=1").await;
     let previous = initial["events"]
         .as_array()
         .unwrap()
@@ -362,7 +409,7 @@ async fn verify_wait_history_reconnect(change_origin: bool) {
 
     let history = initial["history"].as_str().unwrap();
     let (latest_cursor, resumed) =
-        batch(&f, &format!("window=1&after={cursor}&history={history}")).await;
+        first_history_batch(&f, &format!("window=1&after={cursor}&history={history}")).await;
     assert_eq!(latest_cursor, cursor);
     assert_eq!(resumed["reset"], true);
     assert_ne!(resumed["history"], initial["history"]);
