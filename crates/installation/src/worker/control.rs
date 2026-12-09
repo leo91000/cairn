@@ -607,9 +607,10 @@ enum Stop {
 fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Result<()> {
     crate::environment_expiration::cancel_continuation_in(db, id)?;
     crate::chats::coding_agent::cancel_in(db, id)?;
-    let run = required(db.run_state(id)?, "Run not found")?;
+    let record = required(db.run_record(id)?, "Run not found")?;
+    let run = &record.state;
     let waiting = stop == Stop::Cancel && crate::chats::continuation::cancel_for_run(db, id)?;
-    if !can_cancel(db, &run, is_active)? {
+    if !can_cancel(db, run, is_active)? {
         if waiting || crate::environment_expiration::pending(db, id)? {
             pause_conversation(db, id)?;
             return db.audit("run.wakeup.cancelled", &json!({ "id": id }));
@@ -629,10 +630,19 @@ fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Resu
     if stop == Stop::Cancel {
         pause_conversation(db, id)?;
     }
-    let recover_unowned_execution = !is_active
-        && run.status == RunStatus::Running
-        && RunCheckpoint::load_in(db, id)?.is_some_and(|saved| {
-            (stop == Stop::Takeover && (saved.runner_id().is_some() || saved.process().is_some()))
+    let running_without_owner = !is_active && run.status == RunStatus::Running;
+    let checkpoint = if running_without_owner || record.boundary["waitInputId"].is_string() {
+        RunCheckpoint::load_in(db, id)?
+    } else {
+        None
+    };
+    let claimed_wait = checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.wait_launch_claimed(&record.boundary));
+    let recover_unowned_execution = running_without_owner
+        && checkpoint.as_ref().is_some_and(|saved| {
+            ((stop == Stop::Takeover || claimed_wait)
+                && (saved.runner_id().is_some() || saved.process().is_some()))
                 || (saved.managed() && saved.antigravity_controller_turn.is_some())
         });
     if recover_unowned_execution {
@@ -652,9 +662,12 @@ fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Resu
         let patch = crate::runs::RunChanges {
             status: Some(RunStatus::Cancelled),
             finished_at: Some(Some(now())),
+            resume_available: claimed_wait.then_some(false),
             summary: Some(
                 if stop == Stop::Takeover {
                     "Stopped to resume the scheduled wait."
+                } else if claimed_wait {
+                    super::checkpoint::WAIT_CONTINUATION_UNCERTAIN_MESSAGE
                 } else {
                     "Cancelled before execution."
                 }
@@ -749,7 +762,9 @@ fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint
 pub(crate) fn has_saved_work_resume(db: &Db<'_>, run: &Value, state: &RunState) -> Result<bool> {
     let checkpoint = RunCheckpoint::load_in(db, &state.id)?;
     if checkpoint.as_ref().is_some_and(|saved| {
-        saved.antigravity_replay_refused_for(run) || saved.native_replay_refused()
+        saved.antigravity_replay_refused_for(run)
+            || saved.native_replay_refused()
+            || saved.wait_launch_claimed(run)
     }) {
         return Ok(false);
     }
@@ -796,6 +811,14 @@ pub(crate) fn requeue(
         ));
     }
     let checkpoint = RunCheckpoint::load_in(db, id)?;
+    if checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.wait_launch_claimed(&run))
+    {
+        return Err(Error::conflict(
+            super::checkpoint::WAIT_CONTINUATION_UNCERTAIN_MESSAGE,
+        ));
+    }
     if checkpoint
         .as_ref()
         .is_some_and(RunCheckpoint::native_replay_refused)

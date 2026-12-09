@@ -1743,11 +1743,12 @@ impl Execution<'_> {
                 .unwrap_or_else(|| self.redact_summary(saved.last_message()))
         };
         let native_replay_refused = saved.native_replay_refused();
+        let claimed_wait = saved.wait_launch_claimed(self.run);
         let resume_available = (status != RunStatus::Succeeded
             || self.run["chatExecution"].is_object())
             && has_session
             && !saved.antigravity_replay_refused_for(self.run)
-            && (status == RunStatus::Succeeded || !native_replay_refused);
+            && (status == RunStatus::Succeeded || !(native_replay_refused || claimed_wait));
         let error =
             (!error.is_empty()).then(|| run_output::redact(&error, &self.sensitive.snapshot()));
         // No authenticated wait result identifies this relay exit. Keep the
@@ -1848,7 +1849,14 @@ impl Execution<'_> {
                     patch.summary = Some(message.clone());
                     patch.error = Some(Some(message));
                 }
-                if status == RunStatus::Cancelled && native_replay_refused {
+                if status != RunStatus::Succeeded && claimed_wait {
+                    patch.resume_available = Some(false);
+                }
+                if status == RunStatus::Cancelled && claimed_wait {
+                    let message = super::super::checkpoint::WAIT_CONTINUATION_UNCERTAIN_MESSAGE;
+                    patch.summary = Some(message.into());
+                    patch.error = Some(Some(message.into()));
+                } else if status == RunStatus::Cancelled && native_replay_refused {
                     let message = "Run stopped. Send a new message to continue.";
                     patch.summary = Some(message.into());
                     patch.error = Some(Some(message.into()));

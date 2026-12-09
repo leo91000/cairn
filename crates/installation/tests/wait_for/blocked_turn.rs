@@ -2659,6 +2659,80 @@ async fn restart_after_a_wait_dispatch_preserves_the_receipt_without_resubmittin
 }
 
 #[tokio::test]
+async fn ordinary_resume_cannot_resubmit_a_stopped_wait_continuation() {
+    let f = Fixture::new().await;
+    let followup = id();
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": followup, "text": "Next requested turn", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
+    let job = f.finished_job().await;
+    f.age_wait().await;
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
+
+    f.s.store
+        .save_checkpoint_boundary(
+            &f.run,
+            json!({
+                "launched": true, "launchedTurn": wakeup, "completed": false,
+                "prepared": { "cwd": "/saved/workspace" },
+            }),
+        )
+        .await
+        .unwrap();
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                resume_available: Some(true),
+                recovery_pending: Some(false),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.post(&format!("/api/chats/{}/stop", f.chat), json!({}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, error) = f
+        .post(&format!("/api/runs/{}/resume", f.run), json!({}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{error}");
+    let stopped = f.tick().await;
+    assert_eq!(stopped["run"]["status"], "cancelled");
+    assert_eq!(stopped["run"]["resumeAvailable"], false);
+    assert_eq!(stopped["run"]["sessionId"], "saved-session");
+    assert!(f.resumed_observation().await.contains(&job));
+    assert!(
+        stopped["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| { message["id"] == followup && message["status"] == "queued" })
+    );
+
+    let (status, resumed) = f
+        .post(
+            &format!("/api/chats/{}/pause", f.chat),
+            json!({ "paused": false }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resumed}");
+    assert_eq!(
+        f.tick().await["run"]["chatExecution"]["messageId"],
+        followup
+    );
+}
+
+#[tokio::test]
 async fn reduced_workspace_access_prevents_stopping_the_waits_turn() {
     let f = Fixture::new().await;
     f.finished_job().await;

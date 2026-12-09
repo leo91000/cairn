@@ -2046,6 +2046,96 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
 }
 
 #[tokio::test]
+async fn stopping_a_live_wait_continuation_does_not_expose_a_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    let id = text(&run, "id").to_owned();
+    service
+        .store
+        .change_run(
+            &id,
+            crate::runs::RunChanges {
+                session_id: Some(Some("saved-session".into())),
+                resume_available: Some(true),
+                boundary: Some(json!({
+                    "waitInputId": "wake",
+                    "chatExecution": { "messageId": "wake", "text": "Continue after the wait" },
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut run = service.store.run(&id).await.unwrap();
+    let workspace = Workspace {
+        prepared: json!({}),
+        state_home: root.path().into(),
+        env: Environment::new(),
+        mcp: json!({}),
+        authorization: crate::plugins::run_credentials::Authorization::new(
+            &service,
+            Authority::for_run(&service, &run).await.unwrap(),
+            &RunCredentials::default(),
+        ),
+    };
+    let saved = RunCheckpoint::from_value(json!({
+        "prepared": { "cwd": "/saved" }, "launched": true, "launchedTurn": "wake",
+    }))
+    .unwrap();
+    saved.store(&service.store, &id).await.unwrap();
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved.clone());
+    let cancel = CancellationToken::new();
+    service
+        .store
+        .change_run(
+            &id,
+            crate::runs::RunChanges {
+                cancel_requested_at: Some(Some(now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    cancel.cancel();
+    let execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &cancel,
+        checkpoint: &checkpoint,
+        sensitive: &History::default(),
+        observation: None,
+        provider: Provider::Claude,
+        directory: root.path().into(),
+        attempt_id: crate::config::id(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: None,
+    };
+    execution
+        .finish(
+            &workspace,
+            &Exit {
+                code: Some(STOPPED),
+                timed_out: false,
+                exhausted: false,
+            },
+            &saved,
+            true,
+        )
+        .await
+        .unwrap();
+    let stopped = service.store.run_state(&id).await.unwrap();
+    assert_eq!(stopped.status, RunStatus::Cancelled);
+    assert_eq!(stopped.session_id.as_deref(), Some("saved-session"));
+    assert!(!stopped.resume_available);
+}
+
+#[tokio::test]
 async fn confirmed_native_failure_survives_diagnostic_wait_without_hiding_a_real_timeout() {
     use crate::run_fixture::DbRunFixture;
     for (timed_out, terminal_disk_failure) in [

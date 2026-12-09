@@ -3,6 +3,9 @@ mod terminal_tests;
 
 pub(crate) const PREPARED_BEFORE_PLACEMENT: &str = "preparedBeforePlacement";
 
+pub(super) const WAIT_CONTINUATION_UNCERTAIN_MESSAGE: &str =
+    "The wait continuation may already have run. Check its effects before repeating any work.";
+
 use crate::{
     config::now,
     error::Result,
@@ -718,6 +721,12 @@ impl RunCheckpoint {
                 && boundary["chatExecution"]["messageId"] == id
                 && self.launched_turn.as_deref() == Some(id)
         })
+    }
+
+    pub(crate) fn wait_launch_claimed_in(db: &Db<'_>, run: &Value) -> Result<bool> {
+        Ok(run["waitInputId"].is_string()
+            && Self::load_in(db, crate::validation::text(run, "id"))?
+                .is_some_and(|saved| saved.wait_launch_claimed(run)))
     }
 
     pub(super) fn antigravity_turn_never_started(&self, message: &str) -> bool {

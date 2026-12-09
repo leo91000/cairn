@@ -259,6 +259,7 @@ pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bo
     if turn_returned(db, run_id)?
         || RunCheckpoint::antigravity_replay_refused_in(db, run)?
         || RunCheckpoint::native_replay_refused_in(db, run_id)?
+        || RunCheckpoint::wait_launch_claimed_in(db, run)?
     {
         return Ok(true);
     }
@@ -282,6 +283,9 @@ pub(crate) fn turn_held(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool>
     if let Some(chat) = db.conversation(chat_id)?
         && continuation::preserves_queue(db, &chat, run)?
     {
+        return Ok(false);
+    }
+    if RunCheckpoint::wait_launch_claimed_in(db, run)? {
         return Ok(false);
     }
     let turn = run["chatExecution"]["messageId"].as_str();
@@ -324,8 +328,12 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let native_uncertain = checkpoint
         .as_ref()
         .is_some_and(RunCheckpoint::native_replay_refused);
+    let wait_uncertain = checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.wait_launch_claimed(run));
     let preserve_queued = checkpoint.as_ref().is_some_and(|saved| {
-        saved.native_resume_quota_required == Some(true)
+        wait_uncertain
+            || saved.native_resume_quota_required == Some(true)
             || (saved.native_steering_ready != Some(true)
                 && native_uncertain
                 && saved.native_recovery_turn.is_some())
@@ -363,7 +371,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         } else {
             false
         };
-        if native_uncertain && uncertain {
+        if (native_uncertain || wait_uncertain) && uncertain {
             // This input may have reached the provider. Keep it in the transcript,
             // but neither return it as undelivered nor queue it ahead of new input.
             unsent.cancelled.push(message);
