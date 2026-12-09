@@ -179,7 +179,7 @@ async fn purge_during_upload_fences_publication_and_removes_staging_bytes() {
     let gate = gated(&s, &file);
     let first = upload(&s, &a, &file);
     settle(gate.reached.notified()).await;
-    s.chat_trash(&a, true).await.unwrap();
+    s.chat_delete(&a, true).await.unwrap();
     let (service, chat) = (s.clone(), s.conversation_boundary(&a).await.unwrap());
     let purge =
         tokio::spawn(async move { crate::conversation_deletion::purge(&service, chat).await });

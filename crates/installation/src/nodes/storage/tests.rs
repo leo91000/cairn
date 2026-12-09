@@ -44,18 +44,12 @@ fn missing_native_directory_marks_last_good_metrics_stale_without_zeroing_them()
     let previous = json!({
         "mode": "native",
         "localBytes": 8192,
-        "activeLocalBytes": 1024,
     });
-    let response = json!({
-        "mode": "native",
-        "availability": "unavailable",
-        "reason": crate::native::MISSING_NATIVE_DIRECTORY_CODE
-    });
+    let response = DiskStatus::missing_native_directory();
 
     let recorded = storage_with_missing_native_directory(&previous, &response, 123);
 
     assert_eq!(recorded["localBytes"], 8192);
-    assert_eq!(recorded["activeLocalBytes"], 1024);
     assert_eq!(recorded["availability"], "unavailable");
     assert_eq!(recorded["availabilityReason"], "missing_native_directory");
     assert_eq!(recorded["metricsAvailability"], "stale");
@@ -90,8 +84,9 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
                 } else {
                     json!({
                         "mode": "native",
+                        "availability": "available",
                         "localBytes": 16384,
-                        "activeLocalBytes": 2048
+                        "paused": false
                     })
                 };
                 axum::Json(status).into_response()
@@ -155,7 +150,9 @@ async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recov
     refresh(&s, &recorded).await.unwrap();
     let recovered = s.store.run(&run_id).await.unwrap();
     assert_eq!(recovered["storage"]["localBytes"], 16384);
-    assert!(recovered["storage"].get("availability").is_none());
+    assert_eq!(recovered["storage"]["activeLocalBytes"], 16384);
+    assert_eq!(recovered["storage"]["storage"], "local-directory-v1");
+    assert_eq!(recovered["storage"]["availability"], "available");
     assert!(recovered["storage"].get("metricsAvailability").is_none());
 
     server.abort();
@@ -248,14 +245,17 @@ async fn concurrent_native_storage_refreshes_preserve_observation_order() {
         }),
         json!({
             "mode": "native",
+            "availability": "available",
             "localBytes": 16384,
-            "activeLocalBytes": 2048
+            "paused": false
         }),
     )
     .await;
     let recovered = s.store.run(&run_id).await.unwrap();
     assert_eq!(recovered["storage"]["localBytes"], 16384);
-    assert!(recovered["storage"].get("availability").is_none());
+    assert_eq!(recovered["storage"]["activeLocalBytes"], 16384);
+    assert_eq!(recovered["storage"]["storage"], "local-directory-v1");
+    assert_eq!(recovered["storage"]["availability"], "available");
     assert!(recovered["storage"].get("metricsAvailability").is_none());
 
     apply_delayed_storage_refresh_pair(
@@ -263,8 +263,9 @@ async fn concurrent_native_storage_refreshes_preserve_observation_order() {
         &run,
         json!({
             "mode": "native",
+            "availability": "available",
             "localBytes": 32768,
-            "activeLocalBytes": 4096
+            "paused": false
         }),
         json!({
             "mode": "native",

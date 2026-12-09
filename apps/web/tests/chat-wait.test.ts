@@ -56,6 +56,7 @@ function chat(id: string, values: Partial<ChatView> = {}): ChatView {
     lifecycle: 'active',
     personParticipated: false,
     unread: false,
+    environmentExpired: false,
 
     id,
     title: id,
@@ -447,7 +448,7 @@ describe('scheduled waits', () => {
     }
     expect(liveWakeup({ ...waiting, run: { status: 'cancelled' }, waitResume: stopping })).toEqual(wakeup())
     expect(liveWakeup({ ...waiting, run: { status: 'cancelled' }, waitResume: { ...stopping, wakeupId: 'other' } })).toBeNull()
-    expect(liveWakeup({ ...waiting, lifecycle: 'trash' })).toBeNull()
+    expect(liveWakeup({ ...waiting, lifecycle: 'deleted' })).toBeNull()
     expect(waitOutcome({
       state: 'completed',
       type: 'run_finished',

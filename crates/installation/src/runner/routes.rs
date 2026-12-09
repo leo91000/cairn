@@ -23,8 +23,6 @@ use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 use tokio::io::AsyncReadExt;
 
-/// Protocol version of the controller API spoken with the manager.
-const NODE_PROTOCOL: u32 = 2;
 /// Longest node lease a single renewal may grant.
 const MAX_LEASE_MS: u64 = 300_000;
 
@@ -78,7 +76,6 @@ pub(super) async fn handler(State(broker): State<Broker>, request: Request) -> R
         ["exclusive", "release"] => exclusive_release(&broker, request).await,
         ["node-budget"] => node_budget(&broker, request).await,
         ["storage-policy"] => storage_policy(&broker, request).await,
-        ["storage-policy", "probe"] => storage_policy_probe(request).await,
         ["disks", run, "storage-status"] => disk_storage(&broker, request, run).await,
         ["disks", run, action] => {
             let (run, action) = ((*run).to_owned(), (*action).to_owned());
@@ -106,9 +103,11 @@ async fn health(broker: &Broker) -> Result<Response> {
         "status": if pool.quarantined { "quarantined" } else { "ok" },
         "backend": Backend::Firecracker,
         "runtimeId": runtime_id,
-        "nodeProtocol": NODE_PROTOCOL,
+        // A host supervisor installed before this release requires this in the
+        // health of the image it starts; only then does it replace itself with
+        // that image's deploy/nodes/host.py, which no longer reads it.
+        "nodeProtocol": 2,
         "sharedResources": broker.pool.budget().await.is_some(),
-        "exclusiveReservations": true,
         "dataRoot": broker.data,
         "activeRuns": active_runs,
         "capabilities": capabilities,
@@ -159,14 +158,6 @@ async fn node_budget(broker: &Broker, request: Request) -> Result<Response> {
     json_response(json!({ "ready": true }))
 }
 
-async fn storage_policy_probe(request: Request) -> Result<Response> {
-    require_post(&request)?;
-    let bytes = body(request, 16384, "Invalid storage policy.").await?;
-    let policy: crate::storage::policy::Policy = serde_json::from_slice(&bytes)?;
-    policy.validate().map_err(Error::bad)?;
-    json_response(json!({ "ready": true }))
-}
-
 async fn storage_policy(broker: &Broker, request: Request) -> Result<Response> {
     require_post(&request)?;
     let bytes = body(request, 16384, "Invalid storage policy.").await?;
@@ -193,15 +184,10 @@ async fn disk_storage(broker: &Broker, request: Request, run: &str) -> Result<Re
             .map(|(id, _)| id.clone());
         if let Some(attempt) = attempt {
             let cpu = crate::microvm::suspension::inspect(&broker.state, &attempt).await?;
-            status["paused"] = cpu.paused.into();
-            status["waitingFor"] = if cpu
+            let storage = cpu
                 .reasons
-                .contains(&crate::microvm::suspension::Reason::Storage)
-            {
-                "disk-space".into()
-            } else {
-                Value::Null
-            };
+                .contains(&crate::microvm::suspension::Reason::Storage);
+            status = status.suspended(cpu.paused, storage.then_some("disk-space"));
         }
         return Ok(Json(status).into_response());
     }

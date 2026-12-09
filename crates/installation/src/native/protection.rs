@@ -13,7 +13,6 @@ pub async fn monitor(
 ) -> Result<()> {
     systemd::wait_started(attempt, &stop).await?;
     suspension.bind().await?;
-    volume.activate_attempt(attempt)?;
     let mut confirmed = false;
     volume.set_paused(false);
     let mut tick = tokio::time::interval(Duration::from_millis(250));

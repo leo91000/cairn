@@ -226,7 +226,7 @@ fn purge_nodes(db: &Db<'_>, run: &str) -> Result<Vec<String>> {
 pub(crate) fn fence_purge_nodes(db: &Db<'_>, run: &Value) -> Result<()> {
     let run_id = text(run, "id");
     let mut nodes = purge_nodes(db, run_id)?;
-    if nodes.is_empty() && run["environmentState"] != "expired" {
+    if nodes.is_empty() && run["environmentExpired"] != true {
         let checkpoint = crate::nodes::db_checkpoint(db, run_id)?;
         nodes.push(
             checkpoint["nodeId"]
@@ -248,7 +248,7 @@ async fn delete_disks(s: &Service, run: &str) -> Result<()> {
     let run_id = run.to_owned();
     let nodes = s.store.read(move |db| purge_nodes(db, &run_id)).await?;
     if nodes.is_empty() {
-        if s.store.run(run).await?["environmentState"] == "expired" {
+        if s.store.run(run).await?["environmentExpired"] == true {
             return Ok(());
         }
         return delete_disk_for_purge(s, run, None).await;
@@ -364,15 +364,12 @@ async fn files(s: &Service, chat: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Deletes every record of a conversation and its run, including share tokens.
+/// Deletes every record of a conversation and its run.
 fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
     let [side_questions, open_side_questions, used_side_questions] =
         crate::chats::side_question_prefixes(cid);
     for prefix in [side_questions, open_side_questions] {
-        for (key, value) in db.keys(&prefix)? {
-            if let Some(token) = value["publicToken"].as_str() {
-                db.delete(&format!("artifact-share:{token}"))?;
-            }
+        for (key, _) in db.keys(&prefix)? {
             db.delete(&key)?;
         }
     }

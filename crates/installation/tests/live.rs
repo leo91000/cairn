@@ -920,8 +920,8 @@ async fn compact_streams_send_the_list_once_then_only_changed_conversations() {
         assert_eq!(order, [older_id, newer_id, f.chat.as_str()]);
     }
 
-    // A trashed conversation leaves the list; other saved conversations stay valid.
-    f.service.chat_trash(newer_id, true).await.unwrap();
+    // A deleted conversation leaves the list; other saved conversations stay valid.
+    f.service.chat_delete(newer_id, true).await.unwrap();
     for stream in [&mut conversation, &mut list] {
         let changes = changes(stream).await;
         assert_eq!(changes["removed"], json!([newer_id]));
@@ -1759,7 +1759,7 @@ fn summary(mut samples: Vec<f64>) -> Value {
 }
 
 /// Opt-in: `CAIRN_PROFILE_OPENING=1 cargo test --release --test live profile_conversation_opening -- --nocapture`.
-/// Seeds a Fil with 80 active conversations and 200 in the trash, one of them a
+/// Seeds a Fil with 80 active conversations and 200 deleted ones, one of them a
 /// 40-turn conversation with tool calls and streamed answers, then measures what
 /// opening, paging and resuming that conversation costs the installation.
 #[tokio::test]
@@ -1799,8 +1799,7 @@ async fn profile_conversation_opening() {
                 let mut chat = chat;
                 chat["runId"] = run_id.into();
                 if n > 80 {
-                    chat["lifecycle"] = "trash".into();
-                    chat["purgeAt"] = 9_007_199_254_740_991_i64.into();
+                    chat["lifecycle"] = "deleted".into();
                 }
                 db.save_conversation_boundary(&chat)?;
             }

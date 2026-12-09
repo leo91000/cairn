@@ -120,7 +120,7 @@ async function createFailedCodexQuotaChat(
 
 test('expired environments retain the conversation and explain fresh resumption and cleanup retries', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  const expiredChat = { ...chat, environmentState: 'expired', environmentExpiredAt: Date.now() }
+  const expiredChat = { ...chat, environmentExpired: true, environmentExpiredAt: Date.now() }
   workspace.service.store.put('chats', expiredChat)
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)

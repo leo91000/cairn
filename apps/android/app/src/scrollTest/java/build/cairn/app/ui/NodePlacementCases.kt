@@ -357,7 +357,6 @@ abstract class NodePlacementCases {
                 .onNodeWithText("Tous les slots partagent ces budgets.", substring = true)
                 .assertExists()
             compose.onNodeWithText("Réservation exclusive").assertDoesNotExist()
-            compose.onNodeWithText("Mettez à jour le runtime", substring = true).assertExists()
             compose.onNodeWithText("Personnes de confiance").performScrollTo().assertExists()
             val nativeToggle =
                 compose
@@ -984,7 +983,7 @@ abstract class NodePlacementCases {
                                     """{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerRunId":"owner-run","reason":"Compilation Android","state":"releasing","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedRunIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}"""
                                 }
                                 path == "/api/installations/fixture/api/nodes" ->
-                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur réservé","status":"online","accepting":true,"executionReady":true,"capabilities":{"kvm":true},"exclusiveReservations":true,"exclusiveReservation":{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerRunId":"owner-run","reason":"Compilation Android","state":"${if (releasing.get()) "releasing" else "acquired"}","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedRunIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}}]"""
+                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur réservé","status":"online","accepting":true,"executionReady":true,"capabilities":{"kvm":true},"exclusiveReservation":{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerRunId":"owner-run","reason":"Compilation Android","state":"${if (releasing.get()) "releasing" else "acquired"}","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedRunIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}}]"""
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations/fixture/api/overview" ->
@@ -1220,9 +1219,10 @@ abstract class NodePlacementCases {
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Disque local").fetchSemanticsNodes().isNotEmpty()
             }
-            // Native directories synchronize while running, like VM disks.
+            // Native directories report their usage while running, like VM disks.
             compose.runOnIdle {
-                run.value = run.value.copy(storage = RunStorage(mode = "on-demand"))
+                run.value =
+                    run.value.copy(storage = RunStorage(mode = "native", localBytes = 191392768))
             }
             compose.onNodeWithText("Disque local").assertExists()
             compose.waitUntil(20000) {
@@ -1254,8 +1254,8 @@ abstract class NodePlacementCases {
             compose
                 .onNodeWithText("Dernière exécution : Natif protégé · GPU partagé")
                 .assertExists()
-            compose.onNodeWithText("Fichiers chargés à la demande").assertExists()
-            compose.onNodeWithText("Sauvegarde entre les tours").assertDoesNotExist()
+            compose.onNodeWithText("Sauvegarde entre les tours").assertExists()
+            compose.onNodeWithText("Image disque locale de la VM").assertDoesNotExist()
             capture("native-run-synchronized")
         }
     }
@@ -1363,7 +1363,7 @@ abstract class NodePlacementCases {
                                 Run(
                                     id = "00000000-0000-4000-8000-000000000095",
                                     status = "succeeded",
-                                    environmentState = if (expired.value) "expired" else null,
+                                    environmentExpired = expired.value,
                                     nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
                                     resources =
                                         ExecutionResources(
@@ -1373,7 +1373,7 @@ abstract class NodePlacementCases {
                                         ),
                                     storage =
                                         RunStorage(
-                                            mode = "on-demand",
+                                            mode = "vm-image",
                                             localBytes = 191392768,
                                         ),
                                     taskId = "",
@@ -1389,7 +1389,7 @@ abstract class NodePlacementCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Node : Mon serveur").performClick()
-            compose.onNodeWithText("Fichiers chargés à la demande").assertExists()
+            compose.onNodeWithText("Image disque locale de la VM").assertExists()
             compose.onNodeWithText("182,5 Mio sur cette node").assertExists()
             capture("execution-sheet")
             compose.onNodeWithText("Enregistrer").performScrollTo().assertIsNotEnabled()

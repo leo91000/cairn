@@ -88,12 +88,12 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
     ChatOperation {
         name: "list_chats",
         scope: "read",
-        description: "List conversations with pagination, optional agent/project filters and active/trash view. Returns metadata including accountWaitReason and accountRequired for quota waits, without messages or marking chats read. unread and preview describe the Cairn account that authorized this connection; executions receive none. Includes environmentState, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.",
+        description: "List active conversations with pagination and optional agent/project filters. Returns metadata including accountWaitReason and accountRequired for quota waits, without messages or marking chats read. unread and preview describe the Cairn account that authorized this connection; executions receive none. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.",
     },
     ChatOperation {
         name: "get_chat",
         scope: "read",
-        description: "Read conversation metadata and a bounded page of user/queued messages in chronological order. Use chat.runId with get_run for assistant replies and activity. Continue with nextOffset while hasMore. Use read_chat_content for records marked truncated. Private answers are redacted. Includes environmentState, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.",
+        description: "Read conversation metadata and a bounded page of user/queued messages in chronological order. Use chat.runId with get_run for assistant replies and activity. Continue with nextOffset while hasMore. Use read_chat_content for records marked truncated. Private answers are redacted. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.",
     },
     ChatOperation {
         name: "create_chat",
@@ -138,7 +138,7 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
     ChatOperation {
         name: "delete_chat",
         scope: "manage",
-        description: "Delete a conversation using the existing cleanup lifecycle. Busy chats require confirm: true to stop execution and cancel pending messages/questions. Cleanup may permanently remove history, files and workspace.",
+        description: "Delete a conversation immediately and irreversibly: it disappears from lists, its public links are revoked and cleanup permanently removes its history, files and workspace. Busy chats require confirm: true to stop execution and cancel pending messages/questions.",
     },
     ChatOperation {
         name: "resume_chat",
@@ -149,11 +149,6 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
         name: "resume_chat_wait",
         scope: "run",
         description: "Resume a scheduled wait whose result or deadline arrived while the turn that scheduled it never ended. Only when get_chat reports waitResume.state blocked for this wakeupId: no progress from that turn for 10 minutes (60 after its engine announced background tasks; heartbeats do not count) and no managed job of the run still running. Cairn stops that turn with the ordinary Stop fencing, keeps the wait's result, the session and workspace, and continues the conversation with the wait's result once the stop is confirmed, telling the agent to verify the stopped turn's last actions. Queued follow-ups stay queued behind the continuation and the conversation is not paused. Refused while the turn shows progress, runs a tool, a managed job still runs or the turn holds input it claimed (waiting_for_turn; use stop_chat there), and for a changed wakeup. When the turn already succeeded, the call returns without stopping anything and the wait resumes as usual. Repeated calls are safe.",
-    },
-    ChatOperation {
-        name: "restore_chat",
-        scope: "manage",
-        description: "Restore a deleted conversation only while the existing retention rules still permit recovery. Does not replay cancelled work.",
     },
     ChatOperation {
         name: "read_chat_content",
@@ -272,10 +267,6 @@ impl ChatOperation {
             ),
             "resume_chat_wait" => (
                 schema_for::<ResumeChatWaitInput>(Contract::Deserialize),
-                schema_for::<Chat>(Contract::Serialize),
-            ),
-            "restore_chat" => (
-                schema_for::<ChatInput>(Contract::Deserialize),
                 schema_for::<Chat>(Contract::Serialize),
             ),
             "read_chat_content" => (
@@ -427,12 +418,8 @@ impl ChatOperation {
             }
             "list_chats" => {
                 let input: ListChatsInput = decode(input)?;
-                if !(1..=100).contains(&input.limit)
-                    || !matches!(input.view.as_str(), "active" | "trash")
-                {
-                    return Err(Error::bad(
-                        "Choose active or trash and a limit from 1 to 100.",
-                    ));
+                if !(1..=100).contains(&input.limit) {
+                    return Err(Error::bad("Choose a limit from 1 to 100."));
                 }
                 serde_json::to_value(input)?
             }
@@ -490,10 +477,6 @@ impl ChatOperation {
                 }
                 serde_json::to_value(input)?
             }
-            "restore_chat" => {
-                let input: ChatInput = decode(input)?;
-                serde_json::to_value(input)?
-            }
             "read_chat_content" => {
                 let input: ReadChatContentInput = decode(input)?;
                 if input.offset < 0
@@ -546,7 +529,6 @@ impl ChatOperation {
                 | "stop_chat"
                 | "compact_chat"
                 | "delete_chat"
-                | "restore_chat"
         ) {
             return s.store.read(move |db| crate::chats::view(db, result)).await;
         }

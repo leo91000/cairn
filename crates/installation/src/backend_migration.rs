@@ -353,7 +353,7 @@ pub(crate) async fn preview_live(
                     Err(error) => reason = error.message.into(),
                 }
             }
-            let expired = run["environmentState"] == "expired";
+            let expired = run["environmentExpired"] == true;
             Ok(json!({
                 "chatId": chat["id"],
                 "fromBackend": from,
@@ -412,7 +412,7 @@ impl Service {
                 "Destination backend does not match the requested backend.",
             ));
         }
-        let expired = retained["environmentState"] == "expired";
+        let expired = retained["environmentExpired"] == true;
         if !expired {
             crate::environment_expiration::require_discard(
                 input["discardWorkingFiles"] == true,
@@ -432,7 +432,7 @@ impl Service {
                     "Choose the backend currently configured on this conversation's agent.",
                 ));
             }
-            if (run["environmentState"] == "expired") != expected_expired {
+            if (run["environmentExpired"] == true) != expected_expired {
                 return Err(Error::conflict(
                     "The working environment changed. Review the migration again.",
                 ));

@@ -32,9 +32,9 @@ data class Run(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val environmentExpirationCause: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val environmentExpiredAt: Long? = null,
+    val environmentExpired: Boolean = false,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val environmentState: String? = null,
+    val environmentExpiredAt: Long? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val error: String? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
@@ -112,7 +112,6 @@ data class Run(
         environmentExpirationCause?.let {
             require(Regex("^(inactivity|node-change|node-revocation)\$").containsMatchIn(it))
         }
-        environmentState?.let { require(Regex("^expired\$").containsMatchIn(it)) }
         provider?.let {
             require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
         }

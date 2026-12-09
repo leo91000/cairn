@@ -29,7 +29,7 @@ data class DelegatedTask(
     val title: String,
 ) {
     init {
-        require(Regex("^(active|trash|purging)\$").containsMatchIn(lifecycle))
+        require(Regex("^(active|deleted|purging)\$").containsMatchIn(lifecycle))
         require(pendingQuestions >= 0L)
         provider?.let {
             require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))

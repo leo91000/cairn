@@ -542,7 +542,7 @@ async fn enrolled_native_backend_refreshes_authority_when_health_telemetry_is_mi
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Body::from(
-            json!({"runtimeId":"development","nodeProtocol":2,"executionReady":false}).to_string(),
+            json!({"runtimeId":"development","executionReady":false}).to_string(),
         ))
         .unwrap();
     let response = common::send(&f.router, request).await;
@@ -577,7 +577,7 @@ async fn enrolled_native_backend_refreshes_authority_when_health_telemetry_is_mi
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(Body::from(
-            json!({"runtimeId":"development","nodeProtocol":2,"executionReady":false}).to_string(),
+            json!({"runtimeId":"development","executionReady":false}).to_string(),
         ))
         .unwrap();
     let reply = read_json(common::send(&f.router, request).await).await;
@@ -786,7 +786,7 @@ async fn both_backend_change_routes_require_file_loss_confirmation_and_expire_wi
             let (status, changed) = f.owner_call("POST", &path, input).await;
             assert_eq!(status, StatusCode::OK, "{changed}");
             let expired = f.service.store.run(&run_id).await.unwrap();
-            assert_eq!(expired["environmentState"], "expired");
+            assert_eq!(expired["environmentExpired"], true);
             assert_eq!(expired["environmentExpirationCause"], "node-change");
             assert_eq!(expired["targetNodeId"], destination["id"]);
             assert_eq!(expired["executionBackend"], destination_backend);
@@ -961,7 +961,7 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
         assert_eq!(placed["nodeId"], replacement["id"]);
         let reserved = f.service.store.run(&rid).await.unwrap();
         assert_eq!(reserved["targetNodeId"], replacement["id"]);
-        assert_eq!(reserved["environmentState"], "expired");
+        assert_eq!(reserved["environmentExpired"], true);
         assert!(reserved["pinnedNodeId"].is_null());
         placement::materialize(&f.service, &attempt).await.unwrap();
         let (run_id, attempt_id) = (rid.clone(), attempt.clone());
@@ -996,7 +996,7 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
         let admitted = f.service.store.run(&rid).await.unwrap();
         assert!(admitted["targetNodeId"].is_null());
         assert!(admitted["pinnedNodeId"].is_null());
-        assert!(admitted["environmentState"].is_null());
+        assert!(admitted["environmentExpired"] != true);
         placement::release(&f.service, &attempt).await.unwrap();
     }
 }

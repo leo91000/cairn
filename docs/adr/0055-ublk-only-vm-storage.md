@@ -1,6 +1,4 @@
-> Format et transport remplacés par [ADR-0088](0088-native-directories-and-direct-vm-images.md). Les règles de rétention, d’autorisation et de changement de node restent applicables.
-
-> Statut : Le transport ublk reste l’unique transport. Les anciens sélecteurs Cargo/environnement, l’adaptateur FUSE, les snapshots mémoire et le layout paired sont supprimés ; le pool prêt reste applicable. [ADR-0083](0083-local-conversation-disks-without-s3.md) retire la publication des disques.
+> Statut : Remplacée par l’[ADR-0088](0088-native-directories-and-direct-vm-images.md) : chaque VM reçoit directement une image ext4 locale et les nodes natives utilisent des répertoires sous quota. ublk, la préparation de ses hôtes et le journal ont été retirés par [#913](https://github.com/leo91000/cairn/pull/913) (`64c824567`). L’[ADR-0083](0083-local-conversation-disks-without-s3.md) avait déjà retiré la publication des disques.
 
 # ublk as the sole VM block transport
 

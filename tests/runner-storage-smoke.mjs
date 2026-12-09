@@ -23,10 +23,9 @@ export async function prepareLocalStorage({ api }) {
 
 export async function inspectLocalDisk(api, runId) {
   const status = await (await api(`/disks/${runId}/storage-status`, 'POST', {})).json()
-  assert.equal(status.mode, 'on-demand')
+  assert.equal(status.mode, 'vm-image')
   assert.ok(status.localBytes > 0, 'The environment retains its local backing')
   assert.equal(status.grantId, undefined, 'Local disks expose no remote read grant')
-  assert.equal(status.storage, 'local-ext4-v1')
   assert.equal(status.availability, 'available')
   return status
 }
@@ -108,7 +107,7 @@ export async function storageSmoke({
     try {
       await until(async () => {
         sample = await status()
-        return sample.storage === 'local-ext4-v1' && sample.availability === 'available' && !sample.paused
+        return sample.mode === 'vm-image' && sample.availability === 'available' && !sample.paused
       })
     }
     catch (error) {

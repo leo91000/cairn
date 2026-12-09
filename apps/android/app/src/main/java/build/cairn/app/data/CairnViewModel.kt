@@ -140,6 +140,16 @@ internal constructor(
 
     val files = Files(application)
     val chatDrafts = mutableMapOf<String, ChatDraft>()
+    // Retained pages may still try to save on disposal after deletion.
+    private val deletedChatDrafts = mutableSetOf<String>()
+
+    fun discardDeletedChatDraft(chatId: String) {
+        deletedChatDrafts.add(chatId)
+        chatDrafts.remove(chatId)?.let { files.discard(it.attachments) }
+    }
+
+    fun canSaveChatDraft(key: String): Boolean =
+        key !in deletedChatDrafts && state.value.session.authenticated && !state.value.signingOut
 
     /**
      * The first message of a conversation this device just created, handed to its screen so the
@@ -151,6 +161,7 @@ internal constructor(
     private fun clearDrafts() {
         chatDrafts.values.forEach { files.discard(it.attachments) }
         chatDrafts.clear()
+        deletedChatDrafts.clear()
     }
 
     val notifications = NotificationPreferences(application)

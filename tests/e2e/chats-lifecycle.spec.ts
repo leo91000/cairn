@@ -253,52 +253,6 @@ test('explicit conversation links and agent commands focus the composer', async 
   await expect(page.getByRole('alert')).toContainText('This project is unavailable to the selected agent.')
 })
 
-test('workspace search opens legacy trash and restores a conversation without losing another draft', async ({ page, workspace }) => {
-  const active = await workspace.api('/api/chats', 'POST', {})
-  const trashed = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.store.put('chats', { ...active, title: 'Keep the current work draft' })
-  workspace.service.store.put('chats', {
-    ...trashed,
-    title: 'Legacy recoverable conversation',
-    lifecycle: 'trash',
-    trashedAt: Date.now() - 86400000,
-    purgeAt: Date.now() + 86400000,
-  })
-  await page.goto(workspacePath(`/chats/${active.id}`))
-  await authenticateWorkspace(page)
-  const message = page.getByRole('textbox', { name: 'Message', exact: true })
-  await message.fill('Keep this draft while visiting the trash')
-  const trash = page.getByRole('dialog', { name: /Conversations/ })
-  for (const fromFil of [false, true]) {
-    if (fromFil) {
-      await page.getByRole('link', { name: 'Fil', exact: true }).click()
-      await expect(page).toHaveURL(workspacePath('/'))
-    }
-
-    await page.keyboard.press('Control+k')
-    const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
-    await palette.getByRole('combobox', { name: 'Search', exact: true }).fill('Conversation trash')
-    await palette.getByRole('option', { name: 'Conversation trash', exact: true }).click()
-    await expect(trash.getByRole('link', { name: /^Legacy recoverable conversation/ })).toBeVisible()
-    await expect(trash.getByRole('link', { name: /^Keep the current work draft/ })).toHaveCount(0)
-    if (!fromFil) {
-      await trash.getByRole('button', { name: 'Close conversations', exact: true }).click()
-      await expect(message).toHaveValue('Keep this draft while visiting the trash')
-    }
-  }
-
-  await trash.getByRole('link', { name: /^Legacy recoverable conversation/ }).click()
-  await page.getByRole('button', { name: 'Restore conversation', exact: true }).click()
-  await expect(message).toBeVisible()
-  expect((await workspace.api(`/api/chats/${trashed.id}`)).lifecycle).toBe('active')
-  await page.keyboard.press('Control+k')
-  const palette = page.getByRole('dialog', { name: 'Search and commands', exact: true })
-  const search = palette.getByRole('combobox', { name: 'Search', exact: true })
-  await search.fill('Keep the current work draft')
-  await palette.getByRole('option', { name: /^Keep the current work draft/ }).click()
-  await expect(message).toHaveValue('Keep this draft while visiting the trash')
-})
-
 test('compact mobile toolbar keeps details and workspace controls accessible', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await workspace.restart()
@@ -1411,15 +1365,12 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
     const limited = state === 'away with local storage at quota and a rate-limited confirmation'
     const quota = state === 'away with local storage at quota' || limited
     const chat = await workspace.api('/api/chats', 'POST', {})
-    const trashed = quota ? await workspace.api('/api/chats', 'POST', {}) : undefined
-    if (trashed) {
+    // Another conversation deleted elsewhere: its draft goes too, whether or not cleanup has
+    // removed the record yet.
+    const deleted = quota ? await workspace.api('/api/chats', 'POST', {}) : undefined
+    if (deleted) {
       await useRelayForHttpMocks(page)
-      workspace.service.store.put('chats', {
-        ...trashed,
-        lifecycle: 'trash',
-        trashedAt: Date.now() - 86400000,
-        purgeAt: Date.now() + 86400000,
-      })
+      workspace.service.store.put('chats', { ...deleted, lifecycle: 'deleted' })
     }
 
     const conversation = workspacePath(`/chats/${chat.slug}`)
@@ -1436,20 +1387,20 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
       slug,
       uidDraft,
       slugDraft,
-      trashedSlug,
+      deletedSlug,
     }) => {
       const key = Object.keys(sessionStorage).find(key => key.endsWith(`:${id}`) && sessionStorage.getItem(key) === uidDraft)
       if (!key)
         throw new Error('Expected the resolved UUID draft')
       sessionStorage.setItem(key.slice(0, -id.length) + slug, slugDraft)
-      if (trashedSlug)
-        sessionStorage.setItem(key.slice(0, -id.length) + trashedSlug, 'Keep the recoverable trash draft')
+      if (deletedSlug)
+        sessionStorage.setItem(key.slice(0, -id.length) + deletedSlug, 'Unsent text in another deleted conversation')
     }, {
       id: chat.id,
       slug: chat.slug,
       uidDraft,
       slugDraft,
-      trashedSlug: trashed?.slug,
+      deletedSlug: deleted?.slug,
     })
 
     if (state !== 'open')
@@ -1481,13 +1432,13 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
       }
 
       const rateLimited = limited && readDeleted(429)
-      const readTrash = trashed && page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.slug}`))
+      const readOtherDeleted = deleted && page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/api/chats/${deleted.slug}`))
       if (state !== 'open')
         await page.goto(new URL(workspacePath('/chats'), workspace.url).href)
       await expect(composer).toHaveValue('')
       if (rateLimited) {
         await rateLimited
-        expect((await readTrash!).status()).toBe(200)
+        expect([200, 404]).toContain((await readOtherDeleted!).status())
         expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), uidDraft)).toBe(true)
 
         const now = await page.evaluate(() => Date.now())
@@ -1506,9 +1457,9 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
 
       await expect.poll(() => page.evaluate(({ id, slug }) => Object.keys(sessionStorage)
         .filter(key => key.startsWith('cairn-chat-draft') && [id, slug].some(chat => key.endsWith(`:${chat}`) || key.endsWith(`:${chat}:plan`))), { id: chat.id, slug: chat.slug })).toEqual([])
-      if (readTrash) {
-        expect((await readTrash).status()).toBe(200)
-        expect(await page.evaluate(() => Object.values(sessionStorage))).toContain('Keep the recoverable trash draft')
+      if (readOtherDeleted) {
+        expect([200, 404]).toContain((await readOtherDeleted).status())
+        await expect.poll(() => page.evaluate(() => Object.values(sessionStorage))).not.toContain('Unsent text in another deleted conversation')
       }
     }
     finally {
@@ -1516,59 +1467,6 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
     }
   })
 }
-
-test('an idle tab clears a trashed conversation draft after its purge deadline without new snapshots', async ({ page, workspace }) => {
-  await useRelayForHttpMocks(page)
-  const trashed = await workspace.api('/api/chats', 'POST', {})
-  await page.goto(workspacePath(`/chats/${trashed.id}`))
-  await authenticateWorkspace(page)
-
-  const draft = 'Clear this draft once the trashed conversation purges'
-  await page.getByRole('textbox', { name: 'Message', exact: true }).fill(draft)
-  await page.goto(workspacePath('/chats'))
-  await expect(page.evaluate(text => Object.values(sessionStorage).includes(text), draft)).resolves.toBe(true)
-
-  workspace.service.store.put('chats', {
-    ...trashed,
-    lifecycle: 'trash',
-    trashedAt: Date.now() - 86400000,
-    purgeAt: Date.now() + 86400000,
-  })
-  let lookups = 0
-  await page.route(`**/api/chats/${trashed.id}`, async (route) => {
-    if (route.request().method() !== 'GET')
-      return route.continue()
-
-    lookups += 1
-    if (lookups === 1) {
-      const response = await route.fetch()
-      const body = await response.json()
-      await route.fulfill({
-        response,
-        json: { ...body, purgeAt: Date.now() + 3000 },
-      })
-      return
-    }
-
-    await route.fulfill({
-      status: 404,
-      json: { error: 'Chat not found' },
-    })
-  })
-  const firstLookup = page.waitForResponse(response => response.status() === 200
-    && new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.id}`))
-  const purged = page.waitForResponse(response => response.status() === 404
-    && new URL(response.url()).pathname.endsWith(`/api/chats/${trashed.id}`))
-  // Bump the installation store revision so the active list stream rebuilds without waiting for the 15s external-write sweep.
-  await workspace.api('/api/chats', 'POST', {})
-  await firstLookup
-  expect(await page.evaluate(text => Object.values(sessionStorage).includes(text), draft)).toBe(true)
-
-  // Keep the workspace idle: no new conversation snapshot and no reload.
-  await purged
-  await expect.poll(() => page.evaluate(text => Object.values(sessionStorage).includes(text), draft)).toBe(false)
-  expect(lookups).toBe(2)
-})
 
 test('returning from Account reconciles a provisional slug draft and reload keeps the newer UUID draft', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})

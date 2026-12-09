@@ -713,7 +713,7 @@ async fn unpausing_after_retirement_starts_unclaimed_queued_work_without_replayi
                 session_id: Some(None),
                 workspace: Some(None),
                 boundary: Some(json!({
-                    "environmentState": "expired",
+                    "environmentExpired": true,
                     "retiredWait": { "messageId": stopped["chatExecution"]["messageId"] },
                 })),
                 ..Default::default()
@@ -760,7 +760,7 @@ async fn an_accepted_resume_stays_pending_if_the_saved_environment_is_lost() {
                 session_id: Some(None),
                 workspace: Some(None),
                 workspace_cleaned_at: Some(None),
-                boundary: Some(json!({ "environmentState": "expired" })),
+                boundary: Some(json!({ "environmentExpired": true })),
                 ..Default::default()
             },
         )
@@ -886,7 +886,7 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
             cairn_installation::runs::RunChanges {
                 session_id: Some(None),
                 workspace: Some(None),
-                boundary: Some(json!({ "environmentState": "expired" })),
+                boundary: Some(json!({ "environmentExpired": true })),
                 ..Default::default()
             },
         )
@@ -1071,7 +1071,7 @@ async fn retirement_keeps_an_accepted_timer_in_run_detail_and_list() {
             cairn_installation::runs::RunChanges {
                 session_id: Some(None),
                 workspace: Some(None),
-                boundary: Some(json!({ "environmentState": "expired" })),
+                boundary: Some(json!({ "environmentExpired": true })),
                 ..Default::default()
             },
         )
@@ -1241,7 +1241,7 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
                 status: Some(cairn_contracts::RunStatus::Cancelled),
                 finished_at: Some(Some(now())),
                 boundary: Some(json!({
-                    "environmentState": "expired",
+                    "environmentExpired": true,
                     "retiredWait": { "messageId": run["chatExecution"]["messageId"] },
                 })),
                 ..Default::default()

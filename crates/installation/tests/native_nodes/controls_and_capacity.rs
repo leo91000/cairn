@@ -375,12 +375,6 @@ async fn rejected_native_mutations_do_not_become_historical_directors() {
         ),
         (
             "POST",
-            format!("/api/chats/{chat_id}/restore"),
-            json!({}),
-            StatusCode::CONFLICT,
-        ),
-        (
-            "POST",
             format!("/api/chats/{chat_id}/questions/{}/cancel", id()),
             json!({}),
             StatusCode::NOT_FOUND,
@@ -765,7 +759,6 @@ async fn native_admission_retains_allowances_below_the_configured_budget_minimum
         let mut node = f.node.clone();
         node["limits"]["diskMiB"] = budget.into();
         node["diskCapacity"] = json!({
-            "protocol": 1,
             "capturedAt": now(),
             "usedBytes": 0,
             "freeBytes": 900 * 1024 * 1024 * 1024u64,
@@ -805,7 +798,7 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
     let f = Fixture::new().await;
     let mut node = f.node.clone();
     node["limits"]["diskMiB"] = 32768.into();
-    node["diskCapacity"] = json!({ "protocol": 1, "capturedAt": now(), "usedBytes": 0,
+    node["diskCapacity"] = json!({ "capturedAt": now(), "usedBytes": 0,
         "freeBytes": 900 * 1024 * 1024 * 1024u64, "ownedBytes": {}, "retainedBytes": {}, "requests": [] });
     f.service
         .store
@@ -817,6 +810,20 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
     let first = id();
     let selected = placement::reserve(&f.service, &run, &first).await.unwrap();
     assert_eq!(selected["resources"]["diskMiB"], 32_640);
+    // From its first placement, a native volume records the directory allowance,
+    // as every later placement does, rather than a VM image's headroom.
+    let volume_id = format!("{}:{}", text(&run, "id"), text(&node, "id"));
+    let placed = f
+        .service
+        .store
+        .get("node-volumes", &volume_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(placed["storageMode"], "native");
+    assert_eq!(placed["diskMiB"], 32_640);
+    let attempt = f.service.store.attempt(&first).await.unwrap().unwrap();
+    assert_eq!(attempt.additional_disk_mi_b, 32_640);
     common::set_checkpoint(
         &f.service.store,
         text(&run, "id"),
@@ -827,7 +834,6 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
     .await;
     placement::materialize(&f.service, &first).await.unwrap();
     placement::release(&f.service, &first).await.unwrap();
-    let volume_id = format!("{}:{}", text(&run, "id"), text(&node, "id"));
     let mut volume = f
         .service
         .store
@@ -836,9 +842,8 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
         .unwrap()
         .unwrap();
     volume["materialized"] = true.into();
-    volume["storageMode"] = "on-demand".into();
+    volume["storageMode"] = "native".into();
     volume["diskMiB"] = 256.into();
-    volume["activeDiskMiB"] = 256.into();
     f.service.store.put("node-volumes", volume).await.unwrap();
     node["diskCapacity"]["usedBytes"] = (256 * 1024 * 1024u64).into();
     node["diskCapacity"]["retainedBytes"] = json!({ text(&run, "id"): 256 * 1024 * 1024u64 });
@@ -901,13 +906,13 @@ async fn native_disk_growth_is_idempotent_and_competes_atomically_with_admission
         runs.push(run);
     }
     let body = json!({
-        "backend": "native", "nodeProtocol": 2, "executionReady": true, "dataRoot": "/fixture",
+        "backend": "native", "executionReady": true, "dataRoot": "/fixture",
         "runtimeId": "development",
         "capabilities": node["capabilities"], "pool": { "capacity": 4 },
         "sharedResources": true, "budget": { "slots": 4, "limits": node["limits"] },
         "nativeMode": { "mode": "protected", "generation": null, "status": "applied" },
         "usage": { "memoryMiB": 0, "diskMiB": 16384, "diskBytes": 16 * gib },
-        "diskGrowth": { "protocol": 1, "capturedAt": now(), "usedBytes": 16 * gib, "freeBytes": 900 * gib,
+        "diskGrowth": { "capturedAt": now(), "usedBytes": 16 * gib, "freeBytes": 900 * gib,
             "stamp": { "bootId": node["id"], "bootMs": 1 },
             "exclusivePoolUsage": {
                 "unownedPoolBytes": 0, "outsidePoolBytes": 0, "usablePoolBytes": 900 * gib,
@@ -1031,12 +1036,12 @@ async fn reactive_native_disk_growth_respects_current_project_access() {
 
     let heartbeat = async |current: u64| {
         let body = json!({
-            "backend": "native", "nodeProtocol": 2, "executionReady": true,
+            "backend": "native", "executionReady": true,
             "dataRoot": "/fixture", "runtimeId": "development", "capabilities": node["capabilities"],
             "nativeMode": { "mode": "protected", "generation": null, "status": "applied" },
             "sharedResources": true, "pool": { "capacity": 1 },
             "budget": { "slots": 1, "limits": node["limits"] },
-            "diskGrowth": { "protocol": 1, "capturedAt": now(), "usedBytes": 0,
+            "diskGrowth": { "capturedAt": now(), "usedBytes": 0,
                 "stamp": { "bootId": node["id"], "bootMs": 1 },
                 "freeBytes": 90 * gib, "ownedBytes": {},
                 "requests": [{ "attemptId": attempt, "currentMiB": current }],
@@ -1189,14 +1194,14 @@ async fn native_disk_growth_stops_at_the_task_limit_and_preserves_older_allowanc
                 active_limit_gib = 150;
             }
             let body = json!({
-                "backend": "native", "nodeProtocol": 2, "executionReady": true,
+                "backend": "native", "executionReady": true,
                 "dataRoot": "/fixture", "runtimeId": "development",
                 "capabilities": node["capabilities"], "pool": { "capacity": 4 },
                 "sharedResources": true, "budget": { "slots": 4, "limits": node["limits"] },
                 "nativeMode": { "mode": "protected", "generation": null, "status": "applied" },
                 "usage": { "diskMiB": 0, "diskBytes": 0 },
                 "diskGrowth": {
-                    "protocol": 1, "capturedAt": now(), "usedBytes": 0,
+                    "capturedAt": now(), "usedBytes": 0,
                     "stamp": { "bootId": node["id"], "bootMs": 1 },
                     "freeBytes": 1800 * gib, "ownedBytes": {},
                     "requests": [{ "attemptId": attempt, "currentMiB": current_mib }],
@@ -1359,14 +1364,14 @@ async fn native_growth_counts_only_active_allowances() {
                 .unwrap();
         }
         let mut body = json!({
-            "backend": "native", "nodeProtocol": 2, "executionReady": true,
+            "backend": "native", "executionReady": true,
             "dataRoot": "/fixture", "runtimeId": "development",
             "capabilities": node["capabilities"], "pool": { "capacity": 4 },
             "sharedResources": true, "budget": { "slots": 4, "limits": node["limits"] },
             "nativeMode": { "mode": "protected", "generation": null, "status": "applied" },
             "usage": { "diskMiB": 8192 },
             "diskGrowth": {
-                "protocol": 1, "capturedAt": now(), "usedBytes": 8 * gib,
+                "capturedAt": now(), "usedBytes": 8 * gib,
                 "freeBytes": 900 * gib, "ownedBytes": { &attempt: 8 * gib },
                 "requests": [{ "attemptId": attempt, "currentMiB": current }]
             }
@@ -1424,7 +1429,6 @@ async fn native_growth_counts_only_active_allowances() {
                 Some(reply["allowanceReleaseEpoch"].as_str().unwrap().to_owned());
         }
         if boot_ms == 8 {
-            assert_eq!(reply["diskGrowth"]["protocol"], 1);
             assert_eq!(reply["diskGrowth"]["grants"], json!([]));
             let stored = f
                 .service
@@ -1514,12 +1518,12 @@ async fn native_nodes_admit_six_attempts_only_after_the_configured_budget_is_app
         let body = json!({
             "runtimeId": "development",
             "capabilities": f.node["capabilities"], "dataRoot": "/private/native-node/data",
-            "backend": "native", "nodeProtocol": 2, "executionReady": true,
+            "backend": "native", "executionReady": true,
             "nativeMode": f.node["nativeModeObserved"],
             "budget": { "slots": slots, "limits": f.node["limits"] },
             "pool": { "capacity": slots },
             "diskGrowth": {
-                "protocol": 1, "capturedAt": now(), "usedBytes": 0,
+                "capturedAt": now(), "usedBytes": 0,
                 "freeBytes": 100_000 * 1_048_576u64, "ownedBytes": {}, "requests": [],
                 "stamp": { "bootId": f.node["id"], "bootMs": slots },
             },
@@ -1583,7 +1587,7 @@ async fn native_mode_default_protected_failure_is_observable_without_a_saved_req
     for state in ["failed", "pending", "applied"] {
         let body = json!({
             "runtimeId": "development", "capabilities": capabilities,
-            "dataRoot": "/private/native-node/data", "backend": "native", "nodeProtocol": 2,
+            "dataRoot": "/private/native-node/data", "backend": "native",
             "executionReady": true, "budget": { "slots": 1, "limits": f.node["limits"] },
             "pool": { "capacity": 1 },
             "nativeMode": { "mode": "protected", "generation": null, "status": state },
@@ -1656,7 +1660,6 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
         "capabilities": f.node["capabilities"],
         "dataRoot": "/private/native-node/data",
         "backend": "native",
-        "nodeProtocol": 2,
         "executionReady": true,
         "nativeMode": f.node["nativeModeObserved"],
         "budget": { "slots": 1, "limits": f.node["limits"] },
@@ -1791,4 +1794,74 @@ async fn expired_authority_and_removed_members_fail_closed() {
             .await
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn an_outdated_native_supervisor_is_reported_until_it_is_refreshed() {
+    let f = Fixture::new().await;
+    let node = text(&f.node, "id").to_owned();
+    let token = auth::token();
+    f.service
+        .store
+        .set(
+            &format!("node-token:{}", auth::digest(&token)),
+            f.node["id"].clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let release = |body: Value| {
+        common::send(
+            &f.router,
+            Request::builder()
+                .method("POST")
+                .uri("/internal/nodes/native-release")
+                .header("host", common::HOST)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let update_error = || async {
+        f.service
+            .store
+            .node(&node)
+            .await
+            .unwrap()
+            .unwrap()
+            .update_error
+    };
+
+    // A supervisor from before the single tool bundle names no host protocol.
+    release(json!({})).await;
+    assert_eq!(
+        update_error().await.as_deref(),
+        Some(
+            "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle."
+        )
+    );
+    release(json!({ "nativeHostProtocol": 3 })).await;
+    assert_eq!(update_error().await, None);
+
+    // A runtime mismatch keeps the node visible as reachable but not ready.
+    let heartbeat = common::send(
+        &f.router,
+        Request::builder()
+            .method("POST")
+            .uri("/internal/nodes/heartbeat")
+            .header("host", common::HOST)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "runtimeId": "previous-release" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(heartbeat.status(), StatusCode::CONFLICT);
+    let stored = f.service.store.node(&node).await.unwrap().unwrap();
+    assert!(!stored.execution_ready);
+    assert_eq!(stored.runtime_id, "previous-release");
+    assert!(stored.last_seen.is_some_and(|seen| now() - seen < 60_000));
 }

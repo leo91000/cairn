@@ -600,7 +600,7 @@ async fn github_monitor_only_probes_resumable_wakeups() {
     let chat = f.s.conversation_boundary(&f.chat).await.unwrap();
     let run = f.s.store.run(&f.run).await.unwrap();
 
-    for (field, value) in [("paused", json!(true)), ("lifecycle", json!("trash"))] {
+    for (field, value) in [("paused", json!(true)), ("lifecycle", json!("deleted"))] {
         let mut blocked = chat.clone();
         blocked[field] = value;
         blocked["revision"] = f.s.conversation_boundary(&f.chat).await.unwrap()["revision"].clone();
@@ -1135,7 +1135,7 @@ async fn watchers_share_requests_only_for_the_same_granted_project_origin() {
 
 #[tokio::test]
 async fn all_existing_cancellation_paths_also_invalidate_condition_waits() {
-    for action in ["message", "cancel", "trash", "failure"] {
+    for action in ["message", "cancel", "delete", "failure"] {
         let f = Fixture::new().await;
         f.schedule(f.github_condition()).await;
         f.finish().await;
@@ -1146,9 +1146,8 @@ async fn all_existing_cancellation_paths_also_invalidate_condition_waits() {
                     .unwrap();
             }
             "cancel" => f.s.worker.cancel(&f.s, &f.run).await.unwrap(),
-            "trash" => {
-                f.s.chat_trash(&f.chat, true).await.unwrap();
-                assert_eq!(f.s.chat_restore(&f.chat).await.unwrap_err().status, 410);
+            "delete" => {
+                f.s.chat_delete(&f.chat, true).await.unwrap();
             }
             "failure" => {
                 f.s.chat_pause(&f.chat, true).await.unwrap();

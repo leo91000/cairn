@@ -298,7 +298,6 @@ function currentRunner(): ExecutionNode {
     nativeModeObserved: null,
     nativeModeProposal: null,
     nativeModeStatus: null,
-    exclusiveReservations: false,
     exclusiveReservation: null,
     exclusiveAgents: [],
     usage: null,
@@ -413,16 +412,11 @@ export function runsOn(access: AgentAccess, node: string) {
   return access.nodes === null || access.nodes.includes(node)
 }
 
-/** The runtime can suspend other conversations for an exclusive reservation. */
-export function supportsExclusive(node: ExecutionNode) {
-  return node.exclusiveReservations === true
-}
-
-/** Exclusive grants that take effect: the node exists, the agent may run there and its runtime supports it. */
+/** Exclusive grants that take effect: the node exists and the agent may run there. */
 export function effectiveExclusive(draft: Pick<AgentDraft, 'access' | 'exclusiveNodes'>, nodes: ExecutionNode[]) {
   return (draft.exclusiveNodes ?? []).filter((id) => {
     const node = nodes.find(item => item.id === id)
-    return node !== undefined && !node.revoked && runsOn(draft.access, id) && supportsExclusive(node)
+    return node !== undefined && !node.revoked && runsOn(draft.access, id)
   })
 }
 
@@ -705,15 +699,13 @@ export function issues(draft: AgentDraft, context: Context, isMain: boolean, age
 
   for (const id of context.nodesUnavailable ? [] : draft.exclusiveNodes ?? []) {
     const node = context.nodes.find(item => item.id === id)
-    // The current runner exists even when the node list omits it; its support is then unknown.
+    // The current runner exists even when the node list omits it.
     if (!node && id === LOCAL_NODE_ID)
       continue
     if (!node || node.revoked)
       found.push({ section: 'nodes', text: 'An exclusive reservation targets a node that no longer exists.' })
     else if (!runsOn(access, id))
       found.push({ section: 'nodes', text: `The exclusive reservation on ${nodeName(node, id)} is inactive: this agent cannot run there.` })
-    else if (!supportsExclusive(node))
-      found.push({ section: 'nodes', text: `The exclusive reservation on ${nodeName(node, id)} is inactive: its runtime must be updated for exclusive reservations.` })
   }
 
   if (context.pluginsUnavailable)

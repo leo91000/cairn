@@ -59,7 +59,7 @@ data class LiveState(
     val chat: Chat? = null,
     val chats: List<Chat>? = null,
     val artifacts: List<Deliverable> = emptyList(),
-    /** The saved-history revision, which trashing leaves unchanged. */
+    /** The saved-history revision, which deletion leaves unchanged. */
     val historyRevision: String? = null,
 )
 

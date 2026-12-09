@@ -170,8 +170,8 @@ class FixtureDiskReservationsTest(unittest.TestCase):
         reservations.grow(api, 'run', 'attempt', 384)
         reservations.grow(api, 'run', 'attempt', 256)
         self.assertEqual(api.call_args_list, [
-            call('/disk-growth', dict(protocol=1, grants=[dict(attemptId='attempt', allowanceMiB=384, reason='granted')])),
-            call('/disk-growth', dict(protocol=1, grants=[dict(attemptId='attempt', allowanceMiB=256, reason='granted')])),
+            call('/disk-growth', dict(grants=[dict(attemptId='attempt', allowanceMiB=384, reason='granted')])),
+            call('/disk-growth', dict(grants=[dict(attemptId='attempt', allowanceMiB=256, reason='granted')])),
         ])
         # The same fixture ledger survives controller restarts, as it does in main.
         for _ in range(3):
@@ -383,7 +383,7 @@ class RetainedHealthTest(unittest.TestCase):
 
 class CompletedLocalDiskTest(unittest.TestCase):
     def status(self):
-        return dict(storage='local-directory-v1', availability='available', paused=False)
+        return dict(mode='native', availability='available', localBytes=4096, paused=False, waitingFor=None)
 
     def receipt(self):
         return dict(storage='local-directory-v1', logicalBytes=4096, allocatedBytes=8192, files=1)
@@ -396,8 +396,8 @@ class CompletedLocalDiskTest(unittest.TestCase):
         api.assert_called_once_with('/disks/run/storage-status')
         manager.assert_called_once_with('inspect', run='run')
 
-    def test_legacy_missing_paused_or_unallocated_data_is_not_a_clean_close(self):
-        for change in (dict(storage='journal'), dict(availability='unavailable'), dict(paused=True)):
+    def test_vm_image_missing_paused_or_unallocated_data_is_not_a_clean_close(self):
+        for change in (dict(mode='vm-image'), dict(availability='unavailable'), dict(paused=True)):
             with self.subTest(change=change), self.assertRaises(AssertionError):
                 runtime.completed_local_disk(Mock(return_value=self.status() | change), Mock(return_value=self.receipt()), 'run')
         for change in (dict(storage='journal'), dict(allocatedBytes=0)):

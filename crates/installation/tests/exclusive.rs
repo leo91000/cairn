@@ -69,7 +69,6 @@ impl Fixture {
         s.store
             .put_node_fixture(json!({
                 "id": LOCAL_NODE_ID,
-                "exclusiveReservations": true,
                 "limits": { "memoryMiB": 4096 },
             }))
             .await
@@ -407,9 +406,6 @@ async fn native_reservations_use_the_same_authorization_queue_and_revocation() {
             .await
             .unwrap()
             .unwrap();
-    let mut local = node.clone();
-    local["exclusiveReservations"] = false.into();
-    f.s.store.put_node_fixture(local).await.unwrap();
     node["id"] = NATIVE_NODE_ID.into();
     node["local"] = false.into();
     node["capabilities"] = json!({ "backend": "native" });

@@ -344,7 +344,7 @@ async fn migrating_an_expired_vm_requester_cannot_adopt_its_native_child() {
                         ..Default::default()
                     })),
                     boundary: Some(json!({
-                        "environmentState": "expired",
+                        "environmentExpired": true,
                         "environmentExpiredAt": now(),
                         "isolated": false,
                     })),
@@ -354,7 +354,7 @@ async fn migrating_an_expired_vm_requester_cannot_adopt_its_native_child() {
             db.save_checkpoint_boundary(&run_id, &json!({ "completed": true }))?;
             db.revoke_mcp_run(&run_id)?;
             let mut chat = db.conversation_boundary(&chat_id)?.unwrap();
-            chat["environmentState"] = "expired".into();
+            chat["environmentExpired"] = true.into();
             chat["environmentExpiredAt"] = now().into();
             chat["paused"] = true.into();
             db.save_conversation_boundary(&chat)?;

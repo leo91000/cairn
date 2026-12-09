@@ -432,7 +432,7 @@ class ConversationPresentationTest {
         )
         assertTrue(chatDelivery(chat, emptyList()).sending.isEmpty())
         assertNull(scheduledWakeup(chat.copy(paused = true)))
-        assertNull(scheduledWakeup(chat.copy(lifecycle = "trash")))
+        assertNull(scheduledWakeup(chat.copy(lifecycle = "deleted")))
         assertNull(
             scheduledWakeup(
                 chat.copy(

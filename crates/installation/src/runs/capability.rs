@@ -157,7 +157,7 @@ impl RunOperation {
                         )?;
                         let db = Db(&tx);
                         authorize.authorize(&db)?;
-                        let task = input.task_id.map(|id| id.to_string());
+                        let task = input.chat_id.map(|id| id.to_string());
                         let runs = db.runs(
                             input.status.map(RunStatus::as_str),
                             task.as_deref(),

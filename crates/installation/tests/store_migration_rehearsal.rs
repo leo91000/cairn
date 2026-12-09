@@ -30,6 +30,78 @@ fn read(db: &Connection, sql: &str) -> String {
         .unwrap()
 }
 
+/// The v39 fixture, advanced through the shipped steps up to `version`.
+fn database_at(version: i64) -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let mut db = Connection::open(directory.path().join("manager.db")).unwrap();
+    db.execute_batch(include_str!("fixtures/v39-schema.sql"))
+        .unwrap();
+    db.execute_batch(include_str!("fixtures/v39-state.sql"))
+        .unwrap();
+    db.pragma_update(None, "foreign_keys", false).unwrap();
+    let tx = db.transaction().unwrap();
+    if version >= 40 {
+        tx.execute_batch(include_str!("../src/schema_v40.sql"))
+            .unwrap();
+    }
+    if version >= 41 {
+        tx.execute_batch(include_str!("../src/schema_v41.sql"))
+            .unwrap();
+    }
+    if version >= 42 {
+        tx.execute_batch(include_str!("../src/schema_v42.sql"))
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    directory
+}
+
+fn fresh_schema() -> Vec<(String, String, String)> {
+    let fresh = tempfile::tempdir().unwrap();
+    drop(Store::open(fresh.path()).unwrap());
+    schema(&Connection::open(fresh.path().join("manager.db")).unwrap())
+}
+
+/// Rows rewritten by the v42 step, whatever the starting version.
+const V42_REWRITES: &[(&str, &str)] = &[
+    (
+        "SELECT group_concat(kind) FROM (SELECT kind FROM records ORDER BY kind)",
+        "environment-retirements,native-capacity-retirement-baselines,node-volumes,node-volumes",
+    ),
+    (
+        "SELECT group_concat(id || '=' || (data ->> '$.storageMode'), ' ') FROM (SELECT id,data FROM records WHERE kind='node-volumes' ORDER BY id)",
+        "native-volume=native volume=vm-image",
+    ),
+    (
+        "SELECT disk_capacity FROM nodes",
+        r#"{"capturedAt":100,"usedBytes":1,"freeBytes":2,"ownedBytes":{},"retainedBytes":{},"requests":[]}"#,
+    ),
+    (
+        "SELECT data FROM records WHERE kind='native-capacity-retirement-baselines'",
+        r#"{"id":"baseline","diskCapacity":{"capturedAt":100}}"#,
+    ),
+    (
+        "SELECT group_concat(slug || ':' || lifecycle) FROM (SELECT slug,lifecycle FROM conversations ORDER BY slug)",
+        "scheduled:active,trashed:deleted",
+    ),
+    (
+        "SELECT group_concat(slug || ':' || environment_expired) FROM (SELECT slug,environment_expired FROM conversations ORDER BY slug)",
+        "scheduled:1,trashed:0",
+    ),
+    (
+        "SELECT group_concat(id || '=' || boundary, ' ') FROM (SELECT id,boundary FROM runs ORDER BY id)",
+        r#"mission-run={"storage":{"mode":"native"},"environmentExpired":false} run={"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","storage":{"mode":"vm-image","localBytes":4096},"environmentExpired":true}"#,
+    ),
+    (
+        "SELECT group_concat(id || ':' || chat_id || ':' || chat_title, ' ') FROM (SELECT * FROM runs ORDER BY id)",
+        "mission-run:mission:Mission run:00000000-0000-4000-8000-000000000001:",
+    ),
+    (
+        "SELECT json_object('taskId',data ->> '$.taskId','taskName',summary_data ->> '$.taskName','name',data ->> '$.snapshot.task.name') FROM run_views WHERE id='mission-run'",
+        r#"{"taskId":"mission","taskName":"Mission","name":"Mission"}"#,
+    ),
+];
+
 #[test]
 fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     let source = tempfile::tempdir().unwrap();
@@ -52,7 +124,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         upgraded,
         json!({
             "versionBefore": 39,
-            "versionAfter": 42,
+            "versionAfter": 43,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -65,7 +137,6 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     assert_eq!(schema(&migrated), schema(&fresh));
     for (sql, expected) in [
         ("SELECT data FROM kv", "true"),
-        ("SELECT data FROM records WHERE kind='node-volumes'", "{}"),
         (
             "SELECT data FROM records WHERE kind='environment-retirements'",
             r#"{"id":"retirement","runId":"run","nodes":[]}"#,
@@ -86,17 +157,20 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
             "SELECT CAST(next_run AS TEXT) FROM hook_rule_schedules",
             "300",
         ),
-        ("SELECT environment_state FROM conversations", "expired"),
+        (
+            "SELECT CAST(environment_expired AS TEXT) FROM conversations WHERE slug='scheduled'",
+            "1",
+        ),
         (
             "SELECT boundary FROM runs WHERE id='run'",
-            r#"{"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity"}"#,
+            r#"{"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","storage":{"mode":"vm-image","localBytes":4096},"environmentExpired":true}"#,
         ),
         (
             "SELECT snapshot FROM runs WHERE id='mission-run'",
             r#"{"task":{"id":"mission","name":"Mission"},"agent":{"id":"agent","name":"Agent","provider":"codex"}}"#,
         ),
         (
-            "SELECT task_name || '/' || agent_name || '/' || provider FROM runs WHERE id='mission-run'",
+            "SELECT chat_title || '/' || agent_name || '/' || provider FROM runs WHERE id='mission-run'",
             "Mission/Agent/codex",
         ),
         (
@@ -153,48 +227,119 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     );
 
     let reopened = store_migration::upgrade_copy(copy.path()).unwrap();
-    assert_eq!(reopened["versionBefore"], 42);
-    assert_eq!(reopened["versionAfter"], 42);
+    assert_eq!(reopened["versionBefore"], 43);
+    assert_eq!(reopened["versionAfter"], 43);
 }
 
 #[test]
-fn a_database_that_already_ran_the_v40_step_upgrades_to_the_fresh_schema() {
-    let directory = tempfile::tempdir().unwrap();
-    let fresh = tempfile::tempdir().unwrap();
-    let mut db = Connection::open(directory.path().join("manager.db")).unwrap();
-    db.execute_batch(include_str!("fixtures/v39-schema.sql"))
-        .unwrap();
-    db.execute_batch(include_str!("fixtures/v39-state.sql"))
-        .unwrap();
-    db.pragma_update(None, "foreign_keys", false).unwrap();
-    let tx = db.transaction().unwrap();
-    tx.execute_batch(include_str!("../src/schema_v40.sql"))
-        .unwrap();
-    tx.commit().unwrap();
+fn every_supported_version_upgrades_to_the_fresh_schema() {
+    let fresh = fresh_schema();
+    for version in [39, 40, 41, 42] {
+        let directory = database_at(version);
+
+        let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
+        assert_eq!(upgraded["versionBefore"], version);
+        assert_eq!(upgraded["versionAfter"], 43);
+
+        let migrated = Connection::open(directory.path().join("manager.db")).unwrap();
+        assert_eq!(schema(&migrated), fresh, "from v{version}");
+        for (sql, expected) in [
+            (
+                "SELECT state FROM run_checkpoints",
+                r#"{"remainingMs":100}"#,
+            ),
+            ("SELECT group_concat(id) FROM placements", "execution"),
+            ("SELECT CAST(count(*) AS TEXT) FROM records", "4"),
+            (
+                "SELECT CAST(json_type(data,'$.diskAttempts') IS NULL AS TEXT) FROM records WHERE kind='environment-retirements'",
+                "1",
+            ),
+        ]
+        .into_iter()
+        .chain(V42_REWRITES.iter().copied())
+        {
+            assert_eq!(read(&migrated, sql), expected, "from v{version}: {sql}");
+        }
+    }
+}
+
+#[test]
+fn upgrade_preserves_background_job_receipts_and_recovery_notices() {
+    use cairn_installation::background_jobs::{DiskRecovery, Outcome};
+
+    let directory = database_at(41);
+    let path = directory.path().join("manager.db");
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        r#"
+        INSERT INTO background_jobs(request_id,run_id,attempt_id,job_id,payload_hash,outcome)
+        VALUES('request','run','attempt','job','hash','{
+            "state":"finished",
+            "receipt":{"exitCode":28,"signal":null,"elapsedMs":500,"stopped":false,
+                       "timedOut":false,"logTail":"No space left on device","logTruncated":false},
+            "diskError":true,"diskRecovery":{"state":"unsupported"},"receiptObservedAt":123
+        }');
+        INSERT INTO events(run_id,created_at,type,text,payload)
+        VALUES('run',123,'engine.notice','Disk notice',
+               '{"diskRecovery":{"state":"unsupported"},"diskRecoveryId":"notice"}');
+        "#,
+    )
+    .unwrap();
     drop(db);
 
-    let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
-    assert_eq!(upgraded["versionBefore"], 40);
-    assert_eq!(upgraded["versionAfter"], 42);
-
-    drop(Store::open(fresh.path()).unwrap());
-    let fresh = Connection::open(fresh.path().join("manager.db")).unwrap();
-    let migrated = Connection::open(directory.path().join("manager.db")).unwrap();
-    assert_eq!(schema(&migrated), schema(&fresh));
-    for (sql, expected) in [
-        (
-            "SELECT state FROM run_checkpoints",
-            r#"{"remainingMs":100}"#,
-        ),
-        ("SELECT group_concat(id) FROM placements", "execution"),
-        ("SELECT CAST(count(*) AS TEXT) FROM records", "2"),
-        (
-            "SELECT CAST(json_type(data,'$.diskAttempts') IS NULL AS TEXT) FROM records WHERE kind='environment-retirements'",
-            "1",
-        ),
-    ] {
-        assert_eq!(read(&migrated, sql), expected, "{sql}");
+    store_migration::upgrade_copy(directory.path()).unwrap();
+    let db = Connection::open(&path).unwrap();
+    let outcome = read(&db, "SELECT outcome FROM background_jobs");
+    match serde_json::from_str::<Outcome>(&outcome).unwrap() {
+        Outcome::Finished {
+            disk_error: Some(true),
+            disk_recovery: Some(DiskRecovery::CapacityUnavailable),
+            receipt,
+        } => {
+            assert_eq!(receipt.exit_code, Some(28));
+            assert_eq!(receipt.log_tail, "No space left on device");
+        }
+        other => panic!("unexpected recovered outcome: {other:?}"),
     }
+    assert_eq!(
+        read(
+            &db,
+            "SELECT outcome -> '$.receiptObservedAt' FROM background_jobs"
+        ),
+        "123"
+    );
+    let notice = read(
+        &db,
+        "SELECT payload -> '$.diskRecovery' FROM events WHERE type='engine.notice'",
+    );
+    assert_eq!(
+        serde_json::from_str::<DiskRecovery>(&notice).unwrap(),
+        DiskRecovery::CapacityUnavailable
+    );
+}
+
+#[test]
+fn the_live_kv_definition_is_rebuilt_to_the_fresh_one() {
+    let directory = database_at(41);
+    let db = Connection::open(directory.path().join("manager.db")).unwrap();
+    // An earlier upgrade appended a named constraint and renamed the table.
+    db.execute_batch(
+        "CREATE TABLE kv_a16(key TEXT PRIMARY KEY CHECK(key NOT LIKE 'read:%'),data TEXT NOT NULL,expires INTEGER,CONSTRAINT no_a16 CHECK(key NOT GLOB 'artifact:*'));
+         INSERT INTO kv_a16 SELECT * FROM kv;
+         DROP TABLE kv;
+         ALTER TABLE kv_a16 RENAME TO kv;",
+    )
+    .unwrap();
+    assert!(read(&db, "SELECT sql FROM sqlite_schema WHERE name='kv'").contains("no_a16"));
+    drop(db);
+
+    store_migration::upgrade_copy(directory.path()).unwrap();
+    let migrated = Connection::open(directory.path().join("manager.db")).unwrap();
+    assert_eq!(schema(&migrated), fresh_schema());
+    assert_eq!(read(&migrated, "SELECT data FROM kv"), "true");
+    migrated
+        .execute("INSERT INTO kv VALUES('read:account','{}',NULL)", [])
+        .unwrap();
 }
 
 #[test]
@@ -236,7 +381,7 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    for version in [36, 37, 38, 43] {
+    for version in [36, 37, 38, 44] {
         db.pragma_update(None, "user_version", version).unwrap();
         let error = store_migration::upgrade_copy(root.path()).unwrap_err();
         assert_eq!(error.message, MESSAGE);

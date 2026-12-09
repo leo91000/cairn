@@ -557,7 +557,6 @@ async fn serve_controller(State(state): State<Arc<Controller>>, request: Request
     if path == "/health" {
         return Json(json!({
             "status": "ok",
-            "nodeProtocol": 2,
             "dataRoot": state.data,
             "sharedResources": true,
             "budget": { "slots": state.slots, "limits": { "cpu": 7, "memoryMiB": 15872, "diskMiB": 104857 } },

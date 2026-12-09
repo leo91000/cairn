@@ -660,13 +660,13 @@ async fn deleted_tasks_are_finished_in_status_and_waits() {
         })
         .await
         .unwrap();
-    f.s.chat_trash(child, true).await.unwrap();
+    f.s.chat_delete(child, true).await.unwrap();
     let status = delegation::status(&f.s, &turn.token, &json!({ "chatId": child }))
         .await
         .unwrap()["tasks"][0]
         .clone();
     assert_eq!(status["finished"], true);
-    assert_eq!(status["lifecycle"], "trash");
+    assert_eq!(status["lifecycle"], "deleted");
     assert_eq!(status["report"], "");
     assert!(status["outcome"].is_null());
     assert_eq!(status["pendingQuestions"], 0);
@@ -779,7 +779,7 @@ async fn retirement_completes_the_requesters_wait_without_discarding_the_childs_
     let turn = f.running(child).await;
     let run = f.s.store.run(&turn.run).await.unwrap();
     let mut saved = f.s.conversation_boundary(child).await.unwrap();
-    saved["environmentState"] = "expired".into();
+    saved["environmentExpired"] = true.into();
     let time = now();
     saved["wakeup"] = json!({
         "id": "retained", "messageId": run["chatExecution"]["messageId"],
@@ -793,7 +793,7 @@ async fn retirement_completes_the_requesters_wait_without_discarding_the_childs_
                 status: Some(cairn_contracts::RunStatus::Cancelled),
                 finished_at: Some(Some(time)),
                 boundary: Some(json!({
-                    "environmentState": "expired",
+                    "environmentExpired": true,
                     "retiredWait": { "messageId": run["chatExecution"]["messageId"] },
                 })),
                 ..Default::default()
@@ -1124,7 +1124,7 @@ async fn preparation_failures_reach_the_requester_and_are_redacted_after_deletio
     assert_eq!(wait["observation"]["paused"], true);
     assert_eq!(wait["observation"]["error"], error);
 
-    f.s.chat_trash(child, true).await.unwrap();
+    f.s.chat_delete(child, true).await.unwrap();
     let deleted = delegation::status(&f.s, &turn.token, &json!({ "chatId": child }))
         .await
         .unwrap()["tasks"][0]
@@ -1269,7 +1269,7 @@ async fn deleting_a_task_redacts_recorded_group_progress_and_final_results() {
                 "completed"
             );
         }
-        f.s.chat_trash(first_chat, true).await.unwrap();
+        f.s.chat_delete(first_chat, true).await.unwrap();
         if !finalized {
             f.finish(&second_turn).await;
         }

@@ -14,9 +14,7 @@ use crate::{
     validation::text,
     worker::checkpoint::{NativeResume, RunCheckpoint},
 };
-use cairn_contracts::{
-    ConversationEnvironmentState, EnvironmentExpirationCause as Cause, EventKind,
-};
+use cairn_contracts::{EnvironmentExpirationCause as Cause, EventKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -792,11 +790,11 @@ pub(crate) fn runs_on_node(db: &Db<'_>, node: &str) -> Result<Vec<String>> {
     let mut runs =
         db.0.prepare_cached(
             "SELECT runs.id FROM runs LEFT JOIN run_checkpoints ON run_checkpoints.run_id=runs.id
-             WHERE (json_type(runs.boundary,'$.environmentState') IS NOT 'text'
+             WHERE (json_type(runs.boundary,'$.environmentExpired') IS NOT 'true'
                  AND (runs.placement_node_id=?1 OR json_extract(run_checkpoints.state,'$.nodeId')=?1))
                 OR EXISTS(SELECT 1 FROM placements p JOIN attempts a ON a.id=p.id
                     WHERE p.run_id=runs.id AND p.node_id=?1 AND a.released=0
-                      AND (json_type(runs.boundary,'$.environmentState') IS NOT 'text'
+                      AND (json_type(runs.boundary,'$.environmentExpired') IS NOT 'true'
                         OR runs.placement_target_node_id IS NULL OR runs.placement_target_node_id=p.node_id)
                       AND NOT EXISTS(SELECT 1 FROM records retired
                           WHERE retired.kind='environment-retirements'
@@ -936,14 +934,14 @@ pub(crate) fn request_in(
             // Retirement can run before the chat tick observes a terminal failure.
             chat.wakeup = None;
         }
-        chat.environment_state = Some(ConversationEnvironmentState::Expired);
+        chat.environment_expired = true;
         chat.environment_expired_at = Some(expired_at);
         chat.environment_error = None;
         chat.environment_retry_after = None;
         db.save_conversation(&chat)?;
     }
     let mut boundary = json!({
-        "environmentState": "expired",
+        "environmentExpired": true,
         "environmentExpiredAt": expired_at,
         "environmentExpirationCause": expiration.cause,
         "environmentAdmissionRevision": id(),
@@ -1088,7 +1086,7 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
 /// Readers may observe the stopped run while its retirement record still
 /// owns the queue boundary, before detachment publishes the durable marker.
 pub(crate) fn pending_keeps_wait_queue(db: &Db<'_>, run: &Value) -> Result<bool> {
-    if run["environmentState"] != "expired" {
+    if run["environmentExpired"] != true {
         return Ok(false);
     }
     let Some(pending) = db.get(PENDING, crate::validation::text(run, "id"))? else {
@@ -1240,7 +1238,7 @@ fn detach_environment_in(
     let keep_pins = expiration.preserve_pins || expiration.cause == Cause::NodeRevocation;
 
     let mut boundary = json!({
-        "environmentState": "expired",
+        "environmentExpired": true,
         "environmentExpiredAt": expired_at,
         "environmentExpirationCause": expiration.cause,
         "environmentRetirementId": retirement_id,
@@ -1370,11 +1368,7 @@ fn detach_environment_in(
 
     // Terminal settlement can pause the chat and advance its revision.
     if let Some(mut chat) = db.conversation_for_run(run_id)? {
-        chat.environment_state = if resume {
-            None
-        } else {
-            Some(ConversationEnvironmentState::Expired)
-        };
+        chat.environment_expired = !resume;
         chat.environment_expired_at = Some(expired_at);
         chat.environment_error = None;
         chat.environment_retry_after = None;
@@ -1733,8 +1727,7 @@ fn save_progress(
     if let Some(mut chat) = db.conversation_for_run(&run)?
         && current
         && chat.environment_error != error
-        && (error.is_none()
-            || chat.environment_state == Some(ConversationEnvironmentState::Expired))
+        && (error.is_none() || chat.environment_expired)
     {
         chat.environment_error = error;
         db.save_conversation(&chat)?;
@@ -2171,7 +2164,7 @@ mod tests {
                     "id": node, "capabilities": {"backend": "native"},
                 });
                 let observation = json!({
-                    "protocol": 1, "capturedAt": at, "usedBytes": 10, "freeBytes": 20,
+                    "capturedAt": at, "usedBytes": 10, "freeBytes": 20,
                     "ownedBytes": {}, "retainedBytes": {}, "requests": [], "stamp": stamp(1),
                     "independentStorageGeneration": "",
                 });
@@ -2571,8 +2564,8 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(|db| {
             let (run,chat,newest) = (id(),id(),id());
-            db.add_run_fixture(&json!({ "id":run, "taskId":chat, "status":"succeeded", "createdAt":0, "environmentState":"expired", "environmentRetirementId":newest }))?;
-            db.save_conversation_boundary(&json!({ "id":chat,"runId":run,"environmentState":"expired","environmentExpiredAt":42,"environmentError":"new cleanup failure" }))?;
+            db.add_run_fixture(&json!({ "id":run, "taskId":chat, "status":"succeeded", "createdAt":0, "environmentExpired":true, "environmentRetirementId":newest }))?;
+            db.save_conversation_boundary(&json!({ "id":chat,"runId":run,"environmentExpired":true,"environmentExpiredAt":42,"environmentError":"new cleanup failure" }))?;
             let old = Retirement { id:id(),run_id:run.clone(),expired_at:42,..Retirement::default() };
             save_progress(db,old.clone(),Some("old cleanup failure".into()),false)?;
             assert_eq!(db.conversation_boundary(&chat)?.unwrap()["environmentError"],"new cleanup failure");

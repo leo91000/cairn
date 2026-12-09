@@ -1040,19 +1040,16 @@
             "null"
           ]
         },
+        "environmentExpired": {
+          "default": false,
+          "description": "The working environment expired; the next turn starts a fresh one.",
+          "type": "boolean"
+        },
         "environmentExpiredAt": {
           "default": null,
           "format": "int64",
           "type": [
             "integer",
-            "null"
-          ]
-        },
-        "environmentState": {
-          "default": null,
-          "pattern": "^expired$",
-          "type": [
-            "string",
             "null"
           ]
         },
@@ -1242,6 +1239,7 @@
         "storage": {
           "additionalProperties": true,
           "default": null,
+          "description": "The node's report on the run's local disk. Its `mode` is `vm-image` (a\nFirecracker VM's local ext4 image) or `native` (a native node's\nretained directory).",
           "type": [
             "object",
             "null"
@@ -1359,7 +1357,7 @@
         "suspendedByExclusive",
         "storage",
         "executionBackend",
-        "environmentState",
+        "environmentExpired",
         "environmentExpiredAt",
         "environmentExpirationCause",
         "nodeId",

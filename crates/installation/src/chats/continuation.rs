@@ -105,7 +105,7 @@ fn claimed_input(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
 /// turn claimed keeps an ordinary Stop's handling instead: it is never replayed implicitly.
 pub(crate) fn takeover_pending(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
     Ok(chat.lifecycle == ConversationLifecycle::Active
-        && run["environmentState"] != "expired"
+        && run["environmentExpired"] != true
         && accepted_resume(db, chat, run)?
         && !claimed_input(db, chat)?)
 }
@@ -120,7 +120,7 @@ pub(crate) fn retirement_blocks_wait(
     let Some(wakeup) = &chat.wakeup else {
         return Ok(false);
     };
-    Ok(run["environmentState"] == "expired"
+    Ok(run["environmentExpired"] == true
         && run["chatExecution"]["messageId"].as_str() == wakeup.message_id.as_deref()
         && ((retired_wait(run) && run["status"] != RunStatus::Succeeded)
             || accepted_resume(db, chat, run)?))
@@ -131,9 +131,7 @@ const RETIRED_JOB_EVENT: &str = "Saved receipts for a retired wait";
 /// Leave an ordered receipt reference and invalidate the accepted recovery
 /// when new input supersedes a wait during retirement.
 pub(crate) fn supersede_retired_wait(db: &Db<'_>, chat: &Conversation) -> Result<()> {
-    if chat.wakeup.is_none()
-        && chat.environment_state != Some(cairn_contracts::ConversationEnvironmentState::Expired)
-    {
+    if chat.wakeup.is_none() && !chat.environment_expired {
         return Ok(());
     }
     let Some(run_id) = chat.run_id.as_deref() else {
@@ -142,7 +140,7 @@ pub(crate) fn supersede_retired_wait(db: &Db<'_>, chat: &Conversation) -> Result
     let Some(run) = db.run(run_id)? else {
         return Ok(());
     };
-    if run["environmentState"] != "expired" {
+    if run["environmentExpired"] != true {
         return Ok(());
     }
 
@@ -279,7 +277,7 @@ pub(crate) enum RetiredWaitRead {
 /// Apply current wait access on run reads, leaving the durable record intact.
 pub(crate) fn project_run_wait(db: &Db<'_>, run: &mut Value, read: RetiredWaitRead) -> Result<()> {
     if !run["wakeup"].is_object()
-        || (run["wakeup"]["condition"].is_null() && run["environmentState"] != "expired")
+        || (run["wakeup"]["condition"].is_null() && run["environmentExpired"] != true)
     {
         return Ok(());
     }
@@ -291,7 +289,7 @@ pub(crate) fn project_run_wait(db: &Db<'_>, run: &mut Value, read: RetiredWaitRe
         db.run(run_id)?
     };
     let current = full.as_ref().unwrap_or(&*run);
-    if current["environmentState"] == "expired"
+    if current["environmentExpired"] == true
         && let Some(chat) = db.conversation_for_run(run_id)?
         && retirement_blocks_wait(db, &chat, current)?
     {
@@ -346,7 +344,7 @@ fn summarize_retired_outcome(observation: &mut WaitObservation) {
 }
 
 fn retired_wait(run: &Value) -> bool {
-    run["environmentState"] == "expired"
+    run["environmentExpired"] == true
         && run["retiredWait"].is_object()
         && run["retiredWait"]["messageId"] == run["chatExecution"]["messageId"]
 }

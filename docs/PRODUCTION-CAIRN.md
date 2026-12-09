@@ -58,12 +58,22 @@ work and update separately through their existing host supervisor.
 
 ## Data-preserving upgrades
 
-New installations create schema 40. An existing schema-39 database upgrades to
-schema 40 in a single transaction. The upgrade retains conversations, existing
-rule versions and delivered question text. Before updating, stop the manager
-and keep a consistent database/WAL backup together with its installation
+New installations create schema 42. An existing schema-39, 40 or 41 database
+upgrades to schema 42 in a single transaction. The upgrade retains conversations,
+existing rule versions and delivered question text. Before updating, stop the
+manager and keep a consistent database/WAL backup together with its installation
 identity, configuration, data roots and node state. Restore that backup with
-the schema-39 manager to roll back.
+the manager of its schema version to roll back.
+
+Update Android to the app from the same release before opening the node
+inventory against the updated manager. Earlier apps require a protocol field
+that the manager no longer sends in native disk observations.
+
+If native hosts already loaded the combined-tool-bundle supervisor, rerun their
+install commands against the restored manager and restart each idle
+`cairn-native-node` service. The supervisor must match the release layout
+served by the restored manager. Check that the nodes report that manager's
+runtime before admitting work.
 
 Beacon has its own Postgres migration ledger. The installation schema upgrade
 leaves Beacon data intact. Validate ledger compatibility before promotion.
@@ -99,9 +109,9 @@ remain necessary; historical production shapes also need this private check.
    This operation writes the supplied copy. It requires an existing `manager.db`
    and opens the Store without configuration loading, Service, Vault or credential
    refresh. It does not start a manager or verify application readiness.
-4. Require `versionBefore: 39`, `versionAfter: 40`,
+4. Require the source's `versionBefore` (39, 40, 41 or 42), `versionAfter: 43`,
    `quickCheck: "ok"` and `foreignKeyCheck: "ok"`. Reopen the copy to confirm
-   schema 40 and verify the untouched source checksum. Retain only aggregate
+   schema 43 and verify the untouched source checksum. Retain only aggregate
    verdicts and source and artifact identities in public evidence. Keep database
    contents, credentials and private paths out of published logs.
    A failure blocks the tag: preserve the private copies and repair the migration.

@@ -550,7 +550,7 @@ async fn record_failure_for_revision(
             let restart_cleanup = shutdown.is_cancelled() && saved.cleanup_observation_pending();
             let expired = matches!(saved.remaining_ms, Some(Some(i64::MIN..=0))) && !restart_cleanup;
             let selection_replaced = admission_revision.as_ref().is_some_and(|revision| run.boundary["environmentAdmissionRevision"] != *revision)
-                && run.boundary["environmentState"] == "expired"
+                && run.boundary["environmentExpired"] == true
                 && !crate::environment_expiration::pending(db, &id)?;
             if (capacity || selection_replaced) && !cancelled && !expired && !shutdown.is_cancelled() {
                 saved.restore_rejected_manual_antigravity_resume();

@@ -3,7 +3,6 @@ import type { AgentProvider } from './AgentProvider'
 import type { ChatExecution } from './ChatExecution'
 import type { ChatWakeup } from './ChatWakeup'
 import type { ContextUsage } from './ContextUsage'
-import type { ConversationEnvironmentState } from './ConversationEnvironmentState'
 import type { EnvironmentExpirationCause } from './EnvironmentExpirationCause'
 import type { ExclusiveReservation } from './ExclusiveReservation'
 import type { ExecutionResources } from './ExecutionResources'
@@ -39,9 +38,17 @@ export interface Run {
   resources?: ExecutionResources | null
   nativeMode?: import('../../nodes').NativeModeRequest | null
   suspendedByExclusive?: ExclusiveReservation | null
+  /**
+   * The node's report on the run's local disk. Its `mode` is `vm-image` (a
+   * Firecracker VM's local ext4 image) or `native` (a native node's
+   * retained directory).
+   */
   storage?: import('../../run-boundaries').RunStorage | null
   executionBackend?: 'firecracker' | 'native' | null
-  environmentState?: ConversationEnvironmentState | null
+  /**
+   * The working environment expired; the next turn starts a fresh one.
+   */
+  environmentExpired: boolean
   environmentExpiredAt?: number | null
   environmentExpirationCause?: EnvironmentExpirationCause | null
   nodeId?: string | null

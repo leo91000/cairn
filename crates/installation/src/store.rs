@@ -36,7 +36,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-pub(crate) const DATABASE_VERSION: i64 = 42;
+pub(crate) const DATABASE_VERSION: i64 = 43;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -106,7 +106,7 @@ impl Store {
         let fresh = !file.exists();
         let mut writer = Connection::open(&file)?;
         let version: i64 = writer.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !matches!(version, 39 | 40 | 41 | DATABASE_VERSION) && !(fresh && version == 0) {
+        if !matches!(version, 39..=DATABASE_VERSION) && !(fresh && version == 0) {
             return Err(Error::bad("Unsupported installation database version."));
         }
         writer.set_prepared_statement_cache_capacity(128);
@@ -116,7 +116,7 @@ impl Store {
         if version != DATABASE_VERSION {
             // Rebuilding tables requires foreign keys to be off on this connection.
             // Check the resulting database before committing the upgrade.
-            writer.pragma_update(None, "foreign_keys", !matches!(version, 39 | 40))?;
+            writer.pragma_update(None, "foreign_keys", !matches!(version, 39..=41))?;
             let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
             let empty = fresh
@@ -126,12 +126,12 @@ impl Store {
                     .exists([])?;
             if empty {
                 tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL CHECK(kind NOT IN ('node-attempts','node-exclusive-requests','agentAccounts','chats','nodes','projects','agents','tasks','mcps','plugin-connections','plugin-packages','plugin-requests','plugin-activity','plugin-timers','plugin-events','plugin-deliveries','plugin-storage','plugin-http-receipts')),data TEXT NOT NULL,updated_at INTEGER NOT NULL);
+                "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL,data TEXT NOT NULL,updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS records_kind ON records(kind,updated_at DESC);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),type TEXT NOT NULL CHECK(length(type)>0),text TEXT NOT NULL,payload TEXT CHECK(payload IS NULL OR json_valid(payload)));
 CREATE TABLE run_checkpoints(run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,state TEXT NOT NULL CHECK(json_valid(state) AND json_type(state)='object'));
 CREATE INDEX IF NOT EXISTS events_run ON events(run_id,id);
-CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY CHECK(key NOT LIKE 'run-checkpoint:%' AND key NOT LIKE 'chat-coding-agent:%' AND key NOT LIKE 'chat-coding-agent-request:%' AND key NOT LIKE 'chat-question:%' AND key NOT LIKE 'chat-attachment:%' AND key!='conversation-expiration' AND key NOT LIKE 'read-since:%' AND key NOT LIKE 'read:%' AND key NOT LIKE 'dismissed:%' AND key NOT GLOB 'artifact:*' AND key NOT GLOB 'artifact-share:*' AND key NOT GLOB 'skill-source:*'),data TEXT NOT NULL,expires INTEGER);
+CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at INTEGER NOT NULL,action TEXT NOT NULL,detail TEXT NOT NULL);",
             )?;
                 tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
@@ -173,23 +173,27 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
                 tx.execute_batch(crate::worker::jobs::SCHEMA)?;
                 tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
                 tx.execute_batch(crate::timeline::SCHEMA)?;
-            } else if matches!(version, 39 | 40) {
+                tx.execute_batch(include_str!("schema_v43.sql"))?;
+            } else if matches!(version, 39..=42) {
                 if version == 39 {
                     tx.execute_batch(include_str!("schema_v40.sql"))?;
                 }
-                tx.execute_batch(include_str!("schema_v41.sql"))?;
+                if version <= 40 {
+                    tx.execute_batch(include_str!("schema_v41.sql"))?;
+                }
+                if version <= 41 {
+                    tx.execute_batch(include_str!("schema_v42.sql"))?;
+                }
+                tx.execute_batch(include_str!("schema_v43.sql"))?;
+                crate::chats::wait_activity::backfill(&Db(&tx))?;
                 if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                     return Err(Error::bad(
                         "Installation database upgrade failed its foreign key check.",
                     ));
                 }
-            } else if !matches!(version, 41 | DATABASE_VERSION) {
-                return Err(Error::bad("Unsupported installation database version."));
-            }
-            if version < DATABASE_VERSION {
-                tx.execute_batch(include_str!("schema_v42.sql"))?;
-                crate::chats::wait_activity::backfill(&Db(&tx))?;
                 tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
+            } else if version != DATABASE_VERSION {
+                return Err(Error::bad("Unsupported installation database version."));
             }
             tx.commit()?;
         }
@@ -710,7 +714,7 @@ impl Db<'_> {
         let (query, values) = Self::run_query(status, task, limit, offset, false);
         let query = query.replacen(
             "SELECT ",
-            "SELECT runs.id, coalesce(json_extract(runs.boundary,'$.environmentState')='expired',0),",
+            "SELECT runs.id, json_type(runs.boundary,'$.environmentExpired') IS 'true',",
             1,
         );
         let mut wakeups = self.wakeups(false, None)?;
@@ -769,7 +773,7 @@ impl Db<'_> {
             values.push(status.to_owned().into());
         }
         if let Some(task) = task {
-            filters.push("task_id=?");
+            filters.push("chat_id=?");
             values.push(task.to_owned().into());
         }
         values.push(limit.into());
@@ -1399,7 +1403,7 @@ mod schema_tests {
     }
 
     #[tokio::test]
-    async fn v41_upgrade_preserves_waits_and_indexes_their_open_tools() {
+    async fn v42_upgrade_preserves_waits_and_indexes_their_open_tools() {
         use crate::run_fixture::DbRunFixture;
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path()).unwrap();
@@ -1448,7 +1452,7 @@ mod schema_tests {
         let old = Connection::open(root.path().join("manager.db")).unwrap();
         old.execute_batch(
             "DROP TABLE wait_turn_items; DROP TABLE wait_turn_activity;
-             DROP TABLE wait_observation_sources; PRAGMA user_version=41;",
+             DROP TABLE wait_observation_sources; PRAGMA user_version=42;",
         )
         .unwrap();
         drop(old);

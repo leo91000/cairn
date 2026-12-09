@@ -850,9 +850,6 @@ function revoke() {
           <p v-if="editing.exclusiveAgents?.length">
             {{ editing.exclusiveAgents.length }} can reserve it exclusively: {{ agentNames(editing.exclusiveAgents) }}
           </p>
-          <p v-if="!editing.exclusiveReservations">
-            This runtime needs an update before exclusive reservations can be acquired.
-          </p>
           <p class="text-xs">
             Access is set on each agent’s page. <RouterLink to="/agents" class="text-accent hover:underline">
               Manage access from the agents ›

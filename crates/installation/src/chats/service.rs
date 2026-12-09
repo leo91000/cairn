@@ -127,7 +127,7 @@ impl Service {
         let chats = self.store.conversations().await?;
         continuation::prune_wait_checks(&self.wait_checks, &chats);
         for chat in chats {
-            // Before anything holds the conversation (trash, cleaning, a pending agent
+            // Before anything holds the conversation (deletion, cleaning, a pending agent
             // switch): a stopped turn's side questions fail now.
             if side_open.contains(&chat.id) {
                 let chat_id = chat.id.clone();
@@ -196,9 +196,7 @@ impl Service {
             }
             let id = chat.id.clone();
             if chat.wakeup.is_some()
-                && let Some(previous) = run
-                    .as_ref()
-                    .filter(|run| run["environmentState"] == "expired")
+                && let Some(previous) = run.as_ref().filter(|run| run["environmentExpired"] == true)
             {
                 let (waiting, previous) = (chat.clone(), previous.clone());
                 if self

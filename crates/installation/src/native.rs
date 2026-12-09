@@ -39,8 +39,6 @@ pub(crate) use service::tests::{
 };
 pub use watchdog::serve as watchdog;
 
-pub(crate) const MISSING_NATIVE_DIRECTORY_CODE: &str = "missing_native_directory";
-
 pub fn enabled() -> bool {
     std::env::var("CAIRN_NODE_BACKEND").is_ok_and(|value| value == "native")
 }

@@ -354,30 +354,33 @@ def json_request(manager, endpoint, payload=None, token=None):
         return json.loads(data)
 
 
-# Antigravity ships in a separate tool bundle with its own limits.
-EXTRA_EXTRACTED = 512 * 1024 * 1024
-EXTRA_COMPRESSED = 256 * 1024 * 1024
+# The release contract with the manager (native/releases.rs). Version 3 ships
+# every coding engine in one tool bundle. Release requests name it, so the
+# manager can tell the owner when a supervisor is too old for its release.
+NATIVE_HOST_PROTOCOL = 3
+# The tool bundle limits that deploy/nodes/bundle-native-tools.mjs and the
+# manager also enforce.
+TOOLS_EXTRACTED = 1536 * 1024 * 1024
+TOOLS_COMPRESSED = 768 * 1024 * 1024
 ARTIFACTS = {
     'binary': ('sha256', 'size', 'binaryPath', 'cairn', 0o555),
     'tools': ('toolsSha256', 'toolsSize', 'toolsPath', 'tools.zip', 0o400),
-    'extra': ('extraToolsSha256', 'extraToolsSize', 'extraToolsPath', 'extra-tools.zip', 0o400),
 }
 
 
 def version_name(release):
-    return release['sha256'] + '-' + release['toolsSha256'] + '-' + release['extraToolsSha256']
+    return release['sha256'] + '-' + release['toolsSha256']
 
 
 def validate_release(value):
-    for field in ('sha256', 'toolsSha256', 'extraToolsSha256'):
+    for field in ('sha256', 'toolsSha256'):
         if not re.fullmatch('[0-9a-f]{64}', value.get(field, '')):
             raise ValueError('Invalid native release digest.')
-    if value.get('os') != 'linux' or value.get('arch') != 'x86_64' or value.get('nativeHostProtocol') != 2 or value.get('executionProtocol') != 2:
+    if value.get('os') != 'linux' or value.get('arch') != 'x86_64' or value.get('nativeHostProtocol') != NATIVE_HOST_PROTOCOL:
         raise ValueError('Native release platform/protocol is incompatible.')
-    if value.get('binaryPath') != '/internal/nodes/native-binary' or value.get('toolsPath') != '/internal/nodes/native-tools' \
-            or value.get('extraToolsPath') != '/internal/nodes/native-extra-tools':
+    if value.get('binaryPath') != '/internal/nodes/native-binary' or value.get('toolsPath') != '/internal/nodes/native-tools':
         raise ValueError('Unexpected native artifact endpoint.')
-    for field, maximum in (('size', 256 * 1024 * 1024), ('toolsSize', 512 * 1024 * 1024), ('extraToolsSize', EXTRA_COMPRESSED)):
+    for field, maximum in (('size', 256 * 1024 * 1024), ('toolsSize', TOOLS_COMPRESSED)):
         if not isinstance(value.get(field), int) or not 0 < value[field] <= maximum:
             raise ValueError('Invalid native artifact size.')
     if not re.fullmatch('[A-Za-z0-9._-]{1,100}', value.get('runtimeId', '')):
@@ -385,8 +388,8 @@ def validate_release(value):
     return value
 
 
-def download(manager, release, directory, tools=False, code=None, token=None, extra=False):
-    digest_field, size_field, endpoint_field, name, mode = ARTIFACTS['extra' if extra else 'tools' if tools else 'binary']
+def download(manager, release, directory, tools=False, code=None, token=None):
+    digest_field, size_field, endpoint_field, name, mode = ARTIFACTS['tools' if tools else 'binary']
     digest = release[digest_field]
     size = release[size_field]
     endpoint = release[endpoint_field]
@@ -414,21 +417,10 @@ def download(manager, release, directory, tools=False, code=None, token=None, ex
 def tool_inventory(manifest):
     if manifest.get('version') != 1 or manifest.get('os') != 'linux' or manifest.get('arch') != 'x86_64':
         raise ValueError('Unknown native tool manifest.')
-    expected = {'bin/codex', 'bin/codex-code-mode-host', 'bin/claude', 'bin/opencode', 'bin/node', 'bin/gh'}
+    expected = {'bin/codex', 'bin/codex-code-mode-host', 'bin/claude', 'bin/opencode', 'bin/node', 'bin/gh', 'bin/agy'}
     entries = manifest.get('files', [])
     paths = {entry.get('path') for entry in entries}
     if paths != expected or len(entries) != len(paths):
-        raise ValueError('Incomplete native tool inventory.')
-    return entries
-
-
-def extra_tool_inventory(manifest):
-    if manifest.get('version') != 1 or manifest.get('os') != 'linux' or manifest.get('arch') != 'x86_64' \
-            or manifest.get('bundle') != 'extra':
-        raise ValueError('Unknown native tool manifest.')
-    entries = manifest.get('files', [])
-    paths = {entry.get('path') for entry in entries}
-    if paths != {'bin/agy'} or len(entries) != len(paths):
         raise ValueError('Incomplete native tool inventory.')
     return entries
 
@@ -439,25 +431,15 @@ def unpack_tools(archive, directory):
     destination.chmod(0o755)
     (destination / 'bin').mkdir(mode=0o755)
     (destination / 'bin').chmod(0o755)
-    extract_tools(archive, destination, tool_inventory, 1024 * 1024 * 1024, 'manifest.json')
-
-
-def unpack_extra_tools(archive, directory):
-    # Extra tools join the first bundle's bin directory, which workloads already
-    # receive, but never replace one of its files.
-    extract_tools(archive, directory / 'tools', extra_tool_inventory, EXTRA_EXTRACTED, 'extra-manifest.json')
-
-
-def extract_tools(archive, destination, inventory, budget, manifest_name):
     with zipfile.ZipFile(archive) as bundle:
         records = bundle.infolist()
         names = [record.filename for record in records]
-        if sum(record.file_size for record in records) > budget:
+        if sum(record.file_size for record in records) > TOOLS_EXTRACTED:
             raise ValueError('Native tools exceed extracted size budget.')
         if bundle.getinfo('manifest.json').file_size > 65536:
             raise ValueError('Native tool manifest exceeds limit.')
         manifest = json.loads(bundle.read('manifest.json'))
-        entries = inventory(manifest)
+        entries = tool_inventory(manifest)
         expected = {entry['path'] for entry in entries}
         if len(names) != len(set(names)) or set(names) != expected | {'bin/', 'manifest.json'}:
             raise ValueError('Unexpected native tool bundle files.')
@@ -478,7 +460,7 @@ def extract_tools(archive, destination, inventory, budget, manifest_name):
             if hasher.hexdigest() != entry.get('sha256'):
                 raise ValueError('Native tool integrity check failed.')
             (destination / entry['path']).chmod(0o555)
-        atomic_json(destination / manifest_name, manifest)
+        atomic_json(destination / 'manifest.json', manifest)
 
 
 def verify_installed(directory, release):
@@ -490,14 +472,13 @@ def verify_installed(directory, release):
                 raise ValueError('Installed native integrity check failed.')
     verified(directory / 'cairn', release['size'], release['sha256'])
     manifest = json.loads((directory / 'tools/manifest.json').read_text())
-    entries = tool_inventory(manifest) + extra_tool_inventory(json.loads((directory / 'tools/extra-manifest.json').read_text()))
-    for entry in entries:
+    for entry in tool_inventory(manifest):
         verified(directory / 'tools' / entry['path'], entry['size'], entry['sha256'])
 
 
 def installed_matches(current, release):
     installed = json.loads((current / 'release.json').read_text())
-    return all(release.get(field) == installed.get(field) for field in ('sha256', 'toolsSha256', 'extraToolsSha256')) \
+    return all(release.get(field) == installed.get(field) for field in ('sha256', 'toolsSha256')) \
         and current.name == version_name(release)
 
 
@@ -513,6 +494,7 @@ def collect_versions(current, previous=None):
     if previous:
         keep.add(previous.resolve())
     for directory in (INSTALL / 'versions').iterdir():
+        # Releases that shipped a separate extra tool bundle named its digest too.
         if directory.is_symlink() or not directory.is_dir() or not re.fullmatch('[0-9a-f]{64}-[0-9a-f]{64}(-[0-9a-f]{64})?', directory.name):
             continue
         release = json.loads((directory / 'release.json').read_text())
@@ -537,9 +519,6 @@ def prepare(manager, release, code=None, token=None):
         archive = download(manager, release, temporary, tools=True, code=code, token=token)
         unpack_tools(archive, temporary)
         archive.unlink()
-        archive = download(manager, release, temporary, code=code, token=token, extra=True)
-        unpack_extra_tools(archive, temporary)
-        archive.unlink()
         # Version checks catch ABI/library mismatches before stopping an active node.
         subprocess.run([str(binary), '--version'], check=True, timeout=15, stdout=subprocess.DEVNULL)
         atomic_json(temporary / 'release.json', release)
@@ -559,9 +538,7 @@ def verify_workload_tools(directory):
         environment = {'PATH': str(directory / 'tools/bin') + ':/usr/bin:/bin', 'HOME': str(home), 'LANG': 'C.UTF-8',
                        'AGY_CLI_DISABLE_AUTO_UPDATE': 'true'}
         executables = [(directory / 'cairn', '--version')]
-        entries = tool_inventory(json.loads((directory / 'tools/manifest.json').read_text())) \
-            + extra_tool_inventory(json.loads((directory / 'tools/extra-manifest.json').read_text()))
-        for entry in entries:
+        for entry in tool_inventory(json.loads((directory / 'tools/manifest.json').read_text())):
             argument = '--help' if entry['path'] == 'bin/codex-code-mode-host' else '--version'
             executables.append((directory / 'tools' / entry['path'], argument))
         for executable, argument in executables:
@@ -650,7 +627,7 @@ def install(manager):
     code = getpass.getpass('Native node enrollment code: ').strip()
     if not re.fullmatch('[A-Za-z0-9_-]{43}', code):
         raise ValueError('Invalid native enrollment code.')
-    release = json_request(manager, '/internal/nodes/native-release', {'code': code})
+    release = json_request(manager, '/internal/nodes/native-release', {'code': code, 'nativeHostProtocol': NATIVE_HOST_PROTOCOL})
     directory = prepare(manager, release, code=code)
     try:
         workload = pwd.getpwnam('cairn-workload')
@@ -767,7 +744,8 @@ def run():
             draining = False
             try:
                 complete_update(manager, token, current)
-                release = validate_release(json_request(manager, '/internal/nodes/native-release', token=token))
+                release = validate_release(json_request(manager, '/internal/nodes/native-release',
+                                                        {'nativeHostProtocol': NATIVE_HOST_PROTOCOL}, token=token))
                 if not installed_matches(current, release):
                     require_storage()
                     candidate = prepare(manager, release, token=token)

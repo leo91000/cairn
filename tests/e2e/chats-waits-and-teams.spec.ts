@@ -237,7 +237,7 @@ test('a wait with a retired environment stays visible without a resume action', 
   workspace.service.store.updateRun(run.id, {
     status: 'cancelled',
     finishedAt: Date.now(),
-    environmentState: 'expired',
+    environmentExpired: true,
     chatExecution: {
       messageId,
       text: 'Finish the previous job',
@@ -265,7 +265,7 @@ test('a wait with a retired environment stays visible without a resume action', 
     ...workspace.service.store.get('chats', chat.id),
     wakeup,
     paused: true,
-    environmentState: 'expired',
+    environmentExpired: true,
   })
   workspace.service.store.event(run.id, 'chat.sleep', wakeup.reason, wakeup)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('environment_lost')

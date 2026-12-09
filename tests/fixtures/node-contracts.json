@@ -51,7 +51,6 @@
       },
       "nativeModeProposal": null,
       "nativeModeStatus": "applied",
-      "exclusiveReservations": true,
       "exclusiveReservation": null,
       "exclusiveAgents": [],
       "usage": {

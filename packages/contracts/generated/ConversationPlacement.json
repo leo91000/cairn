@@ -152,10 +152,6 @@
           ],
           "default": null
         },
-        "exclusiveReservations": {
-          "default": false,
-          "type": "boolean"
-        },
         "executionReady": {
           "default": false,
           "type": "boolean"
@@ -393,7 +389,6 @@
         "nativeModeObserved",
         "nativeModeProposal",
         "nativeModeStatus",
-        "exclusiveReservations",
         "exclusiveReservation",
         "exclusiveAgents",
         "usage",
@@ -627,12 +622,6 @@
           },
           "type": "object"
         },
-        "protocol": {
-          "format": "uint8",
-          "maximum": 255,
-          "minimum": 0,
-          "type": "integer"
-        },
         "requests": {
           "items": {
             "$ref": "#/definitions/NodeGrowthRequest"
@@ -654,7 +643,6 @@
         }
       },
       "required": [
-        "protocol",
         "capturedAt",
         "usedBytes",
         "freeBytes",

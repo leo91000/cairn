@@ -29,7 +29,6 @@ import { compactChat } from '../../../../packages/contracts/generated/compactCha
 import { createChat } from '../../../../packages/contracts/generated/createChat'
 import { deleteChatMessage } from '../../../../packages/contracts/generated/deleteChatMessage'
 import { editChatMessage } from '../../../../packages/contracts/generated/editChatMessage'
-import { restoreChat } from '../../../../packages/contracts/generated/restoreChat'
 import { resumeChat } from '../../../../packages/contracts/generated/resumeChat'
 import { resumeChatWait } from '../../../../packages/contracts/generated/resumeChatWait'
 import { sendChatMessage } from '../../../../packages/contracts/generated/sendChatMessage'
@@ -181,7 +180,6 @@ const router = useRouter()
 const route = useRoute()
 const workspaceActions = inject(workspaceActionsKey)
 const detail = ref<ChatDetail | null>(null)
-const recoverable = computed(() => detail.value?.lifecycle === 'trash' && (detail.value?.purgeAt ?? 0) > Date.now())
 const inactive = computed(() => !!detail.value?.lifecycle && detail.value.lifecycle !== 'active')
 const chatId = computed(() => typeof route.params.id === 'string' ? route.params.id : undefined)
 const draftAgent = computed(() => !chatId.value && typeof route.query.agent === 'string' ? route.query.agent : '')
@@ -278,7 +276,6 @@ const provider = ref<'' | Provider>('')
 // The next messages are plan turns until the user turns it off or implements a plan.
 const planning = ref(false)
 const history = ref(false)
-const historyView = ref<'active' | 'trash'>('active')
 const deletingConversation = ref<ChatDetail>()
 const deletionOpener = ref<HTMLElement>()
 const sharing = ref(false)
@@ -918,8 +915,7 @@ function newConversation(text = '', { focus = true } = {}) {
   })
 }
 
-function openConversations(view: 'active' | 'trash' = 'active') {
-  historyView.value = view
+function openConversations() {
   history.value = true
 }
 
@@ -927,7 +923,6 @@ defineExpose({
   newConversation,
   focusNewComposer,
   setDraft: (text: string) => { draft.value = text },
-  openTrash: () => openConversations('trash'),
 })
 
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
@@ -1250,7 +1245,7 @@ const conversationActions = computed(() => {
     })
   }
 
-  // A trashed conversation shows no activity to enlarge.
+  // A deleted conversation shows no activity to enlarge.
   if (chat?.run && !inactive.value) {
     actions.push({
       id: 'fullscreen',
@@ -1310,7 +1305,7 @@ const actionGroups = computed(() => [
   { id: 'danger', label: '', actions: conversationActions.value.filter(action => action.danger) },
 ].filter(group => group.actions.length))
 
-async function action(name: 'pause' | 'stop' | 'restore' | 'compact', body?: { paused?: boolean }) {
+async function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: boolean }) {
   if (!detail.value || busy.value)
     return false
   busy.value = true
@@ -1321,8 +1316,6 @@ async function action(name: 'pause' | 'stop' | 'restore' | 'compact', body?: { p
       await setChatPaused(api, { chatId, paused: body?.paused ?? false })
     else if (name === 'stop')
       await stopChat(api, { chatId })
-    else if (name === 'restore')
-      await restoreChat(api, { chatId })
     else
       await compactChat(api, { chatId })
     return true
@@ -1704,7 +1697,6 @@ function key(event: KeyboardEvent) {
     <div class="chat-page flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 px-6 pb-4 pt-3 phone:gap-0 phone:px-3 phone:pb-2 phone:pt-[env(safe-area-inset-top)]">
       <ChatSwitcher
         v-if="history"
-        v-model:view="historyView"
         :chats="chats"
         :selected="selectedChatId"
         :anchor="switcherAnchor"
@@ -1945,29 +1937,14 @@ function key(event: KeyboardEvent) {
           </div>
           <div v-else-if="inactive" class="m-auto w-full max-w-xl px-6 py-12 text-center">
             <h2 class="mb-3 text-xl">
-              {{ recoverable ? 'This conversation is in the trash.' : 'Permanently deleting conversation…' }}
+              Permanently deleting conversation…
             </h2>
-            <p v-if="recoverable && detail?.purgeAt" class="mb-5 text-sm text-muted">
-              Permanently deleted on {{ new Date(detail.purgeAt).toLocaleDateString() }}.
-            </p>
-            <p v-else class="mb-5 text-sm text-muted">
+            <p class="mb-5 text-sm text-muted">
               This conversation cannot be restored. Its messages and working files are being removed.
             </p>
             <UiAlert v-if="error || detail?.lifecycleError" class="mb-4">
               {{ error || detail?.lifecycleError }}
             </UiAlert>
-            <!-- Restoring, like deleting, needs access to the conversation's own agent. -->
-            <UiButton
-              v-if="recoverable && canUseAgent(state.usableAgents, detail?.agentId)"
-              :disabled="busy"
-              variant="primary"
-              @click="action('restore')"
-            >
-              Restore conversation
-            </UiButton>
-            <p v-else-if="recoverable" class="text-sm text-muted" role="note">
-              Only people with access to {{ detail?.agentName || 'its agent' }} can restore it.
-            </p>
           </div>
           <div v-else-if="!detail?.run && !delivery.sending.length" class="flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
             <div class="m-auto flex w-full max-w-170 shrink-0 flex-col items-center">
@@ -2129,7 +2106,7 @@ function key(event: KeyboardEvent) {
           </ActivityFeed>
           <div v-if="!inactive" class="mx-auto w-full max-w-205 shrink-0 px-5 pb-1 pt-3 phone:px-0 phone:pt-2">
             <UiNotice
-              v-if="detail?.environmentState"
+              v-if="detail?.environmentExpired"
               role="status"
               class="mb-3"
               tone="info"
@@ -2275,7 +2252,7 @@ function key(event: KeyboardEvent) {
                 Open Connections
               </RouterLink>
             </UiNotice>
-            <!-- Cancelled by a deletion and restored from the trash: returned messages go to their author's composer instead. -->
+            <!-- Cancelled messages that were not returned, such as after an uncertain delivery: returned messages go to their author's composer instead. -->
             <details v-if="detail?.messages.some(message => message.status === 'cancelled' && !message.returnedTo)" class="mb-3 rounded-lg border border-line p-3 text-xs">
               <summary class="cursor-pointer text-muted">
                 Cancelled messages

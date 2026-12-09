@@ -32,7 +32,6 @@ it('formats node sizes, recovery ages and blocking reasons for people', () => {
     nativeModeObserved: null,
     nativeModeProposal: null,
     nativeModeStatus: null,
-    exclusiveReservations: false,
     exclusiveReservation: null,
     exclusiveAgents: [],
     usage: null,

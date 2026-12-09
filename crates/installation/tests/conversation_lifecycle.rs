@@ -143,22 +143,21 @@ async fn deleting_a_conversation_has_no_recovery_window() {
     let app = App::new().await;
     let (status, chat) = app.request("POST", CHATS, json!({})).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        app.get(&format!("{CHATS}?view=trash")).await.0,
+        StatusCode::BAD_REQUEST
+    );
     let path = chat_path(&chat);
     let (status, deleted) = app.request("DELETE", &path, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
-    assert_eq!(deleted["lifecycle"], "trash");
-    assert_eq!(
-        deleted["purgeAt"].as_i64().unwrap() - deleted["trashedAt"].as_i64().unwrap(),
-        0
-    );
+    assert_eq!(deleted["lifecycle"], "deleted");
     let (_, active) = app.get(CHATS).await;
     assert!(active.as_array().unwrap().is_empty());
-    let (_, trash) = app.get(&format!("{CHATS}?view=trash")).await;
-    assert_eq!(trash[0]["id"], chat["id"]);
-    let (status, restored) = app
+    assert_eq!(app.get(&path).await.1["lifecycle"], "deleted");
+    let (status, _) = app
         .request("POST", &format!("{path}/restore"), json!({}))
         .await;
-    assert_eq!(status, StatusCode::GONE, "{restored}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "no restore route remains");
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(app.get(&path).await.0, StatusCode::NOT_FOUND);
 }
@@ -203,10 +202,6 @@ async fn deletion_requires_confirmation_for_pending_work_and_never_replays_cance
     );
     let (_, hidden) = app.get(&path).await;
     assert!(hidden["messages"].as_array().unwrap().is_empty());
-    assert_eq!(
-        status_of("POST", &format!("{path}/restore"), json!({})).await,
-        StatusCode::GONE
-    );
     app.tick().await;
     let (_, after) = app.get(&path).await;
     assert!(after["run"].is_null());
@@ -215,7 +210,7 @@ async fn deletion_requires_confirmation_for_pending_work_and_never_replays_cance
 }
 
 #[tokio::test]
-async fn trash_denies_direct_run_history_and_artifact_access() {
+async fn deletion_denies_direct_run_history_and_artifact_access() {
     let app = App::new().await;
     let mut chat = app.create_chat().await;
     let run = id();
@@ -237,7 +232,7 @@ async fn trash_denies_direct_run_history_and_artifact_access() {
         assert_eq!(
             status,
             StatusCode::CONFLICT,
-            "run{suffix} must be inaccessible in trash"
+            "run{suffix} must be inaccessible after deletion"
         );
     }
 }
@@ -273,7 +268,7 @@ async fn cleanup_racing_cancellation_still_returns_successful_deletion() {
                 .await
                 .unwrap()
                 .unwrap();
-            if current["lifecycle"] == "trash" {
+            if current["lifecycle"] == "deleted" {
                 break;
             }
             tokio::task::yield_now().await;
@@ -320,15 +315,9 @@ async fn deletion_waits_for_running_agents_before_removing_their_files() {
     );
     assert!(cancellation.is_cancelled());
     app.service.cleanup_conversations().await.unwrap();
-    assert_eq!(app.get(&path).await.0, StatusCode::OK);
-    let (_, retained) = app.get(&format!("{CHATS}?view=trash")).await;
-    assert_eq!(retained[0]["id"], chat["id"]);
-    assert_eq!(
-        app.request("POST", &format!("{path}/restore"), json!({}))
-            .await
-            .0,
-        StatusCode::GONE
-    );
+    let (status, retained) = app.get(&path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retained["lifecycle"], "deleted");
     app.service
         .store
         .change_run(
@@ -389,10 +378,6 @@ async fn inactivity_never_archives_even_with_an_old_enabled_policy() {
             StatusCode::NOT_FOUND
         );
     }
-    assert_eq!(
-        app.get(&format!("{CHATS}?view=archives")).await.0,
-        StatusCode::BAD_REQUEST
-    );
 }
 
 #[tokio::test]
@@ -418,12 +403,6 @@ async fn immediate_deletion_removes_files_and_records_without_archival() {
     std::fs::write(directory.join("private.txt"), "private content").unwrap();
     let path = chat_path(&chat);
     app.request("DELETE", &path, json!({})).await;
-    assert_eq!(
-        app.request("POST", &format!("{path}/restore"), json!({}))
-            .await
-            .0,
-        StatusCode::GONE
-    );
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(app.get(&path).await.0, StatusCode::NOT_FOUND);
     assert!(!directory.exists());
@@ -577,36 +556,9 @@ async fn readable_slugs_resolve_live_requests_and_keep_uuid_links_and_lifecycle(
         app.request("DELETE", &path, json!({ "confirm": true }))
             .await
             .1["lifecycle"],
-        "trash"
-    );
-    assert_eq!(
-        app.request("POST", &format!("{path}/restore"), json!({}))
-            .await
-            .0,
-        StatusCode::GONE
+        "deleted"
     );
     assert_eq!(app.get(&path).await.1["slug"], slug);
-}
-
-#[tokio::test]
-async fn previously_trashed_conversations_keep_their_recovery_deadline() {
-    let app = App::new().await;
-    let mut chat = app.create_chat().await;
-    let path = chat_path(&chat);
-    chat["lifecycle"] = "trash".into();
-    chat["trashedAt"] = cairn_installation::config::now().into();
-    chat["purgeAt"] = (cairn_installation::config::now() + 30 * 86_400_000).into();
-    app.service
-        .store
-        .save_conversation_boundary(chat)
-        .await
-        .unwrap();
-    app.service.cleanup_conversations().await.unwrap();
-    let (status, restored) = app
-        .request("POST", &format!("{path}/restore"), json!({}))
-        .await;
-    assert_eq!(status, StatusCode::OK, "{restored}");
-    assert_eq!(restored["lifecycle"], "active");
 }
 
 #[tokio::test]
@@ -666,8 +618,8 @@ async fn empty_conversations_start_their_inactivity_clock_at_creation() {
         .unwrap();
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
-        app.get(&chat_path(&chat)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&chat)).await.1["environmentExpired"],
+        true
     );
 }
 
@@ -786,7 +738,7 @@ async fn expired_remote_conversation_continues_with_history_without_fencing_a_re
         .await
         .unwrap();
     app.service.cleanup_conversations().await.unwrap();
-    assert_eq!(app.get(&path).await.1["environmentState"], "expired");
+    assert_eq!(app.get(&path).await.1["environmentExpired"], true);
     assert_eq!(
         app.request(
             "POST",
@@ -799,7 +751,7 @@ async fn expired_remote_conversation_continues_with_history_without_fencing_a_re
     );
     app.tick().await;
     let detail = app.get(&path).await.1;
-    assert!(detail["environmentState"].is_null(), "{detail}");
+    assert!(detail["environmentExpired"] != true, "{detail}");
     assert_eq!(detail["run"]["id"], run);
     assert_eq!(detail["run"]["status"], "queued");
     assert_eq!(detail["run"]["isolated"], false);
@@ -846,7 +798,7 @@ async fn interrupted_environment_retirement_accepts_messages_and_retries_after_p
         .unwrap();
     app.service.cleanup_conversations().await.unwrap();
     let detail = app.get(&chat_path(&chat)).await.1;
-    assert_eq!(detail["environmentState"], "expired");
+    assert_eq!(detail["environmentExpired"], true);
     assert_eq!(detail["environmentExpirationCause"], "inactivity");
     assert!(detail["environmentError"].is_null());
     app.service.retire_environments().await.unwrap();
@@ -879,7 +831,7 @@ async fn interrupted_environment_retirement_accepts_messages_and_retries_after_p
         .unwrap();
     app.service.retire_environments().await.unwrap();
     let detail = app.get(&chat_path(&chat)).await.1;
-    assert_eq!(detail["environmentState"], "expired");
+    assert_eq!(detail["environmentExpired"], true);
     assert!(detail["environmentError"].is_null());
     assert!(
         app.service
@@ -945,8 +897,8 @@ async fn seven_day_expiration_preserves_history_uploads_artifacts_and_public_acc
     assert_eq!(app.get(&chat_path(&expired)).await.0, StatusCode::OK);
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
-        app.get(&chat_path(&expired)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&expired)).await.1["environmentExpired"],
+        true
     );
     assert_eq!(app.get(&chat_path(&recent)).await.0, StatusCode::OK);
     assert!(workspace.exists(), "physical cleanup is deferred");
@@ -1088,8 +1040,8 @@ async fn disabling_and_extending_retention_preserves_old_chats_but_manual_deleti
         .await;
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
-        app.get(&chat_path(&chat)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&chat)).await.1["environmentExpired"],
+        true
     );
 }
 
@@ -1186,7 +1138,7 @@ async fn retention_protects_pending_work_recent_completion_and_worker_finalizati
             "{protection}"
         );
         assert!(
-            app.get(&chat_path(&chat)).await.1["environmentState"].is_null(),
+            app.get(&chat_path(&chat)).await.1["environmentExpired"] != true,
             "{protection}"
         );
     }
@@ -1212,18 +1164,18 @@ async fn expiration_uses_recorded_activity_and_bounds_each_pass() {
             .await
             .unwrap()
             .iter()
-            .filter(|c| c["environmentState"] == "expired")
+            .filter(|c| c["environmentExpired"] == true)
             .count(),
         1
     );
     app.service.cleanup_conversations().await.unwrap();
     assert_eq!(
-        app.get(&chat_path(&expired)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&expired)).await.1["environmentExpired"],
+        true
     );
     assert_eq!(
-        app.get(&chat_path(&second)).await.1["environmentState"],
-        "expired"
+        app.get(&chat_path(&second)).await.1["environmentExpired"],
+        true
     );
     assert_eq!(app.get(&chat_path(&recent)).await.0, StatusCode::OK);
 }

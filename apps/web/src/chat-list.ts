@@ -25,7 +25,7 @@ let served = false
 
 type DraftConfirmation
   = | 'resolved'
-    | { kind: 'trash' | 'error', delay: number, retryAt: number }
+    | { kind: 'error', delay: number, retryAt: number }
 
 interface DraftCheck {
   session: string
@@ -142,35 +142,17 @@ async function checkConversationDrafts(chats: ChatView[]) {
 
       try {
         const chat = await getChat((path, options) => apiOnce(path, { ...options, signal }), { chatId: id })
-        if (chat?.lifecycle === 'purging') {
-          check.confirmations.set(id, 'resolved')
-          return true
-        }
-
-        if (chat?.lifecycle === 'trash') {
-          const now = Date.now()
-          const purgeAt = typeof chat.purgeAt === 'number' ? chat.purgeAt : 0
-          if (purgeAt > now) {
-            check.confirmations.set(id, { kind: 'trash', delay: 0, retryAt: Math.min(purgeAt, now + MAX_DRAFT_RETRY_DELAY) })
-          }
-          else {
-            const delay = previous?.kind === 'trash' && previous.delay > 0
-              ? Math.min(previous.delay * 2, MAX_DRAFT_RETRY_DELAY)
-              : DRAFT_RETRY_DELAY
-            check.confirmations.set(id, { kind: 'trash', delay, retryAt: now + delay })
-          }
-
-          return false
-        }
-
+        // Deletion is irreversible: a deleted conversation, whether or not
+        // cleanup has claimed it yet, never returns, so its drafts go too.
+        const gone = chat?.lifecycle === 'deleted' || chat?.lifecycle === 'purging'
         check.confirmations.set(id, 'resolved')
-        return false
+        return gone
       }
       catch (error) {
         if (!current())
           return false
 
-        // The active list omits trash. The detail route resolves UUIDs and
+        // The active list omits deleted conversations. The detail route resolves UUIDs and
         // slugs across lifecycle states, and reports a missing record explicitly.
         if (error instanceof ApiError && error.status === 404 && error.message === 'Chat not found') {
           check.confirmations.set(id, 'resolved')

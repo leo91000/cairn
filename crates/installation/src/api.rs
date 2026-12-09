@@ -434,8 +434,12 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
     let confirmed = input.body["confirm"] == true;
     let result = match route {
         ("GET", ["chats"]) => {
-            let view = input.query.get("view").map_or("active", String::as_str);
-            s.chat_list_view(view, crate::reads::account(input)?)
+            if input.query.contains_key("view") {
+                return Err(Error::bad(
+                    "Conversation lists contain only active conversations.",
+                ));
+            }
+            s.active_chat_list(crate::reads::account(input)?)
                 .await?
                 .into()
         }
@@ -459,9 +463,6 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         }
         ("POST", ["chats", id, "compact"]) => {
             chat_command(s, input, "compact_chat", json!({ "chatId": id })).await?
-        }
-        ("POST", ["chats", id, "restore"]) => {
-            chat_command(s, input, "restore_chat", json!({ "chatId": id })).await?
         }
         ("POST", ["chats", id, "pause"]) => {
             chat_command(

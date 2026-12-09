@@ -878,7 +878,7 @@ mod collector_tests {
         drop(crate::store::Store::open(root.path()).unwrap());
         let database = root.path().join("manager.db");
         let connection = rusqlite::Connection::open(&database).unwrap();
-        connection.execute("INSERT INTO runs(id,task_id,status,created_at,recovery_pending,resume_available,resume_count,boundary) VALUES('collector-run','progress-task','running',1,0,1,0,?)", [json!({"chatExecution":{"messageId":"turn"}}).to_string()]).unwrap();
+        connection.execute("INSERT INTO runs(id,chat_id,status,created_at,recovery_pending,resume_available,resume_count,boundary) VALUES('collector-run','progress-task','running',1,0,1,0,?)", [json!({"chatExecution":{"messageId":"turn"}}).to_string()]).unwrap();
         connection
             .execute(
                 "INSERT INTO run_checkpoints(run_id,state) VALUES('collector-run',?)",

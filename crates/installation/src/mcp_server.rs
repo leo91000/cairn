@@ -1028,7 +1028,7 @@ pub(crate) fn run_history(db: &Db<'_>, id: &str, after: i64) -> Result<Value> {
             total_bytes,
             preview: cairn_contracts::RunPreview {
                 id: state.id,
-                task_id: state.task_id,
+                chat_id: state.chat_id,
                 project_id: state.project_id,
                 status: state.status,
                 created_at: state.created_at,

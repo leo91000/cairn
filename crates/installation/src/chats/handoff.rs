@@ -278,7 +278,7 @@ mod tests {
         connection.execute_batch(crate::runs::SCHEMA).unwrap();
         connection.execute_batch(crate::timeline::SCHEMA).unwrap();
         connection
-            .execute_batch(include_str!("../schema_v42.sql"))
+            .execute_batch(include_str!("../schema_v43.sql"))
             .unwrap();
         connection
     }

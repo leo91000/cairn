@@ -7,7 +7,7 @@ use crate::{
     error::{Error, Result},
     run_status::RunStatus,
     service::{Service, allowed, policy},
-    storage::policy::Policy,
+    storage::{policy::Policy, status::StorageMode},
     store::Db,
     validation::text,
 };
@@ -64,7 +64,7 @@ fn native_default_disk_mib(limit: u64) -> u64 {
 }
 
 fn disk_total(volume: &Value, requested: u64) -> u64 {
-    if volume.is_null() || volume["storageMode"] == super::ON_DEMAND {
+    if volume.is_null() || volume["storageMode"] == StorageMode::VmImage.as_str() {
         return volume["diskMiB"]
             .as_u64()
             .unwrap_or(IMAGE_HEADROOM_MIB)
@@ -744,7 +744,7 @@ impl Snapshot {
             )
         });
         let attempts = db.attempts()?;
-        let mut checkpoint = if run["environmentState"] == "expired" {
+        let mut checkpoint = if run["environmentExpired"] == true {
             json!({})
         } else {
             super::db_checkpoint(db, text(run, "id"))?
@@ -1060,7 +1060,7 @@ fn reserve_in(
     }
     let awaiting_environment = persisted
         .as_ref()
-        .is_some_and(|run| run["environmentState"] == "expired");
+        .is_some_and(|run| run["environmentExpired"] == true);
     let run = if let Some(current) = persisted_placement_request(run, persisted.as_ref()) {
         current
     } else if !awaiting_environment && policy(&run["snapshot"]["agent"])["backend"] != "auto" {
@@ -1783,7 +1783,8 @@ fn admit(
         }),
     };
     if volume["materialized"] != true {
-        volume["storageMode"] = super::ON_DEMAND.into();
+        let native = crate::native::policy::node_native(&best.node);
+        volume["storageMode"] = StorageMode::of_backend(native).as_str().into();
     }
     let previous = volume["diskMiB"].as_u64().unwrap_or(0);
     let disk = disk_total(&volume, best.resources.disk_mi_b);
@@ -1921,8 +1922,8 @@ pub fn publish_admission(db: &Db<'_>, run: &str, attempt: &str, revision: &Value
             ..Default::default()
         },
     )?;
-    if current["environmentState"] == "expired" {
-        db.update_run_boundary(run, &json!({ "environmentState":null }))?;
+    if current["environmentExpired"] == true {
+        db.update_run_boundary(run, &json!({ "environmentExpired": false }))?;
     }
     Ok(())
 }
@@ -2299,7 +2300,7 @@ fn configure_in(db: &Db<'_>, run: &str, input: Option<Value>) -> Result<Value> {
                 ..Default::default()
             },
         )?;
-        if record["environmentState"] == "expired" {
+        if record["environmentExpired"] == true {
             db.update_run_boundary(
                 run,
                 &json!({ "environmentAdmissionRevision": crate::config::id() }),
@@ -2597,7 +2598,7 @@ mod tests {
                 "executionReady": true, "runtimeId": super::super::component_runtime(),
                 "capabilities": {"backend": "native"},
             "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 16384},
-                "diskCapacity": {"protocol": 1, "capturedAt": captured, "freeBytes": 1,
+                "diskCapacity": {"capturedAt": captured, "freeBytes": 1,
                     "usedBytes": 0, "ownedBytes": {}, "requests": []},
             })
         };
@@ -2733,7 +2734,7 @@ mod tests {
                     "limits":{"cpu":2,"memoryMiB":4096,"diskMiB":180*1024}, "slots":4,
                 });
                 let mut sample = json!({
-                    "protocol":1,"capturedAt":at,"usedBytes":64*gib,"freeBytes":free,
+                    "capturedAt":at,"usedBytes":64*gib,"freeBytes":free,
                     "observedFreeBytes":free,"ownedBytes":{},"requests":[],"stamp":{"bootId":"test","bootMs":10},
                     "independentStorageGeneration":"",
                     "staging":{"storagePolicyGeneration":0,"headroomBytes":64*gib,
@@ -2787,7 +2788,7 @@ mod tests {
         let placement = reserve(&service, &incoming, &id()).await.unwrap();
         assert_eq!(placement["nodeId"], fallback);
         assert_ne!(placement["nodeId"], primary);
-        assert!(service.store.run(&oldest).await.unwrap()["environmentState"].is_null());
+        assert!(service.store.run(&oldest).await.unwrap()["environmentExpired"] != true);
         service.shutdown.cancel();
     }
 
@@ -2884,7 +2885,7 @@ mod tests {
             let stamp = |ms| json!({"bootId":"controller","bootMs":ms});
             let publish = |node: &mut Value, ms, free_mib: u64| {
                 report(db, node, &json!({
-                    "protocol":1,"capturedAt":at,"usedBytes":(128*1024-free_mib)*MIB,
+                    "capturedAt":at,"usedBytes":(128*1024-free_mib)*MIB,
                     "freeBytes":free_mib*MIB,"ownedBytes":{},"requests":[],"stamp":stamp(ms),
                     "independentStorageGeneration":"",
                 }))?;
@@ -2976,7 +2977,7 @@ mod tests {
                         "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 180 * 1024},
                         "slots": 4,
                         "diskCapacity": {
-                            "protocol": 1, "capturedAt": stamp, "usedBytes": (102400 - free) * MIB,
+                            "capturedAt": stamp, "usedBytes": (102400 - free) * MIB,
                             "freeBytes": free * MIB, "ownedBytes": {}, "retainedBytes": retained,
                             "requests": [],
                         },
@@ -4152,14 +4153,12 @@ mod tests {
                 assert!(
                     db.conversation_for_run(&oldest)?
                         .unwrap()
-                        .environment_state
-                        .is_some()
+                        .environment_expired
                 );
                 assert!(
-                    db.conversation_for_run(&busy)?
+                    !db.conversation_for_run(&busy)?
                         .unwrap()
-                        .environment_state
-                        .is_none()
+                        .environment_expired
                 );
                 assert_eq!(
                     snapshot.pressure(db, &request, true, Some(&ready), &HashSet::new())?,

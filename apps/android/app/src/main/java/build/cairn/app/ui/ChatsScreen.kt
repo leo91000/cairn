@@ -80,7 +80,6 @@ import build.cairn.contracts.deleteChatMessage
 import build.cairn.contracts.editChatMessage
 import build.cairn.contracts.getChat
 import build.cairn.contracts.renameChat
-import build.cairn.contracts.restoreChat
 import build.cairn.contracts.resumeChat
 import build.cairn.contracts.resumeChatWait
 import build.cairn.contracts.sendChatMessage
@@ -118,6 +117,10 @@ internal fun savedIsCurrent(saved: CachedHistory, chats: List<Chat>?): Boolean {
         known.finishedAt == run?.finishedAt &&
         known.updatedAt <= chat.updatedAt
 }
+
+internal fun chatDeletionConfirmed(chat: Chat?, live: LiveSnapshot): Boolean =
+    chat?.lifecycle in listOf("deleted", "purging") ||
+        (live.httpStatus == 404 && live.error == "Chat not found")
 
 @Composable
 internal fun ChatPage(
@@ -261,7 +264,7 @@ internal fun ChatPage(
         } else rise.snapTo(0f)
     }
     fun persistDraft() {
-        if (vm.state.value.session.authenticated && !vm.state.value.signingOut)
+        if (vm.canSaveChatDraft(draftKey))
             vm.chatDrafts[draftKey] =
                 ChatDraft(
                     draft,
@@ -277,7 +280,10 @@ internal fun ChatPage(
                     speed,
                 )
     }
-    SideEffect { persistDraft() }
+    SideEffect {
+        if (id != null && chatDeletionConfirmed(chat, live)) vm.discardDeletedChatDraft(id)
+        persistDraft()
+    }
     DisposableEffect(draftKey) { onDispose { persistDraft() } }
     LaunchedEffect(chat?.messages, live.entries) {
         outgoing?.let { pending ->
@@ -1502,43 +1508,19 @@ internal fun ChatPage(
                         Modifier.weight(1f).fillMaxWidth().padding(24.dp),
                         verticalArrangement = Arrangement.Center,
                     ) {
-                        val recoverable =
-                            chat.lifecycle == "trash" &&
-                                (chat.purgeAt ?: 0L) > System.currentTimeMillis()
+                        // Deletion is irreversible, whether or not cleanup has claimed it yet.
                         Text(
-                            when (chat.lifecycle) {
-                                "trash" ->
-                                    if (recoverable) "Cette conversation est dans la corbeille."
-                                    else "Effacement en cours…"
-                                "purging" -> "Effacement en cours…"
-                                else -> "Cette conversation est indisponible."
-                            },
+                            "Suppression définitive en cours…",
                             style = MaterialTheme.typography.titleLarge,
                         )
-                        if (recoverable)
-                            chat.purgeAt?.let { Text("Effacement prévu : ${date(it)}") }
+                        Text(
+                            "Cette conversation ne peut pas être restaurée. Ses messages et ses fichiers de travail sont en cours de suppression.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         chat.lifecycleError?.let {
                             Text(it, color = MaterialTheme.colorScheme.error)
                         }
-                        // Restoring, like deleting, needs access to the conversation's own
-                        // agent.
-                        if (recoverable && canUseAgent(state.usableAgents, chat.agentId))
-                            Button(
-                                onClick = {
-                                    vm.perform {
-                                        api.restoreChat(ChatInput(chatId = chat.id))
-                                    }
-                                },
-                                enabled = !state.busy,
-                            ) {
-                                Text("Restaurer la conversation")
-                            }
-                        else if (recoverable)
-                            Text(
-                                "Seules les personnes ayant accès à ${chat.agentName.ifBlank { "son agent" }} peuvent la restaurer.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
                     }
                 } else
                     Column(
@@ -1548,11 +1530,11 @@ internal fun ChatPage(
                             .align(Alignment.CenterHorizontally)
                     ) {
                         // Labels align with the error banner above.
-                        if (chat?.environmentState != null) {
+                        if (chat != null && chat.environmentExpired) {
                             EnvironmentExpirationNotice(chat.environmentError)
                         }
-                        // Cancelled by a deletion and restored from the trash: returned messages
-                        // go to their author's composer instead.
+                        // Cancelled messages that were not returned, such as after an uncertain
+                        // delivery: returned messages go to their author's composer instead.
                         val cancelled =
                             chat?.messages.orEmpty().filter {
                                 it.status == "cancelled" && it.returnedTo == null

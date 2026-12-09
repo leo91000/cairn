@@ -65,6 +65,31 @@ class HistoryCacheTest {
         }
 
     @Test
+    fun `previous cached shapes are discarded for conversation details lists and run logs`() =
+        runBlocking {
+            val cache = cache()
+            val expiredChat = Chat(id = "c")
+            val run = Run(id = "r", status = "succeeded", taskId = "c")
+            val states =
+                mapOf(
+                    "/chats/c/stream" to LiveState(chat = expiredChat, run = run),
+                    "/chats/stream" to LiveState(chats = listOf(expiredChat)),
+                    "/runs/r/stream" to LiveState(run = run),
+                )
+            for ((path, state) in states) {
+                val oldShape =
+                    wireJson
+                        .encodeToString(record().copy(version = 2, state = state))
+                        .replace("\"environmentExpired\":false", "\"environmentState\":\"expired\"")
+                val key = cache.key("origin", "session", path)
+                val file = File(directory.root, key)
+                file.writeText(oldShape)
+                assertNull(cache.read(key))
+                assertFalse(file.exists())
+            }
+        }
+
+    @Test
     fun `a forgotten conversation is never saved again until the cache is cleared`() = runBlocking {
         val cache = cache()
         cache.save("gone", record(), true)

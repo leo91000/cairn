@@ -252,7 +252,7 @@ async function main() {
         if (process.env.CAIRN_RETENTION_LOCAL_IMAGE_INSPECTION === 'true') {
           await until(async () => {
             const status = await inspectLocalDisk(api, runId)
-            return status.storage === 'local-ext4-v1' && status.availability === 'available'
+            return status.mode === 'vm-image' && status.availability === 'available'
           })
           localImageInspections++
         }

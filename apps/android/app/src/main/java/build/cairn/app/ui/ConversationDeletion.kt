@@ -45,21 +45,19 @@ import kotlinx.coroutines.launch
 internal val LocalSnackbar = staticCompositionLocalOf<SnackbarHostState?> { null }
 
 /**
- * Conversations hidden while their deletion is pending or done, and the action that trashes one.
+ * Conversations hidden while their deletion is pending or done, and the action that deletes one.
  */
-internal class ConversationTrash(val hidden: Set<String>, val trash: (String) -> Unit)
+internal class ConversationDeletion(val hidden: Set<String>, val delete: (String) -> Unit)
 
 /** Confirms permanent deletion before hiding the row; there is no undo window. */
 @Composable
-internal fun rememberConversationTrash(
+internal fun rememberConversationDeletion(
     vm: CairnViewModel,
     snackbar: SnackbarHostState? = LocalSnackbar.current,
-    onChange: () -> Unit = {},
-): ConversationTrash {
+): ConversationDeletion {
     var hidden by remember { mutableStateOf(setOf<String>()) }
     var confirming by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    val change by rememberUpdatedState(onChange)
     confirming?.let { id ->
         val state by vm.state.collectAsStateWithLifecycle()
         Confirm(
@@ -74,10 +72,9 @@ internal fun rememberConversationTrash(
                 // Only this conversation's saved copy goes; the others remain valid.
                 historyCache.forget(historyCache.key(api.cacheScope, api.csrf, savedChatPath(id)))
                 historyCache.removeRunLogs(api.cacheScope, api.csrf)
-                chatDrafts.remove(id)
+                discardDeletedChatDraft(id)
                 hidden = hidden + id
                 confirming = null
-                change()
                 if (snackbar != null)
                     scope.launch {
                         snackbar.currentSnackbarData?.dismiss()
@@ -89,19 +86,19 @@ internal fun rememberConversationTrash(
             }
         }
     }
-    return ConversationTrash(hidden) { confirming = it }
+    return ConversationDeletion(hidden) { confirming = it }
 }
 
 private const val COMMIT_FRACTION = 0.4f
 
 /**
- * Gmail-style swipe to trash: the row follows the finger over a red backdrop, springs back if
+ * Gmail-style swipe to delete: the row follows the finger over a red backdrop, springs back if
  * released early, and slides out once past the threshold or flung.
  */
 @Composable
-internal fun SwipeToTrashRow(
+internal fun SwipeToDeleteRow(
     enabled: Boolean = true,
-    onTrash: () -> Unit,
+    onDelete: () -> Unit,
     content: @Composable (Modifier) -> Unit,
 ) {
     val haptics = LocalHapticFeedback.current
@@ -117,13 +114,13 @@ internal fun SwipeToTrashRow(
     val backdrop by
         animateColorAsState(
             if (armed) colors.error else colors.errorContainer,
-            label = "trash-backdrop",
+            label = "delete-backdrop",
         )
     val iconScale by
         animateFloatAsState(
             if (armed) 1.25f else 0.85f,
             spring(Spring.DampingRatioMediumBouncy),
-            label = "trash-icon",
+            label = "delete-icon",
         )
     Box(
         Modifier.fillMaxWidth()
@@ -134,7 +131,7 @@ internal fun SwipeToTrashRow(
                     customActions =
                         listOf(
                             CustomAccessibilityAction("Supprimer") {
-                                onTrash()
+                                onDelete()
                                 true
                             }
                         )
@@ -177,7 +174,7 @@ internal fun SwipeToTrashRow(
                         }
                         if (commit) {
                             offset = 0f
-                            onTrash()
+                            onDelete()
                         }
                     },
                 )

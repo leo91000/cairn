@@ -195,7 +195,7 @@ fn working(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
         return Ok(false);
     }
     if chat.wakeup.is_some()
-        && chat.environment_state.is_some()
+        && chat.environment_expired
         && let Some(id) = chat.run_id.as_deref()
         && let Some(run) = db.run(id)?
         && chats::continuation::retirement_blocks_wait(db, chat, &run)?

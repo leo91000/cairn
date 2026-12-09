@@ -11,7 +11,7 @@ export interface LiveState {
   /** The run's conversation has a pending question, queued input or coding agent change. */
   workspaceCleanupBlockedByInput?: boolean
 
-  /** The saved-history revision, which trashing leaves unchanged. */
+  /** The saved-history revision, which deletion leaves unchanged. */
   historyRevision?: string
   run: Run | null
   chat: ChatDetail | null

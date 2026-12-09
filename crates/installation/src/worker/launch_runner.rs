@@ -719,7 +719,10 @@ impl Execution<'_> {
         };
         let storage_policy = crate::storage::policy::for_node(&node_storage)?;
         s.store
-            .update_run_boundary(&self.id, json!({ "storage": { "mode": "on-demand" } }))
+            .update_run_boundary(
+                &self.id,
+                json!({ "storage": { "mode": crate::storage::status::StorageMode::of_backend(prepared["backend"] == "native") } }),
+            )
             .await?;
         placement::renew_local(s, &self.id).await?;
         let resume_workspace = resume.is_some()

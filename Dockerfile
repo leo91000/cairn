@@ -290,7 +290,7 @@ COPY --from=guest-control /control.squashfs /opt/cairn-vm/control.squashfs
 COPY --from=guest-disk /root.ext4.zst /opt/cairn-vm/root.ext4.zst
 COPY --chmod=755 deploy/microvm/init deploy/microvm/docker deploy/microvm/install-docker /opt/cairn-vm/
 COPY --chmod=755 deploy/nodes /opt/cairn-node
-RUN node /opt/cairn-node/bundle-native-tools.mjs && rm -rf /opt/cairn-native-tools /opt/cairn-native-extra-tools
+RUN node /opt/cairn-node/bundle-native-tools.mjs && rm -rf /opt/cairn-native-tools
 # Build identity belongs to the shipped image; metadata-only commits must not
 # invalidate the guest filesystem's package installation and compression layers.
 ARG VCS_REF=development

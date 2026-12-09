@@ -73,7 +73,7 @@ pub(crate) const NODE_OPERATIONS: &[NodeOperation] = &[
     NodeOperation {
         name: "update_node_storage",
         scope: "manage",
-        description: "Replace a node's shared memory cache and disk reserve at its current revision after a local storage probe. Working disks stay on that node.",
+        description: "Replace a node's disk reserve at its current revision. Working disks stay on that node.",
     },
     NodeOperation {
         name: "revoke_node",
@@ -228,7 +228,7 @@ impl NodeOperation {
                 let input: MoveToNodeInput = decode(input)?;
                 input.validate().map_err(Error::bad)?;
                 let run = s.store.run(&input.run_id.to_string()).await?;
-                if run["environmentState"] != "expired" {
+                if run["environmentExpired"] != true {
                     crate::environment_expiration::require_discard(
                         input.discard_working_files,
                         crate::environment_expiration::WARNING,

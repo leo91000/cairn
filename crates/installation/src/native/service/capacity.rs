@@ -261,15 +261,15 @@ impl Controller {
         } else {
             None
         };
-        let (allowance, notice, recovery, negotiated) = {
+        let (allowance, notice, recovery, configured) = {
             let mut capacity = self.capacity.lock().await;
             let (allowance, notice) = capacity
                 .observe(id, workspace, temporary, filesystem)
                 .unwrap_or((self.disk_budget(plan), None));
             let recovery = pressure.and_then(|sample| capacity.observe_disk_recovery(id, sample));
-            (allowance, notice, recovery, capacity.negotiated)
+            (allowance, notice, recovery, capacity.configured)
         };
-        let growing = negotiated && allowance > filesystem;
+        let growing = configured && allowance > filesystem;
         if let Some(mounted) = &mounted
             && !growing
         {
@@ -404,9 +404,6 @@ impl Controller {
 
     pub(super) async fn apply_growth(&self, reply: &Value) -> Result<()> {
         let limit = self.disk_limit().await?;
-        if reply["protocol"] != 1 {
-            return Ok(());
-        }
         {
             let mut current = self.capacity.lock().await;
             let mut proposed = current.clone();
@@ -898,7 +895,7 @@ impl Controller {
             "Wrong native artifact scope.",
             move |controller, run, stop, admitted| async move {
                 let plan = controller.plan(&attempt).await?;
-                let view = directory::view(&controller.state, &run).await?;
+                let view = directory::view(&controller.state, &run)?;
                 let path = Path::new(text(&value, "path"));
                 let project_root = Path::new(text(&plan, "projectRoot"));
                 let (source, allowed) = if let Ok(relative) = path.strip_prefix(project_root) {
@@ -979,10 +976,10 @@ impl Controller {
                     if tokio::fs::canonicalize(&source).await? != source {
                         return Err(Error::bad("Native project seed changed location."));
                     }
-                    let view = directory::view(&controller.state, &run).await?;
+                    let view = directory::view(&controller.state, &run)?;
                     let target = view.workspace.join(&project);
                     if !target.exists() {
-                        let data = view.filesystem_of(&view.workspace)?;
+                        let data = &view.data;
                         // Stage on the mounted filesystem so installation is an atomic
                         // rename, and do not walk all lazy files to estimate free space.
                         let staged = tempfile::tempdir_in(data)?;

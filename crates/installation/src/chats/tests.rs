@@ -94,10 +94,10 @@ async fn stale_chat_preparation_preserves_the_new_backend_and_the_queued_message
     store.transaction(|db| {
         db.add_run_fixture(&json!({
             "id": "run", "taskId": "chat", "createdAt": 0, "status": "succeeded",
-            "environmentState": "expired", "environmentAdmissionRevision": "old",
+            "environmentExpired": true, "environmentAdmissionRevision": "old",
             "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex", "access": { "backend": "firecracker" } } },
         }))?;
-        db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID, "environmentState": "expired" }))?;
+        db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID, "environmentExpired": true }))?;
         let stale = db.run("run")?.unwrap();
         let message = db.put_message(&json!({ "id": "next", "chatId": "chat", "text": "Keep queued", "status": "queued", "createdAt": 1 }))?;
         let mut chosen = stale["snapshot"].clone();

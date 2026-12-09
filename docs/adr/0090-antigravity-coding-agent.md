@@ -1,3 +1,5 @@
+> Statut : acceptée. Le second bundle natif décrit dans « Limites » est retiré : `agy` est livré dans l'unique bundle d'outils natif (1,5 Gio extraits, 768 Mio téléchargés), sous le protocole d'hôte natif 3. Un superviseur antérieur ne peut plus installer de version et la node le signale ; relancer sa commande d'installation le met à jour ([NATIVE-NODES](../NATIVE-NODES.md#updates-and-removal)).
+
 # Antigravity par la CLI `agy`, bornée par des hooks de Cairn
 
 Date : 2026-11-22.

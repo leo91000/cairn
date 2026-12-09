@@ -33,7 +33,6 @@ abstract class ConversationLifecycleCases {
         MockWebServer().use { server ->
             val deleted = AtomicBoolean(false)
             val deletes = CopyOnWriteArrayList<String>()
-            val restores = CopyOnWriteArrayList<String>()
             val chat =
                 Chat(
                     id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
@@ -59,12 +58,7 @@ abstract class ConversationLifecycleCases {
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream"
                         ) {
                             val current =
-                                chat.copy(
-                                    lifecycle = if (deleted.get()) "trash" else "active",
-                                    purgeAt =
-                                        if (deleted.get()) System.currentTimeMillis() + 86400000
-                                        else null,
-                                )
+                                chat.copy(lifecycle = if (deleted.get()) "deleted" else "active")
                             val frame =
                                 "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = current), true, false))}\n\n"
                             return MockResponse()
@@ -73,13 +67,6 @@ abstract class ConversationLifecycleCases {
                         }
                         val body =
                             when {
-                                path ==
-                                    "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/restore" &&
-                                    request.method == "POST" -> {
-                                    restores += request.body.readUtf8()
-                                    deleted.set(false)
-                                    wireJson.encodeToString(chat)
-                                }
                                 path ==
                                     "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1" &&
                                     request.method == "DELETE" -> {
@@ -97,14 +84,7 @@ abstract class ConversationLifecycleCases {
                                             .setResponseCode(409)
                                             .setBody("""{"error":"Confirmation requise"}""")
                                     deleted.set(true)
-                                    wireJson.encodeToString(chat.copy(lifecycle = "trash"))
-                                }
-                                path == "/api/installations/fixture/api/chats" &&
-                                    request.path!!.contains("view=trash") -> {
-                                    val trashed =
-                                        wireJson.encodeToJsonElement(chat).jsonObject.toMutableMap()
-                                    trashed["lifecycle"] = JsonPrimitive("trash")
-                                    JsonArray(listOf(JsonObject(trashed))).toString()
+                                    wireJson.encodeToString(chat.copy(lifecycle = "deleted"))
                                 }
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
@@ -194,7 +174,6 @@ abstract class ConversationLifecycleCases {
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText(chat.title).fetchSemanticsNodes().isNotEmpty()
             }
-            compose.onNodeWithText("Corbeille").assertDoesNotExist()
             val row = compose.onNodeWithText(chat.title)
             // Swiping right, or releasing a slow drag before the threshold, springs the row back.
             row.performTouchInput { swipeRight() }
@@ -237,7 +216,6 @@ abstract class ConversationLifecycleCases {
                     .jsonPrimitive
                     .boolean
             )
-            assertTrue("Permanent deletion must never restore", restores.isEmpty())
             compose.waitUntil(10000) {
                 compose
                     .onAllNodesWithText("Annuler", substring = false)
