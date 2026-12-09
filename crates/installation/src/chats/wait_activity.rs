@@ -94,7 +94,7 @@ pub(crate) fn bind(db: &Db<'_>, chat_id: &str, wakeup: Option<&ChatWakeup>) -> R
     }
 
     let mut statement = db.0.prepare_cached(
-        "SELECT type,payload,created_at FROM events WHERE run_id=? AND id>?
+        "SELECT type,payload,created_at,id FROM events WHERE run_id=? AND id>?
          AND (type IN ('item.started','item.updated','item.completed','turn.waiting','engine.retry','provider.limit')
               OR (type='error' AND json_type(payload,'$.willRetry')='true')
               OR json_type(payload,'$.waitToolStructureLost')='true'
@@ -109,7 +109,7 @@ pub(crate) fn bind(db: &Db<'_>, chat_id: &str, wakeup: Option<&ChatWakeup>) -> R
             .as_deref()
             .map(serde_json::from_str::<Value>)
             .transpose()?;
-        apply(db, &run, &kind, payload.as_ref(), row.get(2)?)?;
+        apply(db, &run, &kind, payload.as_ref(), row.get(2)?, row.get(3)?)?;
     }
     Ok(())
 }
@@ -120,6 +120,7 @@ pub(crate) fn record(
     kind: &EventKind,
     payload: Option<&Value>,
     time: i64,
+    event_id: i64,
 ) -> Result<()> {
     let kind = kind.as_str();
     let opaque_tool = payload.is_some_and(|value| opaque_tool_structure(kind, value));
@@ -146,12 +147,19 @@ pub(crate) fn record(
         .prepare_cached("SELECT 1 FROM wait_turn_activity WHERE run_id=?")?
         .exists([run_id])?
     {
-        apply(db, run_id, kind, payload, time)?;
+        apply(db, run_id, kind, payload, time, event_id)?;
     }
     Ok(())
 }
 
-fn apply(db: &Db<'_>, run_id: &str, kind: &str, payload: Option<&Value>, time: i64) -> Result<()> {
+fn apply(
+    db: &Db<'_>,
+    run_id: &str,
+    kind: &str,
+    payload: Option<&Value>,
+    time: i64,
+    event_id: i64,
+) -> Result<()> {
     if payload.is_some_and(|value| opaque_tool_structure(kind, value)) {
         db.0.prepare_cached(
             "UPDATE wait_turn_activity SET tool_structure_lost=1 WHERE run_id=? AND tool_structure_lost=0",
@@ -193,7 +201,7 @@ fn apply(db: &Db<'_>, run_id: &str, kind: &str, payload: Option<&Value>, time: i
         "error" if codex_retry(kind, payload) => mark(db, run_id, time)?,
         _ => {
             if let Some(payload) = payload {
-                record_item(db, run_id, kind, &payload["item"], time)?;
+                record_item(db, run_id, kind, &payload["item"], time, event_id)?;
             }
         }
     }
@@ -267,7 +275,44 @@ pub(crate) fn tool_structure_lost(source: &Value, stored: &Value) -> bool {
             .any(|field| item[*field] != stored["item"][*field]))
 }
 
-fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> Result<()> {
+/// Full reasoning can be revised with no increase in size. Check the original
+/// rows only for a changed, non-growing snapshot that might be a replay.
+fn seen_reasoning(db: &Db<'_>, run: &str, item: &Value, event_id: i64) -> Result<bool> {
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT 1 FROM events WHERE run_id=?1 AND id<?2 AND id>coalesce((
+           SELECT id FROM events WHERE run_id=?1 AND id<?2
+           AND (type IN ('turn.started','turn.completed','turn.failed')
+                OR (type='status' AND json_type(payload,'$.attempt')='true'))
+           ORDER BY id DESC LIMIT 1
+         ),0)
+         AND type IN ('item.started','item.updated','item.completed')
+         AND json_extract(payload,'$.item.id')=?3
+         AND coalesce(json_extract(payload,'$.item.parent_id'),'')=?4
+         AND json_extract(payload,'$.item.type')='reasoning'
+         AND json_type(payload,'$.item.details_truncated') IS NOT 'true'
+         AND json_extract(payload,'$.item.status') IS ?5
+         AND json_extract(payload,'$.item.text')=?6 LIMIT 1",
+        )?
+        .exists(params![
+            run,
+            event_id,
+            item["id"].as_str(),
+            item["parent_id"].as_str().unwrap_or_default(),
+            item["status"].as_str(),
+            item["text"].as_str(),
+        ])?)
+}
+
+fn record_item(
+    db: &Db<'_>,
+    run: &str,
+    event: &str,
+    item: &Value,
+    time: i64,
+    event_id: i64,
+) -> Result<()> {
     let Some(id) = item["id"].as_str().filter(|id| !id.is_empty()) else {
         return Ok(());
     };
@@ -280,9 +325,6 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
     }
     let kind = item["type"].as_str().unwrap_or_default();
     let tool = tracked_tool(kind);
-    let fingerprint = (kind != "reasoning" && item["details_truncated"] != true)
-        .then(|| item_fingerprint(item))
-        .flatten();
     let reasoning_bytes = if kind == "reasoning" {
         if item["details_truncated"] == true {
             item["reasoning_bytes"].as_i64().unwrap_or_default()
@@ -292,6 +334,10 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
     } else {
         0
     };
+    let fingerprint = (item["details_truncated"] != true
+        && (kind != "reasoning" || reasoning_bytes > 0))
+        .then(|| item_fingerprint(item))
+        .flatten();
     if !tool && fingerprint.is_none() && reasoning_bytes == 0 {
         return Ok(());
     }
@@ -318,6 +364,16 @@ fn record_item(db: &Db<'_>, run: &str, event: &str, item: &Value, time: i64) -> 
         return Ok(());
     }
     let previous = previous.unwrap_or_default();
+    let fingerprint = if kind == "reasoning"
+        && reasoning_bytes <= previous.reasoning_bytes
+        && fingerprint.is_some()
+        && fingerprint != previous.fingerprint
+        && seen_reasoning(db, run, item, event_id)?
+    {
+        None
+    } else {
+        fingerprint
+    };
     let ended = item_completed(event, item)
         || matches!(item["status"].as_str(), Some("stopped" | "cancelled"));
     // Codex can report the child as running in the spawn tool's completion.

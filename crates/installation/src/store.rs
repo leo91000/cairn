@@ -858,7 +858,7 @@ impl Db<'_> {
                     payload,
                 },
             )?;
-            crate::chats::wait_activity::record(self, run, kind, payload, created_at)?;
+            crate::chats::wait_activity::record(self, run, kind, payload, created_at, id)?;
             Ok(())
         })();
         match result {

@@ -2753,13 +2753,14 @@ async fn antigravity_recovery_honors_the_provider_delay() {
             service
                 .store
                 .transaction(move |db| {
-                    let run = db.run_state(&id)?.unwrap();
+                    let run = db.run_record(&id)?.unwrap();
                     let mut durable = durable;
                     assert!(super::super::retry::schedule_in(
                         db,
                         &id,
                         &mut durable,
-                        &run,
+                        &run.state,
+                        &run.boundary,
                         cause,
                     )?);
                     assert!(

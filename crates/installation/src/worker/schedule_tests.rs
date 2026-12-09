@@ -3749,6 +3749,8 @@ async fn confirmed_native_startup_retry_keeps_quota_gate_and_cutoff() {
             &json!({
                 "id": "run", "taskId": "chat", "status": "running",
                 "sessionId": "saved-session",
+                "waitInputId": "current",
+                "chatExecution": { "messageId": "current" },
             }),
         )?;
         let state = db.run_state(text(&run, "id"))?.unwrap();
@@ -3776,7 +3778,12 @@ async fn confirmed_native_startup_retry_keeps_quota_gate_and_cutoff() {
         receipt.turn_id = "controller-turn".into();
         assert!(saved.record_provider_retry_receipt(&receipt));
         let cause = saved.confirmed_provider_failure().unwrap().clone();
-        assert!(super::super::retry::schedule_in(db, "run", &mut saved, &state, cause)?);
+        let mut previously_dispatched = saved.clone();
+        previously_dispatched.launched_turn_before = saved.launched_turn.clone();
+        assert!(!super::super::retry::schedule_in(
+            db, "run", &mut previously_dispatched, &state, &run, cause.clone()
+        )?);
+        assert!(super::super::retry::schedule_in(db, "run", &mut saved, &state, &run, cause)?);
         assert_eq!(saved.native_resume, Some(NativeResume::Preparing { deadline }));
         assert_eq!(saved.native_resume_quota_required, Some(true));
         assert!(saved.native_recovery_turn.is_none());
@@ -4759,6 +4766,60 @@ async fn settled_success_never_requires_readmission_before_retirement() {
                 ..state.clone()
             })));
             assert!(recovery_cannot_replay(Some(&saved), None, &state, &record));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn recovery_fences_a_claimed_wait_without_replaying_it() {
+    let (_root, service, _, _, workspace) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            for backend in ["native", "firecracker"] {
+                for (dispatched, completed) in [(true, false), (false, false), (true, true)] {
+                    let id = crate::config::id();
+                    let wakeup = crate::config::id();
+                    db.add_run_fixture(&json!({
+                        "id": id, "taskId": id, "status": "running", "sessionId": "saved-session",
+                        "workspace": workspace, "recoveryPending": true, "resumeAvailable": true,
+                        "waitInputId": wakeup, "chatExecution": { "messageId": wakeup },
+                    }))?;
+                    let saved = RunCheckpoint::from_value(json!({
+                        "prepared": { "backend": backend, "isolated": true },
+                        "runnerId": "attempt", "launched": true,
+                        "launchedTurn": if dispatched { &wakeup } else { "previous" },
+                        "completed": completed, "remainingMs": null,
+                    }))?;
+                    saved.store_in(db, &id)?;
+                    let state = db.run_state(&id)?.unwrap();
+                    let run = db.run(&id)?.unwrap();
+                    // This is the decision after fencing the previous attempt. A verified
+                    // refusal restores the earlier claim, so that case can still readmit.
+                    assert_eq!(
+                        finish_recovery(db, &id, Some(&saved))?,
+                        !dispatched,
+                        "{backend}"
+                    );
+                    assert_eq!(
+                        recovery_cannot_replay(Some(&saved), None, &state, &run),
+                        dispatched,
+                        "{backend}"
+                    );
+                    let state = db.run_state(&id)?.unwrap();
+                    assert_eq!(state.session_id.as_deref(), Some("saved-session"));
+                    assert_eq!(state.workspace.as_deref(), workspace.to_str());
+                    assert!(!state.recovery_pending);
+                    if completed {
+                        assert_eq!(state.status, RunStatus::Succeeded);
+                    } else if dispatched {
+                        assert_eq!(state.status, RunStatus::Interrupted);
+                        assert!(!state.resume_available);
+                    }
+                }
+            }
             Ok(())
         })
         .await

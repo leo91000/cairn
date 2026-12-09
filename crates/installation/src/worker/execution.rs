@@ -603,7 +603,9 @@ async fn record_failure_for_revision(
                 saved.fence_unobserved_antigravity_stop(turn);
             }
             let native_uncertain = saved.native_resume_uncertain();
-            let replay_refused = saved.antigravity_replay_refused(turn) || saved.native_replay_refused();
+            let replay_refused = saved.antigravity_replay_refused(turn)
+                || saved.native_replay_refused()
+                || saved.wait_launch_claimed(&run.boundary);
             let message = if cancelled && replay_refused {
                 "Run stopped. Send a new message to continue."
             } else if cancelled {

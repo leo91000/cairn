@@ -710,6 +710,16 @@ impl RunCheckpoint {
         self.launched == Some(true)
     }
 
+    /// Admission claims a wakeup before sending it. Only a proven refusal
+    /// can restore the earlier launch identity and allow another attempt.
+    pub(crate) fn wait_launch_claimed(&self, boundary: &Value) -> bool {
+        boundary["waitInputId"].as_str().is_some_and(|id| {
+            !id.is_empty()
+                && boundary["chatExecution"]["messageId"] == id
+                && self.launched_turn.as_deref() == Some(id)
+        })
+    }
+
     pub(super) fn antigravity_turn_never_started(&self, message: &str) -> bool {
         // An absent checkpoint is not affirmative evidence of a rejected launch.
         self.launched_turn

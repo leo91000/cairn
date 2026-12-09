@@ -522,7 +522,7 @@ async fn replayed_reasoning_prefixes_do_not_extend_the_silence_window() {
     f.record(EventKind::ItemUpdated, reasoning("ab")).await;
     f.age_events().await;
     // The health clock considers changed snapshots. The wait's projection
-    // uses growth of the cumulative stream to recognize the replay.
+    // recognizes snapshots already recorded for the turn.
     f.progress("provider", true).await;
     let run = f.run.clone();
     f.s.store
@@ -538,6 +538,39 @@ async fn replayed_reasoning_prefixes_do_not_extend_the_silence_window() {
     f.record(EventKind::ItemUpdated, reasoning("a")).await;
     f.record(EventKind::ItemUpdated, reasoning("ab")).await;
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+}
+
+#[tokio::test]
+async fn a_full_reasoning_revision_disables_resume_even_at_the_same_length() {
+    let f = Fixture::new().await;
+    f.finished_job().await;
+    f.age_wait().await;
+    let reasoning =
+        |text| json!({ "item": { "id": "thinking", "type": "reasoning", "text": text } });
+    f.record(EventKind::ItemUpdated, reasoning("first plan"))
+        .await;
+    f.age_events().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+
+    f.record(EventKind::ItemUpdated, reasoning("other plan"))
+        .await;
+    let detail = f.tick().await;
+    assert_eq!(detail["waitResume"]["state"], "waiting_for_turn");
+    assert_eq!(
+        f.resume_wait(&detail["wakeup"]["id"]).await.0,
+        StatusCode::CONFLICT
+    );
+
+    f.age_events().await;
+    f.record(EventKind::ItemUpdated, reasoning("first plan"))
+        .await;
+    f.record(EventKind::ItemUpdated, reasoning("other plan"))
+        .await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+
+    f.record(EventKind::ItemUpdated, reasoning("new plan"))
+        .await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
 }
 
 #[tokio::test]
@@ -2555,6 +2588,70 @@ async fn a_restart_while_the_turn_stops_still_resumes_the_wait() {
         )?)
     }).await.unwrap();
     assert!(stopped_before_resume);
+}
+
+#[tokio::test]
+async fn restart_after_a_wait_dispatch_preserves_the_receipt_without_resubmitting() {
+    let f = Fixture::new().await;
+    let followup = id();
+    f.s.chat_send(
+        &f.chat,
+        json!({ "id": followup, "text": "Next requested turn", "mode": "queue" }),
+    )
+    .await
+    .unwrap();
+    let job = f.finished_job().await;
+    f.age_wait().await;
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    let queued = f.tick().await;
+    assert_eq!(queued["run"]["chatExecution"]["messageId"], wakeup);
+    f.s.store
+        .save_checkpoint_boundary(
+            &f.run,
+            json!({ "launched": true, "launchedTurn": wakeup, "completed": false }),
+        )
+        .await
+        .unwrap();
+    f.s.store
+        .change_run(
+            &f.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let restarted = f.restart().await;
+    restarted.worker.tick(&restarted).await.unwrap();
+    common::eventually(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        async || {
+            let run = restarted.store.run(&f.run).await.unwrap();
+            (run["status"] == "interrupted" && run["recoveryPending"] == false).then_some(())
+        },
+    )
+    .await;
+    let detail = restarted.chat_detail(&f.chat).await.unwrap();
+    assert_eq!(detail["run"]["status"], "interrupted");
+    assert_eq!(detail["run"]["sessionId"], "saved-session");
+    assert_eq!(detail["run"]["workspace"], "/saved/workspace");
+    assert_eq!(detail["run"]["resumeAvailable"], false);
+    assert!(f.resumed_observation().await.contains(&job));
+    assert!(
+        detail["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| { message["id"] == followup && message["status"] == "queued" })
+    );
+
+    restarted.chat_tick(&HashSet::new()).await.unwrap();
+    let next = restarted.chat_detail(&f.chat).await.unwrap();
+    assert_eq!(next["run"]["chatExecution"]["messageId"], followup);
 }
 
 #[tokio::test]

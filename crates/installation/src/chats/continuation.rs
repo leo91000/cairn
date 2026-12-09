@@ -355,6 +355,7 @@ pub(crate) fn preserves_queue(db: &Db<'_>, chat: &Conversation, run: &Value) -> 
     Ok(chat.lifecycle == ConversationLifecycle::Active
         && (retired_wait(run)
             || stopping_for_wait(db, chat, run)?
+            || (run["status"] == RunStatus::Interrupted && accepted_wait_input(db, chat, run)?)
             || crate::environment_expiration::pending_keeps_wait_queue(db, run)?)
         && !claimed_input(db, chat)?)
 }
