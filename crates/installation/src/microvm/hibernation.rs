@@ -17,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use tokio::sync::OwnedMutexGuard;
 use tokio_util::sync::CancellationToken;
 
 const MAX_RECLAIM_TIME: Duration = Duration::from_secs(20);
@@ -49,6 +50,8 @@ pub async fn reclaim_attempt(
     attempt: &str,
     reason: &suspension::Reason,
     target_bytes: u64,
+    paging: OwnedMutexGuard<()>,
+    control: OwnedMutexGuard<()>,
     stop: &CancellationToken,
 ) -> Result<ReclaimReport> {
     if target_bytes == 0 {
@@ -64,9 +67,12 @@ pub async fn reclaim_attempt(
         .join("root");
     let vm_id = record.vm_id;
     let stop = stop.clone();
-    // Cancelling the caller must not release the paused ownership while the
-    // kernel is still working. The blocking operation owns that guard itself.
+    // The control guard serializes storage transitions. The paging guard
+    // fences normal finalization before it reaches the control timeout.
+    // The blocking syscall must keep both guards if the caller is cancelled.
     tokio::task::spawn_blocking(move || {
+        let _paging = paging;
+        let _control = control;
         let _paused = paused;
         reclaim(&jail, vm_id, target_bytes, &stop)
     })

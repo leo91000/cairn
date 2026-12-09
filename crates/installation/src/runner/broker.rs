@@ -46,6 +46,7 @@ pub(super) struct Attempt {
     pub plan: Plan,
     pub imports: Arc<Mutex<()>>,
     pub control: Arc<Mutex<()>>,
+    pub paging: Arc<Mutex<()>>,
     pub environment: crate::background_jobs::controller::Control,
 }
 
@@ -240,6 +241,7 @@ impl Broker {
         // Keep the active attempt locked until this run is registered.
         let socket = Arc::new(OnceCell::new());
         let control = Arc::new(Mutex::new(()));
+        let paging = Arc::new(Mutex::new(()));
         let environment =
             crate::background_jobs::controller::Control::for_plan(plan.as_value().clone());
         let plan = plan.with_environment(environment.clone());
@@ -268,6 +270,7 @@ impl Broker {
                 plan: plan.clone(),
                 imports: Arc::default(),
                 control: control.clone(),
+                paging: paging.clone(),
                 environment,
             },
         );
@@ -277,6 +280,7 @@ impl Broker {
             plan,
             socket,
             control,
+            paging,
             stop,
             done,
         };
@@ -439,6 +443,7 @@ struct Execution {
     plan: Plan,
     socket: Arc<OnceCell<PathBuf>>,
     control: Arc<Mutex<()>>,
+    paging: Arc<Mutex<()>>,
     stop: CancellationToken,
     done: watch::Sender<bool>,
 }
@@ -458,7 +463,13 @@ impl Execution {
         ));
         let environment = self.plan.environment().cloned();
         let result = reservation
-            .execute_attempt(self.plan, self.socket, self.control, attempt_stop)
+            .execute_attempt(
+                self.plan,
+                self.socket,
+                self.control,
+                self.paging,
+                attempt_stop,
+            )
             .await;
         timer.abort();
         if let Some(environment) = environment {
@@ -1039,6 +1050,7 @@ mod ownership_tests {
                 plan: Plan::new(json!({ "runId": run })),
                 imports: Arc::default(),
                 control: Arc::default(),
+                paging: Arc::default(),
                 environment: crate::background_jobs::controller::Control::default(),
             },
         );
