@@ -11,6 +11,7 @@ pub(crate) const STEP_MIB: u64 = 8192;
 pub(crate) const RECLAIMABLE_FRESH_MS: u32 = 15_000;
 pub(crate) const NATIVE_SLOT_OCCUPIED: &str = "The native execution slot is occupied.";
 pub(crate) const NATIVE_DISK_RETIRING: &str = "native_disk_retiring";
+pub(crate) const NATIVE_WORKSPACE_BUSY: &str = "native_workspace_busy";
 pub(crate) const NATIVE_PREPARATION_HEADROOM: &str = "Native data pool lacks preparation headroom.";
 
 pub(crate) const NATIVE_PREPARATION_SHARED_BUDGET: &str =
@@ -21,7 +22,9 @@ pub(crate) fn native_preparation_refused(
     reason: Option<&str>,
     code: Option<&str>,
 ) -> bool {
-    status == 503 && (reason == Some(NATIVE_SLOT_OCCUPIED) || code == Some(NATIVE_DISK_RETIRING))
+    status == 503
+        && (reason == Some(NATIVE_SLOT_OCCUPIED)
+            || matches!(code, Some(NATIVE_DISK_RETIRING | NATIVE_WORKSPACE_BUSY)))
         || status == 507
             && matches!(
                 reason,

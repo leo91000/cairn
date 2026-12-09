@@ -1347,11 +1347,8 @@ async fn busy_disk_fixture(controller: &Controller) -> (String, String, Value) {
     (run, id, plan)
 }
 
-#[tokio::test]
-async fn activation_fences_retirement_until_the_attempt_is_registered() {
-    let (_fixture, controller) = fixture().await;
-    let (run, id, _) = busy_disk_fixture(&controller).await;
-    let stage = controller.data.join("runs").join(&run);
+async fn stage_native_start(controller: &Controller, run: &str, id: &str) {
+    let stage = controller.data.join("runs").join(run);
     let workspace = stage.join("workspace");
     let home = stage.join("home");
     let plans = controller.data.join("runner-plans");
@@ -1374,6 +1371,47 @@ async fn activation_fences_retirement_until_the_attempt_is_registered() {
     )
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn startup_waits_when_the_previous_attempt_still_owns_the_workspace() {
+    let (_fixture, controller) = fixture().await;
+    let (run, id, _) = busy_disk_fixture(&controller).await;
+    stage_native_start(&controller, &run, &id).await;
+
+    let owner = workspace::execution_ownership(&controller.state, &run)
+        .await
+        .unwrap();
+    let error = route(
+        controller.clone(),
+        request(&format!("/runs/{id}"), &Value::Null),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        crate::nodes::disk_capacity::native_preparation_refused(
+            error.status,
+            Some(&error.message),
+            error.code.as_deref(),
+        ),
+        "workspace ownership must lead to a capacity wait: {error:?}"
+    );
+    assert!(!controller.active.lock().await.contains_key(&id));
+    assert!(!controller.file(&id, "active").exists());
+
+    drop(owner);
+    assert!(
+        workspace::execution_ownership(&controller.state, &run)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn activation_fences_retirement_until_the_attempt_is_registered() {
+    let (_fixture, controller) = fixture().await;
+    let (run, id, _) = busy_disk_fixture(&controller).await;
+    stage_native_start(&controller, &run, &id).await;
     let capacity = controller.capacity.lock().await;
     let mut starting = {
         let controller = controller.clone();
