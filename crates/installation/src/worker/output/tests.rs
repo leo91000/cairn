@@ -548,15 +548,21 @@ async fn managed_antigravity_stop_requires_disposition_before_resume() {
 }
 
 #[tokio::test]
-async fn native_admission_refusal_during_retirement_releases_only_the_current_wait_launch() {
+async fn admission_refusal_during_retirement_releases_only_the_current_wait_launch() {
     use crate::environment_expiration::{Expiration, request_in};
 
-    for (prior, lease_refusal) in [
-        ("earlier-input", false),
-        ("wake", false),
-        ("earlier-input", true),
-        ("wake", true),
+    for (prior, backend, refusal) in [
+        ("earlier-input", "native", "capacity"),
+        ("wake", "native", "capacity"),
+        ("earlier-input", "native", "lease"),
+        ("wake", "native", "lease"),
+        ("earlier-input", "firecracker", "capacity"),
+        ("earlier-input", "firecracker", "revoked"),
+        ("wake", "firecracker", "revoked"),
+        ("earlier-input", "native", "revoked"),
+        ("earlier-input", "native", "ambiguous"),
     ] {
+        let proved_unsent = refusal != "ambiguous";
         let mut f = Fixture::new().await;
         let (run_id, chat_id) = (f.id.clone(), f.chat_id.clone());
         f.service.store.transaction(move |db| {
@@ -590,7 +596,7 @@ async fn native_admission_refusal_during_retirement_releases_only_the_current_wa
         f.checkpoint
             .update(|saved| {
                 saved.runner_id = Some(Some("capacity-attempt".into()));
-                saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+                saved.prepared = Some(Some(json!({ "backend": backend, "isolated": true })));
                 saved.record_launch(Some(prior.into()));
                 saved.record_launch(Some("wake".into()));
             })
@@ -618,14 +624,16 @@ async fn native_admission_refusal_during_retirement_releases_only_the_current_wa
                     false,
                     json!({
                         "type": "runner.start_rejected",
-                        "message": if lease_refusal {
-                            "Native execution lease is missing or expired."
-                        } else {
-                            crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED
+                        "message": match refusal {
+                            "lease" => "Execution lease is missing or expired.",
+                            "revoked" => "Node revoked.",
+                            "ambiguous" => "Execution already stopped.",
+                            _ if backend == "native" => crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
+                            _ => "All VM slots are occupied.",
                         },
-                        "capacityRejection": !lease_refusal,
-                        "nativePreparationRefusal": !lease_refusal,
-                        "nativeLeaseRefusal": lease_refusal,
+                        "capacityRejection": refusal == "capacity",
+                        "nativePreparationRefusal": refusal == "capacity" && backend == "native",
+                        "inputNotDispatched": proved_unsent,
                     })
                     .to_string(),
                 ),
@@ -641,8 +649,16 @@ async fn native_admission_refusal_during_retirement_releases_only_the_current_wa
             .await
             .unwrap();
             let saved = f.checkpoint.snapshot().await;
-            assert_eq!(saved.start_rejected, Some(true));
-            assert_eq!(saved.launched_turn.as_deref(), Some(prior));
+            assert_eq!(saved.start_rejected, Some(proved_unsent));
+            let expected = if proved_unsent { prior } else { "wake" };
+            assert_eq!(
+                saved.launched_turn.as_deref(),
+                Some(expected),
+                "{backend} {refusal}"
+            );
+        }
+        if !proved_unsent {
+            continue;
         }
         f.service.detach_stopped_environments().await.unwrap();
         let retired = f.service.chat_detail(&f.chat_id).await.unwrap();

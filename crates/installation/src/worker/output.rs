@@ -40,7 +40,7 @@ struct StartRejection {
     capacity: bool,
     native_preparation: bool,
     native_workspace: bool,
-    native_lease: bool,
+    input_not_dispatched: bool,
 }
 
 pub(super) fn record_workspace_start_refusal(
@@ -65,7 +65,7 @@ pub(super) fn record_workspace_start_refusal(
         capacity: true,
         native_preparation: true,
         native_workspace: true,
-        native_lease: false,
+        input_not_dispatched: true,
     };
     record_start_rejection(saved, db, id, rejection)
 }
@@ -90,17 +90,17 @@ fn record_start_rejection(
     let native_plan = saved
         .prepared()
         .is_some_and(|plan| plan["backend"] == "native");
-    let wait_start_refused = native_plan
-        && (rejection.native_lease || (rejection.native_preparation && rejection.capacity))
-        && run["waitInputId"].as_str() == Some(message_id);
+    let staged_wait = saved.managed() && run["waitInputId"].as_str() == Some(message_id);
+    let wait_start_refused = staged_wait && rejection.input_not_dispatched;
     if wait_start_refused && saved.start_rejected == Some(true) {
         return Ok(());
     }
-    let native_input_refused = native_plan
-        && (rejection.native_workspace || wait_start_refused)
+    let input_refused = ((native_plan && rejection.native_workspace) || wait_start_refused)
         && saved.launched_turn.as_deref() == Some(message_id);
     let recovered_deadline = match saved.native_resume {
-        Some(super::checkpoint::NativeResume::Dispatched { deadline }) if native_input_refused => {
+        Some(super::checkpoint::NativeResume::Dispatched { deadline })
+            if native_plan && input_refused =>
+        {
             Some(deadline)
         }
         _ => None,
@@ -126,8 +126,11 @@ fn record_start_rejection(
             paid.provider_cause.is_some() && saved.runner_id() == Some(paid.attempt.as_str())
         });
 
-    saved.start_rejected =
-        Some(!rejection.attempt.antigravity_adapter || rejection.capacity || wait_start_refused);
+    saved.start_rejected = Some(if staged_wait {
+        saved.start_rejected == Some(true) || wait_start_refused
+    } else {
+        !rejection.attempt.antigravity_adapter || rejection.capacity
+    });
     saved.native_preparation_refused_at = (recovered_deadline.is_some()
         || (first_rejected
             && rejection.capacity
@@ -141,7 +144,7 @@ fn record_start_rejection(
     if paid_retry_rejected {
         saved.antigravity_paid_turn = None;
     }
-    if first_rejected || native_input_refused {
+    if first_rejected || input_refused {
         saved.launched = Some(rejection.attempt.previously_launched);
     }
     if let Some(deadline) = recovered_deadline {
@@ -149,7 +152,7 @@ fn record_start_rejection(
             deadline,
         }));
     } else if first_rejected
-        || native_input_refused
+        || input_refused
         || (canonical_antigravity && saved.launched_turn_before.is_some())
     {
         // Keep any earlier launch of this same input intact.
@@ -587,7 +590,7 @@ pub(super) async fn record(
             capacity: event["capacityRejection"] == true,
             native_preparation: event["nativePreparationRefusal"] == true,
             native_workspace: event["nativeWorkspaceRefusal"] == true,
-            native_lease: event["nativeLeaseRefusal"] == true,
+            input_not_dispatched: event["inputNotDispatched"] == true,
         };
         let id = id.to_owned();
         checkpoint

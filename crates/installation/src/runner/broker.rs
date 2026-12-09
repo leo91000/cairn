@@ -207,7 +207,9 @@ impl Broker {
         self.allow_exclusive_admission(id).await?;
         let plan = self.load_plan(id).await?;
         if plan.node_lease_required() && !self.lease_valid(id).await {
-            return Err(Error::conflict(
+            return Err(Error::coded(
+                409,
+                crate::runner::START_LEASE_EXPIRED,
                 "Node execution lease is missing or expired.",
             ));
         }

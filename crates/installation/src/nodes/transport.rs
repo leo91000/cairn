@@ -24,6 +24,7 @@ const FRAME_BYTES: usize = 65536;
 const MAX_CALLS_PER_NODE: usize = 64;
 const MAX_REQUEST_BYTES: usize = 2_000_000;
 const NODE_TRANSPORT_UNAVAILABLE: &str = "node_transport_unavailable";
+pub(crate) const NODE_REVOKED: &str = "node_revoked";
 pub(crate) const NODE_TRANSPORT_UNAVAILABLE_HEADER: &str = "x-cairn-node-transport-unavailable";
 pub(crate) const RELAY_CONTROLLER_UNAVAILABLE: &[u8] = b"VM controller unavailable";
 
@@ -384,7 +385,7 @@ pub async fn proxy(State(app): State<App>, request: Request) -> Result<Response>
     crate::validation::uuid(node)?;
     let record = s.node_boundary(node).await?;
     if record["revoked"] == true {
-        return Err(Error::conflict("Node revoked."));
+        return Err(Error::coded(409, NODE_REVOKED, "Node revoked."));
     }
     let (node, path, method) = (
         node.to_owned(),
