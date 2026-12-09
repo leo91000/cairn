@@ -94,7 +94,7 @@ const groupMode = computed(() => {
   const mode = waitGroup(polled.value?.condition)?.mode ?? observation.value?.mode
   return mode === 'any' || mode === 'all' ? mode : null
 })
-const members = computed(() => groupMode.value ? waitMembers(polled.value, finished.value ? observation.value : undefined) : [])
+const members = computed(() => groupMode.value ? waitMembers(polled.value, finished.value ? observation.value : undefined, environmentLost.value) : [])
 
 // Why the agent waits, shown apart from the status: a long one is clamped so the card stays small.
 const reason = computed(() => wakeup.value?.reason ?? props.wait.reason ?? '')

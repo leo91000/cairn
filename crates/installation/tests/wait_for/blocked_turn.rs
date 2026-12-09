@@ -781,9 +781,23 @@ async fn unpausing_after_retirement_starts_unclaimed_queued_work_without_replayi
 
 #[tokio::test]
 async fn an_accepted_resume_stays_pending_if_the_saved_environment_is_lost() {
+    verify_receipt_after_retirement(false).await;
+}
+
+#[tokio::test]
+async fn retirement_preserves_a_job_receipt_recorded_after_the_accepted_wait_timed_out() {
+    verify_receipt_after_retirement(true).await;
+}
+
+async fn verify_receipt_after_retirement(late: bool) {
     let f = Fixture::new().await;
     let job = f.finished_job().await;
     f.age_wait().await;
+    if late {
+        let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
+        chat["wakeup"]["wakeAt"] = (now() - 30_000).into();
+        f.s.store.save_conversation_boundary(chat).await.unwrap();
+    }
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
     f.s.store
@@ -804,6 +818,9 @@ async fn an_accepted_resume_stays_pending_if_the_saved_environment_is_lost() {
     assert_eq!(detail["run"]["status"], "cancelled");
     assert_eq!(detail["wakeup"]["id"], wakeup);
     assert_eq!(detail["waitResume"]["state"], "environment_lost");
+    if late {
+        assert_eq!(detail["wakeup"]["observation"]["state"], "timed_out");
+    }
     let receipt = &detail["wakeup"]["observation"]["jobResult"]["receipt"];
     assert_eq!(receipt["exitCode"], 0);
     assert!(receipt.get("logTail").is_none());
@@ -843,6 +860,9 @@ async fn an_accepted_resume_stays_pending_if_the_saved_environment_is_lost() {
         serde_json::from_str::<Value>(text(chunk, "data")).unwrap()
     };
     let metadata = read(json!({ "runId": f.run, "offset": 0 })).await;
+    if late {
+        assert_eq!(metadata["wakeup"]["observation"]["state"], "timed_out");
+    }
     assert_eq!(
         metadata["wakeup"]["observation"]["jobResult"]["receipt"]["logTail"],
         "backend: 3152 tests passed"
@@ -867,6 +887,48 @@ async fn an_accepted_resume_stays_pending_if_the_saved_environment_is_lost() {
         archived["payload"]["retiredWaitReceipts"]["results"][0]["jobResult"]["receipt"]["logTail"],
         "backend: 3152 tests passed"
     );
+}
+
+#[tokio::test]
+async fn retirement_preserves_a_late_job_receipt_outside_the_frozen_group_result() {
+    let f = Fixture::new().await;
+    let job = f.finished_job().await;
+    let target = f.target().await;
+    f.age_wait().await;
+    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
+    chat["wakeup"]["wakeAt"] = (now() - 30_000).into();
+    let conditions = [
+        json!({ "type": "job_finished", "jobId": job }),
+        json!({ "type": "run_finished", "runId": target["id"] }),
+    ];
+    chat["wakeup"]["condition"] = json!({
+        "type": "group",
+        "mode": "all",
+        "conditions": conditions,
+    });
+    chat["wakeup"]["members"] = json!([{}, {}]);
+    chat["wakeup"]["observation"] = json!({
+        "state": "timed_out", "type": "group", "mode": "all",
+        "members": conditions.iter().map(|condition| json!({
+            "condition": condition, "result": null,
+        })).collect::<Vec<_>>(),
+    });
+    f.s.store.save_conversation_boundary(chat).await.unwrap();
+    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    f.s.store
+        .update_run_boundary(&f.run, json!({ "environmentExpired": true }))
+        .await
+        .unwrap();
+
+    let detail = f.tick().await;
+    assert_eq!(detail["waitResume"]["state"], "environment_lost");
+    let retained = &detail["wakeup"];
+    assert_eq!(retained["observation"]["state"], "timed_out");
+    assert!(retained["observation"]["members"][0]["result"].is_null());
+    let receipt = &retained["members"][0]["observation"]["jobResult"]["receipt"];
+    assert_eq!(receipt["exitCode"], 0);
+    assert!(receipt.get("logTail").is_none());
 }
 
 #[tokio::test]

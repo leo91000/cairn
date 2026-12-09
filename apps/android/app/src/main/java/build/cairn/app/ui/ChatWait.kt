@@ -242,7 +242,11 @@ private fun groupResults(observation: JsonObject?): JsonArray? =
  * The conditions of a group, each with its result as soon as it has one: from the final result when
  * the wait ended, otherwise from the progress Cairn records on the pending wakeup.
  */
-internal fun waitMembers(wakeup: ChatWakeup?, observation: JsonObject? = null): List<WaitMember> {
+internal fun waitMembers(
+    wakeup: ChatWakeup?,
+    observation: JsonObject? = null,
+    retired: Boolean = false,
+): List<WaitMember> {
     val final = groupResults(observation)
     val conditions: List<JsonElement> =
         wakeup?.conditionJson?.takeIf { waitGroupMode(it) != null }?.get("conditions").asArray()
@@ -251,10 +255,15 @@ internal fun waitMembers(wakeup: ChatWakeup?, observation: JsonObject? = null): 
     return conditions.mapIndexed { index, element ->
         val condition = element.asObject()
         val progress = wakeup?.membersJson?.getOrNull(index).asObject()
+        val recorded = progress?.get("observation").asObject()
+        val recordedJob =
+            retired &&
+                condition.string("type") == "job_finished" &&
+                recorded?.get("jobResult").asObject() != null
         val result =
-            (if (final != null) final.getOrNull(index).asObject()?.get("result")
-                else progress?.get("observation"))
-                .asObject()
+            if (final != null && !recordedJob)
+                final.getOrNull(index).asObject()?.get("result").asObject()
+            else recorded
         val outcome = result?.takeIf { it.string("state").isNotEmpty() }?.let(::waitOutcome)
         if (condition.string("type") == "run_finished") {
             val runId = condition.string("runId")
@@ -458,15 +467,12 @@ internal fun waitOutcome(observation: JsonObject?): WaitOutcome {
     groupResults(observation)?.let {
         return groupOutcome(observation, it)
     }
-    when (state) {
-        "timed_out" -> return WaitOutcome(WaitTone.WARNING, "Échéance atteinte sans résultat", "")
-        "unavailable" ->
-            return WaitOutcome(
-                WaitTone.WARNING,
-                "Résultat indisponible",
-                observation.string("message"),
-            )
-    }
+    if (state == "unavailable")
+        return WaitOutcome(
+            WaitTone.WARNING,
+            "Résultat indisponible",
+            observation.string("message"),
+        )
     if (observation.string("type") == "job_finished") {
         val receipt = observation["jobResult"].asObject()?.get("receipt").asObject()
         val code = (receipt?.get("exitCode") as? JsonPrimitive)?.contentOrNull
@@ -475,12 +481,21 @@ internal fun waitOutcome(observation: JsonObject?): WaitOutcome {
         val stopped = (receipt?.get("stopped") as? JsonPrimitive)?.booleanOrNull == true
         val timedOut = (receipt?.get("timedOut") as? JsonPrimitive)?.booleanOrNull == true
         val success = code == "0" && (signal == null || signal == "null") && !stopped && !timedOut
-        return WaitOutcome(
-            if (success) WaitTone.OK else WaitTone.ERROR,
-            if (success) "Le travail de fond est terminé" else "Le travail de fond s’est arrêté",
-            "Code ${code ?: signal ?: "inconnu"} · $elapsed ms\n${receipt.string("logTail")}",
-        )
+        val title =
+            if (success) "Le travail de fond est terminé" else "Le travail de fond s’est arrêté"
+        val detail =
+            "Code ${code ?: signal ?: "inconnu"} · $elapsed ms\n${receipt.string("logTail")}"
+        if (state != "timed_out")
+            return WaitOutcome(if (success) WaitTone.OK else WaitTone.ERROR, title, detail)
+        if (receipt != null)
+            return WaitOutcome(
+                WaitTone.WARNING,
+                "Échéance atteinte sans résultat",
+                "Reçu enregistré après l’échéance · $title · $detail",
+            )
     }
+    if (state == "timed_out")
+        return WaitOutcome(WaitTone.WARNING, "Échéance atteinte sans résultat", "")
     if (observation.string("type") == "task_finished") {
         val status = observation.string("status")
         if (status == "succeeded")
@@ -729,11 +744,11 @@ internal fun WaitCard(wait: ActivityWait) {
                 ?.takeIf {
                     it == "all" || it == "any"
                 }
-    val members =
-        if (groupMode == null) emptyList()
-        else waitMembers(latest ?: wakeup, if (finished) observation else null)
     // Its result arrived while the turn that scheduled it still runs: that turn may block it.
     val environmentLost = current && live?.resume?.state == "environment_lost"
+    val members =
+        if (groupMode == null) emptyList()
+        else waitMembers(latest ?: wakeup, if (finished) observation else null, environmentLost)
     val accepted = current && live?.resume?.state == "stopping"
     val resume =
         live

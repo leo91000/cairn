@@ -587,6 +587,12 @@ pub(super) fn continue_run(
             crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
         ));
     }
+    // An unsent wait can change providers while waiting for an account.
+    // Keep the receipt and dispatch checks bound to that same input.
+    let staged_wait = run["waitInputId"]
+        .as_str()
+        .filter(|id| same_input && *id == execution.message_id);
+    let wakeup_id = wakeup_id.or(staged_wait);
     let provider = Provider::of_run(snapshot)?;
     let expired = chat.environment_expired || run["environmentExpired"] == true;
     let fresh_environment_without_session =

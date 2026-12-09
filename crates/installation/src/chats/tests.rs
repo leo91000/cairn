@@ -975,6 +975,72 @@ async fn a_dispatched_wait_cannot_replay_when_switching_coding_agents() {
 }
 
 #[tokio::test]
+async fn switching_before_wait_dispatch_keeps_the_receipt_binding() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "queued",
+                "accountWaitReason": "Waiting for a Claude Code account with available usage.",
+                "sessionId": "saved-session", "waitInputId": "wake",
+                "chatExecution": { "messageId": "wake", "text": "Continue from the receipt", "attachments": [] },
+                "snapshot": { "agent": {
+                    "id": crate::config::MAIN_AGENT_ID, "provider": "claude",
+                    "access": { "installation": true },
+                } },
+            }))?;
+            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                "nativeProvenanceUnknown": false,
+            }))?;
+            db.save_checkpoint_boundary(
+                "run",
+                &json!({ "launched": true, "launchedTurn": "previous-turn", "prepared": { "cwd": "/saved" } }),
+            )?;
+            let job = id();
+            let outcome = json!({
+                "state": "finished", "receiptObservedAt": 2,
+                "receipt": {
+                    "exitCode": 0, "elapsedMs": 500, "stopped": false, "timedOut": false,
+                    "logTail": "fixture completed receipt", "logTruncated": false,
+                },
+            });
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES('request','run','attempt',?,'fixture',?)",
+                rusqlite::params![job, outcome.to_string()],
+            )?;
+            let observation = wait_for::authorized_job_outcome(db, &run, &job)?.unwrap();
+            db.event("run", &EventKind::ChatWakeup, "", Some(&json!({
+                "id": "wake", "messageId": "previous-turn", "reason": "Wait", "seconds": 1,
+                "createdAt": 1, "wakeAt": 1001, "observation": observation,
+                "condition": { "type": "job_finished", "jobId": job },
+            })))?;
+            let chat = db.conversation_boundary("chat")?.unwrap();
+            let mut replacement = run.clone();
+            replacement["snapshot"]["agent"]["provider"] = "codex".into();
+            assert!(super::coding_agent::provider_blocked(db, &run)?);
+            continue_run(
+                db,
+                &chat,
+                &run,
+                &replacement,
+                serde_json::from_value(run["chatExecution"].clone())?,
+            )?;
+            let mut switched = db.run("run")?.unwrap();
+            assert_eq!(switched["snapshot"]["agent"]["provider"], "codex");
+            assert_eq!(switched["waitInputId"], "wake");
+            assert!(!text(&switched["chatExecution"], "text").contains("fixture completed receipt"));
+            assert!(continuation::append_wait_input(db, &mut switched)?.is_some());
+            assert!(text(&switched["chatExecution"], "text").contains("fixture completed receipt"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_paused_takeover_still_fences_steering_when_its_wakeup_is_replaced() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();

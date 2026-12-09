@@ -74,6 +74,52 @@ class ChatWaitTest {
     }
 
     @Test
+    fun `a recorded receipt stays visible separately from a retired wait deadline`() {
+        val condition = buildJsonObject {
+            put("type", "job_finished")
+            put("jobId", "job")
+        }
+        val receipt = buildJsonObject {
+            put("state", "finished")
+            putJsonObject("receipt") {
+                put("exitCode", 0)
+                put("elapsedMs", 1200)
+            }
+        }
+        val late = buildJsonObject {
+            put("state", "timed_out")
+            put("type", "job_finished")
+            put("jobResult", receipt)
+        }
+        assertEquals(
+            WaitOutcome(
+                WaitTone.WARNING,
+                "Échéance atteinte sans résultat",
+                "Reçu enregistré après l’échéance · Le travail de fond est terminé · Code 0 · 1200 ms\n",
+            ),
+            waitOutcome(late),
+        )
+
+        val group = buildJsonObject {
+            put("type", "group")
+            put("mode", "all")
+            put("conditions", JsonArray(listOf(condition)))
+        }
+        val final = groupResult("timed_out", "all", JsonNull)
+        val observed = JsonObject(late + ("state" to JsonPrimitive("completed")))
+        val recorded =
+            wakeup(group)
+                .withWaitProgress(
+                    members = JsonArray(listOf(buildJsonObject { put("observation", observed) }))
+                )
+        assertNull(waitMembers(recorded, final).single().outcome)
+        assertEquals(
+            "Le travail de fond est terminé",
+            waitMembers(recorded, final, retired = true).single().outcome?.title,
+        )
+    }
+
+    @Test
     fun `a late engine turn start keeps waits after final replies and before the next turn`() {
         for (type in listOf("chat.wait", "chat.sleep", "run.wait")) {
             val scheduled = wakeup()

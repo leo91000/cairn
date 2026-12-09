@@ -378,6 +378,8 @@ l’espace de travail. L’attente et les résultats enregistrés sont conservé
 Après la révocation d’un nœud inaccessible, Cairn attend la fin de son bail
 et conserve le résultat si le démarrage de la reprise reste incertain.
 La carte affiche l’issue du job et le reçu complet reste associé au run.
+Un reçu enregistré après l’échéance reste consultable tandis que l’observation
+de l’attente conserve son état à l’échéance.
 Un nouveau message démarre un nouvel environnement.
 À la lecture de l’attente et de son historique, Cairn vérifie les accès actuels
 à chaque résultat enregistré. Pour un plugin, la vérification porte sur les

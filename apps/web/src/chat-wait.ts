@@ -102,12 +102,13 @@ function capitalized(value: string) {
  * The conditions of a group, each with its result as soon as it has one: from the final result
  * when the wait ended, otherwise from the progress Cairn records on the pending wakeup.
  */
-export function waitMembers(wakeup: Pick<ChatWakeup, 'condition' | 'members'> | null | undefined, observation?: Observation): WaitMember[] {
+export function waitMembers(wakeup: Pick<ChatWakeup, 'condition' | 'members'> | null | undefined, observation?: Observation, retired = false): WaitMember[] {
   const final = groupObservation(observation)
   const conditions = waitGroup(wakeup?.condition)?.conditions ?? final?.map(member => member?.condition) ?? []
   return conditions.map((condition, index) => {
     const progress = wakeup?.members?.[index]
-    const result = final ? final[index]?.result : progress?.observation
+    const recordedJob = retired && condition?.type === 'job_finished' && progress?.observation?.jobResult
+    const result = final && !recordedJob ? final[index]?.result : progress?.observation
     const outcome = result && typeof result === 'object' && result.state ? waitOutcome(result) : null
     if (condition?.type === 'run_finished') {
       const runId = String((condition as { runId: string }).runId ?? '')
@@ -431,8 +432,6 @@ export function waitOutcome(observation: Observation): WaitOutcome {
   const members = groupObservation(observation)
   if (members)
     return groupOutcome(observation, members)
-  if (state === 'timed_out')
-    return { tone: 'warning', title: 'Deadline reached without a result', detail: '' }
   if (state === 'unavailable')
     return { tone: 'warning', title: 'Result unavailable', detail: typeof observation.message === 'string' ? observation.message : '' }
 
@@ -447,8 +446,21 @@ export function waitOutcome(observation: Observation): WaitOutcome {
       logTail?: string
     } | undefined
     const success = receipt?.exitCode === 0 && !receipt?.signal && !receipt?.stopped && !receipt?.timedOut
-    return { tone: success ? 'ok' : 'error', title: success ? 'Background job finished' : 'Background job stopped', detail: receipt ? `Exit ${receipt.exitCode ?? receipt.signal ?? 'unknown'} · ${((receipt.elapsedMs ?? 0) / 1000).toFixed(1)}s\n${receipt.logTail ?? ''}` : '' }
+    const title = success ? 'Background job finished' : 'Background job stopped'
+    const detail = receipt ? `Exit ${receipt.exitCode ?? receipt.signal ?? 'unknown'} · ${((receipt.elapsedMs ?? 0) / 1000).toFixed(1)}s\n${receipt.logTail ?? ''}` : ''
+    if (state !== 'timed_out')
+      return { tone: success ? 'ok' : 'error', title, detail }
+    if (receipt) {
+      return {
+        tone: 'warning',
+        title: 'Deadline reached without a result',
+        detail: `Receipt recorded after the deadline · ${title} · ${detail}`,
+      }
+    }
   }
+
+  if (state === 'timed_out')
+    return { tone: 'warning', title: 'Deadline reached without a result', detail: '' }
 
   if (observation.type === 'task_finished') {
     const status = String(observation.status ?? '')

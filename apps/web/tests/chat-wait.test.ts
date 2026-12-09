@@ -686,6 +686,31 @@ it('shows the background job exit, elapsed time and bounded log from its observa
   })).toEqual({ tone: 'error', title: 'Background job stopped', detail: 'Exit 7 · 1.2s\nlast line' })
 })
 
+it('shows a recorded receipt separately from a retired wait deadline', () => {
+  const condition: WaitCondition = { type: 'job_finished', jobId: 'job' }
+  const receipt = { state: 'finished', receipt: { exitCode: 0, elapsedMs: 1200 } }
+  const late = { state: 'timed_out', type: 'job_finished', jobResult: receipt }
+  expect(waitOutcome(late)).toEqual({
+    tone: 'warning',
+    title: 'Deadline reached without a result',
+    detail: 'Receipt recorded after the deadline · Background job finished · Exit 0 · 1.2s\n',
+  })
+
+  const group: WaitCondition = { type: 'group', mode: 'all', conditions: [condition] }
+  const final = {
+    state: 'timed_out',
+    type: 'group',
+    mode: 'all',
+    members: [{ condition, result: null }],
+  }
+  const recorded = wakeup({ condition: group, members: [{ observation: { ...late, state: 'completed' } }] })
+  expect(waitMembers(recorded, final)[0]?.outcome).toBeNull()
+  expect(waitMembers(recorded, final, true)[0]?.outcome).toMatchObject({
+    title: 'Background job finished',
+    detail: 'Exit 0 · 1.2s\n',
+  })
+})
+
 it('does not report an interrupted job as successful when its TERM handler exits zero', () => {
   for (const flag of ['stopped', 'timedOut']) {
     expect(waitOutcome({
