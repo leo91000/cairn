@@ -892,29 +892,70 @@ async fn verify_receipt_after_retirement(late: bool) {
 #[tokio::test]
 async fn retirement_preserves_a_late_job_receipt_outside_the_frozen_group_result() {
     let f = Fixture::new().await;
-    let job = f.finished_job().await;
+    let job = id();
+    let (run, pending_job) = (f.run.clone(), job.clone());
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES('request',?,'attempt',?,'fixture',NULL)",
+                [run, pending_job],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     let target = f.target().await;
+    f.s.store
+        .change_run(
+            text(&target, "id"),
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                finished_at: Some(Some(now() - 5_000)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let scheduled = wait_for::schedule(
+        &f.s,
+        &f.token,
+        &json!({
+            "conditions": [
+                { "type": "job_finished", "jobId": job },
+                { "type": "run_finished", "runId": target["id"] },
+            ],
+            "mode": "all",
+            "timeoutSeconds": 420,
+            "reason": "Wait for the background job and the other run",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scheduled["deferred"], true);
+    let wakeup = scheduled["wakeup"]["id"].clone();
     f.age_wait().await;
-    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
-    chat["wakeup"]["wakeAt"] = (now() - 30_000).into();
-    let conditions = [
-        json!({ "type": "job_finished", "jobId": job }),
-        json!({ "type": "run_finished", "runId": target["id"] }),
-    ];
-    chat["wakeup"]["condition"] = json!({
-        "type": "group",
-        "mode": "all",
-        "conditions": conditions,
-    });
-    chat["wakeup"]["members"] = json!([{}, {}]);
-    chat["wakeup"]["observation"] = json!({
-        "state": "timed_out", "type": "group", "mode": "all",
-        "members": conditions.iter().map(|condition| json!({
-            "condition": condition, "result": null,
-        })).collect::<Vec<_>>(),
-    });
-    f.s.store.save_conversation_boundary(chat).await.unwrap();
-    let wakeup = f.tick().await["wakeup"]["id"].clone();
+    f.due().await;
+    assert_eq!(f.tick().await["waitResume"]["state"], "waiting_for_turn");
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::CONFLICT);
+
+    f.s.store
+        .transaction(move |db| {
+            let outcome = json!({
+                "state": "finished", "receiptObservedAt": now(),
+                "receipt": {
+                    "exitCode": 0, "elapsedMs": 5_000, "stopped": false, "timedOut": false,
+                    "logTail": "measurement output", "logTruncated": false,
+                },
+            });
+            db.0.execute(
+                "UPDATE background_jobs SET outcome=? WHERE job_id=?",
+                [outcome.to_string(), job],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
     f.s.store
         .update_run_boundary(&f.run, json!({ "environmentExpired": true }))
@@ -926,6 +967,10 @@ async fn retirement_preserves_a_late_job_receipt_outside_the_frozen_group_result
     let retained = &detail["wakeup"];
     assert_eq!(retained["observation"]["state"], "timed_out");
     assert!(retained["observation"]["members"][0]["result"].is_null());
+    assert_eq!(
+        retained["observation"]["members"][1]["result"]["status"],
+        "succeeded"
+    );
     let receipt = &retained["members"][0]["observation"]["jobResult"]["receipt"];
     assert_eq!(receipt["exitCode"], 0);
     assert!(receipt.get("logTail").is_none());
