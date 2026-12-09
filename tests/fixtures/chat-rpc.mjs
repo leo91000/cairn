@@ -821,8 +821,37 @@ export function chatFixture() {
             notify('item/completed', { threadId: thread.id, item })
           }
 
-          if (text.includes('fixture:subagents-followup'))
-            notify('turn/started', { threadId: child, turn: { id: 'follow-up', status: 'inProgress', items: [] } })
+          if (text.includes('fixture:subagents-followup')) {
+            const followup = { id: 'follow-up', status: 'inProgress', items: [] }
+            const replay = text.includes('fixture:subagents-followup-replay')
+            if (replay) {
+              notify('turn/started', { threadId: child, turn: childTurn })
+              notify('item/completed', {
+                threadId: thread.id,
+                item: {
+                  id: 'between-child-turns',
+                  type: 'commandExecution',
+                  command: 'list files',
+                  status: 'completed',
+                  exitCode: 0,
+                },
+              })
+            }
+
+            notify('turn/started', { threadId: child, turn: followup })
+            if (replay) {
+              const tool = {
+                id: 'follow-up-tool',
+                type: 'commandExecution',
+                command: 'review',
+                status: 'inProgress',
+              }
+              notify('item/started', { threadId: child, turnId: followup.id, item: tool })
+              notify('turn/completed', { threadId: child, turn: { ...childTurn, status: 'completed' } })
+              notify('item/completed', { threadId: child, turnId: followup.id, item: { ...tool, status: 'completed', exitCode: 0 } })
+              notify('turn/completed', { threadId: child, turn: { ...followup, status: 'completed' } })
+            }
+          }
         }
 
         save()

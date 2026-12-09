@@ -106,6 +106,7 @@ struct Turn<'a> {
     blocks: HashMap<String, usize>,
     /// Completed prose and reasoning from each provider message and parent.
     completed_blocks: HashMap<(Option<String>, String), HashMap<String, usize>>,
+    assistant_frames: HashSet<uuid::Uuid>,
     stream_message: String,
     last: String,
     last_id: String,
@@ -799,6 +800,12 @@ impl Turn<'_> {
     // Count blocks per message so ids match the streamed block index. A subagent's messages
     // show as its steps, never as the agent's own reply.
     async fn on_assistant(&mut self, value: &Value) -> Result<()> {
+        let frame = value["uuid"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        if frame.is_some_and(|id| !self.assistant_frames.insert(id)) {
+            return Ok(());
+        }
         let parent = self.parent(value);
         let message = text(&value["message"], "id").to_owned();
         let content = value["message"]["content"].as_array();
@@ -809,13 +816,15 @@ impl Turn<'_> {
             if block["type"] == "tool_use" && !self.subagent_can_work(parent.as_deref()) {
                 continue;
             }
-            if !self.fresh_completed_block(
-                &message,
-                parent.as_deref(),
-                start + blocks.len(),
-                block,
-                &mut occurrences,
-            )? {
+            if frame.is_none()
+                && !self.fresh_completed_block(
+                    &message,
+                    parent.as_deref(),
+                    start + blocks.len(),
+                    block,
+                    &mut occurrences,
+                )?
+            {
                 continue;
             }
             blocks.push(block);
@@ -1862,6 +1871,7 @@ pub async fn run(
         unprojected_tools: HashMap::new(),
         blocks: HashMap::new(),
         completed_blocks: HashMap::new(),
+        assistant_frames: HashSet::new(),
         stream_message: String::new(),
         last: String::new(),
         last_id: format!("{initial_id}-result"),

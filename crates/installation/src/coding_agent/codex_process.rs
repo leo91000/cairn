@@ -245,6 +245,12 @@ struct StartingItems {
     bytes: usize,
 }
 
+#[derive(Default)]
+struct ChildTurns {
+    active: Option<String>,
+    seen: HashSet<String>,
+}
+
 struct Chat<'a> {
     session: &'a mut Session,
     events: mpsc::Sender<Value>,
@@ -266,6 +272,7 @@ struct Chat<'a> {
     subagents: HashMap<String, Value>,
     /// The subagent each spawned thread works for.
     children: HashMap<String, String>,
+    child_turns: HashMap<String, ChildTurns>,
     /// The latest context usage shown, so unchanged reports are not repeated.
     context: Option<ContextUsage>,
     /// Whether Codex reported a completed compaction during this execution.
@@ -663,17 +670,33 @@ impl Chat<'_> {
                     .await
             }
             "turn/started" | "turn/completed" => {
-                let status = if method == "turn/started" {
+                let thread = text(params, "threadId");
+                let turn = text(&params["turn"], "id");
+                if turn.is_empty() {
+                    return Ok(());
+                }
+                let lifecycle = self.child_turns.entry(thread.to_owned()).or_default();
+                let first = lifecycle.seen.insert(turn.to_owned());
+                let started = method == "turn/started";
+                let status = if started {
+                    if !first {
+                        return Ok(());
+                    }
+                    lifecycle.active = Some(turn.to_owned());
                     "in_progress"
                 } else {
+                    let current = lifecycle.active.as_deref();
+                    if current != Some(turn) && !(current.is_none() && first) {
+                        return Ok(());
+                    }
+                    lifecycle.active = None;
                     match text(&params["turn"], "status") {
                         "completed" => "completed",
                         "interrupted" => "stopped",
                         _ => "failed",
                     }
                 };
-                let thread = text(params, "threadId");
-                self.update_subagent(thread, method == "turn/started", |subagent| {
+                self.update_subagent(thread, started, |subagent| {
                     subagent["status"] = status.into();
                 })
                 .await
@@ -1659,6 +1682,7 @@ async fn run_session(
         pending_text: None,
         subagents: HashMap::new(),
         children: HashMap::new(),
+        child_turns: HashMap::new(),
         context: None,
         compacted: false,
         planning: false,

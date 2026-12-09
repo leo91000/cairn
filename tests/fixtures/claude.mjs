@@ -629,6 +629,17 @@ else {
       }
       out(distinct)
       out(distinct)
+      const separate = {
+        type: 'assistant',
+        parent_tool_use_id: 'text-only-child',
+        message: { id: 'separate-provider-blocks', content: [{ type: 'text', text: 'Separate identified blocks' }] },
+      }
+      const first = { ...separate, uuid: '10000000-0000-4000-8000-000000000001' }
+      const second = { ...separate, uuid: '10000000-0000-4000-8000-000000000002' }
+      out(first)
+      out(second)
+      out(first)
+      out(second)
       const partial = 'replayed-partial-message'
       const stream = event => out({ type: 'stream_event', event })
       for (let attempt = 0; attempt < 3; attempt++) {
