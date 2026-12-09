@@ -65,14 +65,19 @@ function valid(value: CachedHistory): boolean {
 // Use a new database for incompatible snapshots so a rolled-back client can
 // still open its own database at version 1.
 const DATABASE = 'cairn-history-v4'
+let discardPreviousCache = true
 
 function db() {
   return new Promise<IDBDatabase>((resolve, reject) => {
+    if (discardPreviousCache) {
+      indexedDB.deleteDatabase('cairn-history-v3')
+      discardPreviousCache = false
+    }
+
     const request = indexedDB.open(DATABASE, 1)
     request.onupgradeneeded = () => {
       const store = request.result.createObjectStore('entries', { keyPath: 'key' })
       store.createIndex('age', ['savedAt', 'size'])
-      indexedDB.deleteDatabase('cairn-history-v3')
     }
 
     request.onsuccess = () => resolve(request.result)
@@ -302,9 +307,12 @@ export function clearHistoryCache() {
   epoch++
   memory.clear()
   forgotten.clear()
-  return enqueue(() => transaction<void>('readwrite', (store) => {
-    store.clear()
-  }))
+  return enqueue(() => {
+    discardPreviousCache = true
+    return transaction<void>('readwrite', (store) => {
+      store.clear()
+    })
+  })
 }
 
 /**

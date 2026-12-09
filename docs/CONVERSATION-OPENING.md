@@ -105,8 +105,8 @@ See [web parity](../apps/android/docs/WEB-PARITY.md).
 Streams accept `list=1` to include the conversation list; they always send list
 changes and a chat without its duplicated run. The web and Android apps
 use the current stream protocol and installation API. The browser stores saved
-conversations in `cairn-history-v3`. Images
-may carry dimensions; an image without dimensions sizes itself when loaded.
+conversations in `cairn-history-v4`. Images may carry dimensions. An image without
+dimensions sizes itself when loaded.
 
 ## History cache
 
@@ -117,9 +117,11 @@ is updating under the freshness rule above. Resumption uses the validated cursor
 when a saved snapshot exists. Revalidation preserves the earliest loaded page;
 a history reset replaces that boundary.
 
-The schema 42 release clears the previous local history copies and their saved
-reading positions once on web and Android. Reopening while online rebuilds
-the saved history for offline use.
+The schema 42 release discards previous local history copies and reading
+positions. Reopening while online rebuilds the saved history for offline use.
+The web removes the previous database on first use and when clearing the cache.
+After a rollback, the previous web client can recreate its own database. Android
+rejects snapshots with the previous format when it reads them.
 
 The cache remains session-scoped, expires after seven days, and holds at most
 60 conversations / 20 MiB. A saved conversation holds its own history only: neither
@@ -135,8 +137,7 @@ or app is open, and the session's saved run logs go with it, since a run does no
 conversation. Server lists only move forward, so a conversation missing from a
 later one is gone; only against a list another web tab saved, a conversation created within
 10 seconds of the newest one the server lists (server clock) is spared; the web also compares the server's
-first list with the list it saved last. Signing out of the web also deletes the earlier
-`cairn-history-v2` store.
+first list with the list it saved last.
 
 Activity groups contain at most 30 visible folded calls. Global event-ID gaps and
 hidden events do not count toward that limit. Existing full groups keep their

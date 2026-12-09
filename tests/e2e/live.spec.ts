@@ -508,6 +508,12 @@ test('cached history survives reload, allows a rollback cache to reopen, and cle
       created = true
       const store = request.result.createObjectStore('entries', { keyPath: 'key' })
       store.createIndex('age', ['savedAt', 'size'])
+      store.put({
+        key: 'previous-conversation',
+        savedAt: Date.now(),
+        size: 2,
+        text: '{}',
+      })
     }
 
     request.onsuccess = () => {
@@ -568,10 +574,12 @@ test('cached history survives reload, allows a rollback cache to reopen, and cle
     await page.unrouteAll({ behavior: 'wait' })
   }
 
+  expect(await openPreviousCache()).toBe(true)
   await signOutFromMenu(page)
   await expect(page.getByLabel('Email address')).toBeVisible()
   // The account redirect can replace the execution context while storage is inspected.
   await expect(async () => expect(await count()).toBe(0)).toPass()
+  expect(await openPreviousCache()).toBe(true)
 })
 
 test('a cached run restores the reading offset while its stream is still connecting', async ({ page, workspace }) => {
