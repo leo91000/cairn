@@ -884,6 +884,41 @@ async fn the_requester_waits_for_its_task_and_reads_the_report() {
 }
 
 #[tokio::test]
+async fn a_task_that_finishes_in_time_keeps_its_result_while_the_requester_is_paused() {
+    let f = Fixture::new(true).await;
+    let requester = f.conversation(MAIN_AGENT_ID).await;
+    let delegated = f
+        .delegate(&requester, json!({ "task": "Review the branch" }))
+        .await
+        .unwrap();
+    let child = text(&delegated, "chatId");
+    let child_turn = f.running(child).await;
+    let wait = wait_for::schedule(
+        &f.s,
+        &requester.token,
+        &json!({
+            "conditions": [{ "type": "task_finished", "chatId": child }],
+            "reason": "Wait for the review", "timeoutSeconds": 60,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(wait["deferred"], true);
+    f.finish(&requester).await;
+    f.s.chat_pause(&requester.chat, true).await.unwrap();
+    f.finish(&child_turn).await;
+
+    let mut paused = f.s.conversation_boundary(&requester.chat).await.unwrap();
+    paused["wakeup"]["wakeAt"] = now().into();
+    f.s.store.save_conversation_boundary(paused).await.unwrap();
+    f.s.chat_pause(&requester.chat, false).await.unwrap();
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let observation = f.resumed_observation(&requester.run).await;
+    assert_eq!(observation["state"], "completed");
+    assert_eq!(observation["chatId"], child);
+}
+
+#[tokio::test]
 async fn delegated_tasks_can_be_waited_on_as_all_or_any_without_installation_access() {
     for mode in ["all", "any"] {
         let f = Fixture::new(true).await;

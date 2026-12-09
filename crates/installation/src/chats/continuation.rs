@@ -968,22 +968,23 @@ fn record_wait_readiness(db: &Db<'_>, chat_id: &str, wakeup_id: &str) -> Result<
     let Some(run) = db.run(chat.run_id.as_deref().unwrap_or_default())? else {
         return Ok(false);
     };
-    let Some(resume) =
-        resume_state(db, &chat, Some(&run), time)?.filter(|resume| resume.wakeup_id == wakeup_id)
-    else {
-        return Ok(false);
-    };
-    if matches!(
-        resume.state,
-        ChatWaitResumeState::WaitingForTurn | ChatWaitResumeState::Blocked
-    ) && let Some(wakeup) = &mut chat.wakeup
+    let resume = resume_state(db, &chat, Some(&run), time)?;
+    if chat.lifecycle == ConversationLifecycle::Active
+        && !chat.paused
+        && run["status"] == RunStatus::Running
+        && run["cancelRequestedAt"].is_null()
+        && let Some(wakeup) = &mut chat.wakeup
+        && wakeup.id == wakeup_id
+        && run["chatExecution"]["messageId"].as_str() == wakeup.message_id.as_deref()
         && super::wait_for::retain_dependency_observation(db, &run, wakeup, time)?
     {
         db.save_conversation(&chat)?;
     }
-    if resume.state != ChatWaitResumeState::Blocked {
+    let Some(resume) = resume.filter(|resume| {
+        resume.state == ChatWaitResumeState::Blocked && resume.wakeup_id == wakeup_id
+    }) else {
         return Ok(false);
-    }
+    };
     if announced(db, chat_id)?.is_some_and(|announced| {
         announced.wakeup_id == resume.wakeup_id && announced.idle_since == resume.idle_since
     }) {
@@ -1072,13 +1073,18 @@ impl Service {
                                     || previous.idle_since != state.idle_since
                             })
                     });
-                    let record = state.as_ref().is_some_and(|state| {
-                        matches!(
-                            state.state,
-                            ChatWaitResumeState::WaitingForTurn | ChatWaitResumeState::Blocked
-                        ) && chat.wakeup.as_ref().is_some_and(|wait| {
-                            super::wait_for::needs_dependency_observation(wait, time)
-                        })
+                    let record = chat.wakeup.as_ref().is_some_and(|wait| {
+                        super::wait_for::needs_dependency_observation(wait, time)
+                            && (state.as_ref().is_some_and(|state| {
+                                matches!(
+                                    state.state,
+                                    ChatWaitResumeState::WaitingForTurn
+                                        | ChatWaitResumeState::Blocked
+                                )
+                            }) || (!chat.paused
+                                && run["status"] == RunStatus::Running
+                                && run["cancelRequestedAt"].is_null()
+                                && super::wait_for::group_has_unrecorded_member(db, &run, wait)))
                     });
                     Ok(Some((
                         last,
@@ -1093,6 +1099,14 @@ impl Service {
             return Ok(());
         };
         let confirmed = if record {
+            let _receipt = if chat.wakeup.as_ref().is_some_and(|wait| {
+                super::wait_for::needs_dependency_observation(wait, time)
+                    && super::wait_for::waits_for_job(wait)
+            }) {
+                Some(self.worker.lock_job_receipts(&run_id).await.0)
+            } else {
+                None
+            };
             let chat_id = chat.id.clone();
             let wakeup = wakeup_id.clone();
             self.store

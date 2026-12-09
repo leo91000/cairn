@@ -179,8 +179,11 @@ plugins accordés. Chaque membre conserve ses contrôles d’accès : les tâche
 déléguées restent réservées à leur conversation demandeuse, sans exiger
 l’accès installation. Les résultats déjà enregistrés sont revérifiés au réveil
 si les permissions ou l’origine du projet ont changé.
-Après l’échéance du groupe, une dépendance liée à une conversation garde
-l’observation enregistrée à temps par le groupe.
+Une dépendance liée à une conversation conserve les résultats observés avant
+l’échéance, même si le tour demandeur attend encore d’autres résultats. Si la
+conversation cible est restée prête, Cairn utilise la date à laquelle elle
+l’est devenue. Le dernier tour peut être fini alors qu’un réveil ou un
+message reste en attente.
 
 ```json
 {

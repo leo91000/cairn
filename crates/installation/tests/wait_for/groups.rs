@@ -2,7 +2,7 @@ use super::*;
 use crate::common::run_fixture::{DbRunFixture, complete_wakeup_fixture};
 
 impl Fixture {
-    async fn group(&self, mode: &str, conditions: Vec<Value>) -> Result<Value, u16> {
+    pub(super) async fn group(&self, mode: &str, conditions: Vec<Value>) -> Result<Value, u16> {
         wait_for::schedule(
             &self.s,
             &self.token,
@@ -25,7 +25,7 @@ impl Fixture {
             .unwrap();
     }
 
-    async fn set_status(&self, run: &Value, status: &str) {
+    pub(super) async fn set_status(&self, run: &Value, status: &str) {
         self.s
             .store
             .change_run(
@@ -54,7 +54,7 @@ impl Fixture {
         self.s.store.save_conversation_boundary(chat).await.unwrap();
     }
 
-    async fn ready_events(&self) -> Vec<Value> {
+    pub(super) async fn ready_events(&self) -> Vec<Value> {
         let run = self.run.clone();
         self.s
             .store
@@ -266,7 +266,6 @@ async fn the_group_deadline_reports_the_results_received_so_far() {
         .unwrap();
     f.finish().await;
     f.set_status(&first, "succeeded").await;
-    f.record_groups().await;
     let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
     chat["wakeup"]["wakeAt"] = now().into();
     f.s.store.save_conversation_boundary(chat).await.unwrap();

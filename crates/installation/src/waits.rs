@@ -663,6 +663,73 @@ pub(crate) fn waits_for_job(wakeup: &ChatWakeup) -> bool {
         .is_some_and(condition_includes_job)
 }
 
+fn run_dependency_finished(
+    db: &Db<'_>,
+    chat: &crate::chats::Conversation,
+    run: &Value,
+    status: RunStatus,
+) -> Result<bool> {
+    if status.is_active() {
+        return Ok(false);
+    }
+    if continuation::retirement_blocks_wait(db, chat, run)? {
+        return Ok(true);
+    }
+    Ok(!(status == RunStatus::Succeeded && chat.wakeup.is_some()
+        || continuation::takeover_pending(db, chat, run)?
+        || (status == RunStatus::Succeeded || !chat.paused)
+            && db.has_pending_messages(&chat.id)?))
+}
+
+/// Keep the beginning of the current ready period, even when the waiting
+/// conversation is paused or does not run its scheduler before the deadline.
+pub(crate) fn refresh_dependency_readiness(
+    db: &Db<'_>,
+    chat: &crate::chats::Conversation,
+) -> Result<()> {
+    let time = now();
+    let run = chat
+        .run_id
+        .as_deref()
+        .map(|id| db.run(id))
+        .transpose()?
+        .flatten();
+    let run_ready_at = if let Some(run) = &run
+        && let Some(status) = RunStatus::of(run)
+    {
+        run_dependency_finished(db, chat, run, status)?.then_some(time)
+    } else {
+        None
+    };
+    let task_ready_at = (!crate::delegation::working(db, chat)?).then_some(time);
+    db.0.prepare_cached(
+        "INSERT INTO wait_dependency_readiness(chat_id,run_id,run_ready_at,task_ready_at)
+         VALUES(?1,?2,?3,?4)
+         ON CONFLICT(chat_id) DO UPDATE SET
+           run_id=excluded.run_id,
+           run_ready_at=CASE
+             WHEN excluded.run_ready_at IS NOT NULL AND run_id IS excluded.run_id
+             THEN COALESCE(run_ready_at, excluded.run_ready_at)
+             ELSE excluded.run_ready_at END,
+           task_ready_at=CASE
+             WHEN excluded.task_ready_at IS NOT NULL
+             THEN COALESCE(task_ready_at, excluded.task_ready_at)
+             ELSE NULL END
+         WHERE run_id IS NOT excluded.run_id
+           OR (run_ready_at IS NULL) != (excluded.run_ready_at IS NULL)
+           OR (task_ready_at IS NULL) != (excluded.task_ready_at IS NULL)",
+    )?
+    .execute(params![chat.id, chat.run_id, run_ready_at, task_ready_at])?;
+    Ok(())
+}
+
+pub(crate) fn refresh_run_dependency_readiness(db: &Db<'_>, run_id: &str) -> Result<()> {
+    if let Some(chat) = db.conversation_for_run(run_id)? {
+        refresh_dependency_readiness(db, &chat)?;
+    }
+    Ok(())
+}
+
 fn native_result(
     db: &Db<'_>,
     run: &Value,
@@ -691,17 +758,17 @@ fn native_result(
             // A conversation continues while input waits: after a success, or after a
             // failure that no longer pauses it (ADR-0091). A turn stopped to resume its
             // wait continues too.
-            if !status.is_active()
-                && let Some(chat) = db.conversation_for_run(run_id)?
-                && !continuation::retirement_blocks_wait(db, &chat, &target)?
-                && ((status == RunStatus::Succeeded && chat.wakeup.is_some())
-                    || continuation::takeover_pending(db, &chat, &target)?
-                    || ((status == RunStatus::Succeeded || !chat.paused)
-                        && continuation::has_pending_input(db, &chat)?))
-            {
+            let finished = if status.is_active() {
+                false
+            } else if let Some(chat) = db.conversation_for_run(run_id)? {
+                run_dependency_finished(db, &chat, &target, status)?
+            } else {
+                true
+            };
+            if !finished {
                 return Ok(None);
             }
-            Ok((!status.is_active()).then(|| WaitObservation {
+            Ok(Some(WaitObservation {
                 state: "completed".into(),
                 kind: Some("run_finished".into()),
                 run_id: Some(run_id.clone()),
@@ -726,24 +793,46 @@ fn persisted_native_result(
     if let WaitCondition::JobFinished { job_id } = condition {
         return crate::worker::jobs::result_before(db, run, job_id, false, Some(wakeup.wake_at));
     }
+    let Some(result) = native_result(db, run, condition, wakeup.created_at)? else {
+        return Ok(None);
+    };
     if deadline_elapsed {
         // A conversation can outlast its last turn through queued input or a wakeup.
-        // A recorded observation establishes that it was ready at the deadline.
-        match condition {
-            WaitCondition::TaskFinished { .. } => return Ok(None),
-            WaitCondition::RunFinished { run_id } if db.conversation_for_run(run_id)?.is_some() => {
-                return Ok(None);
+        // Its own ready clock includes those changes and the lifecycle of the task.
+        let readiness = match condition {
+            WaitCondition::TaskFinished { chat_id } =>
+                db.0.prepare_cached(
+                    "SELECT CASE WHEN d.chat_id IS NULL THEN max(c.persisted_at,coalesce(r.finished_at,0))
+                                 ELSE d.task_ready_at END
+                     FROM conversations c
+                     LEFT JOIN wait_dependency_readiness d ON d.chat_id=c.id
+                     LEFT JOIN runs r ON r.id=c.run_id
+                     WHERE c.id=?",
+                )?
+                .query_row([chat_id], |row| row.get::<_, Option<i64>>(0))
+                .optional()?,
+            WaitCondition::RunFinished { run_id } => {
+                db.0.prepare_cached(
+                    "SELECT CASE WHEN d.chat_id IS NULL THEN max(c.persisted_at,coalesce(r.finished_at,0))
+                                 ELSE d.run_ready_at END
+                     FROM conversations c JOIN runs r ON r.id=c.run_id
+                     LEFT JOIN wait_dependency_readiness d ON d.chat_id=c.id AND d.run_id=c.run_id
+                     WHERE c.run_id=?",
+                )?
+                .query_row([run_id], |row| row.get::<_, Option<i64>>(0))
+                .optional()?
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(ready_at) = readiness {
+            return Ok(ready_at.filter(|at| *at <= wakeup.wake_at).map(|_| result));
         }
     }
-    let result = native_result(db, run, condition, wakeup.created_at)?;
-    Ok(result.filter(
-        |observation| match observation.wake_at.or(observation.finished_at) {
-            Some(at) => at <= wakeup.wake_at,
-            None => !deadline_elapsed || !matches!(condition, WaitCondition::RunFinished { .. }),
-        },
-    ))
+    let timely = match result.wake_at.or(result.finished_at) {
+        Some(at) => at <= wakeup.wake_at,
+        None => !deadline_elapsed || !matches!(condition, WaitCondition::RunFinished { .. }),
+    };
+    Ok(timely.then_some(result))
 }
 
 pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
@@ -1020,9 +1109,13 @@ fn include_recovering_jobs(
 }
 
 pub(crate) fn record_members(db: &Db<'_>, owner: &mut Owner, run: &Value) -> Result<bool> {
-    let Some(wakeup) = &owner.wakeup else {
+    let Some(wakeup) = &mut owner.wakeup else {
         return Ok(false);
     };
+    record_group_members(db, run, wakeup)
+}
+
+fn record_group_members(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) -> Result<bool> {
     let Some(condition) = wakeup
         .condition
         .as_ref()
@@ -1035,7 +1128,6 @@ pub(crate) fn record_members(db: &Db<'_>, owner: &mut Owner, run: &Value) -> Res
     }
     let mut results = results(db, run, wakeup);
     let condition = condition.clone();
-    let wakeup = owner.wakeup.as_mut().unwrap();
     let mut changed = false;
     for (slot, result) in wakeup.members.as_mut().unwrap().iter_mut().zip(&results) {
         if result.is_some() && slot.observation.is_none() {
@@ -1132,7 +1224,16 @@ pub(crate) fn needs_dependency_observation(wakeup: &ChatWakeup, time: i64) -> bo
         })
 }
 
-/// Record the ready result while the previous turn still owns its execution.
+pub(crate) fn group_has_unrecorded_member(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> bool {
+    wakeup.members.as_ref().is_some_and(|members| {
+        results(db, run, wakeup)
+            .into_iter()
+            .zip(members)
+            .any(|(result, member)| result.is_some() && member.observation.is_none())
+    })
+}
+
+/// Record dependency results while the previous turn still owns its execution.
 pub(crate) fn retain_dependency_observation(
     db: &Db<'_>,
     run: &Value,
@@ -1142,16 +1243,14 @@ pub(crate) fn retain_dependency_observation(
     if !needs_dependency_observation(wakeup, time) {
         return Ok(false);
     }
+    if matches!(wakeup.condition, Some(WaitCondition::Group { .. })) {
+        return record_group_members(db, run, wakeup);
+    }
     let Some(observed) =
         current_observation(db, run, wakeup, time)?.filter(|result| result.state != "timed_out")
     else {
         return Ok(false);
     };
-    if let (Some(members), Some(results)) = (&mut wakeup.members, &observed.members) {
-        for (member, result) in members.iter_mut().zip(results) {
-            member.observation = result.result.as_deref().cloned();
-        }
-    }
     wakeup.progress.observation = Some(observed);
     Ok(true)
 }
@@ -1664,16 +1763,7 @@ pub async fn tick_groups(s: &Service, active: &HashSet<String>) -> Result<()> {
                 if !owner.resumable(&run) {
                     continue;
                 }
-                let group_results = matches!(w.condition, Some(WaitCondition::Group { .. }))
-                    .then(|| results(db, &run, w));
-                if group_results.is_some_and(|values| {
-                    values
-                        .iter()
-                        .zip(w.members.as_ref().unwrap())
-                        .any(|(result, progress)| {
-                            result.is_some() && progress.observation.is_none()
-                        })
-                }) {
+                if group_has_unrecorded_member(db, &run, w) {
                     changed.push(owner);
                 }
             }

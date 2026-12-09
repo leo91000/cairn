@@ -1094,6 +1094,9 @@ async fn an_observed_group_dependency_survives_the_deadline_while_the_turn_stays
         .unwrap();
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     assert_eq!(f.blocked_announcements().await.len(), 1);
+    let ready = f.ready_events().await;
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0]["wakeupId"], wakeup);
     let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
     chat["wakeup"]["wakeAt"] = now().into();
     f.s.store.save_conversation_boundary(chat).await.unwrap();
@@ -1104,6 +1107,43 @@ async fn an_observed_group_dependency_survives_the_deadline_while_the_turn_stays
     assert_eq!(received["state"], "completed");
     assert_eq!(received["members"][0]["result"]["runId"], first["id"]);
     assert!(received["members"][1]["result"].is_null());
+    assert_eq!(f.ready_events().await, ready);
+}
+
+#[tokio::test]
+async fn a_running_turn_retains_a_partial_group_result_when_its_dependency_restarts() {
+    let f = Fixture::new().await;
+    let (first, second) = (f.target().await, f.target().await);
+    let scheduled = f
+        .group(
+            "all",
+            vec![
+                json!({ "type": "run_finished", "runId": first["id"] }),
+                json!({ "type": "run_finished", "runId": second["id"] }),
+            ],
+        )
+        .await
+        .unwrap();
+    let wakeup = &scheduled["wakeup"]["id"];
+    f.age_wait().await;
+
+    f.set_status(&first, "succeeded").await;
+    let waiting = f.tick().await;
+    assert!(waiting["waitResume"].is_null());
+    assert_eq!(
+        waiting["wakeup"]["members"][0]["observation"]["runId"],
+        first["id"]
+    );
+    assert!(f.ready_events().await.is_empty());
+
+    f.set_status(&first, "running").await;
+    f.due().await;
+    assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::OK);
+    f.tick().await;
+    let observed: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
+    assert_eq!(observed["state"], "timed_out");
+    assert_eq!(observed["members"][0]["result"]["runId"], first["id"]);
+    assert!(observed["members"][1]["result"].is_null());
 }
 
 #[tokio::test]

@@ -190,7 +190,7 @@ fn children(db: &Db<'_>, requester: &Conversation) -> Result<Vec<Conversation>> 
 }
 
 /// Paused conversations are not working; queued input and durable waits are.
-fn working(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
+pub(crate) fn working(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
     if chat.lifecycle != ConversationLifecycle::Active || chat.paused {
         return Ok(false);
     }
@@ -202,7 +202,7 @@ fn working(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
     {
         return Ok(RunStatus::of(&run).is_some_and(RunStatus::is_active));
     }
-    let pending = chats::continuation::has_pending_input(db, chat)?;
+    let pending = db.has_pending_messages(&chat.id)?;
     Ok(chat.wakeup.is_some()
         || pending
         || chat

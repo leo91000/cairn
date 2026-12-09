@@ -573,8 +573,14 @@ impl Db<'_> {
             if state != previous_state {
                 self.write_run_state(&state)?;
             }
+            let retirement_changed = boundary.as_ref().is_some_and(|patch| {
+                patch.get("environmentExpired").is_some() || patch.get("retiredWait").is_some()
+            });
             if let Some(boundary) = boundary {
                 self.write_run_boundary(id, &boundary)?;
+            }
+            if state.status != previous_state.status || retirement_changed {
+                crate::waits::refresh_run_dependency_readiness(self, id)?;
             }
             Ok(state)
         })();
@@ -638,7 +644,11 @@ impl Db<'_> {
             tx.commit()?;
             return Ok(());
         }
-        self.write_run_boundary(id, patch)
+        self.write_run_boundary(id, patch)?;
+        if patch.get("environmentExpired").is_some() || patch.get("retiredWait").is_some() {
+            crate::waits::refresh_run_dependency_readiness(self, id)?;
+        }
+        Ok(())
     }
 
     fn write_run_boundary(&self, id: &str, patch: &Value) -> Result<()> {

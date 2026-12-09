@@ -473,6 +473,15 @@ impl Db<'_> {
         ])?;
         self.save_lineage(&c.id, c.requested_by.as_ref())?;
         self.save_wakeup(&c.id, c.wakeup.as_ref())?;
+        if current.as_ref().is_none_or(|previous| {
+            previous.paused != c.paused
+                || previous.lifecycle != c.lifecycle
+                || previous.run_id != c.run_id
+                || previous.wakeup.is_some() != c.wakeup.is_some()
+                || previous.environment_expired != c.environment_expired
+        }) {
+            crate::waits::refresh_dependency_readiness(self, &c)?;
+        }
         Ok(c)
     }
 
@@ -672,6 +681,7 @@ impl Db<'_> {
 
     fn write_message(&self, message: &Message) -> Result<Message> {
         let mut m = message.clone();
+        let pending_before = self.has_pending_messages(&m.chat_id)?;
         m.revision = id();
         self.0.prepare_cached("INSERT INTO chat_messages(id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,plan) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,text=excluded.text,provider=excluded.provider,model=excluded.model,reasoning=excluded.reasoning,speed=excluded.speed,mode=excluded.mode,status=excluded.status,question_id=excluded.question_id,plan=excluded.plan")?.execute(params![m.id,m.chat_id,m.revision,if m.answers.is_some() {"Questionnaire response"} else {&m.text},m.provider,m.model,m.reasoning,m.speed,m.mode.as_str(),m.status.as_str(),m.created_at,m.question_id,m.plan])?;
         self.save_message_answers(&m.id, m.answers.as_ref(), &m.text)?;
@@ -698,7 +708,21 @@ impl Db<'_> {
                 a.created_at
             ])?;
         }
+        self.refresh_dependency_after_queue_change(&m.chat_id, pending_before)?;
         Ok(m)
+    }
+
+    pub(crate) fn refresh_dependency_after_queue_change(
+        &self,
+        chat_id: &str,
+        pending_before: bool,
+    ) -> Result<()> {
+        if pending_before != self.has_pending_messages(chat_id)?
+            && let Some(chat) = self.conversation(chat_id)?
+        {
+            crate::waits::refresh_dependency_readiness(self, &chat)?;
+        }
+        Ok(())
     }
 }
 

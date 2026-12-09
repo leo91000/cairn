@@ -1072,6 +1072,7 @@ fn withdraw(db: &Db<'_>, chat_id: &str, message: &Message) -> Result<Value> {
         "DELETE FROM chat_messages WHERE chat_id=? AND id=?",
         rusqlite::params![chat_id, &message.id],
     )?;
+    db.refresh_dependency_after_queue_change(chat_id, true)?;
     Ok(json!({ "deleted": true }))
 }
 
