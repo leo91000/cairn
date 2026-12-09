@@ -280,11 +280,7 @@ pub(super) async fn refresh_redacted(
                     _ => return Err(Error::bad_gateway("Invalid job observation.")),
                 }
             };
-        let native_receipt = matches!(outcome, Outcome::Finished { .. })
-            && current
-                .as_ref()
-                .is_some_and(|saved| saved.native_execution(run));
-        let (_settlement, observed_at) = if native_receipt {
+        let (_settlement, observed_at) = if matches!(outcome, Outcome::Finished { .. }) {
             let (guard, observed_at) = s.worker.lock_job_receipts(text(run, "id")).await;
             (Some(guard), Some(observed_at))
         } else {

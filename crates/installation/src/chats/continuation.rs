@@ -245,14 +245,14 @@ fn authorized_retired_outcomes(db: &Db<'_>, chat_id: &str, run: &Value, wakeup: 
 fn fill_retired_job_outcomes(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) {
     // This is a read projection of the retained receipt. Keep the accepted
     // timeout or the group's original result intact.
-    let fill = |job: &str, observation: &mut Option<WaitObservation>| {
+    let fill = |job: &str, observation: &mut Option<WaitObservation>, deadline: Option<i64>| {
         if observation
             .as_ref()
             .is_some_and(|result| result.state != "timed_out" || result.job_result.is_some())
         {
             return;
         }
-        let Some(recorded) = crate::worker::jobs::result(db, run, job, false)
+        let Some(mut recorded) = crate::worker::jobs::result(db, run, job, false)
             .ok()
             .flatten()
         else {
@@ -263,18 +263,37 @@ fn fill_retired_job_outcomes(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) 
             timed_out.job_id = recorded.job_id;
             timed_out.job_result = recorded.job_result;
         } else {
+            let observed_at = recorded
+                .job_result
+                .as_ref()
+                .and_then(|outcome| outcome.0.get("receiptObservedAt"))
+                .and_then(Value::as_i64);
+            if deadline
+                .zip(observed_at)
+                .is_some_and(|(deadline, at)| at > deadline)
+            {
+                recorded.state = "timed_out".into();
+                recorded.display = None;
+                recorded.condition = Some(WaitCondition::JobFinished {
+                    job_id: job.to_owned(),
+                });
+            }
             *observation = Some(recorded);
         }
     };
     match &wakeup.condition {
         Some(WaitCondition::JobFinished { job_id }) => {
-            fill(job_id, &mut wakeup.progress.observation);
+            fill(
+                job_id,
+                &mut wakeup.progress.observation,
+                Some(wakeup.wake_at),
+            );
         }
         Some(WaitCondition::Group { conditions, .. }) => {
             if let Some(members) = &mut wakeup.members {
                 for (condition, member) in conditions.iter().zip(members) {
                     if let WaitCondition::JobFinished { job_id } = condition {
-                        fill(job_id, &mut member.observation);
+                        fill(job_id, &mut member.observation, None);
                     }
                 }
             }

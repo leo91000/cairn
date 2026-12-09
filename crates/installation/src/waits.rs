@@ -971,15 +971,18 @@ fn results(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> Vec<Option<WaitObse
             if let Err(error) = access_typed(db, run, condition) {
                 return Some(unavailable(error));
             }
-            match condition {
-                WaitCondition::JobFinished { job_id } => {
-                    // A group's deadline also bounds when Cairn observed each job receipt.
-                    crate::worker::jobs::result_before(db, run, job_id, false, Some(wakeup.wake_at))
-                }
-                _ if is_native(condition) => native_result(db, run, condition, wakeup.created_at),
-                _ => Ok(None),
+            if is_native(condition) {
+                persisted_native_result(db, run, wakeup, condition)
+                    .unwrap_or_else(|error| Some(unavailable(error)))
+                    .filter(|observation| {
+                        observation
+                            .wake_at
+                            .or(observation.finished_at)
+                            .is_none_or(|at| at <= wakeup.wake_at)
+                    })
+            } else {
+                None
             }
-            .unwrap_or_else(|error| Some(unavailable(error)))
         })
         .collect()
 }

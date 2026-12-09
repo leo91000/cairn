@@ -781,15 +781,20 @@ async fn unpausing_after_retirement_starts_unclaimed_queued_work_without_replayi
 
 #[tokio::test]
 async fn an_accepted_resume_stays_pending_if_the_saved_environment_is_lost() {
-    verify_receipt_after_retirement(false).await;
+    verify_receipt_after_retirement(false, true).await;
 }
 
 #[tokio::test]
 async fn retirement_preserves_a_job_receipt_recorded_after_the_accepted_wait_timed_out() {
-    verify_receipt_after_retirement(true).await;
+    verify_receipt_after_retirement(true, true).await;
 }
 
-async fn verify_receipt_after_retirement(late: bool) {
+#[tokio::test]
+async fn retirement_preserves_a_late_job_receipt_before_any_takeover_request() {
+    verify_receipt_after_retirement(true, false).await;
+}
+
+async fn verify_receipt_after_retirement(late: bool, accepted: bool) {
     let f = Fixture::new().await;
     let job = f.finished_job().await;
     f.age_wait().await;
@@ -798,16 +803,23 @@ async fn verify_receipt_after_retirement(late: bool) {
         chat["wakeup"]["wakeAt"] = (now() - 30_000).into();
         f.s.store.save_conversation_boundary(chat).await.unwrap();
     }
-    let wakeup = f.tick().await["wakeup"]["id"].clone();
-    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    let blocked = f.tick().await;
+    let wakeup = blocked["wakeup"]["id"].clone();
+    if accepted {
+        assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    }
     f.s.store
         .change_run(
             &f.run,
             cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Cancelled),
                 session_id: Some(None),
                 workspace: Some(None),
                 workspace_cleaned_at: Some(None),
-                boundary: Some(json!({ "environmentExpired": true })),
+                boundary: Some(json!({
+                    "environmentExpired": true,
+                    "retiredWait": { "messageId": blocked["wakeup"]["messageId"] },
+                })),
                 ..Default::default()
             },
         )
@@ -887,6 +899,51 @@ async fn verify_receipt_after_retirement(late: bool) {
         archived["payload"]["retiredWaitReceipts"]["results"][0]["jobResult"]["receipt"]["logTail"],
         "backend: 3152 tests passed"
     );
+}
+
+#[tokio::test]
+async fn a_takeover_keeps_the_group_timeout_when_its_timer_and_dependency_finish_late() {
+    let f = Fixture::new().await;
+    let target = f.target().await;
+    let scheduled = wait_for::schedule(
+        &f.s,
+        &f.token,
+        &json!({
+            "conditions": [
+                { "type": "delay", "seconds": 120 },
+                { "type": "run_finished", "runId": target["id"] },
+            ],
+            "mode": "any",
+            "timeoutSeconds": 60,
+            "reason": "Wait for the timer or the other run",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scheduled["deferred"], true);
+    let wakeup = scheduled["wakeup"]["id"].clone();
+    f.age_wait().await;
+    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
+    chat["wakeup"]["wakeAt"] = (chat["wakeup"]["createdAt"].as_i64().unwrap() + 60_000).into();
+    f.s.store.save_conversation_boundary(chat).await.unwrap();
+    f.s.store
+        .change_run(
+            text(&target, "id"),
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Succeeded),
+                finished_at: Some(Some(now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
+    assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
+    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
+    let received: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
+    assert_eq!(received["state"], "timed_out");
+    assert!(received["members"][0]["result"].is_null());
+    assert!(received["members"][1]["result"].is_null());
 }
 
 #[tokio::test]

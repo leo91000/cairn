@@ -1335,6 +1335,7 @@ async fn verify_managed_job_wait(
     ));
     assert_eq!(state.turns.lock().await.len(), 1);
     let saved = fixture.checkpoint(&run).await;
+    assert_eq!(saved["prepared"]["backend"], "firecracker");
     assert_eq!(saved["heldEnvironment"]["attempt"], plan["id"]);
     assert_eq!(saved["heldEnvironment"]["generation"], "fixture-generation");
     let pid = tokio::fs::read_to_string(state.root.join("job.pid"))
@@ -1364,6 +1365,7 @@ async fn verify_managed_job_wait(
         assert!(Path::new(&format!("/proc/{}", pid.trim())).exists());
         *state.observation_interruption.lock().await = None;
     }
+    let finished_after = now();
     tokio::fs::write(state.root.join("finish-job"), "")
         .await
         .unwrap();
@@ -1391,6 +1393,15 @@ async fn verify_managed_job_wait(
         })
         .await;
     assert_eq!(completed["sessionId"], "fixture-session");
+    let (observed_run, observed_job) = (run.clone(), job_id.to_owned());
+    let receipt_observed_at: Option<i64> = service.store.read(move |db| {
+        Ok(db.0.query_row(
+            "SELECT json_extract(outcome,'$.receiptObservedAt') FROM background_jobs WHERE run_id=? AND job_id=?",
+            [observed_run, observed_job],
+            |row| row.get(0),
+        )?)
+    }).await.unwrap();
+    assert!(receipt_observed_at.is_some_and(|at| at >= finished_after));
     let turns = state.turns.lock().await;
     assert_eq!(turns.len(), 2);
     assert_eq!(turns[0].0["id"], turns[1].0["id"]);

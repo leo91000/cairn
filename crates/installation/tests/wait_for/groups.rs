@@ -266,7 +266,9 @@ async fn the_group_deadline_reports_the_results_received_so_far() {
         .unwrap();
     f.finish().await;
     f.set_status(&first, "succeeded").await;
-    f.due().await;
+    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
+    chat["wakeup"]["wakeAt"] = now().into();
+    f.s.store.save_conversation_boundary(chat).await.unwrap();
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["status"], "queued");
     let prompt = f.resumed_observation().await;
