@@ -9,6 +9,57 @@ private const val IMMEDIATE_WAIT_RESULT = "Wait condition already completed"
 
 class ChatWaitTest {
     @Test
+    fun `only a blocked turn offers to stop it and resume with the result`() {
+        fun resume(state: String) =
+            build.cairn.contracts.ChatWaitResume(
+                idleSince = 1_000,
+                requestedAt = null,
+                state = state,
+                wakeupId = "wake",
+            )
+        assertNull(waitResumeView(null))
+        val waiting = waitResumeView(resume("waiting_for_turn"), 2_000)!!
+        assertFalse(waiting.canResume)
+        assertEquals("Prêt à reprendre · fin du tour en cours attendue", waiting.title)
+        val blocked = waitResumeView(resume("blocked"), 2_000)!!
+        assertTrue(blocked.canResume)
+        assertEquals("Le tour précédent bloque la reprise", blocked.title)
+        assertTrue(blocked.detail.contains(wakeTime(1_000, 2_000)))
+        assertFalse(waitResumeView(resume("stopping"), 2_000)!!.canResume)
+        val lost = waitResumeView(resume("environment_lost"), 2_000)!!
+        assertEquals("L’environnement précédent est indisponible", lost.title)
+        assertFalse(lost.canResume)
+    }
+
+    @Test
+    fun `a saved observation keeps the controls for a blocked active wait`() {
+        val pending = wakeup()
+        val result = buildJsonObject {
+            put("state", "completed")
+            put("type", "run_finished")
+        }
+        val state =
+            waitProgress(
+                ActivityWait(pending),
+                LiveWait(
+                    wakeup = pending.withWaitProgress(observation = result),
+                    paused = false,
+                    settled = false,
+                    resume =
+                        build.cairn.contracts.ChatWaitResume(
+                            idleSince = 1_000,
+                            requestedAt = null,
+                            state = "blocked",
+                            wakeupId = pending.id,
+                        ),
+                ),
+            )
+        assertEquals(result, state.observation)
+        assertTrue(state.pending)
+        assertFalse(state.finished)
+    }
+
+    @Test
     fun `an interrupted job stays unsuccessful when its TERM handler exits zero`() {
         for (flag in listOf("stopped", "timedOut")) {
             val observed = buildJsonObject {
@@ -47,6 +98,52 @@ class ChatWaitTest {
                 "Code 7 · 1200 ms\nlast line",
             ),
             waitOutcome(observed),
+        )
+    }
+
+    @Test
+    fun `a recorded receipt stays visible separately from a retired wait deadline`() {
+        val condition = buildJsonObject {
+            put("type", "job_finished")
+            put("jobId", "job")
+        }
+        val receipt = buildJsonObject {
+            put("state", "finished")
+            putJsonObject("receipt") {
+                put("exitCode", 0)
+                put("elapsedMs", 1200)
+            }
+        }
+        val late = buildJsonObject {
+            put("state", "timed_out")
+            put("type", "job_finished")
+            put("jobResult", receipt)
+        }
+        assertEquals(
+            WaitOutcome(
+                WaitTone.WARNING,
+                "Échéance atteinte sans résultat",
+                "Reçu enregistré après l’échéance · Le travail de fond est terminé · Code 0 · 1200 ms\n",
+            ),
+            waitOutcome(late),
+        )
+
+        val group = buildJsonObject {
+            put("type", "group")
+            put("mode", "all")
+            put("conditions", JsonArray(listOf(condition)))
+        }
+        val final = groupResult("timed_out", "all", JsonNull)
+        val observed = JsonObject(late + ("state" to JsonPrimitive("completed")))
+        val recorded =
+            wakeup(group)
+                .withWaitProgress(
+                    members = JsonArray(listOf(buildJsonObject { put("observation", observed) }))
+                )
+        assertNull(waitMembers(recorded, final).single().outcome)
+        assertEquals(
+            "Le travail de fond est terminé",
+            waitMembers(recorded, final, retired = true).single().outcome?.title,
         )
     }
 
@@ -529,6 +626,27 @@ class ChatWaitTest {
     }
 
     @Test
+    fun `ready and wakeup share a card when authorization changed the observation`() {
+        val ready =
+            event(
+                "chat.wait_ready",
+                buildJsonObject {
+                    put("wakeupId", "wake")
+                    put("state", "completed")
+                    put("type", "github_pr_checks")
+                    putJsonObject("pluginResult") { put("conclusion", "success") }
+                },
+            )
+        val resumed =
+            wakeup(checks)
+                .withWaitProgress(observation = buildJsonObject { put("state", "unavailable") })
+        val entries =
+            fixtureEntries(listOf(ready, event("chat.wakeup", resumed.json())), chat = true)
+        assertEquals(listOf("wait:wake"), entries.map { it.key })
+        assertNotNull(entries.single().wait?.resumedAt)
+    }
+
+    @Test
     fun `an immediately completed replacement does not resolve the previous wait`() {
         val observation = buildJsonObject {
             put("immediate", true)
@@ -740,6 +858,17 @@ class ChatWaitTest {
             )
         )
         assertNull(liveWakeup(waiting.copy(lifecycle = "deleted")))
+        // A turn stopped to resume its wait keeps it until the continuation starts.
+        val cancelled = waiting.copy(run = Run(id = "run", status = "cancelled", taskId = ""))
+        fun stopping(wakeupId: String) =
+            build.cairn.contracts.ChatWaitResume(
+                idleSince = 0,
+                requestedAt = 1,
+                state = "stopping",
+                wakeupId = wakeupId,
+            )
+        assertEquals(wakeup(), liveWakeup(cancelled.copy(waitResume = stopping("wake"))))
+        assertNull(liveWakeup(cancelled.copy(waitResume = stopping("other"))))
     }
 
     @Test

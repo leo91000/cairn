@@ -2146,17 +2146,24 @@ async fn restored_background_results_cannot_complete_an_undelivered_prompt() {
     );
 }
 
-/// Runs one turn within eight seconds and checks that it completed exactly once.
+/// Drains one turn while the adapter flushes its receipt and closes the child.
 async fn run_events(c: &Config, p: Value) -> Vec<Value> {
-    let (tx, rx) = mpsc::channel(128);
-    tokio::time::timeout(
-        Duration::from_secs(8),
-        claude_process::run(c, p, tx, CancellationToken::new()),
-    )
+    let (tx, mut rx) = mpsc::channel(128);
+    let mut events = Vec::new();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        let collect = async {
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+        };
+        tokio::join!(
+            claude_process::run(c, p, tx, CancellationToken::new()),
+            collect
+        )
+    })
     .await
-    .unwrap()
-    .unwrap();
-    let events = drain(rx).await;
+    .unwrap_or_else(|_| panic!("Claude fixture did not finish: {events:?}"));
+    result.unwrap();
     assert_eq!(
         events
             .iter()
@@ -2192,6 +2199,128 @@ async fn stopped_background_tasks_do_not_wait_for_a_notification_that_never_arri
 }
 
 #[tokio::test]
+async fn stopped_children_release_only_their_own_unprojected_tools() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:subagent-unprojected-tools")).await;
+    let activity: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event["type"] == "chat.unprojected_tools")
+        .map(|(index, event)| (index, event["active"].as_bool().unwrap()))
+        .collect();
+    let closed: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            event["type"] == "item.updated"
+                && event["item"]["type"] == "subagent"
+                && event["item"]["status"] == "stopped"
+        })
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        activity
+            .iter()
+            .map(|(_, active)| *active)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+    assert_eq!(closed.len(), 2);
+    assert!(activity[0].0 < closed[0] && closed[1] < activity[1].0);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["item"]["activity"] == "Late nested progress")
+    );
+}
+
+#[tokio::test]
+async fn replayed_completed_replies_keep_the_original_item_identity() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:replayed-reply")).await;
+    let replies: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "item.completed" && event["item"]["text"] == "Repeated reply block"
+        })
+        .collect();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["item"]["id"], "replayed-provider-message-0");
+    let distinct: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "item.completed" && event["item"]["text"] == "Identical but distinct"
+        })
+        .map(|event| text(&event["item"], "id"))
+        .collect();
+    assert_eq!(distinct, ["two-provider-blocks-0", "two-provider-blocks-1"]);
+    let identified: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "item.completed"
+                && event["item"]["text"] == "Separate identified blocks"
+        })
+        .map(|event| text(&event["item"], "id"))
+        .collect();
+    assert_eq!(
+        identified,
+        ["separate-provider-blocks-0", "separate-provider-blocks-1"]
+    );
+    let partial: Vec<_> = events
+        .iter()
+        .filter(|event| event["item"]["id"] == "replayed-partial-message-0")
+        .map(|event| (text(event, "type"), text(&event["item"], "text")))
+        .collect();
+    assert_eq!(
+        partial,
+        [
+            ("item.started", ""),
+            ("item.updated", "Partial reply"),
+            ("item.updated", "Partial reply continues"),
+        ]
+    );
+    let active: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "chat.unprojected_tools")
+        .map(|event| event["active"].as_bool().unwrap())
+        .collect();
+    assert_eq!(active, [true, false]);
+    assert!(events.iter().any(|event| event["type"] == "turn.completed"));
+}
+
+#[tokio::test]
+async fn a_foreground_childs_terminal_notification_does_not_finish_the_call() {
+    let root = TempDir::new().unwrap();
+    let c = setup(&root);
+    let events = run_events(&c, plan(&root, "fixture:foreground-child-tool-result")).await;
+    let opened = events
+        .iter()
+        .position(|event| event["type"] == "chat.unprojected_tools" && event["active"] == true)
+        .unwrap();
+    let child_stopped = events
+        .iter()
+        .position(|event| {
+            event["type"] == "item.updated"
+                && event["item"]["id"] == "foreground-child"
+                && event["item"]["status"] == "stopped"
+        })
+        .unwrap();
+    let result = events
+        .iter()
+        .position(|event| {
+            event["type"] == "item.completed" && event["item"]["id"] == "foreground-child"
+        })
+        .unwrap();
+    let settled = events
+        .iter()
+        .position(|event| event["type"] == "chat.unprojected_tools" && event["active"] == false)
+        .unwrap();
+    assert!(opened < child_stopped && child_stopped < result && result < settled);
+}
+
+#[tokio::test]
 async fn failed_stops_and_unrelated_results_still_wait_for_background_followups() {
     for prompt in [
         "fixture:stopped-background failed-stop",
@@ -2212,6 +2341,9 @@ async fn background_work_and_its_followup_finish_before_the_run_completes() {
     let root = TempDir::new().unwrap();
     let c = setup(&root);
     let events = run_events(&c, plan(&root, "fixture:background")).await;
+    let task_signal = position(&events, "chat.background_tasks");
+    assert_eq!(events[task_signal]["active"], true);
+    assert!(task_signal < position(&events, "turn.waiting"));
     let waits: Vec<_> = events
         .iter()
         .filter(|e| e["type"] == "turn.waiting")

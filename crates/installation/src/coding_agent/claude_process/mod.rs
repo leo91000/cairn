@@ -36,6 +36,16 @@ use protocol::*;
 pub use protocol::{args, item};
 use tools::*;
 
+struct UnprojectedTool {
+    owner: Option<String>,
+    active: bool,
+}
+
+struct ToolInput {
+    id: String,
+    active: bool,
+}
+
 /// One execution: the messages submitted to Claude Code and what it reported back.
 struct Turn<'a> {
     plan: &'a Value,
@@ -84,8 +94,19 @@ struct Turn<'a> {
     tool_notices: HashSet<String>,
     /// Streamed blocks of the current message, by index.
     streams: HashMap<usize, Value>,
+    /// Published byte counts by message and block index survive a stream replay.
+    streamed_bytes: HashMap<String, HashMap<usize, usize>>,
+    /// Argument streams by message and block index. Settled slots prevent a
+    /// replayed provider block from appearing to open new work.
+    tool_inputs: HashMap<String, HashMap<usize, ToolInput>>,
+    /// Calls that do not have an open item in the journal. Keep settled IDs so
+    /// a complete assistant frame cannot reopen a tool that settled in its stream.
+    unprojected_tools: HashMap<String, UnprojectedTool>,
     /// Content blocks seen per assistant message.
     blocks: HashMap<String, usize>,
+    /// Completed prose and reasoning from each provider message and parent.
+    completed_blocks: HashMap<(Option<String>, String), HashMap<String, usize>>,
+    assistant_frames: HashSet<uuid::Uuid>,
     stream_message: String,
     last: String,
     last_id: String,
@@ -636,8 +657,15 @@ impl Turn<'_> {
             self.awaiting_background.remove(text(task, "task_id"));
         }
 
-        if self.waiting_for_background && changed {
-            self.announce_waiting().await?;
+        if changed {
+            self.emit(json!({
+                "type": "chat.background_tasks",
+                "active": !self.background.is_empty(),
+            }))
+            .await?;
+            if self.waiting_for_background {
+                self.announce_waiting().await?;
+            }
         }
         Ok(())
     }
@@ -656,6 +684,7 @@ impl Turn<'_> {
     }
 
     async fn on_user(&mut self, value: &Value) -> Result<()> {
+        let was_active = self.unprojected_tool_activity();
         let id = self.chat_id(text(value, "uuid")).to_owned();
         if self.submitted.contains(&id) {
             self.consumed.insert(id.clone());
@@ -674,6 +703,12 @@ impl Turn<'_> {
                 continue;
             }
             let id = text(block, "tool_use_id");
+            if !id.is_empty() {
+                self.settle_tool_inputs(id);
+            }
+            if let Some(tool) = self.unprojected_tools.get_mut(id) {
+                tool.active = false;
+            }
             let Some(mut item) = self.tools.remove(id) else {
                 continue;
             };
@@ -740,7 +775,7 @@ impl Turn<'_> {
                 return Err(Error::bad_gateway(SHELL_ENVIRONMENT_ERROR));
             }
         }
-        Ok(())
+        self.report_tool_activity_change(was_active).await
     }
 
     /// The subagent a message comes from, or None for the agent's own. Claude Code names the
@@ -765,7 +800,38 @@ impl Turn<'_> {
     // Count blocks per message so ids match the streamed block index. A subagent's messages
     // show as its steps, never as the agent's own reply.
     async fn on_assistant(&mut self, value: &Value) -> Result<()> {
+        let frame = value["uuid"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok());
+        if frame.is_some_and(|id| !self.assistant_frames.insert(id)) {
+            return Ok(());
+        }
         let parent = self.parent(value);
+        let message = text(&value["message"], "id").to_owned();
+        let content = value["message"]["content"].as_array();
+        let mut blocks = Vec::new();
+        let mut occurrences = HashMap::new();
+        let start = self.blocks.get(&message).copied().unwrap_or_default();
+        for block in content.into_iter().flatten() {
+            if block["type"] == "tool_use" && !self.subagent_can_work(parent.as_deref()) {
+                continue;
+            }
+            if frame.is_none()
+                && !self.fresh_completed_block(
+                    &message,
+                    parent.as_deref(),
+                    start + blocks.len(),
+                    block,
+                    &mut occurrences,
+                )?
+            {
+                continue;
+            }
+            blocks.push(block);
+        }
+        if blocks.is_empty() && content.is_some_and(|content| !content.is_empty()) {
+            return Ok(());
+        }
         if parent.is_none() {
             // The agent responds again, so it no longer only waits for background tasks.
             self.waiting_for_background = false;
@@ -782,13 +848,17 @@ impl Turn<'_> {
                 self.show_context(Some(usage)).await?;
             }
         }
-        let message = text(&value["message"], "id").to_owned();
-        for block in value["message"]["content"].as_array().into_iter().flatten() {
+        for block in blocks {
+            let was_active = self.unprojected_tool_activity();
             let next = self.blocks.entry(message.clone()).or_insert(0);
             let index = *next;
             *next += 1;
             let planning = self.plan["planning"] == true;
             let Some(mut item) = item(block, &message, index, planning) else {
+                if self.observe_server_tool(block, parent.as_deref()) {
+                    self.finish_tool_input(&message, text(block, "id"));
+                    self.report_tool_activity_change(was_active).await?;
+                }
                 continue;
             };
             if item["type"] == "proposed_plan" {
@@ -812,29 +882,79 @@ impl Turn<'_> {
             }
             let running = block["type"] == "tool_use";
             if running {
+                if matches!(text(&item, "type"), "todo_list" | "proposed_plan") {
+                    self.track_unprojected_tool(text(&item, "id"), parent.as_deref());
+                }
                 self.tools.insert(text(&item, "id").into(), item.clone());
                 self.called
                     .insert(text(&item, "id").into(), text(block, "name").into());
             }
             // The plan counts once Claude Code accepts it, with the call's result.
-            if item["type"] == "todo_list" {
-                continue;
+            if item["type"] != "todo_list" {
+                let kind = if running {
+                    "item.started"
+                } else {
+                    "item.completed"
+                };
+                self.emit(json!({ "type": kind, "item": item })).await?;
             }
-            let kind = if running {
-                "item.started"
-            } else {
-                "item.completed"
-            };
-            self.emit(json!({ "type": kind, "item": item })).await?;
+            // Some CLI responses deliver the complete block directly. Close
+            // the partial stream after publishing the running tool itself.
+            if running {
+                self.finish_tool_input(&message, text(&item, "id"));
+                self.report_tool_activity_change(was_active).await?;
+            }
         }
         Ok(())
+    }
+
+    fn fresh_completed_block(
+        &mut self,
+        message: &str,
+        parent: Option<&str>,
+        index: usize,
+        block: &Value,
+        occurrences: &mut HashMap<String, usize>,
+    ) -> Result<bool> {
+        let content = match text(block, "type") {
+            "text" => text(block, "text"),
+            "thinking" => text(block, "thinking"),
+            _ => return Ok(true),
+        };
+        if message.is_empty() {
+            return Ok(true);
+        }
+        let digest = crate::auth::hex_digest(&serde_json::to_string(block)?);
+        let occurrence = occurrences.entry(digest.clone()).or_default();
+        *occurrence += 1;
+        let seen = self
+            .completed_blocks
+            .entry((parent.map(str::to_owned), message.to_owned()))
+            .or_default()
+            .entry(digest)
+            .or_default();
+        // The same content at separate positions in this frame is distinct.
+        let first = *occurrence > *seen;
+        *seen = (*seen).max(*occurrence);
+        // A distinct streamed block index can legitimately repeat the same text.
+        let streamed = parent.is_none()
+            && self.stream_message == message
+            && self
+                .streams
+                .get(&index)
+                .is_some_and(|streamed| text(streamed, "text") == content);
+        Ok(first || streamed)
     }
 
     /// The tool result of a subagent: its report, or its launch when it keeps working in the
     /// background.
     async fn subagent_result(&mut self, item: Value, block: &Value, outcome: &Value) -> Result<()> {
         let id = text(&item, "id").to_owned();
-        let mut item = self.subagents.remove(&id).unwrap_or(item);
+        let mut item = self
+            .subagents
+            .remove(&id)
+            .or_else(|| self.settled.get(&id).cloned())
+            .unwrap_or(item);
         if let Some(agent) = outcome["agentId"]
             .as_str()
             .filter(|agent| !agent.is_empty())
@@ -880,13 +1000,18 @@ impl Turn<'_> {
         }
         // A background subagent reports through its task notification. Until then, the tool
         // call is complete but the subagent is still working.
-        if launched && item["status"] == "in_progress" {
-            self.subagents.insert(id, item.clone());
+        let finished = !launched || item["status"] != "in_progress";
+        if finished {
+            self.settled.insert(id.clone(), item.clone());
         } else {
-            self.settled.insert(id, item.clone());
+            self.subagents.insert(id.clone(), item.clone());
         }
         self.emit(json!({ "type": "item.completed", "item": item }))
-            .await
+            .await?;
+        if finished {
+            self.finish_subagent_tools(&id).await?;
+        }
+        Ok(())
     }
 
     /// Progress and completion that Claude Code reports for a subagent while it works. A resumed
@@ -940,6 +1065,7 @@ impl Turn<'_> {
             item["run_id"] = run.into();
         }
         let usage = &value["usage"];
+        let mut run_started = false;
         match text(value, "subtype") {
             "task_started" => {
                 // A start naming another run is a resumption, even before the earlier run's tool
@@ -951,6 +1077,7 @@ impl Turn<'_> {
                     before["status"] != "in_progress"
                 };
                 if resumed {
+                    run_started = true;
                     item["status"] = "in_progress".into();
                     item["resumed"] = true.into();
                     // Its new run reports again; until then the earlier report stays shown.
@@ -993,14 +1120,30 @@ impl Turn<'_> {
         if *item == before {
             return Ok(());
         }
-        let item = item.clone();
+        let mut item = item.clone();
+        let finished = item["status"] != "in_progress";
         // A foreground subagent's tool result follows its notification and completes it.
-        if item["status"] != "in_progress" && !self.tools.contains_key(&id) {
-            self.subagents.remove(&id);
-            self.settled.insert(id, item.clone());
+        if finished {
+            if self.tools.contains_key(&id) {
+                // The child has stopped, but its foreground tool call still
+                // belongs to the caller until Claude delivers the result.
+                let was_active = self.unprojected_tool_activity();
+                self.track_unprojected_tool(&id, item["parent_id"].as_str());
+                self.report_tool_activity_change(was_active).await?;
+            } else {
+                self.subagents.remove(&id);
+                self.settled.insert(id.clone(), item.clone());
+            }
+        }
+        if run_started {
+            item["run_started"] = true.into();
         }
         self.emit(json!({ "type": "item.updated", "item": item }))
-            .await
+            .await?;
+        if finished {
+            self.finish_subagent_tools(&id).await?;
+        }
+        Ok(())
     }
 
     /// A subagent an earlier execution started, resumed in this one: by a SendMessage call, or
@@ -1058,22 +1201,169 @@ impl Turn<'_> {
             self.resumed_by.insert(tool_use.to_owned(), row.clone());
         }
         self.subagents.insert(row, item.clone());
+        item["run_started"] = true.into();
         self.emit(json!({ "type": "item.started", "item": item }))
             .await
     }
 
+    fn finish_tool_input(&mut self, message: &str, tool_id: &str) {
+        if let Some(inputs) = self.tool_inputs.get_mut(message) {
+            for input in inputs.values_mut().filter(|input| input.id == tool_id) {
+                input.active = false;
+            }
+        }
+    }
+
+    fn settle_tool_inputs(&mut self, tool_id: &str) {
+        for inputs in self.tool_inputs.values_mut() {
+            for input in inputs.values_mut().filter(|input| input.id == tool_id) {
+                input.active = false;
+            }
+        }
+    }
+
+    async fn finish_subagent_tools(&mut self, agent: &str) -> Result<()> {
+        let was_active = self.unprojected_tool_activity();
+        let mut finished = HashSet::from([agent.to_owned()]);
+        let mut children = vec![agent.to_owned()];
+        while let Some(parent) = children.pop() {
+            for (id, item) in self.subagents.iter().chain(&self.settled) {
+                if text(item, "parent_id") == parent && finished.insert(id.clone()) {
+                    children.push(id.clone());
+                }
+            }
+        }
+        for tool in self.unprojected_tools.values_mut() {
+            if let Some(owner) = &tool.owner {
+                let owner = self
+                    .tasks
+                    .get(owner)
+                    .or_else(|| self.resumed_by.get(owner))
+                    .unwrap_or(owner);
+                if finished.contains(owner) {
+                    tool.active = false;
+                }
+            }
+        }
+        for id in finished {
+            if id != agent
+                && let Some(mut item) = self.subagents.remove(&id)
+            {
+                item["status"] = "stopped".into();
+                self.settled.insert(id, item);
+            }
+        }
+        self.report_tool_activity_change(was_active).await
+    }
+
+    fn subagent_can_work(&self, owner: Option<&str>) -> bool {
+        owner
+            .and_then(|owner| {
+                self.settled
+                    .get(owner)
+                    .or_else(|| self.subagents.get(owner))
+            })
+            .is_none_or(|agent| agent["status"] == "in_progress")
+    }
+
+    fn track_unprojected_tool(&mut self, id: &str, owner: Option<&str>) {
+        if !id.is_empty() {
+            let active = self.subagent_can_work(owner);
+            let tool = self
+                .unprojected_tools
+                .entry(id.to_owned())
+                .or_insert_with(|| UnprojectedTool {
+                    owner: owner.map(str::to_owned),
+                    active,
+                });
+            if tool.owner.is_none() {
+                tool.owner = owner.map(str::to_owned);
+                tool.active &= active;
+            }
+        }
+    }
+
+    fn observe_server_tool(&mut self, block: &Value, owner: Option<&str>) -> bool {
+        let kind = text(block, "type");
+        if matches!(kind, "server_tool_use" | "mcp_tool_use") {
+            self.track_unprojected_tool(text(block, "id"), owner);
+            return true;
+        }
+        let id = text(block, "tool_use_id");
+        if kind.ends_with("_tool_result") && !id.is_empty() {
+            self.settle_tool_inputs(id);
+            self.unprojected_tools.insert(
+                id.to_owned(),
+                UnprojectedTool {
+                    owner: owner.map(str::to_owned),
+                    active: false,
+                },
+            );
+            return true;
+        }
+        false
+    }
+
+    fn unprojected_tool_activity(&self) -> bool {
+        self.tool_inputs
+            .values()
+            .any(|inputs| inputs.values().any(|input| input.active))
+            || self.unprojected_tools.values().any(|tool| tool.active)
+    }
+
+    async fn report_tool_activity_change(&self, was_active: bool) -> Result<()> {
+        let active = self.unprojected_tool_activity();
+        if active != was_active {
+            self.emit(json!({ "type": "chat.unprojected_tools", "active": active }))
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn on_stream_event(&mut self, event: &Value) -> Result<()> {
         let index = event["index"].as_u64().unwrap_or(0) as usize;
+        let was_active = self.unprojected_tool_activity();
         match text(event, "type") {
             "message_start" => {
-                self.waiting_for_background = false;
-                self.answered = true;
                 self.stream_message = text(&event["message"], "id").into();
+                if let std::collections::hash_map::Entry::Vacant(message) =
+                    self.streamed_bytes.entry(self.stream_message.clone())
+                {
+                    message.insert(HashMap::new());
+                    self.waiting_for_background = false;
+                    self.answered = true;
+                    for inputs in self.tool_inputs.values_mut() {
+                        for input in inputs.values_mut() {
+                            input.active = false;
+                        }
+                    }
+                }
                 self.streams.clear();
             }
             "content_block_start" => {
+                let block = &event["content_block"];
+                if matches!(
+                    text(block, "type"),
+                    "tool_use" | "server_tool_use" | "mcp_tool_use"
+                ) {
+                    let inputs = self
+                        .tool_inputs
+                        .entry(self.stream_message.clone())
+                        .or_default();
+                    if let std::collections::hash_map::Entry::Vacant(input) = inputs.entry(index) {
+                        input.insert(ToolInput {
+                            id: text(block, "id").into(),
+                            active: true,
+                        });
+                        self.observe_server_tool(block, None);
+                    }
+                    return self.report_tool_activity_change(was_active).await;
+                }
+                if self.observe_server_tool(block, None) {
+                    return self.report_tool_activity_change(was_active).await;
+                }
                 let Some(item) = item(
-                    &event["content_block"],
+                    block,
                     &self.stream_message,
                     index,
                     self.plan["planning"] == true,
@@ -1084,8 +1374,15 @@ impl Turn<'_> {
                     return Ok(());
                 }
                 self.streams.insert(index, item.clone());
-                self.emit(json!({ "type": "item.started", "item": item }))
-                    .await?;
+                let emitted = self
+                    .streamed_bytes
+                    .entry(self.stream_message.clone())
+                    .or_default();
+                if let std::collections::hash_map::Entry::Vacant(block) = emitted.entry(index) {
+                    block.insert(text(&item, "text").len());
+                    self.emit(json!({ "type": "item.started", "item": item }))
+                        .await?;
+                }
             }
             "content_block_delta" => {
                 let Some(item) = self.streams.get_mut(&index) else {
@@ -1098,13 +1395,39 @@ impl Turn<'_> {
                     text(delta, "text")
                 };
                 item["text"] = format!("{}{delta}", text(item, "text")).into();
-                let item = item.clone();
-                self.emit(json!({ "type": "item.updated", "item": item }))
-                    .await?;
+                let bytes = text(item, "text").len();
+                let emitted = self
+                    .streamed_bytes
+                    .entry(self.stream_message.clone())
+                    .or_default()
+                    .entry(index)
+                    .or_default();
+                if bytes > *emitted {
+                    *emitted = bytes;
+                    let item = item.clone();
+                    self.emit(json!({ "type": "item.updated", "item": item }))
+                        .await?;
+                }
+            }
+            "content_block_stop" => {
+                if let Some(input) = self
+                    .tool_inputs
+                    .get_mut(&self.stream_message)
+                    .and_then(|inputs| inputs.get_mut(&index))
+                {
+                    input.active = false;
+                }
+            }
+            "message_stop" => {
+                if let Some(inputs) = self.tool_inputs.get_mut(&self.stream_message) {
+                    for input in inputs.values_mut() {
+                        input.active = false;
+                    }
+                }
             }
             _ => {}
         }
-        Ok(())
+        self.report_tool_activity_change(was_active).await
     }
 
     async fn on_control_request(&mut self, value: &Value) -> Result<()> {
@@ -1543,7 +1866,12 @@ pub async fn run(
         api_error: String::new(),
         tool_notices: HashSet::new(),
         streams: HashMap::new(),
+        streamed_bytes: HashMap::new(),
+        tool_inputs: HashMap::new(),
+        unprojected_tools: HashMap::new(),
         blocks: HashMap::new(),
+        completed_blocks: HashMap::new(),
+        assistant_frames: HashSet::new(),
         stream_message: String::new(),
         last: String::new(),
         last_id: format!("{initial_id}-result"),

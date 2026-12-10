@@ -98,6 +98,8 @@ internal fun conversationState(
             // A turn waiting to start is the conversation's own business: its indicator explains a
             // lasting wait.
             scheduledWakeup(chat) != null -> waitStatus(chat.wakeup!!, now)
+            // The turn that scheduled a ready wait shows no progress: it blocks the resume.
+            run == "running" && chat.waitResume?.state == "blocked" -> "Attente bloquée"
             run in listOf("failed", "interrupted") ->
                 return ConversationState(statusLabel(run), working = false, failed = true)
             // The agent waits rather than works: say so.
@@ -179,7 +181,14 @@ internal fun chatDelivery(
     val active = chat?.run?.active == true
     // A scheduled wait resumes the task before queued follow-ups start. After a turn that failed
     // or stopped, the next message starts a new one: what it never delivered came back unsent.
-    val canStart = chat?.paused != true && !active && scheduledWakeup(chat) == null
+    val wakeup = chat?.wakeup
+    val resume = chat?.waitResume
+    val heldByWait =
+        wakeup != null &&
+            resume != null &&
+            resume.wakeupId == wakeup.id &&
+            (resume.state == "stopping" || resume.state == "environment_lost")
+    val canStart = chat?.paused != true && !active && scheduledWakeup(chat) == null && !heldByWait
     val sending = mutableListOf<SendingMessage>()
     val queued = mutableListOf<ChatMessage>()
     messages.forEachIndexed { index, message ->

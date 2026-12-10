@@ -142,12 +142,7 @@ async fn required_pr_checks_resume_once_without_waiting_for_optional_checks() {
     assert!(resumed["wakeup"].is_null());
     assert_eq!(resumed["run"]["sessionId"], "saved-session");
     assert_eq!(resumed["messages"].as_array().unwrap().len(), 1);
-    assert!(
-        resumed["run"]["chatExecution"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("success")
-    );
+    assert!(f.resumed_observation().await.contains("success"));
     let run = f.run.clone();
     let events = restarted
         .store
@@ -384,12 +379,7 @@ async fn pr_waits_keep_cancellation_permission_and_deadline_contracts() {
         if action == "deadline" {
             let detail = f.tick().await;
             assert!(detail["wakeup"].is_null());
-            assert!(
-                detail["run"]["chatExecution"]["text"]
-                    .as_str()
-                    .unwrap()
-                    .contains("timed_out")
-            );
+            assert!(f.resumed_observation().await.contains("timed_out"));
         } else if action == "permission" {
             assert_eq!(
                 f.s.chat_detail(&f.chat).await.unwrap()["wakeup"]["observation"]["state"],

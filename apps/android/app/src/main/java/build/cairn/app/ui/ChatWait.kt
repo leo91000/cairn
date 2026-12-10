@@ -28,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
+import build.cairn.contracts.ChatWaitResume
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.*
 
@@ -111,7 +112,57 @@ internal data class LiveWait(
     /** Opens a run a grouped wait waits for. */
     val openRun: ((String) -> Unit)? = null,
     val openChat: ((String) -> Unit)? = null,
+    /** Its result arrived while the turn that scheduled it has not ended. */
+    val resume: ChatWaitResume? = null,
+    /** Stops the turn that blocks the wakeup with this ID and continues with its result. */
+    val resumeWait: ((String) -> Unit)? = null,
 )
+
+/**
+ * A wait whose result or deadline arrived while the turn that scheduled it still runs: what the
+ * card says about that turn. Only a turn without progress for a while blocks the resume, and
+ * resuming it is a person's explicit choice.
+ */
+internal data class WaitResumeView(val title: String, val detail: String, val canResume: Boolean)
+
+internal fun waitResumeView(
+    resume: ChatWaitResume?,
+    now: Long = System.currentTimeMillis(),
+    paused: Boolean = false,
+): WaitResumeView? =
+    when (resume?.state) {
+        null -> null
+        "stopping" ->
+            WaitResumeView(
+                if (paused) "Reprise demandée" else "Arrêt du tour précédent pour reprendre",
+                if (paused)
+                    "Cairn conserve le résultat. L’attente reprend quand vous relancez la conversation."
+                else
+                    "Le résultat est conservé : la conversation reprend avec lui dès que ce tour est arrêté.",
+                false,
+            )
+        "environment_lost" ->
+            WaitResumeView(
+                "L’environnement précédent est indisponible",
+                "Cairn conserve l’attente et les résultats enregistrés. Un nouveau message démarre un nouvel environnement.",
+                false,
+            )
+        "blocked" ->
+            WaitResumeView(
+                "Le tour précédent bloque la reprise",
+                "L’attente est terminée, mais le tour qui l’a programmée ne s’est pas " +
+                    "terminé et ne progresse plus depuis ${wakeTime(resume.idleSince, now)}. " +
+                    "Reprendre arrête ce tour et continue avec le résultat, la même session et " +
+                    "le même espace de travail.",
+                true,
+            )
+        else ->
+            WaitResumeView(
+                "Prêt à reprendre · fin du tour en cours attendue",
+                "Cairn conserve le résultat pour la reprise.",
+                false,
+            )
+    }
 
 internal val LocalLiveWait = compositionLocalOf<LiveWait?> { null }
 
@@ -191,7 +242,11 @@ private fun groupResults(observation: JsonObject?): JsonArray? =
  * The conditions of a group, each with its result as soon as it has one: from the final result when
  * the wait ended, otherwise from the progress Cairn records on the pending wakeup.
  */
-internal fun waitMembers(wakeup: ChatWakeup?, observation: JsonObject? = null): List<WaitMember> {
+internal fun waitMembers(
+    wakeup: ChatWakeup?,
+    observation: JsonObject? = null,
+    retired: Boolean = false,
+): List<WaitMember> {
     val final = groupResults(observation)
     val conditions: List<JsonElement> =
         wakeup?.conditionJson?.takeIf { waitGroupMode(it) != null }?.get("conditions").asArray()
@@ -200,10 +255,15 @@ internal fun waitMembers(wakeup: ChatWakeup?, observation: JsonObject? = null): 
     return conditions.mapIndexed { index, element ->
         val condition = element.asObject()
         val progress = wakeup?.membersJson?.getOrNull(index).asObject()
+        val recorded = progress?.get("observation").asObject()
+        val recordedJob =
+            retired &&
+                condition.string("type") == "job_finished" &&
+                recorded?.get("jobResult").asObject() != null
         val result =
-            (if (final != null) final.getOrNull(index).asObject()?.get("result")
-                else progress?.get("observation"))
-                .asObject()
+            if (final != null && !recordedJob)
+                final.getOrNull(index).asObject()?.get("result").asObject()
+            else recorded
         val outcome = result?.takeIf { it.string("state").isNotEmpty() }?.let(::waitOutcome)
         if (condition.string("type") == "run_finished") {
             val runId = condition.string("runId")
@@ -362,8 +422,10 @@ internal fun waitCountdown(wakeup: ChatWakeup, now: Long = System.currentTimeMil
 internal fun liveWakeup(chat: Chat?): ChatWakeup? {
     val wakeup = chat?.wakeup ?: return null
     val status = chat.run?.status ?: chat.status
-    if (chat.lifecycle != "active" || status in setOf("failed", "interrupted", "cancelled"))
-        return null
+    if (chat.lifecycle != "active") return null
+    // A turn stopped to resume its wait keeps that wait.
+    if (chat.waitResume?.wakeupId == wakeup.id) return wakeup
+    if (status in setOf("failed", "interrupted", "cancelled")) return null
     return wakeup
 }
 
@@ -405,15 +467,12 @@ internal fun waitOutcome(observation: JsonObject?): WaitOutcome {
     groupResults(observation)?.let {
         return groupOutcome(observation, it)
     }
-    when (state) {
-        "timed_out" -> return WaitOutcome(WaitTone.WARNING, "Échéance atteinte sans résultat", "")
-        "unavailable" ->
-            return WaitOutcome(
-                WaitTone.WARNING,
-                "Résultat indisponible",
-                observation.string("message"),
-            )
-    }
+    if (state == "unavailable")
+        return WaitOutcome(
+            WaitTone.WARNING,
+            "Résultat indisponible",
+            observation.string("message"),
+        )
     if (observation.string("type") == "job_finished") {
         val receipt = observation["jobResult"].asObject()?.get("receipt").asObject()
         val code = (receipt?.get("exitCode") as? JsonPrimitive)?.contentOrNull
@@ -422,12 +481,21 @@ internal fun waitOutcome(observation: JsonObject?): WaitOutcome {
         val stopped = (receipt?.get("stopped") as? JsonPrimitive)?.booleanOrNull == true
         val timedOut = (receipt?.get("timedOut") as? JsonPrimitive)?.booleanOrNull == true
         val success = code == "0" && (signal == null || signal == "null") && !stopped && !timedOut
-        return WaitOutcome(
-            if (success) WaitTone.OK else WaitTone.ERROR,
-            if (success) "Le travail de fond est terminé" else "Le travail de fond s’est arrêté",
-            "Code ${code ?: signal ?: "inconnu"} · $elapsed ms\n${receipt.string("logTail")}",
-        )
+        val title =
+            if (success) "Le travail de fond est terminé" else "Le travail de fond s’est arrêté"
+        val detail =
+            "Code ${code ?: signal ?: "inconnu"} · $elapsed ms\n${receipt.string("logTail")}"
+        if (state != "timed_out")
+            return WaitOutcome(if (success) WaitTone.OK else WaitTone.ERROR, title, detail)
+        if (receipt != null)
+            return WaitOutcome(
+                WaitTone.WARNING,
+                "Échéance atteinte sans résultat",
+                "Reçu enregistré après l’échéance · $title · $detail",
+            )
     }
+    if (state == "timed_out")
+        return WaitOutcome(WaitTone.WARNING, "Échéance atteinte sans résultat", "")
     if (observation.string("type") == "task_finished") {
         val status = observation.string("status")
         if (status == "succeeded")
@@ -603,12 +671,18 @@ internal data class WaitProgress(
 internal fun waitProgress(wait: ActivityWait, live: LiveWait?): WaitProgress {
     val wakeup = wait.wakeup
     val current = wakeup != null && live?.wakeup?.id == wakeup.id
+    val resume = live?.resume
+    val retired = current && resume?.wakeupId == wakeup?.id && resume?.state == "environment_lost"
+    val liveObservation = if (current) live?.wakeup?.observationJson else null
     // Plugin condition polling records the result on the pending wakeup too, which matters when
     // its event is unloaded. Another run's result is only computed when the conversation resumes.
-    val observation =
-        if (wait.observed) wait.observation
-        else if (current) live?.wakeup?.observationJson else null
-    val finished = wait.finished || observation != null
+    // The retired card uses the current receipt summary even for a recorded resumption.
+    val observation = if (wait.observed && !retired) wait.observation else liveObservation
+    val waitingForTurn =
+        current &&
+            resume?.wakeupId == wakeup?.id &&
+            (resume?.state == "waiting_for_turn" || resume?.state == "blocked")
+    val finished = !waitingForTurn && (wait.finished || observation != null)
     val replaced = wait.ended == "replaced"
     // Live state, when known, is authoritative: stopping a wait leaves no event in the history.
     val cancelled = if (live != null) !current && !replaced else wait.ended == "cancelled"
@@ -674,15 +748,53 @@ internal fun WaitCard(wait: ActivityWait) {
                 ?.takeIf {
                     it == "all" || it == "any"
                 }
+    // Its result arrived while the turn that scheduled it still runs: that turn may block it.
+    val environmentLost = current && live?.resume?.state == "environment_lost"
     val members =
         if (groupMode == null) emptyList()
-        else waitMembers(latest ?: wakeup, if (finished) observation else null)
+        else waitMembers(latest ?: wakeup, if (finished) observation else null, environmentLost)
+    val accepted = current && live?.resume?.state == "stopping"
+    val resume =
+        live
+            ?.resume
+            ?.takeIf {
+                (pending || environmentLost || accepted) &&
+                    wakeup != null &&
+                    it.wakeupId == wakeup.id
+            }
+            ?.let { waitResumeView(it, now, paused) }
     fun duration() =
         if (wakeup != null && wait.resumedAt != null)
             "Attente de ${waited(wait.resumedAt - wakeup.createdAt)}"
         else ""
     val view =
         when {
+            environmentLost && resume != null -> {
+                val outcome = observation?.let { waitOutcome(it) }
+                WaitView(
+                    WaitTone.WARNING,
+                    false,
+                    CairnIcons.Alert,
+                    resume.title,
+                    listOfNotNull(
+                            (latest ?: wakeup)?.let { waitTarget(it, now).short },
+                            outcome?.title,
+                            outcome?.detail,
+                            resume.detail,
+                        )
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · "),
+                )
+            }
+            accepted && resume != null ->
+                WaitView(
+                    null,
+                    paused,
+                    if (paused) CairnIcons.Pause
+                    else waitIcon(waitTarget(latest ?: wakeup!!, now).kind),
+                    resume.title,
+                    resume.detail,
+                )
             finished && wakeup?.condition == null && observation == null ->
                 WaitView(
                     WaitTone.NEUTRAL,
@@ -746,6 +858,17 @@ internal fun WaitCard(wait: ActivityWait) {
                     CairnIcons.Pause,
                     waitTarget(latest ?: wakeup!!, now).title,
                     "",
+                )
+            resume != null ->
+                WaitView(
+                    if (resume.canResume) WaitTone.WARNING else null,
+                    false,
+                    if (resume.canResume) CairnIcons.Alert
+                    else waitIcon(waitTarget(latest ?: wakeup!!, now).kind),
+                    resume.title,
+                    listOf(waitTarget(latest ?: wakeup!!, now).short, resume.detail)
+                        .filter { it.isNotBlank() }
+                        .joinToString(" · "),
                 )
             // A run's history cannot tell whether the wait still stands: it is shown as recorded.
             else -> {
@@ -852,7 +975,7 @@ internal fun WaitCard(wait: ActivityWait) {
                                 )
                         }
                 }
-                if (pending && wakeup != null) {
+                if (pending && wakeup != null && resume == null) {
                     Spacer(Modifier.width(10.dp))
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
@@ -906,6 +1029,20 @@ internal fun WaitCard(wait: ActivityWait) {
                     openChat = live?.openChat,
                     modifier = Modifier.padding(start = 58.dp, end = 12.dp, bottom = 12.dp),
                 )
+            val resumeWait = live?.resumeWait
+            if (resume?.canResume == true && live != null && wakeup != null && resumeWait != null)
+                Button(
+                    onClick = { resumeWait(wakeup.id) },
+                    enabled = !live.busy,
+                    modifier =
+                        Modifier.align(Alignment.End)
+                            .padding(end = 12.dp, bottom = 8.dp)
+                            .testTag("chat-wait-resume"),
+                ) {
+                    Icon(CairnIcons.Retry, null, Modifier.size(14.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("L’arrêter et reprendre")
+                }
             if (pausable && live != null)
                 TextButton(
                     onClick = live.pause,

@@ -933,6 +933,143 @@ async fn an_unknown_paid_retry_cannot_switch_engines_while_waiting_for_an_accoun
 }
 
 #[tokio::test]
+async fn a_dispatched_wait_cannot_replay_when_switching_coding_agents() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "failed",
+                "sessionId": "saved-session", "waitInputId": "wake",
+                "error": "You've hit your individual spend limit",
+                "chatExecution": { "messageId": "wake", "text": "Continue from the receipt", "attachments": [] },
+                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
+            }))?;
+            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                "nativeProvenanceUnknown": false,
+            }))?;
+            db.save_checkpoint_boundary(
+                "run",
+                &json!({ "launched": true, "launchedTurn": "wake", "prepared": { "cwd": "/saved" } }),
+            )?;
+            let chat = db.conversation_boundary("chat")?.unwrap();
+            let mut replacement = run.clone();
+            replacement["snapshot"]["agent"]["provider"] = "codex".into();
+            let eligible = super::coding_agent::provider_blocked(db, &run)?;
+            let accepted = continue_run(
+                db,
+                &chat,
+                &run,
+                &replacement,
+                serde_json::from_value(run["chatExecution"].clone())?,
+            )
+            .is_ok();
+            assert_eq!((eligible, accepted), (false, false));
+            assert_eq!(db.run("run")?.unwrap(), run);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn switching_before_wait_dispatch_keeps_the_receipt_binding() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "queued",
+                "accountWaitReason": "Waiting for a Claude Code account with available usage.",
+                "sessionId": "saved-session", "waitInputId": "wake",
+                "chatExecution": { "messageId": "wake", "text": "Continue from the receipt", "attachments": [] },
+                "snapshot": { "agent": {
+                    "id": crate::config::MAIN_AGENT_ID, "provider": "claude",
+                    "access": { "installation": true },
+                } },
+            }))?;
+            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                "nativeProvenanceUnknown": false,
+            }))?;
+            db.save_checkpoint_boundary(
+                "run",
+                &json!({ "launched": true, "launchedTurn": "previous-turn", "prepared": { "cwd": "/saved" } }),
+            )?;
+            let job = id();
+            let outcome = json!({
+                "state": "finished", "receiptObservedAt": 2,
+                "receipt": {
+                    "exitCode": 0, "elapsedMs": 500, "stopped": false, "timedOut": false,
+                    "logTail": "fixture completed receipt", "logTruncated": false,
+                },
+            });
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES('request','run','attempt',?,'fixture',?)",
+                rusqlite::params![job, outcome.to_string()],
+            )?;
+            let observation = wait_for::authorized_job_outcome(db, &run, &job)?.unwrap();
+            db.event("run", &EventKind::ChatWakeup, "", Some(&json!({
+                "id": "wake", "messageId": "previous-turn", "reason": "Wait", "seconds": 1,
+                "createdAt": 1, "wakeAt": 1001, "observation": observation,
+                "condition": { "type": "job_finished", "jobId": job },
+            })))?;
+            let chat = db.conversation_boundary("chat")?.unwrap();
+            let mut replacement = run.clone();
+            replacement["snapshot"]["agent"]["provider"] = "codex".into();
+            assert!(super::coding_agent::provider_blocked(db, &run)?);
+            continue_run(
+                db,
+                &chat,
+                &run,
+                &replacement,
+                serde_json::from_value(run["chatExecution"].clone())?,
+            )?;
+            let mut switched = db.run("run")?.unwrap();
+            assert_eq!(switched["snapshot"]["agent"]["provider"], "codex");
+            assert_eq!(switched["waitInputId"], "wake");
+            assert!(!text(&switched["chatExecution"], "text").contains("fixture completed receipt"));
+            assert!(continuation::append_wait_input(db, &mut switched)?.is_some());
+            assert!(text(&switched["chatExecution"], "text").contains("fixture completed receipt"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_paused_takeover_still_fences_steering_when_its_wakeup_is_replaced() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "running", "cancelRequestedAt": now(),
+                "chatExecution": { "messageId": "turn", "text": "Wake", "attachments": [] },
+            }))?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "paused": true,
+                "wakeup": { "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                    "createdAt": now() - 1_000, "wakeAt": now() },
+            }))?;
+            // Ordinary paused turns still use the existing questionnaire delivery path.
+            assert!(steering_run(db, &run)?.is_some());
+
+            let chat = conversation(db, "chat")?;
+            continuation::request_takeover(db, &chat, &run, now())?;
+            assert!(steering_run(db, &run)?.is_none());
+            continuation::supersede_wakeup(db, "chat")?;
+            assert!(steering_run(db, &run)?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn steering_waits_until_a_retained_native_provider_is_admitted() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
@@ -2079,6 +2216,112 @@ async fn a_speed_is_refused_for_turns_another_coding_agent_runs() {
             validate_speed(db, &steering, &steer)?;
             steer["mode"] = "queue".into();
             assert!(refused(&steering, &steer));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn queue_admission_honors_a_wait_restored_during_retirement() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "cancelled",
+                "environmentExpired": true,
+                "retiredWait": { "messageId": "wake" },
+                "chatExecution": { "messageId": "wake", "text": "Continue from the receipt" },
+                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
+            }))?;
+            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                "environmentExpired": true,
+                "nativeProvenanceUnknown": false,
+                "wakeup": {
+                    "id": "wake", "messageId": "wake", "reason": "Wait", "seconds": 1,
+                    "createdAt": 1, "wakeAt": 1001,
+                },
+            }))?;
+            let old_followup = db.put_message(&json!({
+                "id": "queued", "chatId": "chat", "text": "Existing follow-up",
+                "status": "queued", "createdAt": 2,
+            }))?;
+            RunCheckpoint::fresh(None).store_in(db, "run")?;
+            let retired = db.run("run")?.unwrap();
+            assert!(continuation::retirement_blocks_wait(
+                db, &conversation(db, "chat")?, &retired
+            )?);
+            let selected = turns::next_queued(db, "chat")?;
+            // Model a caller that read the chat before the wait was restored but
+            // built its preparation from the current, already-retired run.
+            launch_turn(db, "chat", Some(retired.clone()), old_followup, retired.clone())?;
+            let current = conversation(db, "chat")?;
+            assert_eq!(
+                (selected.is_none(), current.wakeup.is_some(), db.run("run")?.unwrap() == retired),
+                (true, true, true),
+            );
+            assert_eq!(db.messages("chat")?[0]["status"], "queued");
+
+            send(
+                db,
+                "chat",
+                parse_message(json!({ "id": id(), "text": "Continue in a fresh environment" }))?,
+                None,
+                &crate::native::policy::Origin::default(),
+            )?;
+            assert!(conversation(db, "chat")?.wakeup.is_none());
+            assert_eq!(turns::next_queued(db, "chat")?.unwrap()["id"], "queued");
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_turn_stopped_to_resume_its_wait_holds_nothing_to_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run",
+                "taskId": "chat",
+                "createdAt": 0,
+                "startedAt": 1,
+                "status": "cancelled",
+                "cancelRequestedAt": 500,
+                "finishedAt": 900,
+                "chatExecution": { "messageId": "turn", "text": "Turn", "attachments": [], "recovery": false },
+                "snapshot": { "agent": { "provider": "claude" } },
+            }))?;
+            db.save_checkpoint_boundary("run", &json!({ "launched": true, "launchedTurn": "turn" }))?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat",
+                "runId": "run",
+                "agentId": "agent",
+                "wakeup": {
+                    "id": "wake", "messageId": "turn", "reason": "Job", "seconds": 60,
+                    "createdAt": 100, "wakeAt": 200,
+                },
+            }))?;
+            // A follow-up queued before the turn stopped.
+            db.put_message(&json!({
+                "id": "follow-up",
+                "chatId": "chat",
+                "text": "follow-up",
+                "status": "queued",
+                "createdAt": 300,
+            }))?;
+            assert!(turn_held(db, "chat", &run)?);
+            let chat = conversation(db, "chat")?;
+            continuation::request_takeover(db, &chat, &run, crate::config::now())?;
+            // Neither an unpause nor a plugin's message replays the stopped turn: the
+            // wait continues with its result, and the follow-up waits behind it.
+            assert!(!turn_held(db, "chat", &run)?);
+            assert!(skips_replay(db, "chat", &run)?);
             Ok(())
         })
         .await

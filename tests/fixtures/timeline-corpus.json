@@ -1676,38 +1676,30 @@
           "createdAt": 15,
           "id": 64,
           "payload": {
-            "payload": {
-              "immediate": true,
-              "reason": "Review finished",
-              "runId": "dependency",
-              "state": "completed",
-              "status": "succeeded",
-              "type": "run_finished"
-            },
-            "text": "Result available",
-            "type": "chat.wait_ready"
+            "immediate": true,
+            "reason": "Review finished",
+            "runId": "dependency",
+            "state": "completed",
+            "status": "succeeded",
+            "type": "run_finished"
           },
           "runId": "00000000-0000-4000-8000-0000000000a4",
-          "text": "",
+          "text": "Result available",
           "type": "chat.wait_ready"
         },
         {
           "createdAt": 16,
           "id": 65,
           "payload": {
-            "payload": {
-              "immediate": false,
-              "reason": "Review finished",
-              "runId": "dependency",
-              "state": "completed",
-              "status": "succeeded",
-              "type": "run_finished"
-            },
-            "text": "Wait condition already completed",
-            "type": "chat.wait_ready"
+            "immediate": false,
+            "reason": "Review finished",
+            "runId": "dependency",
+            "state": "completed",
+            "status": "succeeded",
+            "type": "run_finished"
           },
           "runId": "00000000-0000-4000-8000-0000000000a4",
-          "text": "",
+          "text": "Wait condition already completed",
           "type": "chat.wait_ready"
         }
       ],

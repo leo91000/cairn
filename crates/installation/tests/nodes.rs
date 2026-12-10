@@ -2570,6 +2570,77 @@ async fn mcp_through(
 }
 
 #[tokio::test]
+async fn remote_plan_rechecks_the_wait_result_at_publication() {
+    let owner = Owner::new().await;
+    let (node, attempt, run, target, token) = (id(), id(), id(), id(), auth::token());
+    owner.register_node(&node, &token).await;
+    let agent = json!({
+        "id": MAIN_AGENT_ID, "provider": "codex",
+        "access": { "nodes": [node], "installation": true },
+    });
+    owner.put("agents", agent.clone()).await;
+    owner
+        .add_run_fixture(&run_record(&target, RunStatus::Failed))
+        .await;
+    let mut record = run_record(&run, RunStatus::Running);
+    record["snapshot"] = json!({ "agent": agent });
+    record["chatExecution"] = json!({ "messageId": "wake", "text": "Resume the wait" });
+    record["waitInputId"] = "wake".into();
+    owner.add_run_fixture(&record).await;
+    owner
+        .put_attempt_fixture(
+            json!({ "id": attempt, "runId": run, "nodeId": node, "released": false }),
+        )
+        .await;
+    owner
+        .set_checkpoint(&run, json!({ "nodeId": node, "runnerId": attempt }))
+        .await;
+
+    let observation = json!({
+        "type": "run_finished", "state": "completed", "runId": target, "status": "failed",
+        "error": "Private result from the prior run",
+    });
+    let saved = observation.clone();
+    let run_id = run.clone();
+    owner
+        .service
+        .store
+        .transaction(move |db| {
+            db.event(
+                &run_id,
+                &cairn_contracts::EventKind::ChatWakeup,
+                "",
+                Some(&json!({
+                    "id": "wake", "reason": "Wait", "seconds": 1, "createdAt": 1, "wakeAt": 1001,
+                    "condition": { "type": "run_finished", "runId": saved["runId"] },
+                    "observation": saved,
+                })),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let plans = owner.service.config.data_dir.join("runner-plans");
+    std::fs::create_dir_all(&plans).unwrap();
+    std::fs::write(plans.join(format!("{attempt}.json")), json!({
+        "runId": run,
+        "chat": { "execution": { "text": format!("Resume the wait. Observed condition data: {observation}") } },
+        "waitInputAuthorization": { "wakeupId": "wake", "digest": auth::hex_digest(&observation.to_string()) },
+    }).to_string()).unwrap();
+
+    let path = format!("/internal/node-workspace/{attempt}/plan");
+    let (status, authorized) = owner.call("POST", &path, json!({}), Some(&token)).await;
+    assert_eq!(status, StatusCode::OK, "{authorized}");
+    assert!(text(&authorized["plan"]["chat"]["execution"], "text").contains("Private result"));
+    owner.grant_nodes(MAIN_AGENT_ID, json!([node])).await;
+    let (status, denied) = owner.call("POST", &path, json!({}), Some(&token)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert!(!denied.to_string().contains("Private result"));
+    assert!(authorized["plan"].get("waitInputAuthorization").is_none());
+}
+
+#[tokio::test]
 async fn remote_inbox_preserves_empty_invalid_and_oversized_change_detection() {
     let owner = Owner::new().await;
     let (node, attempt, run, token) = (id(), id(), id(), auth::token());

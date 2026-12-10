@@ -48,6 +48,10 @@ fn database_at(version: i64) -> tempfile::TempDir {
         tx.execute_batch(include_str!("../src/schema_v41.sql"))
             .unwrap();
     }
+    if version >= 42 {
+        tx.execute_batch(include_str!("../src/schema_v42.sql"))
+            .unwrap();
+    }
     tx.commit().unwrap();
     directory
 }
@@ -120,7 +124,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         upgraded,
         json!({
             "versionBefore": 39,
-            "versionAfter": 42,
+            "versionAfter": 43,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -223,19 +227,19 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     );
 
     let reopened = store_migration::upgrade_copy(copy.path()).unwrap();
-    assert_eq!(reopened["versionBefore"], 42);
-    assert_eq!(reopened["versionAfter"], 42);
+    assert_eq!(reopened["versionBefore"], 43);
+    assert_eq!(reopened["versionAfter"], 43);
 }
 
 #[test]
 fn every_supported_version_upgrades_to_the_fresh_schema() {
     let fresh = fresh_schema();
-    for version in [39, 40, 41] {
+    for version in [39, 40, 41, 42] {
         let directory = database_at(version);
 
         let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
         assert_eq!(upgraded["versionBefore"], version);
-        assert_eq!(upgraded["versionAfter"], 42);
+        assert_eq!(upgraded["versionAfter"], 43);
 
         let migrated = Connection::open(directory.path().join("manager.db")).unwrap();
         assert_eq!(schema(&migrated), fresh, "from v{version}");
@@ -377,7 +381,7 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    for version in [36, 37, 38, 43] {
+    for version in [36, 37, 38, 44] {
         db.pragma_update(None, "user_version", version).unwrap();
         let error = store_migration::upgrade_copy(root.path()).unwrap_err();
         assert_eq!(error.message, MESSAGE);

@@ -6,6 +6,7 @@ import type { ChatQuestion } from './ChatQuestion'
 import type { ChatRequester } from './ChatRequester'
 import type { ChatRuleOrigin } from './ChatRuleOrigin'
 import type { ChatSideQuestion } from './ChatSideQuestion'
+import type { ChatWaitResume } from './ChatWaitResume'
 import type { ChatWakeup } from './ChatWakeup'
 import type { CodingAgentPreferences } from './CodingAgentPreferences'
 import type { CodingAgentSwitch } from './CodingAgentSwitch'
@@ -102,6 +103,10 @@ export interface Chat {
   status: ConversationStatus
   suspendedByExclusive?: ExclusiveReservation | null
   wakeup?: ChatWakeup | null
+  /**
+   * A wakeup whose result or deadline arrived while the turn that scheduled it still runs.
+   */
+  waitResume?: ChatWaitResume | null
   questions: Array<ChatQuestion>
   /**
    * Explanations asked beside the running reply, oldest first.

@@ -2,7 +2,7 @@ use super::*;
 use crate::common::run_fixture::{DbRunFixture, complete_wakeup_fixture};
 
 impl Fixture {
-    async fn group(&self, mode: &str, conditions: Vec<Value>) -> Result<Value, u16> {
+    pub(super) async fn group(&self, mode: &str, conditions: Vec<Value>) -> Result<Value, u16> {
         wait_for::schedule(
             &self.s,
             &self.token,
@@ -25,7 +25,7 @@ impl Fixture {
             .unwrap();
     }
 
-    async fn set_status(&self, run: &Value, status: &str) {
+    pub(super) async fn set_status(&self, run: &Value, status: &str) {
         self.s
             .store
             .change_run(
@@ -54,7 +54,7 @@ impl Fixture {
         self.s.store.save_conversation_boundary(chat).await.unwrap();
     }
 
-    async fn ready_events(&self) -> Vec<Value> {
+    pub(super) async fn ready_events(&self) -> Vec<Value> {
         let run = self.run.clone();
         self.s
             .store
@@ -109,11 +109,13 @@ async fn all_records_each_result_and_resumes_once_every_condition_has_one() {
     assert_eq!(observation["members"][0]["condition"], conditions[0]);
     assert_eq!(observation["members"][0]["result"]["status"], "failed");
     assert_eq!(observation["members"][1]["result"]["status"], "succeeded");
-    assert_eq!(f.ready_events().await, std::slice::from_ref(&observation));
+    let mut event = observation.clone();
+    event["wakeupId"] = wait["wakeup"]["id"].clone();
+    assert_eq!(f.ready_events().await, vec![event]);
 
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["status"], "queued");
-    let prompt = text(&resumed["run"]["chatExecution"], "text");
+    let prompt = f.resumed_observation().await;
     assert!(prompt.contains(text(&first, "id")) && prompt.contains(text(&second, "id")));
     assert!(resumed["wakeup"].is_null());
     assert_eq!(f.calls().len(), 0, "Internal conditions never query GitHub");
@@ -140,7 +142,7 @@ async fn any_resumes_at_the_first_result_and_leaves_the_others_without_one() {
     f.set_status(&first, "cancelled").await;
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["status"], "queued");
-    let prompt = text(&resumed["run"]["chatExecution"], "text");
+    let prompt = f.resumed_observation().await;
     assert!(prompt.contains(r#""mode":"any""#));
     assert!(prompt.contains(r#""result":null"#));
     assert!(prompt.contains(r#""status":"cancelled""#));
@@ -207,7 +209,9 @@ async fn a_plugin_winner_freezes_the_group_before_a_late_job_receipt() {
         .unwrap();
     f.record_groups().await;
     assert_eq!(f.wakeup().await["observation"], frozen);
-    assert_eq!(f.ready_events().await, vec![frozen]);
+    let mut event = frozen;
+    event["wakeupId"] = f.wakeup().await["id"].clone();
+    assert_eq!(f.ready_events().await, vec![event]);
 }
 
 #[tokio::test]
@@ -262,10 +266,12 @@ async fn the_group_deadline_reports_the_results_received_so_far() {
         .unwrap();
     f.finish().await;
     f.set_status(&first, "succeeded").await;
-    f.due().await;
+    let mut chat = f.s.conversation_boundary(&f.chat).await.unwrap();
+    chat["wakeup"]["wakeAt"] = now().into();
+    f.s.store.save_conversation_boundary(chat).await.unwrap();
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["status"], "queued");
-    let prompt = text(&resumed["run"]["chatExecution"], "text");
+    let prompt = f.resumed_observation().await;
     assert!(prompt.contains(r#""state":"timed_out""#));
     assert!(prompt.contains(r#""status":"succeeded""#));
     assert!(prompt.contains(r#""result":null"#));
@@ -302,7 +308,7 @@ async fn groups_already_complete_return_their_results_without_waiting() {
     f.set_status(&second, "failed").await;
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["status"], "queued");
-    let prompt = text(&resumed["run"]["chatExecution"], "text");
+    let prompt = f.resumed_observation().await;
     assert!(prompt.contains(r#""status":"succeeded""#) && prompt.contains(r#""status":"failed""#));
 }
 
@@ -444,7 +450,7 @@ async fn initial_unavailable_plugin_results_count_without_aborting_the_group() {
             f.set_status(&target, "succeeded").await;
             let resumed = f.tick().await;
             assert_eq!(resumed["run"]["status"], "queued");
-            assert!(text(&resumed["run"]["chatExecution"], "text").contains("unavailable"));
+            assert!(f.resumed_observation().await.contains("unavailable"));
         }
     }
 }
@@ -489,7 +495,7 @@ async fn recorded_member_and_final_group_results_recheck_authorization_before_re
             }
             let resumed = f.tick().await;
             assert_eq!(resumed["run"]["status"], "queued");
-            let prompt = text(&resumed["run"]["chatExecution"], "text");
+            let prompt = f.resumed_observation().await;
             assert!(prompt.contains(r#""state":"unavailable""#));
             assert!(!prompt.contains(r#""conclusion":"success""#));
             assert_eq!(f.calls().len(), calls);
@@ -508,8 +514,8 @@ async fn a_recorded_any_result_keeps_its_snapshot_until_the_conversation_resumes
     f.set_status(&second, "failed").await;
     f.record_groups().await;
     f.set_status(&first, "succeeded").await;
-    let resumed = f.tick().await;
-    let prompt = text(&resumed["run"]["chatExecution"], "text");
+    f.tick().await;
+    let prompt = f.resumed_observation().await;
     assert!(prompt.contains(r#""result":null"#));
     assert!(prompt.contains(r#""status":"failed""#));
     assert!(!prompt.contains(r#""status":"succeeded""#));
@@ -657,8 +663,8 @@ async fn an_unused_any_member_stays_null_when_its_grant_is_revoked_after_resolut
     )
     .await
     .unwrap();
-    let resumed = f.tick().await;
-    let prompt = text(&resumed["run"]["chatExecution"], "text");
+    f.tick().await;
+    let prompt = f.resumed_observation().await;
     assert!(prompt.contains(r#""result":null"#));
     assert!(prompt.contains(r#""status":"succeeded""#));
     assert!(!prompt.contains("unavailable"));

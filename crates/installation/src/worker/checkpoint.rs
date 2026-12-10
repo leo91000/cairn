@@ -3,6 +3,9 @@ mod terminal_tests;
 
 pub(crate) const PREPARED_BEFORE_PLACEMENT: &str = "preparedBeforePlacement";
 
+pub(crate) const WAIT_CONTINUATION_UNCERTAIN_MESSAGE: &str =
+    "The wait continuation may already have run. Check its effects before repeating any work.";
+
 use crate::{
     config::now,
     error::Result,
@@ -710,6 +713,22 @@ impl RunCheckpoint {
         self.launched == Some(true)
     }
 
+    /// Admission claims a wakeup before sending it. Only a proven refusal
+    /// can restore the earlier launch identity and allow another attempt.
+    pub(crate) fn wait_launch_claimed(&self, boundary: &Value) -> bool {
+        boundary["waitInputId"].as_str().is_some_and(|id| {
+            !id.is_empty()
+                && boundary["chatExecution"]["messageId"] == id
+                && self.launched_turn.as_deref() == Some(id)
+        })
+    }
+
+    pub(crate) fn wait_launch_claimed_in(db: &Db<'_>, run: &Value) -> Result<bool> {
+        Ok(run["waitInputId"].is_string()
+            && Self::load_in(db, crate::validation::text(run, "id"))?
+                .is_some_and(|saved| saved.wait_launch_claimed(run)))
+    }
+
     pub(super) fn antigravity_turn_never_started(&self, message: &str) -> bool {
         // An absent checkpoint is not affirmative evidence of a rejected launch.
         self.launched_turn
@@ -1033,9 +1052,14 @@ impl RunCheckpoint {
             .is_some_and(|failure| !failure.consumed)
     }
 
-    pub(super) fn native_start_outcome_unknown(&self) -> bool {
+    pub(crate) fn native_start_outcome_unknown(&self) -> bool {
         self.prepared()
             .is_some_and(|plan| plan["backend"] == "native")
+            && self.managed_start_outcome_unknown()
+    }
+
+    pub(crate) fn managed_start_outcome_unknown(&self) -> bool {
+        self.managed()
             && self.isolated()
             && self.runner_id().is_some()
             && self.held_environment.is_none()
@@ -1719,6 +1743,7 @@ pub struct EventChanges {
     pub antigravity_paid_outcome: bool,
     pub antigravity_probe_failed: bool,
     pub completed: bool,
+    pub finalizing: bool,
     pub progress_complete: bool,
     pub last_message: Option<String>,
 }
@@ -1960,10 +1985,13 @@ impl Checkpoint {
             && (refusal_id.is_none() || refusal_id != state.antigravity_account_refusal);
         let mut progress = state.progress.clone();
         let progress_changed = progress.as_mut().is_some_and(|progress| {
+            // This terminal evidence came from the original adapter frame. A
+            // redacted journal must not hide that the worker is finalizing.
+            let finalizing = changes.finalizing && progress.mark_finalizing(now());
             if !changes.progress_complete {
-                return progress.mark_incomplete();
+                return progress.mark_incomplete() || finalizing;
             }
-            progress.observe(&payload, now())
+            progress.observe(&payload, now()) || finalizing
         });
         let publish_progress = progress_changed
             && progress.as_ref().is_some_and(|next| {

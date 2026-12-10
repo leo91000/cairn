@@ -167,8 +167,15 @@ impl RunOperation {
                         )?;
                         let runs: Vec<Run> = runs
                             .into_iter()
-                            .map(serde_json::from_value)
-                            .collect::<serde_json::Result<_>>()?;
+                            .map(|mut run| {
+                                crate::chats::continuation::project_run_wait(
+                                    &db,
+                                    &mut run,
+                                    crate::chats::continuation::RetiredWaitRead::Summary,
+                                )?;
+                                Ok(serde_json::from_value(run)?)
+                            })
+                            .collect::<Result<_>>()?;
                         Ok(serde_json::to_value(runs)?)
                     })
                     .await

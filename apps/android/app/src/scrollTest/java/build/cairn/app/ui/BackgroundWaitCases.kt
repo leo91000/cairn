@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
@@ -1049,6 +1050,94 @@ abstract class BackgroundWaitCases {
         compose.onNodeWithText("Voir plus").assertExists().performClick()
         compose.onNodeWithText("Voir moins").assertExists().performClick()
         compose.onNodeWithText("Voir plus").assertExists()
+    }
+
+    @Test
+    fun aTurnBlockingItsReadyWaitOffersAnExplicitResume() {
+        val wakeup = wakeupFixture("wait", "message", "Attendre la suite de tests", 60, 1, 60001)
+        fun resume(state: String) =
+            build.cairn.contracts.ChatWaitResume(
+                idleSince = 1,
+                requestedAt = null,
+                state = state,
+                wakeupId = "wait",
+            )
+        val requested = AtomicReference<String?>(null)
+        var recorded by mutableStateOf(ActivityWait(wakeup))
+        var live by
+            mutableStateOf(
+                LiveWait(wakeup, paused = false, resume = resume("waiting_for_turn")) {
+                    requested.set(it)
+                }
+            )
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides live) {
+                    // The conversation scrolls: a long explanation never hides the action.
+                    androidx.compose.foundation.layout.Column(
+                        Modifier.verticalScroll(androidx.compose.foundation.rememberScrollState())
+                    ) {
+                        WaitCard(recorded)
+                    }
+                }
+            }
+        }
+        // The turn may still end by itself: nothing to stop yet.
+        compose.onNodeWithText("Prêt à reprendre", substring = true).assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
+        compose.runOnIdle { live = live.copy(resume = resume("blocked")) }
+        compose.onNodeWithText("Le tour précédent bloque la reprise").assertExists()
+        val resumeWait = live.resumeWait
+        compose.runOnIdle { live = live.copy(resumeWait = null) }
+        compose.onNodeWithText("Le tour précédent bloque la reprise").assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
+        compose.runOnIdle { live = live.copy(resumeWait = resumeWait) }
+        compose.onNodeWithTag("chat-wait-resume").performScrollTo().assertIsDisplayed()
+        capture("blocked-wait-android")
+        compose.onNodeWithTag("chat-wait-resume").performClick()
+        compose.runOnIdle { assertEquals("wait", requested.get()) }
+        compose.runOnIdle { live = live.copy(resume = resume("stopping")) }
+        compose.onNodeWithText("Arrêt du tour précédent pour reprendre").assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
+        compose.runOnIdle { live = live.copy(paused = true) }
+        compose.onNodeWithText("Reprise demandée").assertExists()
+        compose.onNodeWithText("Cairn conserve le résultat.", substring = true).assertExists()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
+        fun result(logTail: String? = null) = buildJsonObject {
+            put("type", "job_finished")
+            put("state", "completed")
+            put("jobId", "target")
+            put(
+                "jobResult",
+                buildJsonObject {
+                    put("state", "finished")
+                    put(
+                        "receipt",
+                        buildJsonObject {
+                            put("exitCode", 0)
+                            put("elapsedMs", 2000)
+                            if (logTail != null) put("logTail", logTail)
+                        },
+                    )
+                },
+            )
+        }
+        val observed = wakeup.withWaitProgress(observation = result())
+        compose.runOnIdle {
+            recorded =
+                ActivityWait(
+                    wakeup,
+                    observation = result("Journal conservé"),
+                    observed = true,
+                    resumedAt = 60002,
+                )
+            live = live.copy(wakeup = observed, paused = true, resume = resume("environment_lost"))
+        }
+        compose.onNodeWithText("L’environnement précédent est indisponible").assertExists()
+        compose.onNodeWithText("Le travail de fond est terminé", substring = true).assertExists()
+        compose.onNodeWithText("Code 0", substring = true).assertExists()
+        compose.onNodeWithText("Journal conservé", substring = true).assertDoesNotExist()
+        compose.onNodeWithTag("chat-wait-resume").assertDoesNotExist()
     }
 
     @Test

@@ -12,8 +12,10 @@ import {
   waitMembers,
   waitOutcome,
   waitProgress,
+  waitResumeView,
   waitStatus,
   waitTarget,
+  wakeTime,
 } from '../src/chat-wait'
 import { filOf } from '../src/signal'
 import { fixtureEntries } from './timeline-fixture'
@@ -246,7 +248,8 @@ describe('scheduled waits', () => {
   it('folds paginated ready and resumption events into the same card', () => {
     const observation = { state: 'completed', type: 'github_pr_checks', conclusion: 'success' }
     const scheduled = wakeup({ condition: checks, observation })
-    const ready = { ...event('chat.wait_ready', observation), text: 'Wait condition resolved' }
+    const reordered = { conclusion: 'success', state: 'completed', type: 'github_pr_checks' }
+    const ready = { ...event('chat.wait_ready', reordered), text: 'Wait condition resolved' }
     const entries = fixtureEntries([ready, event('chat.wakeup', scheduled as unknown as Record<string, unknown>)], true)
     expect(entries).toHaveLength(1)
     expect(entries[0]).toMatchObject({ id: 'wait:wake', wait: { wakeup: scheduled, observation, resumedAt: expect.any(Number) } })
@@ -256,6 +259,14 @@ describe('scheduled waits', () => {
     expect(fixtureEntries([], true, undefined, scheduled)[0]).toMatchObject({ wait: { observation } })
     const scheduleOnly = event('chat.wait', wakeup({ condition: checks }) as unknown as Record<string, unknown>)
     expect(fixtureEntries([scheduleOnly], true, undefined, scheduled)).toMatchObject([{ id: 'wait:wake', wait: { observation } }])
+  })
+
+  it('uses the wakeup ID when authorization changed the ready observation', () => {
+    const ready = event('chat.wait_ready', { wakeupId: 'wake', state: 'completed', type: 'github_pr_checks' })
+    const resumed = wakeup({ condition: checks, observation: { state: 'unavailable' } })
+    const entries = fixtureEntries([ready, event('chat.wakeup', resumed as unknown as Record<string, unknown>)], true)
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({ id: 'wait:wake', wait: { resumedAt: expect.any(Number) } })
   })
 
   it('keeps an immediately completed replacement separate from the previous condition', () => {
@@ -420,6 +431,35 @@ describe('scheduled waits', () => {
     expect(waitLeft({ wakeAt: 600_000 }, 700_000)).toBe('soon')
   })
 
+  it('uses the live receipt summary when retirement restores a staged wakeup', () => {
+    const scheduled = wakeup({ condition: { type: 'job_finished', jobId: 'target' } })
+    const summary = {
+      state: 'completed',
+      type: 'job_finished',
+      jobId: 'target',
+      jobResult: { state: 'finished', receipt: { exitCode: 0, elapsedMs: 2000 } },
+    }
+    const receipt = {
+      ...summary,
+      jobResult: { ...summary.jobResult, receipt: { ...summary.jobResult.receipt, logTail: 'Saved job output' } },
+    }
+    const [entry] = fixtureEntries([
+      event('chat.sleep', { ...scheduled }),
+      event('chat.wakeup', { ...scheduled, observation: receipt }),
+    ], true)
+    if (entry?.kind !== 'wait')
+      throw new Error('Missing wait card')
+    const live = {
+      wakeup: { ...scheduled, observation: summary },
+      resume: { wakeupId: scheduled.id, idleSince: 1000, state: 'environment_lost' as const },
+      paused: true,
+      settled: false,
+    }
+    expect(waitProgress(entry.wait, live).observation).toEqual(summary)
+    expect(waitProgress(entry.wait, { ...live, wakeup: scheduled }).observation).toBeUndefined()
+    expect(waitProgress(entry.wait).observation).toEqual(receipt)
+  })
+
   it('says when an overdue or answered wait resumes, and ignores a wakeup its failed turn will never honour', () => {
     expect(waitStatus(wakeup(), 600_000)).toBe('Resumes in 20 min')
     expect(waitStatus(wakeup({ condition: checks }), 600_000)).toBe('Awaiting result · up to 20 min')
@@ -428,6 +468,15 @@ describe('scheduled waits', () => {
     const waiting = { ...chat('chat', { wakeup: wakeup() }), run: { status: 'succeeded' } }
     expect(liveWakeup(waiting)).toEqual(wakeup())
     expect(liveWakeup({ ...waiting, run: { status: 'failed' } })).toBeNull()
+    // A turn stopped to resume its wait keeps it until the continuation starts.
+    const stopping = {
+      wakeupId: 'wake',
+      state: 'stopping' as const,
+      idleSince: 0,
+      requestedAt: 1,
+    }
+    expect(liveWakeup({ ...waiting, run: { status: 'cancelled' }, waitResume: stopping })).toEqual(wakeup())
+    expect(liveWakeup({ ...waiting, run: { status: 'cancelled' }, waitResume: { ...stopping, wakeupId: 'other' } })).toBeNull()
     expect(liveWakeup({ ...waiting, lifecycle: 'deleted' })).toBeNull()
     expect(waitOutcome({
       state: 'completed',
@@ -637,6 +686,31 @@ it('shows the background job exit, elapsed time and bounded log from its observa
   })).toEqual({ tone: 'error', title: 'Background job stopped', detail: 'Exit 7 · 1.2s\nlast line' })
 })
 
+it('shows a recorded receipt separately from a retired wait deadline', () => {
+  const condition: WaitCondition = { type: 'job_finished', jobId: 'job' }
+  const receipt = { state: 'finished', receipt: { exitCode: 0, elapsedMs: 1200 } }
+  const late = { state: 'timed_out', type: 'job_finished', jobResult: receipt }
+  expect(waitOutcome(late)).toEqual({
+    tone: 'warning',
+    title: 'Deadline reached without a result',
+    detail: 'Receipt recorded after the deadline · Background job finished · Exit 0 · 1.2s\n',
+  })
+
+  const group: WaitCondition = { type: 'group', mode: 'all', conditions: [condition] }
+  const final = {
+    state: 'timed_out',
+    type: 'group',
+    mode: 'all',
+    members: [{ condition, result: null }],
+  }
+  const recorded = wakeup({ condition: group, members: [{ observation: { ...late, state: 'completed' } }] })
+  expect(waitMembers(recorded, final)[0]?.outcome).toBeNull()
+  expect(waitMembers(recorded, final, true)[0]?.outcome).toMatchObject({
+    title: 'Background job finished',
+    detail: 'Exit 0 · 1.2s\n',
+  })
+})
+
 it('does not report an interrupted job as successful when its TERM handler exits zero', () => {
   for (const flag of ['stopped', 'timedOut']) {
     expect(waitOutcome({
@@ -645,4 +719,39 @@ it('does not report an interrupted job as successful when its TERM handler exits
       jobResult: { state: 'finished', receipt: { exitCode: 0, [flag]: true } },
     })).toMatchObject({ tone: 'error', title: 'Background job stopped' })
   }
+})
+
+describe('a wait blocked by the turn that scheduled it', () => {
+  const resume = (state: 'waiting_for_turn' | 'blocked' | 'stopping' | 'environment_lost') => ({
+    wakeupId: 'wake',
+    state,
+    idleSince: 1_000,
+    requestedAt: null,
+  })
+
+  it('keeps the active wait controls when its observation was already saved', () => {
+    const pending = wakeup()
+    const observation = { state: 'completed', type: 'run_finished' }
+    const progress = waitProgress({ wakeup: pending }, {
+      wakeup: { ...pending, observation },
+      resume: { ...resume('blocked'), wakeupId: pending.id },
+      paused: false,
+      settled: false,
+    })
+    expect(progress).toMatchObject({ observation, pending: true, finished: false })
+  })
+
+  it('offers to stop that turn only once it shows no progress', () => {
+    expect(waitResumeView(null)).toBeNull()
+    expect(waitResumeView(resume('waiting_for_turn'), 2_000)).toEqual({ title: 'Ready to resume · waiting for the current turn to end', detail: 'Cairn keeps the result for the continuation.', canResume: false })
+    const blocked = waitResumeView(resume('blocked'), 2_000)!
+    expect(blocked.canResume).toBe(true)
+    expect(blocked.title).toBe('The previous turn is blocking the resume')
+    expect(blocked.detail).toContain(wakeTime(1_000, 2_000))
+    expect(waitResumeView(resume('stopping'), 2_000)!.canResume).toBe(false)
+    expect(waitResumeView(resume('environment_lost'), 2_000)).toMatchObject({
+      title: 'The saved environment is unavailable',
+      canResume: false,
+    })
+  })
 })

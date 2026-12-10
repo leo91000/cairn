@@ -124,7 +124,9 @@ impl Service {
         self.expire_attachment_uploads().await?;
         let side_open = self.side_question_chats().await?;
         let expiring = crate::environment_expiration::pending_runs(self).await?;
-        for chat in self.store.conversations().await? {
+        let chats = self.store.conversations().await?;
+        continuation::prune_wait_checks(&self.wait_checks, &chats);
+        for chat in chats {
             // Before anything holds the conversation (deletion, cleaning, a pending agent
             // switch): a stopped turn's side questions fail now.
             if side_open.contains(&chat.id) {
@@ -171,6 +173,12 @@ impl Service {
                     self.publish_steering(&chat, run, side_open.contains(&chat.id))
                         .await?;
                 }
+                // An announcement is advisory: it never holds up other conversations.
+                if chat.wakeup.is_some()
+                    && let Err(error) = self.chat_announce_blocked_wait(&chat, run).await
+                {
+                    tracing::warn!(chat_id = %chat.id, error = %error, "Blocked wait announcement unavailable");
+                }
                 continue;
             }
             let busy = run.as_ref().is_some_and(|run| {
@@ -187,7 +195,36 @@ impl Service {
                 continue;
             }
             let id = chat.id.clone();
-            if let Some(run) = run.as_ref().filter(|run| needs_attention(&chat, Some(run))) {
+            if chat.wakeup.is_some()
+                && let Some(previous) = run.as_ref().filter(|run| run["environmentExpired"] == true)
+            {
+                let (waiting, previous) = (chat.clone(), previous.clone());
+                if self
+                    .store
+                    .read(move |db| continuation::retirement_blocks_wait(db, &waiting, &previous))
+                    .await?
+                {
+                    continue;
+                }
+            }
+            // Stopping a turn to resume its wait preserves the unclaimed queue.
+            let ended = run
+                .as_ref()
+                .filter(|run| needs_attention(&chat, Some(run)))
+                .cloned();
+            let keeps_queue = match ended {
+                Some(ended) => {
+                    let chat = chat.clone();
+                    self.store
+                        .read(move |db| continuation::preserves_queue(db, &chat, &ended))
+                        .await?
+                }
+                None => false,
+            };
+            if let Some(run) = run
+                .as_ref()
+                .filter(|run| !keeps_queue && needs_attention(&chat, Some(run)))
+            {
                 self.chat_cancel_wait(&id).await?;
                 // Read first: an idle failed conversation needs no writer on each tick.
                 let (chat_id, ended) = (id.clone(), run.clone());

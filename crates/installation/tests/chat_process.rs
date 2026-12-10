@@ -41,6 +41,36 @@ fn prepare(root: &TempDir) -> PathBuf {
 }
 
 #[tokio::test]
+async fn replaying_a_turn_start_does_not_open_a_new_activity_boundary() {
+    let root = TempDir::new().unwrap();
+    let home = prepare(&root);
+    let config = config(&root);
+    let turn = plan(&root, "fixture:replayed-turn-start");
+    let (tx, mut rx) = mpsc::channel(64);
+    let task = tokio::spawn(async move {
+        chat_process::run(&config, &home, turn, tx, CancellationToken::new()).await
+    });
+    let events = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    })
+    .await
+    .unwrap();
+    task.await.unwrap().unwrap();
+    let activity: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event["type"] == "turn.started" || event["item"]["id"] == "tool-after-start"
+        })
+        .map(|event| text(event, "type"))
+        .collect();
+    assert_eq!(activity, ["turn.started", "item.started", "item.completed"]);
+}
+
+#[tokio::test]
 async fn fine_text_deltas_do_not_exhaust_the_native_output_budget() {
     check_text_stream_output_budget(false).await;
 }
@@ -1560,6 +1590,64 @@ async fn subagent_followups_clear_the_previous_report() {
         .unwrap();
     assert_eq!(last["item"]["status"], "in_progress");
     assert_eq!(last["item"]["result"], "");
+}
+
+#[tokio::test]
+async fn replayed_child_boundaries_do_not_reopen_or_settle_a_different_turn() {
+    let root = TempDir::new().unwrap();
+    let home = prepare(&root);
+    let config = config(&root);
+    let turn = plan(&root, "fixture:subagents-followup-replay");
+    let (tx, mut rx) = mpsc::channel(256);
+    let task = tokio::spawn(async move {
+        chat_process::run(&config, &home, turn, tx, CancellationToken::new()).await
+    });
+    let events = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    })
+    .await
+    .unwrap();
+    task.await.unwrap().unwrap();
+    let boundary = events
+        .iter()
+        .position(|event| event["item"]["id"] == "between-child-turns")
+        .unwrap();
+    let reopened: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| (event["item"]["run_started"] == true).then_some(index))
+        .collect();
+    let tool_start = events
+        .iter()
+        .position(|event| {
+            event["type"] == "item.started"
+                && text(&event["item"], "id").ends_with(":follow-up-tool")
+        })
+        .unwrap();
+    assert_eq!(reopened.len(), 1);
+    assert!(boundary < reopened[0] && reopened[0] < tool_start);
+    let tool_end = events
+        .iter()
+        .position(|event| {
+            event["type"] == "item.completed"
+                && text(&event["item"], "id").ends_with(":follow-up-tool")
+        })
+        .unwrap();
+    let child_id = &events[reopened[0]]["item"]["id"];
+    let settled = events
+        .iter()
+        .enumerate()
+        .skip(reopened[0] + 1)
+        .find_map(|(index, event)| {
+            (event["item"]["id"] == *child_id && event["item"]["status"] == "completed")
+                .then_some(index)
+        })
+        .unwrap();
+    assert!(tool_end < settled);
 }
 
 #[tokio::test]

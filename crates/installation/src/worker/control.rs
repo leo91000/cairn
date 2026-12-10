@@ -95,6 +95,49 @@ impl Worker {
         Ok(chat)
     }
 
+    /// Resumes a ready scheduled wait whose previous turn blocks it: stops that turn
+    /// through the ordinary stop fencing, then the conversation tick continues.
+    pub(crate) async fn resume_chat_wait_live(
+        self: &Arc<Self>,
+        s: &Service,
+        id: &str,
+        wakeup_id: &str,
+        authorize: crate::authorization::Authorization,
+    ) -> Result<Value> {
+        authorize.recheck().await?;
+        let worker = self.clone();
+        let jobs = s.accepted_jobs.clone();
+        let store = s.store.clone();
+        let publication = crate::plugins::operations::publication_cancellation();
+        let (id, wakeup_id) = (id.to_owned(), wakeup_id.to_owned());
+        // The store can commit even if the request disconnects. Keep the active
+        // turn fenced until its committed stop request has reached its worker.
+        tokio::spawn(async move {
+            let active = worker.active.lock().await;
+            authorize.recheck().await?;
+            let executing = active.keys().cloned().collect();
+            let (chat, stopping) = store
+                .transaction(move |db| {
+                    if publication.is_some_and(|token| token.is_cancelled()) {
+                        return Err(Error::conflict("Preparation was cancelled."));
+                    }
+                    authorize.authorize(db)?;
+                    resume_chat_wait_in(db, &id, &wakeup_id, &executing)
+                })
+                .await?;
+            if let Some(run) = stopping {
+                jobs.revoke_run(&run);
+                if let Some(cancel) = active.get(&run) {
+                    cancel.cancel();
+                }
+            }
+            worker.notify();
+            Ok(chat)
+        })
+        .await
+        .map_err(|_| Error::internal("Could not stop the turn to resume its wait."))?
+    }
+
     pub async fn resume(&self, s: &Service, id: &str) -> Result<Value> {
         self.resume_authorized(s, id, |_| Ok(())).await
     }
@@ -428,6 +471,94 @@ pub(crate) fn stop_chat_in(
     required(db.conversation_boundary(id)?, "Chat not found")
 }
 
+/// Stops the turn that blocks a ready scheduled wait, keeping the wait, its result, the
+/// session and workspace to continue once the stop is confirmed. Returns the conversation
+/// and the run to stop, unless nothing needs stopping.
+pub(crate) fn resume_chat_wait_in(
+    db: &Db<'_>,
+    id: &str,
+    wakeup_id: &str,
+    executing: &std::collections::HashSet<String>,
+) -> Result<(Value, Option<String>)> {
+    use cairn_contracts::ChatWaitResumeState;
+    let chat = crate::chats::conversation(db, id)?;
+    if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+        return Err(Error::conflict("This conversation has been deleted."));
+    }
+    if chat
+        .wakeup
+        .as_ref()
+        .is_none_or(|wakeup| wakeup.id != wakeup_id)
+    {
+        return Err(Error::conflict(
+            "This scheduled wait changed or already resumed. Refresh the conversation.",
+        ));
+    }
+    let run_id = required(chat.run_id.clone(), "Run not found")?;
+    let run = required(db.run(&run_id)?, "Run not found")?;
+    let time = now();
+    let state = crate::chats::continuation::resume_state(db, &chat, Some(&run), time)?;
+    // Project the acceptance against the same run and wakeup that the stop
+    // transaction sees. The scheduler may consume the wakeup after commit.
+    let view = || {
+        crate::chats::view(
+            db,
+            required(db.conversation_boundary(id)?, "Chat not found")?,
+        )
+    };
+    match state.as_ref().map(|state| state.state) {
+        Some(ChatWaitResumeState::Blocked) => {}
+        // A repeat may re-signal the same live turn without writing a new stop.
+        Some(ChatWaitResumeState::Stopping) => return Ok((view()?, Some(run_id))),
+        Some(ChatWaitResumeState::EnvironmentLost) => {
+            return Err(Error::conflict(
+                "The saved environment is unavailable. The scheduled wait's result is retained.",
+            ));
+        }
+        _ if crate::chats::continuation::ready(db, &chat, Some(&run), time)? => {
+            return Ok((view()?, None));
+        }
+        _ if chat.paused => {
+            return Err(Error::conflict(
+                "Resume the paused conversation before resuming its scheduled wait.",
+            ));
+        }
+        Some(ChatWaitResumeState::WaitingForTurn) => {
+            return Err(Error::conflict(
+                "The current turn is still active, runs a managed job or holds input it took. Wait for it to end, or stop it.",
+            ));
+        }
+        None => {
+            return Err(Error::conflict(
+                "This scheduled wait has no result yet, or its turn is not blocking it.",
+            ));
+        }
+    }
+    let agent = required(db.agent_snapshot(&chat.agent_id)?, "Agent not found")?;
+    crate::chats::require_workspace_access(&run, &agent)?;
+    let idle_ms = time.saturating_sub(state.as_ref().map_or(time, |state| state.idle_since));
+    crate::chats::continuation::request_takeover(db, &chat, &run, time)?;
+    request_turn_stop(db, &run_id, executing.contains(&run_id), Stop::Takeover)?;
+    db.event(
+        &run_id,
+        &EventKind::Status,
+        "Stopping the unresponsive turn to resume the scheduled wait",
+        None,
+    )?;
+    db.audit(
+        "chat.wait.takeover",
+        &json!({ "chatId": id, "runId": run_id, "wakeupId": wakeup_id, "idleMs": idle_ms }),
+    )?;
+    tracing::warn!(
+        chat_id = id,
+        run_id = %run_id,
+        wakeup_id,
+        idle_ms,
+        "Stopping a turn that blocks its ready scheduled wait"
+    );
+    Ok((view()?, Some(run_id)))
+}
+
 fn can_cancel(db: &Db<'_>, run: &cairn_contracts::RunState, executing: bool) -> Result<bool> {
     if run.status.is_active() || native_cleanup_pending_in(db, run)? {
         return Ok(true);
@@ -462,11 +593,24 @@ fn pause_conversation(db: &Db<'_>, run: &str) -> Result<()> {
 }
 
 fn request_cancel(db: &Db<'_>, id: &str, is_active: bool) -> Result<()> {
+    request_turn_stop(db, id, is_active, Stop::Cancel)
+}
+
+/// What else a stop ends: an ordinary stop cancels the scheduled wait and pauses the
+/// conversation; a takeover stops only the turn that blocks its explicitly resumed wait.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Cancel,
+    Takeover,
+}
+
+fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Result<()> {
     crate::environment_expiration::cancel_continuation_in(db, id)?;
     crate::chats::coding_agent::cancel_in(db, id)?;
-    let run = required(db.run_state(id)?, "Run not found")?;
-    let waiting = crate::chats::continuation::cancel_for_run(db, id)?;
-    if !can_cancel(db, &run, is_active)? {
+    let record = required(db.run_record(id)?, "Run not found")?;
+    let run = &record.state;
+    let waiting = stop == Stop::Cancel && crate::chats::continuation::cancel_for_run(db, id)?;
+    if !can_cancel(db, run, is_active)? {
         if waiting || crate::environment_expiration::pending(db, id)? {
             pause_conversation(db, id)?;
             return db.audit("run.wakeup.cancelled", &json!({ "id": id }));
@@ -483,12 +627,25 @@ fn request_cancel(db: &Db<'_>, id: &str, is_active: bool) -> Result<()> {
             ..Default::default()
         },
     )?;
-    pause_conversation(db, id)?;
-    let recover_managed_antigravity = !is_active
-        && run.status == RunStatus::Running
-        && RunCheckpoint::load_in(db, id)?
-            .is_some_and(|saved| saved.managed() && saved.antigravity_controller_turn.is_some());
-    if recover_managed_antigravity {
+    if stop == Stop::Cancel {
+        pause_conversation(db, id)?;
+    }
+    let running_without_owner = !is_active && run.status == RunStatus::Running;
+    let checkpoint = if running_without_owner || record.boundary["waitInputId"].is_string() {
+        RunCheckpoint::load_in(db, id)?
+    } else {
+        None
+    };
+    let claimed_wait = checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.wait_launch_claimed(&record.boundary));
+    let recover_unowned_execution = running_without_owner
+        && checkpoint.as_ref().is_some_and(|saved| {
+            ((stop == Stop::Takeover || claimed_wait)
+                && (saved.runner_id().is_some() || saved.process().is_some()))
+                || (saved.managed() && saved.antigravity_controller_turn.is_some())
+        });
+    if recover_unowned_execution {
         // A relay can accept Stop before this manager has restored its worker
         // owners. Leave fencing and settlement to recovery.
         db.change_run(
@@ -505,19 +662,45 @@ fn request_cancel(db: &Db<'_>, id: &str, is_active: bool) -> Result<()> {
         let patch = crate::runs::RunChanges {
             status: Some(RunStatus::Cancelled),
             finished_at: Some(Some(now())),
-            summary: Some(("Cancelled before execution.").to_owned()),
+            resume_available: claimed_wait.then_some(false),
+            summary: Some(
+                if stop == Stop::Takeover {
+                    "Stopped to resume the scheduled wait."
+                } else if claimed_wait {
+                    super::checkpoint::WAIT_CONTINUATION_UNCERTAIN_MESSAGE
+                } else {
+                    "Cancelled before execution."
+                }
+                .to_owned(),
+            ),
             retry: Some(None),
             ..Default::default()
         };
         db.change_run(id, patch)?;
         // A run waiting for an automatic retry shows the stop in its conversation; a wait's
-        // own card already shows its cancellation.
-        if run
-            .retry
-            .as_ref()
-            .is_some_and(|r| r.next_attempt_at.is_some())
+        // own card already shows its cancellation. A takeover ends the stopped turn as the
+        // worker would, so every observer sees that turn end the same way.
+        if stop == Stop::Takeover
+            || crate::chats::continuation::launched_wakeup(db, id)?
+            || run
+                .retry
+                .as_ref()
+                .is_some_and(|r| r.next_attempt_at.is_some())
         {
-            db.event(id, &EventKind::Status, RunStatus::Cancelled.as_str(), None)?;
+            let payload = if stop == Stop::Takeover {
+                crate::chats::continuation::stop_event_payload(
+                    db,
+                    &required(db.run(id)?, "Run not found")?,
+                )?
+            } else {
+                None
+            };
+            db.event(
+                id,
+                &EventKind::Status,
+                RunStatus::Cancelled.as_str(),
+                payload.as_ref(),
+            )?;
         }
     }
     db.audit("run.cancelled", &json!({ "id": id }))
@@ -579,7 +762,9 @@ fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint
 pub(crate) fn has_saved_work_resume(db: &Db<'_>, run: &Value, state: &RunState) -> Result<bool> {
     let checkpoint = RunCheckpoint::load_in(db, &state.id)?;
     if checkpoint.as_ref().is_some_and(|saved| {
-        saved.antigravity_replay_refused_for(run) || saved.native_replay_refused()
+        saved.antigravity_replay_refused_for(run)
+            || saved.native_replay_refused()
+            || saved.wait_launch_claimed(run)
     }) {
         return Ok(false);
     }
@@ -626,6 +811,14 @@ pub(crate) fn requeue(
         ));
     }
     let checkpoint = RunCheckpoint::load_in(db, id)?;
+    if checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.wait_launch_claimed(&run))
+    {
+        return Err(Error::conflict(
+            super::checkpoint::WAIT_CONTINUATION_UNCERTAIN_MESSAGE,
+        ));
+    }
     if checkpoint
         .as_ref()
         .is_some_and(RunCheckpoint::native_replay_refused)
@@ -1344,6 +1537,124 @@ use crate::run_fixture::DbRunFixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_resume_response_keeps_the_accepted_stop_snapshot_after_the_wait_is_consumed() {
+        use crate::config::MAIN_AGENT_ID;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        let accepted = store
+            .transaction(|db| {
+                let run = db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "running",
+                    "chatExecution": { "messageId": "turn", "text": "Check the job", "attachments": [] },
+                    "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } },
+                }))?;
+                db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+                let idle = now() - 11 * 60_000;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run", "agentId": MAIN_AGENT_ID,
+                    "wakeup": {
+                        "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 60,
+                        "createdAt": idle, "wakeAt": idle + 60_000,
+                    },
+                }))?;
+                let (accepted, stopping) =
+                    resume_chat_wait_in(db, "chat", "wake", &std::collections::HashSet::new())?;
+                assert_eq!(stopping.as_deref(), Some("run"));
+                Ok(accepted)
+            })
+            .await
+            .unwrap();
+        let continued = store
+            .transaction(|db| {
+                db.save_wakeup("chat", None)?;
+                db.change_run("run", crate::runs::RunChanges {
+                    status: Some(RunStatus::Queued),
+                    cancel_requested_at: Some(None),
+                    boundary: Some(json!({
+                        "chatExecution": { "messageId": "wake", "text": "Continue", "attachments": [] },
+                    })),
+                    ..Default::default()
+                })?;
+                crate::chats::view(db, db.conversation_boundary("chat")?.unwrap())
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(accepted["status"], "cancelled");
+        assert_eq!(accepted["wakeup"]["id"], "wake");
+        assert_eq!(accepted["waitResume"]["state"], "stopping");
+        assert_eq!(continued["status"], "queued");
+        assert!(continued["wakeup"].is_null());
+        assert!(continued["waitResume"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_resume_request_still_signals_its_committed_stop() {
+        use crate::config::MAIN_AGENT_ID;
+
+        let root = tempfile::tempdir().unwrap();
+        let s = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        s.store
+            .transaction(|db| {
+                let agent = db.agent_snapshot(MAIN_AGENT_ID)?.unwrap();
+                db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "running",
+                    "chatExecution": { "messageId": "turn", "text": "Check the job", "attachments": [] },
+                    "snapshot": { "agent": agent },
+                }))?;
+                let idle = now() - 11 * 60_000;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run", "agentId": MAIN_AGENT_ID,
+                    "wakeup": {
+                        "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 60,
+                        "createdAt": idle, "wakeAt": idle + 60_000,
+                    },
+                }))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        s.worker
+            .active
+            .lock()
+            .await
+            .insert("run".into(), token.clone());
+
+        let (entered, in_transaction) = tokio::sync::oneshot::channel();
+        let (release, allow_commit) = std::sync::mpsc::channel();
+        let request = tokio::spawn({
+            let s = s.clone();
+            async move {
+                let authorize = crate::authorization::Authorization::once(move |_| {
+                    entered.send(()).unwrap();
+                    allow_commit.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                });
+                s.worker
+                    .resume_chat_wait_live(&s, "chat", "wake", authorize)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), in_transaction)
+            .await
+            .unwrap()
+            .unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+            .await
+            .expect("A committed stop must signal the worker without its caller");
+        let stopped = s.store.run("run").await.unwrap();
+        assert!(stopped["cancelRequestedAt"].is_number());
+    }
 
     #[tokio::test]
     async fn manual_resume_cannot_resubmit_an_unconfirmed_antigravity_turn() {

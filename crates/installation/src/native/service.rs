@@ -780,7 +780,11 @@ impl Controller {
             } else if !self.leased(id).await {
                 Some((
                     "lease_expired",
-                    Error::conflict("Native execution lease is missing or expired."),
+                    Error::coded(
+                        409,
+                        crate::runner::START_LEASE_EXPIRED,
+                        "Native execution lease is missing or expired.",
+                    ),
                 ))
             } else {
                 None
@@ -974,7 +978,9 @@ impl Controller {
         }
         self.require_unstarted(id)?;
         if !self.leased(id).await {
-            return Err(Error::conflict(
+            return Err(Error::coded(
+                409,
+                crate::runner::START_LEASE_EXPIRED,
                 "Native execution lease is missing or expired.",
             ));
         }

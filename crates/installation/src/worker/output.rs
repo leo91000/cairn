@@ -40,6 +40,7 @@ struct StartRejection {
     capacity: bool,
     native_preparation: bool,
     native_workspace: bool,
+    input_not_dispatched: bool,
 }
 
 pub(super) fn record_workspace_start_refusal(
@@ -64,6 +65,7 @@ pub(super) fn record_workspace_start_refusal(
         capacity: true,
         native_preparation: true,
         native_workspace: true,
+        input_not_dispatched: true,
     };
     record_start_rejection(saved, db, id, rejection)
 }
@@ -83,13 +85,22 @@ fn record_start_rejection(
         && rejection.attempt.antigravity_adapter
         && saved.managed()
         && saved.launched_turn.as_deref() == Some(message_id);
-    let workspace_refused = rejection.native_workspace
-        && saved
-            .prepared()
-            .is_some_and(|plan| plan["backend"] == "native")
+    // The controller can refuse the new native admission before dispatching
+    // a staged wait, even if a previous turn already used this conversation.
+    let native_plan = saved
+        .prepared()
+        .is_some_and(|plan| plan["backend"] == "native");
+    let staged_wait = saved.managed() && run["waitInputId"].as_str() == Some(message_id);
+    let wait_start_refused = staged_wait && rejection.input_not_dispatched;
+    if wait_start_refused && saved.start_rejected == Some(true) {
+        return Ok(());
+    }
+    let input_refused = ((native_plan && rejection.native_workspace) || wait_start_refused)
         && saved.launched_turn.as_deref() == Some(message_id);
     let recovered_deadline = match saved.native_resume {
-        Some(super::checkpoint::NativeResume::Dispatched { deadline }) if workspace_refused => {
+        Some(super::checkpoint::NativeResume::Dispatched { deadline })
+            if native_plan && input_refused =>
+        {
             Some(deadline)
         }
         _ => None,
@@ -115,7 +126,11 @@ fn record_start_rejection(
             paid.provider_cause.is_some() && saved.runner_id() == Some(paid.attempt.as_str())
         });
 
-    saved.start_rejected = Some(!rejection.attempt.antigravity_adapter || rejection.capacity);
+    saved.start_rejected = Some(if staged_wait {
+        saved.start_rejected == Some(true) || wait_start_refused
+    } else {
+        !rejection.attempt.antigravity_adapter || rejection.capacity
+    });
     saved.native_preparation_refused_at = (recovered_deadline.is_some()
         || (first_rejected
             && rejection.capacity
@@ -129,7 +144,7 @@ fn record_start_rejection(
     if paid_retry_rejected {
         saved.antigravity_paid_turn = None;
     }
-    if first_rejected || workspace_refused {
+    if first_rejected || input_refused {
         saved.launched = Some(rejection.attempt.previously_launched);
     }
     if let Some(deadline) = recovered_deadline {
@@ -137,7 +152,7 @@ fn record_start_rejection(
             deadline,
         }));
     } else if first_rejected
-        || workspace_refused
+        || input_refused
         || (canonical_antigravity && saved.launched_turn_before.is_some())
     {
         // Keep any earlier launch of this same input intact.
@@ -575,6 +590,7 @@ pub(super) async fn record(
             capacity: event["capacityRejection"] == true,
             native_preparation: event["nativePreparationRefusal"] == true,
             native_workspace: event["nativeWorkspaceRefusal"] == true,
+            input_not_dispatched: event["inputNotDispatched"] == true,
         };
         let id = id.to_owned();
         checkpoint
@@ -626,6 +642,13 @@ pub(super) async fn record(
         } else {
             run_output::payload(&event, secrets)
         };
+        let tool_structure_lost = crate::chats::wait_activity::tool_structure_lost(&event, &stored);
+        if let Some(fields) = stored.as_object_mut() {
+            fields.remove("waitToolStructureLost");
+            if tool_structure_lost {
+                fields.insert("waitToolStructureLost".into(), true.into());
+            }
+        }
         // Cut once redacted, so a cut cannot expose part of a secret.
         if let Some(message) = stored["message"]
             .as_str()
@@ -731,6 +754,16 @@ async fn handle_chat_control(
             s.side_questions_compacting(id, event["compacting"] != false)
                 .await?;
         }
+        "chat.background_tasks" | "chat.unprojected_tools" => {
+            let field = if event["type"] == "chat.unprojected_tools" {
+                "providerUnfinishedTools"
+            } else {
+                "providerBackgroundTasks"
+            };
+            let mut boundary = json!({});
+            boundary[field] = json!({ "active": event["active"] == true, "changedAt": now() });
+            s.store.update_run_boundary(id, boundary).await?;
+        }
         // Answers come from the live context, which can hold output Cairn masks elsewhere.
         "chat.side.answered" | "chat.side.failed" => {
             // Keep protocol identity intact when a secret overlaps its type or UUID.
@@ -832,6 +865,7 @@ async fn store_event(
         // still owns a Running run. Commit closure with the terminal frame itself.
         let boundary = changes.boundary.get_or_insert_with(|| json!({}));
         boundary["sideQuestionsClosed"] = json!(true);
+        boundary["providerTurnTerminal"] = json!(true);
         changed = true;
     }
     let antigravity_unavailable_session = antigravity_adapter
@@ -869,6 +903,7 @@ async fn store_event(
                         || event["error"]["code"] == crate::antigravity::PREFLIGHT_FAILED_CODE),
                 antigravity_probe_failed,
                 completed,
+                finalizing: completed || provider_failure || controller_failure,
                 progress_complete: super::progress::same_semantics(event, stored),
                 last_message: message,
             },

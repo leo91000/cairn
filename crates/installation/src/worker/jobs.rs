@@ -80,7 +80,7 @@ const UNSETTLED: &str = "(outcome IS NULL OR json_extract(outcome,'$.state')='ru
 
 const CACHED_RECEIPT_READ_BUDGET: Duration = Duration::from_secs(2);
 
-pub(super) fn has_pending_job(db: &Db<'_>, run: &str, attempt: Option<&str>) -> Result<bool> {
+pub(crate) fn has_pending_job(db: &Db<'_>, run: &str, attempt: Option<&str>) -> Result<bool> {
     Ok(db.0.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM background_jobs
@@ -120,7 +120,9 @@ pub(crate) fn result_before(
     let value: Option<String> =
         db.0.query_row(
             "SELECT outcome FROM background_jobs WHERE run_id=?1 AND job_id=?2
-             AND (?3 IS NULL OR coalesce(json_extract(outcome,'$.receiptObservedAt') <= ?3, 1))",
+             AND (?3 IS NULL OR coalesce(
+                coalesce(json_extract(outcome,'$.receiptObservedAt'), json_extract(outcome,'$.observedAt')) <= ?3, 1
+             ))",
             rusqlite::params![text(run, "id"), job, deadline],
             |row| row.get(0),
         )
@@ -280,11 +282,7 @@ pub(super) async fn refresh_redacted(
                     _ => return Err(Error::bad_gateway("Invalid job observation.")),
                 }
             };
-        let native_receipt = matches!(outcome, Outcome::Finished { .. })
-            && current
-                .as_ref()
-                .is_some_and(|saved| saved.native_execution(run));
-        let (_settlement, observed_at) = if native_receipt {
+        let (_settlement, observed_at) = if !matches!(outcome, Outcome::Running) {
             let (guard, observed_at) = s.worker.lock_job_receipts(text(run, "id")).await;
             (Some(guard), Some(observed_at))
         } else {
@@ -325,6 +323,8 @@ fn persist_observed_outcome(
                     WHEN ?6 IS NOT NULL AND json_extract(?1,'$.state')='finished'
                         THEN json_set(?1,'$.receiptObservedAt',
                             coalesce(json_extract(outcome,'$.receiptObservedAt'), ?6))
+                    WHEN ?6 IS NOT NULL AND json_extract(?1,'$.state')='unknown'
+                        THEN json_set(?1,'$.observedAt', ?6)
                     ELSE ?1 END
                  WHERE job_id=?2 AND attempt_id=?3 AND run_id=?4 AND {UNSETTLED}
                  RETURNING outcome"
@@ -334,7 +334,7 @@ fn persist_observed_outcome(
         )
         .optional()?;
     if let Some(value) = updated {
-        record_recovery_activity(db, run, job, &value)?;
+        record_job_observation(db, run, job, &value)?;
     }
     Ok(())
 }
@@ -520,14 +520,15 @@ fn safe_outcome(
     serde_json::to_string(&outcome).map_err(Error::from)
 }
 
-fn record_recovery_activity(db: &Db<'_>, run: &str, job: &str, value: &str) -> Result<()> {
+fn record_job_observation(db: &Db<'_>, run: &str, job: &str, value: &str) -> Result<()> {
+    let outcome: Outcome = serde_json::from_str(value)?;
     // Keep final evidence visible when an earlier wakeup returned Pending
     // or the provider cannot write to its home after a hard failure.
     if let Outcome::Finished {
         disk_recovery: Some(recovery),
         ..
-    } = serde_json::from_str(value)?
-        && recovery != DiskRecovery::Pending
+    } = &outcome
+        && recovery != &DiskRecovery::Pending
     {
         let message = recovery.message();
         db.event(
@@ -539,12 +540,24 @@ fn record_recovery_activity(db: &Db<'_>, run: &str, job: &str, value: &str) -> R
             })),
         )?;
     }
+    if !matches!(
+        outcome,
+        Outcome::Running
+            | Outcome::Finished {
+                disk_recovery: Some(DiskRecovery::Pending),
+                ..
+            }
+    ) {
+        crate::waits::record_any_job_observation(db, run, job)?;
+    }
     Ok(())
 }
 
 /// Call inside the same transaction that retires the attempt.
 pub(crate) fn unknown(db: &Db<'_>, run: &str, attempt: &str, reason: &str) -> Result<()> {
-    let outcome = serde_json::to_string(&json!({ "state": "unknown", "message": reason }))?;
+    let outcome = serde_json::to_string(&json!({
+        "state": "unknown", "message": reason, "observedAt": crate::config::now(),
+    }))?;
     let updated =
         db.0.prepare(&format!(
             "UPDATE background_jobs SET outcome=CASE
@@ -557,7 +570,7 @@ pub(crate) fn unknown(db: &Db<'_>, run: &str, attempt: &str, reason: &str) -> Re
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (job, value) in updated {
         if let Some(job) = job {
-            record_recovery_activity(db, run, &job, &value)?;
+            record_job_observation(db, run, &job, &value)?;
         }
     }
     Ok(())
@@ -655,6 +668,101 @@ pub(super) async fn reserve_many(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_any_wait_freezes_the_first_receipt_before_the_next_scheduler_tick() {
+        use crate::run_fixture::DbRunFixture;
+
+        const FIRST: &str = "77d595dc-97b7-4c13-923d-e163baf49ea8";
+        const SECOND: &str = "85836c4f-b1d8-4ed1-bf5d-7415ac54b801";
+        for paused in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let store = crate::store::Store::open(root.path()).unwrap();
+            store
+                .transaction(move |db| {
+                    let agent_id = crate::config::MAIN_AGENT_ID;
+                    let profile = crate::agent_fixture::profile(json!({ "id": agent_id }))?;
+                    db.save_agent(&profile)?;
+                    let agent = db.agent_snapshot(agent_id)?.unwrap();
+                    db.add_run_fixture(&json!({
+                        "id": "run", "taskId": "chat", "status": "running",
+                        "chatExecution": { "messageId": "turn" },
+                        "snapshot": { "agent": agent },
+                    }))?;
+                    let time = crate::config::now();
+                    db.save_conversation_boundary(&json!({
+                        "id": "chat", "runId": "run", "agentId": agent_id, "paused": paused,
+                        "wakeup": {
+                            "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 60,
+                            "createdAt": time, "wakeAt": time + 60_000,
+                            "condition": { "type": "group", "mode": "any", "conditions": [
+                                { "type": "job_finished", "jobId": FIRST },
+                                { "type": "job_finished", "jobId": SECOND },
+                            ] },
+                            "members": [{}, {}],
+                        },
+                    }))?;
+                    for (request, job) in [("first", FIRST), ("second", SECOND)] {
+                        db.0.execute(
+                            "INSERT INTO background_jobs VALUES(?,'run','attempt',?,'hash',NULL)",
+                            [request, job],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+
+            for job in [FIRST, SECOND] {
+                store
+                    .transaction(move |db| {
+                        let value = json!({
+                            "state": "finished", "receipt": {
+                                "exitCode": 0, "elapsedMs": 1, "stopped": false, "timedOut": false,
+                                "logTail": "Job complete", "logTruncated": false,
+                            },
+                        });
+                        persist_observed_outcome(
+                            db,
+                            "run",
+                            job,
+                            "attempt",
+                            &value.to_string(),
+                            false,
+                            Some(crate::config::now()),
+                        )
+                    })
+                    .await
+                    .unwrap();
+            }
+
+            store
+                .read(|db| {
+                    let wakeup = db.wakeup(true, "chat")?.unwrap();
+                    let snapshot = wakeup
+                        .progress
+                        .observation
+                        .expect("the first receipt settled the group");
+                    let members = snapshot.members.unwrap();
+                    assert_eq!(
+                        members[0].result.as_ref().unwrap().job_id.as_deref(),
+                        Some(FIRST)
+                    );
+                    assert!(members[1].result.is_none());
+                    let second = result(db, &json!({ "id": "run" }), SECOND, false)?.unwrap();
+                    assert_eq!(second.job_id.as_deref(), Some(SECOND));
+                    let events: i64 = db.0.query_row(
+                        "SELECT count(*) FROM events WHERE run_id='run' AND type='chat.wait_ready'",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(events, 1);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+    }
 
     #[test]
     fn receipt_publication_uses_current_history_and_omits_raw_truncated_fragments() {
@@ -771,6 +879,47 @@ mod tests {
         drop(blocking_write);
         let (_receipt, accepted_at) = queued.await;
         assert!(accepted_at <= cutoff);
+    }
+
+    #[tokio::test]
+    async fn unknown_job_outcomes_preserve_the_observation_deadline() {
+        use crate::run_fixture::DbRunFixture;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let run = db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "task", "status": "running",
+                }))?;
+                let fenced = crate::config::id();
+                let polled = crate::config::id();
+                db.0.execute(
+                    "INSERT INTO background_jobs VALUES('fenced','run','old',?,'fixture',NULL),
+                        ('polled','run','current',?,'fixture',NULL)",
+                    [&fenced, &polled],
+                )?;
+                let deadline = crate::config::now() - 1_000;
+                unknown(db, "run", "old", "The controller was lost.")?;
+                persist_observed_outcome(
+                    db,
+                    "run",
+                    &polled,
+                    "current",
+                    &serde_json::to_string(&Outcome::Unknown {
+                        message: "The controller could not report a receipt.".into(),
+                    })?,
+                    false,
+                    Some(crate::config::now()),
+                )?;
+                for job in [&fenced, &polled] {
+                    assert_eq!(result(db, &run, job, false)?.unwrap().state, "unavailable");
+                    assert!(result_before(db, &run, job, false, Some(deadline))?.is_none());
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

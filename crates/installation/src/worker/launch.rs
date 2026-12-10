@@ -114,10 +114,17 @@ async fn execute_inner(
         let mut resume = execution.resume_session(&workspace).await?;
         timing.finish();
         let mut log_total = 0;
+        let mut replacing_account = false;
         loop {
-            match Box::pin(execution.attempt(&mut workspace, resume.as_deref(), &mut log_total))
-                .await?
-            {
+            let next = Box::pin(execution.attempt(
+                &mut workspace,
+                resume.as_deref(),
+                &mut log_total,
+                replacing_account,
+            ))
+            .await?;
+            replacing_account = matches!(next, Attempt::Resume(_));
+            match next {
                 Attempt::Finished => return Ok(()),
                 Attempt::Held => {
                     if !Box::pin(execution.wait_for_next_turn(&mut workspace)).await? {
@@ -225,6 +232,7 @@ struct Launch {
     binary: String,
     args: Vec<String>,
     prompt: String,
+    wait_input: Option<crate::chats::continuation::WaitInputAuthorization>,
 }
 
 #[derive(Default)]
@@ -268,6 +276,8 @@ struct RunnerPlan<'a> {
     runtime_id: &'a Value,
     storage: RunnerStorage<'a>,
     chat: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_input_authorization: Option<&'a crate::chats::continuation::WaitInputAuthorization>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requires_project_archives: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -481,6 +491,9 @@ impl Execution<'_> {
             boundary: Some(json!({
                 "sideQuestions": null,
                 "sideQuestionsCompacting": null,
+                "providerBackgroundTasks": null,
+                "providerUnfinishedTools": null,
+                "providerTurnTerminal": null,
                 "sideQuestionsClosed": null,
             })),
             ..Default::default()
@@ -948,6 +961,7 @@ impl Execution<'_> {
         workspace: &mut Workspace,
         resume: Option<&str>,
         log_total: &mut usize,
+        replacing_account: bool,
     ) -> Result<Attempt> {
         let s = self.s;
         self.attempt_id = crate::config::id();
@@ -991,6 +1005,7 @@ impl Execution<'_> {
             binary: adapter.binary(&s.config).to_owned(),
             args: Vec::new(),
             prompt: self.prompt(resume).await?,
+            wait_input: None,
         };
         self.observation = match self.account.as_ref() {
             Some(account) => {
@@ -1034,6 +1049,17 @@ impl Execution<'_> {
             } else {
                 None
             };
+            if replacing_account {
+                // The replacement's route announcement belongs to the new attempt.
+                s.store
+                    .event(
+                        &self.id,
+                        &EventKind::Status,
+                        "Starting the replacement provider attempt",
+                        Some(json!({ "attempt": true })),
+                    )
+                    .await?;
+            }
             let chat = self.chat_plan(workspace, resume, &mut launch).await?;
             let paid_retry = chat["antigravityRetryAuthorized"] == true;
             let manual_antigravity_resume = chat["antigravityManualResume"] == true;
@@ -1053,6 +1079,7 @@ impl Execution<'_> {
                 log_total,
                 paid_retry,
                 manual_antigravity_resume,
+                replacing_account,
             ))
             .await?;
             let receipt =
@@ -1261,6 +1288,14 @@ impl Execution<'_> {
         if let Some(session) = session.as_ref()
             && self.may_switch_account(&exit)
         {
+            if saved.wait_launch_claimed(self.run) {
+                let account = self.account.as_ref().unwrap();
+                let model = text(&self.run["snapshot"]["agent"], "model");
+                s.accounts.exhausted(s, &account.account_id, model).await?;
+                return Err(Error::conflict(
+                    "Provider account exhausted before the wait continuation finished. Check its effects before repeating any work.",
+                ));
+            }
             if has_live_environment(&saved, self.retained, &workspace.env) {
                 // A failed provider turn must not implicitly replay jobs or
                 // resume a controller that account rotation would fence.

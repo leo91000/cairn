@@ -909,7 +909,7 @@ pub(crate) fn run_timeline(
     use cairn_contracts::{TimelineContent, TimelineCursor, TimelineEntryPage, TimelinePreview};
     const PREVIEW_BYTES: usize = 1024;
     let (first, newest) = crate::live::event_bounds(db, run)?;
-    let history = format!("v2:{run}:{first}");
+    let history = crate::live::history_token(db, run, first)?;
     let changes = input.changes.as_ref();
     if changes.is_some_and(|cursor| cursor.history != history || cursor.revision > newest) {
         return Err(Error::conflict(
@@ -1055,7 +1055,7 @@ pub(crate) fn run_history(db: &Db<'_>, id: &str, after: i64) -> Result<Value> {
     let history = cairn_contracts::RunHistoryOutput {
         run,
         events,
-        history: format!("v2:{id}:{first}"),
+        history: crate::live::history_token(db, id, first)?,
         next_after: next,
         has_more: newest > next,
     };
@@ -1095,7 +1095,12 @@ pub(crate) fn read_run_content(
             .find(|event| event.id == event_id);
         // Keep the stored payload as RawValue: reading every chunk must not rebuild
         // a potentially huge nested JSON object just to serialize it again.
-        serde_json::to_string(&required(event, "Event not found in this run")?)?
+        let event = required(event, "Event not found in this run")?;
+        if let Some(retired) = crate::chats::continuation::read_retired_receipts(db, id, &event)? {
+            serde_json::to_string(&retired)?
+        } else {
+            serde_json::to_string(&event)?
+        }
     } else {
         serde_json::to_string(&required(db.run_view(id)?, "Run not found")?)?
     };

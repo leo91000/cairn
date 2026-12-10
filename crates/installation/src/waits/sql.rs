@@ -277,7 +277,9 @@ impl Db<'_> {
         self.0.execute_batch("SAVEPOINT durable_wait_write")?;
         let before = self.0.total_changes();
         let discarded_before = self.discarded_change_count()?;
-        let result = self.write_wakeup(chat_id, wakeup);
+        let result = self
+            .write_wakeup(chat_id, wakeup)
+            .and_then(|()| crate::chats::wait_activity::bind(self, chat_id, wakeup));
         match result {
             Ok(()) => {
                 self.0.execute_batch("RELEASE durable_wait_write")?;

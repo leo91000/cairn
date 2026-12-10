@@ -603,7 +603,9 @@ async fn record_failure_for_revision(
                 saved.fence_unobserved_antigravity_stop(turn);
             }
             let native_uncertain = saved.native_resume_uncertain();
-            let replay_refused = saved.antigravity_replay_refused(turn) || saved.native_replay_refused();
+            let replay_refused = saved.antigravity_replay_refused(turn)
+                || saved.native_replay_refused()
+                || saved.wait_launch_claimed(&run.boundary);
             let message = if cancelled && replay_refused {
                 "Run stopped. Send a new message to continue."
             } else if cancelled {
@@ -633,6 +635,12 @@ async fn record_failure_for_revision(
                 saved.pending_native_start_error = Some(message.to_owned());
             } else {
                 db.event(&id, &kind, message, None)?;
+            }
+            // Managed executions publish this boundary when their fence settles.
+            if cancelled && !needs_fence {
+                let run = crate::error::required(db.run(&id)?, "Run not found")?;
+                let payload = crate::chats::continuation::stop_event_payload(db, &run)?;
+                db.event(&id, &EventKind::Status, RunStatus::Cancelled.as_str(), payload.as_ref())?;
             }
             Ok(None)
         })
