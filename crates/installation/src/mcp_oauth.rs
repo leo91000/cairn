@@ -178,7 +178,8 @@ async fn resource_document(
 /// MCP SDKs do (`checkResourceAllowed`): Slack names `https://mcp.slack.com` for its
 /// `/mcp` endpoint. The resource must be spelled canonically, without a query, and its
 /// path must end on a segment boundary of the endpoint path, so `/api` covers `/api/mcp`
-/// but not `/api-other` and another scheme, host or port never matches.
+/// but not `/api-other`, `/mcp/` does not cover `/mcp`, and another scheme, host or port
+/// never matches.
 fn resource_covers(resource: &str, endpoint: &str) -> bool {
     let (Ok(resource_url), Ok(endpoint_url)) =
         (url::Url::parse(resource), url::Url::parse(endpoint))
@@ -205,7 +206,10 @@ fn resource_covers(resource: &str, endpoint: &str) -> bool {
             format!("{path}/")
         }
     };
-    with_slash(endpoint_url.path()).starts_with(&with_slash(resource_url.path()))
+    let resource_path = resource_url.path();
+    let endpoint_path = endpoint_url.path();
+    resource_path.len() <= endpoint_path.len()
+        && with_slash(endpoint_path).starts_with(&with_slash(resource_path))
 }
 
 /// Try advertised metadata first. Without an advertised URL, validate each
@@ -248,9 +252,8 @@ async fn protected_resource(
     if candidate.is_ok() || metadata_url == root {
         return candidate;
     }
-    let root_with_slash = format!("{origin}/");
-    let fallback =
-        resource_document(server, &root, origin, Some(&root_with_slash), authorize).await;
+    // The origin-level document may name the origin or any other enclosing location.
+    let fallback = resource_document(server, &root, probe_url, None, authorize).await;
     if fallback
         .as_ref()
         .is_err_and(network::requires_private_network)
