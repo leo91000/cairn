@@ -240,7 +240,7 @@ async fn run_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result
             let status = input.query.get("status").cloned();
             let task = input.query.get("taskId").cloned();
             s.store
-                .read(move |db| {
+                .read_snapshot(move |db| {
                     let mut runs =
                         db.runs(status.as_deref(), task.as_deref(), limit, offset, false)?;
                     for run in &mut runs {

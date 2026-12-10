@@ -1987,10 +1987,13 @@ mod background_wait_tests {
             let result = current_observation(db, &run, &wakeup, 1000)?.unwrap();
             assert_eq!(result.state, "completed");
             assert!(result.display.unwrap().detail.contains("Exit 101"));
+            let second_job = crate::config::id();
+            db.0.execute("INSERT INTO background_jobs VALUES('second',?,'attempt',?,'hash',NULL)",
+                rusqlite::params![id, second_job])?;
             wakeup.condition = Some(WaitCondition::Group {
                 mode: "all".into(),
                 conditions: vec![WaitCondition::JobFinished { job_id: job.to_owned() },
-                    WaitCondition::Delay { seconds: 100 }],
+                    WaitCondition::JobFinished { job_id: second_job.clone() }],
             });
             let result = current_observation(db, &run, &wakeup, 1000)?.unwrap();
             assert_eq!(result.state, "timed_out");
@@ -1998,16 +2001,16 @@ mod background_wait_tests {
             assert!(members[0].result.as_ref().unwrap().message.as_ref().unwrap().contains("checking the workspace quota"));
             assert!(members[1].result.is_none());
 
-            wakeup.condition = Some(WaitCondition::Group {
-                mode: "all".into(),
-                conditions: vec![WaitCondition::JobFinished { job_id: job.to_owned() },
-                    WaitCondition::Delay { seconds: 1 }],
-            });
+            let mut settled = outcome;
+            settled.as_object_mut().unwrap().remove("diskRecovery");
+            settled["receiptObservedAt"] = 1000.into();
+            db.0.execute("UPDATE background_jobs SET outcome=? WHERE job_id=?",
+                rusqlite::params![settled.to_string(), second_job])?;
             let result = current_observation(db, &run, &wakeup, 1000)?.unwrap();
             assert_eq!(result.state, "completed");
             let members = result.members.unwrap();
             assert!(members[0].result.is_some());
-            assert_eq!(members[1].result.as_ref().unwrap().wake_at, Some(1000));
+            assert_eq!(members[1].result.as_ref().unwrap().job_id.as_deref(), Some(second_job.as_str()));
 
             let condition = WaitCondition::Group {
                 mode: "any".into(),

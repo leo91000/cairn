@@ -268,6 +268,20 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
         self.call(&self.0.readers, performance::caller(&f), f).await
     }
 
+    pub(crate) async fn read_snapshot<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Db<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.call(&self.0.readers, performance::caller(&read), move |db| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                db.0,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            read(&Db(&tx))
+        })
+        .await
+    }
+
     pub async fn write<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Db<'_>) -> Result<T> + Send + 'static,
@@ -1581,5 +1595,52 @@ mod schema_tests {
             );
             assert!(!db.table_exists(None, "records").unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_snapshot_cannot_combine_grants_across_a_writer_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.set("fixture-first-grant", &json!(true), None)?;
+                db.set("fixture-second-grant", &json!(false), None)
+            })
+            .await
+            .unwrap();
+
+        let (first_seen, first_checked) = tokio::sync::oneshot::channel();
+        let (writer_finished, resume_read) = std::sync::mpsc::channel();
+        let reading_store = store.clone();
+        let reading = tokio::spawn(async move {
+            reading_store
+                .read_snapshot(move |db| {
+                    let first = db.kv("fixture-first-grant")?;
+                    first_seen.send(()).unwrap();
+                    resume_read
+                        .recv_timeout(std::time::Duration::from_secs(15))
+                        .unwrap();
+                    let second = db.kv("fixture-second-grant")?;
+                    Ok((first, second))
+                })
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(15), first_checked)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .transaction(|db| {
+                db.set("fixture-first-grant", &json!(false), None)?;
+                db.set("fixture-second-grant", &json!(true), None)
+            })
+            .await
+            .unwrap();
+        writer_finished.send(()).unwrap();
+
+        assert_eq!(
+            reading.await.unwrap().unwrap(),
+            (Some(json!(true)), Some(json!(false)))
+        );
     }
 }

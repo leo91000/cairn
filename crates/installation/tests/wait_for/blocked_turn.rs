@@ -1913,6 +1913,22 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
     let pending = f.s.chat_detail(&f.chat).await.unwrap();
     let listed = call("get_run", json!({ "runId": f.run })).await;
     let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+    let chat_list_request = common::request("GET", "/api/chats")
+        .extension(InstallationIdentity::trusted(
+            InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let chat_list_response = common::send(&app, chat_list_request).await;
+    assert_eq!(chat_list_response.status(), StatusCode::OK);
+    let chat_list = common::read_json(chat_list_response).await;
+    let listed_chat = chat_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|chat| chat["id"] == f.chat)
+        .unwrap();
     let list_request = common::request("GET", "/api/runs")
         .extension(InstallationIdentity::trusted(
             InstallationRole::Owner,
@@ -1932,6 +1948,7 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
     for wakeup in [
         &pending["wakeup"],
         &pending["run"]["wakeup"],
+        &listed_chat["wakeup"],
         &listed["run"]["run"]["wakeup"],
         &entry["wakeup"],
     ] {

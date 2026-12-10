@@ -530,7 +530,10 @@ impl ChatOperation {
                 | "compact_chat"
                 | "delete_chat"
         ) {
-            return s.store.read(move |db| crate::chats::view(db, result)).await;
+            return s
+                .store
+                .read_snapshot(move |db| crate::chats::view(db, result))
+                .await;
         }
         Ok(result)
     }

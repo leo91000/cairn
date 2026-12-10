@@ -291,7 +291,7 @@ impl Service {
         crate::reads::begin(self, account).await?;
         let account = account.to_owned();
         self.store
-            .read(move |db| {
+            .read_snapshot(move |db| {
                 let mut chats = crate::chats::list_all(db)?
                     .into_iter()
                     .filter(is_active)
