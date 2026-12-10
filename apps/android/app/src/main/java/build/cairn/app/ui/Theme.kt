@@ -187,9 +187,11 @@ internal val CairnDarkColors =
 @androidx.compose.runtime.Immutable
 internal data class CairnSignal(
     val answer: Color,
+    val answerSoft: Color,
     val attention: Color,
     val attentionSoft: Color,
     val success: Color,
+    val successSoft: Color,
     /** Low remaining usage, before it runs out. */
     val warning: Color,
     val warningSoft: Color,
@@ -202,9 +204,11 @@ internal data class CairnSignal(
 internal val LightSignal =
     CairnSignal(
         answer = Color(0xFF7150A0),
+        answerSoft = Color(0xFFEFE9FA),
         attention = Color(0xFFB93815),
         attentionSoft = Color(0xFFFBE6DF),
         success = Color(0xFF187047),
+        successSoft = Color(0xFFE2F4EB),
         warning = Color(0xFF8A6412),
         warningSoft = Color(0xFFFFF0B5),
         ink = Color(0xFF16151D),
@@ -215,9 +219,11 @@ internal val LightSignal =
 internal val DarkSignal =
     CairnSignal(
         answer = Color(0xFFC4B5FD),
+        answerSoft = Color(0xFF28223A),
         attention = Color(0xFFFF7B5E),
         attentionSoft = Color(0xFF38211C),
         success = Color(0xFF4FDB98),
+        successSoft = Color(0xFF1A3127),
         warning = Color(0xFFE5B94F),
         warningSoft = Color(0xFF403722),
         ink = Color(0xFFF3F2F7),

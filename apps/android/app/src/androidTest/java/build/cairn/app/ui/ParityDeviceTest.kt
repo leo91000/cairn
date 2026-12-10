@@ -322,13 +322,12 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                     compose.onNodeWithTag("settings-home-title").assertIsDisplayed()
                     compose.waitUntil(15000) {
                         compose
-                            .onAllNodesWithText("Codex · 1/1 prêt · 64 % restant")
+                            .onAllNodesWithText("64 %", substring = true)
                             .fetchSemanticsNodes()
                             .isNotEmpty()
                     }
-                    compose
-                        .onNodeWithText("Installation et compte", ignoreCase = true)
-                        .assertExists()
+                    compose.onNodeWithText("Installation").performScrollTo().assertExists()
+                    compose.onNodeWithText("Cet appareil").performScrollTo().assertExists()
                     capture("settings-grouped")
                     compose.onNodeWithContentDescription("Fil").performClick()
                     list.performScrollToNode(hasTestTag("fil-section-waiting"))
