@@ -79,13 +79,14 @@ class SettingsRevampTest {
             pluginId: String,
             name: String,
             state: String,
+            enabled: Boolean = true,
             requests: Int = 0,
         ) =
             PluginConnection(
                 id = id,
                 pluginId = pluginId,
                 name = name,
-                enabled = true,
+                enabled = enabled,
                 settings = JsonObject(emptyMap()),
                 status = PluginStatus(state = state),
                 usage = PluginUsage(),
@@ -123,6 +124,36 @@ class SettingsRevampTest {
         assertEquals("2 prêts", readySummary.pill?.label)
         assertEquals(SettingsTone.SUCCESS, readySummary.pill?.tone)
         assertEquals("Discord, GitHub", readySummary.subtitle)
+
+        val pausedCatalog =
+            PluginCatalog(
+                packages = listOf(discord),
+                capabilities = emptyList(),
+                connections =
+                    listOf(
+                        connection(
+                            "dc-1",
+                            "discord",
+                            "Bot",
+                            state = "disconnected",
+                            enabled = false,
+                        )
+                    ),
+            )
+        val pausedSummary = summarizePlugins(pausedCatalog, "…")
+        assertEquals("En pause", pausedSummary.pill?.label)
+        assertEquals(SettingsTone.NEUTRAL, pausedSummary.pill?.tone)
+        assertEquals("Discord · En pause", pausedSummary.subtitle)
+
+        val connectingCatalog =
+            PluginCatalog(
+                packages = listOf(discord, github),
+                capabilities = emptyList(),
+                connections = listOf(connection("dc-1", "discord", "Bot", state = "connecting")),
+            )
+        val connectingSummary = summarizePlugins(connectingCatalog, "…")
+        assertEquals("Connexion…", connectingSummary.pill?.label)
+        assertEquals("Discord · Connexion…", connectingSummary.subtitle)
     }
 
     @Test
@@ -224,11 +255,20 @@ class SettingsRevampTest {
                     compose.onAllNodesWithTag("connection-sheet").fetchSemanticsNodes().isEmpty()
                 }
 
-                // Inline Notifications switch is present and reachable without breaking row tap.
+                // Inline Notifications switch is present and enabled; tapping the row opens the
+                // dedicated Notifications screen.
                 compose
                     .onNodeWithContentDescription("Notifications push")
                     .performScrollTo()
                     .assertIsEnabled()
+                compose.onNodeWithText("Notifications").performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText("Réglages Android")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithContentDescription("Retour").performClick()
 
                 // Appearance sheet switches theme live and persists to DataStore.
                 compose.onNodeWithText("Apparence").performScrollTo().performClick()
@@ -343,6 +383,66 @@ class SettingsRevampTest {
             } finally {
                 runCatching { vm.api.closeStreams() }
                 runBlocking { preferences.setTheme("system") }
+            }
+        }
+    }
+
+    @Test
+    @Config(sdk = [32])
+    fun `inline notifications switch opens notification settings on Android 12 when notifications are blocked`() {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val manager = application.getSystemService(android.app.NotificationManager::class.java)
+        org.robolectric.Shadows.shadowOf(manager).setNotificationsEnabled(false)
+
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val path = request.requestUrl?.encodedPath.orEmpty()
+                        val body =
+                            when {
+                                path == "/api/account/session" ->
+                                    """{"authenticated":true,"csrf":"csrf","account":{"id":"member-1","email":"member@example.test"},"installations":[{"id":"work","name":"Bureau","role":"member","online":true}]}"""
+                                path == "/api/installations/work/api/overview" ->
+                                    """{"agents":[],"projects":[],"skills":[],"mcps":[]}"""
+                                path == "/api/installations/work/api/usable-agents" ->
+                                    """{"agentIds":[]}"""
+                                path == "/api/installations/work/api/chats/stream" ->
+                                    """{"chats":[]}"""
+                                else -> "[]"
+                            }
+                        return MockResponse()
+                            .setHeader("Content-Type", "application/json")
+                            .setBody(body)
+                    }
+                }
+            server.start()
+            val vault = MemoryVault()
+            val origin = server.url("/").toString()
+            vault.write(origin, "cairn_session=fixture")
+            val vm = CairnViewModel(application, vault, beaconOrigin = origin)
+
+            try {
+                compose.setContent { CairnTheme("dark") { CairnApp(vm = vm) } }
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithContentDescription("Réglages")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithContentDescription("Réglages").performClick()
+                compose
+                    .onNodeWithContentDescription("Notifications push")
+                    .performScrollTo()
+                    .performClick()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText("Réglages Android")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+            } finally {
+                runCatching { vm.api.closeStreams() }
             }
         }
     }

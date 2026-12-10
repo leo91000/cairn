@@ -6,7 +6,6 @@ import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -25,6 +24,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -198,10 +198,14 @@ fun AtelierScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> Un
                             checked = notificationsEnabled,
                             enabled = !state.busy,
                             onCheckedChange = { next ->
-                                if (next && Build.VERSION.SDK_INT >= 33 && !notificationsAllowed) {
-                                    notificationPermission.launch(
-                                        Manifest.permission.POST_NOTIFICATIONS
-                                    )
+                                if (next && !notificationsAllowed) {
+                                    if (Build.VERSION.SDK_INT >= 33) {
+                                        notificationPermission.launch(
+                                            Manifest.permission.POST_NOTIFICATIONS
+                                        )
+                                    } else {
+                                        navigate("settings/notifications")
+                                    }
                                 } else {
                                     vm.perform { setNativeNotifications(next) }
                                 }
@@ -318,9 +322,9 @@ private fun SettingsTopBar(collapsed: Boolean, onSearch: () -> Unit) {
                 onClick = onSearch,
             )
         }
-        if (collapsed) {
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        }
+        HorizontalDivider(
+            color = if (collapsed) MaterialTheme.colorScheme.outlineVariant else Color.Transparent
+        )
     }
 }
 
@@ -350,7 +354,8 @@ private fun AccountAndInstallationCard(
                     Box(
                         Modifier.size(46.dp)
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.primaryContainer),
+                            .background(MaterialTheme.colorScheme.primaryContainer)
+                            .clearAndSetSemantics {},
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -777,7 +782,10 @@ internal fun summarizePlugins(
             ?: summaries.firstOrNull { it.second.badge.tone == PluginTone.ATTENTION }
     val warningEntry = summaries.firstOrNull { it.second.badge.tone == PluginTone.WARNING }
     val okCount = summaries.count { it.second.badge.tone == PluginTone.OK }
-    val mutedEntry = summaries.firstOrNull { it.second.badge.tone == PluginTone.MUTED }
+    val mutedEntry =
+        summaries.firstOrNull {
+            it.second.badge.tone == PluginTone.MUTED && it.second.badge.label != "À configurer"
+        } ?: summaries.firstOrNull { it.second.badge.tone == PluginTone.MUTED }
 
     val pill =
         when {
@@ -795,7 +803,12 @@ internal fun summarizePlugins(
                     SettingsTone.SUCCESS,
                     dot = true,
                 )
-            else -> PluginPill("À configurer", SettingsTone.NEUTRAL, dot = false)
+            else ->
+                PluginPill(
+                    mutedEntry?.second?.badge?.label ?: "À configurer",
+                    SettingsTone.NEUTRAL,
+                    dot = false,
+                )
         }
 
     val subtitle =

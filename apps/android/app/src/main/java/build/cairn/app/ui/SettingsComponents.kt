@@ -28,6 +28,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
@@ -174,7 +175,6 @@ internal fun SettingsRow(
     subtitleColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     showChevron: Boolean = true,
     trailing: (@Composable RowScope.() -> Unit)? = null,
-    indentFooter: Boolean = false,
     footer: (@Composable ColumnScope.() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
 ) {
@@ -226,10 +226,7 @@ internal fun SettingsRow(
                 }
             }
             if (footer != null) {
-                Column(
-                    if (indentFooter) Modifier.padding(start = 54.dp) else Modifier.fillMaxWidth(),
-                    content = footer,
-                )
+                Column(Modifier.fillMaxWidth(), content = footer)
             }
         }
     }
@@ -294,7 +291,7 @@ internal fun AppearanceBottomSheet(
             )
             Spacer(Modifier.height(10.dp))
             Row(
-                Modifier.fillMaxWidth().selectableGroup(),
+                Modifier.fillMaxWidth().height(IntrinsicSize.Max).selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 listOf("system" to "Système", "light" to "Clair", "dark" to "Sombre").forEach {
@@ -304,7 +301,7 @@ internal fun AppearanceBottomSheet(
                         key = key,
                         label = label,
                         selected = selected,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
                         onClick = { onSelect(key) },
                     )
                 }
@@ -347,6 +344,7 @@ private fun ThemePreviewOption(
                 label,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
                 color =
                     if (selected) MaterialTheme.colorScheme.onPrimaryContainer
                     else MaterialTheme.colorScheme.onSurface,
