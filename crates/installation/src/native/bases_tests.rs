@@ -14,7 +14,7 @@ async fn fixture() -> (tempfile::TempDir, Bases, Archive, storage::policy::Polic
         data: root.path().join("data"),
         state: root.path().join("state"),
         identity: (unsafe { libc::geteuid() }, unsafe { libc::getegid() }),
-        build_entered: None,
+        build_fixture: BuildFixture::Real,
     };
     private_dir(&bases.data.join("project-archives"))
         .await
@@ -299,7 +299,8 @@ async fn background_preparation_discards_missing_and_evicted_archives_while_stor
 async fn one_unreadable_warming_group_does_not_block_later_projects() {
     use std::{sync::Arc, time::Duration};
 
-    let (_root, bases, archive, policy) = fixture().await;
+    let (_root, mut bases, archive, policy) = fixture().await;
+    bases.build_fixture = BuildFixture::DirectorySync;
     super::atomic_write(
         &bases.state.join("storage-policy.json"),
         &serde_json::to_vec(&policy).unwrap(),
@@ -407,7 +408,8 @@ fn warming_acknowledgement_does_not_wait_for_filesystem_workers() {
 async fn background_preparation_yields_to_foreground_intent_and_then_finishes_child() {
     use std::{sync::Arc, time::Duration};
 
-    let (_root, bases, archive, policy) = fixture().await;
+    let (_root, mut bases, archive, policy) = fixture().await;
+    bases.build_fixture = BuildFixture::DirectorySync;
     super::atomic_write(
         &bases.state.join("storage-policy.json"),
         &serde_json::to_vec(&policy).unwrap(),
@@ -433,7 +435,9 @@ async fn background_preparation_yields_to_foreground_intent_and_then_finishes_ch
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::timeout(Duration::from_secs(60), warmer.retried.notified())
+        .await
+        .expect("native base warmer did not defer to foreground intent");
     assert!(!bases.state.join("environments").exists());
     assert!(
         crate::file_lock::exclusive(
@@ -443,9 +447,6 @@ async fn background_preparation_yields_to_foreground_intent_and_then_finishes_ch
         .is_ok()
     );
     drop(foreground);
-    // Wait for the actual worker lifecycle, not filesystem metadata: an
-    // in-flight sync can make no visible changes. The ceiling allows for the
-    // measured 27-second slow-sync build while still bounding a stuck worker.
     tokio::time::timeout(Duration::from_secs(60), warmer.wait_idle())
         .await
         .expect("native base warmer did not finish");
@@ -466,7 +467,7 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
     use std::{sync::Arc, time::Duration};
     let (_root, mut bases, archive, policy) = fixture().await;
     let entered = Arc::new(tokio::sync::Notify::new());
-    bases.build_entered = Some(entered.clone());
+    bases.build_fixture = BuildFixture::WaitForCancellation(entered.clone());
     super::atomic_write(
         &bases.state.join("storage-policy.json"),
         &serde_json::to_vec(&policy).unwrap(),
@@ -495,19 +496,19 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
         )
         .await
         .unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_millis(250), entered.notified())
-            .await
-            .is_err()
-    );
-    capacity.lock().await.attempts.clear();
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
-        .await
-        .unwrap();
-    let foreground = tokio::time::timeout(Duration::from_secs(5), super::disk::lock(&bases.state))
-        .await
-        .unwrap()
-        .unwrap();
+    let foreground = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            biased;
+            () = entered.notified() => panic!("a background build started with an active allowance"),
+            () = warmer.retried.notified() => {},
+        }
+        capacity.lock().await.attempts.clear();
+        entered.notified().await;
+        super::disk::lock(&bases.state).await
+    })
+    .await
+    .expect("native base warmer stalled during deferral, build entry, or cancellation")
+    .unwrap();
     assert!(
         bases
             .lookup(std::slice::from_ref(&archive), 128)

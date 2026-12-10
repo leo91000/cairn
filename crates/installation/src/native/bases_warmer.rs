@@ -37,13 +37,17 @@ struct Queue {
 pub(crate) struct Warmer {
     queue: Mutex<Queue>,
     capacity: Arc<Mutex<super::capacity::Capacity>>,
+    #[cfg(test)]
+    pub(super) retried: tokio::sync::Notify,
 }
 
 impl Warmer {
     pub(super) fn new(capacity: Arc<Mutex<super::capacity::Capacity>>) -> Self {
         Self {
-            queue: Mutex::default(),
             capacity,
+            queue: Mutex::default(),
+            #[cfg(test)]
+            retried: tokio::sync::Notify::new(),
         }
     }
 
@@ -293,6 +297,8 @@ impl Warmer {
                 queue.jobs.push_back(job);
             }
         }
+        #[cfg(test)]
+        self.retried.notify_one();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

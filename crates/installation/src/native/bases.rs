@@ -44,7 +44,15 @@ pub(crate) struct Bases {
     pub state: PathBuf,
     pub identity: (u32, u32),
     #[cfg(test)]
-    pub build_entered: Option<std::sync::Arc<tokio::sync::Notify>>,
+    pub build_fixture: BuildFixture,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) enum BuildFixture {
+    Real,
+    DirectorySync,
+    WaitForCancellation(std::sync::Arc<tokio::sync::Notify>),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -626,7 +634,7 @@ impl Bases {
         stop: &CancellationToken,
     ) -> Result<()> {
         #[cfg(test)]
-        if let Some(entered) = &self.build_entered {
+        if let BuildFixture::WaitForCancellation(entered) = &self.build_fixture {
             entered.notify_one();
             stop.cancelled().await;
             return Err(Error::unavailable("Native base preparation stopped."));
@@ -673,6 +681,13 @@ impl Bases {
         atomic_write(&contents.join(".cairn-seed-complete"), b"native-base-v1").await?;
         workspace::own_tree_with_stop(contents, inputs.uid, inputs.gid, stop).await?;
         admission.lock().map_err(Error::internal)?.admit(0)?;
+        #[cfg(test)]
+        if matches!(self.build_fixture, BuildFixture::DirectorySync) {
+            // Queue tests exercise publication without flushing unrelated
+            // writers on the filesystem shared by all test directories.
+            tokio::fs::File::from_std(writeback).sync_all().await?;
+            return Ok(());
+        }
         super::directory::sync_opened(writeback).await?;
 
         Ok(())
@@ -1100,7 +1115,7 @@ pub(crate) async fn recover_cache(state: &Path) -> Result<()> {
         state: state.to_owned(),
         identity: (0, 0),
         #[cfg(test)]
-        build_entered: None,
+        build_fixture: BuildFixture::Real,
     };
     let mut records = HashSet::new();
     let mut entries = match tokio::fs::read_dir(bases.root()).await {
@@ -1376,7 +1391,7 @@ mod payload_size_tests {
             data: fixture.path().join("data"),
             state: fixture.path().join("state"),
             identity: (unsafe { libc::geteuid() }, unsafe { libc::getegid() }),
-            build_entered: None,
+            build_fixture: BuildFixture::Real,
         };
         let archive = Archive {
             project_id: crate::config::id(),
@@ -1473,7 +1488,7 @@ mod payload_size_tests {
             data: fixture.path().join("data"),
             state: fixture.path().join("state"),
             identity: (unsafe { libc::geteuid() }, unsafe { libc::getegid() }),
-            build_entered: None,
+            build_fixture: BuildFixture::Real,
         };
         let archive = Archive {
             project_id: crate::config::id(),

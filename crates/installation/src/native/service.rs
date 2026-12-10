@@ -576,7 +576,7 @@ impl Controller {
             state: self.state.clone(),
             identity: (self.identity.uid, self.identity.gid),
             #[cfg(test)]
-            build_entered: None,
+            build_fixture: super::bases::BuildFixture::Real,
         }
     }
 
