@@ -49,7 +49,6 @@ pub(crate) const SLACK_SCOPES_REQUIRED: &str =
 
 const SLACK_MCP_ENDPOINT: &str = "https://mcp.slack.com/mcp";
 const SLACK_OAUTH_ORIGIN: &str = "https://mcp.slack.com";
-const SLACK_RESOURCE_METADATA: &str = "https://mcp.slack.com/.well-known/oauth-protected-resource";
 const SLACK_AUTHORIZATION_ENDPOINT: &str = "https://slack.com/oauth/v2_user/authorize";
 const SLACK_TOKEN_ENDPOINT: &str = "https://slack.com/api/oauth.v2.user.access";
 
@@ -152,7 +151,10 @@ async fn resource_document(
     let document = response.json()?;
     let resource = text(&document, "resource");
     valid_url(server, resource)?;
-    if resource != expected_resource && equivalent_root != Some(resource) {
+    if resource != expected_resource
+        && equivalent_root != Some(resource)
+        && !resource_covers(resource, expected_resource)
+    {
         return Err(Error::bad(
             "OAuth resource does not match the configured MCP server.",
         ));
@@ -172,11 +174,38 @@ async fn resource_document(
     })
 }
 
-fn advertised_resource_alias(probe_url: &str, metadata_url: &str) -> Option<&'static str> {
-    // Slack uses its origin as the resource identifier for the official MCP endpoint.
-    // Only the known endpoint and metadata location can use this alias.
-    (probe_url == SLACK_MCP_ENDPOINT && metadata_url == SLACK_RESOURCE_METADATA)
-        .then_some(SLACK_OAUTH_ORIGIN)
+/// Accept the resource identifier of an enclosing location on the same origin, as the
+/// MCP SDKs do (`checkResourceAllowed`): Slack names `https://mcp.slack.com` for its
+/// `/mcp` endpoint. The resource must be spelled canonically, without a query, and its
+/// path must end on a segment boundary of the endpoint path, so `/api` covers `/api/mcp`
+/// but not `/api-other` and another scheme, host or port never matches.
+fn resource_covers(resource: &str, endpoint: &str) -> bool {
+    let (Ok(resource_url), Ok(endpoint_url)) =
+        (url::Url::parse(resource), url::Url::parse(endpoint))
+    else {
+        return false;
+    };
+
+    let canonical = resource_url.as_str();
+    let bare_origin = resource_url.path() == "/" && format!("{resource}/") == canonical;
+    if resource != canonical && !bare_origin {
+        return false;
+    }
+    if resource_url.query().is_some() || resource_url.fragment().is_some() {
+        return false;
+    }
+    if resource_url.origin() != endpoint_url.origin() {
+        return false;
+    }
+
+    let with_slash = |path: &str| {
+        if path.ends_with('/') {
+            path.to_owned()
+        } else {
+            format!("{path}/")
+        }
+    };
+    with_slash(endpoint_url.path()).starts_with(&with_slash(resource_url.path()))
 }
 
 /// Try advertised metadata first. Without an advertised URL, validate each
@@ -189,8 +218,7 @@ async fn protected_resource(
     authorize: Authorization,
 ) -> Result<ProtectedResourceMetadata> {
     if let Some(url) = advertised {
-        let alias = advertised_resource_alias(probe_url, &url);
-        return resource_document(server, &url, probe_url, alias, authorize).await;
+        return resource_document(server, &url, probe_url, None, authorize).await;
     }
 
     let origin = &endpoint[..url::Position::BeforePath];
