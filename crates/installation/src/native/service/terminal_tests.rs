@@ -243,3 +243,71 @@ async fn terminal_reason_metadata_measurement() {
     });
     eprintln!("NATIVE_TERMINAL_REASON_MEASUREMENT {measurement}");
 }
+
+/// A retained environment serves every continuation of its attempt from one
+/// journal. Earlier sealed turns must not consume the budget of a later turn.
+#[tokio::test]
+async fn output_budget_applies_to_the_current_turn_of_a_retained_environment() {
+    use crate::background_jobs::{channel::Channel, controller::Control};
+
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let log = controller.file(&attempt, "log");
+    let file = tokio::fs::File::create(&log).await.unwrap();
+    file.set_len(MAX_LOG + 1).await.unwrap();
+    drop(file);
+
+    let (host, _guest) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(host);
+    let control = Control::for_plan(json!({}));
+    control.attach(channel, "generation".into()).await.unwrap();
+    control.begin(&crate::config::id(), 0).await.unwrap();
+    control
+        .begin(&crate::config::id(), MAX_LOG + 1)
+        .await
+        .unwrap();
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), control.clone());
+
+    let output = b"{\"type\":\"turn.started\"}\n";
+    controller
+        .output(&attempt, false, output.as_slice())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::fs::metadata(&log).await.unwrap().len(),
+        MAX_LOG + 1 + wire_length(output)
+    );
+    assert!(controller.terminal_reason(&attempt).await.is_none());
+
+    let current_turn = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&log)
+        .await
+        .unwrap();
+    current_turn.set_len(2 * MAX_LOG + 2).await.unwrap();
+    drop(current_turn);
+    let error = controller
+        .output(&attempt, false, output.as_slice())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "Native output exceeded its bounded log budget."
+    );
+    assert_eq!(
+        controller.terminal_reason(&attempt).await,
+        Some(crate::runner::TerminalReason::NativeOutputLimit)
+    );
+}
+
+fn wire_length(bytes: &[u8]) -> u64 {
+    let event = Event::Output {
+        stderr: false,
+        data: STANDARD.encode(bytes),
+    };
+    serde_json::to_vec(&event).unwrap().len() as u64 + 1
+}

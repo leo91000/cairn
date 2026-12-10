@@ -2,9 +2,13 @@
 
 ## Contract
 
-Native output keeps its cumulative 64 MiB encoded-log limit and controller exit
-code 70. When the log is already over budget, the production append guard rejects
-the next frame. Its completion diagnostic also targets that full log and may not
+Native output keeps its 64 MiB encoded-log limit per turn and controller exit
+code 70. A retained environment appends every continuation of its attempt to one
+journal, so the guard measures the bytes after the most recent turn start
+recorded by the environment's control. Earlier sealed turns do not count against
+a later continuation; without a recorded turn the whole log counts. When the
+current turn is already over budget, the production append guard rejects the
+next frame. Its completion diagnostic also targets that full log and may not
 be saved. The attempt therefore needs a bounded, controller-owned way to report
 the guard's fixed cause.
 
@@ -18,8 +22,8 @@ recording of the same reason is idempotent.
 The state directory is mode 0700 and `atomic_write` creates the metadata file at
 mode 0600, syncing the file and parent directory. The reader uses `O_NOFOLLOW`
 and `O_NONBLOCK`, accepts only regular files up to 128 bytes, reads at most 129
-bytes, and rejects unknown fields and reason values. The output log and its
-64 MiB guard do not change.
+bytes, and rejects unknown fields and reason values. The output log format and
+its 64 MiB per-turn guard do not change.
 
 After existing physical cleanup, the native controller attaches the reason only
 to status 70 with `PhysicalFinalized: true` and no `FinalizationFailed` marker.

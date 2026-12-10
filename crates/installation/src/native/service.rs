@@ -1339,14 +1339,14 @@ impl Controller {
         purpose: LogPurpose,
     ) -> Result<()> {
         let mut log = self.log_lock.clone().lock_owned().await;
+        let control = self.environments.lock().await.get(id).cloned();
         if purpose == LogPurpose::CapacityNotice {
             // These are independent controller events. Only splice one into
             // provider stdout between complete lines, before the turn seals.
             if log.partial_stdout.contains(id) {
                 return Ok(());
             }
-            let control = self.environments.lock().await.get(id).cloned();
-            let Some(control) = control else {
+            let Some(control) = &control else {
                 return Ok(());
             };
             if !control.has_open_turn().await {
@@ -1357,7 +1357,13 @@ impl Controller {
             .append(true)
             .open(self.file(id, "log"))
             .await?;
-        if file.metadata().await?.len() > MAX_LOG {
+        // A retained environment appends every continuation to one journal.
+        // Sealed turns were already delivered; budget only the current turn.
+        let turn_start = match &control {
+            Some(control) => control.current_turn_start().await.unwrap_or(0),
+            None => 0,
+        };
+        if file.metadata().await?.len().saturating_sub(turn_start) > MAX_LOG {
             let reason = crate::runner::TerminalReason::NativeOutputLimit;
             // A failed best-effort diagnostic cannot become the initiating cause.
             // One fixed metadata write at an execution guard, never per frame.
