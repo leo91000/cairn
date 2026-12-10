@@ -341,6 +341,10 @@ async fn attempt_ceiling_bounds_a_retained_journal_across_turns() {
         .await
         .unwrap();
 
+    controller
+        .turn_finished(&attempt, &control, &continuation, 0)
+        .await
+        .unwrap();
     grow(&log, 1).await;
     let error = controller
         .output(&attempt, false, output.as_slice())

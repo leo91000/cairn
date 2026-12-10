@@ -8,9 +8,10 @@ journal, so the budget covers the current turn rather than the whole journal.
 The controller's log state records, under the log lock, the offset where each
 turn starts and then where it seals. The guard measures only the bytes after the
 latest such offset. Earlier sealed turns therefore do not count against a later
-continuation. Output between turns or drained during teardown, after the
-environment control is removed, counts from the sealed end. Without a recorded
-turn the whole log counts. A new attempt journal and attempt cleanup discard the
+continuation. Output between turns counts from the sealed end. Output drained
+during teardown, after the environment control is removed, counts from the
+latest offset: the sealed end if the turn finished, otherwise the start of the
+open turn. Without a recorded turn the whole log counts. A new attempt journal and attempt cleanup discard the
 offset; it otherwise stays in memory after the attempt ends so that late
 diagnostics keep the sealed-end budget.
 
@@ -18,11 +19,15 @@ The journal of one attempt can therefore exceed 64 MiB in total. A separate
 1 GiB ceiling bounds the whole journal of an attempt across turns. The journal
 lives in the controller state directory, outside conversation quotas. Without
 that ceiling one long retained conversation could reach the node disk limit,
-which stops every workload on the node.
+which stops every workload on the node. The ceiling is checked on append, so a
+retained environment whose journal reaches it still fails its next continuation
+with the same reason, like the original cumulative limit did at 64 MiB. Until
+the journal is rotated or the environment retired before that point, the
+recovery stays a new message, which starts a fresh attempt journal for the same
+session and workspace.
 
 When the current budget or the attempt ceiling is already exhausted, the
-production append guard
-rejects the next frame. Its completion diagnostic is measured against the same
+production append guard rejects the next frame. Its completion diagnostic is measured against the same
 exhausted budget and may not be saved. The attempt therefore needs a bounded,
 controller-owned way to report the guard's fixed cause.
 
