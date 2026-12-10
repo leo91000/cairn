@@ -229,10 +229,13 @@ test('a paused queue still shows its accepted wait resume', async ({ page, works
 })
 
 test('a wait with a retired environment stays visible without a resume action', async ({ page, workspace }) => {
+  const agent = workspace.service.store.get('agents', '00000000-0000-4000-8000-000000000001')!
+  workspace.service.store.put('agents', { ...agent, access: { ...agent.access, installation: true } })
   const chat = await workspace.api('/api/chats', 'POST', {})
   const run = workspace.service.chatRun(chat.id, 'Finish the previous job')
   const completedChat = await workspace.api('/api/chats', 'POST', {})
   const completedRun = workspace.service.chatRun(completedChat.id, 'Completed work')
+  workspace.service.store.updateRun(completedRun.id, { status: 'succeeded', finishedAt: Date.now() - 11 * 60_000 })
   const messageId = randomUUID()
   workspace.service.store.updateRun(run.id, {
     status: 'cancelled',

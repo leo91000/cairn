@@ -1096,13 +1096,6 @@ impl Execution<'_> {
                                 "providerTurnTerminal": null,
                             }),
                         )?;
-                        db.event_at(
-                            &run_id,
-                            &EventKind::Status,
-                            "Starting the replacement provider attempt",
-                            Some(&json!({ "attempt": true })),
-                            launched_at,
-                        )?;
                     }
                     Ok(())
                 },

@@ -1993,9 +1993,21 @@ mod background_wait_tests {
                     WaitCondition::Delay { seconds: 100 }],
             });
             let result = current_observation(db, &run, &wakeup, 1000)?.unwrap();
-            assert_eq!(result.state, "completed");
+            assert_eq!(result.state, "timed_out");
             let members = result.members.unwrap();
             assert!(members[0].result.as_ref().unwrap().message.as_ref().unwrap().contains("checking the workspace quota"));
+            assert!(members[1].result.is_none());
+
+            wakeup.condition = Some(WaitCondition::Group {
+                mode: "all".into(),
+                conditions: vec![WaitCondition::JobFinished { job_id: job.to_owned() },
+                    WaitCondition::Delay { seconds: 1 }],
+            });
+            let result = current_observation(db, &run, &wakeup, 1000)?.unwrap();
+            assert_eq!(result.state, "completed");
+            let members = result.members.unwrap();
+            assert!(members[0].result.is_some());
+            assert_eq!(members[1].result.as_ref().unwrap().wake_at, Some(1000));
 
             let condition = WaitCondition::Group {
                 mode: "any".into(),

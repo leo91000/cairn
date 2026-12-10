@@ -1049,6 +1049,17 @@ impl Execution<'_> {
             } else {
                 None
             };
+            if replacing_account {
+                // The replacement's route announcement belongs to the new attempt.
+                s.store
+                    .event(
+                        &self.id,
+                        &EventKind::Status,
+                        "Starting the replacement provider attempt",
+                        Some(json!({ "attempt": true })),
+                    )
+                    .await?;
+            }
             let chat = self.chat_plan(workspace, resume, &mut launch).await?;
             let paid_retry = chat["antigravityRetryAuthorized"] == true;
             let manual_antigravity_resume = chat["antigravityManualResume"] == true;
