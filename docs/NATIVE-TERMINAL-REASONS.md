@@ -14,12 +14,14 @@ turn the whole log counts. A new attempt journal and attempt cleanup discard the
 offset; it otherwise stays in memory after the attempt ends so that late
 diagnostics keep the sealed-end budget.
 
-The journal of one attempt can therefore exceed 64 MiB in total, bounded by the
-4096-turn limit of an environment. It lives in the controller state directory,
-which the node disk guard counts: supervision stops workloads when the data pool
-and state directory together reach the node disk limit.
+The journal of one attempt can therefore exceed 64 MiB in total. A separate
+1 GiB ceiling bounds the whole journal of an attempt across turns. The journal
+lives in the controller state directory, outside conversation quotas. Without
+that ceiling one long retained conversation could reach the node disk limit,
+which stops every workload on the node.
 
-When the current budget is already exhausted, the production append guard
+When the current budget or the attempt ceiling is already exhausted, the
+production append guard
 rejects the next frame. Its completion diagnostic is measured against the same
 exhausted budget and may not be saved. The attempt therefore needs a bounded,
 controller-owned way to report the guard's fixed cause.
@@ -51,8 +53,9 @@ and lease files.
 
 The terminal-reason channel adds no output rotation, acknowledgement, quota
 increase, timeout change or retry-policy change. Only the guard's scope moved
-from the whole journal to the current turn, as described above. A finalization failure keeps
-its existing result and cannot carry the output-limit reason.
+from the whole journal to the current turn, with the attempt ceiling above. A
+finalization failure keeps its existing result and cannot carry the
+output-limit reason.
 
 ## Validation
 
@@ -65,6 +68,12 @@ flush failure, VM results and stale attempts. Metadata tests cover
 the private directory/file modes, malformed and oversized records, symlinks,
 forged child output, metadata-write failure, and idempotent reading after opening
 another controller handle.
+
+Per-turn tests drive the turn start and seal handlers of a retained environment.
+Output after an earlier turn sealed over 64 MiB is accepted, including output
+drained after the environment control is removed, while a turn over its own
+budget still records the reason. Another test exhausts the 1 GiB attempt
+ceiling across turns and expects the same reason.
 
 The backend job runs the metadata measurement after the bootstrap observer.
 

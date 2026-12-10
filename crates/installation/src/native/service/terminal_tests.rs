@@ -315,6 +315,47 @@ async fn output_budget_applies_to_the_current_turn_of_a_retained_environment() {
     );
 }
 
+/// Per-turn budgets do not let one retained journal grow without bound.
+#[tokio::test]
+async fn attempt_ceiling_bounds_a_retained_journal_across_turns() {
+    use crate::background_jobs::{channel::Channel, controller::Control};
+
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let log = controller.file(&attempt, "log");
+    atomic_write(&log, b"").await.unwrap();
+    let (host, _guest) = tokio::net::UnixStream::pair().unwrap();
+    let (channel, _events) = Channel::attach(host);
+    let control = Control::for_plan(json!({}));
+    control.attach(channel, "generation".into()).await.unwrap();
+    let output = b"{\"type\":\"item.completed\"}\n";
+
+    grow(&log, MAX_ATTEMPT_LOG - 1).await;
+    let continuation = crate::config::id();
+    controller
+        .turn_started(&attempt, &control, &continuation)
+        .await
+        .unwrap();
+    controller
+        .output(&attempt, false, output.as_slice())
+        .await
+        .unwrap();
+
+    grow(&log, 1).await;
+    let error = controller
+        .output(&attempt, false, output.as_slice())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "Native output exceeded its bounded log budget."
+    );
+    assert_eq!(
+        controller.terminal_reason(&attempt).await,
+        Some(crate::runner::TerminalReason::NativeOutputLimit)
+    );
+}
+
 /// Sparse growth models a turn's output without storing child payloads.
 async fn grow(log: &std::path::Path, bytes: u64) {
     let file = tokio::fs::OpenOptions::new()

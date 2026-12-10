@@ -103,6 +103,8 @@ pub(super) fn require_removed(result: std::io::Result<()>) -> Result<()> {
 
 pub(super) const MAX_PLAN: u64 = 8_000_000;
 pub(super) const MAX_LOG: u64 = 64 * 1024 * 1024;
+/// Bounds one attempt's journal on the controller filesystem across all turns.
+pub(super) const MAX_ATTEMPT_LOG: u64 = 1024 * 1024 * 1024;
 pub(super) const MAX_TERMINAL_METADATA: u64 = 128;
 
 #[cfg(test)]

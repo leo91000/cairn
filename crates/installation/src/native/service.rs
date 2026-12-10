@@ -1393,8 +1393,10 @@ impl Controller {
             .await?;
         // A retained environment appends every continuation to one journal.
         // Sealed turns were already delivered; budget only the current output.
+        // The attempt ceiling keeps one journal from filling the node.
         let budget_start = log.budget_starts.get(id).copied().unwrap_or(0);
-        if file.metadata().await?.len().saturating_sub(budget_start) > MAX_LOG {
+        let length = file.metadata().await?.len();
+        if length.saturating_sub(budget_start) > MAX_LOG || length > MAX_ATTEMPT_LOG {
             let reason = crate::runner::TerminalReason::NativeOutputLimit;
             // A failed best-effort diagnostic cannot become the initiating cause.
             // One fixed metadata write at an execution guard, never per frame.
