@@ -1,6 +1,7 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -21,6 +22,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
@@ -34,6 +36,7 @@ import build.cairn.contracts.ListAuditInput
 import build.cairn.contracts.getInstallationSettings
 import build.cairn.contracts.listAudit
 import java.text.Normalizer
+import java.util.Locale
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
@@ -85,14 +88,17 @@ fun SettingsScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> U
                                     ) {
                                         Row(
                                             Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Text(
                                                 providerLabel(agent.provider),
+                                                modifier = Modifier.weight(1f),
                                                 style = MaterialTheme.typography.labelLarge,
                                                 fontWeight = FontWeight.SemiBold,
                                                 color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                             )
                                             Icon(
                                                 CairnIcons.Right,
@@ -145,11 +151,12 @@ fun SettingsScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> U
 private fun ServerFactRow(label: String, value: String) {
     Row(
         Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             label,
+            modifier = Modifier.weight(1f),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -468,7 +475,7 @@ private val AllSettingsSearchEntries =
 private fun normalizeSearchText(value: String): String =
     Normalizer.normalize(value, Normalizer.Form.NFD)
         .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
-        .lowercase()
+        .lowercase(Locale.ROOT)
         .replace("œ", "oe")
         .replace("æ", "ae")
 
@@ -510,10 +517,11 @@ fun SettingsSearchScreen(
             }
             Row(
                 Modifier.weight(1f)
-                    .height(48.dp)
+                    .heightIn(min = 48.dp)
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .padding(horizontal = 16.dp),
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(1.5.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                    .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -521,7 +529,7 @@ fun SettingsSearchScreen(
                     CairnIcons.Search,
                     null,
                     Modifier.size(18.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = MaterialTheme.colorScheme.primary,
                 )
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     if (query.isEmpty()) {
@@ -548,11 +556,11 @@ fun SettingsSearchScreen(
                     )
                 }
                 if (query.isNotEmpty()) {
-                    IconButton(onClick = { query = "" }, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = { query = "" }) {
                         Icon(
                             CairnIcons.Close,
                             "Effacer la recherche",
-                            Modifier.size(16.dp),
+                            Modifier.size(18.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }

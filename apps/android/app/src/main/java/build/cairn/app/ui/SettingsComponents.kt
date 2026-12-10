@@ -7,9 +7,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -88,7 +91,7 @@ internal fun settingsToneContent(tone: SettingsTone): Color =
         SettingsTone.WARNING -> signal.warning
         SettingsTone.ATTENTION -> signal.attention
         SettingsTone.ANSWER -> signal.answer
-        SettingsTone.NEUTRAL -> MaterialTheme.colorScheme.onSurfaceVariant
+        SettingsTone.NEUTRAL -> MaterialTheme.colorScheme.onSurface
     }
 
 /** Material 3 Expressive settings section with primary-tinted label and segmented rows. */
@@ -171,6 +174,7 @@ internal fun SettingsRow(
     subtitleColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     showChevron: Boolean = true,
     trailing: (@Composable RowScope.() -> Unit)? = null,
+    indentFooter: Boolean = false,
     footer: (@Composable ColumnScope.() -> Unit)? = null,
     onClick: (() -> Unit)? = null,
 ) {
@@ -222,7 +226,10 @@ internal fun SettingsRow(
                 }
             }
             if (footer != null) {
-                Column(Modifier.padding(start = 54.dp), content = footer)
+                Column(
+                    if (indentFooter) Modifier.padding(start = 54.dp) else Modifier.fillMaxWidth(),
+                    content = footer,
+                )
             }
         }
     }
@@ -268,6 +275,7 @@ internal fun AppearanceBottomSheet(
     ) {
         Column(
             Modifier.fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
@@ -286,7 +294,7 @@ internal fun AppearanceBottomSheet(
             )
             Spacer(Modifier.height(10.dp))
             Row(
-                Modifier.fillMaxWidth(),
+                Modifier.fillMaxWidth().selectableGroup(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 listOf("system" to "Système", "light" to "Clair", "dark" to "Sombre").forEach {

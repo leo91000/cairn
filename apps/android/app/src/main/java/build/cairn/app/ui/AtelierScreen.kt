@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+
 package build.cairn.app.ui
 
 import android.Manifest
@@ -21,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -84,6 +87,7 @@ fun AtelierScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> Un
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             notificationsAllowed = granted && notificationsAllowed(context)
             if (notificationsAllowed) vm.perform { setNativeNotifications(true) }
+            else navigate("settings/notifications")
         }
 
     var signingOut by rememberSaveable { mutableStateOf(false) }
@@ -91,7 +95,11 @@ fun AtelierScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> Un
     var showConnection by rememberSaveable { mutableStateOf(false) }
 
     val scrollState = rememberScrollState()
-    val collapsed by remember { derivedStateOf { scrollState.value > 24 } }
+    val collapseThresholdPx = with(LocalDensity.current) { 40.dp.roundToPx() }
+    val collapsed by
+        remember(collapseThresholdPx) {
+            derivedStateOf { scrollState.value > collapseThresholdPx }
+        }
 
     Column(Modifier.fillMaxSize()) {
         SettingsTopBar(
@@ -188,6 +196,7 @@ fun AtelierScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> Un
                     trailing = {
                         Switch(
                             checked = notificationsEnabled,
+                            enabled = !state.busy,
                             onCheckedChange = { next ->
                                 if (next && Build.VERSION.SDK_INT >= 33 && !notificationsAllowed) {
                                     notificationPermission.launch(
@@ -198,9 +207,7 @@ fun AtelierScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> Un
                                 }
                             },
                             modifier =
-                                Modifier.semantics {
-                                    contentDescription = "Activer les notifications push"
-                                },
+                                Modifier.semantics { contentDescription = "Notifications push" },
                         )
                     },
                 )
@@ -284,15 +291,25 @@ fun AtelierScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> Un
 private fun SettingsTopBar(collapsed: Boolean, onSearch: () -> Unit) {
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)) {
         Row(
-            Modifier.fillMaxWidth().height(52.dp).padding(start = 20.dp, end = 12.dp),
+            Modifier.fillMaxWidth()
+                .heightIn(min = 52.dp)
+                .padding(start = 20.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            AnimatedVisibility(visible = collapsed, enter = fadeIn(), exit = fadeOut()) {
-                Text("Réglages", style = MaterialTheme.typography.titleLarge)
-            }
-            if (!collapsed) {
-                Spacer(Modifier.width(1.dp))
+            Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = collapsed,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                ) {
+                    Text(
+                        "Réglages",
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             RoundAction(
                 label = "Rechercher dans les réglages",
@@ -343,10 +360,11 @@ private fun AccountAndInstallationCard(
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
                     }
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            itemVerticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
                                 "Compte Cairn",
@@ -665,7 +683,7 @@ private fun ConnectionQuotaTile(
         when {
             isAttention -> signal.attention
             ready > 0 && (remaining == null || remaining >= 80.0) -> signal.success
-            else -> MaterialTheme.colorScheme.onSurfaceVariant
+            else -> MaterialTheme.colorScheme.onSurface
         }
     val barColor =
         when {
@@ -723,16 +741,16 @@ private fun ConnectionQuotaTile(
     }
 }
 
-private data class PluginPill(val label: String, val tone: SettingsTone, val dot: Boolean)
+internal data class PluginPill(val label: String, val tone: SettingsTone, val dot: Boolean)
 
-private data class PluginSummaryPresentation(
+internal data class PluginSummaryPresentation(
     val subtitle: String,
     val subtitleTone: SettingsTone,
     val iconTone: SettingsTone,
     val pill: PluginPill?,
 )
 
-private fun summarizePlugins(
+internal fun summarizePlugins(
     catalog: PluginCatalog?,
     pending: String,
 ): PluginSummaryPresentation {
@@ -754,9 +772,9 @@ private fun summarizePlugins(
     }
     val summaries = catalog.packages.map { it to it.summary(catalog.connections) }
     val totalRequests = summaries.sumOf { it.second.requests }
-    val attentionEntry = summaries.firstOrNull {
-        it.second.requests > 0 || it.second.badge.tone == PluginTone.ATTENTION
-    }
+    val attentionEntry =
+        summaries.firstOrNull { it.second.requests > 0 }
+            ?: summaries.firstOrNull { it.second.badge.tone == PluginTone.ATTENTION }
     val warningEntry = summaries.firstOrNull { it.second.badge.tone == PluginTone.WARNING }
     val okCount = summaries.count { it.second.badge.tone == PluginTone.OK }
     val mutedEntry = summaries.firstOrNull { it.second.badge.tone == PluginTone.MUTED }
