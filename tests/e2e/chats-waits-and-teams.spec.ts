@@ -187,16 +187,6 @@ test('a paused queue still shows its accepted wait resume', async ({ page, works
   const chat = await workspace.api('/api/chats', 'POST', {})
   const run = workspace.service.chatRun(chat.id, 'Finish the previous job')
   const messageId = randomUUID()
-  workspace.service.store.updateRun(run.id, {
-    status: 'cancelled',
-    finishedAt: Date.now(),
-    chatExecution: {
-      messageId,
-      text: 'Finish the previous job',
-      attachments: [],
-      recovery: false,
-    },
-  })
   const wakeup = {
     id: randomUUID(),
     messageId,
@@ -216,6 +206,17 @@ test('a paused queue still shows its accepted wait resume', async ({ page, works
     turnId: messageId,
     requestedAt: Date.now(),
     observation: { state: 'completed', type: 'time', wakeAt: wakeup.wakeAt },
+  })
+  // The scheduler must see the paused queue and acceptance as soon as the turn stops.
+  workspace.service.store.updateRun(run.id, {
+    status: 'cancelled',
+    finishedAt: Date.now(),
+    chatExecution: {
+      messageId,
+      text: 'Finish the previous job',
+      attachments: [],
+      recovery: false,
+    },
   })
   workspace.service.store.event(run.id, 'chat.sleep', wakeup.reason, wakeup)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('stopping')

@@ -2,11 +2,34 @@
 
 ## Contract
 
-Native output keeps its cumulative 64 MiB encoded-log limit and controller exit
-code 70. When the log is already over budget, the production append guard rejects
-the next frame. Its completion diagnostic also targets that full log and may not
-be saved. The attempt therefore needs a bounded, controller-owned way to report
-the guard's fixed cause.
+Native output keeps a 64 MiB encoded-log budget and controller exit code 70.
+A retained environment appends every continuation of its attempt to one
+journal, so the budget covers the current turn rather than the whole journal.
+The controller's log state records, under the log lock, the offset where each
+turn starts and then where it seals. The guard measures only the bytes after the
+latest such offset. Earlier sealed turns therefore do not count against a later
+continuation. Output between turns counts from the sealed end. Output drained
+during teardown, after the environment control is removed, counts from the
+latest offset: the sealed end if the turn finished, otherwise the start of the
+open turn. Without a recorded turn the whole log counts. A new attempt journal and attempt cleanup discard the
+offset; it otherwise stays in memory after the attempt ends so that late
+diagnostics keep the sealed-end budget.
+
+The journal of one attempt can therefore exceed 64 MiB in total. A separate
+1 GiB ceiling bounds the whole journal of an attempt across turns. The journal
+lives in the controller state directory, outside conversation quotas. Without
+that ceiling one long retained conversation could reach the node disk limit,
+which stops every workload on the node. The ceiling is checked on append, so a
+retained environment whose journal reaches it still fails its next continuation
+with the same reason, like the original cumulative limit did at 64 MiB. Until
+the journal is rotated or the environment retired before that point, the
+recovery stays a new message, which starts a fresh attempt journal for the same
+session and workspace.
+
+When the current budget or the attempt ceiling is already exhausted, the
+production append guard rejects the next frame. Its completion diagnostic is measured against the same
+exhausted budget and may not be saved. The attempt therefore needs a bounded,
+controller-owned way to report the guard's fixed cause.
 
 The guard records the closed reason `native_output_limit` in root-private,
 per-attempt controller state, outside the child's filesystem and ordinary output
@@ -18,8 +41,8 @@ recording of the same reason is idempotent.
 The state directory is mode 0700 and `atomic_write` creates the metadata file at
 mode 0600, syncing the file and parent directory. The reader uses `O_NOFOLLOW`
 and `O_NONBLOCK`, accepts only regular files up to 128 bytes, reads at most 129
-bytes, and rejects unknown fields and reason values. The output log and its
-64 MiB guard do not change.
+bytes, and rejects unknown fields and reason values. The output log format does
+not change.
 
 After existing physical cleanup, the native controller attaches the reason only
 to status 70 with `PhysicalFinalized: true` and no `FinalizationFailed` marker.
@@ -33,9 +56,11 @@ policy retain their existing precedence. The failure event and checkpoint record
 are committed together. Attempt cleanup removes the metadata alongside the log
 and lease files.
 
-This change adds no output rotation, acknowledgement, sliding window, quota
-increase, timeout change or retry-policy change. A finalization failure keeps
-its existing result and cannot carry the output-limit reason.
+The terminal-reason channel adds no output rotation, acknowledgement, quota
+increase, timeout change or retry-policy change. Only the guard's scope moved
+from the whole journal to the current turn, with the attempt ceiling above. A
+finalization failure keeps its existing result and cannot carry the
+output-limit reason.
 
 ## Validation
 
@@ -48,6 +73,12 @@ flush failure, VM results and stale attempts. Metadata tests cover
 the private directory/file modes, malformed and oversized records, symlinks,
 forged child output, metadata-write failure, and idempotent reading after opening
 another controller handle.
+
+Per-turn tests drive the turn start and seal handlers of a retained environment.
+Output after an earlier turn sealed over 64 MiB is accepted, including output
+drained after the environment control is removed, while a turn over its own
+budget still records the reason. Another test exhausts the 1 GiB attempt
+ceiling across turns and expects the same reason.
 
 The backend job runs the metadata measurement after the bootstrap observer.
 
