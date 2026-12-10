@@ -61,6 +61,9 @@ enum LogPurpose {
 struct LogState {
     epoch: uuid::Uuid,
     partial_stdout: HashSet<String>,
+    /// Offset where each retained attempt's current output budget begins:
+    /// its latest turn start, then that turn's end once it seals.
+    budget_starts: HashMap<String, u64>,
 }
 
 impl Default for LogState {
@@ -68,6 +71,7 @@ impl Default for LogState {
         Self {
             epoch: uuid::Uuid::new_v4(),
             partial_stdout: HashSet::new(),
+            budget_starts: HashMap::new(),
         }
     }
 }
@@ -480,14 +484,7 @@ impl Controller {
             match event {
                 Some(EnvironmentEvent::TurnStarted { turn_id }) => {
                     command_output = super::disk_recovery::CommandOutput::default();
-                    let mut log = self.log_lock.lock().await;
-                    log.partial_stdout.remove(id);
-                    let length = match tokio::fs::metadata(self.file(id, "log")).await {
-                        Ok(metadata) => metadata.len(),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-                        Err(error) => return Err(error.into()),
-                    };
-                    control.begin(&turn_id, length).await?;
+                    self.turn_started(id, &control, &turn_id).await?;
                 }
                 Some(EnvironmentEvent::Output { stderr, data, .. }) => {
                     let bytes = STANDARD.decode(data).map_err(Error::internal)?;
@@ -502,10 +499,7 @@ impl Controller {
                     if provider_never_started {
                         self.record_native_no_start(id, &turn_id).await?;
                     }
-                    let mut log = self.log_lock.lock().await;
-                    let length = tokio::fs::metadata(self.file(id, "log")).await?.len();
-                    control.finished(id, &turn_id, code, length).await?;
-                    log.partial_stdout.remove(id);
+                    self.turn_finished(id, &control, &turn_id, code).await?;
                 }
                 Some(EnvironmentEvent::TurnFailed { message, .. }) => {
                     return Err(Error::coded(
@@ -536,6 +530,44 @@ impl Controller {
                 None => return Err(channel.disconnect_error()),
             }
         }
+    }
+
+    /// Records a turn start under the log lock. Its offset also starts the
+    /// output budget, so earlier sealed turns of a retained environment do
+    /// not count against this continuation.
+    async fn turn_started(
+        &self,
+        id: &str,
+        control: &crate::background_jobs::controller::Control,
+        turn_id: &str,
+    ) -> Result<()> {
+        let mut log = self.log_lock.lock().await;
+        log.partial_stdout.remove(id);
+        let length = match tokio::fs::metadata(self.file(id, "log")).await {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
+        control.begin(turn_id, length).await?;
+        log.budget_starts.insert(id.to_owned(), length);
+        Ok(())
+    }
+
+    /// Seals a turn under the log lock. Output after it, between turns or
+    /// during teardown, gets its own budget from the sealed end.
+    async fn turn_finished(
+        &self,
+        id: &str,
+        control: &crate::background_jobs::controller::Control,
+        turn_id: &str,
+        code: i32,
+    ) -> Result<()> {
+        let mut log = self.log_lock.lock().await;
+        let length = tokio::fs::metadata(self.file(id, "log")).await?.len();
+        control.finished(id, turn_id, code, length).await?;
+        log.partial_stdout.remove(id);
+        log.budget_starts.insert(id.to_owned(), length);
+        Ok(())
     }
 
     fn bases(&self) -> super::bases::Bases {
@@ -1000,6 +1032,8 @@ impl Controller {
                 return Err(error);
             }
         };
+        // A new journal starts below any budget offset kept for this id.
+        self.log_lock.lock().await.budget_starts.remove(id);
         // Stop uses this same lock to distinguish a staged plan from a
         // registered attempt, even while global admission is busy.
         let mut active = self.active.lock().await;
@@ -1339,14 +1373,14 @@ impl Controller {
         purpose: LogPurpose,
     ) -> Result<()> {
         let mut log = self.log_lock.clone().lock_owned().await;
-        let control = self.environments.lock().await.get(id).cloned();
         if purpose == LogPurpose::CapacityNotice {
             // These are independent controller events. Only splice one into
             // provider stdout between complete lines, before the turn seals.
             if log.partial_stdout.contains(id) {
                 return Ok(());
             }
-            let Some(control) = &control else {
+            let control = self.environments.lock().await.get(id).cloned();
+            let Some(control) = control else {
                 return Ok(());
             };
             if !control.has_open_turn().await {
@@ -1358,12 +1392,9 @@ impl Controller {
             .open(self.file(id, "log"))
             .await?;
         // A retained environment appends every continuation to one journal.
-        // Sealed turns were already delivered; budget only the current turn.
-        let turn_start = match &control {
-            Some(control) => control.current_turn_start().await.unwrap_or(0),
-            None => 0,
-        };
-        if file.metadata().await?.len().saturating_sub(turn_start) > MAX_LOG {
+        // Sealed turns were already delivered; budget only the current output.
+        let budget_start = log.budget_starts.get(id).copied().unwrap_or(0);
+        if file.metadata().await?.len().saturating_sub(budget_start) > MAX_LOG {
             let reason = crate::runner::TerminalReason::NativeOutputLimit;
             // A failed best-effort diagnostic cannot become the initiating cause.
             // One fixed metadata write at an execution guard, never per frame.

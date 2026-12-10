@@ -48,6 +48,7 @@ pub(super) async fn erase_native_attempts(controller: &Controller, run: &str) ->
         ] {
             require_removed(tokio::fs::remove_file(controller.file(&id, extension)).await)?;
         }
+        controller.log_lock.lock().await.budget_starts.remove(&id);
         require_removed(
             tokio::fs::remove_file(
                 controller

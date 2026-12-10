@@ -4,9 +4,13 @@
 
 Native output keeps its 64 MiB encoded-log limit per turn and controller exit
 code 70. A retained environment appends every continuation of its attempt to one
-journal, so the guard measures the bytes after the most recent turn start
-recorded by the environment's control. Earlier sealed turns do not count against
-a later continuation; without a recorded turn the whole log counts. When the
+journal. The controller's log state records, under the log lock, the offset
+where each turn starts and then where it seals. The guard measures only the bytes
+after the latest such offset. Earlier sealed turns therefore do not count against
+a later continuation. Output between turns or drained during teardown, after the
+environment control is removed, counts from the sealed end. Without a recorded
+turn the whole log counts. A new attempt journal and attempt cleanup discard the
+offset. When the
 current turn is already over budget, the production append guard rejects the
 next frame. Its completion diagnostic also targets that full log and may not
 be saved. The attempt therefore needs a bounded, controller-owned way to report

@@ -709,11 +709,6 @@ impl Control {
         Ok(())
     }
 
-    /// Log offset where the most recently started turn of this environment begins.
-    pub(crate) async fn current_turn_start(&self) -> Option<u64> {
-        self.state.lock().await.starts.values().copied().max()
-    }
-
     pub async fn finished(&self, attempt: &str, turn: &str, code: i32, log_end: u64) -> Result<()> {
         let mut state = self.state.lock().await;
         if state.failure.is_some() {

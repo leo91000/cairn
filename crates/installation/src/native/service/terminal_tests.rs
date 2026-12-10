@@ -245,7 +245,8 @@ async fn terminal_reason_metadata_measurement() {
 }
 
 /// A retained environment serves every continuation of its attempt from one
-/// journal. Earlier sealed turns must not consume the budget of a later turn.
+/// journal. Earlier sealed turns must not consume the budget of a later turn,
+/// including output drained after the environment's control is removed.
 #[tokio::test]
 async fn output_budget_applies_to_the_current_turn_of_a_retained_environment() {
     use crate::background_jobs::{channel::Channel, controller::Control};
@@ -253,43 +254,53 @@ async fn output_budget_applies_to_the_current_turn_of_a_retained_environment() {
     let (_root, controller) = fixture().await;
     let attempt = crate::config::id();
     let log = controller.file(&attempt, "log");
-    let file = tokio::fs::File::create(&log).await.unwrap();
-    file.set_len(MAX_LOG + 1).await.unwrap();
-    drop(file);
-
+    atomic_write(&log, b"").await.unwrap();
     let (host, _guest) = tokio::net::UnixStream::pair().unwrap();
     let (channel, _events) = Channel::attach(host);
     let control = Control::for_plan(json!({}));
     control.attach(channel, "generation".into()).await.unwrap();
-    control.begin(&crate::config::id(), 0).await.unwrap();
-    control
-        .begin(&crate::config::id(), MAX_LOG + 1)
-        .await
-        .unwrap();
     controller
         .environments
         .lock()
         .await
         .insert(attempt.clone(), control.clone());
+    let output = b"{\"type\":\"item.completed\"}\n";
 
-    let output = b"{\"type\":\"turn.started\"}\n";
+    let sealed = crate::config::id();
+    controller
+        .turn_started(&attempt, &control, &sealed)
+        .await
+        .unwrap();
+    grow(&log, MAX_LOG + 1).await;
+    controller
+        .turn_finished(&attempt, &control, &sealed, 0)
+        .await
+        .unwrap();
     controller
         .output(&attempt, false, output.as_slice())
         .await
         .unwrap();
-    assert_eq!(
-        tokio::fs::metadata(&log).await.unwrap().len(),
-        MAX_LOG + 1 + wire_length(output)
-    );
-    assert!(controller.terminal_reason(&attempt).await.is_none());
 
-    let current_turn = tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(&log)
+    let continuation = crate::config::id();
+    controller
+        .turn_started(&attempt, &control, &continuation)
         .await
         .unwrap();
-    current_turn.set_len(2 * MAX_LOG + 2).await.unwrap();
-    drop(current_turn);
+    let before = tokio::fs::metadata(&log).await.unwrap().len();
+    controller
+        .output(&attempt, false, output.as_slice())
+        .await
+        .unwrap();
+    assert!(tokio::fs::metadata(&log).await.unwrap().len() > before);
+
+    controller.environments.lock().await.remove(&attempt);
+    controller
+        .output(&attempt, true, output.as_slice())
+        .await
+        .unwrap();
+    assert!(controller.terminal_reason(&attempt).await.is_none());
+
+    grow(&log, MAX_LOG + 1).await;
     let error = controller
         .output(&attempt, false, output.as_slice())
         .await
@@ -304,10 +315,13 @@ async fn output_budget_applies_to_the_current_turn_of_a_retained_environment() {
     );
 }
 
-fn wire_length(bytes: &[u8]) -> u64 {
-    let event = Event::Output {
-        stderr: false,
-        data: STANDARD.encode(bytes),
-    };
-    serde_json::to_vec(&event).unwrap().len() as u64 + 1
+/// Sparse growth models a turn's output without storing child payloads.
+async fn grow(log: &std::path::Path, bytes: u64) {
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(log)
+        .await
+        .unwrap();
+    let length = file.metadata().await.unwrap().len();
+    file.set_len(length + bytes).await.unwrap();
 }
