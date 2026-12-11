@@ -872,8 +872,8 @@ async fn opened_folded_runs_keep_starts_across_pages_and_stay_bounded() {
 }
 
 /// Storage qualification for summarized activity (AGENTS.md): the reference reads the
-/// previous wire (raw events, no step index); the candidate reads summarized pages with the
-/// schema-44 step index. Run alone: `--ignored --nocapture --test-threads=1`.
+/// previous wire (raw events, no step index); the candidate reads summarized pages, and
+/// opened subagent steps with the schema-44 step index. Run alone: `--ignored --nocapture --test-threads=1`.
 #[test]
 #[ignore = "local storage measurement for summarized activity"]
 fn measure_summarized_activity_storage() {
@@ -1078,9 +1078,39 @@ fn measure_summarized_activity_storage() {
                 gzip(&bytes),
             );
         };
+        // Opening a subagent: its steps, by the step index (the reference has none).
+        let steps = |db: &Db<'_>| -> Vec<u8> {
+            let mut after = 0;
+            let mut events = Vec::new();
+            loop {
+                let (page, next, more) = db
+                    .activity_events(RUN, after, i64::MAX, &["agent-10".to_owned()])
+                    .unwrap();
+                events.extend(if reference { previous_wire(page) } else { page });
+                if !more {
+                    return serde_json::to_vec(&events).unwrap();
+                }
+                after = next;
+            }
+        };
         sample("opening window", &opening);
+        sample("subagent steps", &steps);
         sample("live batch", &|db| live(db, events / 2));
         sample("older page", &|db| older(db, events / 2));
+        // Building the index when an existing database upgrades.
+        if !reference {
+            connection
+                .execute_batch("DROP INDEX events_steps;")
+                .unwrap();
+            let started = Instant::now();
+            connection
+                .execute_batch(include_str!("../schema_v44.sql"))
+                .unwrap();
+            eprintln!(
+                "candidate index build over {events} events: {} µs",
+                started.elapsed().as_micros()
+            );
+        }
         let (write_p50, write_p95) = median(writes);
         eprintln!(
             "{} writes: {events} events in 20 turns, {file_bytes} B on disk, turn p50 {write_p50} µs \

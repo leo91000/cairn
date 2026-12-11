@@ -21,7 +21,7 @@ les événements stockés et le MCP `read_run_history`/`get_run` sont inchangés
   quand on ouvre l'appel, et le relit à chaque instantané tant qu'il est ouvert et en cours.
 - Les étapes d'un sous-agent restent hors de l'historique du parent, sauf sa dernière étape
   et son dernier message. Elles se lisent à l'ouverture par `activity` (index `events_steps`,
-  schéma 43).
+  schéma 44).
 - La fenêtre d'ouverture et les pages anciennes replient les séries d'au moins trois appels
   terminés que suivent la fin du tour ou le message suivant de la personne en un événement
   `activity.folded`, déplié par `activity`.

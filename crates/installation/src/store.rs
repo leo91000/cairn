@@ -1040,25 +1040,20 @@ impl Db<'_> {
         before: i64,
         parents: &[String],
     ) -> Result<(Vec<Event>, i64, bool)> {
-        let sql = if parents.is_empty() {
-            "SELECT id,run_id,created_at,type,text,payload,NULL,NULL,NULL FROM events
-             WHERE run_id=?1 AND id>?2 AND id<?3
-               AND COALESCE(json_extract(payload,'$.item.parent_id'),'')=''
-             ORDER BY id LIMIT ?5"
-        } else {
-            "SELECT id,run_id,created_at,type,text,payload,NULL,NULL,NULL FROM events
-             WHERE run_id=?1 AND id>?2 AND id<?3
-               AND json_extract(payload,'$.item.parent_id') IN (SELECT value FROM json_each(?4))
-             ORDER BY id LIMIT ?5"
-        };
-        let parents = serde_json::to_string(parents)?;
-        let mut stmt = self.0.prepare_cached(sql)?;
+        let mut parents: Vec<&str> = parents.iter().map(String::as_str).collect();
+        parents.sort_unstable();
+        parents.dedup();
+        let sql = activity_sql(parents.len());
+        let mut stmt = self.0.prepare_cached(&sql)?;
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![&run, &after, &before];
+        let limit = ACTIVITY_EVENTS + 1;
+        values.push(&limit);
+        for parent in &parents {
+            values.push(parent);
+        }
         let mut last = after;
         let mut rows = stmt
-            .query_map(
-                params![run, after, before, parents, ACTIVITY_EVENTS + 1],
-                event_row,
-            )?
+            .query_map(values.as_slice(), event_row)?
             .inspect(|row| {
                 if let Ok(row) = row {
                     last = row.0;
@@ -1311,6 +1306,30 @@ pub struct SummarizedWindow {
     pub more: bool,
     /// The oldest row read, or the upper bound when none was.
     pub oldest: i64,
+}
+
+/// The read of opened activity. A subagent's steps are read one parent at a time, each by
+/// the `events_steps` index; SQLite does not use it for an `IN` over the parents.
+pub(crate) fn activity_sql(parents: usize) -> String {
+    const COLUMNS: &str = "id,run_id,created_at,type,text,payload,NULL,NULL,NULL";
+    if parents == 0 {
+        return format!(
+            "SELECT {COLUMNS} FROM events WHERE run_id=?1 AND id>?2 AND id<?3
+               AND COALESCE(json_extract(payload,'$.item.parent_id'),'')=''
+             ORDER BY id LIMIT ?4"
+        );
+    }
+    let branches: Vec<String> = (0..parents)
+        .map(|index| {
+            format!(
+                "SELECT * FROM (SELECT {COLUMNS} FROM events WHERE run_id=?1
+                   AND json_extract(payload,'$.item.parent_id')=?{} AND id>?2 AND id<?3
+                 ORDER BY id LIMIT ?4)",
+                index + 5
+            )
+        })
+        .collect();
+    format!("{} ORDER BY 1 LIMIT ?4", branches.join(" UNION ALL "))
 }
 
 /// How a reader receives events. A conversation reader gets calls summarized and,
@@ -1915,5 +1934,41 @@ mod schema_tests {
             reading.await.unwrap().unwrap(),
             (Some(json!(true)), Some(json!(false)))
         );
+    }
+}
+
+#[cfg(test)]
+mod activity_plan_tests {
+    use super::*;
+
+    /// Opened subagent steps are found by the index rather than by scanning the run.
+    #[test]
+    fn subagent_steps_are_read_by_their_index() {
+        let root = tempfile::tempdir().unwrap();
+        drop(Store::open(root.path()).unwrap());
+        let db = Connection::open(root.path().join("manager.db")).unwrap();
+        for parents in 1..=3 {
+            let plan: Vec<String> = db
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", activity_sql(parents)))
+                .unwrap()
+                .query_map(
+                    rusqlite::params_from_iter(
+                        ["run", "0", "9", "100"]
+                            .into_iter()
+                            .chain(std::iter::repeat_n("agent", parents)),
+                    ),
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            let searches: Vec<&String> =
+                plan.iter().filter(|step| step.contains("events")).collect();
+            assert_eq!(searches.len(), parents, "{plan:?}");
+            assert!(
+                searches.iter().all(|step| step.contains("events_steps")),
+                "{plan:?}"
+            );
+        }
     }
 }
