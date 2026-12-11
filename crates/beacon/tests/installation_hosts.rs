@@ -240,3 +240,303 @@ fn production_cookies_require_https_and_scope_only_the_shared_session() {
     assert!(shell.contains("data-beacon-origin=\"https://cairn.example\""));
     assert!(shell.contains("data-beacon-subdomains=\"true\""));
 }
+
+#[tokio::test]
+async fn only_the_owner_can_change_the_host_and_old_links_follow_the_current_name() {
+    let app = Fixture::with_subdomains().await;
+    let (cookie, session) = login(&app, "owner@example.test").await;
+    assert_eq!(session["installationSubdomains"], true);
+    let (id, original) = claim(&app, &cookie, &session).await;
+    let (other, taken) = claim(&app, &cookie, &session).await;
+    let (member_cookie, member) = login(&app, "member@example.test").await;
+    query("INSERT INTO installation_members (installation_id, account_id) VALUES ($1, $2)")
+        .bind(&id)
+        .bind(member["account"]["id"].as_str().unwrap())
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let endpoint = format!("/api/installations/{id}/subdomain");
+    let origin = reqwest::Url::parse(&app.browser_origin).unwrap();
+    let host = |name: &str| format!("{name}.{}", origin.authority());
+    let save = |target: &str, slug: &str| {
+        app.authenticated(
+            &cookie,
+            &session,
+            Method::PUT,
+            &format!("/api/installations/{target}/subdomain"),
+        )
+        .json(&json!({ "slug": slug }))
+    };
+    let member_request = app
+        .authenticated(&member_cookie, &member, Method::PUT, &endpoint)
+        .json(&json!({ "slug": "leo" }));
+    assert_eq!(
+        member_request.send().await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+
+    for (header, value) in [
+        ("origin", "https://other.example"),
+        ("x-csrf-token", "wrong"),
+    ] {
+        let mut request = save(&id, "leo").build().unwrap();
+        request.headers_mut().insert(header, value.parse().unwrap());
+        assert_eq!(
+            app.client.execute(request).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    for slug in ["api", "-bad", "Bad", "a.b"] {
+        assert_eq!(
+            save(&id, slug).send().await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        save(&id, &taken).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        save(&id, "leo").send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        save(&id, "leo-2").send().await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let visit = |authority: String, path: &str| {
+        browser
+            .get(format!("{}{path}", app.url))
+            .header("host", authority)
+    };
+    let path = "/chats/demo?x=a%2Bb&x=2";
+    for alias in [&original[..], "leo"] {
+        assert_eq!(
+            save(&other, alias).send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let response = visit(host(alias), path).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("http://{}{path}", host("leo-2"))
+        );
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+
+        let stale_write = browser
+            .put(format!("{}{endpoint}", app.url))
+            .header("host", host(alias))
+            .header("origin", format!("http://{}", host(alias)))
+            .header("cookie", &cookie)
+            .header("x-csrf-token", session["csrf"].as_str().unwrap())
+            .json(&json!({ "slug": "stale" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stale_write.status(), StatusCode::NOT_FOUND);
+        assert!(!stale_write.headers().contains_key(header::LOCATION));
+
+        let legacy = visit(
+            origin.authority().into(),
+            &format!("/installations/{alias}{path}"),
+        )
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(
+            legacy.headers()[header::LOCATION],
+            format!("{}/installations/leo-2{path}", app.browser_origin)
+        );
+        assert_eq!(
+            visit(host(alias), "/api/account/session")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    assert_eq!(
+        save(&id, "leo").send().await.unwrap().status(),
+        StatusCode::OK
+    );
+    for invalid in ["sub.leo", "leo.cairn.localhost.evil", "%6ceo"] {
+        assert_eq!(
+            visit(host(invalid), path).send().await.unwrap().status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+    }
+    let current: Value = visit(host("leo"), "/api/account/session")
+        .header("cookie", &member_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(current["installations"][0]["id"], id);
+    assert_eq!(current["installations"][0]["slug"], "leo");
+    app.close().await;
+}
+
+#[tokio::test]
+async fn concurrent_claims_and_ownership_changes_never_recycle_an_address() {
+    let app = Fixture::with_subdomains().await;
+    let (cookie, session) = login(&app, "first@example.test").await;
+    let (first, _) = claim(&app, &cookie, &session).await;
+    let (second, _) = claim(&app, &cookie, &session).await;
+    let reserve = |id: &str| {
+        app.authenticated(
+            &cookie,
+            &session,
+            Method::PUT,
+            &format!("/api/installations/{id}/subdomain"),
+        )
+        .json(&json!({ "slug": "shared" }))
+        .send()
+    };
+    let (a, b) = tokio::join!(reserve(&first), reserve(&second));
+    let (winner, other) = match (a.unwrap().status(), b.unwrap().status()) {
+        (StatusCode::OK, StatusCode::CONFLICT) => (first, second),
+        (StatusCode::CONFLICT, StatusCode::OK) => (second, first),
+        statuses => panic!("unexpected results: {statuses:?}"),
+    };
+    query("UPDATE installations SET owner_id=NULL WHERE id=$1")
+        .bind(&winner)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let (next_cookie, next) = login(&app, "next@example.test").await;
+    let (new_slug,): (String,) =
+        query_as("UPDATE installations SET owner_id=$1 WHERE id=$2 RETURNING slug")
+            .bind(next["account"]["id"].as_str().unwrap())
+            .bind(&winner)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_ne!(new_slug, "shared");
+    let reused = app
+        .authenticated(
+            &next_cookie,
+            &next,
+            Method::PUT,
+            &format!("/api/installations/{winner}/subdomain"),
+        )
+        .json(&json!({ "slug": "shared" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reused.status(), StatusCode::CONFLICT);
+
+    query("DELETE FROM installations WHERE id=$1")
+        .bind(&winner)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        reserve(&other).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let forgotten = app
+        .authenticated(
+            &cookie,
+            &session,
+            Method::PUT,
+            &format!("/api/installations/{other}/subdomain"),
+        )
+        .json(&json!({ "slug": new_slug }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forgotten.status(), StatusCode::CONFLICT);
+    app.close().await;
+}
+
+#[tokio::test]
+async fn path_only_beacon_keeps_the_generated_slug() {
+    let app = Fixture::new().await;
+    let (cookie, session) = login(&app, "path@example.test").await;
+    assert_eq!(session["installationSubdomains"], false);
+    let (id, _) = claim(&app, &cookie, &session).await;
+    let response = app
+        .authenticated(
+            &cookie,
+            &session,
+            Method::PUT,
+            &format!("/api/installations/{id}/subdomain"),
+        )
+        .json(&json!({ "slug": "leo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    app.close().await;
+}
+
+#[tokio::test]
+async fn previous_hosts_preserve_logout_and_expiry_without_serving_installation_data() {
+    let app = Fixture::with_subdomains().await;
+    let (cookie, session) = login(&app, "tab@example.test").await;
+    let (id, original) = claim(&app, &cookie, &session).await;
+    let endpoint = format!("/api/installations/{id}/subdomain");
+    let save = |slug: &str| {
+        app.authenticated(&cookie, &session, Method::PUT, &endpoint)
+            .json(&json!({ "slug": slug }))
+            .send()
+    };
+
+    assert_eq!(
+        save("little-star-93663586").await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(save("new-address").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(save(&original).await.unwrap().status(), StatusCode::OK);
+    let central = reqwest::Url::parse(&app.browser_origin).unwrap();
+    let host = format!("new-address.{}", central.authority());
+    let origin = format!("http://{host}");
+    let status = || {
+        app.client
+            .get(format!("{}/api/installations", app.url))
+            .header("host", &host)
+            .header("cookie", &cookie)
+            .send()
+    };
+    let logout = |source: &str, csrf: &str| {
+        app.client
+            .post(format!("{}/api/account/logout", app.url))
+            .header("host", &host)
+            .header("cookie", &cookie)
+            .header("origin", source)
+            .header("x-csrf-token", csrf)
+            .send()
+    };
+
+    let moved = status().await.unwrap();
+    assert_eq!(moved.status(), StatusCode::GONE);
+    assert_eq!(
+        moved.json::<Value>().await.unwrap(),
+        json!({ "error": "Installation address changed" })
+    );
+    let csrf = session["csrf"].as_str().unwrap();
+    assert_eq!(
+        logout(&app.browser_origin, csrf).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        logout(&origin, "wrong").await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        logout(&origin, csrf).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(status().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    app.close().await;
+}
