@@ -535,6 +535,11 @@ The proxy must preserve Host. Unknown or unclaimed installation hostnames return
 404; malformed hosts return 421. Session deadlines and identity proofs are
 preserved when cookies migrate to the shared domain.
 
+Owners can now choose a label in **Settings → Installation**. No per-installation
+DNS change is required. Before adding a service hostname, check the permanent
+[`installation_slugs` registry](BEACON.md#installation-subdomains) and reserve
+the label in Beacon. Keep all wildcard hosts under Beacon’s control.
+
 To roll back routing, remove the overlay or set the flag to `false` and deploy.
 Keep wildcard DNS/TLS and the proxy hostname route temporarily so existing child
 links can redirect to `/installations/{slug}/...` on the canonical origin. Account

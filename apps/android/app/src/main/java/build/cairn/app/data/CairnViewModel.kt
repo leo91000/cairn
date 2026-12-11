@@ -847,6 +847,25 @@ internal constructor(
         }
     }
 
+    suspend fun setInstallationSubdomain(id: String, slug: String) {
+        val target = api
+        check(target.installationId == id && state.value.isOwner)
+        target.request("PUT", "/installations/${segment(id)}/subdomain", body("slug" to slug))
+
+        if (connection !== target) return
+        mutable.update { current ->
+            val selected = current.installation ?: return@update current
+            if (selected.id != id || !current.isOwner) return@update current
+            val updated = selected.copy(slug = slug)
+            val installations =
+                current.session.installations.map { if (it.id == id) updated else it }
+            current.copy(
+                installation = updated,
+                session = current.session.copy(installations = installations),
+            )
+        }
+    }
+
     suspend fun refreshInstallations() {
         val account = accountConnection ?: return
         if (!state.value.session.authenticated) return

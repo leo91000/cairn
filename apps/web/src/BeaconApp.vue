@@ -159,6 +159,10 @@ const confirmLeave = ref(false)
 const invitationsPage = new URLSearchParams(window.location.search).has('invitations')
 const editingName = ref(false)
 const installationName = ref('')
+const subdomain = ref(installationHost)
+const subdomainError = ref('')
+const addressChanged = ref(false)
+const domainSuffix = new URL(beaconOrigin).host
 const deviceCode = ref('')
 const deviceReview = ref<DeviceReview | null>(null)
 const claimStatus = ref('')
@@ -702,6 +706,30 @@ function openInstallation(value: { id: string, slug?: string, name: string }) {
   void navigateInstallation(known || value, installationUrl(known?.slug || value.id))
 }
 
+function openCurrentAddress() {
+  // A fresh document request follows Beacon's redirect, including the fragment.
+  window.location.reload()
+}
+
+async function saveSubdomain() {
+  if (!installation.value || busy.value || subdomain.value === installationHost)
+    return
+  busy.value = true
+  subdomainError.value = ''
+  try {
+    const route = `${encodeURIComponent(installation.value.id)}/subdomain`
+    const { slug } = await beaconInstallationRequest(route, state.csrf, { slug: subdomain.value }, 'PUT')
+    const { pathname, search, hash } = window.location
+    redirect(installationUrl(slug, pathname + search + hash))
+  }
+  catch (cause) {
+    subdomainError.value = cause instanceof Error ? cause.message : 'Unable to change this subdomain.'
+  }
+  finally {
+    busy.value = false
+  }
+}
+
 async function renameInstallation() {
   if (!installation.value || busy.value)
     return
@@ -751,8 +779,14 @@ async function refreshAvailability() {
       return
     }
 
+    if (installationHost && response.status === 410 && session.value === current) {
+      addressChanged.value = true
+      return
+    }
+
     if (!response.ok)
       throw new Error('Installation status unavailable')
+    addressChanged.value = false
     const statuses = await response.json() as AccountSession['installations']
     if (session.value !== current || availabilityStopped)
       return
@@ -995,6 +1029,12 @@ onMounted(async () => {
         Close
       </UiButton>
     </div>
+    <UiAlert v-if="addressChanged" class="mx-4 my-2">
+      This installation moved. Copy any unsent drafts before opening its new address.
+      <UiButton size="small" @click="openCurrentAddress">
+        Open current address
+      </UiButton>
+    </UiAlert>
     <UiAlert v-if="error" class="mx-4 my-2">
       {{ error }}
     </UiAlert>
@@ -1101,6 +1141,39 @@ onMounted(async () => {
             </UiButton>
             <UiButton :disabled="busy" @click="editingName = false">
               Cancel
+            </UiButton>
+          </form>
+        </section>
+        <section v-if="installationHost && installation.role === 'owner'" aria-label="Web address" class="border-b border-line py-6">
+          <h2>Web address</h2>
+          <form class="mt-4 grid gap-3 text-sm" @submit.prevent="saveSubdomain">
+            <label>
+              Installation subdomain
+              <span class="mt-1 flex items-center gap-1">
+                <input
+                  v-model="subdomain"
+                  required
+                  maxlength="63"
+                  autocapitalize="none"
+                  autocomplete="off"
+                  :spellcheck="false"
+                  class="min-w-0 max-w-sm"
+                  :disabled="busy"
+                  aria-describedby="subdomain-help"
+                  @input="subdomainError = ''"
+                >
+                <span aria-hidden="true" class="text-muted">.{{ domainSuffix }}</span>
+              </span>
+            </label>
+            <p id="subdomain-help" class="max-w-prose text-muted">
+              Use lowercase letters, digits and internal hyphens. Old addresses stay reserved and redirect here.
+              Save any browser drafts before changing the address. They stay on the old site.
+            </p>
+            <UiAlert v-if="subdomainError">
+              {{ subdomainError }}
+            </UiAlert>
+            <UiButton class="justify-self-start" type="submit" :disabled="busy || !subdomain || subdomain === installationHost">
+              Save subdomain
             </UiButton>
           </form>
         </section>

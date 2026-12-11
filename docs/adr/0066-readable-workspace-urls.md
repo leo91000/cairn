@@ -3,7 +3,7 @@
 Date : 2026-10-12.
 
 Les nouvelles URLs de l’interface utilisent un slug enregistré, par exemple
-`/installations/quiet-cedar-1234abcd/chats/bright-otter-5678abcd`. Un slug associe
+`/installations/quiet-cedar-1234abcd/chats/bright-otter-5678abcd`. Un slug généré associe
 un adjectif, un nom et huit caractères hexadécimaux aléatoires. Une contrainte
 unique et une nouvelle génération en cas de collision garantissent son unicité :
 globale pour les installations, locale à chaque installation pour les conversations.
@@ -17,11 +17,39 @@ puis utilise son UUID pour le relais et la connexion directe. Les anciens liens
 d’installation redirigent vers le slug en conservant le chemin, la requête et
 le fragment. L’installation résout les slugs des conversations via un index ;
 les accès par UUID restent acceptés. Les brouillons et la sélection d’une
-conversation restent associés au UUID. Les API ne permettent pas de modifier
-le slug. Connaître un slug ne donne aucun accès supplémentaire.
+conversation restent associés au UUID. Seul le slug d’installation peut être modifié, selon les règles ci-dessous. Connaître un slug ne donne aucun accès supplémentaire.
 
 Les slugs des conversations restent conservés dans l’installation, conformément
 à l’ADR-0028. Beacon ne reçoit aucun nouvel historique de conversation.
+
+## Choix de l’adresse par le propriétaire (2026-12-11)
+
+Lorsque les sous-domaines sont activés, le propriétaire peut remplacer le slug
+d’installation dans les réglages web ou Android. Cette décision modifie la règle
+initiale d’immuabilité. Beacon vérifie la session du propriétaire, l’origine
+exacte et le jeton CSRF comme pour le nom affiché. Une autorisation MCP ou un
+accès d’agent à l’installation ne confère pas cette autorité de compte.
+
+Le slug est un seul label DNS ASCII de 1 à 63 caractères, en minuscules, avec
+chiffres et tirets internes autorisés. Beacon refuse le préfixe Punycode, les
+UUID ambigus avec les anciens chemins et les noms réservés au service.
+Les slugs générés, choisis et abandonnés occupent le même registre global.
+Chaque ancien slug renvoie directement au slug courant, même après plusieurs
+changements. La redirection HTTP temporaire conserve chemin et requête et laisse
+le navigateur reporter le fragment. Seules les navigations en lecture sont
+redirigées. Une API ne rejoue jamais une écriture sur un autre hôte.
+
+Un nom n’est jamais remis en circulation. Tant que le rattachement reste
+ininterrompu, le propriétaire peut rétablir une ancienne adresse. Au détachement,
+à la suppression du compte ou à la révocation définitive, toutes ces adresses
+cessent de répondre et restent réservées, sans référence au compte. Toute
+nouvelle revendication reçoit un nouveau slug. Le coût du registre permanent
+évite de livrer des favoris, des liens partagés ou le stockage navigateur
+d’une ancienne origine au prochain titulaire d’un nom.
+
+Le changement n’exporte pas les brouillons locaux entre deux sous-domaines.
+Les transférer ouvrirait le canal limité à l’origine canonique décrit ci-dessous.
+Les deux interfaces préviennent le propriétaire avant le changement.
 
 ## Sous-domaines
 

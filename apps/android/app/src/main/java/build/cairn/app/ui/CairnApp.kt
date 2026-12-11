@@ -312,6 +312,7 @@ private fun CairnAppContent(
                     TextButton(onClick = { vm.perform { refreshInstallations() } }) {
                         Text("Actualiser")
                     }
+                    InstallationSubdomain(state, vm::setInstallationSubdomain)
                     PerformanceSettings(vm)
                     TextButton(onClick = { vm.perform { logout() } }) { Text("Se déconnecter") }
                     state.error?.let { ErrorNotice(it, vm::clearMessage) }

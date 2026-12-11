@@ -93,7 +93,7 @@ export async function beaconAccountRequest(route: string, csrf: string, body?: u
   }
 }
 
-export async function beaconInstallationRequest(route: string, csrf: string, body?: unknown, method: 'POST' | 'DELETE' = 'POST') {
+export async function beaconInstallationRequest(route: string, csrf: string, body?: unknown, method: 'POST' | 'PUT' | 'DELETE' = 'POST') {
   const response = await fetch(`/api/installations/${route}`, {
     method,
     credentials: 'same-origin',

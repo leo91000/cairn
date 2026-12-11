@@ -128,6 +128,59 @@ pub(super) async fn rename(
     })))
 }
 
+#[derive(Deserialize)]
+pub(super) struct Subdomain {
+    slug: String,
+}
+
+pub(super) async fn set_subdomain(
+    State(service): State<Service>,
+    Path(installation): Path<String>,
+    headers: HeaderMap,
+    Json(input): Json<Subdomain>,
+) -> Result<Json<Value>, ApiError> {
+    let owner = account(&service, &headers, &Method::PUT).await?;
+    if !service.hosts.enabled() {
+        return Err(ApiError::Http(
+            StatusCode::NOT_FOUND,
+            "Installation subdomains are disabled",
+        ));
+    }
+
+    consume_limit(
+        &service.pool,
+        &format!("installation-subdomain:{owner}"),
+        10,
+    )
+    .await?;
+    service.hosts.validate_subdomain(&input.slug)?;
+
+    let result = query("UPDATE installations SET slug = $1 WHERE id = $2 AND owner_id = $3")
+        .bind(&input.slug)
+        .bind(&installation)
+        .bind(owner)
+        .execute(&service.pool)
+        .await;
+    match result {
+        Err(error)
+            if error
+                .as_database_error()
+                .is_some_and(sqlx_core::error::DatabaseError::is_unique_violation) =>
+        {
+            Err(ApiError::Http(
+                StatusCode::CONFLICT,
+                "This subdomain is unavailable. Choose another.",
+            ))
+        }
+        Err(error) => Err(error.into()),
+        Ok(update) if update.rows_affected() == 0 => Err(ApiError::Http(
+            StatusCode::NOT_FOUND,
+            "Installation not found",
+        )),
+        Ok(_) => Ok(Json(json!({ "slug": input.slug }))),
+    }
+}
+
 pub(super) async fn claim(
     State(service): State<Service>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -182,18 +235,14 @@ async fn insert(
     name: &str,
     token: &str,
 ) -> Result<(), ApiError> {
-    loop {
-        let inserted = query("INSERT INTO installations (id, owner_id, name, token_digest) VALUES ($1, $2, $3, $4) ON CONFLICT (slug) DO NOTHING")
-            .bind(installation)
-            .bind(owner)
-            .bind(name)
-            .bind(digest(token))
-            .execute(&mut *connection)
-            .await?;
-        if inserted.rows_affected() == 1 {
-            return Ok(());
-        }
-    }
+    query("INSERT INTO installations (id, owner_id, name, token_digest) VALUES ($1, $2, $3, $4)")
+        .bind(installation)
+        .bind(owner)
+        .bind(name)
+        .bind(digest(token))
+        .execute(&mut *connection)
+        .await?;
+    Ok(())
 }
 
 /// Forget permanently revokes machine proofs and removes only the beacon record.

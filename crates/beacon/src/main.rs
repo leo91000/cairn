@@ -196,7 +196,7 @@ async fn run() -> Result<(), String> {
         Ok("false") | Err(_) => false,
         _ => return Err("CAIRN_BEACON_INSTALLATION_SUBDOMAINS must be true or false".into()),
     };
-    let hosts = cairn_beacon::InstallationHosts::new(&origin, subdomains)?;
+    let mut hosts = cairn_beacon::InstallationHosts::new(&origin, subdomains)?;
 
     let endpoint = env::var("CAIRN_BEACON_EMAIL_ENDPOINT")
         .unwrap_or_else(|_| "https://api.resend.com/emails".into());
@@ -205,6 +205,9 @@ async fn run() -> Result<(), String> {
         return Err("CAIRN_BEACON_EMAIL_ENDPOINT requires HTTPS outside development".into());
     }
 
+    if let Some(domain) = email_url.domain() {
+        hosts.reserve_service_host(domain);
+    }
     let sender = HttpEmailSender {
         client: Client::builder()
             .timeout(Duration::from_secs(10))

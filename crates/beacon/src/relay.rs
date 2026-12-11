@@ -161,7 +161,7 @@ impl Relay {
         Ok(())
     }
 
-    fn stun_url(&self, origin: &str) -> String {
+    pub(super) fn stun_url(&self, origin: &str) -> String {
         self.stun_url
             .lock()
             .unwrap()
