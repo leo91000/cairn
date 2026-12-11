@@ -1098,6 +1098,8 @@ enum HeldGrowthCase {
     Waiting,
     Succeeded,
     NoPendingJob,
+    RecentDiskFailure,
+    StaleDiskFailure,
     CancelRequested,
     Cancelled,
     HoldExpired,
@@ -1117,6 +1119,8 @@ async fn held_background_job_receives_ordinary_native_disk_growth() {
         Waiting,
         Succeeded,
         NoPendingJob,
+        RecentDiskFailure,
+        StaleDiskFailure,
         CancelRequested,
         Cancelled,
         HoldExpired,
@@ -1182,7 +1186,23 @@ async fn held_background_job_receives_ordinary_native_disk_growth() {
                             ..Default::default()
                         },
                     )?;
-                    if case != NoPendingJob {
+                    let failed_at = match case {
+                        RecentDiskFailure => Some(now()),
+                        StaleDiskFailure => Some(now() - 60_000),
+                        _ => None,
+                    };
+                    if let Some(at) = failed_at {
+                        // A foreground disk failure without a job owns the hold briefly.
+                        db.0.execute(
+                            "INSERT INTO events(run_id,created_at,type,text,payload)
+                             VALUES(?,?,'engine.notice','Disk failure',?)",
+                            rusqlite::params![
+                                run_id,
+                                at,
+                                json!({ "diskFailureAttempt": attempt }).to_string()
+                            ],
+                        )?;
+                    } else if case != NoPendingJob {
                         db.0.execute(
                             "INSERT INTO background_jobs VALUES('request',?,?,?,'fixture',NULL)",
                             [run_id.clone(), attempt, id()],
@@ -1235,7 +1255,7 @@ async fn held_background_job_receives_ordinary_native_disk_growth() {
         let response = common::send(&f.router, request).await;
         assert_eq!(response.status(), StatusCode::OK, "{case:?}");
         let reply = read_json(response).await;
-        let granted = matches!(case, Waiting | Succeeded);
+        let granted = matches!(case, Waiting | Succeeded | RecentDiskFailure);
         if granted {
             assert_eq!(
                 reply["diskGrowth"]["grants"][0]["allowanceMiB"], 40960,
