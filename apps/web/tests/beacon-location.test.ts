@@ -33,6 +33,21 @@ it('uses a subdomain and preserves a deep path, query and fragment', async () =>
   expect(() => links.installationUrl('quiet-cedar-1234abcd', '//evil.test')).toThrow('Invalid installation path')
 })
 
+it('uses a single custom DNS label while keeping enrollment on Beacon', async () => {
+  for (const slug of ['a', 'leo', 'a--b', '1'.repeat(63)]) {
+    const links = await location('https://cairn.test', `https://${slug}.cairn.test/settings/installation`)
+    expect(links.installationHost).toBe(slug)
+    expect(links.installationUrl(slug, '/chats?x=1#reply')).toBe(`https://${slug}.cairn.test/chats?x=1#reply`)
+    const { formatInstallationCommand } = await import('../src/beacon-session')
+    expect(formatInstallationCommand('claim')).toContain('https://cairn.test/install.sh')
+  }
+
+  for (const slug of ['a.b', 'a-', '-a', 'xn--bcher-kva', '1'.repeat(64)]) {
+    const links = await location('https://cairn.test', `https://${slug}.cairn.test/`)
+    expect(links.installationHost).toBe('')
+  }
+})
+
 it('marks a keyboard return without replacing the subdomain, workspace query, or fragment', async () => {
   const links = await location('https://cairn.test', 'https://cairn.test/installations/quiet-cedar-1234abcd/settings/account')
   const destination = new URL(links.installationUrl('quiet-cedar-1234abcd', '/rules?source=account#rules'))

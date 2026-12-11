@@ -19,7 +19,7 @@ export const installationHost = (() => {
   if (!host.endsWith(suffix) || window.location.port !== central.port)
     return ''
   const slug = host.slice(0, -suffix.length)
-  return /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug) ? slug : ''
+  return /^(?!xn--)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(slug) ? slug : ''
 })()
 export const centralAccount = !installationHost
 

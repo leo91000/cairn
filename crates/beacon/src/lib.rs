@@ -159,13 +159,29 @@ pub async fn router_with_relay(
 pub async fn router_with_installation_hosts(
     pool: PgPool,
     sender: Arc<dyn EmailSender>,
-    hosts: InstallationHosts,
+    mut hosts: InstallationHosts,
     oauth: OAuthProviders,
     relay: Relay,
     trusted_proxies: TrustedProxies,
     push: Option<Arc<dyn PushSender>>,
 ) -> Result<Router, sqlx_core::migrate::MigrateError> {
     let origin = hosts.origin().to_owned();
+    if hosts.enabled() {
+        hosts.reserve_service_host(pool.connect_options().get_host());
+        hosts.reserve_endpoint(&relay.stun_url(&origin));
+        for provider in [&oauth.github, &oauth.google].into_iter().flatten() {
+            hosts.reserve_endpoint(&provider.authorization_url);
+            hosts.reserve_endpoint(&provider.token_url);
+            hosts.reserve_endpoint(&provider.userinfo_url);
+            if let Some(url) = &provider.emails_url {
+                hosts.reserve_endpoint(url);
+            }
+        }
+        if let Some(url) = &oauth.google_jwks_url {
+            hosts.reserve_endpoint(url);
+        }
+    }
+
     sqlx_macros::migrate!("./migrations").run(&pool).await?;
 
     // Provider waits retain sharing locks but never borrow the account/API pool.
@@ -331,6 +347,10 @@ pub async fn router_with_installation_hosts(
         .route(
             "/api/installations/device-claim",
             post(installations::approve_device),
+        )
+        .route(
+            "/api/installations/{installation}/subdomain",
+            axum::routing::put(installations::set_subdomain),
         )
         .route(
             "/api/installations/{installation}/detach",
@@ -788,6 +808,7 @@ async fn create_session(
             "authenticated": true,
             "account": { "id": account_id, "email": email },
             "csrf": csrf,
+            "installationSubdomains": service.hosts.enabled(),
             "installations": installations::list(&mut *connection, account_id, &service.relay).await?,
         })),
     )
@@ -803,6 +824,7 @@ async fn session(State(service): State<Service>, headers: HeaderMap) -> Result<R
             "authenticated": true,
             "account": { "id": id, "email": email },
             "csrf": csrf,
+            "installationSubdomains": service.hosts.enabled(),
             "installations": installations::list(&service.pool, &id, &service.relay).await?,
         }),
         None => json!({

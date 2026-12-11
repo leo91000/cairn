@@ -847,20 +847,50 @@ internal constructor(
         }
     }
 
+    suspend fun setInstallationSubdomain(id: String, slug: String) {
+        val selectedConnection = api
+        val account = checkNotNull(accountConnection)
+        check(selectedConnection.installationId == id && state.value.isOwner)
+        // Beacon remains available even when the installation protocol needs an update.
+        try {
+            account.request("PUT", "/installations/${segment(id)}/subdomain", body("slug" to slug))
+        } catch (e: ApiException) {
+            if (connection !== selectedConnection || accountConnection !== account) return
+            if (e.status != 401) throw e
+            report(e)
+            return
+        }
+
+        if (connection !== selectedConnection || accountConnection !== account) return
+        mutable.update { current ->
+            val selected = current.installation ?: return@update current
+            if (selected.id != id || !current.isOwner) return@update current
+            val updated = selected.copy(slug = slug)
+            val installations =
+                current.session.installations.map { if (it.id == id) updated else it }
+            current.copy(
+                installation = updated,
+                session = current.session.copy(installations = installations),
+            )
+        }
+    }
+
     suspend fun refreshInstallations() {
         val account = accountConnection ?: return
         if (!state.value.session.authenticated) return
         val currentConnection = connection
         val wasBusy = state.value.busy
+        val previous = state.value.installation
         val installations = account.get<List<Installation>>("/installations")
         if (
             accountConnection !== account ||
                 connection !== currentConnection ||
                 state.value.busy != wasBusy ||
+                // A successful address change supersedes a poll already in flight.
+                state.value.installation?.slug != previous?.slug ||
                 !state.value.session.authenticated
         )
             return
-        val previous = state.value.installation
         val selected = installations.find { it.id == previous?.id }
         mutable.update { it.copy(session = it.session.copy(installations = installations)) }
 
