@@ -16,6 +16,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -27,6 +28,63 @@ import org.robolectric.annotation.Config
 @Config(sdk = [36], qualifiers = "w412dp-h915dp-mdpi")
 class SettingsRevampTest {
     @get:Rule val compose = createComposeRule()
+
+    @org.junit.Before
+    fun prepare() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(
+            app,
+            androidx.work.Configuration.Builder()
+                .setExecutor(androidx.work.testing.SynchronousExecutor())
+                .build(),
+        )
+    }
+
+    @org.junit.After
+    fun finish() {
+        androidx.work.testing.WorkManagerTestInitHelper.closeWorkDatabase()
+    }
+
+    private fun testAgent(id: String, name: String, provider: String = "codex") =
+        Agent(
+            id = id,
+            name = name,
+            provider = provider,
+            exclusiveNodes = emptyList(),
+            plugins = emptyList(),
+            revision = "",
+            createdAt = 0,
+            access =
+                AccessPolicy(
+                    mcpTools = build.cairn.contracts.McpTools(emptyMap()),
+                    projects = null,
+                    skills = null,
+                    mcps = null,
+                ),
+        )
+
+    private fun testMcp(
+        id: String,
+        name: String,
+        enabled: Boolean = true,
+        state: String = "connected",
+        auth: String = "none",
+        hasToken: Boolean = false,
+        signedIn: Boolean = false,
+    ) =
+        Mcp(
+            id = id,
+            name = name,
+            enabled = enabled,
+            state = state,
+            auth = auth,
+            hasToken = hasToken,
+            checkedAt = null,
+            enabledTools = null,
+            signedIn = signedIn,
+            transport = "http",
+            url = "https://mcp.example.test/$id",
+        )
 
     @Test
     fun `settings search filters accent-insensitively and hides owner entries from members`() {
@@ -55,7 +113,7 @@ class SettingsRevampTest {
     }
 
     @Test
-    fun `summarizePlugins aligns pill and subtitle for requests, attention, warning and ready`() {
+    fun `summarizePlugins aligns pill and subtitle for requests, attention, muted and ready`() {
         fun entry(id: String, name: String) =
             PluginEntry(
                 id = id,
@@ -157,10 +215,52 @@ class SettingsRevampTest {
     }
 
     @Test
-    fun `owner settings shows hero installation switcher, search, appearance sheet, inline switch and no duplicate rules`() {
+    fun `summarizeMcps reflects real connection health instead of enabled flag alone`() {
+        val failing =
+            summarizeMcps(
+                listOf(
+                    testMcp("m1", "GitHub", enabled = true, state = "connected"),
+                    testMcp("m2", "Linear", enabled = true, state = "error"),
+                )
+            )
+        assertEquals("1 serveur à vérifier", failing.subtitle)
+        assertEquals(SettingsTone.ATTENTION, failing.subtitleTone)
+        assertEquals("1 à vérifier", failing.pill?.label)
+
+        val singleConnected = summarizeMcps(listOf(testMcp("m1", "GitHub", state = "connected")))
+        assertEquals("Connecté", singleConnected.subtitle)
+        assertEquals("1 / 1", singleConnected.pill?.label)
+
+        val allConnected =
+            summarizeMcps(
+                listOf(
+                    testMcp("m1", "GitHub", state = "connected"),
+                    testMcp("m2", "Sentry", state = "connected"),
+                )
+            )
+        assertEquals("Tous connectés", allConnected.subtitle)
+        assertEquals("2 / 2", allConnected.pill?.label)
+
+        val untested = summarizeMcps(listOf(testMcp("m1", "Local", state = "untested")))
+        assertEquals("1 actif sur 1", untested.subtitle)
+        assertEquals("1 / 1", untested.pill?.label)
+
+        val disabled =
+            summarizeMcps(listOf(testMcp("m1", "Off", enabled = false, state = "untested")))
+        assertEquals("Désactivé", disabled.subtitle)
+        assertEquals("0 / 1", disabled.pill?.label)
+    }
+
+    @Test
+    fun `owner settings shows hero installation switcher, summaries, search, appearance sheet and no duplicate rules`() {
         val application = ApplicationProvider.getApplicationContext<Application>()
         val preferences = Preferences(application)
         runBlocking { preferences.setTheme("system") }
+
+        val agents = listOf(testAgent(MAIN_AGENT_ID, "Principal", "codex"))
+        val projects = listOf(Project("46d045dd-9bce-51e3-8a99-65aa9384efc9", "Cairn"))
+        val skills = listOf(Skill(name = "tdd", description = "TDD"))
+        val mcps = listOf(testMcp("m1", "GitHub", enabled = true, state = "connected"))
 
         MockWebServer().use { server ->
             server.dispatcher =
@@ -171,12 +271,24 @@ class SettingsRevampTest {
                             when {
                                 path == "/api/account/session" ->
                                     """{"authenticated":true,"csrf":"csrf","account":{"id":"owner-1","email":"owner@example.test"},"installations":[{"id":"home","name":"Maison","role":"owner","online":true},{"id":"studio","name":"Studio","role":"member","online":true}]}"""
-                                path == "/api/installations/home/api/overview" ->
-                                    """{"agents":[{"id":"a1","name":"Principal","provider":"codex","description":""}],"projects":[{"id":"p1","name":"Cairn","path":"/repo"}],"skills":[{"scope":"user","name":"tdd","description":"TDD"}],"mcps":[{"id":"m1","name":"GitHub","enabled":true,"transport":"http"}]}"""
+                                path == "/api/installations/home/api/agents" ->
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.ListAgentsOutput(agents)
+                                    )
+                                path == "/api/installations/home/api/projects" ->
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.ListProjectsOutput(projects)
+                                    )
+                                path == "/api/installations/home/api/skills" ->
+                                    wireJson.encodeToString(skills)
+                                path == "/api/installations/home/api/mcps" ->
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.ListMcpsOutput(mcps)
+                                    )
                                 path == "/api/installations/home/api/chats/stream" ->
-                                    """{"chats":[]}"""
+                                    "event: state\ndata: ${wireJson.encodeToString(LiveState(chats = emptyList()))}\n\n"
                                 path == "/api/installations/home/api/accounts" ->
-                                    """{"accounts":[{"id":"acc-1","provider":"codex","label":"Pro","enabled":true,"state":"ready","remainingPercent":8}],"required":[]}"""
+                                    """{"accounts":[{"id":"acc-1","provider":"codex","name":"Pro","enabled":true,"state":"ready","remainingPercent":8}],"required":[]}"""
                                 path == "/api/installations/home/api/plugins" ->
                                     """{"packages":[],"capabilities":[],"connections":[]}"""
                                 path == "/api/installations/home/api/settings" ->
@@ -189,11 +301,18 @@ class SettingsRevampTest {
                                     """{"enabled":true}"""
                                 path == "/api/installations/home/api/settings/conversations" ->
                                     """{"inactivityDays":7,"nativeStartReserve":2}"""
-                                else -> "[]"
+                                path == "/api/account/methods" -> """{"methods":[]}"""
+                                path == "/api/account/options" ->
+                                    """{"passkeys":false,"google":false,"github":false}"""
+                                else ->
+                                    return MockResponse()
+                                        .setResponseCode(404)
+                                        .setBody("""{"error":"Unexpected fixture path: $path"}""")
                             }
-                        return MockResponse()
-                            .setHeader("Content-Type", "application/json")
-                            .setBody(body)
+                        val contentType =
+                            if (path.endsWith("/stream")) "text/event-stream"
+                            else "application/json"
+                        return MockResponse().setHeader("Content-Type", contentType).setBody(body)
                     }
                 }
             server.start()
@@ -215,6 +334,7 @@ class SettingsRevampTest {
                         .fetchSemanticsNodes()
                         .isNotEmpty() && !vm.state.value.busy
                 }
+                assertNull(vm.state.value.error)
                 compose.onNodeWithContentDescription("Compte et paramètres").performClick()
                 compose.waitUntil(10000) {
                     compose
@@ -237,9 +357,19 @@ class SettingsRevampTest {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
+                assertNull(vm.state.value.error)
                 compose.onNodeWithTag("settings-hero-card").assertIsDisplayed()
                 compose.onNodeWithText("Maison").assertIsDisplayed()
                 compose.onNodeWithText("Changer").assertIsDisplayed()
+                // Real workspace summaries and connected MCP pill are populated.
+                compose.onNodeWithText("1 agent · Codex").performScrollTo().assertIsDisplayed()
+                compose.onNodeWithText("1 dépôt autorisé").performScrollTo().assertIsDisplayed()
+                compose
+                    .onNodeWithText("1 compétence disponible")
+                    .performScrollTo()
+                    .assertIsDisplayed()
+                compose.onNodeWithText("Connecté").performScrollTo().assertIsDisplayed()
+                compose.onNodeWithText("1 / 1").performScrollTo().assertIsDisplayed()
                 // Low quota (< 10 %) is surfaced clearly in the quota grid.
                 compose.waitUntil(10000) {
                     compose.onAllNodesWithText("8 %").fetchSemanticsNodes().isNotEmpty()
@@ -252,7 +382,10 @@ class SettingsRevampTest {
                 assertFalse(compose.onAllNodesWithText("Règles").fetchSemanticsNodes().isNotEmpty())
 
                 // Installation switcher sheet opens directly from the hero card.
-                compose.onNodeWithTag("settings-installation-switcher").performClick()
+                compose
+                    .onNodeWithTag("settings-installation-switcher")
+                    .performScrollTo()
+                    .performClick()
                 compose.waitUntil(10000) {
                     compose.onAllNodesWithTag("connection-sheet").fetchSemanticsNodes().isNotEmpty()
                 }
@@ -310,6 +443,7 @@ class SettingsRevampTest {
                         .isNotEmpty()
                 }
                 compose.onNodeWithText("Autoriser un assistant").assertIsDisplayed()
+                assertNull(vm.state.value.error)
             } finally {
                 runCatching { vm.api.closeStreams() }
                 runBlocking { preferences.setTheme("system") }
@@ -323,6 +457,12 @@ class SettingsRevampTest {
         val preferences = Preferences(application)
         runBlocking { preferences.setTheme("system") }
 
+        val agents =
+            listOf(
+                testAgent(MAIN_AGENT_ID, "Principal", "codex"),
+                testAgent("23fd6447-79ef-5b16-9e92-4e5efcc9a72d", "Designer", "claude"),
+            )
+
         MockWebServer().use { server ->
             server.dispatcher =
                 object : Dispatcher() {
@@ -332,17 +472,26 @@ class SettingsRevampTest {
                             when {
                                 path == "/api/account/session" ->
                                     """{"authenticated":true,"csrf":"csrf","account":{"id":"member-1","email":"member@example.test"},"installations":[{"id":"work","name":"Bureau","role":"member","online":true}]}"""
-                                path == "/api/installations/work/api/overview" ->
-                                    """{"agents":[{"id":"a1","name":"Principal","provider":"codex","description":""}],"projects":[],"skills":[],"mcps":[]}"""
+                                path == "/api/installations/work/api/agents" ->
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.ListAgentsOutput(agents)
+                                    )
                                 path == "/api/installations/work/api/usable-agents" ->
-                                    """{"agentIds":["a1"]}"""
+                                    """{"agentIds":["$MAIN_AGENT_ID"]}"""
+                                path == "/api/installations/work/api/projects" ->
+                                    """{"projects":[]}"""
+                                path == "/api/installations/work/api/skills" -> "[]"
                                 path == "/api/installations/work/api/chats/stream" ->
-                                    """{"chats":[]}"""
-                                else -> "[]"
+                                    "event: state\ndata: ${wireJson.encodeToString(LiveState(chats = emptyList()))}\n\n"
+                                else ->
+                                    return MockResponse()
+                                        .setResponseCode(404)
+                                        .setBody("""{"error":"Unexpected fixture path: $path"}""")
                             }
-                        return MockResponse()
-                            .setHeader("Content-Type", "application/json")
-                            .setBody(body)
+                        val contentType =
+                            if (path.endsWith("/stream")) "text/event-stream"
+                            else "application/json"
+                        return MockResponse().setHeader("Content-Type", contentType).setBody(body)
                     }
                 }
             server.start()
@@ -363,6 +512,7 @@ class SettingsRevampTest {
                         .fetchSemanticsNodes()
                         .isNotEmpty() && !vm.state.value.busy
                 }
+                assertNull(vm.state.value.error)
                 compose.onNodeWithContentDescription("Réglages").performClick()
                 compose.waitUntil(10000) {
                     compose
@@ -371,6 +521,8 @@ class SettingsRevampTest {
                         .isNotEmpty()
                 }
                 compose.onNodeWithText("Membre").performScrollTo().assertIsDisplayed()
+                // Only the member's usable agent (Codex) is counted in the Agents summary.
+                compose.onNodeWithText("1 agent · Codex").performScrollTo().assertIsDisplayed()
                 compose.onNodeWithText("Activité").performScrollTo().assertIsDisplayed()
                 compose.onNodeWithText("Installation").assertDoesNotExist()
                 compose.onNodeWithText("Intégrations et infrastructure").assertDoesNotExist()
@@ -398,6 +550,7 @@ class SettingsRevampTest {
                     compose.onAllNodesWithTag("appearance-sheet").fetchSemanticsNodes().isEmpty() &&
                         runBlocking { preferences.theme.first() == "light" }
                 }
+                assertNull(vm.state.value.error)
             } finally {
                 runCatching { vm.api.closeStreams() }
                 runBlocking { preferences.setTheme("system") }
@@ -421,17 +574,23 @@ class SettingsRevampTest {
                             when {
                                 path == "/api/account/session" ->
                                     """{"authenticated":true,"csrf":"csrf","account":{"id":"member-1","email":"member@example.test"},"installations":[{"id":"work","name":"Bureau","role":"member","online":true}]}"""
-                                path == "/api/installations/work/api/overview" ->
-                                    """{"agents":[],"projects":[],"skills":[],"mcps":[]}"""
+                                path == "/api/installations/work/api/agents" -> """{"agents":[]}"""
                                 path == "/api/installations/work/api/usable-agents" ->
                                     """{"agentIds":[]}"""
+                                path == "/api/installations/work/api/projects" ->
+                                    """{"projects":[]}"""
+                                path == "/api/installations/work/api/skills" -> "[]"
                                 path == "/api/installations/work/api/chats/stream" ->
-                                    """{"chats":[]}"""
-                                else -> "[]"
+                                    "event: state\ndata: ${wireJson.encodeToString(LiveState(chats = emptyList()))}\n\n"
+                                else ->
+                                    return MockResponse()
+                                        .setResponseCode(404)
+                                        .setBody("""{"error":"Unexpected fixture path: $path"}""")
                             }
-                        return MockResponse()
-                            .setHeader("Content-Type", "application/json")
-                            .setBody(body)
+                        val contentType =
+                            if (path.endsWith("/stream")) "text/event-stream"
+                            else "application/json"
+                        return MockResponse().setHeader("Content-Type", contentType).setBody(body)
                     }
                 }
             server.start()
@@ -448,6 +607,7 @@ class SettingsRevampTest {
                         .fetchSemanticsNodes()
                         .isNotEmpty() && !vm.state.value.busy
                 }
+                assertNull(vm.state.value.error)
                 compose.onNodeWithContentDescription("Réglages").performClick()
                 compose.waitUntil(10000) {
                     compose
@@ -465,6 +625,7 @@ class SettingsRevampTest {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
+                assertNull(vm.state.value.error)
             } finally {
                 runCatching { vm.api.closeStreams() }
             }

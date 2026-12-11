@@ -554,13 +554,7 @@ private fun IntegrationsSettingsSection(
                 codingAgents.any { (connections.remaining(it.provider) ?: 100.0) < LowPercent })
 
     val pluginPresentation = remember(plugins, pending) { summarizePlugins(plugins, pending) }
-    val enabledMcps = state.mcps.count { it.enabled }
-    val mcpSubtitle =
-        when {
-            state.mcps.isEmpty() -> "Aucun serveur configuré"
-            enabledMcps == state.mcps.size -> "Tous connectés"
-            else -> "$enabledMcps actif${if (enabledMcps > 1) "s" else ""} sur ${state.mcps.size}"
-        }
+    val mcpPresentation = remember(state.mcps) { summarizeMcps(state.mcps) }
 
     SettingsSection("Intégrations et infrastructure") {
         SettingsRow(
@@ -600,21 +594,21 @@ private fun IntegrationsSettingsSection(
 
         SettingsRow(
             title = "Serveurs MCP",
-            subtitle = mcpSubtitle,
+            subtitle = mcpPresentation.subtitle,
+            subtitleColor =
+                when (mcpPresentation.subtitleTone) {
+                    SettingsTone.ATTENTION -> signal.attention
+                    SettingsTone.WARNING -> signal.warning
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
             icon = CairnIcons.Hub,
-            tone = SettingsTone.SUCCESS,
+            tone = mcpPresentation.iconTone,
             position = SettingsRowPosition.MIDDLE,
             onClick = { navigate("mcps") },
             trailing =
-                if (state.mcps.isNotEmpty()) {
-                    {
-                        SettingsStatusPill(
-                            "$enabledMcps / ${state.mcps.size}",
-                            if (enabledMcps == state.mcps.size) SettingsTone.NEUTRAL
-                            else SettingsTone.WARNING,
-                        )
-                    }
-                } else null,
+                mcpPresentation.pill?.let { pill ->
+                    { SettingsStatusPill(pill.label, pill.tone, dot = pill.dot) }
+                },
         )
 
         SettingsRow(
@@ -842,6 +836,54 @@ internal fun summarizePlugins(
         }
 
     return PluginSummaryPresentation(subtitle, subtitleTone, iconTone, pill)
+}
+
+internal fun summarizeMcps(mcps: List<Mcp>): PluginSummaryPresentation {
+    if (mcps.isEmpty()) {
+        return PluginSummaryPresentation(
+            subtitle = "Aucun serveur configuré",
+            subtitleTone = SettingsTone.NEUTRAL,
+            iconTone = SettingsTone.SUCCESS,
+            pill = null,
+        )
+    }
+    val healths = mcps.map(::connectionHealth)
+    val failingCount = healths.count {
+        it in setOf(McpHealth.ERROR, McpHealth.SIGN_IN, McpHealth.CREDENTIALS)
+    }
+    val enabledCount = mcps.count { it.enabled }
+    val connectedCount = healths.count { it == McpHealth.CONNECTED }
+
+    if (failingCount > 0) {
+        return PluginSummaryPresentation(
+            subtitle = "$failingCount serveur${if (failingCount > 1) "s" else ""} à vérifier",
+            subtitleTone = SettingsTone.ATTENTION,
+            iconTone = SettingsTone.ATTENTION,
+            pill = PluginPill("$failingCount à vérifier", SettingsTone.ATTENTION, dot = true),
+        )
+    }
+    if (enabledCount == 0) {
+        return PluginSummaryPresentation(
+            subtitle = if (mcps.size == 1) "Désactivé" else "Tous désactivés",
+            subtitleTone = SettingsTone.NEUTRAL,
+            iconTone = SettingsTone.NEUTRAL,
+            pill = PluginPill("0 / ${mcps.size}", SettingsTone.NEUTRAL, dot = false),
+        )
+    }
+    if (connectedCount == mcps.size) {
+        return PluginSummaryPresentation(
+            subtitle = if (mcps.size == 1) "Connecté" else "Tous connectés",
+            subtitleTone = SettingsTone.NEUTRAL,
+            iconTone = SettingsTone.SUCCESS,
+            pill = PluginPill("$connectedCount / ${mcps.size}", SettingsTone.NEUTRAL, dot = false),
+        )
+    }
+    return PluginSummaryPresentation(
+        subtitle = "$enabledCount actif${if (enabledCount > 1) "s" else ""} sur ${mcps.size}",
+        subtitleTone = SettingsTone.NEUTRAL,
+        iconTone = SettingsTone.SUCCESS,
+        pill = PluginPill("$enabledCount / ${mcps.size}", SettingsTone.NEUTRAL, dot = false),
+    )
 }
 
 @Composable
