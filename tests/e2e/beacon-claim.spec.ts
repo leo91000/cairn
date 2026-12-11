@@ -331,6 +331,12 @@ test('claims, detaches and reclaims the same private installation through the ap
     await page.getByRole('button', { name: 'Confirm detachment', exact: true }).click()
     expect((await detached).ok()).toBe(true)
     await page.waitForURL(`${url}/`)
+    // The account landing page opens the remaining installation. Finish that
+    // navigation before starting another device claim in this tab.
+    const remaining = await (await page.request.get(`${url}/api/installations`)).json()
+    expect(remaining).toHaveLength(1)
+    expect(remaining[0].name).toBe('Other machine')
+    await expect(page).toHaveURL(`${url}/installations/${remaining[0].slug}/`)
     const denied = await page.request.get(`${url}/api/installations/${old.installationId}/api/chats`)
     expect(denied.status()).toBe(404)
     await stopClaimProcess(manager)
