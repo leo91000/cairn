@@ -70,6 +70,16 @@ access, other saved agent settings and node grants do not
 interrupt work: it continues with the grants it was queued with. Running work keeps
 its snapshot: cancel it before changing permissions when immediate revocation matters.
 
+Saving an agent changes its revision even when its permissions stay the same.
+If that invalidates credential or project preparation, the worker discards the
+stale authorization and prepares again against the current profile. It checks
+the queued policy, delegation and live plugin grants again. The same applies
+when the requesting agent of a delegated task is saved. The worker only retries
+before dispatch, while it can prove that no turn was submitted. While observing a
+background job, it retries on the next observation with the same `wait_for`,
+provider session, environment and deadline. This does not start the job again.
+A policy reduction that no longer covers the run still blocks execution.
+
 ## Execution modes
 
 Every production run, including Main, executes in a Firecracker microVM. Resource

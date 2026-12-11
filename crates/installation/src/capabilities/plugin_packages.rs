@@ -177,9 +177,10 @@ impl Authority {
             .await?;
         let authority = authority.with_guard(move |db| {
             if crate::error::required(db.agent(&agent)?, "Agent not found")?.revision != revision {
-                return Err(Error::forbidden(
-                    "Agent grants changed during execution preparation.",
-                ));
+                return Err(
+                    Error::forbidden("Agent grants changed during execution preparation.")
+                        .with_stale_agent_revision(),
+                );
             }
             for expected in &plugins {
                 let current = crate::error::required(
@@ -221,9 +222,11 @@ impl Authority {
                 || !crate::run_status::RunStatus::of(&run)
                     .is_some_and(crate::run_status::RunStatus::is_active)
                 || crate::waits::Owner::for_run(db, &run)?.run_id() != id
-                || !crate::service::covers(&current, agent)
             {
                 return Err(Error::forbidden("The calling execution ended or changed."));
+            }
+            if !crate::service::covers(&current, agent) {
+                return Err(Error::forbidden(crate::agent_grants::ACCESS_REDUCED));
             }
             crate::delegation::authorize_run(db, &run)
         })

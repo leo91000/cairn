@@ -839,7 +839,8 @@ pub(crate) fn authorize_async_with<'a>(
                 {
                     return Err(Error::forbidden(
                         "Delegated plugin grants changed. Retry the action.",
-                    ));
+                    )
+                    .with_stale_agent_revision());
                 }
                 Ok(())
             });

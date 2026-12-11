@@ -106,10 +106,7 @@ async fn execute_inner(
     let result = async {
         execution.mark_running().await?;
         timing.next("access");
-        execution.refresh_access().await?;
-        let staged = execution.resolve_backend(existing).await?;
-        timing.next("workspace");
-        let mut workspace = execution.prepare(existing, staged).await?;
+        let mut workspace = execution.prepare_workspace(existing, &mut timing).await?;
         timing.next("session_lookup");
         let mut resume = execution.resume_session(&workspace).await?;
         timing.finish();
@@ -123,31 +120,34 @@ async fn execute_inner(
                 replacing_account,
             ))
             .await?;
-            replacing_account = matches!(next, Attempt::Resume(_));
             match next {
+                Attempt::Reprepare => {
+                    execution.discard_preparation().await?;
+                    if execution.retained {
+                        execution.prepare_retained_workspace(&mut workspace).await?;
+                    } else {
+                        let mut retry = Operation::new("agent_prepare", &execution.id, "access");
+                        workspace = execution.prepare_workspace(true, &mut retry).await?;
+                        retry.finish();
+                    }
+                }
                 Attempt::Finished => return Ok(()),
                 Attempt::Held => {
+                    replacing_account = false;
                     if !Box::pin(execution.wait_for_next_turn(&mut workspace)).await? {
                         return Ok(());
                     }
                     resume = execution.resume_session(&workspace).await?;
                 }
-                Attempt::Resume(session) => resume = Some(session),
+                Attempt::Resume(session) => {
+                    replacing_account = true;
+                    resume = Some(session);
+                }
             }
         }
     }
     .await;
-    if let Some((runner, _)) = execution.reservation.take() {
-        // No controller received this attempt: ownership did not reach its
-        // durable checkpoint, so preparation must release the reservation.
-        let revision = execution.admission_revision;
-        execution
-            .checkpoint
-            .decide(move |saved, db| {
-                placement::release_before_publication(db, &runner, &revision, saved)
-            })
-            .await?;
-    }
+    execution.release_reservation().await?;
     result
 }
 
@@ -242,7 +242,25 @@ struct Exit {
     exhausted: bool,
 }
 
+/// Last boundary crossed by this attempt. Only an unsubmitted turn can
+/// restart preparation, and a published reservation first needs its fence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchPhase {
+    Preparing,
+    Admitted,
+    Submitted,
+}
+
+#[derive(Default)]
+struct RelayOptions {
+    paid_retry: bool,
+    manual_antigravity_resume: bool,
+    replacing_account: bool,
+}
+
 enum Attempt {
+    /// Authorization changed before the turn could reach a controller or provider.
+    Reprepare,
     Finished,
     Held,
     /// Usage ran out; continue the saved session, possibly on another account.
@@ -532,6 +550,94 @@ impl Execution<'_> {
         private_dir(&self.directory).await
     }
 
+    async fn release_reservation(&mut self) -> Result<()> {
+        if let Some((runner, _)) = self.reservation.take() {
+            // No controller received this attempt: ownership did not reach its
+            // durable checkpoint, so preparation must release the reservation.
+            let revision = self.admission_revision.clone();
+            self.checkpoint
+                .decide(move |saved, db| {
+                    placement::release_before_publication(db, &runner, &revision, saved)
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn can_reprepare(&self, error: &Error) -> bool {
+        error.stale_agent_revision && !self.stopping() && !self.checkpoint.expired()
+    }
+
+    async fn preparation_failure(&self, phase: LaunchPhase, error: Error) -> Result<Attempt> {
+        if phase == LaunchPhase::Submitted || !self.can_reprepare(&error) {
+            return Err(error);
+        }
+
+        if phase == LaunchPhase::Admitted {
+            // A remote node may already have copied the old plan and credentials.
+            // Reusing its attempt ID would reuse that preparation.
+            let current = self.s.store.run(&self.id).await?;
+            self.checkpoint.fence(self.s, &current).await?;
+            let saved = self.checkpoint.snapshot().await;
+            if saved.pending_native_cleanup().is_some()
+                || saved.finalization_failure_attempt.is_some()
+            {
+                return Err(Error::conflict(saved.finalization_error().unwrap_or(
+                    "The previous workspace preparation could not be retired.",
+                )));
+            }
+        }
+        Ok(Attempt::Reprepare)
+    }
+
+    async fn discard_preparation(&mut self) -> Result<()> {
+        self.release_reservation().await?;
+        self.s.mcps.revoke_run(self.s, &self.id).await?;
+
+        let current = self.s.store.run(&self.id).await?;
+        crate::environment_expiration::require_admission_revision(
+            &current,
+            &self.admission_revision,
+        )?;
+        if crate::waits::execution_id(&current) != crate::waits::execution_id(self.run)
+            || !current["cancelRequestedAt"].is_null()
+            || nodes::run_agent(&current) != nodes::run_agent(self.run)
+        {
+            return Err(Error::conflict(
+                "Execution stopped or changed during preparation.",
+            ));
+        }
+        *self.run = current;
+        Ok(())
+    }
+
+    async fn prepare_workspace(
+        &mut self,
+        mut existing: bool,
+        timing: &mut Operation,
+    ) -> Result<Workspace> {
+        loop {
+            let result = async {
+                self.refresh_access().await?;
+                let staged = self.resolve_backend(existing).await?;
+                timing.next("workspace");
+                self.prepare(existing, staged).await
+            }
+            .await;
+            let Err(error) = &result else { return result };
+            if !self.can_reprepare(error) {
+                return result;
+            }
+
+            self.discard_preparation().await?;
+            timing.next("access");
+
+            // Restore a published seed, or start a fresh workspace generation
+            // if a fetch was interrupted before publication.
+            existing = true;
+        }
+    }
+
     /// Refuses grants reduced since the run was queued. The run keeps the grants it
     /// was queued with, except node grants: placement follows the current ones,
     /// including whether execution needs a VM.
@@ -551,9 +657,7 @@ impl Execution<'_> {
             .await?;
         nodes::require_node(&current)?;
         if !covers(&current, &self.run["snapshot"]["agent"]) {
-            return Err(Error::conflict(
-                "Agent access was reduced after this run was queued. Run the task again with the current policy.",
-            ));
+            return Err(Error::conflict(crate::agent_grants::ACCESS_REDUCED));
         }
         let saved = self.checkpoint.snapshot().await;
         if let Some(observation) = super::held::Observation::capture(self.run, &saved) {
@@ -724,6 +828,7 @@ impl Execution<'_> {
         .await?;
         let authorization =
             crate::plugins::run_credentials::Authorization::new(s, authority, &credentials);
+        let mut seed = execution::UnpublishedSeed::default();
         let prepared = match saved.prepared() {
             Some(prepared) => {
                 let mut prepared = prepared.clone();
@@ -743,15 +848,25 @@ impl Execution<'_> {
                 let account_home = self.account.as_ref().map(|a| a.home.as_path());
                 let preparation_run =
                     crate::delegation::snapshot::preparation_run(&s.store, self.run).await?;
-                execution::prepare_authorized(
+                match execution::prepare_authorized(
                     &preparation_run,
                     &s.config,
                     &credentials,
                     account_home,
                     saved.generation.as_deref(),
                     &authorization,
+                    &mut seed,
                 )
-                .await?
+                .await
+                {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        if error.stale_agent_revision {
+                            seed.discard(s, self.run).await?;
+                        }
+                        return Err(error);
+                    }
+                }
             }
         };
         let mut saved_prepared = prepared.clone();
@@ -761,7 +876,8 @@ impl Execution<'_> {
         let publication = authorization.clone();
         let id = self.id.clone();
         let revision = self.admission_revision.clone();
-        self.checkpoint
+        if let Err(error) = self
+            .checkpoint
             .update_and_publish(
                 |c| c.prepared = Some(Some(saved_prepared)),
                 move |db| {
@@ -772,7 +888,13 @@ impl Execution<'_> {
                     publication.authorize_in(db)
                 },
             )
-            .await?;
+            .await
+        {
+            if error.stale_agent_revision {
+                seed.discard(s, self.run).await?;
+            }
+            return Err(error);
+        }
         // Plugin credentials written into the run are masked wherever they appear.
         self.sensitive.extend(credentials.secrets.iter().cloned());
         authorization.recheck().await?;
@@ -982,7 +1104,11 @@ impl Execution<'_> {
             )
             .await?;
         }
-        workspace.authorization.recheck().await?;
+        if let Err(error) = workspace.authorization.recheck().await {
+            return self
+                .preparation_failure(LaunchPhase::Preparing, error)
+                .await;
+        }
         let output = workspace.output().to_owned();
         match tokio::fs::remove_file(&output).await {
             Ok(()) => {}
@@ -1036,6 +1162,7 @@ impl Execution<'_> {
                 return Err(error);
             }
         };
+        let mut phase = LaunchPhase::Preparing;
         // Capture every result, including preparation/wait/reconcile failures,
         // before completing the account-scope and broker cleanup barrier.
         let result = async {
@@ -1068,8 +1195,9 @@ impl Execution<'_> {
                 if self.retained {
                     self.resume_environment(workspace, chat, &mut launch)
                         .await?;
+                    phase = LaunchPhase::Submitted;
                 } else {
-                    self.prepare_runner(workspace, resume, chat, &mut launch)
+                    self.prepare_runner(workspace, resume, chat, &mut launch, &mut phase)
                         .await?;
                 }
             }
@@ -1077,9 +1205,12 @@ impl Execution<'_> {
                 workspace,
                 launch,
                 log_total,
-                paid_retry,
-                manual_antigravity_resume,
-                replacing_account,
+                &mut phase,
+                RelayOptions {
+                    paid_retry,
+                    manual_antigravity_resume,
+                    replacing_account,
+                },
             ))
             .await?;
             let receipt =
@@ -1172,7 +1303,10 @@ impl Execution<'_> {
         }
         .await;
         self.close_account_output(auth_broker).await;
-        let mut exit = result?;
+        let mut exit = match result {
+            Ok(exit) => exit,
+            Err(error) => return self.preparation_failure(phase, error).await,
+        };
         let saved = self.checkpoint.snapshot().await;
         if saved.terminal_disk_failure_in_budget.is_some() {
             exit.exhausted = false;
@@ -1447,7 +1581,9 @@ impl Execution<'_> {
                     if error.code.as_deref() == Some(OBSERVATION_STOPPED) {
                         return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close });
                     }
-                    if self.held_observation_handed_off(&expected_execution, &error).await? {
+                    if self.can_reprepare(&error)
+                        || self.held_observation_handed_off(&expected_execution, &error).await?
+                    {
                         continue;
                     }
                     return Err(error);
@@ -1547,7 +1683,9 @@ impl Execution<'_> {
                         if error.code.as_deref() == Some(OBSERVATION_STOPPED) {
                             return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close });
                         }
-                        if error.code.as_deref() == Some(OBSERVATION_HANDED_OFF) {
+                        if self.can_reprepare(&error)
+                            || error.code.as_deref() == Some(OBSERVATION_HANDED_OFF)
+                        {
                             continue;
                         }
                         if super::held::observation_transport_failed(&error)
@@ -1696,11 +1834,31 @@ impl Execution<'_> {
     }
 
     async fn prepare_retained_turn(&mut self, workspace: &mut Workspace) -> Result<()> {
-        let s = self.s;
         self.mark_running().await?;
+        self.prepare_retained_workspace(workspace).await
+    }
+
+    async fn prepare_retained_workspace(&mut self, workspace: &mut Workspace) -> Result<()> {
+        loop {
+            let result = self.refresh_retained_workspace(workspace).await;
+            let Err(error) = &result else { return result };
+            if !self.can_reprepare(error) {
+                return result;
+            }
+
+            self.discard_preparation().await?;
+        }
+    }
+
+    async fn refresh_retained_workspace(&mut self, workspace: &mut Workspace) -> Result<()> {
         self.refresh_access().await?;
-        let authority =
-            crate::capabilities::plugin_packages::Authority::for_run(s, self.run).await?;
+        let s = self.s;
+        let owner = super::held::Observation::capture(self.run, &self.checkpoint.snapshot().await)
+            .ok_or_else(|| Error::conflict("Missing retained environment identity."))?;
+        let revision = self.admission_revision.clone();
+        let authority = crate::capabilities::plugin_packages::Authority::for_run(s, self.run)
+            .await?
+            .with_guard(move |db| owner.authorize_current(db, Some(&revision)));
         let credentials = crate::plugins::run_credentials::for_execution_authorized(
             s,
             self.run,
@@ -1741,7 +1899,7 @@ impl Execution<'_> {
                 .env
                 .insert(key.clone(), value.as_str().unwrap_or("").into());
         }
-        Ok(())
+        workspace.authorization.recheck().await
     }
 }
 

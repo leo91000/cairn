@@ -152,10 +152,17 @@ impl RunCredentials {
                             "",
                         )?
                         .is_some());
-            let unchanged = profile.revision == expected.agent_revision
-                && connection.revision == expected.instance_revision;
+            if profile.revision != expected.agent_revision {
+                return Err(Error::forbidden(
+                    "Run credential authorization changed during preparation. Retry the run.",
+                )
+                .with_stale_agent_revision());
+            }
 
-            if !unchanged || !connection.enabled || !still_supplies {
+            if connection.revision != expected.instance_revision
+                || !connection.enabled
+                || !still_supplies
+            {
                 return Err(Error::forbidden(
                     "Run credential authorization changed during preparation. Retry the run.",
                 ));
@@ -337,6 +344,11 @@ pub(crate) async fn for_environment_observation(
     .await
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static AFTER_REVISION: std::cell::Cell<Option<futures_util::future::BoxFuture<'static, ()>>>;
+}
+
 async fn for_run_with(
     s: &Service,
     agent_id: &str,
@@ -350,6 +362,10 @@ async fn for_run_with(
     let fetch_authority = if let Some(run) = run {
         let profile = required(s.store.agent(agent_id).await?, "Agent not found")?;
         let (agent, revision) = (agent_id.to_owned(), profile.revision);
+        #[cfg(test)]
+        if let Ok(Some(action)) = AFTER_REVISION.try_with(std::cell::Cell::take) {
+            action.await;
+        }
         let expected_revision = revision.clone();
         let authority = caller
             .unwrap_or_else(|| crate::capabilities::plugin_packages::Authority::for_execution(run))
@@ -357,7 +373,8 @@ async fn for_run_with(
                 if required(db.agent(&agent)?, "Agent not found")?.revision != expected_revision {
                     return Err(Error::forbidden(
                         "Run permissions changed during fetch preparation.",
-                    ));
+                    )
+                    .with_stale_agent_revision());
                 }
                 Ok(())
             });

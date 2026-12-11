@@ -11,6 +11,8 @@ pub struct Error {
     pub message: String,
     pub oauth: Option<String>,
     pub code: Option<String>,
+    /// Internal evidence from a revision guard, never supplied by a remote peer.
+    pub(crate) stale_agent_revision: bool,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -24,7 +26,13 @@ impl Error {
             message: message.into(),
             oauth: None,
             code: None,
+            stale_agent_revision: false,
         }
+    }
+
+    pub(crate) fn with_stale_agent_revision(mut self) -> Self {
+        self.stale_agent_revision = true;
+        self
     }
 
     pub fn coded(status: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
@@ -103,10 +111,8 @@ impl Error {
 
     pub fn oauth(code: &str, message: &str) -> Self {
         Self {
-            status: 400,
-            message: message.into(),
             oauth: Some(code.into()),
-            code: None,
+            ..Self::bad(message)
         }
     }
 

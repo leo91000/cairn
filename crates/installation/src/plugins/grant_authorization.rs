@@ -194,12 +194,12 @@ impl Snapshot {
             job.authorize(db)?;
         }
         if required(db.agent(&self.agent)?, "Agent not found")?.revision != self.revision {
-            return Err(denied());
+            return Err(denied().with_stale_agent_revision());
         }
         if let Some((id, revision)) = &self.requester
             && required(db.agent(id)?, "Requesting agent not found")?.revision != *revision
         {
-            return Err(denied());
+            return Err(denied().with_stale_agent_revision());
         }
         if let Some((bearer, installation)) = &self.bearer {
             let run = if *installation {
