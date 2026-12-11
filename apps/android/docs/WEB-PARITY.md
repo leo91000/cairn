@@ -428,6 +428,20 @@ notification for an exhausted rule opens that rule in the selected installation.
 The public MCP and `cairn_installation` already expose these operations through
 the rule CRUD/catalog/history contracts, preserving their distinct authority.
 
+The agenda orders each active Clock by its server-provided next run, shown
+in the device time zone. The week starts on Monday. Pick a day, page by week
+or return to all dates. Clocks without a date, event rules and stopped rules
+stay visible in their own groups. The agenda never projects future occurrences.
+Event and undated rows offer the creator switch when allowed. Only a sole
+disabled block offers reactivation. Other blocks open the detail for resolution.
+Android offers search and a Create menu in its toolbar. Web retains direct
+schedule and new-rule shortcuts, shows two columns for a wide agenda and
+keeps automatic detail selection for event-only lists. Both retain technical
+schedule details in the rule. Public MCP and `cairn_installation` use the shared
+`list_hook_rules` fields (trigger, nextRun, blocks, allowed) and the existing
+`set_hook_rule_enabled` operation under their respective grants.
+`RulesCreationCases`, `rules.spec.ts` and `hook_rules.rs` exercise these paths.
+
 Both editors build nested If/otherwise and For-each branches visually, move and
 remove steps, compose AND/OR conditions and native conversation predicates, pick
 people/resources by name, fill schema-driven tool fields and insert scoped

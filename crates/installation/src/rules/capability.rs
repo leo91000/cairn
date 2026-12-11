@@ -13,7 +13,7 @@ pub(crate) const RULE_OPERATIONS: &[RuleOperation] = &[
     RuleOperation {
         name: "list_hook_rules",
         scope: "read",
-        description: "List every hook rule of the installation with its state, optionally those that use an agent or a plugin instance. Every member sees every rule.",
+        description: "List every hook rule of the installation with its state, optionally those that use an agent or a plugin instance. Every member sees every rule. For the agenda, group rules with blocks as stopped, sort unblocked clock triggers by nextRun (Unix milliseconds, when known), and show other unblocked triggers as events. Check allowed before enabling or disabling.",
     },
     RuleOperation {
         name: "get_hook_rule",
