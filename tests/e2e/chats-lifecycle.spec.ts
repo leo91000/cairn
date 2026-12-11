@@ -1381,6 +1381,8 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
     const slugDraft = 'Unsent text stored before the slug resolved'
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
     await composer.fill(uidDraft)
+    // The deleted conversation's draft can be read as soon as it is seeded, before the tab leaves.
+    const readOtherDeleted = deleted && page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/api/chats/${deleted.slug}`))
     // Seed the provisional slug copy left by editing before the first stream resolves.
     await page.evaluate(({
       id,
@@ -1432,7 +1434,6 @@ for (const state of ['open', 'away from Cairn', 'away with local storage at quot
       }
 
       const rateLimited = limited && readDeleted(429)
-      const readOtherDeleted = deleted && page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/api/chats/${deleted.slug}`))
       if (state !== 'open')
         await page.goto(new URL(workspacePath('/chats'), workspace.url).href)
       await expect(composer).toHaveValue('')
