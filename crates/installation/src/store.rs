@@ -1308,8 +1308,9 @@ pub struct SummarizedWindow {
     pub oldest: i64,
 }
 
-/// The read of opened activity. A subagent's steps are read one parent at a time, each by
-/// the `events_steps` index; SQLite does not use it for an `IN` over the parents.
+/// The read of opened activity. A subagent's steps are found one parent at a time by the
+/// `events_steps` index, which SQLite does not use for an `IN` over the parents; only their
+/// IDs are merged, so a page reads no more rows than it returns.
 pub(crate) fn activity_sql(parents: usize) -> String {
     const COLUMNS: &str = "id,run_id,created_at,type,text,payload,NULL,NULL,NULL";
     if parents == 0 {
@@ -1322,14 +1323,17 @@ pub(crate) fn activity_sql(parents: usize) -> String {
     let branches: Vec<String> = (0..parents)
         .map(|index| {
             format!(
-                "SELECT * FROM (SELECT {COLUMNS} FROM events WHERE run_id=?1
+                "SELECT * FROM (SELECT id FROM events WHERE run_id=?1
                    AND json_extract(payload,'$.item.parent_id')=?{} AND id>?2 AND id<?3
                  ORDER BY id LIMIT ?4)",
                 index + 5
             )
         })
         .collect();
-    format!("{} ORDER BY 1 LIMIT ?4", branches.join(" UNION ALL "))
+    format!(
+        "SELECT {COLUMNS} FROM events WHERE id IN ({} ORDER BY 1 LIMIT ?4) ORDER BY id",
+        branches.join(" UNION ALL ")
+    )
 }
 
 /// How a reader receives events. A conversation reader gets calls summarized and,
@@ -1962,13 +1966,57 @@ mod activity_plan_tests {
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
-            let searches: Vec<&String> =
-                plan.iter().filter(|step| step.contains("events")).collect();
-            assert_eq!(searches.len(), parents, "{plan:?}");
+            // Each parent's IDs come from the index; rows are then read by ID only.
+            let steps = plan
+                .iter()
+                .filter(|step| step.contains("events_steps"))
+                .count();
+            assert_eq!(steps, parents, "{plan:?}");
             assert!(
-                searches.iter().all(|step| step.contains("events_steps")),
+                plan.iter()
+                    .filter(|step| step.contains("SCAN") || step.contains("SEARCH"))
+                    .all(|step| step.contains("events_steps")
+                        || step.contains("INTEGER PRIMARY KEY")
+                        || !step.contains("events")),
                 "{plan:?}"
             );
         }
+    }
+
+    /// Steps of several parents come back merged in event order, page after page.
+    #[test]
+    fn steps_of_several_parents_page_in_event_order() {
+        let root = tempfile::tempdir().unwrap();
+        drop(Store::open(root.path()).unwrap());
+        let db = Connection::open(root.path().join("manager.db")).unwrap();
+        let state =
+            serde_json::from_value(json!({"id": "run", "taskId": "chat", "status": "running"}))
+                .unwrap();
+        Db(&db).admit_run(&state, None, &json!({})).unwrap();
+        for step in 0..1_200 {
+            let parent = ["a", "b", "other"][step % 3];
+            let event = json!({"type": "item.completed", "item": {
+                "id": format!("s{step}"), "parent_id": parent, "type": "command_execution",
+            }});
+            Db(&db)
+                .event("run", &EventKind::ItemCompleted, "", Some(&event))
+                .unwrap();
+        }
+        let parents = ["b".to_owned(), "a".to_owned(), "a".to_owned()];
+        let mut after = 0;
+        let mut read = Vec::new();
+        loop {
+            let (events, next, more) = Db(&db)
+                .activity_events("run", after, i64::MAX, &parents)
+                .unwrap();
+            read.extend(events.iter().map(|event| event.id));
+            if !more {
+                break;
+            }
+            assert!(next > after);
+            after = next;
+        }
+        assert_eq!(read.len(), 800);
+        assert!(read.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

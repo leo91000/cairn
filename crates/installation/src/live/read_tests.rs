@@ -882,7 +882,7 @@ fn measure_summarized_activity_storage() {
     use std::io::Write;
     use std::time::Instant;
 
-    const RUN: &str = "measured-run";
+    const RUN: &str = "00000000-0000-4000-8000-00000000ae5d";
     fn cpu_micros() -> u128 {
         let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
         // SAFETY: a successful clock_gettime initializes the supplied timespec.
@@ -1078,19 +1078,38 @@ fn measure_summarized_activity_storage() {
                 gzip(&bytes),
             );
         };
-        // Opening a subagent: its steps, by the step index (the reference has none).
+        // Opening a subagent. The previous wire carried its steps whole in the history: the
+        // reference reads them so, without the step index; the candidate reads the pages the
+        // endpoint sends, by the index.
         let steps = |db: &Db<'_>| -> Vec<u8> {
-            let mut after = 0;
-            let mut events = Vec::new();
-            loop {
-                let (page, next, more) = db
-                    .activity_events(RUN, after, i64::MAX, &["agent-10".to_owned()])
+            if reference {
+                let mut statement =
+                    db.0.prepare(
+                        "SELECT id,text,payload FROM events WHERE run_id=?1
+                           AND json_extract(payload,'$.item.parent_id')='agent-10' ORDER BY id",
+                    )
                     .unwrap();
-                events.extend(if reference { previous_wire(page) } else { page });
+                let rows: Vec<(i64, String, Option<String>)> = statement
+                    .query_map([RUN], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                return serde_json::to_vec(&rows).unwrap();
+            }
+            let mut after = 0;
+            let mut pages = Vec::new();
+            loop {
+                let input: cairn_contracts::ReadRunActivityInput = serde_json::from_value(
+                    json!({"runId": RUN, "after": after, "parentIds": ["agent-10"]}),
+                )
+                .unwrap();
+                let page = activity_page(db, &input).unwrap();
+                after = page.next_after;
+                let more = page.has_more;
+                pages.push(page);
                 if !more {
-                    return serde_json::to_vec(&events).unwrap();
+                    return serde_json::to_vec(&pages).unwrap();
                 }
-                after = next;
             }
         };
         sample("opening window", &opening);
