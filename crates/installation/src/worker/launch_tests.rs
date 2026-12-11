@@ -375,6 +375,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
     use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    #[derive(Debug)]
     enum Scenario {
         StopBeforeDispatch,
         StopAfterDispatch,
@@ -453,6 +454,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let shutdown_during_commit = shutdown_during_wait_commit
             || matches!(scenario, Scenario::ShutdownDuringDispatchCommit);
         let late_ack = matches!(scenario, Scenario::TimelyStartWithLateAcknowledgement);
+        let acknowledgement_delay = late_ack.then_some(Duration::from_millis(2_550));
         let quota_refusal = matches!(
             scenario,
             Scenario::ResumeAfterQuotaGrowth | Scenario::AcknowledgementLostAfterQuotaGrowth
@@ -560,8 +562,8 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                                         <= node_boot_ms + 25_000
                                 );
                             }
-                            if late_ack {
-                                tokio::time::sleep(std::time::Duration::from_millis(2_550)).await;
+                            if let Some(delay) = acknowledgement_delay {
+                                tokio::time::sleep(delay).await;
                             }
                             if ack_lost {
                                 return StatusCode::BAD_GATEWAY.into_response();
@@ -795,15 +797,17 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             writer
         };
 
-        let test_budget = if wait_commit_after_deadline { 6 } else { 3 };
-        let (result, writer) = tokio::time::timeout(Duration::from_secs(test_budget), async {
+        let test_budget = Duration::from_secs(if wait_commit_after_deadline { 6 } else { 3 });
+        // Keep the mock acknowledgement delay outside the budget for fixture work.
+        let watchdog = test_budget + acknowledgement_delay.unwrap_or_default();
+        let (result, writer) = tokio::time::timeout(watchdog, async {
             tokio::join!(
                 execution.resume_environment(&mut workspace, json!({}), &mut launch),
                 stop
             )
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("{scenario:?} exceeded the {watchdog:?} test watchdog"));
 
         drop(writer);
         let saved = checkpoint.snapshot().await;
