@@ -8,6 +8,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::Command,
+    time::{Duration, Instant},
 };
 
 const LEAF_PREFIX: &str = "cairn-";
@@ -108,20 +109,52 @@ impl CommandGroup {
     }
 
     pub(super) fn confirm_empty(&self) -> io::Result<()> {
-        let mut bytes = [0; 256];
-        let count = self.events.read_at(&mut bytes, 0)?;
-        if bytes[..count]
-            .split(|b| *b == b'\n')
-            .any(|line| line == b"populated 0")
-        {
-            return Ok(());
-        }
-        Err(io::Error::other(
-            "Command cgroup is still populated or unreadable",
-        ))
+        wait_for_empty(|| {
+            let mut bytes = [0; 256];
+            let count = self.events.read_at(&mut bytes, 0)?;
+            match bytes[..count]
+                .split(|byte| *byte == b'\n')
+                .find_map(|line| line.strip_prefix(b"populated "))
+            {
+                Some(b"0") => Ok(true),
+                Some(b"1") => Ok(false),
+                _ => Err(io::Error::other("Missing cgroup population state")),
+            }
+        })
     }
 
     pub(super) fn kill(&mut self) -> io::Result<()> {
         self.kill.write_all(b"1")
+    }
+}
+
+// The kernel can publish a waitable exit just before it updates cgroup.events.
+// Leave room inside the four-second drain for the helper's final receipt.
+fn wait_for_empty(mut empty: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
+    let start = Instant::now();
+    while !empty()? {
+        if start.elapsed() >= Duration::from_millis(250) {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reaping_still_requires_positive_evidence_of_an_empty_group() {
+        let mut samples = [false, true].into_iter();
+        wait_for_empty(|| Ok(samples.next().unwrap())).unwrap();
+        assert_eq!(samples.len(), 0);
+
+        let error = wait_for_empty(|| Ok(false)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let error =
+            wait_for_empty(|| Err(io::Error::from(io::ErrorKind::PermissionDenied))).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 }

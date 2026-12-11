@@ -623,7 +623,13 @@ fn supervise(
         }
         if !has_children {
             if let Some(group) = &group {
-                group.confirm_empty()?;
+                group.confirm_empty().map_err(|error| {
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        unidentified_child()
+                    } else {
+                        error
+                    }
+                })?;
             }
             // No living descendant can inherit the pipes now. Drain once more;
             // never wait for EOF from a descriptor passed to a foreign process.

@@ -59,9 +59,10 @@ dans ce même job et prévoyez son arrêt à la fin de la compilation.
 
 La fin du tour préserve les autres jobs et leur attente. Si Cairn ne peut
 pas confirmer l'arrêt d'un processus, il ferme l'environnement par sécurité.
-Les résultats encore incertains passent à `unknown`. Repérez le service
-associé à l'UID indiqué et ajoutez son arrêt explicite avant la fin de la
-commande. Vérifiez les fichiers produits avant de relancer le travail.
+Les résultats encore incertains passent à `unknown`. Le diagnostic indique
+l'UID du processus ou, si le système masque son identité, celui du compte
+qui a lancé la commande. Repérez le service concerné et ajoutez son arrêt
+explicite avant la fin de la commande. Vérifiez les fichiers produits avant de relancer le travail.
 
 ## Attendre une durée ou une date
 
