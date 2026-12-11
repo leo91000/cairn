@@ -700,6 +700,12 @@ abstract class McpJourneyCases {
             )
         }
 
+    private fun waitForLostCreateReply(fixture: Fixture) {
+        waitForWrite(fixture, "POST /mcps")
+        // A background list failure can replace the creation error before it is rendered.
+        waitForModel { !fixture.failReplyAfterCreate && !model.state.value.busy }
+    }
+
     // The keyboard can move a modal sheet between Compose finding a node and injecting a tap.
     private fun SemanticsNodeInteraction.performEnabledClick() =
         assertIsDisplayed().assertIsEnabled().performSemanticsAction(SemanticsActions.OnClick)
@@ -1343,7 +1349,7 @@ abstract class McpJourneyCases {
             compose.onNodeWithTag("mcp-paste").performTextInput(url)
             waitForText("Test après l’ajout", substring = true)
             compose.onNodeWithText("Ajouter et tester").performEnabledClick()
-            waitForText("Réponse de création perdue.")
+            waitForLostCreateReply(fixture)
             restartProcess()
             waitForText("Fermez ce formulaire et vérifiez la liste.", substring = true)
             compose.onNodeWithText(url).assertDoesNotExist()
@@ -1384,7 +1390,7 @@ abstract class McpJourneyCases {
             }
             compose.onNode(secret).performScrollTo().performTextInput("first-token")
             compose.onNodeWithText("Ajouter et tester").performEnabledClick()
-            waitForText("Réponse de création perdue.")
+            waitForLostCreateReply(fixture)
             restartProcess()
             waitForText("Fermez ce formulaire et vérifiez la liste.", substring = true)
             compose.onNode(secret).performScrollTo().performTextInput("second-token")
@@ -3359,7 +3365,7 @@ abstract class McpJourneyCases {
                 waitForWrite(fixture, "POST /mcps/probe")
                 compose.mainClock.advanceTimeBy(SLOW_PROBE_MS + 100)
                 compose.onNodeWithText("Ajouter le MCP").performEnabledClick()
-                waitForText("Réponse de création perdue.")
+                waitForLostCreateReply(fixture)
                 release.countDown()
                 rotate()
                 waitForTag("mcp-add-sheet")
@@ -3413,7 +3419,7 @@ abstract class McpJourneyCases {
                     .isNotEmpty()
             }
             compose.onNodeWithText("Ajouter le MCP").performEnabledClick()
-            waitForText("Réponse de création perdue.")
+            waitForLostCreateReply(fixture)
             rotate()
             compose.onNodeWithText("Ajouter le MCP").assertIsEnabled().performClick()
             compose.waitUntil(15000) {
