@@ -348,6 +348,20 @@ export function chatFixture() {
 
       const text = params.input[0].text
 
+      if (text === 'fixture:replayed-turn-start') {
+        const command = {
+          id: 'tool-after-start',
+          type: 'commandExecution',
+          command: 'list files',
+          status: 'inProgress',
+        }
+        notify('item/started', { threadId: thread.id, turnId: active.id, item: command })
+        notify('turn/started', { threadId: thread.id, turn: active })
+        notify('item/completed', { threadId: thread.id, turnId: active.id, item: { ...command, status: 'completed', exitCode: 0 } })
+        finish()
+        return true
+      }
+
       if (text === 'fixture:bounded-text-stream') {
         const control = JSON.parse(readFileSync(path.join(process.env.CODEX_HOME, 'fixture-text-stream.json'), 'utf8'))
         const id = `reply-${thread.fixtureGeneration || 'legacy'}-${active.id}`
@@ -656,18 +670,18 @@ export function chatFixture() {
         })
         const spawn = collab(`spawn-${active.id}`, 'spawnAgent', 'inProgress', { receiverThreadIds: [], prompt: 'Review the keyboard handling\nCheck every shortcut.', model: 'gpt-fixture-mini' })
         notify('item/started', { threadId: thread.id, item: spawn })
+        const earlyActivity = {
+          id: 'early-activity',
+          type: 'subAgentActivity',
+          kind: 'started',
+          agentThreadId: child,
+          agentPath: '/root/keyboard',
+          model: 'gpt-fixture-mini',
+        }
+        const replayChild = text.includes('fixture:subagents-followup-replay')
+        if (text.includes('fixture:subagents-lifecycle') || replayChild)
+          notify('item/completed', { threadId: thread.id, item: earlyActivity })
         if (text.includes('fixture:subagents-lifecycle')) {
-          notify('item/completed', {
-            threadId: thread.id,
-            item: {
-              id: 'early-activity',
-              type: 'subAgentActivity',
-              kind: 'started',
-              agentThreadId: child,
-              agentPath: '/root/keyboard',
-              model: 'gpt-fixture-mini',
-            },
-          })
           notify('item/completed', {
             threadId: child,
             item: {
@@ -807,8 +821,42 @@ export function chatFixture() {
             notify('item/completed', { threadId: thread.id, item })
           }
 
-          if (text.includes('fixture:subagents-followup'))
-            notify('turn/started', { threadId: child, turn: { id: 'follow-up', status: 'inProgress', items: [] } })
+          if (text.includes('fixture:subagents-followup')) {
+            const followup = { id: 'follow-up', status: 'inProgress', items: [] }
+            const terminalActivity = { ...earlyActivity, id: 'completed-child-activity', kind: 'completed' }
+            if (replayChild) {
+              notify('item/completed', { threadId: thread.id, item: terminalActivity })
+              notify('item/completed', { threadId: thread.id, item: earlyActivity })
+              notify('turn/started', { threadId: child, turn: childTurn })
+              notify('item/completed', {
+                threadId: thread.id,
+                item: {
+                  id: 'between-child-turns',
+                  type: 'commandExecution',
+                  command: 'list files',
+                  status: 'completed',
+                  exitCode: 0,
+                },
+              })
+            }
+
+            notify('turn/started', { threadId: child, turn: followup })
+            if (replayChild) {
+              const tool = {
+                id: 'follow-up-tool',
+                type: 'commandExecution',
+                command: 'review',
+                status: 'inProgress',
+              }
+              notify('item/started', { threadId: child, turnId: followup.id, item: tool })
+              notify('item/completed', { threadId: thread.id, item: waited })
+              notify('item/completed', { threadId: thread.id, item: closed })
+              notify('item/completed', { threadId: thread.id, item: terminalActivity })
+              notify('turn/completed', { threadId: child, turn: { ...childTurn, status: 'completed' } })
+              notify('item/completed', { threadId: child, turnId: followup.id, item: { ...tool, status: 'completed', exitCode: 0 } })
+              notify('turn/completed', { threadId: child, turn: { ...followup, status: 'completed' } })
+            }
+          }
         }
 
         save()

@@ -5,6 +5,7 @@ import type {
   WaitGroup,
   WaitObservation,
 } from '../../../packages/contracts/chats'
+import type { ChatWaitResume } from '../../../packages/contracts/generated/typescript/ChatWaitResume'
 import type { ActivityWait } from './activity'
 
 /** What a conversation waits for: a timer, a plugin's condition, another Cairn run, or several of them. */
@@ -101,12 +102,13 @@ function capitalized(value: string) {
  * The conditions of a group, each with its result as soon as it has one: from the final result
  * when the wait ended, otherwise from the progress Cairn records on the pending wakeup.
  */
-export function waitMembers(wakeup: Pick<ChatWakeup, 'condition' | 'members'> | null | undefined, observation?: Observation): WaitMember[] {
+export function waitMembers(wakeup: Pick<ChatWakeup, 'condition' | 'members'> | null | undefined, observation?: Observation, retired = false): WaitMember[] {
   const final = groupObservation(observation)
   const conditions = waitGroup(wakeup?.condition)?.conditions ?? final?.map(member => member?.condition) ?? []
   return conditions.map((condition, index) => {
     const progress = wakeup?.members?.[index]
-    const result = final ? final[index]?.result : progress?.observation
+    const recordedJob = retired && condition?.type === 'job_finished' && progress?.observation?.jobResult
+    const result = final && !recordedJob ? final[index]?.result : progress?.observation
     const outcome = result && typeof result === 'object' && result.state ? waitOutcome(result) : null
     if (condition?.type === 'run_finished') {
       const runId = String((condition as { runId: string }).runId ?? '')
@@ -239,11 +241,17 @@ export function waitCountdown(wakeup: Pick<ChatWakeup, 'condition' | 'wakeAt'>, 
 
 /**
  * The wakeup a conversation still honours: a failed or interrupted turn never resumes it, even
- * when the record lingers. A paused conversation keeps it.
+ * when the record lingers, unless it was stopped to resume that wait. A paused conversation
+ * keeps it.
  */
-export function liveWakeup(chat: (Pick<ChatView, 'wakeup' | 'lifecycle' | 'status'> & { run?: { status: string } | null }) | null | undefined) {
+export function liveWakeup(chat: (Pick<ChatView, 'wakeup' | 'lifecycle' | 'status'> & { run?: { status: string } | null, waitResume?: ChatWaitResume | null }) | null | undefined) {
   const status = chat?.run?.status ?? chat?.status
-  if (!chat?.wakeup || (chat.lifecycle && chat.lifecycle !== 'active') || ['failed', 'interrupted', 'cancelled'].includes(status ?? ''))
+  if (!chat?.wakeup || (chat.lifecycle && chat.lifecycle !== 'active'))
+    return null
+  // A turn stopped to resume its wait keeps that wait.
+  if (chat.waitResume?.wakeupId === chat.wakeup.id)
+    return chat.wakeup
+  if (['failed', 'interrupted', 'cancelled'].includes(status ?? ''))
     return null
   return chat.wakeup
 }
@@ -260,9 +268,59 @@ export function waitStatus(wakeup: Pick<ChatWakeup, 'condition' | 'observation' 
   return wakeup.condition ? `Awaiting result · up to ${timeLeft(wakeup.wakeAt - now)}` : `Resumes in ${timeLeft(wakeup.wakeAt - now)}`
 }
 
+/**
+ * A wait whose result or deadline arrived while the turn that scheduled it still runs: what the
+ * card says about that turn. Only a turn without progress for a while blocks the resume, and
+ * resuming it is a person's explicit choice.
+ */
+export interface WaitResumeView {
+  title: string
+  detail: string
+  /** The card offers to stop that turn and continue with the wait's result. */
+  canResume: boolean
+}
+
+export function waitResumeView(resume: ChatWaitResume | null | undefined, now = Date.now(), paused = false): WaitResumeView | null {
+  if (!resume)
+    return null
+  if (resume.state === 'stopping') {
+    return {
+      title: paused ? 'Resume requested' : 'Stopping the previous turn to resume',
+      detail: paused
+        ? 'Cairn keeps the result. The wait continues when you resume the conversation.'
+        : 'The result is kept: the conversation continues with it once that turn has stopped.',
+      canResume: false,
+    }
+  }
+
+  if (resume.state === 'environment_lost') {
+    return {
+      title: 'The saved environment is unavailable',
+      detail: 'Cairn keeps the wait and any recorded result. A new message starts a fresh environment.',
+      canResume: false,
+    }
+  }
+
+  if (resume.state === 'blocked') {
+    return {
+      title: 'The previous turn is blocking the resume',
+      detail: `The wait is over, but the turn that scheduled it has not ended and shows no progress since ${wakeTime(resume.idleSince, now)}. Resuming stops that turn and continues with the result, the same session and workspace.`,
+      canResume: true,
+    }
+  }
+
+  return {
+    title: 'Ready to resume · waiting for the current turn to end',
+    detail: 'Cairn keeps the result for the continuation.',
+    canResume: false,
+  }
+}
+
 /** The conversation's pending wakeup, as the conversation page knows it. */
 export interface LiveWait {
   wakeup: ChatWakeup | null
+  /** Its result arrived while the turn that scheduled it has not ended. */
+  resume?: ChatWaitResume | null
   paused: boolean
   /** The turn that scheduled it ended successfully: only then does Cairn check its condition. */
   settled: boolean
@@ -291,10 +349,16 @@ export interface WaitProgress {
 
 export function waitProgress(wait: ActivityWait, live?: LiveWait): WaitProgress {
   const current = !!wait.wakeup && live?.wakeup?.id === wait.wakeup.id
+  const retired = current && live?.resume?.wakeupId === wait.wakeup?.id && live?.resume?.state === 'environment_lost'
+  const liveObservation = current ? (live!.wakeup!.observation ?? undefined) : undefined
   // Plugin condition polling records the result on the pending wakeup too, which matters when its event is
   // unloaded. Another run's result is only computed when the conversation resumes.
-  const observation = wait.observation !== undefined ? wait.observation : current ? (live!.wakeup!.observation ?? undefined) : undefined
-  const finished = !!wait.resumedAt || observation !== undefined
+  // The retired card uses the current receipt summary, even after a staged resumption was recorded.
+  const observation = !retired && wait.observation !== undefined ? wait.observation : liveObservation
+  const resume = live?.resume
+  const waitingForTurn = current && resume?.wakeupId === wait.wakeup?.id
+    && (resume?.state === 'waiting_for_turn' || resume?.state === 'blocked')
+  const finished = !waitingForTurn && (!!wait.resumedAt || observation !== undefined)
   const replaced = wait.ended === 'replaced'
   // Live state, when known, is authoritative: stopping a wait leaves no event in the history.
   const cancelled = live ? !current && !replaced : wait.ended === 'cancelled'
@@ -371,8 +435,6 @@ export function waitOutcome(observation: Observation): WaitOutcome {
   const members = groupObservation(observation)
   if (members)
     return groupOutcome(observation, members)
-  if (state === 'timed_out')
-    return { tone: 'warning', title: 'Deadline reached without a result', detail: '' }
   if (state === 'unavailable')
     return { tone: 'warning', title: 'Result unavailable', detail: typeof observation.message === 'string' ? observation.message : '' }
 
@@ -387,8 +449,21 @@ export function waitOutcome(observation: Observation): WaitOutcome {
       logTail?: string
     } | undefined
     const success = receipt?.exitCode === 0 && !receipt?.signal && !receipt?.stopped && !receipt?.timedOut
-    return { tone: success ? 'ok' : 'error', title: success ? 'Background job finished' : 'Background job stopped', detail: receipt ? `Exit ${receipt.exitCode ?? receipt.signal ?? 'unknown'} · ${((receipt.elapsedMs ?? 0) / 1000).toFixed(1)}s\n${receipt.logTail ?? ''}` : '' }
+    const title = success ? 'Background job finished' : 'Background job stopped'
+    const detail = receipt ? `Exit ${receipt.exitCode ?? receipt.signal ?? 'unknown'} · ${((receipt.elapsedMs ?? 0) / 1000).toFixed(1)}s\n${receipt.logTail ?? ''}` : ''
+    if (state !== 'timed_out')
+      return { tone: success ? 'ok' : 'error', title, detail }
+    if (receipt) {
+      return {
+        tone: 'warning',
+        title: 'Deadline reached without a result',
+        detail: `Receipt recorded after the deadline · ${title} · ${detail}`,
+      }
+    }
   }
+
+  if (state === 'timed_out')
+    return { tone: 'warning', title: 'Deadline reached without a result', detail: '' }
 
   if (observation.type === 'task_finished') {
     const status = String(observation.status ?? '')

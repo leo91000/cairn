@@ -42,6 +42,7 @@ pub(crate) fn provider_blocked(db: &Db<'_>, run: &Value) -> Result<bool> {
     if is_compaction(run)
         || !run["cancelRequestedAt"].is_null()
         || RunCheckpoint::antigravity_replay_refused_in(db, run)?
+        || RunCheckpoint::wait_launch_claimed_in(db, run)?
     {
         return Ok(false);
     }
@@ -507,7 +508,9 @@ async fn advance(
             if run["chatExecution"]["messageId"].as_str() != Some(pending.turn_id.as_str()) {
                 return Err(Error::conflict("The pending turn changed."));
             }
-            if RunCheckpoint::antigravity_replay_refused_in(db, &run)? {
+            if RunCheckpoint::antigravity_replay_refused_in(db, &run)?
+                || RunCheckpoint::wait_launch_claimed_in(db, &run)?
+            {
                 return cancel_in(db, &pending.run_id);
             }
             let target = Provider::parse(&pending.provider)?;

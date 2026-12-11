@@ -286,9 +286,35 @@ impl Db<'_> {
     /// The public run view crosses the named unconverted node/chat boundary
     /// once here. History readers never inspect a generic run document.
     pub fn run_view(&self, id: &str) -> Result<Option<cairn_contracts::Run>> {
-        self.run_record(id)?
-            .map(|record| Ok(serde_json::from_value(record.wire()?)?))
-            .transpose()
+        Ok(self
+            .run_for_read(id, crate::chats::continuation::RetiredWaitRead::FullReceipt)?
+            .map(serde_json::from_value)
+            .transpose()?)
+    }
+
+    pub(crate) fn public_run(&self, id: &str) -> Result<Option<Value>> {
+        self.run_for_read(id, crate::chats::continuation::RetiredWaitRead::Summary)
+    }
+
+    fn run_for_read(
+        &self,
+        id: &str,
+        read: crate::chats::continuation::RetiredWaitRead,
+    ) -> Result<Option<Value>> {
+        if self.0.is_autocommit() {
+            let tx = rusqlite::Transaction::new_unchecked(
+                self.0,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            let result = Db(&tx).run_for_read(id, read)?;
+            tx.commit()?;
+            return Ok(result);
+        }
+        let Some(mut run) = self.run(id)? else {
+            return Ok(None);
+        };
+        crate::chats::continuation::project_run_wait(self, &mut run, read)?;
+        Ok(Some(run))
     }
 
     pub fn run_state(&self, id: &str) -> Result<Option<RunState>> {
@@ -518,6 +544,7 @@ impl Db<'_> {
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             let result = Db(&tx).change_run(id, change)?;
+            crate::waits::record_changed_dependencies(&Db(&tx))?;
             tx.commit()?;
             return Ok(result);
         }
@@ -547,8 +574,17 @@ impl Db<'_> {
             if state != previous_state {
                 self.write_run_state(&state)?;
             }
+            let retirement_changed = boundary.as_ref().is_some_and(|patch| {
+                patch.get("environmentExpired").is_some() || patch.get("retiredWait").is_some()
+            });
             if let Some(boundary) = boundary {
                 self.write_run_boundary(id, &boundary)?;
+            }
+            if state.status != previous_state.status
+                || state.recovery_pending != previous_state.recovery_pending
+                || retirement_changed
+            {
+                crate::waits::mark_run_dependency_changed(self, id)?;
             }
             Ok(state)
         })();
@@ -609,10 +645,15 @@ impl Db<'_> {
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             Db(&tx).update_run_boundary(id, patch)?;
+            crate::waits::record_changed_dependencies(&Db(&tx))?;
             tx.commit()?;
             return Ok(());
         }
-        self.write_run_boundary(id, patch)
+        self.write_run_boundary(id, patch)?;
+        if patch.get("environmentExpired").is_some() || patch.get("retiredWait").is_some() {
+            crate::waits::mark_run_dependency_changed(self, id)?;
+        }
+        Ok(())
     }
 
     fn write_run_boundary(&self, id: &str, patch: &Value) -> Result<()> {

@@ -30,6 +30,7 @@ import { createChat } from '../../../../packages/contracts/generated/createChat'
 import { deleteChatMessage } from '../../../../packages/contracts/generated/deleteChatMessage'
 import { editChatMessage } from '../../../../packages/contracts/generated/editChatMessage'
 import { resumeChat } from '../../../../packages/contracts/generated/resumeChat'
+import { resumeChatWait } from '../../../../packages/contracts/generated/resumeChatWait'
 import { sendChatMessage } from '../../../../packages/contracts/generated/sendChatMessage'
 import { setChatPaused } from '../../../../packages/contracts/generated/setChatPaused'
 import { stopChat } from '../../../../packages/contracts/generated/stopChat'
@@ -561,6 +562,7 @@ const sleepStatus = computed(() => {
 const liveWait = computed<LiveWait | undefined>(() => detail.value
   ? {
       wakeup: liveWakeup(detail.value),
+      resume: detail.value.waitResume,
       paused: detail.value.paused,
       settled: detail.value.run?.status === 'succeeded',
       busy: busy.value,
@@ -584,6 +586,8 @@ const chatStatus = computed(() => {
   if (status === 'queued')
     return 'Queued'
   if (status === 'running') {
+    if (detail.value?.waitResume?.state === 'blocked')
+      return 'Wait blocked'
     if (backgroundTasks.value)
       return backgroundTasks.value === 1 ? 'Background task' : 'Background tasks'
     return 'Working'
@@ -1319,6 +1323,21 @@ async function action(name: 'pause' | 'stop' | 'compact', body?: { paused?: bool
   catch (e) {
     error.value = (e as Error).message
     return false
+  }
+  finally { busy.value = false }
+}
+
+/** Stops the turn that blocks a ready wait; Cairn then continues with the wait's result. */
+async function resumeWait(wakeupId: string) {
+  if (!detail.value || busy.value || readOnly.value)
+    return
+  busy.value = true
+  error.value = ''
+  try {
+    await resumeChatWait(api, { chatId: detail.value.id, wakeupId })
+  }
+  catch (e) {
+    error.value = (e as Error).message
   }
   finally { busy.value = false }
 }
@@ -2060,6 +2079,7 @@ function key(event: KeyboardEvent) {
             @position="live.savePosition"
             @implement="implementPlan"
             @pause-wait="busy || action('pause', { paused: true })"
+            @resume-wait="resumeWait"
           >
             <template #announcements>
               <p class="sr-only" role="status" data-testid="side-question-status">

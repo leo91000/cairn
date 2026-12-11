@@ -262,6 +262,11 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
             json!({ "provider": "claude" }),
         ),
         ("POST", format!("/api/chats/{chat}/resume"), json!({})),
+        (
+            "POST",
+            format!("/api/chats/{chat}/wait/resume"),
+            json!({ "wakeupId": "wait" }),
+        ),
         ("POST", format!("/api/runs/{run}/resume"), json!({})),
         ("POST", format!("/api/runs/{run}/cleanup"), json!({})),
         ("POST", format!("/api/runs/{chat_run}/resume"), json!({})),
@@ -364,10 +369,48 @@ async fn an_entry_from_an_ended_membership_is_dropped_before_it_allows_work() {
     // Warm the membership cache with an admitted request from the original membership.
     let (status, chat) = member(&s, "POST", "/api/chats", json!({ "agentId": reviewer })).await;
     assert_eq!(status, StatusCode::OK, "{chat}");
+    let chat_id = chat["id"].as_str().unwrap();
+    let run = cairn_installation::config::id();
+    let time = cairn_installation::config::now();
+    let mut waiting = s.conversation_boundary(chat_id).await.unwrap();
+    waiting["runId"] = run.clone().into();
+    waiting["wakeup"] = json!({
+        "id": "blocked", "messageId": "turn", "reason": "Wait", "seconds": 60,
+        "createdAt": time - 11 * 60_000, "wakeAt": time - 10 * 60_000,
+    });
+    let running = json!({
+        "id": run, "taskId": chat_id, "status": "running",
+        "executionBackend": "firecracker",
+        "chatExecution": { "messageId": "turn", "text": "Finish the job", "attachments": [] },
+        "snapshot": { "agent": { "id": reviewer } },
+    });
+    s.store
+        .transaction(move |db| {
+            db.add_run_fixture(&running)?;
+            db.save_conversation_boundary(&waiting)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        s.chat_detail(chat_id).await.unwrap()["waitResume"]["state"],
+        "blocked"
+    );
+    let resume = format!("/api/chats/{chat_id}/wait/resume");
+    let args = json!({ "wakeupId": "blocked" });
+
+    relay_fixture::authority_unavailable(&s, true).await;
+    let (status, refused) = member(&s, "POST", &resume, args.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert!(s.store.run(&run).await.unwrap()["cancelRequestedAt"].is_null());
+    relay_fixture::authority_unavailable(&s, false).await;
 
     // Removed and invited again while the installation missed both reconciliations.
     relay_fixture::remove_member(&s, MEMBER).await;
     relay_fixture::add_member(&s, MEMBER, "membership-2").await;
+    let (status, refused) = member(&s, "POST", &resume, args).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    assert!(s.store.run(&run).await.unwrap()["cancelRequestedAt"].is_null());
     let (status, _) = member(&s, "POST", "/api/chats", json!({ "agentId": reviewer })).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(usable(&s).await, json!([]));

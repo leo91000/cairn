@@ -47,7 +47,7 @@ pub(super) async fn schedule(
     checkpoint
         .decide(move |current, db| {
             let run = db
-                .run_state(&id)?
+                .run_record(&id)?
                 .ok_or_else(|| Error::not_found("Run not found"))?;
             if cancel.is_cancelled()
                 || shutdown.is_cancelled()
@@ -58,13 +58,13 @@ pub(super) async fn schedule(
                 || current.retry_cause.as_ref().and_then(Option::as_ref) != Some(&cause)
                 || (cause.message != error_message
                     && current.confirmed_provider_failure() != Some(&cause))
-                || run.cancel_requested_at.is_some()
-                || (run.session_id.is_none() && !cause.startup)
-                || !run.status.is_active()
+                || run.state.cancel_requested_at.is_some()
+                || (run.state.session_id.is_none() && !cause.startup)
+                || !run.state.status.is_active()
             {
                 return Ok(false);
             }
-            schedule_in(db, &id, current, &run, cause)
+            schedule_in(db, &id, current, &run.state, &run.boundary, cause)
         })
         .await
 }
@@ -75,9 +75,14 @@ pub(super) fn schedule_in(
     id: &str,
     current: &mut super::checkpoint::RunCheckpoint,
     run: &cairn_contracts::RunState,
+    boundary: &serde_json::Value,
     cause: crate::run_retry::Cause,
 ) -> Result<bool> {
-    if current.native_replay_refused() {
+    let claimed_wait = current.wait_launch_claimed(boundary);
+    let confirmed_unsent = cause.startup
+        && current.confirmed_provider_failure() == Some(&cause)
+        && current.launched_turn_before != current.launched_turn;
+    if current.native_replay_refused() || (claimed_wait && !confirmed_unsent) {
         return Ok(false);
     }
     let native_preparation = match current.native_resume {
@@ -124,6 +129,10 @@ pub(super) fn schedule_in(
         current.provider_retry_reservation = current.runner_id().map(str::to_owned);
     }
     // A native startup refusal can retry known-unsent input under the same cutoff.
+    if claimed_wait && native_preparation.is_none() {
+        current.launched = current.launched_before;
+        current.launched_turn = current.launched_turn_before.take();
+    }
     current.native_resume_refused(native_preparation);
     if native_preparation.is_none() {
         current.native_resume_quota_required = None;

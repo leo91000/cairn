@@ -245,6 +245,12 @@ struct StartingItems {
     bytes: usize,
 }
 
+#[derive(Default)]
+struct ChildTurns {
+    active: Option<String>,
+    seen: HashSet<String>,
+}
+
 struct Chat<'a> {
     session: &'a mut Session,
     events: mpsc::Sender<Value>,
@@ -253,6 +259,7 @@ struct Chat<'a> {
     /// The model Codex reports for the thread, which a plan without one runs.
     thread_model: String,
     turn: String,
+    started_turns: HashSet<String>,
     completed: Option<Value>,
     last_message: String,
     seen: HashSet<String>,
@@ -265,6 +272,9 @@ struct Chat<'a> {
     subagents: HashMap<String, Value>,
     /// The subagent each spawned thread works for.
     children: HashMap<String, String>,
+    child_turns: HashMap<String, ChildTurns>,
+    child_activity_boundaries: HashSet<(String, String, String)>,
+    collaboration_boundaries: HashSet<(String, bool)>,
     /// The latest context usage shown, so unchanged reports are not repeated.
     context: Option<ContextUsage>,
     /// Whether Codex reported a completed compaction during this execution.
@@ -415,7 +425,20 @@ impl Chat<'_> {
     /// for or listing subagents only refreshes those statuses.
     async fn collaboration(&mut self, item: Value, kind: &str, parent: Option<&str>) -> Result<()> {
         let tool = text(&item, "tool");
-        let spawned = item["type"] == "collabAgentToolCall" && tool == "spawnAgent";
+        let tool_call = item["type"] == "collabAgentToolCall";
+        let id = text(&item, "id");
+        // The states attached to a tool item were observed when that item ran.
+        // Replaying them must not settle or reopen a later child turn.
+        if tool_call
+            && !id.is_empty()
+            && matches!(kind, "item.started" | "item.completed")
+            && !self
+                .collaboration_boundaries
+                .insert((id.to_owned(), kind == "item.completed"))
+        {
+            return Ok(());
+        }
+        let spawned = tool_call && tool == "spawnAgent";
         if spawned {
             // The spawned thread is known once the call completes; the call's ID names the
             // subagent throughout.
@@ -476,7 +499,19 @@ impl Chat<'_> {
                 return Ok(());
             }
 
-            let status = match text(&item, "kind") {
+            let activity = text(&item, "kind");
+            let id = text(&item, "id");
+            if !id.is_empty()
+                && matches!(activity, "started" | "completed" | "interrupted")
+                && !self.child_activity_boundaries.insert((
+                    thread.to_owned(),
+                    id.to_owned(),
+                    activity.to_owned(),
+                ))
+            {
+                return Ok(());
+            }
+            let status = match activity {
                 "completed" => "completed",
                 "interrupted" => "stopped",
                 _ => "in_progress",
@@ -484,12 +519,11 @@ impl Chat<'_> {
             let path = text(&item, "agentPath");
             if thread.is_empty() || self.children.contains_key(thread) {
                 return self
-                    .update_subagent(thread, |subagent| {
+                    .update_subagent(thread, activity == "started", |subagent| {
                         // An interaction can message an already finished agent without
                         // starting another turn; only a started activity reopens it.
-                        if text(&item, "kind") == "started"
-                            || (text(&item, "kind") != "interacted"
-                                && subagent["status"] == "in_progress")
+                        if activity == "started"
+                            || (activity != "interacted" && subagent["status"] == "in_progress")
                         {
                             subagent["status"] = status.into();
                         }
@@ -499,7 +533,7 @@ impl Chat<'_> {
                     })
                     .await;
             }
-            let id = text(&item, "id").to_owned();
+            let id = id.to_owned();
             let mut subagent = json!({
                 "id": id,
                 "type": "subagent",
@@ -523,11 +557,15 @@ impl Chat<'_> {
             .unwrap_or_default();
         for (thread, state) in &states {
             let status = subagent_status(text(state, "status"));
-            self.update_subagent(thread, |subagent| {
+            let started = kind == "item.completed" && matches!(tool, "resumeAgent" | "sendInput");
+            self.update_subagent(thread, started, |subagent| {
                 // Closing a finished subagent does not undo its completion.
                 let finished =
                     matches!(text(subagent, "status"), "completed" | "failed" | "stopped");
-                if !finished || status != "stopped" {
+                if !finished
+                    || (status == "in_progress" && started)
+                    || matches!(status, "completed" | "failed")
+                {
                     subagent["status"] = status.into();
                 }
                 if !text(state, "message").is_empty() {
@@ -550,26 +588,48 @@ impl Chat<'_> {
     async fn update_subagent(
         &mut self,
         thread: &str,
+        started: bool,
         change: impl FnOnce(&mut Value),
     ) -> Result<()> {
-        let Some(subagent) = self
-            .children
-            .get(thread)
-            .and_then(|id| self.subagents.get_mut(id))
-        else {
+        let Some(id) = self.children.get(thread).cloned() else {
+            return Ok(());
+        };
+        let Some(subagent) = self.subagents.get_mut(&id) else {
             return Ok(());
         };
         let before = subagent.clone();
         change(subagent);
-        if before["status"] != "in_progress" && subagent["status"] == "in_progress" {
+        let reopened = before["status"] != "in_progress" && subagent["status"] == "in_progress";
+        if reopened {
             subagent["result"] = "".into();
         }
         if *subagent == before {
             return Ok(());
         }
-        let subagent = subagent.clone();
+        let mut subagent = subagent.clone();
+        if reopened && started {
+            subagent["run_started"] = true.into();
+        }
+        if before["status"] == "in_progress" && subagent["status"] != "in_progress" {
+            self.settle_subagent_children(&id);
+        }
         self.emit(json!({ "type": "item.updated", "item": subagent }))
             .await
+    }
+
+    fn settle_subagent_children(&mut self, parent: &str) {
+        let mut settled = std::collections::HashSet::from([parent.to_owned()]);
+        let mut parents = vec![parent.to_owned()];
+        while let Some(parent) = parents.pop() {
+            for (id, child) in &mut self.subagents {
+                if text(child, "parent_id") == parent && settled.insert(id.clone()) {
+                    if child["status"] == "in_progress" {
+                        child["status"] = "stopped".into();
+                    }
+                    parents.push(id.clone());
+                }
+            }
+        }
     }
 
     /// Activity of a subagent's own thread, shown as its steps. Its messages never become the
@@ -636,18 +696,36 @@ impl Chat<'_> {
                     .await
             }
             "turn/started" | "turn/completed" => {
-                let status = if method == "turn/started" {
+                let thread = text(params, "threadId");
+                let turn = text(&params["turn"], "id");
+                if turn.is_empty() {
+                    return Ok(());
+                }
+                let lifecycle = self.child_turns.entry(thread.to_owned()).or_default();
+                let first = lifecycle.seen.insert(turn.to_owned());
+                let started = method == "turn/started";
+                let status = if started {
+                    if !first {
+                        return Ok(());
+                    }
+                    lifecycle.active = Some(turn.to_owned());
                     "in_progress"
                 } else {
+                    let current = lifecycle.active.as_deref();
+                    if current != Some(turn) && !(current.is_none() && first) {
+                        return Ok(());
+                    }
+                    lifecycle.active = None;
                     match text(&params["turn"], "status") {
                         "completed" => "completed",
                         "interrupted" => "stopped",
                         _ => "failed",
                     }
                 };
-                let thread = text(params, "threadId");
-                self.update_subagent(thread, |subagent| subagent["status"] = status.into())
-                    .await
+                self.update_subagent(thread, started, |subagent| {
+                    subagent["status"] = status.into();
+                })
+                .await
             }
             _ => Ok(()),
         }
@@ -746,8 +824,11 @@ impl Chat<'_> {
         match incoming.method.as_str() {
             "serverRequest/resolved" => {}
             "turn/started" => {
-                self.turn = text(&params["turn"], "id").to_owned();
-                self.emit(json!({ "type": "turn.started" })).await?;
+                let turn = text(&params["turn"], "id");
+                if !turn.is_empty() && self.started_turns.insert(turn.to_owned()) {
+                    self.turn = turn.to_owned();
+                    self.emit(json!({ "type": "turn.started" })).await?;
+                }
             }
             "item/started" | "item/completed" => {
                 if incoming.method == "item/completed" && params["item"]["type"] == "userMessage" {
@@ -1617,6 +1698,7 @@ async fn run_session(
         thread: String::new(),
         thread_model: String::new(),
         turn: String::new(),
+        started_turns: HashSet::new(),
         completed: None,
         last_message: String::new(),
         seen: HashSet::new(),
@@ -1626,6 +1708,9 @@ async fn run_session(
         pending_text: None,
         subagents: HashMap::new(),
         children: HashMap::new(),
+        child_turns: HashMap::new(),
+        child_activity_boundaries: HashSet::new(),
+        collaboration_boundaries: HashSet::new(),
         context: None,
         compacted: false,
         planning: false,

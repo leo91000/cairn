@@ -36,7 +36,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-pub(crate) const DATABASE_VERSION: i64 = 42;
+pub(crate) const DATABASE_VERSION: i64 = 43;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -173,22 +173,29 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
                 tx.execute_batch(crate::worker::jobs::SCHEMA)?;
                 tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
                 tx.execute_batch(crate::timeline::SCHEMA)?;
-            } else if matches!(version, 39..=41) {
+                tx.execute_batch(include_str!("schema_v43.sql"))?;
+            } else if matches!(version, 39..=42) {
                 if version == 39 {
                     tx.execute_batch(include_str!("schema_v40.sql"))?;
                 }
                 if version <= 40 {
                     tx.execute_batch(include_str!("schema_v41.sql"))?;
                 }
-                tx.execute_batch(include_str!("schema_v42.sql"))?;
+                if version <= 41 {
+                    tx.execute_batch(include_str!("schema_v42.sql"))?;
+                }
+                tx.execute_batch(include_str!("schema_v43.sql"))?;
+                crate::chats::wait_activity::backfill(&Db(&tx))?;
                 if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                     return Err(Error::bad(
                         "Installation database upgrade failed its foreign key check.",
                     ));
                 }
+                tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             } else if version != DATABASE_VERSION {
                 return Err(Error::bad("Unsupported installation database version."));
             }
+            tx.execute_batch(include_str!("wait_history_authority.sql"))?;
             tx.commit()?;
         }
         writer.pragma_update(None, "foreign_keys", true)?;
@@ -261,6 +268,20 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
         self.call(&self.0.readers, performance::caller(&f), f).await
     }
 
+    pub(crate) async fn read_snapshot<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Db<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.call(&self.0.readers, performance::caller(&read), move |db| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                db.0,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            read(&Db(&tx))
+        })
+        .await
+    }
+
     pub async fn write<T: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Db<'_>) -> Result<T> + Send + 'static,
@@ -318,6 +339,7 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             let value = f(&mut Db(&tx))?;
+            crate::waits::record_changed_dependencies(&Db(&tx))?;
             tx.commit()?;
             // Notify only after commit, excluding rows undone at run savepoints.
             if db.0.total_changes() - before
@@ -706,20 +728,42 @@ impl Db<'_> {
             return Ok(result);
         }
         let (query, values) = Self::run_query(status, task, limit, offset, false);
-        let query = query.replacen("SELECT ", "SELECT runs.id,", 1);
+        let query = query.replacen(
+            "SELECT ",
+            "SELECT runs.id, json_type(runs.boundary,'$.environmentExpired') IS 'true',",
+            1,
+        );
         let mut wakeups = self.wakeups(false, None)?;
         let mut statement = self.0.prepare_cached(&query)?;
         statement
             .query_map(rusqlite::params_from_iter(values), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?
             .map(|row| {
-                let (id, mut data) = row?;
+                let (id, expired, mut data) = row?;
+                let wakeup = wakeups.remove(&id);
+                if wakeup
+                    .as_ref()
+                    .is_some_and(|wait| expired || wait.condition.is_some())
+                {
+                    let mut run: Value = serde_json::from_str(&data)?;
+                    run["wakeup"] = serde_json::to_value(wakeup)?;
+                    crate::chats::continuation::project_run_wait(
+                        self,
+                        &mut run,
+                        crate::chats::continuation::RetiredWaitRead::Summary,
+                    )?;
+                    return Ok(serde_json::value::to_raw_value(&run)?);
+                }
                 // The SQL projection is an object. Append its typed continuation
                 // without decoding/re-encoding the unrelated run boundary.
                 data.pop();
                 data.push_str(",\"wakeup\":");
-                data.push_str(&serde_json::to_string(&wakeups.remove(&id))?);
+                data.push_str(&serde_json::to_string(&wakeup)?);
                 data.push('}');
                 Ok(serde_json::value::RawValue::from_string(data)?)
             })
@@ -785,6 +829,26 @@ impl Db<'_> {
         self.0.execute_batch("SAVEPOINT event_record")?;
         let before = self.0.total_changes();
         let result = (|| {
+            let provider_end = matches!(kind, EventKind::TurnCompleted | EventKind::TurnFailed);
+            let cancelled = *kind == EventKind::Status && text == "cancelled";
+            let stopped = if provider_end || cancelled {
+                self.run_record(run)?
+                    .filter(|record| record.state.cancel_requested_at.is_some())
+            } else {
+                None
+            };
+            let stopped_turn = stopped
+                .as_ref()
+                .filter(|_| cancelled)
+                .and_then(|record| record.boundary["chatExecution"]["messageId"].as_str());
+            let stop_payload = stopped.as_ref().filter(|_| provider_end).map(|_| {
+                let mut payload = payload.cloned().unwrap_or_else(|| json!({}));
+                if payload.is_object() {
+                    payload["afterStop"] = true.into();
+                }
+                payload
+            });
+            let payload = stop_payload.as_ref().or(payload);
             self.0
                 .prepare_cached(
                     "INSERT INTO events(run_id,created_at,type,text,payload) VALUES(?,?,?,?,?)",
@@ -797,6 +861,13 @@ impl Db<'_> {
                     payload.map(Value::to_string)
                 ])?;
             let id = self.0.last_insert_rowid();
+            if let Some(turn) = stopped_turn {
+                self.0
+                    .prepare_cached(
+                        "INSERT INTO stopped_turn_events(event_id,turn_id) VALUES(?,?)",
+                    )?
+                    .execute(params![id, turn])?;
+            }
             crate::timeline::record(
                 self,
                 run,
@@ -808,6 +879,7 @@ impl Db<'_> {
                     payload,
                 },
             )?;
+            crate::chats::wait_activity::record(self, run, kind, payload, created_at, id)?;
             Ok(())
         })();
         match result {
@@ -914,11 +986,20 @@ impl Db<'_> {
         limit: i64,
         max_bytes: usize,
     ) -> Result<Vec<Event>> {
+        if self.0.is_autocommit() {
+            // Read the event and all of its current source grants in one snapshot.
+            let tx = rusqlite::Transaction::new_unchecked(
+                self.0,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            return Db(&tx).event_batch(run, after, limit, max_bytes);
+        }
         let sql = "SELECT id,run_id,created_at,type,text,payload,NULL FROM events WHERE run_id=? \
             AND id>? ORDER BY id LIMIT ?";
         let mut stmt = self.0.prepare_cached(sql)?;
         let rows = stmt.query_map(params![run, after, limit], event_row)?;
-        let events = within_budget(rows, limit, EventBudget::Raw(max_bytes), false)?.0;
+        let mut events = within_budget(rows, limit, EventBudget::Raw(max_bytes), false)?.0;
+        crate::waits::revalidate_wait_events(self, run, &mut events)?;
         Ok(events)
     }
 
@@ -963,6 +1044,13 @@ impl Db<'_> {
         limit: i64,
         budget: EventBudget,
     ) -> Result<(Vec<Event>, bool)> {
+        if self.0.is_autocommit() {
+            let tx = rusqlite::Transaction::new_unchecked(
+                self.0,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            return Db(&tx).history_events(run, after, before, limit, budget);
+        }
         let sql = "SELECT e.id,e.run_id,e.created_at,e.type,e.text,e.payload,
 CASE WHEN json_extract(e.payload,'$.item.type')='agent_message'
  AND COALESCE(json_extract(e.payload,'$.item.id'),'')!='' THEN (
@@ -985,6 +1073,7 @@ WHERE e.run_id=? AND e.id>? AND e.id<? AND (
         let (mut events, trimmed) = within_budget(&mut rows, limit, budget, true)?;
         let more = trimmed || rows.next().transpose()?.is_some();
         events.reverse();
+        crate::waits::revalidate_wait_events(self, run, &mut events)?;
         Ok((events, more))
     }
 
@@ -1349,6 +1438,97 @@ mod schema_tests {
         }
     }
 
+    #[tokio::test]
+    async fn v42_upgrade_preserves_waits_and_indexes_their_open_tools() {
+        use crate::run_fixture::DbRunFixture;
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "running",
+                    "chatExecution": { "messageId": "turn", "text": "Finish" },
+                }))?;
+                db.event(
+                    "run",
+                    &EventKind::ItemStarted,
+                    "",
+                    Some(&json!({ "item": { "id": "tool", "type": "command_execution" } })),
+                )?;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat", "runId": "run",
+                    "wakeup": {
+                        "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                        "createdAt": 1, "wakeAt": 1001,
+                    },
+                }))?;
+                db.add_run_fixture(&json!({
+                    "id": "masked-run", "taskId": "masked-chat", "status": "running",
+                    "chatExecution": { "messageId": "turn", "text": "Finish" },
+                }))?;
+                db.event(
+                    "masked-run",
+                    &EventKind::ItemStarted,
+                    "",
+                    Some(&json!({ "item": { "id": "tool", "type": "[redacted]" } })),
+                )?;
+                db.save_conversation_boundary(&json!({
+                    "id": "masked-chat", "runId": "masked-run",
+                    "wakeup": {
+                        "id": "masked-wait", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                        "createdAt": 1, "wakeAt": 1001,
+                    },
+                }))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+
+        let old = Connection::open(root.path().join("manager.db")).unwrap();
+        let history_triggers = old
+            .prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'wait_history_*'")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        for trigger in history_triggers {
+            old.execute_batch(&format!("DROP TRIGGER \"{trigger}\""))
+                .unwrap();
+        }
+        old.execute_batch(
+            "DROP TABLE wait_turn_items; DROP TABLE wait_turn_activity;
+             DROP TABLE wait_observation_sources; DROP TABLE wait_dependency_changes;
+             DROP TABLE stopped_turn_events;
+             DROP INDEX wait_conditions_target_run; DROP INDEX wait_conditions_target_chat;
+             DROP INDEX events_wait_history;
+             PRAGMA user_version=42;",
+        )
+        .unwrap();
+        drop(old);
+        let upgraded = Store::open(root.path()).unwrap();
+        upgraded
+            .read(|db| {
+                assert_eq!(db.wakeup(true, "chat")?.unwrap().id, "wait");
+                assert!(db.0.prepare(
+                    "SELECT 1 FROM wait_turn_items WHERE run_id='run' AND item_id='tool' AND open=1",
+                )?.exists([])?);
+                assert!(db.0.prepare(
+                    "SELECT 1 FROM wait_turn_activity WHERE run_id='masked-run' AND tool_structure_lost=1",
+                )?.exists([])?);
+                assert!(db.0.prepare(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='wait_dependency_changes'",
+                )?.exists([])?);
+                assert!(db.0.prepare(
+                    "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='wait_history_plugin_instances_update'",
+                )?.exists([])?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn run_pagination_reuses_its_plan_and_preserves_integer_boundaries() {
         let root = tempfile::tempdir().unwrap();
@@ -1415,5 +1595,52 @@ mod schema_tests {
             );
             assert!(!db.table_exists(None, "records").unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_snapshot_cannot_combine_grants_across_a_writer_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                db.set("fixture-first-grant", &json!(true), None)?;
+                db.set("fixture-second-grant", &json!(false), None)
+            })
+            .await
+            .unwrap();
+
+        let (first_seen, first_checked) = tokio::sync::oneshot::channel();
+        let (writer_finished, resume_read) = std::sync::mpsc::channel();
+        let reading_store = store.clone();
+        let reading = tokio::spawn(async move {
+            reading_store
+                .read_snapshot(move |db| {
+                    let first = db.kv("fixture-first-grant")?;
+                    first_seen.send(()).unwrap();
+                    resume_read
+                        .recv_timeout(std::time::Duration::from_secs(15))
+                        .unwrap();
+                    let second = db.kv("fixture-second-grant")?;
+                    Ok((first, second))
+                })
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(15), first_checked)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .transaction(|db| {
+                db.set("fixture-first-grant", &json!(false), None)?;
+                db.set("fixture-second-grant", &json!(true), None)
+            })
+            .await
+            .unwrap();
+        writer_finished.send(()).unwrap();
+
+        assert_eq!(
+            reading.await.unwrap().unwrap(),
+            (Some(json!(true)), Some(json!(false)))
+        );
     }
 }

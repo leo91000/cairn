@@ -103,6 +103,27 @@ describe('chat delivery presentation', () => {
     expect(chatDelivery(detail, [])).toEqual({ sending: [], queued: [detail.messages[0]] })
     expect(chatDelivery({ ...detail, wakeup: null }, []).sending[0].message.id).toBe('next')
   })
+  it('keeps follow-ups editable while a stopped wait still owns the queue', () => {
+    const detail = chat([message('next')], { ...running, status: 'cancelled' })
+    detail.wakeup = {
+      id: 'wake',
+      messageId: 'first',
+      seconds: 420,
+      reason: 'Wait for CI',
+      createdAt: 1,
+      wakeAt: 420001,
+    }
+    for (const state of ['stopping', 'environment_lost'] as const) {
+      const waitResume = {
+        wakeupId: detail.wakeup.id,
+        state,
+        idleSince: 1,
+        requestedAt: 2,
+      }
+      expect(chatDelivery({ ...detail, waitResume }, [])).toEqual({ sending: [], queued: detail.messages })
+      expect(chatDelivery({ ...detail, waitResume: { ...waitResume, wakeupId: 'other' } }, []).sending[0].message.id).toBe('next')
+    }
+  })
   it('explains a required Claude reconnection without claiming the queued agent has started', () => {
     const detail = chat([message('first', { status: 'sending' })], {
       ...running,

@@ -481,6 +481,23 @@ test('owner shares an installation and member works without management controls'
     await expect(member.getByRole('textbox', { name: 'Message', exact: true })).toBeDisabled()
     await member.screenshot({ path: test.info().outputPath('member-read-only.png'), animations: 'disabled' })
 
+    const waiting = {
+      id: randomUUID(),
+      messageId: null,
+      seconds: 60,
+      reason: 'Wait for the shared job',
+      createdAt: Date.now() - 11 * 60_000,
+      wakeAt: Date.now() - 10 * 60_000,
+    }
+    seed!.store.updateRun(requestingRunId, { status: 'running', finishedAt: null })
+    seed!.store.put('chats', { ...seed!.store.get('chats', requesting.id), wakeup: waiting })
+    seed!.store.event(requestingRunId, 'chat.sleep', waiting.reason, waiting)
+    await member.goto(`${installationUrl}chats/${requesting.id}`)
+    const wait = member.locator('.chat-wait')
+    await expect(wait).toContainText('The previous turn is blocking the resume')
+    await expect(wait.getByRole('button', { name: 'Stop it and resume' })).toHaveCount(0)
+    await member.goto(conversationUrl)
+
     // Renaming stays available to members without permission to direct the agent.
     const { action } = await openChatDetails(member)
     await expect(action('Compact context')).toHaveCount(0)

@@ -168,7 +168,9 @@ fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)
         ));
     }
     cancel_pending_input(db, messages, questions)?;
-    for child in delegated_chats {
+    for mut child in delegated_chats {
+        child.wakeup = None;
+        crate::chats::continuation::clear_takeover(db, &child.id)?;
         db.save_conversation(&child)?;
     }
     // Revoke child executions atomically with deletion, before dropping the
@@ -197,6 +199,7 @@ fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)
     }
     chat.cancelled_by_deletion = busy;
     chat.wakeup = None;
+    crate::chats::continuation::clear_takeover(db, &chat.id)?;
     revoke_chat_access(db, &serde_json::to_value(&chat)?, id)?;
     chat.lifecycle = Lifecycle::Deleted;
     chat.paused = true;
@@ -288,7 +291,7 @@ impl Service {
         crate::reads::begin(self, account).await?;
         let account = account.to_owned();
         self.store
-            .read(move |db| {
+            .read_snapshot(move |db| {
                 let mut chats = crate::chats::list_all(db)?
                     .into_iter()
                     .filter(is_active)
@@ -569,6 +572,67 @@ use crate::run_fixture::DbRunFixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn requester_deletion_commits_invalidation_of_a_delegated_wait() {
+        use crate::config::MAIN_AGENT_ID;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let parent = crate::config::id();
+                let child = crate::config::id();
+                let run = crate::config::id();
+                let time = now();
+                db.save_conversation_boundary(&json!({ "id": parent }))?;
+                let active = db.add_run_fixture(&json!({
+                    "id": run, "taskId": child, "status": "running", "createdAt": time - 900_000,
+                    "chatExecution": { "messageId": "turn", "text": "Finish the job" },
+                    "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } },
+                }))?;
+                db.save_agent(&serde_json::from_value(
+                    active["snapshot"]["agent"].clone(),
+                )?)?;
+                db.save_conversation_boundary(&json!({
+                    "id": child, "runId": run, "agentId": MAIN_AGENT_ID,
+                    "wakeup": {
+                        "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                        "createdAt": time - 800_000, "wakeAt": time - 799_000,
+                    },
+                }))?;
+                db.save_lineage(
+                    &child,
+                    Some(&cairn_contracts::ConversationRequester {
+                        chat_id: parent.clone(),
+                        run_id: crate::config::id(),
+                        request_id: None,
+                    }),
+                )?;
+                crate::worker::control::resume_chat_wait_in(
+                    db,
+                    &child,
+                    "wake",
+                    &std::collections::HashSet::from([run.clone()]),
+                )?;
+
+                // Inspect the deletion transaction without running its worker signals.
+                let (_, delegated) = delete(db, &parent, true)?;
+                assert_eq!(delegated.as_slice(), std::slice::from_ref(&run));
+                let chat = db.conversation(&child)?.unwrap();
+                assert!(chat.cancelled_by_deletion);
+                assert!(chat.paused);
+                assert!(chat.wakeup.is_none());
+                let stopped = db.run(&run)?.unwrap();
+                assert!(stopped["cancelRequestedAt"].is_number());
+                assert!(!crate::chats::continuation::preserves_queue(
+                    db, &chat, &stopped
+                )?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 
     fn inactive_due(value: &Value, cutoff: Option<i64>) -> bool {
         let mut value = value.clone();

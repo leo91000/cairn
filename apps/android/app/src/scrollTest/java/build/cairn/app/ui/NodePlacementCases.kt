@@ -1576,6 +1576,15 @@ abstract class NodePlacementCases {
                             inConfirmation
                     )
                     .assertDoesNotExist()
+            } else {
+                compose
+                    .onNode(
+                        hasText(
+                            "Cairn conserve l’attente, les résultats enregistrés",
+                            substring = true,
+                        ) and inConfirmation
+                    )
+                    .assertExists()
             }
             assertTrue(submitted.isEmpty())
             capture(if (expired) "expired-backend-confirm" else "backend-migration-confirm")

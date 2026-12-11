@@ -1041,13 +1041,28 @@ async fn expiration_keeps_a_live_conversations_wait_unless_explicitly_stopped() 
             .unwrap();
         let detached = change.detail().await;
         assert_eq!(detached["environmentExpired"], true);
+        assert_eq!(detached["run"]["status"], RunStatus::Cancelled);
         if stopped {
-            assert_eq!(detached["run"]["status"], RunStatus::Cancelled);
             assert!(detached["wakeup"].is_null());
             continue;
         }
-        assert_eq!(detached["run"]["status"], RunStatus::Succeeded);
         assert_eq!(detached["wakeup"], wakeup);
+        assert_eq!(detached["waitResume"]["state"], "environment_lost");
+        change.tick().await;
+        let held = change.detail().await;
+        assert_eq!(held["run"]["status"], RunStatus::Cancelled);
+        assert_eq!(held["wakeup"], wakeup);
+
+        let message = id();
+        let (status, sent) = change
+            .owner
+            .send(
+                "POST",
+                &format!("/api/chats/{}/messages", change.chat),
+                json!({ "id": message, "text": "Continue from the retained history" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{sent}");
         change.tick().await;
         let queued = change.owner.run(&change.run).await;
         assert_eq!(
@@ -1058,8 +1073,8 @@ async fn expiration_keeps_a_live_conversations_wait_unless_explicitly_stopped() 
             queued["summary"]
         );
         assert_eq!(queued["environmentExpired"], true);
-        assert_eq!(queued["chatExecution"]["messageId"], wakeup["id"]);
-        assert!(text(&queued["chatExecution"], "text").contains("Continue the original work"));
+        assert_eq!(queued["chatExecution"]["messageId"], message);
+        assert!(change.detail().await["wakeup"].is_null());
         let (status, selected) = change
             .move_to(json!({ "nodeId": change.destination }))
             .await;

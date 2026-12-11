@@ -3,6 +3,8 @@ use crate::common::run_fixture::RunFixture;
 use common::AgentFixture;
 use common::ChatRunFixture;
 
+#[path = "wait_for/blocked_turn.rs"]
+mod blocked_turn;
 mod common;
 #[path = "wait_for/groups.rs"]
 mod groups;
@@ -192,6 +194,19 @@ impl Fixture {
         self.s.chat_detail(&self.chat).await.unwrap()
     }
 
+    async fn resumed_observation(&self) -> String {
+        let run = self.run.clone();
+        self.s.store.read(move |db| {
+            let event: String = db.0.query_row(
+                "SELECT payload FROM events WHERE run_id=? AND type='chat.wakeup' ORDER BY id DESC LIMIT 1",
+                [run],
+                |row| row.get(0),
+            )?;
+            let payload: Value = serde_json::from_str(&event)?;
+            Ok(payload["observation"].to_string())
+        }).await.unwrap()
+    }
+
     async fn due(&self) {
         let mut chat = self.s.conversation_boundary(&self.chat).await.unwrap();
         chat["wakeup"]["wakeAt"] = (now() - 1000).into();
@@ -245,10 +260,167 @@ async fn run_wait_survives_restart_and_only_resumes_after_target_completion() {
     assert_eq!(resumed["run"]["status"], "queued");
     assert_eq!(resumed["run"]["sessionId"], "saved-session");
     assert_eq!(resumed["run"]["workspace"], "/saved/workspace");
-    assert!(text(&resumed["run"]["chatExecution"], "text").contains(text(&target, "id")));
+    assert!(f.resumed_observation().await.contains(text(&target, "id")));
     assert!(resumed["wakeup"].is_null());
     assert_eq!(resumed["messages"].as_array().unwrap().len(), 1);
     assert_eq!(f.calls().len(), 0, "Internal conditions never query GitHub");
+}
+
+#[tokio::test]
+async fn reconnect_revalidates_saved_wait_history_after_revoking_the_plugin_instance() {
+    verify_wait_history_reconnect(false).await;
+}
+
+#[tokio::test]
+async fn reconnect_revalidates_saved_wait_history_after_changing_the_project_origin() {
+    verify_wait_history_reconnect(true).await;
+}
+
+#[tokio::test]
+async fn reconnect_revalidates_saved_wait_history_after_purging_a_run_dependency() {
+    let f = Fixture::new().await;
+    let target = f.target().await;
+    let target_chat = text(&target, "taskId");
+    f.schedule(json!({ "type": "run_finished", "runId": target["id"] }))
+        .await;
+    f.finish().await;
+    f.set_status(&target, "succeeded").await;
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    let mut purging = f.s.conversation_boundary(target_chat).await.unwrap();
+    purging["lifecycle"] = "purging".into();
+    f.s.store.save_conversation_boundary(purging).await.unwrap();
+
+    let (cursor, initial) = first_history_batch(&f, "window=1").await;
+    let previous = initial["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["type"] == "chat.wakeup")
+        .unwrap();
+    assert_eq!(previous["payload"]["observation"]["status"], "succeeded");
+    let event_id = previous["id"].clone();
+    let (target_run, target_chat) = (text(&target, "id").to_owned(), target_chat.to_owned());
+    f.s.store
+        .transaction(move |db| {
+            // The purge removes these rows once its external cleanup has settled.
+            db.0.execute("DELETE FROM runs WHERE id=?", [target_run])?;
+            db.remove_conversation(&target_chat)
+        })
+        .await
+        .unwrap();
+
+    let history = initial["history"].as_str().unwrap();
+    let (latest_cursor, resumed) =
+        first_history_batch(&f, &format!("window=1&after={cursor}&history={history}")).await;
+    assert_eq!(latest_cursor, cursor);
+    assert_eq!(resumed["reset"], true);
+    let refreshed = resumed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["id"] == event_id)
+        .unwrap();
+    assert_eq!(refreshed["payload"]["observation"]["state"], "unavailable");
+}
+
+async fn first_history_batch(f: &Fixture, query: &str) -> (i64, Value) {
+    use axum::{body::Body, http::StatusCode};
+    use cairn_installation::auth::{InstallationIdentity, InstallationRole};
+    use http_body_util::BodyExt;
+
+    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
+    let request = common::request("GET", &format!("/api/chats/{}/stream?{query}", f.chat))
+        .extension(InstallationIdentity::trusted(
+            InstallationRole::Owner,
+            "fixture-owner",
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut buffer = String::new();
+        loop {
+            let frame = stream.frame().await.unwrap().unwrap();
+            if let Ok(data) = frame.into_data() {
+                buffer.push_str(std::str::from_utf8(&data).unwrap());
+            }
+            while let Some(end) = buffer.find("\n\n") {
+                let frame: String = buffer.drain(..end + 2).collect();
+                if !frame.lines().any(|line| line == "event: batch") {
+                    continue;
+                }
+                let cursor = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("id: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let payload = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap();
+                return (cursor, serde_json::from_str(payload).unwrap());
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn verify_wait_history_reconnect(change_origin: bool) {
+    let f = Fixture::new().await;
+    f.github_state("completed", Some("success"), 0);
+    let ready = f.schedule(f.github_condition()).await;
+    assert_eq!(ready["deferred"], false);
+    assert_eq!(ready["observation"]["state"], "completed");
+    let (cursor, initial) = first_history_batch(&f, "window=1").await;
+    let previous = initial["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["type"] == "chat.wait_ready")
+        .unwrap();
+    assert_eq!(previous["payload"]["state"], "completed");
+    let event_id = previous["id"].clone();
+
+    if change_origin {
+        let project = f.project.clone();
+        f.s.store
+            .transaction(move |db| {
+                db.0.execute(
+                    "UPDATE projects SET origin=? WHERE id=?",
+                    ["https://github.com/fixture/different.git", &project],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    } else {
+        let mut instance = connections::get(&f.s, "github", &f.instance).await.unwrap();
+        instance.enabled = false;
+        instance.revision = id();
+        f.s.store
+            .transaction(move |db| db.save_plugin_instance(&instance))
+            .await
+            .unwrap();
+    }
+
+    let history = initial["history"].as_str().unwrap();
+    let (latest_cursor, resumed) =
+        first_history_batch(&f, &format!("window=1&after={cursor}&history={history}")).await;
+    assert_eq!(latest_cursor, cursor);
+    assert_eq!(resumed["reset"], true);
+    assert_ne!(resumed["history"], initial["history"]);
+    let refreshed = resumed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["id"] == event_id)
+        .unwrap();
+    assert_eq!(refreshed["payload"]["state"], "unavailable");
+    assert!(refreshed["payload"]["pluginResult"].is_null());
 }
 
 #[tokio::test]
@@ -276,7 +448,7 @@ async fn installation_access_can_wait_for_another_agents_run() {
         .unwrap();
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["status"], "queued");
-    assert!(text(&resumed["run"]["chatExecution"], "text").contains(text(&target, "id")));
+    assert!(f.resumed_observation().await.contains(text(&target, "id")));
 }
 
 #[tokio::test]
@@ -566,13 +738,7 @@ async fn github_monitor_pins_identity_and_wakes_on_failure_without_polling_the_l
     assert_eq!(result["pluginResult"]["conclusion"], "cancelled");
     assert_eq!(result["pluginResult"]["headSha"], SHA);
     restarted.chat_tick(&HashSet::new()).await.unwrap();
-    assert!(
-        text(
-            &f.s.store.run(&f.run).await.unwrap()["chatExecution"],
-            "text"
-        )
-        .contains("cancelled")
-    );
+    assert!(f.resumed_observation().await.contains("cancelled"));
     assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
     for call in f.calls() {
         assert_eq!(call["path"], "repos/fixture/repo/actions/runs/42");
@@ -682,7 +848,7 @@ async fn pending_conditions_time_out_and_pause_holds_the_same_deadline() {
         f.s.chat_pause(&f.chat, false).await.unwrap();
         let result = f.tick().await;
         assert_eq!(result["run"]["status"], "queued");
-        assert!(text(&result["run"]["chatExecution"], "text").contains("timed_out"));
+        assert!(f.resumed_observation().await.contains("timed_out"));
         assert!(result["wakeup"].is_null());
     }
 }
@@ -781,7 +947,7 @@ async fn permissions_origins_and_workflow_commit_mismatches_are_rechecked() {
     );
     let resumed = f.tick().await;
     assert_eq!(resumed["run"]["status"], "queued");
-    assert!(text(&resumed["run"]["chatExecution"], "text").contains("unavailable"));
+    assert!(f.resumed_observation().await.contains("unavailable"));
 }
 
 #[tokio::test]

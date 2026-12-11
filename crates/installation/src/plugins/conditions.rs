@@ -14,7 +14,7 @@ use crate::{
     store::Db,
     validation::text,
 };
-use cairn_contracts::{EventKind, PluginContributionKind as Kind};
+use cairn_contracts::PluginContributionKind as Kind;
 use futures_util::{StreamExt, stream};
 use serde_json::{Map, Value, json};
 use std::{
@@ -278,6 +278,83 @@ pub struct Observed {
     pub result: Option<Value>,
     pub display: Option<Value>,
     pub check_after: Option<i64>,
+    pub(crate) source: Option<ObservationSource>,
+}
+
+/// All instances that the handler could read, with the exact grants and project
+/// origin used for the observation. This is Cairn-owned, installation-private data.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ObservationSource {
+    agent: String,
+    project_origin: Option<String>,
+    instances: Vec<InstanceSource>,
+    package: Option<ObservedPackage>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct InstanceSource {
+    id: String,
+    revision: String,
+    grant: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ObservedPackage {
+    version: String,
+    digest: String,
+}
+
+fn source_changed() -> Error {
+    Error::forbidden("The source permissions of this wait result changed.")
+}
+
+fn condition_grant(db: &Db<'_>, agent: &str, instance: &str, name: &str) -> Result<String> {
+    let grant = db
+        .plugin_contribution(agent, instance, Kind::Condition, name)?
+        .ok_or_else(source_changed)?;
+    Ok(crate::auth::hex_digest(&serde_json::to_string(&grant)?))
+}
+
+impl ObservationSource {
+    pub(crate) fn authorize(&self, db: &Db<'_>, run: &Value, condition: &Value) -> Result<()> {
+        if self.agent != text(&run["snapshot"]["agent"], "id") || self.instances.is_empty() {
+            return Err(source_changed());
+        }
+        let project_origin = if condition.get("projectId").is_some() {
+            let project = project(db, run, condition)?;
+            Some(crate::auth::hex_digest(text(&project, "origin")))
+        } else {
+            None
+        };
+        if project_origin != self.project_origin {
+            return Err(source_changed());
+        }
+        let plugin = text(condition, "pluginId");
+        if let Some(expected) = &self.package {
+            let package = db.plugin_package(plugin)?;
+            if package.active.as_deref() != Some(&expected.version)
+                || package.approvals.get(&expected.version) != Some(&expected.digest)
+            {
+                return Err(source_changed());
+            }
+        }
+        let name = text(condition, "type")
+            .strip_prefix(&format!("{plugin}_"))
+            .ok_or_else(source_changed)?;
+        for expected in &self.instances {
+            let instance = db
+                .plugin_instance(&expected.id)?
+                .ok_or_else(source_changed)?;
+            if !instance.enabled
+                || instance.plugin_id != plugin
+                || instance.revision != expected.revision
+                || condition_grant(db, &self.agent, &expected.id, name)? != expected.grant
+            {
+                return Err(source_changed());
+            }
+        }
+        Ok(())
+    }
 }
 
 pub async fn observe(s: &Service, run: &Value, condition: &Value) -> Result<Observed> {
@@ -341,6 +418,40 @@ async fn observe_with(
     )
     .await?;
     let scope = Arc::new(scope);
+    let versions = scope.instance_versions();
+    let source_agent = agent_id.clone();
+    let name = declared.name.clone();
+    let project_origin = project
+        .as_ref()
+        .map(|project| crate::auth::hex_digest(text(project, "origin")));
+    let source_scope = scope.clone();
+    let active_package = (!package.builtin).then(|| ObservedPackage {
+        version: package.manifest.version.clone(),
+        digest: package.digest.clone(),
+    });
+    let observation_source = s
+        .store
+        .read(move |db| {
+            scope::authorize_in(db, &source_scope)?;
+            let instances = versions
+                .into_iter()
+                .map(|(id, revision)| {
+                    let grant = condition_grant(db, &source_agent, &id, &name)?;
+                    Ok(InstanceSource {
+                        id,
+                        revision,
+                        grant,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(ObservationSource {
+                agent: source_agent,
+                project_origin,
+                instances,
+                package: active_package,
+            })
+        })
+        .await?;
     let local = scope.clone();
     let asynchronous = scope.clone();
     let publication = crate::capabilities::plugin_packages::Authority::default()
@@ -385,6 +496,7 @@ async fn observe_with(
                 result: None,
                 display: waiting_display(&value["display"]),
                 check_after,
+                source: Some(observation_source),
             },
             publication,
         ));
@@ -408,6 +520,7 @@ async fn observe_with(
             result: Some(Value::Object(result)),
             display: None,
             check_after,
+            source: Some(observation_source),
         },
         publication,
     ))
@@ -795,6 +908,15 @@ fn record(
             .unwrap()
             .clone();
         let authorized = crate::waits::access(db, &run, &crate::waits::condition_wire(&condition));
+        let wakeup_id = owner.wakeup.as_ref().unwrap().id.clone();
+        let authorized = authorized.and_then(|()| {
+            if let Ok(observed) = &observed {
+                crate::waits::record_observation_source(
+                    db, &run, &wakeup_id, &condition, observed,
+                )?;
+            }
+            Ok(())
+        });
         let result = match (&authorized, observed) {
             (Err(error), _) => Some(json!({"state":"unavailable","message":error.message})),
             (Ok(()), Ok(value)) => value.result.clone(),
@@ -820,21 +942,25 @@ fn record(
         } else {
             progress.last_error = None;
         }
-        if let Ok(observed) = observed {
-            if let Some(display) = &observed.display {
-                progress.display = Some(serde_json::from_value(display.clone())?);
-            }
+        if let (Ok(()), Ok(observed)) = (&authorized, observed) {
+            progress.display = observed
+                .display
+                .clone()
+                .map(serde_json::from_value)
+                .transpose()?;
             delay = observed.check_after.unwrap_or(POLL_MS);
         }
         progress.next_check_at = Some(now() + delay);
         if slot.is_some() {
             crate::waits::record_members(db, &mut owner, &run)?;
         } else if let Some(result) = result {
-            db.event(
+            crate::waits::record_ready_event(
+                db,
                 text(&run, "id"),
-                &EventKind::ChatWaitReady,
+                &wakeup_id,
                 "Wait condition resolved",
-                Some(&serde_json::to_value(result)?),
+                serde_json::to_value(result)?,
+                Some(&condition),
             )?;
         }
         owner.touch(now());
@@ -949,6 +1075,7 @@ mod tests {
                     result: Some(json!({ "state": "completed" })),
                     display: None,
                     check_after: None,
+                    source: None,
                 });
                 record(
                     db,
@@ -1052,6 +1179,7 @@ mod tests {
                             result: Some(json!({ "state": "completed" })),
                             display: None,
                             check_after: None,
+                            source: None,
                         },
                         publication,
                     )),
@@ -1061,6 +1189,112 @@ mod tests {
                     db.conversation_boundary("chat")?.unwrap()["wakeup"]["observation"]["state"],
                     "unavailable"
                 );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_custom_observation_requires_its_active_approved_package() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let agent = crate::config::id();
+                let id = crate::config::id();
+                let digest = "1".repeat(64);
+                db.activate_plugin_version("fixture", "1", &digest, true)?;
+                let mut instance = Connection::draft(&id, "fixture", json!({}), vec![]);
+                instance.name = "Fixture".into();
+                instance.revision = "original".into();
+                instance.enabled = true;
+                db.save_plugin_instance(&instance)?;
+                let mut profile = crate::agent_fixture::profile(json!({ "id": agent }))?;
+                profile.settings.plugins = vec![id.clone()];
+                db.save_agent(&profile)?;
+                let run = db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "status": "running",
+                    "snapshot": { "agent": { "id": agent } },
+                    "chatExecution": { "messageId": "wake", "text": "Resume the wait" },
+                    "waitInputId": "wake",
+                }))?;
+                let condition = json!({ "type": "fixture_ready", "pluginId": "fixture" });
+                let source = ObservationSource {
+                    agent: agent.clone(),
+                    project_origin: None,
+                    instances: vec![InstanceSource {
+                        grant: condition_grant(db, &agent, &id, "ready")?,
+                        id,
+                        revision: instance.revision,
+                    }],
+                    package: Some(ObservedPackage {
+                        version: "1".into(),
+                        digest,
+                    }),
+                };
+                source.authorize(db, &run, &condition)?;
+                let source_condition = crate::waits::condition_from_wire(&condition)?;
+                let observed = Observed {
+                    result: Some(json!({
+                        "type": "fixture_ready", "pluginId": "fixture", "state": "completed",
+                        "data": "private fixture result",
+                    })),
+                    display: None,
+                    check_after: None,
+                    source: Some(source),
+                };
+                crate::waits::record_observation_source(
+                    db,
+                    &run,
+                    "wake",
+                    &source_condition,
+                    &observed,
+                )?;
+                let observation =
+                    crate::waits::observed_from_wire(observed.result.as_ref().unwrap())?;
+                db.event(
+                    "run",
+                    &cairn_contracts::EventKind::ChatWakeup,
+                    "",
+                    Some(&json!({
+                        "id": "wake", "messageId": "previous", "reason": "Wait", "seconds": 1,
+                        "createdAt": 1, "wakeAt": 1001, "condition": source_condition,
+                        "observation": observation,
+                    })),
+                )?;
+                let mut prepared = run.clone();
+                let authorization =
+                    crate::chats::continuation::append_wait_input(db, &mut prepared)?.unwrap();
+                assert!(
+                    text(&prepared["chatExecution"], "text").contains("private fixture result")
+                );
+                authorization.authorize(db, &run)?;
+                db.activate_plugin_version("fixture", "2", &"2".repeat(64), true)?;
+                assert!(
+                    access(db, &run, &condition).is_ok(),
+                    "full instance grant remains"
+                );
+                assert_eq!(
+                    observed
+                        .source
+                        .as_ref()
+                        .unwrap()
+                        .authorize(db, &run, &condition)
+                        .unwrap_err()
+                        .status,
+                    403
+                );
+                assert_eq!(authorization.authorize(db, &run).unwrap_err().status, 409);
+                let mut refreshed = run.clone();
+                let current =
+                    crate::chats::continuation::append_wait_input(db, &mut refreshed)?.unwrap();
+                assert!(
+                    !text(&refreshed["chatExecution"], "text").contains("private fixture result")
+                );
+                current.authorize(db, &run)?;
                 Ok(())
             })
             .await

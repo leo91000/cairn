@@ -12,6 +12,248 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
+async fn background_work_is_observed_before_the_adapter_reports_a_turn_result() {
+    let mut f = Fixture::new().await;
+    f.bind_progress().await;
+    f.service
+        .store
+        .change_run(
+            &f.id,
+            crate::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut chat = f.service.conversation_boundary(&f.chat_id).await.unwrap();
+    let time = crate::config::now();
+    chat["wakeup"] = json!({
+        "id": "wait", "messageId": "progress-turn", "reason": "Wait", "seconds": 1,
+        "createdAt": time - 2_000, "wakeAt": time - 1_000,
+    });
+    f.service
+        .store
+        .save_conversation_boundary(chat)
+        .await
+        .unwrap();
+
+    f.event(json!({ "type": "chat.background_tasks", "active": true }))
+        .await;
+    let (run, chat) = (f.id.clone(), f.chat_id.clone());
+    f.service
+        .store
+        .read(move |db| {
+            let run = db.run(&run)?.unwrap();
+            let chat = db.conversation(&chat)?.unwrap();
+            let state = |age| -> Result<_> {
+                Ok(
+                    crate::chats::continuation::resume_state(db, &chat, Some(&run), time + age)?
+                        .unwrap()
+                        .state,
+                )
+            };
+            assert_eq!(
+                state(11 * 60_000)?,
+                cairn_contracts::ChatWaitResumeState::WaitingForTurn
+            );
+            assert_eq!(
+                state(61 * 60_000)?,
+                cairn_contracts::ChatWaitResumeState::Blocked
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn masked_terminal_frames_keep_a_local_turn_finalizing_after_its_process_exits() {
+    for kind in ["turn.completed", "turn.failed", "runner.failed"] {
+        let mut f = Fixture::new().await;
+        f.bind_progress().await;
+        f.checkpoint
+            .update(|saved| {
+                let process = crate::recovery::ProcessIdentity {
+                    pid: 321,
+                    start: "fixture-start".into(),
+                    boot: "fixture-boot".into(),
+                };
+                saved.runner_id = Some(None);
+                saved.process = Some(Some(process.clone()));
+                let progress = saved.progress.as_mut().unwrap();
+                progress.runner_id = None;
+                progress.process = Some(process);
+            })
+            .await
+            .unwrap();
+        f.service
+            .store
+            .change_run(
+                &f.id,
+                crate::runs::RunChanges {
+                    status: Some(cairn_contracts::RunStatus::Running),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let time = crate::config::now();
+        let mut chat = f.service.conversation_boundary(&f.chat_id).await.unwrap();
+        chat["wakeup"] = json!({
+            "id": "wait", "messageId": "progress-turn", "reason": "Wait", "seconds": 1,
+            "createdAt": time - 11 * 60_000, "wakeAt": time - 10 * 60_000,
+        });
+        f.service
+            .store
+            .save_conversation_boundary(chat)
+            .await
+            .unwrap();
+        record(
+            &f.service,
+            &Output::new(
+                false,
+                json!({
+                    "type": kind,
+                    "error": { "message": "Fixture terminal frame" },
+                })
+                .to_string(),
+            ),
+            &f.checkpoint,
+            Attempt::default(),
+            &[kind.into()],
+            &mut f.log_total,
+            &mut f.activity,
+        )
+        .await
+        .unwrap();
+        let progress = f.checkpoint.snapshot().await.progress.unwrap();
+        assert_eq!(
+            progress.phase,
+            crate::worker::progress::Phase::Finalizing,
+            "{kind}"
+        );
+        assert!(
+            !f.events()
+                .await
+                .iter()
+                .any(|event| event.to_string().contains(kind))
+        );
+        f.checkpoint
+            .update(|saved| saved.process = Some(None))
+            .await
+            .unwrap();
+        let (run_id, chat_id) = (f.id.clone(), f.chat_id.clone());
+        f.service
+            .store
+            .transaction(move |db| {
+                assert!(!progress.bound_in(db, &run_id)?);
+                let run = db.run(&run_id)?.unwrap();
+                let chat = db.conversation(&chat_id)?.unwrap();
+                let state = crate::chats::continuation::resume_state(db, &chat, Some(&run), time)?
+                    .unwrap()
+                    .state;
+                assert_eq!(
+                    state,
+                    cairn_contracts::ChatWaitResumeState::WaitingForTurn,
+                    "{kind}"
+                );
+                let error = super::super::control::resume_chat_wait_in(
+                    db,
+                    &chat_id,
+                    "wait",
+                    &std::collections::HashSet::from([run_id]),
+                )
+                .unwrap_err();
+                assert_eq!(error.status, 409);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn redacting_a_tool_type_does_not_make_its_turn_safe_to_stop() {
+    let mut f = Fixture::new().await;
+    f.bind_progress().await;
+    f.service
+        .store
+        .change_run(
+            &f.id,
+            crate::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    record(
+        &f.service,
+        &Output::new(
+            false,
+            json!({
+                "type": "item.started",
+                "item": { "id": "tool", "type": "mcp_tool_call", "status": "in_progress" },
+            })
+            .to_string(),
+        ),
+        &f.checkpoint,
+        Attempt::default(),
+        &["mcp_tool_call".into()],
+        &mut f.log_total,
+        &mut f.activity,
+    )
+    .await
+    .unwrap();
+    let events = f.events().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| event["payload"]["waitToolStructureLost"] == true)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.to_string().contains("mcp_tool_call"))
+    );
+
+    // The redacted tool was already open when the turn scheduled its wait.
+    // Its structural uncertainty survives seeding from the journal.
+    let mut chat = f.service.conversation_boundary(&f.chat_id).await.unwrap();
+    let time = crate::config::now();
+    chat["wakeup"] = json!({
+        "id": "wait", "messageId": "progress-turn", "reason": "Wait", "seconds": 1,
+        "createdAt": time - 2_000, "wakeAt": time - 1_000,
+    });
+    f.service
+        .store
+        .save_conversation_boundary(chat)
+        .await
+        .unwrap();
+    let (run, chat) = (f.id.clone(), f.chat_id.clone());
+    let state =
+        f.service
+            .store
+            .read(move |db| {
+                let run = db.run(&run)?.unwrap();
+                let chat = db.conversation(&chat)?.unwrap();
+                Ok(crate::chats::continuation::resume_state(
+                    db,
+                    &chat,
+                    Some(&run),
+                    time + 11 * 60_000,
+                )?
+                .unwrap()
+                .state)
+            })
+            .await
+            .unwrap();
+    assert_eq!(state, cairn_contracts::ChatWaitResumeState::WaitingForTurn);
+}
+
+#[tokio::test]
 async fn antigravity_probe_retry_only_survives_a_proven_capacity_rejection() {
     for capacity_rejection in [false, true] {
         check_antigravity_probe_rejection(capacity_rejection, false).await;
@@ -302,6 +544,130 @@ async fn managed_antigravity_stop_requires_disposition_before_resume() {
             saved.antigravity_replay_refused(Some("progress-turn")),
             !can_resume
         );
+    }
+}
+
+#[tokio::test]
+async fn admission_refusal_during_retirement_releases_only_the_current_wait_launch() {
+    use crate::environment_expiration::{Expiration, request_in};
+
+    for (prior, backend, refusal) in [
+        ("earlier-input", "native", "capacity"),
+        ("wake", "native", "capacity"),
+        ("earlier-input", "native", "lease"),
+        ("wake", "native", "lease"),
+        ("earlier-input", "firecracker", "capacity"),
+        ("earlier-input", "firecracker", "revoked"),
+        ("wake", "firecracker", "revoked"),
+        ("earlier-input", "native", "revoked"),
+        ("earlier-input", "native", "ambiguous"),
+    ] {
+        let proved_unsent = refusal != "ambiguous";
+        let mut f = Fixture::new().await;
+        let (run_id, chat_id) = (f.id.clone(), f.chat_id.clone());
+        f.service.store.transaction(move |db| {
+            let time = crate::config::now();
+            db.change_run(&run_id, crate::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Running),
+                session_id: Some(Some("saved-session".into())),
+                boundary: Some(json!({
+                    "chatExecution": { "messageId": "earlier-input", "text": "Finish the job" },
+                })),
+                ..Default::default()
+            })?;
+            let previous = db.run(&run_id)?.unwrap();
+            let mut chat = db.conversation(&chat_id)?.unwrap();
+            chat.wakeup = Some(serde_json::from_value(json!({
+                "id": "wake", "messageId": "earlier-input", "reason": "Wait", "seconds": 1,
+                "createdAt": time - 2_000, "wakeAt": time - 1_000,
+            }))?);
+            chat = db.save_conversation(&chat)?;
+            crate::chats::continuation::request_takeover(db, &chat, &previous, time)?;
+
+            let mut scheduled = serde_json::to_value(chat.wakeup.take().unwrap())?;
+            scheduled["observation"] = json!({ "state": "completed", "type": "time" });
+            db.save_conversation(&chat)?;
+            db.update_run_boundary(&run_id, &json!({
+                "waitInputId": "wake", "chatExecution": { "messageId": "wake", "text": "Resume the wait" },
+            }))?;
+            db.event(&run_id, &cairn_contracts::EventKind::ChatWakeup, "", Some(&scheduled))?;
+            Ok(())
+        }).await.unwrap();
+        f.checkpoint
+            .update(|saved| {
+                saved.runner_id = Some(Some("capacity-attempt".into()));
+                saved.prepared = Some(Some(json!({ "backend": backend, "isolated": true })));
+                saved.record_launch(Some(prior.into()));
+                saved.record_launch(Some("wake".into()));
+            })
+            .await
+            .unwrap();
+        let run_id = f.id.clone();
+        f.service
+            .store
+            .transaction(move |db| {
+                assert!(request_in(
+                    db,
+                    &run_id,
+                    &Expiration::new(cairn_contracts::EnvironmentExpirationCause::NodeChange),
+                    true,
+                )?);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            record(
+                &f.service,
+                &Output::new(
+                    false,
+                    json!({
+                        "type": "runner.start_rejected",
+                        "message": match refusal {
+                            "lease" => "Execution lease is missing or expired.",
+                            "revoked" => "Node revoked.",
+                            "ambiguous" => "Execution already stopped.",
+                            _ if backend == "native" => crate::nodes::disk_capacity::NATIVE_SLOT_OCCUPIED,
+                            _ => "All VM slots are occupied.",
+                        },
+                        "capacityRejection": refusal == "capacity",
+                        "nativePreparationRefusal": refusal == "capacity" && backend == "native",
+                        "inputNotDispatched": proved_unsent,
+                    })
+                    .to_string(),
+                ),
+                &f.checkpoint,
+                Attempt {
+                    previously_launched: true,
+                    antigravity_adapter: false,
+                },
+                &[],
+                &mut f.log_total,
+                &mut f.activity,
+            )
+            .await
+            .unwrap();
+            let saved = f.checkpoint.snapshot().await;
+            assert_eq!(saved.start_rejected, Some(proved_unsent));
+            let expected = if proved_unsent { prior } else { "wake" };
+            assert_eq!(
+                saved.launched_turn.as_deref(),
+                Some(expected),
+                "{backend} {refusal}"
+            );
+        }
+        if !proved_unsent {
+            continue;
+        }
+        f.service.detach_stopped_environments().await.unwrap();
+        let retired = f.service.chat_detail(&f.chat_id).await.unwrap();
+        if prior == "wake" {
+            assert!(retired["wakeup"].is_null());
+        } else {
+            assert_eq!(retired["wakeup"]["id"], "wake");
+            assert_eq!(retired["waitResume"]["state"], "environment_lost");
+        }
     }
 }
 
@@ -2387,13 +2753,14 @@ async fn antigravity_recovery_honors_the_provider_delay() {
             service
                 .store
                 .transaction(move |db| {
-                    let run = db.run_state(&id)?.unwrap();
+                    let run = db.run_record(&id)?.unwrap();
                     let mut durable = durable;
                     assert!(super::super::retry::schedule_in(
                         db,
                         &id,
                         &mut durable,
-                        &run,
+                        &run.state,
+                        &run.boundary,
                         cause,
                     )?);
                     assert!(

@@ -874,6 +874,7 @@ fn recovery_cannot_replay(
 ) -> bool {
     checkpoint.is_some_and(|saved| {
         recovery_deadline.is_some_and(|deadline| now() >= deadline)
+            || saved.wait_launch_claimed(run)
             || saved
                 .native_resume
                 .is_some_and(super::checkpoint::NativeResume::preparation_expired)
@@ -1504,7 +1505,9 @@ fn finish_recovery_in(
     let settlement_changes = |outcome: &Settled| {
         let mut patch = outcome.run_changes();
         if outcome.status.is_resumable()
-            && checkpoint.is_some_and(RunCheckpoint::native_replay_refused)
+            && checkpoint.is_some_and(|saved| {
+                saved.native_replay_refused() || saved.wait_launch_claimed(&record.boundary)
+            })
         {
             patch.resume_available = Some(false);
         }
@@ -1595,8 +1598,9 @@ fn finish_recovery_in(
             if saved.fence_unobserved_antigravity_stop(turn) || resolved_refusal {
                 saved.store_in(db, id)?;
             }
-            requires_fresh_input =
-                saved.antigravity_replay_refused(turn) || saved.native_replay_refused();
+            requires_fresh_input = saved.antigravity_replay_refused(turn)
+                || saved.native_replay_refused()
+                || saved.wait_launch_claimed(&record.boundary);
         }
         let completed_at = (current.status == RunStatus::Succeeded && current.recovery_pending)
             .then_some(current.finished_at)
@@ -1700,7 +1704,14 @@ fn finish_recovery_in(
         {
             let mut paid = checkpoint.clone();
             if (current.session_id.is_some() || cause.startup)
-                && super::retry::schedule_in(db, id, &mut paid, current, cause.clone())?
+                && super::retry::schedule_in(
+                    db,
+                    id,
+                    &mut paid,
+                    current,
+                    &record.boundary,
+                    cause.clone(),
+                )?
             {
                 paid.store_in(db, id)?;
             } else {
@@ -1763,6 +1774,15 @@ fn finish_recovery_in(
         {
             let settled = Settled::failure(RunStatus::Failed, message);
             db.change_run(id, settlement_changes(&settled))?;
+            return Ok(false);
+        }
+        if checkpoint.wait_launch_claimed(&record.boundary) {
+            let settled = Settled::failure(
+                RunStatus::Interrupted,
+                "The wait continuation was interrupted before completion was confirmed. Check its effects before repeating any work.",
+            );
+            db.change_run(id, settlement_changes(&settled))?;
+            settled.publish_status(db, id)?;
             return Ok(false);
         }
         if checkpoint.native_recovery_capacity_refused() && current.recovery_pending {
@@ -1858,13 +1878,26 @@ fn cancel_recovery(
             ..Default::default()
         },
     )?;
-    if run
-        .retry
+    let payload = db
+        .run(id)?
         .as_ref()
-        .and_then(|retry| retry.next_attempt_at)
-        .is_some()
+        .map(|run| crate::chats::continuation::stop_event_payload(db, run))
+        .transpose()?
+        .flatten();
+    if payload.is_some()
+        || crate::chats::continuation::launched_wakeup(db, id)?
+        || run
+            .retry
+            .as_ref()
+            .and_then(|retry| retry.next_attempt_at)
+            .is_some()
     {
-        db.event(id, &EventKind::Status, RunStatus::Cancelled.as_str(), None)?;
+        db.event(
+            id,
+            &EventKind::Status,
+            RunStatus::Cancelled.as_str(),
+            payload.as_ref(),
+        )?;
     }
     Ok(())
 }

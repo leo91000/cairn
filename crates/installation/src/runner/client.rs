@@ -118,10 +118,19 @@ impl Controller {
                 .map_err(|_| unconfirmed())?;
             let error: Value = serde_json::from_slice(&body).map_err(|_| unconfirmed())?;
             let reason = error["error"].as_str().ok_or_else(unconfirmed)?;
-            let native_refusal =
-                native_preparation_refused(status, Some(reason), error["code"].as_str());
+            let code = error["code"].as_str();
+            let native_refusal = native_preparation_refused(status, Some(reason), code);
             let (message, capacity_rejection) =
                 startup_rejection(status, Some(reason), native_refusal);
+            let input_not_dispatched = capacity_rejection
+                || (status == StatusCode::CONFLICT
+                    && matches!(
+                        code,
+                        Some(
+                            crate::runner::START_LEASE_EXPIRED
+                                | crate::nodes::transport::NODE_REVOKED
+                        )
+                    ));
             let message = run_output::redact(&message, std::slice::from_ref(&self.token));
 
             // Only an explicit rejection proves that the native agent never started.
@@ -133,6 +142,7 @@ impl Controller {
                 "nativePreparationRefusal": native_refusal,
                 "nativeWorkspaceRefusal": native_refusal
                     && error["code"] == crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                "inputNotDispatched": input_not_dispatched,
             });
 
             events.write_all(format!("{event}\n").as_bytes()).await?;
@@ -1373,6 +1383,13 @@ mod tests {
                 (StatusCode::SERVICE_UNAVAILABLE, Body::from_stream(pieces)).into_response()
             }))
             .route("/workspace", post(move || async move { busy() }))
+            .route("/lease", post(|| async {
+                Error::coded(409, crate::runner::START_LEASE_EXPIRED, "Native execution lease is missing or expired.")
+            }))
+            .route("/revoked", post(|| async {
+                Error::coded(409, crate::nodes::transport::NODE_REVOKED, "Node revoked.")
+            }))
+            .route("/vm-capacity", post(|| async { Error::unavailable("All VM slots are occupied.") }))
             .route("/conflict", post(|| async { Error::conflict("Execution already stopped.") }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1382,6 +1399,9 @@ mod tests {
             ("malformed", None),
             ("interrupted", None),
             ("workspace", Some(true)),
+            ("vm-capacity", Some(true)),
+            ("lease", Some(false)),
+            ("revoked", Some(false)),
             ("conflict", Some(false)),
         ] {
             let controller = Controller {
@@ -1400,7 +1420,9 @@ mod tests {
             if let Some(capacity) = expected_capacity {
                 let event: Value = serde_json::from_slice(&events).unwrap();
                 assert_eq!(event["type"], "runner.start_rejected");
-                assert_eq!(event["nativeWorkspaceRefusal"], capacity);
+                assert_eq!(event["capacityRejection"], capacity);
+                assert_eq!(event["nativeWorkspaceRefusal"], path == "workspace");
+                assert_eq!(event["inputNotDispatched"], path != "conflict");
             } else {
                 assert!(events.is_empty(), "{path} produced startup evidence");
             }

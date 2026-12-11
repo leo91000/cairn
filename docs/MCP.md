@@ -254,7 +254,7 @@ freely composed ordinary messages.
 | --- | --- |
 | `read` | `list_chats`, `get_chat`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
 | `manage` | `create_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility` |
-| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `set_chat_paused`, `stop_chat`, `resume_chat`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
+| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
 `list_chats` lists active conversations, with agent/project filters. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
@@ -279,7 +279,25 @@ while that turn still holds a message: one from before it ended, or steering or 
 answer it claimed after Stop. `resume_chat` resumes a
 stopped/failed execution under the existing recovery rules, and is refused once the
 turn's message was returned (`turnReturned`)
-([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)). Chat summaries report
+([ADR-0091](adr/0091-failed-turns-return-unsent-messages.md)). When a scheduled wait's
+result arrives while the turn that registered it never ends, `waitResume` reports it;
+once that turn shows no progress for 10 minutes (60 after its engine announced
+background tasks), has no open tool or claimed input and no managed job still runs
+(`blocked`), `resume_chat_wait` stops
+it like Stop, keeps the wait's result, session and workspace, and continues with that
+result without pausing the conversation. If the saved environment is retired
+before the continuation can start, `environment_lost` reports the loss and retains
+the recorded observation. Chat and run reads report that outcome subject to the
+current wait permissions. Chat tools show bounded outcome previews. Read the
+complete authorized observation through `get_run` or `read_run_content` when it
+requires chunking. Those run reads include the authorized managed-job receipt.
+They retain the wait's deadline outcome alongside any receipt recorded later.
+When a new message replaces a retired wait, the run history records a
+`Saved receipts for a retired wait` event. Use its event ID with
+`read_run_content` to read the receipts under current permissions.
+[Scheduled waits](WAIT-FOR.md#tour-qui-ne-se-termine-pas)
+
+Chat summaries report
 `contextUsage` (latest request tokens, window, cache share, estimate flag; `null` when
 unknown) and `compaction` (`supported`, `running`, `available`, `reason`).
 `compact_chat` compacts the Codex or Claude Code context of an idle conversation as

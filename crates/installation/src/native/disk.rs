@@ -124,8 +124,20 @@ const INDEPENDENT_GENERATION: &str = "native-independent-storage-generation";
 pub(crate) async fn begin_independent_storage_write(
     state: &Path,
 ) -> Result<crate::file_lock::Guard> {
+    let guard = lock_independent_storage_write(state).await?;
+    super::atomic_write(
+        &state.join(INDEPENDENT_GENERATION),
+        crate::config::id().as_bytes(),
+    )
+    .await?;
+    Ok(guard)
+}
+
+pub(super) async fn lock_independent_storage_write(
+    state: &Path,
+) -> Result<crate::file_lock::Guard> {
     let path = state.join(INDEPENDENT_WRITES);
-    let guard = tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             match crate::file_lock::shared(&path, "Native independent storage is being observed.") {
                 Err(error) if error.is_conflict() => {
@@ -136,13 +148,7 @@ pub(crate) async fn begin_independent_storage_write(
         }
     })
     .await
-    .map_err(|_| Error::unavailable("Native independent storage observation did not finish."))??;
-    super::atomic_write(
-        &state.join(INDEPENDENT_GENERATION),
-        crate::config::id().as_bytes(),
-    )
-    .await?;
-    Ok(guard)
+    .map_err(|_| Error::unavailable("Native independent storage observation did not finish."))?
 }
 
 pub(super) fn independent_storage_generation(state: &Path) -> Option<String> {
