@@ -331,6 +331,12 @@ test('claims, detaches and reclaims the same private installation through the ap
     await page.getByRole('button', { name: 'Confirm detachment', exact: true }).click()
     expect((await detached).ok()).toBe(true)
     await page.waitForURL(`${url}/`)
+    // The account landing page opens the remaining installation. Finish that
+    // navigation before starting another device claim in this tab.
+    const remaining = await (await page.request.get(`${url}/api/installations`)).json()
+    expect(remaining).toHaveLength(1)
+    expect(remaining[0].name).toBe('Other machine')
+    await expect(page).toHaveURL(`${url}/installations/${remaining[0].slug}/`)
     const denied = await page.request.get(`${url}/api/installations/${old.installationId}/api/chats`)
     expect(denied.status()).toBe(404)
     await stopClaimProcess(manager)
@@ -340,10 +346,20 @@ test('claims, detaches and reclaims the same private installation through the ap
     manager = start('target/debug/cairn', [], managerEnv)
     await page.getByRole('button', { name: /^Claimed machine · (Online|Offline)$/ }).click()
     await waitForOnlineInstallation(renewed.installationId)
+    // Detachment retires even the original generated address. The same machine
+    // and conversation remain reachable through their existing identifiers.
+    await page.goto(conversationUrl)
+    await expect(page.getByRole('alert')).toContainText('unavailable or no longer accessible')
+    const recovered = new URL(conversationUrl)
+    const previousSlug = recovered.pathname.split('/')[2]!
+    recovered.pathname = recovered.pathname.replace(`/installations/${previousSlug}/`, `/installations/${renewed.installationId}/`)
     await expect(async () => {
-      await page.goto(conversationUrl)
+      await page.goto(recovered.href)
       await expect(page.getByRole('heading', { name: 'Data survives detachment', exact: true })).toBeVisible()
     }).toPass()
+    const currentSlug = new URL(page.url()).pathname.split('/')[2]
+    expect(currentSlug).not.toBe(previousSlug)
+    expect(currentSlug).not.toBe(renewed.installationId)
     await openSettings(page, 'Installation')
     await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Sensitive zone', exact: true }).click()
     await page.getByRole('button', { name: 'Revoke and forget installation', exact: true }).click()

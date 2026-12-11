@@ -14,6 +14,8 @@ class CairnAccountDeviceTest : CairnAccountCases() {
     override fun sessionVault(application: Application): SessionVault =
         KeystoreSessionVault(application)
 
+    @Test fun installationSubdomain() = ownerChangesTheWebAddressThroughBeacon()
+
     @Test
     fun emailCodeOpensInstallationAndLogsOut() =
         emailCodeOpensTheOnlyInstallationAndLogoutRevokesTheAccount()
