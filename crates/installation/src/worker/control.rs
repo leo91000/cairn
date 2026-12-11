@@ -921,6 +921,13 @@ pub(crate) fn requeue(
         checkpoint.provider_retry_reservation = None;
         checkpoint.pending_paid_admission = None;
         checkpoint.controller_observation = None;
+        // Older quota failures can predate durable exhaustion of the lease.
+        // Prefer a different account on Resume without disabling a recovered one.
+        checkpoint.codex_quota = (resumable
+            && state.status == RunStatus::Failed
+            && crate::provider::Provider::of_run(&run)? == crate::provider::Provider::Codex
+            && crate::chats::coding_agent::provider_blocked(db, &run)?)
+        .then_some(true);
         checkpoint.turn_pending = Some(true);
         checkpoint.recovery_deadline_ms = None;
         checkpoint.output_interrupted = None;

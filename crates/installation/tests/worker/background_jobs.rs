@@ -711,27 +711,48 @@ async fn verify_managed_turn_quota_failure(restart: bool) {
 
 #[tokio::test]
 async fn managed_codex_workspace_credits_switch_accounts_and_preserve_the_turn() {
+    verify_codex_credit_switch(false).await;
+}
+
+#[tokio::test]
+async fn managed_codex_workspace_credits_manual_resume_prefers_another_eligible_account() {
+    verify_codex_credit_switch(true).await;
+}
+
+async fn verify_codex_credit_switch(manual: bool) {
     let (mut fixture, state, server) = jobs_fixture(None).await;
+    let usage = state.root.join("usage.json");
+    tokio::fs::write(&usage, "{}").await.unwrap();
     let chat = fixture.start_chat(message("Start a managed turn")).await;
     fixture.start().await;
     let run = fixture.chat_run(&chat).await;
     let running = fixture
         .until(&run, |run| run["sessionId"] == "fixture-session")
         .await;
-    let service = &fixture.service;
+    let service = fixture.service.clone();
     let mut backup = serde_json::to_value(
         service
             .accounts
-            .create(service, Provider::Codex, "Backup")
+            .create(&service, Provider::Codex, "Backup")
             .await
             .unwrap(),
     )
     .unwrap();
+    let limits = |allowed: bool, used: u64| {
+        json!({
+            "ordinaryUsageAllowed": allowed,
+            "rateLimits": {
+                "limitId": "codex",
+                "secondary": { "usedPercent": used, "windowDurationMins": 10080 },
+            },
+        })
+    };
     backup["state"] = "ready".into();
+    backup["usage"] = accounts::codex::normalize(&limits(true, 51));
     let backup_id = text(&backup, "id").to_owned();
     service.store.save_account_fixture(backup).await.unwrap();
     codex_credentials(
-        service,
+        &service,
         &backup_id,
         json!({
             "access_token": "synthetic",
@@ -741,12 +762,40 @@ async fn managed_codex_workspace_credits_switch_accounts_and_preserve_the_turn()
     )
     .await;
 
+    if manual {
+        // An unclean exit must not replay automatically.
+        tokio::fs::write(state.root.join("codex-environment-exit"), "143")
+            .await
+            .unwrap();
+    }
+    tokio::fs::write(
+        &usage,
+        json!({ "job-journey": limits(false, 100) }).to_string(),
+    )
+    .await
+    .unwrap();
     tokio::fs::write(state.root.join("fail-codex-credits"), "")
         .await
         .unwrap();
     tokio::fs::write(state.root.join("finish-provider"), "")
         .await
         .unwrap();
+    if manual {
+        let failed = fixture.until_finished(&run).await;
+        assert_eq!(failed["status"], RunStatus::Failed);
+        fixture.until_worker_quiescent().await;
+        // A failure saved by an older worker left this account eligible.
+        let mut previous = service
+            .store
+            .account_fixture(text(&running, "accountId"))
+            .await
+            .unwrap()
+            .unwrap();
+        previous["exhausted"] = Value::Null;
+        previous["usage"] = accounts::codex::normalize(&limits(true, 1));
+        service.store.save_account_fixture(previous).await.unwrap();
+        service.worker.resume(&service, &run).await.unwrap();
+    }
     let completed = fixture.until_finished(&run).await;
     assert_eq!(
         completed["status"],
@@ -759,10 +808,18 @@ async fn managed_codex_workspace_credits_switch_accounts_and_preserve_the_turn()
     assert_eq!(completed["workspace"], running["workspace"]);
     let original = service
         .accounts
-        .account(service, text(&running, "accountId"))
+        .account(&service, text(&running, "accountId"))
         .await
         .unwrap();
-    assert!(original.exhausted.is_some());
+    if manual {
+        assert!(original.exhausted.is_none());
+    } else {
+        assert!(original.exhausted.is_some());
+        assert!(
+            !original.usage().allowed,
+            "the failed account must be refreshed immediately"
+        );
+    }
 
     let turns = state.turns.lock().await;
     assert_eq!(turns.len(), 2);

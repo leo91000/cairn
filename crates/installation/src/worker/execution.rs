@@ -832,14 +832,12 @@ async fn release(
             })
             .await?;
     }
-    if fenced && let Some(account) = account {
-        if s.accounts.release(s, account).await.is_err() {
-            let detail = json!({ "id": account.account_id, "runId": run_id });
-            s.store.audit("account.release_failed", detail).await?;
-        } else if saved.codex_quota == Some(true) {
-            // Redeem any banked reset before the scheduler chooses a replacement.
-            s.accounts.refresh(s, &account.account_id).await?;
-        }
+    if fenced
+        && let Some(account) = account
+        && s.accounts.release(s, account).await.is_err()
+    {
+        let detail = json!({ "id": account.account_id, "runId": run_id });
+        s.store.audit("account.release_failed", detail).await?;
     }
     s.mcps.revoke_run(s, run_id).await?;
     if fenced {

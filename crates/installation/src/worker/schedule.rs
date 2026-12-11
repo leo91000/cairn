@@ -264,9 +264,14 @@ impl Worker {
         timing.next("account_acquire");
         let model = text(&run["snapshot"]["agent"], "model");
         let speed = text(&run["snapshot"]["agent"], "speed");
+        let previous = checkpoint.as_ref().and_then(|saved| {
+            (saved.turn_pending == Some(true) && saved.codex_quota == Some(true))
+                .then_some(state.account_id.as_deref())
+                .flatten()
+        });
         let account = match s
             .accounts
-            .acquire_for(s, &run_id, provider, model, speed)
+            .acquire_for_resume(s, &run_id, provider, model, speed, previous)
             .await
         {
             Ok(account) => account,
@@ -1323,7 +1328,8 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
         None
     };
     let id = run_id.to_owned();
-    s.store
+    let ready = s
+        .store
         .transaction(move |db| {
             let mut checkpoint = RunCheckpoint::load_in(db, &id)?;
             if !recovery::same_execution(checkpoint.as_ref(), expected_fenced.as_ref()) {
@@ -1344,7 +1350,19 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
             }
             finish_recovery(db, &id, checkpoint.as_ref())
         })
-        .await
+        .await?;
+
+    // Only after the fence clears recoveryPending may the account monitor
+    // use its credentials and redeem a banked reset before the next admission.
+    if ready
+        && current
+            .as_ref()
+            .is_some_and(RunCheckpoint::confirmed_codex_quota)
+        && let Some(account) = current_state.account_id
+    {
+        s.accounts.refresh(s, &account).await?;
+    }
+    Ok(ready)
 }
 
 fn settle_workspace_refusal(
