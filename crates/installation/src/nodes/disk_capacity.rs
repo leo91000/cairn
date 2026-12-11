@@ -9,6 +9,7 @@ pub(crate) const STEP_MIB: u64 = 8192;
 /// Bound both the controller measurement and the published sample to this
 /// age so a destructive claim uses retained evidence at most 30 seconds old.
 pub(crate) const RECLAIMABLE_FRESH_MS: u32 = 15_000;
+pub(crate) const STAGING_PRESSURE: &str = "controller staging filesystem capacity";
 pub(crate) const NATIVE_SLOT_OCCUPIED: &str = "The native execution slot is occupied.";
 pub(crate) const NATIVE_DISK_RETIRING: &str = "native_disk_retiring";
 pub(crate) const NATIVE_WORKSPACE_BUSY: &str = "native_workspace_busy";
@@ -642,7 +643,7 @@ impl Model {
     pub(super) fn reflink_pressure_floor(self, free_bytes: u64) -> Option<Self> {
         let Self::Reflink {
             reusable_bytes,
-            backed_bytes: None,
+            backed_bytes,
             ..
         } = self
         else {
@@ -651,7 +652,9 @@ impl Model {
         Some(Self::Reflink {
             preparations: PreparationCharges::default(),
             reusable_bytes,
-            backed_bytes: None,
+            // Use the most optimistic quota credit for a reconciled pool.
+            // Retain genuine unspent grants even when metadata is uncertain.
+            backed_bytes: backed_bytes.map(|_| u64::MAX),
             observed_free_bytes: Some(free_bytes),
         })
     }
@@ -2673,6 +2676,40 @@ mod tests {
             31 * gib,
             measured.reserve_pressure_floor(40 * gib, true)
         ));
+    }
+
+    #[test]
+    fn reconciled_reflink_pressure_preserves_an_empty_active_grant() {
+        let gib = 1024 * MIB;
+        let mut node = node();
+        node["limits"]["diskMiB"] = (128 * 1024).into();
+        node["diskCapacity"]["usedBytes"] = (80 * gib).into();
+        node["diskCapacity"]["freeBytes"] = (48 * gib).into();
+        node["diskCapacity"]["ownedBytes"] = json!({"one": 0});
+        let attempts = [crate::attempt_fixture::attempt(&json!({
+            "id": "one", "nodeId": "node", "resources": { "diskMiB": 32 * 1024 }
+        }))
+        .unwrap()];
+        let basis = ExclusivePoolUsage {
+            matched_attempts: HashSet::from(["one".into()]),
+            unowned_pool_bytes: 80 * gib,
+            outside_pool_bytes: 0,
+            usable_pool_bytes: 128 * gib,
+        };
+        let model = model(
+            true,
+            &HashMap::new(),
+            PreparationCharges::default(),
+            &node,
+            &attempts,
+        )
+        .with_distinct_usage(Some(&basis), &node, &attempts);
+        let sample = observation(&node).unwrap();
+        let proof = model.reserve_pressure_floor(sample.free_bytes, true);
+        assert_eq!(
+            admission_shortfall(&node, &attempts, &sample, "waiting", 32 * gib, false, proof),
+            16 * gib
+        );
     }
 
     #[test]

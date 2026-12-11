@@ -321,7 +321,7 @@ impl Fleet<'_> {
 }
 
 fn disk_wait(name: &str, bytes: u64, reason: &str) -> String {
-    if bytes == u64::MAX {
+    if matches!(bytes, 0 | u64::MAX) {
         return format!("{name} is measuring disk capacity ({reason})");
     }
     // Decimal GB. Round up to avoid saying a positive shortfall is zero.
@@ -834,12 +834,14 @@ impl Snapshot {
                 full.push(format!("{name} has 0 free slots"));
                 continue;
             }
-            if let Some(pressure) = node["pressure"].as_str() {
+            let native = crate::native::policy::node_native(node);
+            let staging_pressure =
+                native && node["pressure"] == super::disk_capacity::STAGING_PRESSURE;
+            if let Some(pressure) = node["pressure"].as_str().filter(|_| !staging_pressure) {
                 full.push(format!("{name} has {slots} free slots; check {pressure}"));
                 continue;
             }
 
-            let native = crate::native::policy::node_native(node);
             let background = if native {
                 background_disk_deletion(db, text(node, "id"))?
             } else {
@@ -860,6 +862,27 @@ impl Snapshot {
             };
             let sample = observation(&admission_node);
             let current = pressure.as_ref().zip(sample.as_ref());
+            if staging_pressure {
+                let Some((details, capacity)) =
+                    current.and_then(|(p, _)| p.staging.map(|c| (p, c)))
+                else {
+                    full.push(format!("{name} is measuring its staging reserve"));
+                    continue;
+                };
+                let (pending, inodes, _) = details.pending_staging();
+                if capacity.free_inodes <= inodes {
+                    full.push(format!("{name} lacks free inodes for staging"));
+                    continue;
+                }
+                // The controller requires strictly more than its metadata reserve.
+                let required = crate::native::disk::METADATA_RESERVE + 1;
+                full.push(disk_wait(
+                    name,
+                    capacity.shortfall(required, pending),
+                    "staging reserve",
+                ));
+                continue;
+            }
             let model = current.map_or(
                 DiskModel::Exclusive(super::disk_capacity::PreparationCharges::default()),
                 |(pressure, sample)| {
@@ -928,7 +951,10 @@ impl Snapshot {
                 fleet.vm_deficit(request, node, &resources, &storage_policy)
             };
             let active = fleet.active_on(text(node, "id")).next().is_some();
-            if deficit.bytes() > 0 {
+            let measured_staging = native
+                && matches!(request.preparation, PreparationProof::Measured(_))
+                && current.is_some_and(|(details, _)| details.staging.is_some());
+            if deficit.bytes() > 0 && !measured_staging {
                 full.push(disk_wait(
                     name,
                     deficit.bytes(),
@@ -947,6 +973,7 @@ impl Snapshot {
                     PreparationProof::Measured(preparation) => {
                         let direct = preparation.direct();
                         let mut shortage = None;
+                        let mut minimum = None;
                         let mut fit = |preparation| {
                             let staging = self.preparation_capacity(
                                 request,
@@ -984,7 +1011,9 @@ impl Snapshot {
                                 } else {
                                     disk_reason(&deficit, active)
                                 };
-                                shortage = Some(disk_wait(name, bytes, reason));
+                                if minimum.is_none_or(|(best, _)| bytes < best) {
+                                    minimum = Some((bytes, reason));
+                                }
                                 return None;
                             }
                             Some(staging)
@@ -1002,9 +1031,14 @@ impl Snapshot {
                             candidate.archive_only = staging.is_some();
                         }
                         let Some((staging, preparation)) = staging else {
-                            full.push(shortage.unwrap_or_else(|| {
-                                format!("{name} is measuring disk preparation")
-                            }));
+                            full.push(
+                                minimum
+                                    .map(|(bytes, reason)| disk_wait(name, bytes, reason))
+                                    .or(shortage)
+                                    .unwrap_or_else(|| {
+                                        format!("{name} is measuring disk preparation")
+                                    }),
+                            );
                             continue;
                         };
                         candidate.staging_charge = Some(super::disk_capacity::StagingCharge {
@@ -2551,6 +2585,43 @@ mod tests {
                 snapshot.nodes[0]["slots"] = 4.into();
                 snapshot.nodes[0]["pressure"] = "memory".into();
                 assert!(reason(&snapshot).contains("Titan has 3 free slots; check memory"));
+
+                snapshot.nodes[0]["pressure"] = super::super::disk_capacity::STAGING_PRESSURE.into();
+                let mut sample = json!({
+                    "capturedAt": now(), "usedBytes": 10 * 1024 * MIB,
+                    "freeBytes": 30 * 1024 * MIB, "ownedBytes": {},
+                    "requests": [], "stamp": {"bootId": "test", "bootMs": 2},
+                    "independentStorageGeneration": "",
+                    "staging": {
+                        "storagePolicyGeneration": 0, "sharesPool": false,
+                        "headroomBytes": 0, "headroomDeficitBytes": 2_000_000_000u64,
+                        "allocationUnit": 4096, "freeInodes": 1000000, "workPoolFreeInodes": 1000000,
+                        "workQuota": {
+                            "totalBytes": 100 * 1024 * MIB, "workloadInodes": 1000000, "allocationUnit": 4096
+                        }
+                    }
+                });
+                report(db, &mut snapshot.nodes[0], &sample)?;
+                let message = reason(&snapshot);
+                assert!(message.contains("Titan needs 2.01 GB more disk space (staging reserve)"), "{message}");
+                sample["staging"]["freeInodes"] = 0.into();
+                report(db, &mut snapshot.nodes[0], &sample)?;
+                assert!(reason(&snapshot).contains("lacks free inodes for staging"));
+
+                snapshot.nodes[0]["pressure"] = Value::Null;
+                snapshot.nodes[0]["limits"]["diskMiB"] = (100 * 1024).into();
+                snapshot.attempts.clear();
+                sample["staging"]["sharesPool"] = true.into();
+                sample["staging"]["freeInodes"] = 1000000.into();
+                sample["staging"]["headroomBytes"] = (30 * 1024 * MIB).into();
+                sample["staging"]["headroomDeficitBytes"] = 0.into();
+                report(db, &mut snapshot.nodes[0], &sample)?;
+                let mut preparation = super::super::workspace::empty_preparation_bound();
+                preparation.staging_bytes = 4 * 1024 * MIB;
+                let mut request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+                request.preparation = PreparationProof::Measured(preparation);
+                let message = snapshot.select(db, &request, true).err().unwrap().message;
+                assert!(message.contains("Titan needs 6.45 GB more"), "{message}");
                 Ok(())
             })
             .await
