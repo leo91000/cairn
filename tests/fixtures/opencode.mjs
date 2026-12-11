@@ -426,6 +426,13 @@ async function main() {
       }
       session.messages.push({ info, parts: [] })
       await persist()
+      if (config.fixtureAbortBeforeEvents) {
+        // Withhold the event stream until after the adapter has to decide.
+        // The committed message history is already visible over HTTP.
+        json(200, true)
+        return
+      }
+
       emit('session.error', { sessionID: session.id, error })
       emit('message.updated', { info })
       emit('session.status', { sessionID: session.id, status: { type: 'idle' } })

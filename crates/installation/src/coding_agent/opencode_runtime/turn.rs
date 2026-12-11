@@ -625,6 +625,23 @@ impl Turn<'_> {
             .server
             .get(&format!("/session/{}/message?limit=100", self.session))
             .await?;
+        if self.abort_confirmed {
+            // The abort response can precede its terminal subscription
+            // events. Do not rely on an older acknowledgement or a truncated
+            // page that omits the current submission.
+            let current = self.receipt.submissions.last().map(|(_, wire)| wire);
+            let observed = messages.as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    let info = &message["info"];
+                    info["role"] == "user"
+                        && info["sessionID"] == self.session
+                        && current.is_some_and(|wire| info["id"] == wire.as_str())
+                })
+            });
+            if !observed {
+                return Err(Error::bad_gateway("OpenCode execution stopped."));
+            }
+        }
         for message in messages.as_array().into_iter().flatten() {
             if message["info"]["role"] == "user" {
                 self.observe_user(&message["info"])?;
@@ -932,6 +949,9 @@ async fn execute(
                 let abort = turn.server.abort(&turn.session);
                 let confirmed = tokio::time::timeout(Duration::from_secs(1), abort).await;
                 turn.abort_confirmed = matches!(confirmed, Ok(Ok(true)));
+                if turn.abort_confirmed && turn.settle(false).await? {
+                    return turn.complete().await;
+                }
                 if turn.drain_for_pause(&mut stream).await? {
                     return turn.complete().await;
                 }

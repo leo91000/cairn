@@ -650,7 +650,12 @@ async fn planned_native_stop_during_opencode_subscription_never_sends_the_prompt
 
 #[tokio::test]
 async fn cancellation_stops_a_busy_native_turn() {
-    for error in ["MessageAbortedError", "APIError"] {
+    for (error, delayed) in [
+        ("MessageAbortedError", false),
+        ("APIError", false),
+        ("MessageAbortedError", true),
+        ("APIError", true),
+    ] {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         connect(&s).await;
@@ -667,7 +672,10 @@ async fn cancellation_stops_a_busy_native_turn() {
         let (tx, mut rx) = mpsc::channel(128);
         let mut input = plan(&root, "fixture:opencode-hang");
         input["backend"] = "native".into();
-        input["opencodeConfig"] = json!({ "fixtureAbortError": error });
+        input["opencodeConfig"] = json!({
+            "fixtureAbortError": error,
+            "fixtureAbortBeforeEvents": delayed,
+        });
         let stopping = cancel.clone();
         let task = tokio::spawn(async move { opencode::run(&config, input, tx, stopping).await });
         tokio::time::timeout(Duration::from_secs(5), async {
