@@ -7,6 +7,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -20,6 +21,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -478,6 +480,7 @@ private fun normalizeSearchText(value: String): String =
         .lowercase(Locale.ROOT)
         .replace("œ", "oe")
         .replace("æ", "ae")
+        .replace('’', '\'')
 
 internal fun filterSettingsSearch(query: String, isOwner: Boolean): List<SettingsSearchEntry> {
     val allowed = AllSettingsSearchEntries.filter { isOwner || !it.ownerOnly }
@@ -502,6 +505,7 @@ fun SettingsSearchScreen(
     var showAppearance by rememberSaveable { mutableStateOf(false) }
     val theme by vm.theme.collectAsStateWithLifecycle(initialValue = "system")
     val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
     val results = remember(query, state.isOwner) { filterSettingsSearch(query, state.isOwner) }
 
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
@@ -517,11 +521,11 @@ fun SettingsSearchScreen(
             }
             Row(
                 Modifier.weight(1f)
-                    .heightIn(min = 48.dp)
+                    .heightIn(min = 52.dp)
                     .clip(CircleShape)
                     .background(MaterialTheme.colorScheme.surface)
                     .border(1.5.dp, MaterialTheme.colorScheme.primary, CircleShape)
-                    .padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    .padding(start = 16.dp, end = if (query.isEmpty()) 16.dp else 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -531,30 +535,37 @@ fun SettingsSearchScreen(
                     Modifier.size(18.dp),
                     tint = MaterialTheme.colorScheme.primary,
                 )
-                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    if (query.isEmpty()) {
-                        Text(
-                            "Rechercher un réglage…",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    BasicTextField(
-                        value = query,
-                        onValueChange = { query = it.take(120) },
-                        singleLine = true,
-                        keyboardOptions = InputKeyboards.Search,
-                        textStyle =
-                            MaterialTheme.typography.bodyLarge.copy(
-                                color = MaterialTheme.colorScheme.onSurface
-                            ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        modifier =
-                            Modifier.fillMaxWidth()
-                                .focusRequester(focus)
-                                .testTag("settings-search-input"),
-                    )
-                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = { query = it.take(120) },
+                    singleLine = true,
+                    keyboardOptions = InputKeyboards.Search,
+                    keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
+                    textStyle =
+                        MaterialTheme.typography.bodyLarge.copy(
+                            color = MaterialTheme.colorScheme.onSurface
+                        ),
+                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                    modifier =
+                        Modifier.weight(1f)
+                            .padding(vertical = 8.dp)
+                            .focusRequester(focus)
+                            .testTag("settings-search-input"),
+                    decorationBox = { inner ->
+                        Box(contentAlignment = Alignment.CenterStart) {
+                            if (query.isEmpty()) {
+                                Text(
+                                    "Rechercher un réglage…",
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            inner()
+                        }
+                    },
+                )
                 if (query.isNotEmpty()) {
                     IconButton(onClick = { query = "" }) {
                         Icon(

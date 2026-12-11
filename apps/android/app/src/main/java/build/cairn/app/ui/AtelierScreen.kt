@@ -428,6 +428,7 @@ private fun AccountAndInstallationCard(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Row(
@@ -533,11 +534,15 @@ private fun IntegrationsSettingsSection(
     val connections =
         ConnectionSummary(state.agents.map { it.provider.ifBlank { "codex" } }.toSet(), accounts)
 
+    val lowQuotaProvider = codingAgents.firstOrNull {
+        (connections.remaining(it.provider) ?: 100.0) < LowPercent
+    }
     val connectionSubtitle =
         when {
             accounts == null -> pending
             connections.missing.isNotEmpty() ->
                 "Compte ${providerLabel(connections.missing.first())} requis"
+            lowQuotaProvider != null -> "Quota faible · ${lowQuotaProvider.label}"
             else -> {
                 val readyAccounts = codingAgents.sumOf { connections.ready(it.provider).size }
                 val activeProviders = codingAgents.count {
@@ -549,9 +554,7 @@ private fun IntegrationsSettingsSection(
             }
         }
     val connectionAlert =
-        accounts != null &&
-            (connections.missing.isNotEmpty() ||
-                codingAgents.any { (connections.remaining(it.provider) ?: 100.0) < LowPercent })
+        accounts != null && (connections.missing.isNotEmpty() || lowQuotaProvider != null)
 
     val pluginPresentation = remember(plugins, pending) { summarizePlugins(plugins, pending) }
     val mcpPresentation = remember(state.mcps) { summarizeMcps(state.mcps) }
@@ -757,7 +760,7 @@ internal fun summarizePlugins(
         return PluginSummaryPresentation(
             subtitle = pending,
             subtitleTone = SettingsTone.NEUTRAL,
-            iconTone = SettingsTone.SUCCESS,
+            iconTone = SettingsTone.NEUTRAL,
             pill = null,
         )
     }
@@ -832,7 +835,8 @@ internal fun summarizePlugins(
         when {
             attentionEntry != null -> SettingsTone.ATTENTION
             warningEntry != null -> SettingsTone.WARNING
-            else -> SettingsTone.SUCCESS
+            okCount > 0 -> SettingsTone.SUCCESS
+            else -> SettingsTone.NEUTRAL
         }
 
     return PluginSummaryPresentation(subtitle, subtitleTone, iconTone, pill)
@@ -843,7 +847,7 @@ internal fun summarizeMcps(mcps: List<Mcp>): PluginSummaryPresentation {
         return PluginSummaryPresentation(
             subtitle = "Aucun serveur configuré",
             subtitleTone = SettingsTone.NEUTRAL,
-            iconTone = SettingsTone.SUCCESS,
+            iconTone = SettingsTone.NEUTRAL,
             pill = null,
         )
     }

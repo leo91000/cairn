@@ -106,6 +106,9 @@ class SettingsRevampTest {
         val ownerTokens = filterSettingsSearch("jeton", isOwner = true)
         assertEquals(listOf("settings/access"), ownerTokens.map { it.route })
 
+        val ownerApostrophe = filterSettingsSearch("l'installation", isOwner = true)
+        assertTrue(ownerApostrophe.any { it.route == "settings" })
+
         val ownerQuick = filterSettingsSearch("", isOwner = true)
         assertTrue(ownerQuick.isNotEmpty())
         val memberQuick = filterSettingsSearch("", isOwner = false)
@@ -181,6 +184,7 @@ class SettingsRevampTest {
         val readySummary = summarizePlugins(readyCatalog, "…")
         assertEquals("2 prêts", readySummary.pill?.label)
         assertEquals(SettingsTone.SUCCESS, readySummary.pill?.tone)
+        assertEquals(SettingsTone.SUCCESS, readySummary.iconTone)
         assertEquals("Discord, GitHub", readySummary.subtitle)
 
         val pausedCatalog =
@@ -201,6 +205,7 @@ class SettingsRevampTest {
         val pausedSummary = summarizePlugins(pausedCatalog, "…")
         assertEquals("En pause", pausedSummary.pill?.label)
         assertEquals(SettingsTone.NEUTRAL, pausedSummary.pill?.tone)
+        assertEquals(SettingsTone.NEUTRAL, pausedSummary.iconTone)
         assertEquals("Discord · En pause", pausedSummary.subtitle)
 
         val connectingCatalog =
@@ -211,11 +216,19 @@ class SettingsRevampTest {
             )
         val connectingSummary = summarizePlugins(connectingCatalog, "…")
         assertEquals("Connexion…", connectingSummary.pill?.label)
+        assertEquals(SettingsTone.NEUTRAL, connectingSummary.iconTone)
         assertEquals("Discord · Connexion…", connectingSummary.subtitle)
+
+        val loadingSummary = summarizePlugins(null, "…")
+        assertEquals(SettingsTone.NEUTRAL, loadingSummary.iconTone)
     }
 
     @Test
     fun `summarizeMcps reflects real connection health instead of enabled flag alone`() {
+        val empty = summarizeMcps(emptyList())
+        assertEquals("Aucun serveur configuré", empty.subtitle)
+        assertEquals(SettingsTone.NEUTRAL, empty.iconTone)
+
         val failing =
             summarizeMcps(
                 listOf(
