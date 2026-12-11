@@ -31,8 +31,8 @@ off-screen layout).
 
 Conversations open on a copy read ahead from `GET /api/chats/{id}/opening` when
 they have no saved copy: the stream then resumes from its cursor. A saved copy,
-even an outdated one, is kept with its loaded pages and reading position. The web reads ahead when the pointer rests on a Fil row or it takes the
-focus. Android has no hover: it reads ahead as a finger lands on a Fil or
+even an outdated one, is kept with its loaded pages and reading position. The web reads ahead when the pointer or the focus rests on a Fil row for 150 ms;
+moving through the Fil reads nothing ahead. Android has no hover: it reads ahead as a finger lands on a Fil or
 conversation-list row, and for the pager's neighbouring conversations that have
 no saved copy, instead of opening a stream for them. Reads ahead run one at a
 time, a later press abandons an earlier one, and none run offline. Saved copies

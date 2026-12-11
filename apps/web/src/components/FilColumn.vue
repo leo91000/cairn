@@ -327,9 +327,12 @@ function label(item: FilItem) {
 }
 
 // A conversation about to open is read from storage first, so it shows with the click. A
-// pointer resting on a row, or focus, also reads its opening from the server when it has no
-// current saved copy; one sweeping across the Fil reads nothing. A press is already opening it.
+// pointer or focus resting on a row for a moment also reads its opening from the server when
+// it has no saved copy; one sweeping across the Fil, or keys moving through it, read nothing
+// ahead. A press is already opening it.
 let warmTimer: ReturnType<typeof setTimeout> | undefined
+let aheadTimer: ReturnType<typeof setTimeout> | undefined
+const AHEAD_DELAY = 150
 // The row a press focuses is opening: its focus reads nothing ahead.
 let pressed: string | undefined
 
@@ -340,18 +343,23 @@ function press(item: FilItem) {
 
 function warm(item: FilItem, delay = 0, ahead = pressed !== item.key) {
   clearTimeout(warmTimer)
+  clearTimeout(aheadTimer)
   if (!item.chatId || !item.to.startsWith('/chats/'))
     return
   const path = `${decodeURIComponent(item.to)}/stream`
   const chatId = item.chatId
-  warmTimer = setTimeout(() => void warmHistory(path).then(() => {
-    if (ahead && !opened(item))
-      return readAhead(path, chatId)
-  }).catch(() => {}), delay)
+  warmTimer = setTimeout(() => void warmHistory(path).catch(() => {}), delay)
+  if (ahead) {
+    aheadTimer = setTimeout(() => {
+      if (!opened(item))
+        void readAhead(path, chatId).catch(() => {})
+    }, Math.max(delay, AHEAD_DELAY))
+  }
 }
 
 function unwarm() {
   clearTimeout(warmTimer)
+  clearTimeout(aheadTimer)
   pressed = undefined
 }
 
