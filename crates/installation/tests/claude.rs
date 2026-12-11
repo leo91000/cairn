@@ -3382,10 +3382,12 @@ async fn side_admission_closes_before_waiting_for_a_final_context_report() {
         .0
         .unwrap();
     std::fs::write(c.home.join(".claude/fixture-context-unanswered"), "").unwrap();
-    let p = compaction_plan(&root);
+    let mut p = compaction_plan(&root);
+    p["backend"] = "native".into();
     let (tx, mut rx) = mpsc::channel(64);
-    let task =
-        tokio::spawn(async move { claude_process::run(&c, p, tx, CancellationToken::new()).await });
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    let task = tokio::spawn(async move { claude_process::run(&c, p, tx, stop).await });
     let mut closed = false;
     let mut events = Vec::new();
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -3401,6 +3403,9 @@ async fn side_admission_closes_before_waiting_for_a_final_context_report() {
                         .await
                         .is_err()
                 );
+                // A restart while only this optional report is missing
+                // must finish the successful turn without another request.
+                cancel.cancel();
             }
             if event["type"] == "turn.completed" {
                 assert!(closed);

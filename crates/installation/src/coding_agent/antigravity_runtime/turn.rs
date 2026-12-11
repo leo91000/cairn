@@ -1284,8 +1284,10 @@ pub async fn run(
             biased;
             result = &mut execution => result,
             () = cancel.cancelled() => {
-                let _ = tokio::time::timeout(Duration::from_millis(1200), &mut execution).await;
-                Err(crate::coding_agent::stopped(502, STOPPED))
+                // Only the adapter can confirm interruption. Preserve a
+                // terminal outcome or lost transport observed during drain.
+                tokio::time::timeout(Duration::from_millis(1200), &mut execution)
+                    .await.unwrap_or_else(|_| Err(Error::bad_gateway(STOPPED)))
             }
         }
     };
@@ -2212,7 +2214,16 @@ async fn drive(
     let mut stdout_complete = true;
     loop {
         tokio::select! {
-            () = cancel.cancelled() => return Err(crate::coding_agent::stopped(502, STOPPED)),
+            () = cancel.cancelled() => {
+                if child.try_wait()?.is_some() {
+                    turn.group.exited();
+                    return Err(Error::bad_gateway(STOPPED));
+                }
+                if lines.is_closed() || !stdout_complete {
+                    return Err(Error::bad_gateway(STOPPED));
+                }
+                return Err(crate::coding_agent::stopped(502, STOPPED));
+            }
             _ = timer.tick() => {
                 turn.group.refresh();
                 turn.poll_inbox(errors).await?;
@@ -2230,7 +2241,8 @@ async fn drive(
                                     first_error.get_or_insert(error);
                                 }
                             }
-                            () = cancel.cancelled() => return Err(crate::coding_agent::stopped(502, STOPPED)),
+                            // EOF preceded cancellation. The outcome is unknown.
+                            () = cancel.cancelled() => return Err(Error::bad_gateway(STOPPED)),
                         }
                     };
                     turn.group.exited();

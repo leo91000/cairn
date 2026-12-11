@@ -504,6 +504,35 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
 }
 
 #[tokio::test]
+async fn planned_native_pause_cannot_certify_a_prior_headless_disconnect() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(&root, "gemini-4-neon-high", "fixture:agy-closed-output");
+    input["backend"] = "native".into();
+    let cancel = CancellationToken::new();
+    let stop = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !root.path().join("agy-closed-output").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        cancel.cancel();
+    };
+    let ((result, events), ()) = tokio::join!(
+        run_cancellable(&s, input, cancel.clone(), 256, |_| {}),
+        stop
+    );
+    assert!(delivered(&events, "initial"));
+    assert_ne!(
+        result.unwrap_err().code.as_deref(),
+        Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+    );
+}
+
+#[tokio::test]
 async fn planned_native_headless_pause_cannot_repeat_an_unacknowledged_input() {
     for steer in [false, true] {
         let root = TempDir::new().unwrap();

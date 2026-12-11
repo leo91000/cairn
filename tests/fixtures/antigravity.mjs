@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto'
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -494,6 +495,13 @@ async function print() {
         text: content,
       },
     })
+    if (content.includes('fixture:agy-closed-output')) {
+      await new Promise(resolve => process.stdout.write('', resolve))
+      closeSync(1)
+      writeFileSync(path.join(process.cwd(), 'agy-closed-output'), 'closed')
+      await new Promise(resolve => setTimeout(resolve, 30000))
+    }
+
     if (content.includes('fixture:agy-no-result')) {
       await new Promise(resolve => process.stdout.end(resolve))
       process.exit(3)

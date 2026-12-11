@@ -1592,6 +1592,15 @@ impl Turn<'_> {
         self.emit(json!({ "type": "turn.completed" })).await
     }
 
+    async fn interrupted(&self) -> Result<()> {
+        // A final result can be waiting solely for an optional context
+        // estimate. Persist it now so a restart never asks Claude again.
+        if self.finishing.is_some() && self.plan["backend"] == "native" {
+            return self.complete().await;
+        }
+        Err(crate::coding_agent::stopped(409, STOPPED))
+    }
+
     async fn execute(
         &mut self,
         stdout: &mut BufReader<ChildStdout>,
@@ -1607,11 +1616,11 @@ impl Turn<'_> {
         loop {
             // read_until is cancellation safe. Bound allocation using fill_buf below.
             tokio::select! {
-                () = cancel.cancelled() => return Err(crate::coding_agent::stopped(409, STOPPED)),
+                () = cancel.cancelled() => return self.interrupted().await,
                 _ = auth_timer.tick(), if auth.is_some() => {
                     let client = auth.as_deref_mut().unwrap();
                     tokio::select! {
-                        () = cancel.cancelled() => return Err(crate::coding_agent::stopped(409, STOPPED)),
+                        () = cancel.cancelled() => return self.interrupted().await,
                         result = client.sync() => result?,
                     }
                 }
