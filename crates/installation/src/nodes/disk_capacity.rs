@@ -1351,6 +1351,21 @@ pub(super) struct AdmissionCapacity<'a> {
     pub pressure: Option<PressureSample>,
 }
 
+impl AdmissionCapacity<'_> {
+    /// The pre-retirement budget must use its own usage and inventory.
+    /// A later heartbeat can already reflect partially deleted blocks.
+    fn growth_fits(&self, attempts: &[super::attempts::Attempt], increment: u64) -> bool {
+        self.pressure.as_ref().is_some_and(|pressure| {
+            fits(
+                &self.node,
+                attempts,
+                increment,
+                pressure.model(&self.node, attempts),
+            )
+        })
+    }
+}
+
 pub(super) fn admission_capacity<'a>(
     db: &Db<'_>,
     node: &'a Value,
@@ -1863,16 +1878,9 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             current
         } else if request.current_mi_b == current
             && next.is_some()
-            && admission.as_ref().is_some_and(|capacity| {
-                capacity.pressure.as_ref().is_some_and(|pressure| {
-                    fits(
-                        &capacity.node,
-                        &attempts,
-                        increment_mib * MIB,
-                        pressure.model(node, &attempts),
-                    )
-                })
-            })
+            && admission
+                .as_ref()
+                .is_some_and(|capacity| capacity.growth_fits(&attempts, increment_mib * MIB))
         {
             let next = next.unwrap();
             persist_grant(db, &mut attempts[index], next)?;
@@ -2407,9 +2415,7 @@ mod tests {
                 let Some(capacity) = admission_capacity(db, node)? else {
                     return Ok::<_, crate::error::Error>(false);
                 };
-                let attempts = [];
-                let model = capacity.pressure.as_ref().unwrap().model(node, &attempts);
-                Ok(fits(&capacity.node, &attempts, additional_gib * gib, model))
+                Ok(capacity.growth_fits(&[], additional_gib * gib))
             };
             report_free(&mut node, 1, 24, 0)?;
             expiration::begin_disk_deletion(db, "first", &id, None)?;
@@ -2438,6 +2444,44 @@ mod tests {
                 "independentStorageGeneration":crate::config::id(),
             }))?;
             assert!(!admits(&node, 32)?);
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_deletion_keeps_reflink_credit_on_the_pre_delete_budget() {
+        use crate::{environment_expiration as expiration, node_fixture::DbNodeFixture};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store.transaction(|db| {
+            let gib = 1024 * MIB;
+            let id = crate::config::id();
+            let mut node = json!({
+                "id": id, "capabilities": {"backend": "native"}, "limits": {"diskMiB": 100 * 1024},
+            });
+            let attempts = [crate::attempt_fixture::attempt(&json!({
+                "id": "live", "nodeId": id, "resources": { "diskMiB": 40 * 1024 }
+            }))?];
+            for (boot_ms, used) in [(1, 70), (2, 40)] {
+                report(db, &mut node, &json!({
+                    "capturedAt": now(), "usedBytes": used * gib, "freeBytes": (100 - used) * gib,
+                    "ownedBytes": {"live": 30 * gib}, "requests": [],
+                    "stamp": {"bootId": "node", "bootMs": boot_ms},
+                    "independentStorageGeneration": "", "reflinkPool": true, "reflinkPoolVerified": true,
+                    "exclusivePoolUsage": {
+                        "matchedAttempts": ["live"], "usablePoolBytes": 100 * gib,
+                        "unownedPoolBytes": (used - 30) * gib, "outsidePoolBytes": 0
+                    }
+                }))?;
+                db.put_node_fixture(&node)?;
+                if boot_ms == 1 {
+                    expiration::begin_disk_deletion(db, "victim", &id, None)?;
+                }
+                let capacity = admission_capacity(db, &node)?.unwrap();
+                assert!(capacity.growth_fits(&attempts, 8 * gib));
+                assert!(!capacity.growth_fits(&attempts, 21 * gib));
+            }
             Ok(())
         }).await.unwrap();
     }
