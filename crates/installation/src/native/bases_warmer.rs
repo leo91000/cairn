@@ -37,13 +37,21 @@ struct Queue {
 pub(crate) struct Warmer {
     queue: Mutex<Queue>,
     capacity: Arc<Mutex<super::capacity::Capacity>>,
+    #[cfg(test)]
+    pub(super) foreground_deferred: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) allowance_deferred: tokio::sync::Notify,
 }
 
 impl Warmer {
     pub(super) fn new(capacity: Arc<Mutex<super::capacity::Capacity>>) -> Self {
         Self {
-            queue: Mutex::default(),
             capacity,
+            queue: Mutex::default(),
+            #[cfg(test)]
+            foreground_deferred: tokio::sync::Notify::new(),
+            #[cfg(test)]
+            allowance_deferred: tokio::sync::Notify::new(),
         }
     }
 
@@ -158,6 +166,8 @@ impl Warmer {
                 Ok(probe) => probe,
                 Err(error) if error.status == 409 => {
                     drop(limits);
+                    #[cfg(test)]
+                    self.foreground_deferred.notify_one();
                     self.retry(job).await;
                     continue;
                 }
@@ -186,6 +196,8 @@ impl Warmer {
                 && !self.capacity.lock().await.attempts.is_empty()
             {
                 drop(owner);
+                #[cfg(test)]
+                self.allowance_deferred.notify_one();
                 self.retry(job).await;
                 continue;
             }
@@ -206,8 +218,7 @@ impl Warmer {
                     if !worker.can_warm(&work.archives, work.disk_mib).await? {
                         return Ok(());
                     }
-                    let _background_write =
-                        super::disk::begin_independent_storage_write(&worker.state).await?;
+                    let _background_write = worker.begin_build_write().await?;
                     let policy =
                         match tokio::fs::read(worker.state.join("storage-policy.json")).await {
                             Ok(bytes) => crate::storage::policy::saved(&bytes)?,
