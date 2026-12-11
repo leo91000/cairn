@@ -158,7 +158,11 @@ data class LiveSnapshot(
      * Replaces a folded run of calls by the calls it stood for, and saves them with the history;
      * false when the history no longer holds it.
      */
-    val expandFolded: (folded: Long, calls: List<RunEvent>) -> Boolean = { _, _ -> false },
+    /** Puts a folded run's calls in its place; [generation] is the saved history's when read. */
+    val expandFolded: (folded: Long, calls: List<RunEvent>, generation: Long) -> Boolean =
+        { _, _, _ ->
+            false
+        },
 )
 
 private fun CairnApi.frames(

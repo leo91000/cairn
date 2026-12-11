@@ -191,12 +191,20 @@ class ActivityReaderTest {
         val calls = (5L..9L).map { command(it, "c$it", "ls") }
         val source = Source(pages = mutableListOf(OpenedActivity(calls, 9)))
         val expanded = mutableListOf<Pair<Long, List<RunEvent>>>()
+        val generations = mutableListOf<Long>()
         val scope = CoroutineScope(Dispatchers.Unconfined + Job())
+        var generation = 3L
         val reader =
-            ActivityReader(source, scope) { id, events ->
-                expanded += id to events
-                true
-            }
+            ActivityReader(
+                source,
+                scope,
+                { id, events, read ->
+                    expanded += id to events
+                    generations += read
+                    true
+                },
+                { generation++ },
+            )
         val folded =
             ActivityPresentation(
                 ActivityKind.FOLDED,
@@ -209,6 +217,8 @@ class ActivityReaderTest {
         withTimeout(5000) { while (expanded.isEmpty()) kotlinx.coroutines.delay(10) }
         assertEquals(listOf(Triple(4L, 10L, null as List<String>?)), source.activityReads)
         assertEquals(listOf(9L to calls), expanded)
+        // The save carries the saved history's generation from before the read.
+        assertEquals(listOf(3L), generations)
         assertNull(reader.fold(folded))
 
         // A history that no longer holds it, or a failed read, can be retried.

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { ChatView } from '../../../../packages/contracts/chats'
+import type { ReadAheadRow } from '../fil-read-ahead'
 import type { FilItem } from '../signal'
 import {
   computed,
@@ -15,6 +16,7 @@ import { useRouter } from 'vue-router'
 import { state } from '../api'
 import { waitLeft } from '../chat-wait'
 import { restoreConversation } from '../dismissals'
+import { filReadAhead } from '../fil-read-ahead'
 import {
   canReadOpenConversation,
   captureFilScrollAnchor,
@@ -326,65 +328,19 @@ function label(item: FilItem) {
   return item.subtitle
 }
 
-// A conversation about to open is read from storage first, so it shows with the click. A
-// pointer or focus resting on a row for a moment also reads its opening from the server when
-// it has no saved copy; one sweeping across the Fil, or keys moving through it, read nothing
-// ahead. A press is already opening it.
-let warmTimer: ReturnType<typeof setTimeout> | undefined
-let aheadTimer: ReturnType<typeof setTimeout> | undefined
-// The row whose read ahead waits: leaving another row does not cancel it.
-let aheadRow: string | undefined
-const AHEAD_DELAY = 150
-// The row a press focuses is opening: its focus reads nothing ahead.
-let pressed: string | undefined
+// Conversations about to open are read ahead: see `filReadAhead`.
+const readsAhead = filReadAhead({
+  warm: path => void warmHistory(path).catch(() => {}),
+  ahead: (path, chatId) => void readAhead(path, chatId).catch(() => {}),
+  opened: key => sections.value.some(section => section.items.some(item => item.key === key && opened(item))),
+})
 
-function press(item: FilItem) {
-  pressed = item.key
-  warm(item, 0, false)
+function aheadRow(item: FilItem): ReadAheadRow {
+  const chat = !!item.chatId && item.to.startsWith('/chats/')
+  return chat ? { key: item.key, path: `${decodeURIComponent(item.to)}/stream`, chatId: item.chatId } : { key: item.key }
 }
 
-function warm(item: FilItem, delay = 0, ahead = pressed !== item.key) {
-  clearTimeout(warmTimer)
-  clearTimeout(aheadTimer)
-  if (!item.chatId || !item.to.startsWith('/chats/'))
-    return
-  const path = `${decodeURIComponent(item.to)}/stream`
-  const chatId = item.chatId
-  warmTimer = setTimeout(() => void warmHistory(path).catch(() => {}), delay)
-  aheadRow = undefined
-  if (ahead) {
-    aheadRow = item.key
-    aheadTimer = setTimeout(() => {
-      aheadRow = undefined
-      if (!opened(item))
-        void readAhead(path, chatId).catch(() => {})
-    }, Math.max(delay, AHEAD_DELAY))
-  }
-}
-
-/** The pointer or focus left a row before its pause ended: it reads nothing ahead. */
-function leave(item: FilItem) {
-  if (aheadRow !== item.key)
-    return
-  clearTimeout(aheadTimer)
-  aheadRow = undefined
-}
-
-function unwarm(item?: FilItem) {
-  if (item) {
-    clearTimeout(warmTimer)
-    leave(item)
-    pressed = undefined
-    return
-  }
-
-  clearTimeout(warmTimer)
-  clearTimeout(aheadTimer)
-  aheadRow = undefined
-  pressed = undefined
-}
-
-onBeforeUnmount(() => unwarm())
+onBeforeUnmount(() => readsAhead.dispose())
 
 function open(item: FilItem, keyboard: boolean) {
   unpeek()
@@ -1103,11 +1059,11 @@ onBeforeUnmount(() => {
               @click="open(item, $event.detail === 0)"
               @mouseenter="peek(item, $event)"
               @mouseleave="leavePeek"
-              @pointerenter="warm(item, 150)"
-              @pointerleave="unwarm(item)"
-              @pointerdown="press(item)"
-              @focus="cursor = item.key; peek(item, $event); warm(item)"
-              @blur="leavePeek(); leave(item)"
+              @pointerenter="readsAhead.enter(aheadRow(item))"
+              @pointerleave="readsAhead.leave(aheadRow(item))"
+              @pointerdown="readsAhead.press(aheadRow(item))"
+              @focus="cursor = item.key; peek(item, $event); readsAhead.focus(aheadRow(item))"
+              @blur="leavePeek(); readsAhead.blur(aheadRow(item))"
             >
               <span class="mt-[11px] w-1.5 shrink-0"><span
                 v-if="isUnread(item)"

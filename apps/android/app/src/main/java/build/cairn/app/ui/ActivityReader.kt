@@ -82,7 +82,14 @@ internal fun mergeSteps(previous: List<RunEvent>, next: List<RunEvent>): List<Ru
 internal class ActivityReader(
     private val source: ActivitySource,
     private val scope: CoroutineScope,
-    private val expandFolded: (folded: Long, calls: List<RunEvent>) -> Boolean = { _, _ -> false },
+    private val expandFolded: (folded: Long, calls: List<RunEvent>, generation: Long) -> Boolean =
+        { _, _, _ ->
+            false
+        },
+    /**
+     * The saved history's generation, captured before a read so a cleared cache rejects its save.
+     */
+    private val generation: () -> Long = { 0 },
 ) {
     private val details = mutableStateMapOf<String, Opened<RunEvent>>()
     /** The order details were read in; the state map keeps none. */
@@ -191,6 +198,7 @@ internal class ActivityReader(
         val id = folded.eventId
         if (folds[id] == Opened.Loading) return
         folds[id] = Opened.Loading
+        val read = generation()
         scope.launch {
             try {
                 val calls =
@@ -203,7 +211,7 @@ internal class ActivityReader(
                         )
                         .events
                 require(calls.isNotEmpty()) { "Ces actions ne sont plus disponibles." }
-                if (expandFolded(id, calls)) folds.remove(id)
+                if (expandFolded(id, calls, read)) folds.remove(id)
                 else folds[id] = Opened.Failed("L’historique a changé. Réessayez.")
             } catch (e: CancellationException) {
                 folds.remove(id)
@@ -229,7 +237,13 @@ internal fun rememberActivityReader(
     val expand by rememberUpdatedState(live.expandFolded)
     return remember(path, api) {
         if (api == null || path == null) null
-        else ActivityReader(api.activitySource(path), scope) { id, calls -> expand(id, calls) }
+        else
+            ActivityReader(
+                api.activitySource(path),
+                scope,
+                { id, calls, generation -> expand(id, calls, generation) },
+                { vm.historyCache.generation },
+            )
     }
 }
 

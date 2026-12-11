@@ -295,7 +295,7 @@ fun rememberLive(
         },
         followLatest = { session.followsLatest = it },
         reconnect = { reconnectGeneration++ },
-        expandFolded = expand@{ folded, calls ->
+        expandFolded = expand@{ folded, calls, generation ->
                 val expanded = pages.expand(folded, calls, value) ?: return@expand false
                 value = expanded
                 val history = expanded.history
@@ -312,7 +312,7 @@ fun rememberLive(
                             oldest = expanded.oldest,
                             hasOlder = expanded.hasOlder,
                         ),
-                        expectedGeneration = vm.historyCache.generation,
+                        expectedGeneration = generation,
                     )
                 true
             },
