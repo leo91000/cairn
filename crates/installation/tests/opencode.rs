@@ -419,7 +419,15 @@ async fn persisted_usage_errors_do_not_poison_the_replacement_provider() {
     resumed["execution"]["recovery"] = true.into();
     let (result, events) = run(&s, resumed).await;
     result.unwrap();
-    assert!(events.iter().any(|event| event["type"] == "turn.completed"));
+    let admission = events
+        .iter()
+        .position(|event| event["type"] == "chat.delivered" && event["messageId"] == "initial")
+        .expect("the replacement must reopen steering");
+    assert!(
+        events[admission + 1..]
+            .iter()
+            .any(|event| event["type"] == "turn.completed")
+    );
     let history: Value =
         serde_json::from_slice(&tokio::fs::read(native_path).await.unwrap()).unwrap();
     assert_eq!(

@@ -228,7 +228,36 @@ impl Workspace {
     }
 }
 
+struct NativeTurn {
+    runner: String,
+    maintenance: tokio::sync::watch::Receiver<()>,
+}
+
+impl NativeTurn {
+    fn draining(&self) -> bool {
+        self.maintenance.has_changed().unwrap_or(true)
+    }
+
+    async fn register(s: &Service, runner: &str) -> Self {
+        let (pause, maintenance) = tokio::sync::watch::channel(());
+        let mut turns = s.worker.native_turns.lock().await;
+        turns.retain(|_, turn| !turn.is_closed());
+        turns.insert(runner.to_owned(), pause);
+        Self {
+            runner: runner.to_owned(),
+            maintenance,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RelayControl {
+    native: Option<NativeTurn>,
+    retained_stop: Option<reqwest::RequestBuilder>,
+}
+
 struct Launch {
+    native: Option<NativeTurn>,
     binary: String,
     args: Vec<String>,
     prompt: String,
@@ -511,6 +540,7 @@ impl Execution<'_> {
         self.checkpoint
             .update_and_publish(
                 |state| {
+                    state.paused_native_turn = None;
                     state.capacity_retry_at = None;
                     state.provider_failed = None;
                 },
@@ -1002,6 +1032,7 @@ impl Execution<'_> {
             home,
         );
         let mut launch = Launch {
+            native: None,
             binary: adapter.binary(&s.config).to_owned(),
             args: Vec::new(),
             prompt: self.prompt(resume).await?,
@@ -1157,6 +1188,13 @@ impl Execution<'_> {
                     }
                 })
                 .await?;
+            if self
+                .checkpoint
+                .read(RunCheckpoint::native_turn_paused)
+                .await
+            {
+                return Err(Error::unavailable("Native turn paused."));
+            }
             if exit.code != Some(0) && !exit.timed_out {
                 super::execution::reconcile(s, self.checkpoint, self.cancel).await?;
                 if let Some(code) = self.checkpoint.snapshot().await.terminal_code() {

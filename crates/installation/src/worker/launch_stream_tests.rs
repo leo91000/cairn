@@ -71,7 +71,11 @@ async fn service_with_runner(codex: &str, runner_url: String) -> (tempfile::Temp
         data_dir: root.path().join("data"),
         home: root.path().join("home"),
         workspace_roots: vec![root.path().into()],
-        public_url: "http://localhost:4310".into(),
+        public_url: if runner_url.is_empty() {
+            "http://localhost:4310".into()
+        } else {
+            runner_url.clone()
+        },
         host: "127.0.0.1".into(),
         port: 0,
         codex_bin: codex.into(),
@@ -171,7 +175,7 @@ async fn shutdown_drains_an_antigravity_refusal_before_retiring_the_relay() {
                 ..output::Attempt::default()
             },
             None,
-            None,
+            RelayControl::default(),
         )
         .await
         .unwrap();
@@ -266,7 +270,7 @@ async fn rpc_flood_on_service(
             &mut 0,
             output::Attempt::default(),
             Some(reports),
-            None,
+            RelayControl::default(),
         )
         .await
         .unwrap();
@@ -641,4 +645,286 @@ async fn actual_attempt_cleanup_precedes_same_account_refresh_and_real_account_s
     s.accounts.release(s, &current).await.unwrap();
     assert!(active.request.await.unwrap().is_err());
     s.shutdown.cancel();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PauseCase {
+    Active,
+    WrongReceipt,
+    FirstTurn,
+    BeforeSubmission,
+}
+
+#[tokio::test]
+async fn planned_native_shutdown_resumes_claude() {
+    planned_pause(Provider::Claude, false, PauseCase::Active).await;
+}
+
+#[tokio::test]
+async fn planned_native_shutdown_resumes_codex() {
+    planned_pause(Provider::Codex, false, PauseCase::Active).await;
+}
+
+#[tokio::test]
+async fn planned_native_maintenance_resumes_codex() {
+    planned_pause(Provider::Codex, true, PauseCase::Active).await;
+}
+
+#[tokio::test]
+async fn planned_native_maintenance_resumes_antigravity() {
+    planned_pause(Provider::Antigravity, true, PauseCase::FirstTurn).await;
+    planned_pause(Provider::Antigravity, true, PauseCase::Active).await;
+    planned_pause(Provider::Antigravity, true, PauseCase::BeforeSubmission).await;
+}
+
+#[tokio::test]
+async fn planned_native_shutdown_without_a_matching_receipt_remains_uncertain() {
+    planned_pause(Provider::Claude, false, PauseCase::WrongReceipt).await;
+}
+
+async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
+    use crate::{attempt_fixture::DbAttemptFixture, config::id, node_fixture::StoreNodeFixture};
+    use axum::{Json, Router, extract::Request, http::StatusCode, response::IntoResponse};
+
+    let matching = case != PauseCase::WrongReceipt;
+    let retained = case != PauseCase::FirstTurn;
+    let unsent = case == PauseCase::BeforeSubmission;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (root, service) = service_with_runner(
+        "unused",
+        format!("http://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    let (run_id, node, runner, turn) = (id(), id(), id(), id());
+    let agy = provider == Provider::Antigravity;
+    let deadline = now() + 120_000;
+    service
+        .store
+        .put_node_fixture(json!({
+            "id": node, "capabilities": { "backend": "native" },
+        }))
+        .await
+        .unwrap();
+    let row = json!({
+        "id": run_id, "taskId": run_id, "status": "running", "isolated": true,
+        "nodeId": node, "sessionId": "session",
+        "chatExecution": { "messageId": "message", "recovery": true },
+        "snapshot": { "agent": { "provider": provider, "access": { "backend": "native" } } },
+    });
+    let placement = json!({
+        "id": runner, "runId": run_id, "nodeId": node, "released": false,
+    });
+    service
+        .store
+        .transaction(move |db| {
+            db.add_run_fixture(&row)?;
+            db.put_attempt_fixture(&placement)
+        })
+        .await
+        .unwrap();
+    let mut saved = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "nodeId": node, "runnerId": runner, "remainingMs": null,
+        "launched": true, "launchedTurn": "message", "completed": false,
+        "antigravityControllerTurn": agy.then_some(&turn),
+    }))
+    .unwrap();
+    if retained {
+        saved.launched_turn_before = Some("previous".into());
+        saved.native_resume = Some(NativeResume::Dispatched { deadline });
+        saved.native_recovery_turn = Some(turn.clone());
+        saved.native_steering_ready = Some(true);
+        saved.held_environment = Some(crate::worker::checkpoint::HeldEnvironment {
+            attempt: runner.clone(),
+            generation: "generation".into(),
+            expires_at: deadline,
+        });
+    }
+    saved.progress = Some(crate::worker::progress::Progress::launched(
+        "execution".into(),
+        Some(runner.clone()),
+        None,
+        Some("message".into()),
+        now(),
+    ));
+    saved.store(&service.store, &run_id).await.unwrap();
+    let checkpoint = Checkpoint::new(service.store.clone(), run_id.clone(), saved);
+    let mut run = service.store.run(&run_id).await.unwrap();
+    let cancel = CancellationToken::new();
+    let mut execution = Execution {
+        s: &service,
+        id: run_id.clone(),
+        run: &mut run,
+        account: &mut None,
+        admission_revision: Value::Null,
+        preparation: None,
+        cancel: &cancel,
+        checkpoint: &checkpoint,
+        sensitive: &History::default(),
+        observation: None,
+        provider,
+        directory: root.path().into(),
+        attempt_id: "execution".into(),
+        reservation: None,
+        retained,
+        turn: turn.clone(),
+        output_probe: None,
+    };
+
+    // The local relay can exit only when the controller receives PauseTurn or
+    // maintenance deletes the attempt. Keep the fixture bounded on test failure.
+    let marker = root.path().join("relay-exit");
+    let mut child = Supervised::process_fixture(
+        "/bin/sh",
+        &[
+            "-c",
+            r#"for i in $(seq 1 1000); do
+                if test -s "$1"; then exit "$(cat "$1")"; fi
+                sleep 0.01
+            done
+            exit 1"#,
+            "relay",
+            marker.to_str().unwrap(),
+        ],
+    );
+    let (sender, mut events) = mpsc::channel(32);
+    let sender = Arc::new(tokio::sync::Mutex::new(agy.then_some(sender)));
+    let native = NativeTurn::register(&service, &runner).await;
+    let route = format!("/internal/execution/{node}/runs/{runner}");
+    let peer = Router::new().fallback(move |request: Request| {
+        let route = route.clone();
+        let marker = marker.clone();
+        let runner = runner.clone();
+        let turn = turn.clone();
+        let sender = sender.clone();
+
+        async move {
+            if request.method() == "POST" && request.uri().path() == format!("{route}/environment")
+            {
+                let body = axum::body::to_bytes(request.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["operation"], "pause_turn");
+                assert_eq!(request["turnId"], turn);
+                if let Some(tx) = sender.lock().await.take() {
+                    let frame = json!({
+                        "type": "antigravity.stop_disposition",
+                        "attemptId": "execution",
+                        "messageId": "message",
+                        "requiresFreshInput": false,
+                        "inputNeverStarted": unsent,
+                    });
+                    output::read_output(format!("{frame}\n").as_bytes(), false, tx, Vec::new())
+                        .await;
+                }
+                std::fs::write(marker, "76").unwrap();
+                return Json(json!({
+                    "event": "accepted",
+                    "requestId": request["requestId"],
+                }))
+                .into_response();
+            }
+
+            if request.uri().path() == format!("{route}/turn/{turn}") {
+                return Json(json!({
+                    "attemptId": runner, "turnId": if matching { &turn } else { "another" },
+                    "generation": "generation", "code": 76, "logStart": 0, "logEnd": 128,
+                }))
+                .into_response();
+            }
+
+            if request.method() == "DELETE" {
+                sender.lock().await.take();
+                std::fs::write(marker, "75").unwrap();
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            StatusCode::NOT_FOUND.into_response()
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, peer).await.unwrap() });
+    let trigger = async {
+        if maintenance {
+            nodes::maintenance::request(&service, &node, &json!({ "action": "drain" }))
+                .await
+                .unwrap();
+            while service.node_maintenance_tasks.lock().await.contains(&node) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } else {
+            service.shutdown.cancel();
+        }
+    };
+    let mut total = 0;
+    let wait = Box::pin(execution.wait(
+        &mut child,
+        &mut events,
+        &mut total,
+        output::Attempt {
+            antigravity_adapter: agy,
+            previously_launched: retained,
+        },
+        None,
+        RelayControl {
+            native: Some(native),
+            retained_stop: None,
+        },
+    ));
+    let (exit, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(biased; wait, trigger)
+    })
+    .await
+    .expect("the live turn must drain before maintenance finishes");
+    assert_ne!(exit.unwrap().code, Some(0));
+    crate::worker::execution::record_failure_fixture(
+        &service,
+        &checkpoint,
+        &cancel,
+        &Error::unavailable("Controller interrupted execution"),
+        &[],
+    )
+    .await
+    .unwrap();
+    service
+        .store
+        .transaction(move |db| {
+            if !maintenance {
+                crate::worker::restore_after_restart(db)?;
+            }
+            let saved = RunCheckpoint::load_in(db, &run_id)?.unwrap();
+            let resume = crate::worker::schedule::finish_recovery(db, &run_id, Some(&saved))?;
+            let state = db.run_state(&run_id)?.unwrap();
+            assert_eq!(resume, matching, "{:?} {:?}", state.status, state.error);
+            if matching {
+                assert_eq!(state.status, RunStatus::Queued);
+                let expected = if unsent { "previous" } else { "message" };
+                assert_eq!(saved.launched_turn.as_deref(), Some(expected));
+                let published = RunCheckpoint::load_in(db, &run_id)?.unwrap();
+                assert_eq!(published.controller_recoveries(), 0);
+                assert!(saved.pending_native_start_error.is_none());
+                if agy {
+                    let mut plan =
+                        json!({ "execution": { "messageId": "message", "recovery": true } });
+                    published.authorize_antigravity_input(&mut plan, true)?;
+                    assert_eq!(plan["antigravityManualResume"], true);
+                    assert_eq!(plan["antigravityInputNeverStarted"] == true, unsent);
+                }
+                if retained {
+                    assert_eq!(
+                        saved.native_resume,
+                        Some(NativeResume::Preparing { deadline })
+                    );
+                }
+            } else {
+                assert_eq!(
+                    state.error.as_deref(),
+                    Some(NativeResume::UNCERTAIN_MESSAGE)
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    server.abort();
+    service.shutdown.cancel();
 }

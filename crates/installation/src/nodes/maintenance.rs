@@ -272,6 +272,9 @@ async fn drain(s: &Service, node: &str, diagnostic: &mut Drain) -> Result<()> {
             .await?;
         diagnostic.next(Phase::PauseRequest);
         diagnostic.counters.pause_requests += 1;
+        if native {
+            s.worker.pause_native_turn(&attempt.id).await;
+        }
         let stopped = s
             .http
             .delete(format!(

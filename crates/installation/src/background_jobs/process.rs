@@ -21,6 +21,10 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const MAX_REQUEST: usize = 256 * 1024;
 pub(super) const GRACEFUL_PROVIDER_STOP: &[u8] = b"g";
+pub(super) const PAUSE_PROVIDER: &[u8] = b"p";
+// Claude allows three seconds for child termination, then drains stderr.
+// Only a planned pause gives the adapter time for that whole sequence.
+const PAUSE_WRAPPER_GRACE: Duration = Duration::from_secs(5);
 const LOG_LIMIT: usize = 16 * 1024;
 const MAX_PROCESSES: usize = 4096;
 const INCONCLUSIVE_STARTUP_PRESSURE: u64 = u64::MAX;
@@ -524,7 +528,7 @@ fn supervise(
     let mut root_status = None;
     let mut terminating = None;
     let mut stopped = false;
-    let mut graceful_provider_stop = false;
+    let mut wrapper_grace = None;
     let mut wrapper_signalled = false;
     let mut timed_out = false;
     loop {
@@ -534,8 +538,12 @@ fn supervise(
         let mut command = [0; 32];
         match control.read(&mut command) {
             Ok(size) => {
-                if provider && !stopped && &command[..size] == GRACEFUL_PROVIDER_STOP {
-                    graceful_provider_stop = true;
+                if provider && !stopped {
+                    wrapper_grace = match &command[..size] {
+                        GRACEFUL_PROVIDER_STOP => Some(PROVIDER_STOP_GRACE),
+                        PAUSE_PROVIDER => Some(PAUSE_WRAPPER_GRACE),
+                        _ => None,
+                    };
                 }
                 stopped = true;
             }
@@ -593,7 +601,11 @@ fn supervise(
         }
         if stopped || timed_out || root_status.is_some() {
             let since = terminating.get_or_insert_with(Instant::now);
-            let within_grace = since.elapsed() < TERMINATION_GRACE;
+            let elapsed = since.elapsed();
+            let wrapper_only = !timed_out
+                && root_status.is_none()
+                && wrapper_grace.is_some_and(|grace| elapsed < grace);
+            let within_grace = wrapper_only || elapsed < TERMINATION_GRACE;
             let signal = if within_grace {
                 libc::SIGTERM
             } else {
@@ -601,10 +613,6 @@ fn supervise(
             };
             // Give the wrapper time to cancel the native protocol before
             // signalling its descendants. An expired deadline bypasses this.
-            let wrapper_only = graceful_provider_stop
-                && !timed_out
-                && root_status.is_none()
-                && since.elapsed() < PROVIDER_STOP_GRACE;
             for (pid, process) in &known {
                 if wrapper_only {
                     if *pid != root || wrapper_signalled {
@@ -632,7 +640,7 @@ fn supervise(
         let mut poll = libc::pollfd {
             // The graceful request already closed this half of the socket.
             // Polling that EOF would spin until the wrapper or deadline wins.
-            fd: if graceful_provider_stop {
+            fd: if wrapper_grace.is_some() {
                 -1
             } else {
                 control.as_raw_fd()

@@ -1607,11 +1607,11 @@ impl Turn<'_> {
         loop {
             // read_until is cancellation safe. Bound allocation using fill_buf below.
             tokio::select! {
-                () = cancel.cancelled() => return Err(Error::conflict(STOPPED)),
+                () = cancel.cancelled() => return Err(crate::coding_agent::stopped(409, STOPPED)),
                 _ = auth_timer.tick(), if auth.is_some() => {
                     let client = auth.as_deref_mut().unwrap();
                     tokio::select! {
-                        () = cancel.cancelled() => return Err(Error::conflict(STOPPED)),
+                        () = cancel.cancelled() => return Err(crate::coding_agent::stopped(409, STOPPED)),
                         result = client.sync() => result?,
                     }
                 }

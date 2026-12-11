@@ -353,7 +353,7 @@ async fn historical_rotation_fixture(aggregate: bool) {
                 &mut log_total,
                 output::Attempt::default(),
                 aggregate.then_some(reports),
-                None,
+                RelayControl::default(),
             )
         );
         let Err(error) = result else {

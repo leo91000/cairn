@@ -1,5 +1,38 @@
 use super::*;
 
+/// Require both the controller's authenticated receipt and the matching
+/// relay exit. The latter follows delivery of the entire sealed log range.
+async fn pause_native_turn(
+    s: &Service,
+    run: Value,
+    runner: &str,
+    turn: String,
+    child: &mut Supervised,
+) -> Result<(i32, Option<crate::background_jobs::controller::TurnReceipt>)> {
+    use crate::background_jobs::{
+        environment::NATIVE_TURN_PAUSED,
+        protocol::{Event, Request},
+    };
+    let id = crate::config::id();
+    let request = Request::PauseTurn {
+        request_id: id.clone(),
+        turn_id: turn.clone(),
+    };
+    let reply = super::super::held::request_bound(s, &run, Some(runner), &request).await?;
+    if !matches!(reply, Event::Accepted { request_id } if request_id == id) {
+        return Err(Error::conflict("Native turn pause was not accepted."));
+    }
+    let code = child.child.wait().await?.code().unwrap_or(STOPPED);
+    let receipt = if code == NATIVE_TURN_PAUSED {
+        super::super::held::turn_receipt(s, text(&run, "id"), &turn, false)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    Ok((code, receipt))
+}
+
 async fn native_ingress_refused(mut response: reqwest::Response) -> bool {
     if response.status() != reqwest::StatusCode::INSUFFICIENT_STORAGE {
         return false;
@@ -50,6 +83,9 @@ impl Execution<'_> {
         let mut plan: Value = serde_json::from_slice(&tokio::fs::read(&plan_path).await?)?;
         let native = plan["backend"] == "native";
         if native {
+            // ResumeTurn starts the remote provider before the local relay
+            // exists. Retain any maintenance signal across that entire gap.
+            launch.native = Some(NativeTurn::register(self.s, &held.attempt).await);
             let mut context = crate::plugins::agents::with_instructions(self.s, self.run).await;
             context["nativeMode"] = plan["nativeMode"].clone();
             let mut native_chat = chat;
@@ -193,6 +229,10 @@ impl Execution<'_> {
                             &request,
                             super::super::held::RequestControl {
                                 attempted: Some(attempted),
+                                maintenance: launch
+                                    .native
+                                    .as_ref()
+                                    .map(|turn| turn.maintenance.clone()),
                                 cancel: (native || wait_input.is_some()).then_some(self.cancel),
                                 // Only admission uses the shorter startup cutoff.
                                 deadline: native.then_some(observe_before),
@@ -217,6 +257,13 @@ impl Execution<'_> {
                                     if self.stopping() {
                                         return Err(Error::conflict(
                                             "Execution stopped before launch.",
+                                        ));
+                                    }
+                                    if launch.native.as_ref().is_some_and(NativeTurn::draining) {
+                                        return Err(Error::coded(
+                                            409,
+                                            super::super::held::PAUSE_DURING_ADMISSION,
+                                            "Node maintenance interrupted native admission.",
                                         ));
                                     }
                                     if Instant::now() >= wait_before || now() >= deadline() {
@@ -363,6 +410,18 @@ impl Execution<'_> {
         };
         let refusal = match response {
             Err(error) if (native || launch_claimed) && !attempted => Some(error),
+            // The provider may already be running when shutdown interrupts
+            // the admission reply. Start only its read-only relay. A missing
+            // receipt still leaves the launch durably uncertain.
+            Err(error)
+                if native
+                    && attempted
+                    && launch_claimed
+                    && error.code.as_deref()
+                        == Some(super::super::held::PAUSE_DURING_ADMISSION) =>
+            {
+                None
+            }
             Err(_) if antigravity && self.cancel.is_cancelled() => None,
             Err(error) => return Err(error),
             Ok(None) if !attempted => Some(Error::conflict("Execution stopped before launch.")),
@@ -381,6 +440,10 @@ impl Execution<'_> {
             let has_session = self.run["sessionId"].is_string();
             let revision = self.admission_revision.clone();
             let unsent_wait = launch_claimed && wait_input.is_some() && !attempted;
+            let paused_before_dispatch = native
+                && !attempted
+                && error.code.as_deref() == Some(super::super::held::PAUSE_DURING_ADMISSION)
+                && matches!(pending_wait, Some(NativeResume::Preparing { .. }));
             self.checkpoint
                 .decide(move |c, db| {
                     if unsent_wait {
@@ -398,6 +461,9 @@ impl Execution<'_> {
                         c.native_resume_refused(pending_wait);
                     } else {
                         c.launched_turn = c.launched_turn_before.take();
+                    }
+                    if paused_before_dispatch {
+                        c.turn_pending = Some(true);
                     }
                     if paid_retry {
                         c.antigravity_paid_turn = None;
@@ -978,6 +1044,15 @@ impl Execution<'_> {
             None
         };
         let controller_turn = workspace.env.get("CAIRN_PROVIDER_TURN");
+        let native = if !self.retained
+            && workspace.prepared["backend"] == "native"
+            && let Some(runner) = launch.args.get(1)
+        {
+            Some(NativeTurn::register(self.s, runner).await)
+        } else {
+            launch.native
+        };
+        let observe_retained_native = self.retained && native.is_some();
         let (codex_turn, antigravity_turn) = match self.provider {
             Provider::Codex if workspace.prepared["backend"] == "firecracker" => {
                 (controller_turn.cloned(), None)
@@ -1015,12 +1090,9 @@ impl Execution<'_> {
         relay_env.remove(crate::runner::MANAGED_CODEX_RUN_ENV);
         relay_env.remove(crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV);
         relay_env.remove(crate::runner::MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV);
-        relay_env.remove(crate::runner::RETAINED_ANTIGRAVITY_RELAY_ENV);
-        if retained_stop.is_some() {
-            relay_env.insert(
-                crate::runner::RETAINED_ANTIGRAVITY_RELAY_ENV.into(),
-                "1".into(),
-            );
+        relay_env.remove(crate::runner::RETAINED_TURN_RELAY_ENV);
+        if retained_stop.is_some() || observe_retained_native {
+            relay_env.insert(crate::runner::RETAINED_TURN_RELAY_ENV.into(), "1".into());
         }
         if self.provider == Provider::Antigravity && workspace.isolated() {
             relay_env.insert(
@@ -1101,7 +1173,11 @@ impl Execution<'_> {
                 },
             )
             .await?;
-        if self.stopping() && !(retained_stop.is_some() && self.cancel.is_cancelled()) {
+        // An accepted retained launch only needs a read-only relay. During
+        // shutdown it must still collect the exact turn's final output.
+        let drain_stop = retained_stop.is_some() && self.cancel.is_cancelled();
+        let drain_pause = observe_retained_native && !self.cancel.is_cancelled();
+        if self.stopping() && !drain_stop && !drain_pause {
             child.stop().await;
             if recovery_deadline.is_none() && !wait_at_start {
                 self.record_unstarted_relay(attempt).await?;
@@ -1225,7 +1301,10 @@ impl Execution<'_> {
             log_total,
             attempt,
             observed.then_some(reports),
-            retained_stop,
+            RelayControl {
+                native,
+                retained_stop,
+            },
         ))
         .instrument(span)
         .await;
@@ -1326,7 +1405,7 @@ impl Execution<'_> {
         log_total: &mut usize,
         attempt: output::Attempt,
         mut reports: Option<output::Reports>,
-        mut retained_stop: Option<reqwest::RequestBuilder>,
+        control: RelayControl,
     ) -> Result<Exit> {
         let s = self.s;
         let cancel = self.cancel;
@@ -1336,10 +1415,15 @@ impl Execution<'_> {
         let mut heartbeat = crate::performance::heartbeat();
         let mut timeout = tokio::time::interval(Duration::from_millis(250));
         timeout.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let managed_codex = self
+        let (managed_codex, dispatched) = self
             .checkpoint
-            .read(|saved| saved.controller_turn_id.is_some())
+            .read(|saved| (saved.controller_turn_id.is_some(), saved.native_resume))
             .await;
+        let RelayControl {
+            mut native,
+            mut retained_stop,
+        } = control;
+        let mut paused = None;
         let mut receipt_wait_started = None;
         while exit.code.is_none() || open || reports.is_some() {
             let running = exit.code.is_none();
@@ -1382,7 +1466,41 @@ impl Execution<'_> {
                     }
                     exit.code = Some(STOPPED);
                 }
-                () = s.shutdown.cancelled(), if running => {
+                () = super::super::held::wait_for_pause(
+                    s, native.as_mut().map(|turn| &mut turn.maintenance),
+                ), if running => {
+                    if let Some(turn) = &native {
+                        // A bounded relay queue can fill while the controller
+                        // waits for the wrapper to finish. Drain it concurrently.
+                        let request = pause_native_turn(
+                            s, self.run.clone(), &turn.runner, self.turn.clone(), child,
+                        );
+                        let request = tokio::time::timeout(Duration::from_secs(7), request);
+                        tokio::pin!(request);
+                        loop {
+                            tokio::select! {
+                                () = cancel.cancelled() => break,
+                                result = &mut request => {
+                                    if let Ok(Ok((code, receipt))) = result {
+                                        exit.code = Some(code);
+                                        paused = receipt;
+                                    }
+                                    break;
+                                }
+                                event = events.recv(), if open => match event {
+                                    Some(output) => {
+                                        exit.exhausted |= self.record_relay_output(
+                                            &output, attempt, log_total, &mut activity,
+                                        ).await?;
+                                    }
+                                    None => open = false,
+                                },
+                            }
+                        }
+                        if exit.code.is_some() {
+                            continue;
+                        }
+                    }
                     // The controller retains the exact-turn receipt until its
                     // relay stops. Give buffered provider output a bounded drain
                     // before confirming that receipt and retiring the environment.
@@ -1470,6 +1588,24 @@ impl Execution<'_> {
             }
         }
         activity.finish();
+        if let Some(receipt) = paused
+            && !cancel.is_cancelled()
+            && !exit.exhausted
+            && !self.checkpoint.expired()
+        {
+            let id = self.id.clone();
+            let execution = self.attempt_id.clone();
+            self.checkpoint
+                .decide(move |saved, db| {
+                    let current = crate::error::required(db.run(&id)?, "Run not found")?;
+                    saved.record_native_pause(&current, &execution, dispatched, receipt);
+                    Ok(())
+                })
+                .await?;
+        }
+        if let Some(turn) = native {
+            s.worker.native_turns.lock().await.remove(&turn.runner);
+        }
         Ok(exit)
     }
 

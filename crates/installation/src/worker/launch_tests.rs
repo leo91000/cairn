@@ -172,6 +172,7 @@ async fn cancellation_before_the_controller_future_is_polled_keeps_the_request_u
         &request,
         super::super::held::RequestControl {
             attempted: Some(&mut attempted),
+            maintenance: None,
             cancel: Some(&cancel),
             deadline: None,
         },
@@ -379,6 +380,9 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         StopBeforeDispatch,
         StopAfterDispatch,
         StopDuringNativeRequest,
+        MaintenanceBeforeNativeRequest,
+        ShutdownDuringNativeRequest,
+        MaintenanceDuringNativeRequest,
         StopDuringNativeAntigravityRequest,
         ResumeAfterThaw,
         ResumeAfterQuotaGrowth,
@@ -398,6 +402,9 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         Scenario::StopBeforeDispatch,
         Scenario::StopAfterDispatch,
         Scenario::StopDuringNativeRequest,
+        Scenario::MaintenanceBeforeNativeRequest,
+        Scenario::ShutdownDuringNativeRequest,
+        Scenario::MaintenanceDuringNativeRequest,
         Scenario::StopDuringNativeAntigravityRequest,
         Scenario::ResumeAfterThaw,
         Scenario::ResumeAfterQuotaGrowth,
@@ -416,11 +423,19 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let hold_preparation = matches!(scenario, Scenario::StopBeforeDispatch);
         let stop_during_native_antigravity =
             matches!(scenario, Scenario::StopDuringNativeAntigravityRequest);
-        let stop_during_native =
-            matches!(scenario, Scenario::StopDuringNativeRequest) || stop_during_native_antigravity;
+        let before_dispatch = matches!(scenario, Scenario::MaintenanceBeforeNativeRequest);
+        let maintenance =
+            before_dispatch || matches!(scenario, Scenario::MaintenanceDuringNativeRequest);
+        let planned = maintenance || matches!(scenario, Scenario::ShutdownDuringNativeRequest);
+        let stop_during_native = planned
+            || matches!(scenario, Scenario::StopDuringNativeRequest)
+            || stop_during_native_antigravity;
         let native = matches!(
             scenario,
             Scenario::StopDuringNativeRequest
+                | Scenario::MaintenanceBeforeNativeRequest
+                | Scenario::ShutdownDuringNativeRequest
+                | Scenario::MaintenanceDuringNativeRequest
                 | Scenario::StopDuringNativeAntigravityRequest
                 | Scenario::ResumeAfterThaw
                 | Scenario::ResumeAfterQuotaGrowth
@@ -468,14 +483,27 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let revoked = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(AtomicUsize::new(0));
         // The controller can be on a machine whose boot clock differs from this one.
+        let release_clock = CancellationToken::new();
         let node_boot_ms = 25_000u64;
         let quota_cutoff = node_boot_ms + if late_ack { 2_500 } else { 25_000 };
         let node_boot_id = "8dd78a26-714b-4249-a29a-ce8a88995b93";
         let app = Router::new()
             .route(
                 "/runs/{attempt}/resume-clock",
-                get(move || async move {
-                    Json(json!({ "bootMs": node_boot_ms, "bootId": node_boot_id }))
+                get({
+                    let requested = requested.clone();
+                    let release = release_clock.clone();
+                    move || {
+                        let requested = requested.clone();
+                        let release = release.clone();
+                        async move {
+                            if before_dispatch {
+                                requested.cancel();
+                                release.cancelled().await;
+                            }
+                            Json(json!({ "bootMs": node_boot_ms, "bootId": node_boot_id }))
+                        }
+                    }
                 }),
             )
             .route(
@@ -632,7 +660,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         } else {
             None
         };
-        if ack_lost || shutdown_while_waiting || authority_unavailable {
+        if ack_lost || shutdown_while_waiting || authority_unavailable || before_dispatch {
             service
                 .store
                 .change_run(
@@ -651,7 +679,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let turn = crate::config::id();
         let mut saved = RunCheckpoint::fresh(None);
         saved.native_resume_quota_required = quota_refusal.then_some(true);
-        if ack_lost || shutdown_while_waiting || authority_unavailable {
+        if ack_lost || shutdown_while_waiting || authority_unavailable || before_dispatch {
             saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
             // Control transport is unknown and supplies no completion evidence.
             saved.terminal_code = Some(None);
@@ -664,6 +692,11 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             } else {
                 60_000
             };
+        if before_dispatch {
+            saved.native_resume = Some(NativeResume::Preparing {
+                deadline: hold_expires,
+            });
+        }
         saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
             attempt: runner.clone(),
             generation: "generation".into(),
@@ -748,6 +781,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             ),
         };
         let mut launch = Launch {
+            native: None,
             binary: String::new(),
             args: Vec::new(),
             prompt: String::new(),
@@ -791,7 +825,15 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 requested.cancelled().await;
                 None
             };
-            cancel.cancel();
+            if maintenance {
+                let mut pause = std::pin::pin!(service.worker.pause_native_turn(&runner));
+                assert!(futures_util::poll!(&mut pause).is_pending());
+                release_clock.cancel();
+            } else if planned {
+                service.shutdown.cancel();
+            } else {
+                cancel.cancel();
+            }
             writer
         };
 
@@ -807,8 +849,47 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
 
         drop(writer);
         let saved = checkpoint.snapshot().await;
-        if stop_during_native_antigravity {
+        if before_dispatch {
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+            let error = result.unwrap_err();
+            assert!(launch.args.is_empty());
+            assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
+            assert_eq!(
+                saved.native_resume,
+                Some(NativeResume::Preparing {
+                    deadline: hold_expires
+                })
+            );
+            super::super::execution::record_failure_fixture(
+                &service,
+                &checkpoint,
+                &cancel,
+                &error,
+                &[],
+            )
+            .await
+            .unwrap();
+            let saved = checkpoint.snapshot().await;
+            assert!(saved.settled().is_none());
+            assert_eq!(saved.controller_recoveries(), 0);
+            assert_eq!(
+                service
+                    .store
+                    .run_state(&checkpoint.id)
+                    .await
+                    .unwrap()
+                    .status,
+                RunStatus::Queued
+            );
+        } else if planned || stop_during_native_antigravity {
             result.unwrap();
+            if planned {
+                assert!(launch.native.is_some());
+                assert_eq!(
+                    saved.native_recovery_turn.as_deref(),
+                    Some(execution.turn.as_str())
+                );
+            }
             assert_eq!(launch.args, ["runner-client", runner.as_str()]);
             assert!(saved.native_resume_uncertain());
         } else if stop_during_native {
@@ -960,7 +1041,17 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             );
             if native {
                 assert_ne!(execution.turn, turn);
+                // Admission already launched the remote turn. A maintenance
+                // request must survive the gap before the observation relay.
+                let mut native = launch.native.take().unwrap();
+                let mut pause = std::pin::pin!(service.worker.pause_native_turn(&runner));
+                assert!(futures_util::poll!(&mut pause).is_pending());
+                assert!(native.maintenance.has_changed().unwrap());
+                native.maintenance.changed().await.unwrap();
+                drop(native);
+                pause.await;
             } else {
+                assert!(launch.native.is_none());
                 assert_eq!(execution.turn, turn);
             }
             assert_eq!(saved.launched_turn.as_deref(), Some("message"));
@@ -2838,6 +2929,7 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
     // prepared a workspace. The nonexistent binary must never be spawned.
     for _ in 0..2 {
         let launch = Launch {
+            native: None,
             binary: "/nonexistent-revoked-agent".into(),
             args: vec![],
             prompt: String::new(),

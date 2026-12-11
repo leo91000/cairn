@@ -44,6 +44,7 @@ pub(crate) struct ResumeSelectionContext {
 pub struct Worker {
     pub active: Mutex<HashMap<String, CancellationToken>>,
     held: Mutex<std::collections::HashSet<String>>,
+    native_turns: Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>,
     deferred_cleanup_observers: Mutex<schedule::DeferredCleanupObservers>,
     pub(crate) job_redactions: Mutex<HashMap<String, crate::accounts::output_redactions::History>>,
     tick_lock: Mutex<()>,
@@ -67,6 +68,16 @@ struct Admission {
 }
 
 impl Worker {
+    /// The relay owner commits the last frames and stop proof before maintenance
+    /// deletes the environment. A missing or stalled owner still needs the fence.
+    pub(crate) async fn pause_native_turn(&self, runner: &str) {
+        let turn = self.native_turns.lock().await.remove(runner);
+        if let Some(turn) = turn {
+            let _ = turn.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(10), turn.closed()).await;
+        }
+    }
+
     pub(crate) async fn has_native_cleanup_handoff(&self, run_id: &str) -> bool {
         self.deferred_cleanup_observers
             .lock()

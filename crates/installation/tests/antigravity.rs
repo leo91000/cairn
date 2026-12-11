@@ -2657,11 +2657,29 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
 
         input["sessionId"] = thread(&events).into();
         input["execution"]["recovery"] = true.into();
+        if !steering && marker == "fixture:late-acp-step" {
+            // A plain restart lacks the manager's one-shot admission, even
+            // if the interrupted ACP conversation is present on disk.
+            let (refused, _) = run(&s, input.clone()).await;
+            let error = refused.unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("antigravity_acp_unconfirmed"));
+            assert!(
+                error.message.contains(
+                    "could not confirm what happened in the interrupted Antigravity turn"
+                ),
+                "{}",
+                error.message
+            );
+        }
         input["antigravityManualResume"] = true.into();
         let (result, events) = run(&s, input).await;
 
         if admitted {
             result.unwrap();
+            assert!(
+                delivered(&events, "initial"),
+                "the resumed prompt must enable steering"
+            );
             assert!(events.iter().any(|e| e["type"] == "turn.completed"));
         } else {
             assert_eq!(

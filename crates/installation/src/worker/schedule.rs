@@ -808,7 +808,11 @@ fn controller_budget_exhausted(
     state: &RunState,
     native_mode_interruption: bool,
 ) -> bool {
-    if !saved.managed() || saved.terminal_code() == Some(0) || provider_retry_paid(saved, state) {
+    if !saved.managed()
+        || saved.native_turn_paused()
+        || saved.terminal_code() == Some(0)
+        || provider_retry_paid(saved, state)
+    {
         return false;
     }
     // A confirmed provider ending has its own retry budget. This only permits
@@ -1831,6 +1835,7 @@ fn finish_recovery_in(
         && saved.start_rejected != Some(true)
         && saved.runner_id().is_some()
         && saved.turn_pending != Some(true)
+        && !saved.native_turn_paused()
         && !saved.has_controller_recovery_reservation()
         && !provider_retry_paid(saved, current)
         && !RunCheckpoint::load_in(db, id)?

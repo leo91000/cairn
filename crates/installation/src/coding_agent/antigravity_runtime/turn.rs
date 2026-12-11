@@ -717,7 +717,7 @@ async fn prepare_before_stop<T>(
 ) -> Result<T> {
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(Error::bad_gateway(STOPPED)),
+        () = cancel.cancelled() => Err(crate::coding_agent::stopped(502, STOPPED)),
         result = preparation => result,
     }
 }
@@ -769,7 +769,12 @@ impl Turn<'_> {
         if acp_admitted {
             self.stop.unconfirmed = false;
         }
-        if chat_delivered {
+        // The worker gates steering on admission by this replacement. A
+        // previous delivery in the saved history cannot open that gate.
+        let resumed = self.plan["antigravityManualResume"] == true
+            && id == self.receipt.message_id
+            && !operational;
+        if chat_delivered || resumed {
             emit(
                 &self.events,
                 json!({ "type": "chat.delivered", "messageId": id }),
@@ -787,7 +792,7 @@ impl Turn<'_> {
         errors: &mut mpsc::Receiver<ProviderDiagnostic>,
     ) -> Result<()> {
         if self.cancel.is_cancelled() {
-            return Err(Error::bad_gateway(STOPPED));
+            return Err(crate::coding_agent::stopped(502, STOPPED));
         }
         let inbox = Path::new(text(self.plan, "inputDirectory"));
         let acp_prompt = if let Transport::Acp(session) = &mut self.transport {
@@ -797,7 +802,7 @@ impl Turn<'_> {
             None
         };
         if self.cancel.is_cancelled() {
-            return Err(Error::bad_gateway(STOPPED));
+            return Err(crate::coding_agent::stopped(502, STOPPED));
         }
         let previous_preparation = self.receipt.prepared_session.take();
         let previous_refusal = self.receipt.acp_refusal.take();
@@ -830,7 +835,7 @@ impl Turn<'_> {
             self.receipt.pending_acp_admission = previous_admission;
             self.receipt.save(&self.receipt_path).await?;
             self.stop.saving_acp_admission = false;
-            return Err(Error::bad_gateway(STOPPED));
+            return Err(crate::coding_agent::stopped(502, STOPPED));
         }
         self.submission_started = true;
         // A dropped dispatch future can still have sent bytes. Record the
@@ -1268,7 +1273,7 @@ pub async fn run(
             result = &mut execution => result,
             () = cancel.cancelled() => {
                 let _ = tokio::time::timeout(Duration::from_millis(1200), &mut execution).await;
-                Err(Error::bad_gateway(STOPPED))
+                Err(crate::coding_agent::stopped(502, STOPPED))
             }
         }
     };
@@ -1513,7 +1518,7 @@ async fn execute(
     let mut attachments = plan["execution"]["attachments"].clone();
     for renewal in 0.. {
         if cancel.is_cancelled() {
-            return Err(Error::bad_gateway(STOPPED));
+            return Err(crate::coding_agent::stopped(502, STOPPED));
         }
         let (state, credentials) = credentials(config).await?;
         // A plan turn runs in a fresh native HOME with only its conversation.
@@ -1670,7 +1675,7 @@ async fn execute(
                     .await?;
             }
             if cancel.is_cancelled() {
-                return Err(Error::bad_gateway(STOPPED));
+                return Err(crate::coding_agent::stopped(502, STOPPED));
             }
             turn.submit(initial, &message, &attachments, &mut error_rx)
                 .await
@@ -2067,7 +2072,7 @@ async fn drive_acp(
                     turn.on_step(&step).await?;
                 }
                 turn.finish_interrupted_acp_prompt(true).await?;
-                return Err(Error::bad_gateway(STOPPED));
+                return Err(crate::coding_agent::stopped(502, STOPPED));
             }
             _ = timer.tick() => {
                 turn.group.refresh();
@@ -2182,7 +2187,7 @@ async fn drive(
     let mut stdout_complete = true;
     loop {
         tokio::select! {
-            () = cancel.cancelled() => return Err(Error::bad_gateway(STOPPED)),
+            () = cancel.cancelled() => return Err(crate::coding_agent::stopped(502, STOPPED)),
             _ = timer.tick() => {
                 turn.group.refresh();
                 turn.poll_inbox(errors).await?;
@@ -2200,7 +2205,7 @@ async fn drive(
                                     first_error.get_or_insert(error);
                                 }
                             }
-                            () = cancel.cancelled() => return Err(Error::bad_gateway(STOPPED)),
+                            () = cancel.cancelled() => return Err(crate::coding_agent::stopped(502, STOPPED)),
                         }
                     };
                     turn.group.exited();

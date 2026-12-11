@@ -872,7 +872,7 @@ impl Chat<'_> {
         loop {
             let flush_at = self.text_flush_deadline();
             tokio::select! {
-                () = self.cancel.cancelled() => return Err(Error::conflict(STOPPED)),
+                () = self.cancel.cancelled() => return Err(crate::coding_agent::stopped(409, STOPPED)),
                 result = &mut request => return result,
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)), if flush_at.is_some() => {
                     self.flush_text().await?;
@@ -1434,7 +1434,7 @@ impl Chat<'_> {
             crate::models::TierCheck::Unconfirmed
         } else {
             tokio::select! {
-                () = self.cancel.cancelled() => return Err(Error::conflict(STOPPED)),
+                () = self.cancel.cancelled() => return Err(crate::coding_agent::stopped(409, STOPPED)),
                 check = crate::models::check_tier(self.session, &model, &tier) => check,
             }
         };
@@ -1494,7 +1494,7 @@ impl Chat<'_> {
         while self.completed.is_none() {
             let flush_at = self.text_flush_deadline();
             tokio::select! {
-                () = self.cancel.cancelled() => return Err(Error::conflict(STOPPED)),
+                () = self.cancel.cancelled() => return Err(crate::coding_agent::stopped(409, STOPPED)),
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)), if flush_at.is_some() => {
                     self.flush_text().await?;
                 }

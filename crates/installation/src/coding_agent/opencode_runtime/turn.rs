@@ -276,16 +276,20 @@ struct Turn<'a> {
     items: HashMap<String, Value>,
     finished_items: HashSet<String>,
     wire_counter: u64,
+    resumed_prompt: Option<String>,
     started: bool,
 }
 
 impl Turn<'_> {
-    async fn deliver(&mut self, id: &str) -> Result<()> {
+    async fn deliver(&mut self, id: &str, resumed: bool) -> Result<()> {
         if self.receipt.operational_notices.contains(id) {
             return Ok(());
         }
-        if self.receipt.delivered.insert(id.into()) {
+        let first = self.receipt.delivered.insert(id.into());
+        if first {
             self.receipt.save(&self.receipt_path).await?;
+        }
+        if first || resumed {
             emit(
                 &self.events,
                 json!({
@@ -324,6 +328,9 @@ impl Turn<'_> {
         self.server
             .post(&format!("/session/{}/prompt_async", self.session), &message)
             .await?;
+        if id == self.receipt.message_id && self.plan["execution"]["recovery"] == true {
+            self.resumed_prompt = Some(wire);
+        }
         self.submitted.insert(id.into());
         self.pending.insert(id.into());
         Ok(())
@@ -438,7 +445,12 @@ impl Turn<'_> {
                         .find(|(_, wire)| info["id"] == wire.as_str())
                         .map(|(id, _)| id.clone());
                     if let Some(id) = owned {
-                        self.deliver(&id).await?;
+                        // Only the new wire ID confirms this replacement.
+                        let resumed = self
+                            .resumed_prompt
+                            .take_if(|wire| info["id"] == wire.as_str())
+                            .is_some();
+                        self.deliver(&id, resumed).await?;
                     }
                 } else if !info["error"].is_null() {
                     return Err(native_error(
@@ -659,7 +671,7 @@ impl Turn<'_> {
             .map(|(id, _)| id.clone())
             .collect::<HashSet<_>>();
         for id in settled {
-            self.deliver(&id).await?;
+            self.deliver(&id, false).await?;
             if !later.contains(&id) {
                 self.pending.remove(&id);
             }
@@ -702,7 +714,7 @@ pub async fn run(
 ) -> Result<()> {
     tokio::select! {
         result = execute(config, plan, events, cancel.clone()) => result,
-        () = cancel.cancelled() => Err(Error::bad_gateway("OpenCode execution stopped.")),
+        () = cancel.cancelled() => Err(crate::coding_agent::stopped(502, "OpenCode execution stopped.")),
     }
 }
 
@@ -763,7 +775,7 @@ async fn execute(
             "opencode_startup",
             Server::start(config, &home, Path::new(text(&plan, "cwd")), &native, Some(&credentials), plan["backend"] == "native"),
         ) => result?,
-        () = cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
+        () = cancel.cancelled() => return Err(crate::coding_agent::stopped(502, "OpenCode execution stopped.")),
     };
     let session = if let Some(id) = plan["sessionId"].as_str() {
         if !id.starts_with("ses_") || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -811,6 +823,7 @@ async fn execute(
         items: HashMap::new(),
         finished_items: HashSet::new(),
         wire_counter: 0,
+        resumed_prompt: None,
         started: false,
     };
     let mut stream = turn.server.subscribe().await?;
@@ -856,7 +869,7 @@ async fn execute(
         tokio::select! {
             () = cancel.cancelled() => {
                 let _ = tokio::time::timeout(Duration::from_secs(1), turn.server.post(&format!("/session/{}/abort", turn.session), &json!({}))).await;
-                return Err(Error::bad_gateway("OpenCode execution stopped."));
+                return Err(crate::coding_agent::stopped(502, "OpenCode execution stopped."));
             }
             _ = timer.tick() => turn.poll_inbox().await?,
             event = stream.recv() => {
