@@ -1352,15 +1352,21 @@ async fn recover(s: &Service, run: &Value) -> Result<bool> {
         })
         .await?;
 
-    // Only after the fence clears recoveryPending may the account monitor
-    // use its credentials and redeem a banked reset before the next admission.
+    // Only after the fence clears recoveryPending may the monitor redeem a
+    // reset. An available backup must not wait for the exhausted account's RPC.
     if ready
         && current
             .as_ref()
             .is_some_and(RunCheckpoint::confirmed_codex_quota)
         && let Some(account) = current_state.account_id
     {
-        s.accounts.refresh(s, &account).await?;
+        let service = s.clone();
+        s.worker.spawn_recovery(async move {
+            if let Err(error) = service.accounts.refresh(&service, &account).await {
+                tracing::warn!(message = %error.message, "Codex quota refresh failed");
+            }
+            service.worker.notify();
+        });
     }
     Ok(ready)
 }
@@ -1852,6 +1858,25 @@ fn finish_recovery_in(
         }
     }
     if let Some(saved) = checkpoint
+        && saved.confirmed_codex_quota()
+    {
+        // The fence has retired the old attempt. Its successful Close must
+        // never look like the replacement provider exited without a result.
+        let mut next = saved.clone();
+        next.turn_pending = Some(true);
+        next.terminal_code = Some(None);
+        next.provider_failed = None;
+        next.provider_failure_attempt = None;
+        next.controller_turn_id = None;
+        next.turn_failure_confirmed = None;
+        next.held_environment = None;
+        next.native_resume = None;
+        next.native_recovery_turn = None;
+        next.native_resume_quota_required = None;
+        next.native_steering_ready = None;
+        next.last_error = None;
+        next.store_in(db, id)?;
+    } else if let Some(saved) = checkpoint
         && saved.managed()
         && saved.start_rejected != Some(true)
         && saved.runner_id().is_some()

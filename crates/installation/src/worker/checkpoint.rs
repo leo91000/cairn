@@ -1745,7 +1745,7 @@ impl RunCheckpoint {
     /// Time spent waiting for a replacement account consumes the same run budget.
     pub(super) fn account_wait_deadline(&self) -> Option<i64> {
         self.recovery_deadline_ms
-            .filter(|_| self.confirmed_codex_quota())
+            .filter(|_| self.codex_quota == Some(true))
     }
 
     /// Absolute deadline for a checkpoint resumed now.

@@ -768,12 +768,17 @@ async fn verify_codex_credit_switch(manual: bool) {
             .await
             .unwrap();
     }
-    tokio::fs::write(
-        &usage,
-        json!({ "job-journey": limits(false, 100) }).to_string(),
-    )
-    .await
-    .unwrap();
+    let mut exhausted = limits(false, 100);
+    let monitor = if manual {
+        None
+    } else {
+        let path = state.root.join("usage.sock");
+        exhausted["fixtureUsageGate"] = json!(path);
+        Some(tokio::net::UnixListener::bind(path).unwrap())
+    };
+    tokio::fs::write(&usage, json!({ "job-journey": exhausted }).to_string())
+        .await
+        .unwrap();
     tokio::fs::write(state.root.join("fail-codex-credits"), "")
         .await
         .unwrap();
@@ -806,6 +811,28 @@ async fn verify_codex_credit_switch(manual: bool) {
     assert_eq!(completed["accountId"], backup_id);
     assert_eq!(completed["sessionId"], running["sessionId"]);
     assert_eq!(completed["workspace"], running["workspace"]);
+    if let Some(monitor) = monitor {
+        // The backup completed before this refresh could return.
+        use tokio::io::AsyncWriteExt;
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), monitor.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        socket.write_all(&[1]).await.unwrap();
+        eventually(
+            Duration::from_secs(5),
+            Duration::from_millis(30),
+            async || {
+                let account = service
+                    .accounts
+                    .account(&service, text(&running, "accountId"))
+                    .await
+                    .unwrap();
+                (!account.usage().allowed).then_some(())
+            },
+        )
+        .await;
+    }
     let original = service
         .accounts
         .account(&service, text(&running, "accountId"))

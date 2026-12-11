@@ -1953,6 +1953,52 @@ async fn an_unresolved_antigravity_retry_that_expires_requests_fresh_input() {
 }
 
 #[tokio::test]
+async fn native_quota_rotation_survives_restart_before_replacement_placement() {
+    let (_root, service, _chat, id, _workspace) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            let deadline = now() + 120_000;
+            db.change_run(
+                &id,
+                crate::runs::RunChanges {
+                    session_id: Some(Some("saved-session".into())),
+                    recovery_pending: Some(true),
+                    ..Default::default()
+                },
+            )?;
+            let saved = RunCheckpoint::from_value(json!({
+                "prepared": { "backend": "native", "isolated": true },
+                "runnerId": "attempt",
+                "providerFailureAttempt": "attempt",
+                "controllerTurnId": "turn",
+                "providerFailed": true,
+                "codexQuota": true,
+                "turnFailureConfirmed": true,
+                "terminalCode": 0,
+                "remainingMs": 120_000,
+                "recoveryDeadlineMs": deadline,
+                "nativeResume": { "state": "dispatched", "deadline": deadline },
+                "nativeRecoveryTurn": "turn",
+            }))?;
+            saved.store_in(db, &id)?;
+            assert!(finish_recovery(db, &id, Some(&saved))?);
+
+            // A restart while the replacement is still preparing its placement
+            // must not interpret the previous Close as a missing completion.
+            let next = RunCheckpoint::load_in(db, &id)?.unwrap();
+            assert_eq!(next.account_wait_deadline(), Some(deadline));
+            assert!(next.terminal_code().is_none());
+            assert!(!next.native_replay_refused());
+            assert!(finish_recovery(db, &id, Some(&next))?);
+            assert_eq!(db.run_state(&id)?.unwrap().status, RunStatus::Queued);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn confirmed_terminal_provider_failure_never_becomes_success_from_controller_zero() {
     let (_root, service, _chat, run, _workspace) = fixture().await;
     for code in [None, Some(0)] {
