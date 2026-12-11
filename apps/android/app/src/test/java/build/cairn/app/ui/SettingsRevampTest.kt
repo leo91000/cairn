@@ -24,7 +24,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [36], qualifiers = "w412dp-h915dp-mdpi")
 class SettingsRevampTest {
     @get:Rule val compose = createComposeRule()
 
@@ -213,7 +213,7 @@ class SettingsRevampTest {
                     compose
                         .onAllNodesWithContentDescription("Compte et paramètres")
                         .fetchSemanticsNodes()
-                        .isNotEmpty()
+                        .isNotEmpty() && !vm.state.value.busy
                 }
                 compose.onNodeWithContentDescription("Compte et paramètres").performClick()
                 compose.waitUntil(10000) {
@@ -224,7 +224,19 @@ class SettingsRevampTest {
                 }
                 compose.onNodeWithContentDescription("Retour").performClick()
 
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithContentDescription("Réglages")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty() && !vm.state.value.busy
+                }
                 compose.onNodeWithContentDescription("Réglages").performClick()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithTag("settings-hero-card")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
                 compose.onNodeWithTag("settings-hero-card").assertIsDisplayed()
                 compose.onNodeWithText("Maison").assertIsDisplayed()
                 compose.onNodeWithText("Changer").assertIsDisplayed()
@@ -349,10 +361,16 @@ class SettingsRevampTest {
                     compose
                         .onAllNodesWithContentDescription("Réglages")
                         .fetchSemanticsNodes()
-                        .isNotEmpty()
+                        .isNotEmpty() && !vm.state.value.busy
                 }
                 compose.onNodeWithContentDescription("Réglages").performClick()
-                compose.onNodeWithText("Membre").assertIsDisplayed()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithTag("settings-hero-card")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithText("Membre").performScrollTo().assertIsDisplayed()
                 compose.onNodeWithText("Activité").performScrollTo().assertIsDisplayed()
                 compose.onNodeWithText("Installation").assertDoesNotExist()
                 compose.onNodeWithText("Intégrations et infrastructure").assertDoesNotExist()
@@ -388,7 +406,7 @@ class SettingsRevampTest {
     }
 
     @Test
-    @Config(sdk = [32])
+    @Config(sdk = [32], qualifiers = "w412dp-h915dp-mdpi")
     fun `inline notifications switch opens notification settings on Android 12 when notifications are blocked`() {
         val application = ApplicationProvider.getApplicationContext<Application>()
         val manager = application.getSystemService(android.app.NotificationManager::class.java)
@@ -428,9 +446,15 @@ class SettingsRevampTest {
                     compose
                         .onAllNodesWithContentDescription("Réglages")
                         .fetchSemanticsNodes()
-                        .isNotEmpty()
+                        .isNotEmpty() && !vm.state.value.busy
                 }
                 compose.onNodeWithContentDescription("Réglages").performClick()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithTag("settings-hero-card")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
                 compose
                     .onNodeWithContentDescription("Notifications push")
                     .performScrollTo()
