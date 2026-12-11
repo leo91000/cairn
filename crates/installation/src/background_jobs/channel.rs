@@ -23,9 +23,16 @@ use crate::{
 
 pub(super) type StoragePaused<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 
+struct Reply {
+    sender: oneshot::Sender<Event>,
+    closing: bool,
+}
+
+#[derive(Default)]
 struct Pending {
-    replies: Mutex<HashMap<String, Option<oneshot::Sender<Event>>>>,
+    replies: Mutex<HashMap<String, Option<Reply>>>,
     invalid_frame: AtomicBool,
+    closed: AtomicBool,
 }
 
 struct RequestGuard {
@@ -76,10 +83,7 @@ impl Channel {
         let (read, mut write) = stream.into_split();
         let (output, mut requests) = mpsc::channel(32);
         let (events, received) = mpsc::channel(32);
-        let pending = Arc::new(Pending {
-            replies: Mutex::new(HashMap::new()),
-            invalid_frame: AtomicBool::new(false),
-        });
+        let pending = Arc::new(Pending::default());
         let stop = CancellationToken::new();
         let writing_stop = stop.clone();
         let writing_pending = event_stop.as_ref().map(|_| pending.clone());
@@ -110,6 +114,7 @@ impl Channel {
         let reading_pending = pending.clone();
         tokio::spawn(async move {
             let mut read = BufReader::new(read);
+            let mut close_accepted = false;
             loop {
                 let value = tokio::select! {
                     () = reading_stop.cancelled() => break,
@@ -117,7 +122,12 @@ impl Channel {
                 };
                 let event = match value {
                     Ok(Some(value)) => serde_json::from_value::<Event>(value).ok(),
-                    Ok(None) => break,
+                    Ok(None) => {
+                        reading_pending
+                            .closed
+                            .store(close_accepted, Ordering::Release);
+                        break;
+                    }
                     Err(error) if error.is_unavailable() => break,
                     Err(_) => None,
                 };
@@ -143,7 +153,12 @@ impl Channel {
                         .get_mut(request)
                         .and_then(Option::take);
                     if let Some(reply) = reply {
-                        let _ = reply.send(event);
+                        // Record the acknowledgement before reading EOF. The
+                        // requester may not have had a chance to wake up yet.
+                        if reply.closing && matches!(event, Event::Accepted { .. }) {
+                            close_accepted = true;
+                        }
+                        let _ = reply.sender.send(event);
                     }
                     continue;
                 }
@@ -170,6 +185,14 @@ impl Channel {
 
     pub(crate) fn invalid_frame(&self) -> bool {
         self.pending.invalid_frame.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn finish_native(&self) -> Result<()> {
+        if self.pending.closed.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(self.disconnect_error())
+        }
     }
 
     pub(crate) fn disconnect_error(&self) -> Error {
@@ -228,7 +251,8 @@ impl Channel {
                     "This control request is already in flight.",
                 ));
             }
-            replies.insert(id.clone(), Some(sender));
+            let closing = matches!(request, Request::Close { .. });
+            replies.insert(id.clone(), Some(Reply { sender, closing }));
         }
         let mut guard = RequestGuard {
             pending: self.pending.clone(),
@@ -463,18 +487,59 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn native_eof_requires_an_acknowledged_close_and_an_intact_stream() {
+        for (close, acknowledge, truncate) in [
+            (true, true, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let (host, guest) = UnixStream::pair().unwrap();
+            let (channel, mut incoming) = Channel::attach(host);
+            let request_id = "request".to_owned();
+            let request = if close {
+                Request::Close {
+                    request_id: request_id.clone(),
+                }
+            } else {
+                Request::Activity {
+                    request_id: request_id.clone(),
+                }
+            };
+            let respond = async move {
+                let mut guest = BufReader::new(guest);
+                assert!(wire::read(&mut guest).await.unwrap().is_some());
+                if acknowledge {
+                    wire::write(guest.get_mut(), &Event::Accepted { request_id })
+                        .await
+                        .unwrap();
+                }
+                if truncate {
+                    guest.get_mut().write_all(b"{").await.unwrap();
+                }
+            };
+            let (reply, ()) = tokio::join!(channel.request(request), respond);
+            assert_eq!(reply.is_ok(), acknowledge);
+            assert!(incoming.recv().await.is_none());
+            assert_eq!(
+                channel.finish_native().is_ok(),
+                close && acknowledge && !truncate
+            );
+        }
+    }
+
     #[test]
     fn replying_keeps_request_id_reserved_until_owner_finishes() {
-        let pending = Arc::new(Pending {
-            replies: Mutex::new(HashMap::new()),
-            invalid_frame: AtomicBool::new(false),
-        });
+        let pending = Arc::new(Pending::default());
         let (sender, _receiver) = oneshot::channel();
-        pending
-            .replies
-            .lock()
-            .unwrap()
-            .insert("call".into(), Some(sender));
+        pending.replies.lock().unwrap().insert(
+            "call".into(),
+            Some(Reply {
+                sender,
+                closing: false,
+            }),
+        );
         let guard = RequestGuard {
             pending: pending.clone(),
             id: "call".into(),

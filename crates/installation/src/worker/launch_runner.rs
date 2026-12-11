@@ -1161,7 +1161,7 @@ impl Execution<'_> {
                 "1".into(),
             );
         }
-        if codex_turn.is_some() {
+        if self.provider == Provider::Codex && controller_turn.is_some() {
             relay_env.insert(crate::runner::MANAGED_CODEX_RUN_ENV.into(), self.id.clone());
             relay_env.insert(
                 crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV.into(),
@@ -1205,6 +1205,14 @@ impl Execution<'_> {
                     c.output_interrupted = None;
                     c.provider_failure_attempt = None;
                     c.antigravity_retry_execution = None;
+                    c.native_codex_turn = if self.provider == Provider::Codex
+                        && workspace.prepared["backend"] == "native"
+                    {
+                        controller_turn.cloned()
+                    } else {
+                        None
+                    };
+                    c.codex_quota = None;
                     c.controller_turn_id = codex_turn;
                     c.antigravity_controller_turn = antigravity_turn;
                     c.turn_failure_confirmed = None;
@@ -1490,7 +1498,11 @@ impl Execution<'_> {
         timeout.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let (managed_codex, dispatched) = self
             .checkpoint
-            .read(|saved| (saved.controller_turn_id.is_some(), saved.native_resume))
+            .read(|saved| {
+                let managed =
+                    saved.controller_turn_id.is_some() || saved.native_codex_turn.is_some();
+                (managed, saved.native_resume)
+            })
             .await;
         let RelayControl {
             mut native,
@@ -1526,7 +1538,7 @@ impl Execution<'_> {
                                 () = &mut stop => break,
                                 event = events.recv(), if open => match event {
                                     Some(output) => {
-                                        exit.exhausted |= self.drain_relay_output(
+                                        exit.exhausted |= self.record_relay_output(
                                             &output, attempt, log_total, &mut activity,
                                         ).await?;
                                     }
@@ -1562,7 +1574,7 @@ impl Execution<'_> {
                                 }
                                 event = events.recv(), if open => match event {
                                     Some(output) => {
-                                        exit.exhausted |= self.drain_relay_output(
+                                        exit.exhausted |= self.record_relay_output(
                                             &output, attempt, log_total, &mut activity,
                                         ).await?;
                                     }
@@ -1581,7 +1593,7 @@ impl Execution<'_> {
                     // relay stops. Give buffered provider output a bounded drain
                     // before confirming that receipt and retiring the environment.
                     if self.checkpoint.read(|saved| {
-                        saved.controller_turn_id.is_some() || saved.antigravity_controller_turn.is_some()
+                        saved.controller_turn_id.is_some() || saved.native_codex_turn.is_some() || saved.antigravity_controller_turn.is_some()
                     }).await {
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
                         while open && !self.checkpoint.read(RunCheckpoint::provider_failed).await {
@@ -1591,7 +1603,7 @@ impl Execution<'_> {
                             };
                             match next {
                                 Ok(Some(output)) => {
-                                    exit.exhausted |= self.drain_relay_output(
+                                    exit.exhausted |= self.record_relay_output(
                                         &output, attempt, log_total, &mut activity,
                                     ).await?;
                                 }
@@ -1605,7 +1617,7 @@ impl Execution<'_> {
                         // A frame can reach the queue just as the timeout fires.
                         for _ in 0..events.len() {
                             let Ok(output) = events.try_recv() else { break };
-                            exit.exhausted |= self.drain_relay_output(
+                            exit.exhausted |= self.record_relay_output(
                                 &output, attempt, log_total, &mut activity,
                             ).await?;
                         }
@@ -1687,19 +1699,6 @@ impl Execution<'_> {
         Ok(exit)
     }
 
-    // Each await site in wait contributes to its debug-build stack frame,
-    // even while another branch is running. Keep the four shutdown drains
-    // small without allocating for ordinary streaming output.
-    fn drain_relay_output<'a>(
-        &'a mut self,
-        output: &'a output::Output,
-        attempt: output::Attempt,
-        log_total: &'a mut usize,
-        activity: &'a mut Activity,
-    ) -> std::pin::Pin<Box<impl Future<Output = Result<bool>> + 'a>> {
-        Box::pin(self.record_relay_output(output, attempt, log_total, activity))
-    }
-
     async fn record_relay_output(
         &mut self,
         output: &output::Output,
@@ -1727,7 +1726,9 @@ impl Execution<'_> {
         }
         let exhausted = crate::performance::wait(
             "persist_output",
-            output::record(
+            // The relay polls several output paths in one select. Keep the
+            // checkpoint writer out of each branch's stack frame.
+            Box::pin(output::record(
                 self.s,
                 output,
                 self.checkpoint,
@@ -1735,7 +1736,7 @@ impl Execution<'_> {
                 &self.sensitive.snapshot(),
                 log_total,
                 activity,
-            ),
+            )),
         )
         .await?;
         #[cfg(test)]

@@ -630,9 +630,10 @@ test('same-provider quota resume submits the saved turn with the picker-applied 
   await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
   const before = workspace.service.chats.detail(chat.id).run!
   const savedAgent = before.snapshot.agent
+  const message = 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.'
   workspace.service.store.updateRun(before.id, {
     status: 'failed',
-    error: 'Usage limit has been reached',
+    error: message,
     resumeAvailable: true,
     snapshot: {
       ...before.snapshot,
@@ -646,7 +647,7 @@ test('same-provider quota resume submits the saved turn with the picker-applied 
     },
   })
   workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, paused: true })
-  workspace.service.store.event(before.id, 'turn.failed', 'Usage limit has been reached', { type: 'turn.failed' })
+  workspace.service.store.event(before.id, 'turn.failed', message, { type: 'turn.failed', error: { message, codexErrorInfo: 'usageLimitExceeded' } })
   workspace.service.store.event(before.id, 'status', 'failed')
 
   await page.route('**/codex/models', route => route.fulfill({
@@ -699,6 +700,7 @@ test('same-provider quota resume submits the saved turn with the picker-applied 
   await authenticateWorkspace(page)
   const card = page.getByRole('status', { name: 'Coding agent quota reached' })
   await expect(card).toBeVisible()
+  await expect(card).toContainText('Resume with another Codex account if one is available.')
   const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
   await picker.click()
   const menu = page.getByRole('dialog', { name: 'Agent & model' })

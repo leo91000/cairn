@@ -52,7 +52,20 @@ fn invalid_control_response() -> Response {
 }
 
 impl JobsController {
+    fn codex_failure(&self) -> bool {
+        self.root.join("fail-codex-routing").exists()
+            || self.root.join("fail-codex-credits").exists()
+    }
+
     fn turn_failure(&self, index: usize) -> Option<Value> {
+        if index == 0 && self.root.join("fail-codex-credits").exists() {
+            return Some(json!({
+                "additionalDetails": null,
+                "codexErrorInfo": "usageLimitExceeded",
+                "message": "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+                "misalignment": null,
+            }));
+        }
         if self.root.join("fail-provider-quota").exists() {
             return Some(json!({ "message": QUOTA_FAILURE }));
         }
@@ -139,7 +152,7 @@ async fn serve_jobs_controller(
                 job_id: state.jobs.lock().await.lookup(&call_id),
             },
             JobRequest::JobStatus { request_id, job_id } => {
-                if state.root.join("fail-codex-routing").exists() {
+                if state.codex_failure() {
                     // No observation is available before the manager fences this attempt.
                     state.activity.notify_one();
                     return std::future::pending().await;
@@ -348,7 +361,7 @@ async fn serve_jobs_controller(
                 return Json(json!({})).into_response();
             }
             assert!(
-                state.root.join("fail-codex-routing").exists(),
+                state.codex_failure(),
                 "Managed job continuation replaced its environment",
             );
             assert!(
@@ -404,7 +417,7 @@ async fn serve_jobs_controller(
             // alive. The full wait only finishes when the environment is closed.
             state.quota_wait_started.notify_one();
             while !state.deleted.load(Ordering::SeqCst) {
-                if state.root.join("fail-codex-routing").exists()
+                if state.codex_failure()
                     && state.closed.load(Ordering::SeqCst)
                     && !state.root.join("hold-codex-close-exit").exists()
                 {
@@ -693,6 +706,212 @@ async fn verify_managed_turn_quota_failure(restart: bool) {
         .await
         .unwrap_err();
     assert!(next.is_conflict(), "{next:?}");
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn managed_codex_workspace_credits_switch_accounts_and_preserve_the_turn() {
+    verify_codex_credit_switch(false).await;
+}
+
+#[tokio::test]
+async fn managed_codex_workspace_credits_manual_resume_prefers_another_eligible_account() {
+    verify_codex_credit_switch(true).await;
+}
+
+async fn verify_codex_credit_switch(manual: bool) {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    let usage = state.root.join("usage.json");
+    tokio::fs::write(&usage, "{}").await.unwrap();
+    let chat = fixture.start_chat(message("Start a managed turn")).await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    let running = fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+    let service = fixture.service.clone();
+    let mut backup = serde_json::to_value(
+        service
+            .accounts
+            .create(&service, Provider::Codex, "Backup")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let limits = |allowed: bool, used: u64| {
+        json!({
+            "ordinaryUsageAllowed": allowed,
+            "rateLimits": {
+                "limitId": "codex",
+                "secondary": { "usedPercent": used, "windowDurationMins": 10080 },
+            },
+        })
+    };
+    backup["state"] = "ready".into();
+    backup["usage"] = accounts::codex::normalize(&limits(true, 51));
+    let backup_id = text(&backup, "id").to_owned();
+    service.store.save_account_fixture(backup).await.unwrap();
+    codex_credentials(
+        &service,
+        &backup_id,
+        json!({
+            "access_token": "synthetic",
+            "refresh_token": "synthetic-refresh",
+            "account_id": "job-backup",
+        }),
+    )
+    .await;
+
+    if manual {
+        // An unclean exit must not replay automatically.
+        tokio::fs::write(state.root.join("codex-environment-exit"), "143")
+            .await
+            .unwrap();
+    }
+    let mut exhausted = limits(false, 100);
+    let monitor = if manual {
+        None
+    } else {
+        let path = state.root.join("usage.sock");
+        exhausted["fixtureUsageGate"] = json!(path);
+        Some(tokio::net::UnixListener::bind(path).unwrap())
+    };
+    tokio::fs::write(&usage, json!({ "job-journey": exhausted }).to_string())
+        .await
+        .unwrap();
+    tokio::fs::write(state.root.join("fail-codex-credits"), "")
+        .await
+        .unwrap();
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+    if manual {
+        let failed = fixture.until_finished(&run).await;
+        assert_eq!(failed["status"], RunStatus::Failed);
+        fixture.until_worker_quiescent().await;
+        // A failure saved by an older worker left this account eligible.
+        let mut previous = service
+            .store
+            .account_fixture(text(&running, "accountId"))
+            .await
+            .unwrap()
+            .unwrap();
+        previous["exhausted"] = Value::Null;
+        previous["usage"] = accounts::codex::normalize(&limits(true, 1));
+        service.store.save_account_fixture(previous).await.unwrap();
+        service.worker.resume(&service, &run).await.unwrap();
+    }
+    let completed = fixture.until_finished(&run).await;
+    assert_eq!(
+        completed["status"],
+        RunStatus::Succeeded,
+        "{}",
+        completed["error"]
+    );
+    assert_eq!(completed["accountId"], backup_id);
+    assert_eq!(completed["sessionId"], running["sessionId"]);
+    assert_eq!(completed["workspace"], running["workspace"]);
+    if let Some(monitor) = monitor {
+        // The backup completed before this refresh could return.
+        use tokio::io::AsyncWriteExt;
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), monitor.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        socket.write_all(&[1]).await.unwrap();
+        eventually(
+            Duration::from_secs(5),
+            Duration::from_millis(30),
+            async || {
+                let account = service
+                    .accounts
+                    .account(&service, text(&running, "accountId"))
+                    .await
+                    .unwrap();
+                (!account.usage().allowed).then_some(())
+            },
+        )
+        .await;
+    }
+    let original = service
+        .accounts
+        .account(&service, text(&running, "accountId"))
+        .await
+        .unwrap();
+    if manual {
+        assert!(original.exhausted.is_none());
+    } else {
+        assert!(original.exhausted.is_some());
+        assert!(
+            !original.usage().allowed,
+            "the failed account must be refreshed immediately"
+        );
+    }
+
+    let turns = state.turns.lock().await;
+    assert_eq!(turns.len(), 2);
+    assert_ne!(turns[0].0["id"], turns[1].0["id"]);
+    assert_eq!(turns[1].0["chat"]["sessionId"], running["sessionId"]);
+    assert_eq!(turns[1].0["runId"], run);
+    assert_eq!(turns[1].0["resumeWorkspace"], true);
+    drop(turns);
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn managed_codex_workspace_credits_wait_only_until_the_original_deadline() {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    fixture.clock = Some(FixtureClock::new(fixture.root.path()));
+    let service = &fixture.service;
+    let agent = service
+        .agent_fixture(
+            json!({
+                "name": "Time-limited Codex",
+                "provider": "codex",
+                "timeoutMinutes": 1,
+                "access": { "sandbox": "yolo", "backend": "firecracker" },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let chat = service
+        .chat_create(json!({ "agentId": agent["id"] }))
+        .await
+        .unwrap();
+    let chat = text(&chat, "id");
+    service
+        .chat_send(chat, message("Start a timed turn"))
+        .await
+        .unwrap();
+    fixture.start().await;
+    let run = fixture.chat_run(chat).await;
+    fixture
+        .until(&run, |run| run["sessionId"] == "fixture-session")
+        .await;
+    tokio::fs::write(state.root.join("fail-codex-credits"), "")
+        .await
+        .unwrap();
+    tokio::fs::write(state.root.join("finish-provider"), "")
+        .await
+        .unwrap();
+    let waiting = fixture
+        .until(&run, |run| {
+            finished(run)
+                || (run["status"] == "queued"
+                    && run["recoveryPending"] != true
+                    && text(run, "accountWaitReason").contains("available usage"))
+        })
+        .await;
+    assert_eq!(waiting["status"], RunStatus::Queued);
+    assert!(waiting["retry"].is_null());
+    fixture.clock.as_mut().unwrap().advance(60_001);
+    let expired = fixture.until_finished(&run).await;
+    assert_eq!(expired["status"], RunStatus::Failed);
+    assert_eq!(expired["error"], "Run exceeded its time limit.");
+    assert_eq!(state.turns.lock().await.len(), 1);
     fixture.stop(false).await;
     server.abort();
 }

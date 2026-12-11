@@ -581,6 +581,26 @@ async fn record_failure_for_revision(
                 let detail = if selection_replaced { "The destination or backend changed during preparation. Retrying its first admission.".to_owned() } else { capacity_detail };
                 return Ok(Some(detail));
             }
+            let switch_account = !cancelled
+                && !expired
+                && run.state.status.is_active()
+                && run.state.session_id.is_some()
+                && saved.confirmed_codex_quota()
+                && !saved.wait_launch_claimed(&run.boundary);
+            if switch_account {
+                saved.recovery_deadline_ms = saved.recovery_deadline_at(now());
+                let reason = "Usage exhausted. Waiting for an available Codex account to resume.";
+                db.change_run(&id, crate::runs::RunChanges {
+                    status: Some(RunStatus::Queued),
+                    recovery_pending: Some(true),
+                    account_wait_reason: Some(Some(reason.into())),
+                    finished_at: Some(None),
+                    error: Some(None),
+                    ..Default::default()
+                })?;
+                db.event(&id, &EventKind::Status, reason, None)?;
+                return Ok(None);
+            }
             let recover_controller = can_recover_controller(
                 saved,
                 &run,

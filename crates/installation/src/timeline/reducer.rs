@@ -339,32 +339,8 @@ pub(crate) fn failure_reason(event: &Event<'_>) -> Option<String> {
 
 /// The engine's report that the account's usage limit stopped the turn.
 pub(crate) fn quota_failure(event: &Event<'_>) -> Option<String> {
-    if !matches!(event.kind, EventKind::TurnFailed | EventKind::Error) {
-        return None;
-    }
-    let data = event.data();
-    if data["willRetry"] == true {
-        return None;
-    }
-    let error = if *event.kind == EventKind::TurnFailed {
-        &data["error"]
-    } else {
-        data
-    };
-    let message = match text(error, "message") {
-        "" => event.text,
-        message => message,
-    };
-    let exhausted = error["code"] == "usage_limit_reached"
-        || error["codexErrorInfo"] == "usageLimitExceeded"
-        || crate::run_output::exhausted_message(message);
-    exhausted.then(|| {
-        if message.is_empty() {
-            "Usage limit reached".to_owned()
-        } else {
-            message.to_owned()
-        }
-    })
+    crate::run_output::quota_message(event.kind.as_str(), event.data(), event.text)
+        .map(str::to_owned)
 }
 
 /// Whether a reason repeats one already given; a run's recorded error may be truncated.

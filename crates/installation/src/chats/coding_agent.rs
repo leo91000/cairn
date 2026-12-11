@@ -65,10 +65,7 @@ pub(crate) fn provider_blocked(db: &Db<'_>, run: &Value) -> Result<bool> {
     {
         return Ok(true);
     }
-    if crate::run_output::exhausted(&json!({
-        "type": "error",
-        "message": text(run, "error").trim(),
-    })) {
+    if crate::run_output::exhausted_message(message) {
         return Ok(true);
     }
     // Inspect the same bounded recent history as the conversation card. A new
@@ -88,7 +85,7 @@ pub(crate) fn provider_blocked(db: &Db<'_>, run: &Value) -> Result<bool> {
         if !matches!(kind, "turn.failed" | "error") {
             continue;
         }
-        let mut payload: Value = event
+        let payload: Value = event
             .payload
             .as_ref()
             .map(|raw| serde_json::from_str(raw.get()))
@@ -97,27 +94,9 @@ pub(crate) fn provider_blocked(db: &Db<'_>, run: &Value) -> Result<bool> {
         if !payload.is_object() {
             continue;
         }
-        payload["type"] = kind.into();
-        if !crate::run_output::exhausted(&payload) {
-            continue;
+        if let Some(reason) = crate::run_output::quota_message(kind, &payload, &event.text) {
+            return Ok(reason == message);
         }
-        let error = if kind == "turn.failed" {
-            &payload["error"]
-        } else {
-            &payload
-        };
-        let message = text(error, "message");
-        let message = if message.is_empty() {
-            event.text.as_str()
-        } else {
-            message
-        };
-        let message = if message.is_empty() {
-            "Usage limit reached"
-        } else {
-            message
-        };
-        return Ok(message == text(run, "error"));
     }
     Ok(false)
 }
