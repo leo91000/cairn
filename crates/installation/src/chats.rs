@@ -1,5 +1,6 @@
 pub(crate) mod coding_agent;
 pub(crate) mod continuation;
+pub(crate) mod wait_activity;
 
 use crate::worker::checkpoint::RunCheckpoint;
 use cairn_contracts::EventKind;
@@ -184,6 +185,21 @@ fn conversation_view(db: &Db<'_>, chat: Conversation) -> Result<cairn_contracts:
     conversation_view_with_run(db, chat, run.as_ref())
 }
 
+pub(crate) fn conversation_status(
+    db: &Db<'_>,
+    chat: &Conversation,
+    run: Option<&Value>,
+) -> Result<cairn_contracts::ConversationStatus> {
+    use cairn_contracts::ConversationStatus;
+    if let Some(run) = run {
+        return Ok(serde_json::from_value(run["status"].clone())?);
+    }
+    if chat.requested_by.is_some() && db.has_pending_messages(&chat.id)? {
+        return Ok(ConversationStatus::Queued);
+    }
+    Ok(ConversationStatus::Idle)
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct PreparationFailure {
     pub(crate) message: String,
@@ -213,7 +229,7 @@ fn conversation_view_with_run(
     chat: Conversation,
     run: Option<&Value>,
 ) -> Result<cairn_contracts::Chat> {
-    use cairn_contracts::{Chat, ChatRequester, ConversationStatus};
+    use cairn_contracts::{Chat, ChatRequester};
     let (pending_questions, question_at) = db.pending_question_summary(&chat.id)?;
     let last_activity_at = chat.last_activity_at.max(db.latest_question_at(&chat.id)?);
     let agent_name =
@@ -245,22 +261,7 @@ fn conversation_view_with_run(
             )
         })
         .transpose()?;
-    let pending_delegation = run.is_none()
-        && chat.requested_by.is_some()
-        && db.conversation_messages(&chat.id)?.iter().any(|message| {
-            matches!(
-                message.status,
-                MessageStatus::Queued | MessageStatus::Sending
-            )
-        });
-    let status = if pending_delegation {
-        ConversationStatus::Queued
-    } else {
-        run.as_ref()
-            .map(|run| serde_json::from_value(run["status"].clone()))
-            .transpose()?
-            .unwrap_or(ConversationStatus::Idle)
-    };
+    let status = conversation_status(db, &chat, run)?;
     let requester = chat
         .requested_by
         .as_ref()
@@ -284,6 +285,32 @@ fn conversation_view_with_run(
     )?;
     let compaction = Some(compaction_state(db, &chat, run)?);
     let coding_agent_switch = coding_agent::progress(db, &chat.id)?;
+    let unfinished_wait = chat.wakeup.is_some()
+        && run.is_some_and(|run| run["status"] != RunStatus::Succeeded || chat.environment_expired);
+    let conditional_wait = chat
+        .wakeup
+        .as_ref()
+        .is_some_and(|wakeup| wakeup.condition.is_some());
+    // Both the state and permission checks can require the full run snapshot.
+    let needs_wait_run = unfinished_wait || conditional_wait;
+    let wait_run_owned = match run {
+        Some(run) if needs_wait_run && !run["snapshot"]["agent"]["id"].is_string() => {
+            db.run(text(run, "id"))?
+        }
+        _ => None,
+    };
+    let wait_run = wait_run_owned
+        .as_ref()
+        .or_else(|| run.filter(|run| needs_wait_run && run["snapshot"]["agent"]["id"].is_string()));
+    let wait_resume = wait_run
+        .filter(|_| unfinished_wait)
+        .map(|run| continuation::resume_state(db, &chat, Some(run), now()))
+        .transpose()
+        .unwrap_or_else(|error| {
+            tracing::warn!(chat_id = %chat.id, error = %error, "Wait resume state unavailable");
+            None
+        })
+        .flatten();
     let failure = preparation_failure(db, &chat)?;
     let failure_at = failure.as_ref().map(|failure| failure.at);
     let error = failure.map(|failure| failure.message);
@@ -294,6 +321,18 @@ fn conversation_view_with_run(
         .and_then(|run| Provider::of_run(run).ok())
         .map(|provider| serde_json::from_value(Value::from(provider.as_str())))
         .transpose()?;
+    let mut wakeup = chat.wakeup;
+    if let Some(wakeup) = &mut wakeup {
+        if wait_resume.as_ref().is_some_and(|resume| {
+            resume.state == cairn_contracts::ChatWaitResumeState::EnvironmentLost
+        }) {
+            let run = required(wait_run, "Waiting run not found")?;
+            continuation::retired_outcomes(db, &chat.id, run, wakeup);
+        } else if conditional_wait {
+            let run = required(wait_run, "Waiting run not found")?;
+            wait_for::revalidate_wait_observations(db, run, wakeup);
+        }
+    }
     let mut view = Chat {
         next_selection: None,
         turn_returned: run
@@ -330,7 +369,8 @@ fn conversation_view_with_run(
         .unwrap_or_default(),
         environment_error: chat.environment_error,
         requested_by: chat.requested_by,
-        wakeup: chat.wakeup,
+        wakeup,
+        wait_resume,
         requester,
         origin_rule,
         person_participated,
@@ -555,6 +595,9 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
     }
     .into();
     result["run"] = run.unwrap_or(Value::Null);
+    if result["wakeup"].is_object() && result["run"].is_object() {
+        result["run"]["wakeup"] = result["wakeup"].clone();
+    }
     Ok(result)
 }
 
@@ -806,6 +849,17 @@ pub(crate) fn require_workspace_not_cleaned(run: &Value) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn require_workspace_access(run: &Value, agent: &Value) -> Result<()> {
+    require_workspace_not_cleaned(run)?;
+    // The workspace retains what earlier turns could reach.
+    if !crate::service::covers(agent, &run["snapshot"]["agent"]) {
+        return Err(Error::conflict(
+            "Agent access was reduced. Start a new chat with the updated permissions.",
+        ));
+    }
+    Ok(())
+}
+
 /// Called inside the same manager write transaction as queue insertion. A delayed client
 /// cannot approve a proposal after another writer accepted a revision or implementation.
 fn require_current_proposal(
@@ -975,6 +1029,7 @@ pub(crate) fn send(
         _ => false,
     };
     if !expiry_owns_wait {
+        continuation::supersede_retired_wait(db, &chat)?;
         chat.wakeup = None;
     }
     db.save_conversation(&chat)?;
@@ -1017,6 +1072,7 @@ fn withdraw(db: &Db<'_>, chat_id: &str, message: &Message) -> Result<Value> {
         "DELETE FROM chat_messages WHERE chat_id=? AND id=?",
         rusqlite::params![chat_id, &message.id],
     )?;
+    db.refresh_dependency_after_queue_change(chat_id, true)?;
     Ok(json!({ "deleted": true }))
 }
 
@@ -1158,6 +1214,15 @@ pub(crate) fn edit_as(
         crate::chat_plan_settings::require_enabled(db)?;
     }
     require_plan_support(db, &chat, &current)?;
+    // Steering joins the running turn: like a new message, it replaces the scheduled wait.
+    if steering_requested(db, &current)?
+        && let (Some(_), Some(run_id)) = (&chat.wakeup, chat.run_id.as_deref())
+        && let Some(run) = db.run(run_id)?
+        && can_join_current_turn(db, &run)?
+        && !RunCheckpoint::expired_hold_owns_wait_in(db, run_id, now())?
+    {
+        continuation::supersede_wakeup(db, chat_id)?;
+    }
     let saved = db.save_message(&current)?;
     // An edit counts as an entry of whoever edits.
     crate::conversation_writers::record_message(
@@ -1257,7 +1322,6 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
     if conversation(db, id)?.agent_id != prepared.agent_id {
         return Ok(());
     }
-    pause_in(db, id, true)?;
     let shown = if error.status < 500 {
         error.message
     } else {
@@ -1270,7 +1334,9 @@ fn preparation_failed(db: &Db<'_>, prepared: &Conversation, error: Error) -> Res
             at: now(),
         })?,
         None,
-    )
+    )?;
+    pause_in(db, id, true)?;
+    Ok(())
 }
 
 #[cfg(test)]

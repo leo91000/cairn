@@ -57,6 +57,69 @@ fn missing_native_directory_marks_last_good_metrics_stale_without_zeroing_them()
 }
 
 #[tokio::test]
+async fn storage_freeze_and_thaw_protect_a_turn_with_a_ready_wait() {
+    use crate::{config::now, run_fixture::DbRunFixture, worker::control::resume_chat_wait_in};
+
+    let root = tempfile::tempdir().unwrap();
+    let s = service(root.path()).await;
+    for mode in ["native", "vm-image"] {
+        let (run, chat) = s
+            .store
+            .transaction(|db| {
+                let (run, chat) = (id(), id());
+                let time = now();
+                db.add_run_fixture(&json!({
+                    "id": run, "taskId": chat, "status": "running", "createdAt": time - 900_000,
+                    "chatExecution": { "messageId": "turn", "text": "Finish the job" },
+                }))?;
+                db.save_conversation_boundary(&json!({
+                    "id": chat, "runId": run,
+                    "wakeup": {
+                        "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                        "createdAt": time - 800_000, "wakeAt": time - 799_000,
+                    },
+                }))?;
+                Ok((run, chat))
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            s.chat_detail(&chat).await.unwrap()["waitResume"]["state"],
+            "blocked"
+        );
+        for paused in [true, false] {
+            let previous = s.store.run(&run).await.unwrap();
+            let status = json!({
+                "mode": mode, "availability": "available", "localBytes": 8192, "paused": paused,
+            });
+            refresh_with_status(&s, &previous, async { Ok(status) })
+                .await
+                .unwrap();
+            let detail = s.chat_detail(&chat).await.unwrap();
+            assert_eq!(detail["run"]["storage"]["paused"], paused);
+            if paused {
+                assert!(detail["waitResume"].is_null());
+            } else {
+                assert_eq!(detail["waitResume"]["state"], "waiting_for_turn");
+            }
+            let chat = chat.clone();
+            s.store
+                .transaction(move |db| {
+                    let result =
+                        resume_chat_wait_in(db, &chat, "wake", &std::collections::HashSet::new());
+                    assert_eq!(result.unwrap_err().status, 409);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert!(s.store.run(&run).await.unwrap()["cancelRequestedAt"].is_null());
+        }
+    }
+    s.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn native_storage_refresh_marks_missing_metrics_stale_then_clears_on_recovery() {
     use crate::{node_fixture::StoreNodeFixture, run_fixture::DbRunFixture};
 

@@ -137,6 +137,13 @@
     "path": "/chats/{chatId}/resume"
   },
   {
+    "input": "ResumeChatWaitInput",
+    "method": "POST",
+    "name": "resumeChatWait",
+    "output": "Chat",
+    "path": "/chats/{chatId}/wait/resume"
+  },
+  {
     "input": "ConfirmChatInput",
     "method": "DELETE",
     "name": "deleteChat",

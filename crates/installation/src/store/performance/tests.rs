@@ -824,6 +824,9 @@ async fn reports_originating_read_write_and_transaction_without_captured_values(
     let actor = std::thread::spawn(move || {
         tracing::dispatcher::with_default(&dispatcher, || {
             let mut db = Connection::open_in_memory().unwrap();
+            db.execute_batch(
+                "CREATE TABLE wait_dependency_changes(chat_id TEXT PRIMARY KEY NOT NULL) WITHOUT ROWID;",
+            ).unwrap();
             let mut metrics = Metrics::new("write", 0, &db);
             for _ in 0..3 {
                 let job = receiver.blocking_recv().unwrap();

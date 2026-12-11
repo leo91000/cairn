@@ -1834,6 +1834,25 @@ async fn native_disk_admission_retries_physical_contention_during_bootstrap() {
 }
 
 #[tokio::test]
+async fn lease_expiry_during_start_storage_reports_a_pre_dispatch_refusal() {
+    let (_fixture, controller) = fixture().await;
+    let (_, id, plan) = busy_disk_fixture(&controller).await;
+    let _held = disk::lock(&controller.state).await.unwrap();
+    controller
+        .leases
+        .lock()
+        .await
+        .insert(id.clone(), crate::nodes::boot_ms() + 50);
+    let error = tokio::time::timeout(Duration::from_secs(2), controller.start_storage(&id, &plan))
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(error.status, 409);
+    assert_eq!(error.code.as_deref(), Some("execution_start_lease_expired"));
+}
+
+#[tokio::test]
 async fn lease_expiry_during_disk_admission_records_the_initiating_cause() {
     let (_fixture, controller) = fixture().await;
     let (run, id, plan) = busy_disk_fixture(&controller).await;

@@ -148,6 +148,221 @@ fn explicit_session_restart_and_provider_switch_require_environment_fencing() {
 }
 
 #[tokio::test]
+async fn cancellation_before_the_controller_future_is_polled_keeps_the_request_unsent() {
+    use crate::background_jobs::protocol::Request;
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    let attempt = crate::config::id();
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.runner_id = Some(Some(attempt.clone()));
+    let checkpoint = Checkpoint::new(service.store.clone(), text(&run, "id").into(), saved);
+    checkpoint.persist().await.unwrap();
+
+    let request = Request::ResumeTurn {
+        request_id: "resume".into(),
+        turn_id: "resume".into(),
+        plan: json!({}),
+    };
+    let cancel = CancellationToken::new();
+    let mut attempted = false;
+    let error = super::super::held::request_tracking_dispatch(
+        &service,
+        &run,
+        &attempt,
+        &request,
+        super::super::held::RequestControl {
+            attempted: Some(&mut attempted),
+            cancel: Some(&cancel),
+            deadline: None,
+        },
+        async || {
+            cancel.cancel();
+            Ok(())
+        },
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.status, 409);
+    assert!(!attempted);
+}
+
+#[tokio::test]
+async fn retirement_preserves_a_wait_whose_retained_launch_was_never_sent() {
+    assert_retirement_keeps_unstarted_wait(RetiringWaitLaunch::RetainedUnsent).await;
+}
+
+#[tokio::test]
+async fn retirement_observes_native_startup_refusal_before_resetting_the_checkpoint() {
+    assert_retirement_keeps_unstarted_wait(RetiringWaitLaunch::RefusedWhileOwned).await;
+}
+
+#[tokio::test]
+async fn retirement_after_restart_observes_a_refusal_before_detaching_an_unowned_wait() {
+    assert_retirement_keeps_unstarted_wait(RetiringWaitLaunch::RefusedBeforeRestart).await;
+}
+
+enum RetiringWaitLaunch {
+    RetainedUnsent,
+    RefusedWhileOwned,
+    RefusedBeforeRestart,
+}
+
+async fn assert_retirement_keeps_unstarted_wait(case: RetiringWaitLaunch) {
+    use super::super::{checkpoint::NativeResume, held::Observation};
+    use crate::{
+        attempt_fixture::DbAttemptFixture,
+        environment_expiration::{Expiration, request_in},
+    };
+    use axum::{Json, Router, extract::Path as RoutePath, routing::delete};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let controller_refused_startup = !matches!(case, RetiringWaitLaunch::RetainedUnsent);
+    let restarted = matches!(case, RetiringWaitLaunch::RefusedBeforeRestart);
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    let fence_requests = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = Router::new().route("/runs/{attempt}", delete({
+        let fence_requests = fence_requests.clone();
+        move |RoutePath(attempt): RoutePath<String>| {
+            let fence_requests = fence_requests.clone();
+            async move {
+                fence_requests.fetch_add(1, Ordering::SeqCst);
+                Json(json!({
+                    "StatusCode": crate::runner::CONTROLLER_INTERRUPTED,
+                    "NativeStartupRefusal": {
+                        "attemptId": attempt, "reason": crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY,
+                    },
+                }))
+            }
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut service = (*service).clone();
+    service.config.runner_url = format!("http://{address}");
+    let run_id = text(&run, "id").to_owned();
+    let fixture_run = run_id.clone();
+    service.store.transaction(move |db| {
+        let run = &fixture_run;
+        let time = now();
+        let (attempt, job, queued, wire_turn) = (
+            crate::config::id(), crate::config::id(), crate::config::id(), crate::config::id(),
+        );
+        db.update_run_boundary(run, &json!({
+            "chatExecution": { "messageId": "previous", "text": "Finish the job" },
+        }))?;
+        let mut wakeup = json!({
+            "id": "wake", "messageId": "previous", "reason": "Wait", "seconds": 1,
+            "createdAt": time - 2_000, "wakeAt": time - 1_000,
+            "condition": { "type": "job_finished", "jobId": job },
+        });
+        let mut scheduled = db.conversation(run)?.unwrap();
+        scheduled.wakeup = Some(serde_json::from_value(wakeup.clone())?);
+        db.save_conversation(&scheduled)?;
+        let outcome = json!({
+            "state": "finished", "receiptObservedAt": time - 1_500, "receipt": {
+                "exitCode": 0, "elapsedMs": 1_200, "stopped": false, "timedOut": false,
+                "logTail": "job completed", "logTruncated": false,
+            },
+        });
+        db.0.execute(
+            "INSERT INTO background_jobs VALUES('fixture',?,?,?,'hash',?)",
+            rusqlite::params![run, attempt, job, outcome.to_string()],
+        )?;
+        let mut chat = db.conversation(run)?.unwrap();
+        let previous = db.run(run)?.unwrap();
+        crate::chats::continuation::request_takeover(db, &chat, &previous, time)?;
+        wakeup["observation"] = serde_json::to_value(
+            crate::waits::observation(db, run, &previous, time)?.unwrap(),
+        )?;
+        db.event(run, &EventKind::ChatWakeup, "", Some(&wakeup))?;
+        chat.wakeup = None;
+        db.save_conversation(&chat)?;
+        db.update_run_boundary(run, &json!({
+            "waitInputId": "wake", "chatExecution": { "messageId": "wake", "text": "Resume the wait" },
+        }))?;
+        db.put_message(&json!({
+            "id": queued, "chatId": run, "status": "queued", "mode": "queue",
+            "text": "Follow up afterwards", "createdAt": time,
+        }))?;
+        let current = db.run(run)?.unwrap();
+        let held = super::super::checkpoint::HeldEnvironment {
+            attempt: attempt.clone(), generation: "held".into(), expires_at: time + 60_000,
+        };
+        let owner = Observation::for_held(&current, &held);
+        let mut saved = RunCheckpoint::fresh(None);
+        saved.runner_id = Some(Some(attempt.clone()));
+        saved.record_launch(Some("previous".into()));
+        saved.record_launch(Some("wake".into()));
+        if controller_refused_startup {
+            saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+            db.put_attempt_fixture(&json!({ "id": attempt, "runId": run }))?;
+        } else {
+            saved.held_environment = Some(held);
+            saved.native_resume = Some(NativeResume::Dispatched { deadline: time + 30_000 });
+            saved.native_recovery_turn = Some(wire_turn.clone());
+        }
+        saved.store_in(db, run)?;
+
+        if restarted {
+            db.change_run(run, crate::runs::RunChanges {
+                status: Some(RunStatus::Queued), recovery_pending: Some(true),
+                ..Default::default()
+            })?;
+            return Ok(());
+        }
+        assert!(request_in(
+            db, run, &Expiration::new(cairn_contracts::EnvironmentExpirationCause::NodeRevocation),
+            true,
+        )?);
+        let retirement = db.run(run)?.unwrap();
+        let revision = &current["environmentAdmissionRevision"];
+        assert_ne!(retirement["environmentAdmissionRevision"], *revision);
+        assert!(db.conversation(run)?.unwrap().wakeup.is_none());
+        if !controller_refused_startup {
+            let mut same_attempt = RunCheckpoint::load_in(db, run)?.unwrap();
+            assert!(owner.rollback_unsent_wait_launch(
+                db, &mut same_attempt, Some("different-turn"), None,
+            ).is_err());
+            owner.rollback_unsent_wait_launch(
+                db, &mut same_attempt, Some(&wire_turn), None,
+            )?;
+            same_attempt.store_in(db, run)?;
+        }
+        db.change_run(run, crate::runs::RunChanges {
+            status: Some(RunStatus::Cancelled), finished_at: Some(Some(time)),
+            ..Default::default()
+        })?;
+        Ok(())
+    }).await.unwrap();
+    if restarted {
+        service
+            .expire_environment(
+                &run_id,
+                Expiration::new(cairn_contracts::EnvironmentExpirationCause::NodeRevocation),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+    }
+    service.detach_stopped_environments().await.unwrap();
+    assert_eq!(
+        fence_requests.load(Ordering::SeqCst),
+        usize::from(controller_refused_startup)
+    );
+    let retired = service.chat_detail(&run_id).await.unwrap();
+    assert_eq!(retired["waitResume"]["state"], "environment_lost");
+    assert_eq!(
+        retired["wakeup"]["observation"]["jobResult"]["receipt"]["exitCode"],
+        0
+    );
+    assert_eq!(retired["messages"][0]["status"], "queued");
+    server.abort();
+}
+
+#[tokio::test]
 async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_storage_refusal() {
     use super::super::checkpoint::NativeResume;
     use crate::background_jobs::protocol::{Event, RESUME_PAUSED_BY_STORAGE, Request};
@@ -172,6 +387,9 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         FirstAcknowledgementLost,
         ShutdownDuringQuotaWait,
         ShutdownDuringFreeze,
+        ShutdownDuringDispatchCommit,
+        ShutdownDuringWaitDispatchCommit,
+        WaitDispatchCommitAfterDeadline,
         RevokeDuringPause,
         AuthorityUnavailableDuringQuotaWait,
         HoldReplacedDuringQuotaWait,
@@ -188,6 +406,9 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         Scenario::FirstAcknowledgementLost,
         Scenario::ShutdownDuringQuotaWait,
         Scenario::ShutdownDuringFreeze,
+        Scenario::ShutdownDuringDispatchCommit,
+        Scenario::ShutdownDuringWaitDispatchCommit,
+        Scenario::WaitDispatchCommitAfterDeadline,
         Scenario::RevokeDuringPause,
         Scenario::AuthorityUnavailableDuringQuotaWait,
         Scenario::HoldReplacedDuringQuotaWait,
@@ -208,6 +429,8 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 | Scenario::FirstAcknowledgementLost
                 | Scenario::ShutdownDuringQuotaWait
                 | Scenario::ShutdownDuringFreeze
+                | Scenario::ShutdownDuringDispatchCommit
+                | Scenario::WaitDispatchCommitAfterDeadline
                 | Scenario::RevokeDuringPause
                 | Scenario::AuthorityUnavailableDuringQuotaWait
                 | Scenario::HoldReplacedDuringQuotaWait
@@ -222,6 +445,13 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let quota_shutdown = matches!(scenario, Scenario::ShutdownDuringQuotaWait);
         let shutdown_while_waiting =
             quota_shutdown || matches!(scenario, Scenario::ShutdownDuringFreeze);
+        let shutdown_during_wait_commit =
+            matches!(scenario, Scenario::ShutdownDuringWaitDispatchCommit);
+        let wait_commit_after_deadline =
+            matches!(scenario, Scenario::WaitDispatchCommitAfterDeadline);
+        let dispatches_wait = shutdown_during_wait_commit || wait_commit_after_deadline;
+        let shutdown_during_commit = shutdown_during_wait_commit
+            || matches!(scenario, Scenario::ShutdownDuringDispatchCommit);
         let late_ack = matches!(scenario, Scenario::TimelyStartWithLateAcknowledgement);
         let quota_refusal = matches!(
             scenario,
@@ -338,6 +568,13 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                             }
                             return Json(Event::Accepted { request_id }).into_response();
                         }
+                        if shutdown_during_wait_commit {
+                            requests.fetch_add(1, Ordering::SeqCst);
+                            let Request::ResumeTurn { request_id, .. } = request else {
+                                panic!("expected a retained wait continuation");
+                            };
+                            return Json(Event::Accepted { request_id }).into_response();
+                        }
                         requested.cancel();
                         std::future::pending::<Response>().await
                     }
@@ -364,6 +601,37 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 .await
                 .unwrap();
         }
+        let wait_input = if dispatches_wait {
+            let run_id = id.clone();
+            let (current, wait_input) =
+                service
+                    .store
+                    .transaction(move |db| {
+                        db.update_run_boundary(&run_id, &json!({
+                    "chatExecution": { "messageId": "message", "text": "Resume the wait" },
+                    "waitInputId": "message",
+                }))?;
+                        db.event(
+                            &run_id,
+                            &EventKind::ChatWakeup,
+                            "",
+                            Some(&json!({
+                                "id": "message", "reason": "Wait", "createdAt": 1,
+                                "wakeAt": 1001, "seconds": 1,
+                            })),
+                        )?;
+                        let mut run = db.run(&run_id)?.unwrap();
+                        let proof = crate::chats::continuation::append_wait_input(db, &mut run)?;
+                        Ok((run, proof))
+                    })
+                    .await
+                    .unwrap();
+            run = current;
+            assert!(wait_input.is_some());
+            wait_input
+        } else {
+            None
+        };
         if ack_lost || shutdown_while_waiting || authority_unavailable {
             service
                 .store
@@ -390,10 +658,16 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         }
         saved.runner_id = Some(Some(runner.clone()));
         saved.record_launch(Some("previous-message".into()));
+        let hold_expires = now()
+            + if wait_commit_after_deadline {
+                2_000
+            } else {
+                60_000
+            };
         saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
             attempt: runner.clone(),
             generation: "generation".into(),
-            expires_at: now() + 60_000,
+            expires_at: hold_expires,
         });
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
         checkpoint.persist().await.unwrap();
@@ -419,7 +693,8 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             checkpoint: &checkpoint,
             sensitive: &sensitive,
             observation: None,
-            provider: if stop_during_native && !stop_during_native_antigravity {
+            provider: if (stop_during_native && !stop_during_native_antigravity) || dispatches_wait
+            {
                 Provider::Claude
             } else {
                 Provider::Antigravity
@@ -440,7 +715,24 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 &service,
                 Authority::default().with_guard({
                     let revoked = revoked.clone();
-                    move |_| {
+                    let shutdown = service.shutdown.clone();
+                    let run = checkpoint.id.clone();
+                    move |db| {
+                        // Only the transactional authorization runs after the
+                        // asynchronous preflight and its cancellation check.
+                        if shutdown_during_commit && !db.0.is_autocommit() {
+                            shutdown.cancel();
+                        }
+                        if wait_commit_after_deadline && !db.0.is_autocommit() {
+                            let remaining = hold_expires.saturating_sub(now()).max(0) as u64;
+                            std::thread::sleep(Duration::from_millis(remaining + 100));
+                            db.update_run_boundary(
+                                &run,
+                                &json!({
+                                    "environmentAdmissionRevision": "retired-selection",
+                                }),
+                            )?;
+                        }
                         if revoked.load(Ordering::SeqCst) {
                             if authority_unavailable {
                                 return Err(Error::unavailable(
@@ -459,6 +751,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             binary: String::new(),
             args: Vec::new(),
             prompt: String::new(),
+            wait_input,
         };
         let stop = async {
             if shutdown_while_waiting {
@@ -474,7 +767,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 }
                 return None;
             }
-            if native && !stop_during_native {
+            if (native && !stop_during_native) || shutdown_during_wait_commit {
                 return None;
             }
             let writer = if hold_preparation {
@@ -502,7 +795,8 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             writer
         };
 
-        let (result, writer) = tokio::time::timeout(Duration::from_secs(3), async {
+        let test_budget = if wait_commit_after_deadline { 6 } else { 3 };
+        let (result, writer) = tokio::time::timeout(Duration::from_secs(test_budget), async {
             tokio::join!(
                 execution.resume_environment(&mut workspace, json!({}), &mut launch),
                 stop
@@ -524,6 +818,24 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             );
             assert!(launch.args.is_empty());
             assert!(saved.native_resume_uncertain());
+        } else if wait_commit_after_deadline {
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+            let durable = RunCheckpoint::load(&service.store, &checkpoint.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(durable.launched_turn.as_deref(), Some("previous-message"));
+            assert!(durable.native_resume.is_none());
+            assert!(result.unwrap_err().message.contains("deadline"));
+        } else if shutdown_during_commit {
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                result.unwrap_err().message,
+                "Execution stopped before launch."
+            );
+            assert!(launch.args.is_empty());
+            assert!(saved.native_resume.is_none());
+            assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
         } else if ack_lost || shutdown_while_waiting {
             let error = result.unwrap_err();
             assert!(launch.args.is_empty());
@@ -1734,6 +2046,96 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
 }
 
 #[tokio::test]
+async fn stopping_a_live_wait_continuation_does_not_expose_a_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    let id = text(&run, "id").to_owned();
+    service
+        .store
+        .change_run(
+            &id,
+            crate::runs::RunChanges {
+                session_id: Some(Some("saved-session".into())),
+                resume_available: Some(true),
+                boundary: Some(json!({
+                    "waitInputId": "wake",
+                    "chatExecution": { "messageId": "wake", "text": "Continue after the wait" },
+                })),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut run = service.store.run(&id).await.unwrap();
+    let workspace = Workspace {
+        prepared: json!({}),
+        state_home: root.path().into(),
+        env: Environment::new(),
+        mcp: json!({}),
+        authorization: crate::plugins::run_credentials::Authorization::new(
+            &service,
+            Authority::for_run(&service, &run).await.unwrap(),
+            &RunCredentials::default(),
+        ),
+    };
+    let saved = RunCheckpoint::from_value(json!({
+        "prepared": { "cwd": "/saved" }, "launched": true, "launchedTurn": "wake",
+    }))
+    .unwrap();
+    saved.store(&service.store, &id).await.unwrap();
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved.clone());
+    let cancel = CancellationToken::new();
+    service
+        .store
+        .change_run(
+            &id,
+            crate::runs::RunChanges {
+                cancel_requested_at: Some(Some(now())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    cancel.cancel();
+    let execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &cancel,
+        checkpoint: &checkpoint,
+        sensitive: &History::default(),
+        observation: None,
+        provider: Provider::Claude,
+        directory: root.path().into(),
+        attempt_id: crate::config::id(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: None,
+    };
+    execution
+        .finish(
+            &workspace,
+            &Exit {
+                code: Some(STOPPED),
+                timed_out: false,
+                exhausted: false,
+            },
+            &saved,
+            true,
+        )
+        .await
+        .unwrap();
+    let stopped = service.store.run_state(&id).await.unwrap();
+    assert_eq!(stopped.status, RunStatus::Cancelled);
+    assert_eq!(stopped.session_id.as_deref(), Some("saved-session"));
+    assert!(!stopped.resume_available);
+}
+
+#[tokio::test]
 async fn confirmed_native_failure_survives_diagnostic_wait_without_hiding_a_real_timeout() {
     use crate::run_fixture::DbRunFixture;
     for (timed_out, terminal_disk_failure) in [
@@ -2439,9 +2841,10 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
             binary: "/nonexistent-revoked-agent".into(),
             args: vec![],
             prompt: String::new(),
+            wait_input: None,
         };
         let error = execution
-            .supervise(&workspace, launch, &mut 0, false, false)
+            .supervise(&workspace, launch, &mut 0, false, false, false)
             .await
             .err()
             .unwrap();

@@ -577,12 +577,12 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
                 watch.failed = None;
                 watch.error = None;
             }
-            "turn.failed" if watch.open => {
+            "turn.failed" if watch.open && payload["afterStop"] != true => {
                 watch.failed = Some(id);
                 watch.error =
                     failure(&payload["error"]["message"]).or_else(|| failure(&text.into()));
             }
-            "turn.completed" if watch.open => {
+            "turn.completed" if watch.open && payload["afterStop"] != true => {
                 let reply = reply(db, &run, watch.started, id)?;
                 watch.emit(&mut emissions, CairnHookKind::ReplyReady, reply);
                 watch.end(&mut emissions, "completed");

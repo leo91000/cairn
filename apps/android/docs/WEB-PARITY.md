@@ -1427,6 +1427,30 @@ exit status, elapsed duration and bounded log tail. Both use the same durable
 wait observation and retain pause/stop behavior. No platform-only control is
 introduced.
 
+When a wait's result arrives while the turn that scheduled it never ends, both
+cards follow the conversation's `waitResume`: "Ready to resume · waiting for the
+current turn to end" / « Prêt à reprendre · fin du tour en cours attendue », then,
+after 10 minutes without progress (60 after the engine announced background tasks),
+"The previous turn is blocking the resume" /
+« Le tour précédent bloque la reprise » with an explicit "Stop it and resume" /
+« L’arrêter et reprendre » action calling `resumeChatWait`. The header reads
+"Wait blocked" / « Attente bloquée ». Both apps show the state to readers and offer
+the action to people who can direct the conversation's agent. Both keep lost
+environments and recorded wait results visible while paused. An accepted resume
+stays visible while the queue is paused and continues when the queue resumes.
+Follow-ups stay in the editable queue while the prior turn is stopping or the
+wait's environment was retired.
+Both cards retain the original deadline result and show an authorized job
+receipt recorded afterwards on the retired wait.
+They keep the Stop-and-resume controls visible when Cairn records a ready
+observation while the previous turn still runs.
+Both histories use the wakeup ID to keep the result and the resumed wait in one
+card when the result changes or the original wait event is outside the page.
+Both move dialogs
+explain that a pending wait from an unfinished turn stays in the conversation.
+Public MCP and `cairn_installation` expose
+the same `resume_chat_wait` operation. No platform difference.
+
 ### Rule graph editor
 
 Rules use connected nodes on web and Android. Conditions split into labelled Then/Otherwise (Alors/Sinon) paths that rejoin before the next step; loops have separate next-item and finished paths. Add controls sit on the connections. Selecting a node opens its properties in the desktop side panel or native/mobile sheet. Both clients provide zoom and fit-to-width, with horizontal panning for wide graphs; the editor retains one vertical scroll. Secondary move/delete actions use hover/focus controls on web and a native overflow menu on Android. This changes presentation only: both clients save the same rule tree through the existing rules APIs and installation tools.

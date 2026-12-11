@@ -666,7 +666,9 @@ async fn shared_client_corpus_matches_the_server_timeline() {
             )?;
             for (index, payload) in sample.into_iter().enumerate() {
                 let kind = EventKind::from_adapter(payload["type"].as_str().unwrap());
-                db.event_at(ACTIVITY, &kind, "", Some(&payload), index as i64)?;
+                let text = crate::validation::text(&payload, "text");
+                let data = payload.get("payload").unwrap_or(&payload);
+                db.event_at(ACTIVITY, &kind, text, Some(data), index as i64)?;
             }
             Ok(())
         })

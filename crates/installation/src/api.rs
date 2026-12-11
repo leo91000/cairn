@@ -240,8 +240,16 @@ async fn run_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result
             let status = input.query.get("status").cloned();
             let task = input.query.get("taskId").cloned();
             s.store
-                .read(move |db| {
-                    let runs = db.runs(status.as_deref(), task.as_deref(), limit, offset, false)?;
+                .read_snapshot(move |db| {
+                    let mut runs =
+                        db.runs(status.as_deref(), task.as_deref(), limit, offset, false)?;
+                    for run in &mut runs {
+                        crate::chats::continuation::project_run_wait(
+                            db,
+                            run,
+                            crate::chats::continuation::RetiredWaitRead::Summary,
+                        )?;
+                    }
                     Ok(runs.into())
                 })
                 .await?
@@ -255,7 +263,12 @@ async fn run_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result
         ("POST", [kind @ ("chats" | "runs"), id, "timeline-content"]) => {
             crate::live::content(s, kind, id, input).await?
         }
-        ("GET", ["runs", id]) => s.store.run(id).await?,
+        ("GET", ["runs", id]) => {
+            let id = (*id).to_owned();
+            s.store
+                .read(move |db| crate::error::required(db.public_run(&id)?, "Run not found"))
+                .await?
+        }
         ("GET", ["runs", id, "events"]) => {
             s.store.run(id).await?;
             let after = input.number("after", 0, 0, i64::MAX)?;
@@ -396,6 +409,27 @@ async fn chat_command(s: &Arc<Service>, input: &Input, name: &str, args: Value) 
         .await
 }
 
+fn guarded_resume_input(input: &Value, id: &str) -> Result<Value> {
+    let mut args = if input.is_null() {
+        json!({})
+    } else {
+        input.clone()
+    };
+    let Some(fields) = args.as_object_mut() else {
+        return Err(Error::bad("Resume input must be an object."));
+    };
+    if fields
+        .get("chatId")
+        .is_some_and(|requested| requested.as_str() != Some(id))
+    {
+        return Err(Error::conflict(
+            "Resume chatId must match the conversation in the request path.",
+        ));
+    }
+    fields.insert("chatId".into(), id.into());
+    Ok(args)
+}
+
 async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result<Option<Value>> {
     let confirmed = input.body["confirm"] == true;
     let result = match route {
@@ -419,24 +453,13 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             .await?
         }
         ("POST", ["chats", id, "resume"]) => {
-            let mut args = if input.body.is_null() {
-                json!({})
-            } else {
-                input.body.clone()
-            };
-            let Some(fields) = args.as_object_mut() else {
-                return Err(Error::bad("Resume input must be an object."));
-            };
-            if fields
-                .get("chatId")
-                .is_some_and(|requested| requested.as_str() != Some(id))
-            {
-                return Err(Error::conflict(
-                    "Resume chatId must match the conversation in the request path.",
-                ));
-            }
-            fields.insert("chatId".into(), (*id).into());
-            chat_command(s, input, "resume_chat", args).await?
+            chat_command(
+                s,
+                input,
+                "resume_chat",
+                guarded_resume_input(&input.body, id)?,
+            )
+            .await?
         }
         ("POST", ["chats", id, "compact"]) => {
             chat_command(s, input, "compact_chat", json!({ "chatId": id })).await?
@@ -452,6 +475,15 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         }
         ("POST", ["chats", id, "stop"]) => {
             chat_command(s, input, "stop_chat", json!({ "chatId": id })).await?
+        }
+        ("POST", ["chats", id, "wait", "resume"]) => {
+            chat_command(
+                s,
+                input,
+                "resume_chat_wait",
+                guarded_resume_input(&input.body, id)?,
+            )
+            .await?
         }
         ("POST", ["chats"]) => chat_command(s, input, "create_chat", input.body.clone()).await?,
         ("PUT", ["chats", id]) => {

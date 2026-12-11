@@ -411,6 +411,23 @@ pub(crate) fn event_bounds(db: &Db<'_>, run: &str) -> Result<(i64, i64)> {
     )?)
 }
 
+pub(crate) fn history_token(db: &Db<'_>, run: &str, first: i64) -> Result<String> {
+    // Wait-result events are reprojected under current source authorization.
+    // A cached cursor must not skip the same event after its projection changes.
+    let version = format!("v2:{run}:{first}");
+    let Some(revision) = db.kv_as::<String>("wait-history-authority-revision")? else {
+        return Ok(version);
+    };
+    let protected = db.0.prepare_cached(
+        "SELECT 1 FROM events WHERE run_id=? AND type IN ('chat.wait','chat.wait_ready','chat.wakeup') LIMIT 1"
+    )?.exists([run])?;
+    if protected {
+        Ok(format!("{version}:{revision}"))
+    } else {
+        Ok(version)
+    }
+}
+
 fn artifacts(db: &Db<'_>, run: &str) -> Result<Vec<Value>> {
     if run.is_empty() {
         return Ok(Vec::new());
@@ -428,7 +445,7 @@ fn scoped_run(db: &Db<'_>, scope: &Scope, chat: &Value) -> Result<Value> {
     if crate::conversation_lifecycle::require_active_run(db, &scope.id).is_err() {
         return Ok(Value::Null);
     }
-    crate::error::required(db.run(&scope.id)?, "Run not found")
+    crate::error::required(db.public_run(&scope.id)?, "Run not found")
 }
 
 fn read_page(
@@ -468,7 +485,7 @@ fn read_page(
     // Events are append-only and IDs are AUTOINCREMENT. The retained first
     // ID changes on pruning; a new run has a new UUID. No full-history hash.
     // v2 histories carry timeline cards: a v1 reader resets to receive them.
-    let history = format!("v2:{run_id}:{first}");
+    let history = history_token(db, run_id, first)?;
     let mut reset = after > max
         || (after > 0 && after < first)
         || expected.as_ref().is_some_and(|value| *value != history);
@@ -800,7 +817,7 @@ impl Subscription {
                         return Ok(None);
                     }
                     let (first, _) = event_bounds(&db, &next.run)?;
-                    if expected != format!("v2:{}:{first}", next.run) {
+                    if expected != history_token(&db, &next.run, first)? {
                         return Err(Error::conflict(
                             "History changed while reading timeline cards.",
                         ));
@@ -1196,7 +1213,7 @@ pub(crate) fn history_page(
     expected: &str,
 ) -> Result<HistoryPage> {
     let (first, _) = event_bounds(db, run)?;
-    let history = format!("v2:{run}:{first}");
+    let history = history_token(db, run, first)?;
     if expected != history {
         return Err(Error::conflict(
             "History changed. Reconnect before loading older messages.",

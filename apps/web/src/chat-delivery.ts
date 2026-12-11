@@ -40,7 +40,10 @@ export function chatDelivery(chat: ChatDetail | null, cards: TimelineEntry[], ou
   const active = !!chat?.run && ['queued', 'running', 'waiting'].includes(chat.run.status)
   // A scheduled wait resumes the task before queued follow-ups start. After a turn that failed
   // or stopped, the next message starts a new one: what it never delivered came back unsent.
-  const canStart = !chat?.paused && !active && !scheduledWakeup(chat)
+  const resume = chat?.waitResume
+  const heldByWait = !!chat?.wakeup && !!resume && resume.wakeupId === chat.wakeup.id
+    && (resume.state === 'stopping' || resume.state === 'environment_lost')
+  const canStart = !chat?.paused && !active && !scheduledWakeup(chat) && !heldByWait
   const first = messages[0]
   const sending: SendingMessage[] = []
   const queued: ChatMessage[] = []

@@ -267,17 +267,26 @@ mod tests {
         })
     }
 
-    #[test]
-    fn transcript_keeps_visible_history_and_omits_tool_secrets_and_stream_duplicates() {
+    fn transcript_fixture() -> rusqlite::Connection {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         connection.execute_batch(EVENTS).unwrap();
-        // The event writer also applies each event to the run's timeline. These transcripts
-        // have no run row: the projection's run reference is not under test here.
-        connection.execute_batch(crate::timeline::SCHEMA).unwrap();
+        // These transcripts have no run row. The event writer still queries
+        // the timeline and wait activity projections.
         connection
             .pragma_update(None, "foreign_keys", false)
             .unwrap();
         connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        connection.execute_batch(crate::timeline::SCHEMA).unwrap();
+        connection.execute_batch(crate::waits::sql::SCHEMA).unwrap();
+        connection
+            .execute_batch(include_str!("../schema_v43.sql"))
+            .unwrap();
+        connection
+    }
+
+    #[test]
+    fn transcript_keeps_visible_history_and_omits_tool_secrets_and_stream_duplicates() {
+        let connection = transcript_fixture();
         let db = Db(&connection);
         let attachment = json!({ "attachments": [{ "id": "file", "name": "brief.pdf" }] });
         db.event(
@@ -336,14 +345,7 @@ mod tests {
 
     #[test]
     fn a_fresh_session_receives_the_proposed_plan_it_is_asked_to_implement() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch(EVENTS).unwrap();
-        // Db::event also writes the canonical timeline, as in the other transcript fixtures.
-        connection.execute_batch(crate::timeline::SCHEMA).unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", false)
-            .unwrap();
-        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        let connection = transcript_fixture();
         let db = Db(&connection);
         db.event(
             "run",
@@ -425,15 +427,7 @@ mod tests {
 
     #[test]
     fn long_history_retains_original_scope_and_recent_unicode_without_unbounded_context() {
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch(EVENTS).unwrap();
-        // The event writer also applies each event to the run's timeline. These transcripts
-        // have no run row: the projection's run reference is not under test here.
-        connection.execute_batch(crate::timeline::SCHEMA).unwrap();
-        connection
-            .pragma_update(None, "foreign_keys", false)
-            .unwrap();
-        connection.execute_batch(crate::runs::SCHEMA).unwrap();
+        let connection = transcript_fixture();
         let db = Db(&connection);
         db.event("run", &EventKind::ChatUser, "Original scope", None)
             .unwrap();

@@ -82,6 +82,8 @@ export class NativeFixture {
     updateRun: (id: string, patch: unknown) => this.call('updateRun', id, patch),
     deferNativeCleanup: (id: string) => this.call('deferNativeCleanup', id),
     event: (id: string, type: string, text: string, payload?: unknown) => this.call('event', id, type, text, payload),
+    waitObservationSource: (run: string, wakeup: string, condition: unknown, evidence: unknown) =>
+      this.call('waitObservationSource', run, wakeup, condition, evidence),
     seedEvents: (id: string, events: Pick<RunEvent, 'type' | 'text' | 'payload'>[]) => this.call('seedEvents', id, events),
     events: (id: string, after = 0, limit = 10000): RunEvent[] => this.call('events', id, after, limit),
     chatMessages: (id: string): any[] => this.call('chatMessages', id),

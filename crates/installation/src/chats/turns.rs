@@ -30,7 +30,7 @@ pub(super) fn acknowledge(db: &Db<'_>, run_id: &str, message_id: &str) -> Result
     } else {
         &message.text
     };
-    let payload = serde_json::to_value(UserMessageEvent {
+    let mut payload = serde_json::to_value(UserMessageEvent {
         message_id,
         question_id: message.question_id.as_deref(),
         text,
@@ -38,6 +38,16 @@ pub(super) fn acknowledge(db: &Db<'_>, run_id: &str, message_id: &str) -> Result
         created_at: message.created_at,
         plan: message.plan,
     })?;
+    let turn: Option<String> =
+        db.0.prepare_cached(
+            "SELECT json_extract(boundary,'$.chatExecution.messageId') FROM runs WHERE id=?",
+        )?
+        .query_row([run_id], |row| row.get::<_, Option<String>>(0))
+        .optional()?
+        .flatten();
+    if let Some(turn) = turn {
+        payload["turnMessageId"] = turn.into();
+    }
     db.event(run_id, &EventKind::ChatUser, text, Some(&payload))?;
     touch(&mut chat);
     db.save_conversation(&chat)?;
@@ -60,6 +70,15 @@ pub(super) fn steering_run(db: &Db<'_>, expected: &Value) -> Result<Option<Value
         .as_ref()
         .is_some_and(|current| same_turn(expected, current));
     if !unchanged || RunCheckpoint::held_steering_blocked_in(db, id, now())? {
+        return Ok(None);
+    }
+    // A stop to resume a wait keeps its delivery fence even if a pause or new
+    // input intervenes. Ordinary paused turns still accept questionnaire input.
+    if let Some(run) = &current
+        && !run["cancelRequestedAt"].is_null()
+        && let Some(chat) = db.conversation_for_run(id)?
+        && (!chat.paused || continuation::stopping_for_wait(db, &chat, run)?)
+    {
         return Ok(None);
     }
     Ok(current)
@@ -145,6 +164,18 @@ fn cancel_uncertain_message(db: &Db<'_>, chat_id: &str, message: &mut Message) -
 /// Requeues messages left sending by an interrupted turn and returns the next one.
 pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
     let chat = conversation(db, chat_id)?;
+    let wait_run = if chat.wakeup.is_some() {
+        db.run(chat.run_id.as_deref().unwrap_or_default())?
+    } else {
+        None
+    };
+    // Retirement can restore a wait after the scheduler reads the conversation.
+    if let Some(run) = &wait_run
+        && (continuation::retirement_blocks_wait(db, &chat, run)?
+            || continuation::takeover_pending(db, &chat, run)?)
+    {
+        return Ok(None);
+    }
     let guarded_success = if let Some(run_id) = &chat.run_id {
         db.run_state(run_id)?
             .is_some_and(|run| run.status == RunStatus::Succeeded)
@@ -163,11 +194,8 @@ pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
             }
         }
     }
-    if guarded_success && chat.wakeup.is_some() {
-        let run = db.run(chat.run_id.as_deref().unwrap_or_default())?;
-        if super::continuation::holds_queue(db, &chat, run.as_ref())? {
-            return Ok(None);
-        }
+    if guarded_success && continuation::holds_queue(db, &chat, wait_run.as_ref())? {
+        return Ok(None);
     }
     messages
         .into_iter()
@@ -224,9 +252,16 @@ pub(super) fn turn_end(db: &Db<'_>, run: &Value) -> Result<i64> {
 /// recovery, so the agent that may have it is told to check what it already did.
 pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool> {
     let run_id = text(run, "id");
+    // A stopped turn gives the session to its wakeup or the next unclaimed message.
+    if let Some(chat) = db.conversation(chat_id)?
+        && continuation::preserves_queue(db, &chat, run)?
+    {
+        return Ok(true);
+    }
     if turn_returned(db, run_id)?
         || RunCheckpoint::antigravity_replay_refused_in(db, run)?
         || RunCheckpoint::native_replay_refused_in(db, run_id)?
+        || RunCheckpoint::wait_launch_claimed_in(db, run)?
     {
         return Ok(true);
     }
@@ -246,6 +281,15 @@ pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bo
 /// held for a person. Resuming replays the turn first, as a recovery that tells the agent to
 /// check what it did, and held messages follow it.
 pub(crate) fn turn_held(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool> {
+    // The turn holds nothing to replay, including when a new message replaced its wakeup.
+    if let Some(chat) = db.conversation(chat_id)?
+        && continuation::preserves_queue(db, &chat, run)?
+    {
+        return Ok(false);
+    }
+    if RunCheckpoint::wait_launch_claimed_in(db, run)? {
+        return Ok(false);
+    }
     let turn = run["chatExecution"]["messageId"].as_str();
     let ended_at = turn_end(db, run)?;
     Ok(db.conversation_messages(chat_id)?.iter().any(|message| {
@@ -286,8 +330,12 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let native_uncertain = checkpoint
         .as_ref()
         .is_some_and(RunCheckpoint::native_replay_refused);
+    let wait_uncertain = checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.wait_launch_claimed(run));
     let preserve_queued = checkpoint.as_ref().is_some_and(|saved| {
-        saved.native_resume_quota_required == Some(true)
+        wait_uncertain
+            || saved.native_resume_quota_required == Some(true)
             || (saved.native_steering_ready != Some(true)
                 && native_uncertain
                 && saved.native_recovery_turn.is_some())
@@ -325,7 +373,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         } else {
             false
         };
-        if native_uncertain && uncertain {
+        if (native_uncertain || wait_uncertain) && uncertain {
             // This input may have reached the provider. Keep it in the transcript,
             // but neither return it as undelivered nor queue it ahead of new input.
             unsent.cancelled.push(message);
@@ -368,6 +416,11 @@ pub(crate) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
         || run["finishedAt"] != ended["finishedAt"]
         || run["chatExecution"]["messageId"] != ended["chatExecution"]["messageId"]
         || settled(db, &run)?
+    {
+        return Ok(());
+    }
+    if let Some(chat) = db.conversation(chat_id)?
+        && continuation::preserves_queue(db, &chat, &run)?
     {
         return Ok(());
     }
@@ -507,14 +560,8 @@ pub(super) fn continue_run(
     mut execution: ChatExecution,
     wakeup_id: Option<&str>,
 ) -> Result<()> {
-    require_workspace_not_cleaned(run)?;
     let agent = &snapshot["snapshot"]["agent"];
-    // The workspace keeps what earlier turns could reach, so reduced access needs a new chat.
-    if !crate::service::covers(agent, &run["snapshot"]["agent"]) {
-        return Err(Error::conflict(
-            "Agent access was reduced. Start a new chat with the updated permissions.",
-        ));
-    }
+    require_workspace_access(run, agent)?;
     let run_id = text(run, "id");
     let mut checkpoint = match RunCheckpoint::load_in(db, run_id)? {
         Some(value) => value,
@@ -529,13 +576,23 @@ pub(super) fn continue_run(
     if checkpoint.antigravity_replay_refused(Some(&execution.message_id)) {
         return Err(Error::conflict(crate::antigravity::FRESH_INPUT_MESSAGE));
     }
-    if checkpoint.native_replay_refused()
-        && run["chatExecution"]["messageId"].as_str() == Some(execution.message_id.as_str())
-    {
+    let same_input = run["chatExecution"]["messageId"] == execution.message_id;
+    if same_input && checkpoint.wait_launch_claimed(run) {
+        return Err(Error::conflict(
+            crate::worker::checkpoint::WAIT_CONTINUATION_UNCERTAIN_MESSAGE,
+        ));
+    }
+    if same_input && checkpoint.native_replay_refused() {
         return Err(Error::conflict(
             crate::worker::checkpoint::NativeResume::UNCERTAIN_MESSAGE,
         ));
     }
+    // An unsent wait can change providers while waiting for an account.
+    // Keep the receipt and dispatch checks bound to that same input.
+    let staged_wait = run["waitInputId"]
+        .as_str()
+        .filter(|id| same_input && *id == execution.message_id);
+    let wakeup_id = wakeup_id.or(staged_wait);
     let provider = Provider::of_run(snapshot)?;
     let expired = chat.environment_expired || run["environmentExpired"] == true;
     let fresh_environment_without_session =
@@ -699,12 +756,17 @@ pub(super) fn continue_run(
         recovery_pending: Some(checkpoint.held_environment.is_none()),
         boundary: Some(json!({
             "chatExecution": serde_json::to_value(execution)?,
+            "waitInputId": wakeup_id,
             "chatMessageDigest": null,
             "chatMessageChanged": null,
             "environmentExpired": expired,
+            "retiredWait": null,
             // The next turn's adapter announces again whether it can answer side questions.
             "sideQuestions": null,
             "sideQuestionsCompacting": null,
+            "providerBackgroundTasks": null,
+            "providerUnfinishedTools": null,
+            "providerTurnTerminal": null,
             "sideQuestionsClosed": null,
         })),
         ..Default::default()
@@ -744,12 +806,19 @@ pub(super) fn launch_turn(
         return Ok(());
     }
     let waking = message["wakeup"].is_object();
+    if !waking
+        && let Some(run) = &current
+        && (continuation::retirement_blocks_wait(db, &chat, run)?
+            || continuation::takeover_pending(db, &chat, run)?)
+    {
+        return Ok(());
+    }
     let unchanged = if waking {
         continuation::ready(db, &chat, current.as_ref(), now())?
             && serde_json::to_value(&chat.wakeup)? == message["wakeup"]
             && (!message["wakeup"]["condition"].is_object()
                 || current.as_ref().is_some_and(|run| {
-                    wait_for::observation(db, &chat.id, run, now())
+                    continuation::effective_observation(db, &chat, run, now())
                         .is_ok_and(|observation| observation.as_ref() == message.get("observation"))
                 }))
     } else {
@@ -778,6 +847,24 @@ pub(super) fn launch_turn(
             return Ok(());
         }
     }
+    let resumes_takeover = match current.as_ref().filter(|_| waking) {
+        Some(run) => continuation::taken_over(db, &chat, run)?,
+        None => false,
+    };
+    let observed_wakeup = if waking {
+        let mut wakeup = serde_json::from_value(message["wakeup"].clone())?;
+        if let Some(run) = &current {
+            wait_for::revalidate_wait_observations(db, run, &mut wakeup);
+            wait_for::record_resumed_display_sources(db, run, &wakeup)?;
+        }
+        let mut wakeup = serde_json::to_value(wakeup)?;
+        if message["observation"].is_object() {
+            wakeup["observation"] = message["observation"].clone();
+        }
+        Some(wakeup)
+    } else {
+        None
+    };
     crate::coding_agent_configuration::freeze_message(db, &mut snapshot, run.as_ref(), &message)?;
     let provider = Provider::of_run(&snapshot)?;
     provider
@@ -865,18 +952,27 @@ pub(super) fn launch_turn(
     chat.environment_expired = false;
     chat.wakeup = None;
     db.save_conversation(&chat)?;
+    // Keep an accepted resume until admission so retirement can retain its
+    // wait. An ordinary Stop or a different turn still clears it.
+    if !resumes_takeover {
+        continuation::clear_takeover(db, &chat.id)?;
+    }
     db.delete(&format!("chat-error:{}", chat.id))?;
-    if waking {
-        let mut observed_wakeup = message["wakeup"].clone();
-        if message["observation"].is_object() {
-            observed_wakeup["observation"] = message["observation"].clone();
-        }
+    if let Some(observed_wakeup) = observed_wakeup {
         db.event(
             chat.run_id.as_deref().unwrap_or(""),
             &EventKind::ChatWakeup,
             "Resuming after scheduled wait",
             Some(&observed_wakeup),
         )?;
+        if resumes_takeover {
+            tracing::info!(
+                chat_id = %chat.id,
+                run_id = %run_id,
+                wakeup_id = text(&message["wakeup"], "id"),
+                "Resuming a wait after stopping the turn that blocked it"
+            );
+        }
         return Ok(());
     }
     message["status"] = MessageStatus::Sending.into();

@@ -507,6 +507,238 @@ else {
       return
     }
 
+    if (prompt === 'fixture:subagent-unprojected-tools') {
+      out(value)
+      const child = (id, content, parent) => {
+        out({
+          type: 'assistant',
+          parent_tool_use_id: parent,
+          message: {
+            id: `agent-${id}`,
+            content: [{
+              type: 'tool_use',
+              id,
+              name: 'Agent',
+              input: { description: id },
+            }],
+          },
+        })
+        out({
+          type: 'system',
+          subtype: 'task_started',
+          task_id: `task-${id}`,
+          tool_use_id: id,
+          run_id: '001',
+        })
+        out({
+          type: 'user',
+          message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'Launched' }] },
+          tool_use_result: { status: 'async_launched' },
+        })
+        out({ type: 'assistant', parent_tool_use_id: id, message: { id: `work-${id}`, content: [content] } })
+      }
+
+      child('search-child', {
+        type: 'server_tool_use',
+        id: 'srvtoolu_child',
+        name: 'web_search',
+        input: {},
+      })
+      child('nested-child', {
+        type: 'tool_use',
+        id: 'nested-todo',
+        name: 'TodoWrite',
+        input: { todos: [] },
+      }, 'search-child')
+      child('todo-child', {
+        type: 'tool_use',
+        id: 'todo-call',
+        name: 'TodoWrite',
+        input: { todos: [] },
+      })
+      for (const id of ['search-child', 'todo-child']) {
+        out({
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: `task-${id}`,
+          tool_use_id: id,
+          run_id: '001',
+          status: 'stopped',
+        })
+        if (id === 'search-child') {
+          out({
+            type: 'system',
+            subtype: 'task_progress',
+            task_id: 'task-nested-child',
+            tool_use_id: 'nested-child',
+            run_id: '001',
+            description: 'Late nested progress',
+          })
+        }
+      }
+
+      complete('The children stopped', false, correlation)
+      return
+    }
+
+    if (prompt === 'fixture:foreground-child-tool-result') {
+      out(value)
+      const id = 'foreground-child'
+      out({
+        type: 'assistant',
+        message: {
+          id: 'foreground-start',
+          content: [{
+            type: 'tool_use',
+            id,
+            name: 'Agent',
+            input: { description: 'Foreground child' },
+          }],
+        },
+      })
+      out({
+        type: 'system',
+        subtype: 'task_notification',
+        task_id: 'foreground-task',
+        tool_use_id: id,
+        status: 'stopped',
+      })
+      out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'Stopped' }] } })
+      complete('The foreground call settled', false, correlation)
+      return
+    }
+
+    if (prompt === 'fixture:replayed-reply') {
+      out(value)
+      const id = 'replayed-provider-message'
+      const body = { type: 'text', text: 'Repeated reply block' }
+      const frame = { type: 'assistant', message: { id, content: [body] } }
+      out(frame)
+      out(frame)
+      out(frame)
+      const distinct = {
+        type: 'assistant',
+        parent_tool_use_id: 'text-only-child',
+        message: {
+          id: 'two-provider-blocks',
+          content: [
+            { type: 'text', text: 'Identical but distinct' },
+            { type: 'text', text: 'Identical but distinct' },
+          ],
+        },
+      }
+      out(distinct)
+      out(distinct)
+      const separate = {
+        type: 'assistant',
+        parent_tool_use_id: 'text-only-child',
+        message: { id: 'separate-provider-blocks', content: [{ type: 'text', text: 'Separate identified blocks' }] },
+      }
+      const first = { ...separate, uuid: '10000000-0000-4000-8000-000000000001' }
+      const second = { ...separate, uuid: '10000000-0000-4000-8000-000000000002' }
+      out(first)
+      out(second)
+      out(first)
+      out(second)
+      const partial = 'replayed-partial-message'
+      const stream = event => out({ type: 'stream_event', event })
+      for (let attempt = 0; attempt < 3; attempt++) {
+        stream({ type: 'message_start', message: { id: partial } })
+        stream({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })
+        stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Partial reply' } })
+      }
+
+      stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: ' continues' } })
+      const tool = {
+        type: 'tool_use',
+        id: 'replayed-tool',
+        name: 'Bash',
+        input: {},
+      }
+      for (let attempt = 0; attempt < 3; attempt++) {
+        stream({ type: 'message_start', message: { id: 'replayed-tool-message' } })
+        stream({ type: 'content_block_start', index: 0, content_block: tool })
+        stream({ type: 'content_block_stop', index: 0 })
+        stream({ type: 'message_stop' })
+      }
+
+      complete('This different reply completes the turn', false, correlation)
+      return
+    }
+
+    if (prompt === 'fixture:blocked-wait') {
+      out(value)
+      const afterMarker = (marker, callback) => {
+        if (existsSync(path.join(process.cwd(), marker)))
+          callback()
+        else
+          setTimeout(afterMarker, 20, marker, callback)
+      }
+
+      const report = () => {
+        const id = `assistant-${process.pid}-${++serial}`
+        const text = 'The measurement finished and its checks passed.'
+        out({ type: 'assistant', message: { id, content: [{ type: 'text', text }] } })
+        afterMarker('start-provider-tool-input', () => {
+          const id = `assistant-${process.pid}-${++serial}`
+          out({ type: 'stream_event', event: { type: 'message_start', message: { id } } })
+          out({
+            type: 'stream_event',
+            event: {
+              type: 'content_block_start',
+              index: 0,
+              content_block: {
+                type: 'tool_use',
+                id: 'tool-fixture',
+                name: 'Bash',
+                input: {},
+              },
+            },
+          })
+          out({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"command":"partial-argument-fixture' } } })
+          afterMarker('stop-provider-tool-input', () => {
+            out({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
+            out({ type: 'stream_event', event: { type: 'message_stop' } })
+          })
+        })
+        afterMarker('start-provider-todo', () => {
+          const tool = {
+            type: 'tool_use',
+            id: 'tool-todo-fixture',
+            name: 'TodoWrite',
+            input: { todos: [] },
+          }
+          out({ type: 'assistant', message: { id: 'todo-message', content: [tool] } })
+          afterMarker('stop-provider-todo', () => {
+            out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: tool.id, content: 'Updated' }] } })
+          })
+        })
+        afterMarker('start-provider-server-tool', () => {
+          const id = 'server-tool-message'
+          const tool = {
+            type: 'server_tool_use',
+            id: 'srvtoolu_fixture',
+            name: 'web_search',
+            input: {},
+          }
+          out({ type: 'stream_event', event: { type: 'message_start', message: { id } } })
+          out({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: tool } })
+          out({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
+          out({ type: 'assistant', message: { id: 'tool-ack', content: [{ type: 'text', text: 'Server tool arguments sent.' }] } })
+          afterMarker('stop-provider-server-tool', () => {
+            const result = { type: 'web_search_tool_result', tool_use_id: tool.id, content: [] }
+            out({ type: 'stream_event', event: { type: 'content_block_start', index: 1, content_block: result } })
+            out({ type: 'stream_event', event: { type: 'message_stop' } })
+            // The complete assistant frame repeats both blocks.
+            out({ type: 'assistant', message: { id, content: [tool, result] } })
+          })
+        })
+      }
+
+      afterMarker('finish-provider-reply', report)
+      return
+    }
+
     if (prompt.includes('fixture:chat-hang') && !prompt.startsWith('Continue the interrupted')) {
       // Like a reply still running tools: its first message streams, and no result follows.
       working = value.uuid
@@ -732,7 +964,45 @@ else {
       compacted = true
     }
 
+    const rotation = path.join(process.cwd(), 'fixture-account-rotation')
+    if (args.includes('--resume') && existsSync(rotation)) {
+      out(value)
+      out({ type: 'assistant', message: { id: 'replacement-reply', content: [{ type: 'text', text: 'Replacement account is working' }] } })
+      return
+    }
+
+    if (prompt === 'fixture:wait-through-account-rotation') {
+      out(value)
+      const exhaustAccount = () => {
+        if (!existsSync(rotation)) {
+          setTimeout(exhaustAccount, 20)
+          return
+        }
+
+        out({
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+          result: 'You\'ve hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)',
+        })
+      }
+
+      exhaustAccount()
+      return
+    }
+
     if (prompt.includes('fixture:spend-limit') || prompt.includes('Corrige le dialogue de révocation.')) {
+      if (prompt.includes('fixture:spend-limit-in-wait')) {
+        const effects = path.join(process.cwd(), 'fixture-wait-effects')
+        const replayed = existsSync(effects)
+        appendFileSync(effects, 'effect\n')
+        if (replayed) {
+          out(value)
+          complete('The wait was submitted again')
+          return
+        }
+      }
+
       const message = 'You\'ve hit your individual spend limit · run /usage-credits to ask your admin for a higher limit · your weekly limit resets 3pm (UTC)'
       out(value)
       out({ type: 'assistant', message: { id: 'saved-work', content: [{ type: 'text', text: 'Le paramètre details est placé avant action. Les modifications sont conservées ; je poursuis les vérifications.' }] } })

@@ -38,6 +38,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 pub const CONTROLLER_INTERRUPTED: i32 = 75;
+pub(crate) const START_LEASE_EXPIRED: &str = "execution_start_lease_expired";
 /// The controller itself failed while running the attempt (EX_SOFTWARE). The
 /// disk is kept; the manager retries a bounded number of times, even on remote
 /// nodes, because such a failure may be deterministic.

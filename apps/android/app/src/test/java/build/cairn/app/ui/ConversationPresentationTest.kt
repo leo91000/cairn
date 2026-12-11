@@ -385,6 +385,33 @@ class ConversationPresentationTest {
     }
 
     @Test
+    fun `a turn blocking its ready wait is named in the header`() {
+        val running = Run(id = "run", status = "running", taskId = "")
+        val wakeup = wakeupFixture("wake", "one", "Attendre le job", 420, 1, 420001)
+        fun chat(state: String) =
+            Chat(
+                id = "chat",
+                run = running,
+                wakeup = wakeup,
+                waitResume =
+                    build.cairn.contracts.ChatWaitResume(
+                        idleSince = 1,
+                        requestedAt = null,
+                        state = state,
+                        wakeupId = "wake",
+                    ),
+            )
+        assertEquals(
+            "Attente bloquée",
+            conversationState(chat("blocked"), "Agent", null, now = 2).status,
+        )
+        assertEquals(
+            "Agent",
+            conversationState(chat("waiting_for_turn"), "Agent", null, now = 2).status,
+        )
+    }
+
+    @Test
     fun `scheduled wait names the wakeup without inventing a user message`() {
         val chat =
             Chat(
@@ -524,6 +551,32 @@ class ConversationPresentationTest {
             chatDelivery(Chat(id = "chat", paused = true, messages = listOf(first)), emptyList())
         assertTrue(result.sending.isEmpty())
         assertEquals(first, result.queued.single())
+    }
+
+    @Test
+    fun `a stopped wait still keeps followups in the editable queue`() {
+        val chat =
+            Chat(
+                id = "chat",
+                run = Run(id = "run", status = "cancelled", taskId = ""),
+                wakeup = wakeupFixture("wake", "old", "Attendre la CI", 420, 1, 420001),
+                messages = listOf(first),
+            )
+        for (state in listOf("stopping", "environment_lost")) {
+            val resume =
+                build.cairn.contracts.ChatWaitResume(
+                    idleSince = 1,
+                    requestedAt = 2,
+                    state = state,
+                    wakeupId = "wake",
+                )
+            val held = chatDelivery(chat.copy(waitResume = resume), emptyList())
+            assertTrue(held.sending.isEmpty())
+            assertEquals(listOf(first), held.queued)
+            val unrelated =
+                chatDelivery(chat.copy(waitResume = resume.copy(wakeupId = "other")), emptyList())
+            assertEquals(first, unrelated.sending.single().message)
+        }
     }
 
     @Test

@@ -13,8 +13,10 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 const PAGE_BYTES: usize = 256 * 1024;
+const WAIT_PREVIEW_BYTES: usize = 8 * 1024;
+const WAIT_OUTCOME_BYTES: usize = 1024;
 
-/// Stable, small metadata: never include the run snapshot, wakeup payload or answers.
+/// Conversation metadata with a revalidated outcome for a retired wait.
 fn summary(chat: &Value) -> Result<Value> {
     let mut result = json!({});
     for key in [
@@ -58,12 +60,88 @@ fn summary(chat: &Value) -> Result<Value> {
         "snoozedUntil",
         "unread",
         "preview",
+        "waitResume",
     ] {
         result[key] = chat[key].clone();
+    }
+    if chat["waitResume"]["state"] == "environment_lost"
+        && let Some(wakeup) = wakeup_summary(chat)
+    {
+        result["wakeup"] = wakeup;
     }
     Ok(serde_json::to_value(serde_json::from_value::<
         cairn_contracts::Chat,
     >(result)?)?)
+}
+
+fn wakeup_summary(chat: &Value) -> Option<Value> {
+    let wakeup = &chat["wakeup"];
+    if !wakeup.is_object() {
+        return None;
+    }
+    let mut result = json!({
+        "id": wakeup["id"],
+        "messageId": wakeup["messageId"],
+        "reason": text(wakeup, "reason").chars().take(300).collect::<String>(),
+        "seconds": wakeup["seconds"],
+        "createdAt": wakeup["createdAt"],
+        "wakeAt": wakeup["wakeAt"],
+    });
+    if chat["waitResume"]["state"] == "environment_lost" {
+        result["observation"] = wait_outcome_preview(&wakeup["observation"]);
+        if let Some(members) = wakeup["members"].as_array() {
+            let mut previews = Vec::new();
+            let mut bytes = 2;
+            for member in members {
+                let preview =
+                    json!({ "observation": wait_outcome_preview(&member["observation"]) });
+                let size = super::encoded_size(&preview).unwrap_or(WAIT_PREVIEW_BYTES);
+                if size + bytes + 1 > WAIT_PREVIEW_BYTES {
+                    break;
+                }
+                bytes += size + 1;
+                previews.push(preview);
+            }
+            result["members"] = previews.into();
+        }
+    }
+    Some(result)
+}
+
+/// Group members are previewed once on the wakeup. Complete authorized results
+/// remain readable through the run, including its chunked metadata operation.
+fn wait_outcome_preview(outcome: &Value) -> Value {
+    let Some(fields) = outcome.as_object() else {
+        return Value::Null;
+    };
+    if outcome["members"].is_null()
+        && super::encoded_size(outcome).is_ok_and(|bytes| bytes <= WAIT_OUTCOME_BYTES)
+    {
+        return outcome.clone();
+    }
+    let mut preview = serde_json::Map::new();
+    for key in [
+        "state",
+        "type",
+        "status",
+        "mode",
+        "outcomeStatus",
+        "runId",
+        "chatId",
+        "jobId",
+        "finishedAt",
+        "wakeAt",
+    ] {
+        if let Some(value) = fields.get(key) {
+            let value = match value {
+                Value::String(value) => value.chars().take(80).collect::<String>().into(),
+                Value::Number(_) | Value::Bool(_) => value.clone(),
+                _ => continue,
+            };
+            preview.insert(key.to_owned(), value);
+        }
+    }
+    Value::Object(preview)
 }
 
 /// Unread state and previews describe `reader`, the account that authorized the call.
@@ -89,10 +167,20 @@ fn list(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
         .cloned()
         .collect::<Vec<_>>();
     crate::reads::Reads::load_for(db, reader)?.chats(db, &mut page)?;
-    let page = page.iter().map(summary).collect::<Result<Vec<_>>>()?;
-    let next = offset + page.len();
+    let mut summaries = Vec::new();
+    let mut bytes = 2;
+    for chat in &page {
+        let item = summary(chat)?;
+        let size = super::encoded_size(&item)? + usize::from(!summaries.is_empty());
+        if !summaries.is_empty() && bytes + size > PAGE_BYTES {
+            break;
+        }
+        bytes += size;
+        summaries.push(item);
+    }
+    let next = offset + summaries.len();
     Ok(json!({
-        "chats": page,
+        "chats": summaries,
         "nextOffset": (next < chats.len()).then_some(next),
         "hasMore": next < chats.len(),
     }))
@@ -101,18 +189,10 @@ fn list(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
 fn readable(db: &Db<'_>, id: &str) -> Result<Value> {
     let detail = chats::public_detail(db, id)?;
     let mut chat = summary(&detail)?;
-    let wakeup = &detail["wakeup"];
-    if wakeup.is_object() {
-        // The id and deadline support cancellation and the conversation display.
-        // Full condition inputs and observations belong to run detail.
-        chat["wakeup"] = json!({
-            "id": wakeup["id"],
-            "messageId": wakeup["messageId"],
-            "reason": text(wakeup, "reason").chars().take(300).collect::<String>(),
-            "seconds": wakeup["seconds"],
-            "createdAt": wakeup["createdAt"],
-            "wakeAt": wakeup["wakeAt"],
-        });
+    if chat["wakeup"].is_null()
+        && let Some(wakeup) = wakeup_summary(&detail)
+    {
+        chat["wakeup"] = wakeup;
     }
     Ok(json!({
         "chat": chat,
@@ -304,8 +384,10 @@ pub(crate) async fn invoke(
     member_account: Option<String>,
 ) -> Result<Value> {
     let origin = crate::native::policy::origin();
-    let control = matches!(name, "resume_chat" | "switch_chat_coding_agent")
-        || (name == "set_chat_paused" && args["paused"] != true);
+    let control = matches!(
+        name,
+        "resume_chat" | "resume_chat_wait" | "switch_chat_coding_agent"
+    ) || (name == "set_chat_paused" && args["paused"] != true);
     if origin.known() {
         match name {
             "create_chat" => {
@@ -355,6 +437,7 @@ pub(crate) async fn invoke(
             | "cancel_chat_question"
             | "switch_chat_coding_agent"
             | "resume_chat"
+            | "resume_chat_wait"
             | "compact_chat" => {
                 let chat_id = text(&args, "chatId").to_owned();
                 authorize.with_guard(move |db: &Db<'_>| {
@@ -634,6 +717,19 @@ pub(crate) async fn invoke(
             .stop_chat_live(s, text(&args, "chatId"), commit_authority)
             .await;
     }
+    if name == "resume_chat_wait" {
+        let mut accepted = s
+            .worker
+            .resume_chat_wait_live(
+                s,
+                text(&args, "chatId"),
+                text(&args, "wakeupId"),
+                commit_authority,
+            )
+            .await?;
+        accepted["wakeup"] = wakeup_summary(&accepted).unwrap_or(Value::Null);
+        return Ok(accepted);
+    }
 
     if origin.known() {
         if name == "create_chat" {
@@ -702,4 +798,46 @@ pub(crate) async fn invoke(
         .await?;
     s.worker.notify();
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_wait_preview_stays_bounded_with_large_plugin_observations() {
+        let plugin = json!({
+            "state": "completed", "type": "github_workflow",
+            "pluginResult": { "payload": "\"".repeat(60_000) },
+        });
+        let job = json!({
+            "state": "completed", "type": "job_finished", "jobId": "job",
+            "jobResult": { "receipt": { "exitCode": 0 } },
+        });
+        let mut outcomes = vec![plugin; 4];
+        outcomes.push(job.clone());
+        let chat = json!({
+            "waitResume": { "state": "environment_lost" },
+            "wakeup": {
+                "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 1,
+                "createdAt": 1, "wakeAt": 2,
+                "observation": {
+                    "state": "completed", "type": "group", "mode": "all",
+                    "members": outcomes.iter().map(|result| json!({ "result": result })).collect::<Vec<_>>(),
+                },
+                "members": outcomes.iter().map(|result| json!({ "observation": result })).collect::<Vec<_>>(),
+            },
+        });
+        let preview = wakeup_summary(&chat).unwrap();
+        let envelope = json!({
+            "content": [{ "type": "text", "text": serde_json::to_string(&preview).unwrap() }],
+            "structuredContent": { "chat": { "wakeup": preview, "waitResume": chat["waitResume"] } },
+        });
+        assert!(super::super::encoded_size(&envelope).unwrap() < WAIT_PREVIEW_BYTES);
+        let wakeup: cairn_contracts::ChatWakeup = serde_json::from_value(preview.clone()).unwrap();
+        assert_eq!(wakeup.progress.observation.unwrap().state, "completed");
+        assert!(preview["observation"]["members"].is_null());
+        assert!(preview["members"][0]["observation"]["pluginResult"].is_null());
+        assert_eq!(preview["members"][4]["observation"], job);
+    }
 }

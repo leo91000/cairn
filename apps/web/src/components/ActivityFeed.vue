@@ -108,6 +108,8 @@ const emit = defineEmits<{
   load: []
   position: [value: ReadingPosition, key?: string]
   pauseWait: []
+  /** Stop the turn blocking a ready wait and continue with its result. */
+  resumeWait: [wakeupId: string]
   resumeQuota: []
   implement: [sourceId: string]
   codingAgentSwitched: [provider: Provider]
@@ -802,7 +804,9 @@ defineExpose({
                   v-else-if="entry.kind === 'wait'"
                   :wait="entry.wait"
                   :live="wakeup"
+                  :read-only="readOnly"
                   @pause="emit('pauseWait')"
+                  @resume="emit('resumeWait', $event)"
                 />
                 <AgentActions
                   v-else
