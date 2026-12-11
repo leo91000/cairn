@@ -2212,19 +2212,28 @@ async fn drive(
 ) -> Result<Outcome> {
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     let mut stdout_complete = true;
+    let mut remaining = lines.max_capacity();
     loop {
-        tokio::select! {
-            () = cancel.cancelled() => {
+        // Keep processing queued progress and terminal frames on cancellation.
+        // Do not fetch new messages or wait indefinitely for a noisy stream.
+        let stopping = cancel.is_cancelled();
+        if stopping {
+            if lines.is_empty() || remaining == 0 {
                 if child.try_wait()?.is_some() {
                     turn.group.exited();
                     return Err(Error::bad_gateway(STOPPED));
                 }
-                if lines.is_closed() || !lines.is_empty() || !errors.is_empty() || !stdout_complete {
+                if lines.is_closed() || !lines.is_empty() || !errors.is_empty() || !stdout_complete
+                {
                     return Err(Error::bad_gateway(STOPPED));
                 }
                 return Err(crate::coding_agent::stopped(502, STOPPED));
             }
-            _ = timer.tick() => {
+            remaining -= 1;
+        }
+        tokio::select! {
+            () = cancel.cancelled(), if !stopping => continue,
+            _ = timer.tick(), if !stopping => {
                 turn.group.refresh();
                 turn.poll_inbox(errors).await?;
                 turn.sides.settle().await?;
@@ -2291,7 +2300,9 @@ async fn drive(
                             )
                             .await?
                         {
-                            turn.poll_inbox(errors).await?;
+                            if !cancel.is_cancelled() {
+                                turn.poll_inbox(errors).await?;
+                            }
                             if turn.unanswered.is_empty() {
                                 turn.complete().await?;
                                 return Ok(Outcome::Complete);

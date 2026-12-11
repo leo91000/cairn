@@ -809,7 +809,13 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
             continue;
         }
 
-        let input = &turns.last().unwrap()["items"][0];
+        // A plan item can precede the input in native history.
+        let input = turns.last().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "userMessage")
+            .unwrap();
         if message_id == "new-message" {
             assert_eq!(input["clientId"], message_id);
             assert_eq!(input["content"][0]["text"], "Pending request");

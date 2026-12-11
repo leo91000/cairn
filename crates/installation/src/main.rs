@@ -480,6 +480,25 @@ fn restart_receipt_transport(path: &str) -> bool {
         || (path.starts_with("/internal/execution/") && path.ends_with("/disk-receipts"))
 }
 
+/// The node still fetches the runtime seed and plan for a retained
+/// admission already in flight, and can report its final result. Each
+/// callback keeps the ordinary node and attempt authorization.
+fn drain_transport(path: &str) -> bool {
+    restart_receipt_transport(path)
+        || path == "/internal/nodes/heartbeat"
+        || path.starts_with("/internal/execution/")
+        || path
+            .strip_prefix("/internal/node-workspace/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(attempt, operation)| {
+                !attempt.is_empty()
+                    && matches!(
+                        operation,
+                        "lease" | "plan" | "seed" | "archive" | "inbox" | "result"
+                    )
+            })
+}
+
 async fn serve<F, Fut>(stop: CancellationToken, make_router: F) -> Result<()>
 where
     F: FnOnce(Arc<Service>) -> Fut,
@@ -509,11 +528,7 @@ where
                 let closing = draining.is_cancelled();
                 async move {
                     let path = request.uri().path();
-                    if closing
-                        && !restart_receipt_transport(path)
-                        && path != "/internal/nodes/heartbeat"
-                        && !path.starts_with("/internal/execution/")
-                    {
+                    if closing && !drain_transport(path) {
                         return Error::unavailable("Cairn is restarting.").into_response();
                     }
                     if ready.is_cancelled() || restart_receipt_transport(request.uri().path()) {
@@ -742,6 +757,18 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planned_native_drain_keeps_in_flight_workspace_callbacks() {
+        for operation in ["seed", "plan", "lease", "result"] {
+            let path = format!("/internal/node-workspace/attempt/{operation}");
+            assert!(drain_transport(&path));
+            assert!(!restart_receipt_transport(&path));
+        }
+        assert!(drain_transport("/internal/nodes/reply"));
+        assert!(!drain_transport("/api/chats"));
+        assert!(!drain_transport("/internal/node-workspace/attempt/mcp"));
+    }
 
     #[tokio::test]
     async fn isolated_antigravity_launch_uses_the_runner_executable_configuration() {
